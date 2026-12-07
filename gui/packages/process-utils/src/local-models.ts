@@ -1,6 +1,18 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, lstatSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { homedir, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -523,37 +535,212 @@ function isHelperGgufName(fileName: string): boolean {
   return false;
 }
 
-function collectLmStudioGgufTargets(
-  dir: string,
-  depth: number,
-  out: Array<{ linkName: string; target: string; isDir: boolean }>,
-): void {
+interface GgufHeader {
+  /** `general.type`: "model", "adapter" (LoRA), "imatrix", or null when absent. */
+  type: string | null;
+  /** The architecture uses per-layer embeddings, but this file does not hold them. */
+  needsPle: boolean;
+  /** The file holds only per-layer embeddings (a `ple-*.gguf` or a split shard). */
+  pleOnly: boolean;
+}
+
+const PLE_TENSOR_PREFIX = "per_layer_token_embd";
+const GGUF_SCALAR_BYTES: Readonly<Record<number, number>> = {
+  0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8,
+};
+const GGUF_TYPE_STRING = 8;
+const GGUF_TYPE_ARRAY = 9;
+const GGUF_HEADER_MAX_BYTES = 128 * 1024 * 1024;
+const ggufHeaderCache = new Map<string, { stamp: string; header: GgufHeader | null }>();
+
+/** Reads a GGUF file's metadata and tensor names. Null when it is not a readable GGUF v2/v3. */
+export function readGgufHeader(path: string): GgufHeader | null {
+  let stamp: string;
+  let size: number;
+  try {
+    const st = statSync(path);
+    stamp = `${st.size}:${st.mtimeMs}`;
+    size = st.size;
+  } catch {
+    return null;
+  }
+  const cached = ggufHeaderCache.get(path);
+  if (cached?.stamp === stamp) return cached.header;
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const header = parseGgufHeader(fd, size);
+    ggufHeaderCache.set(path, { stamp, header });
+    return header;
+  } catch {
+    // Not cached: a locked or busy file may read fine on the next scan.
+    return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+function parseGgufHeader(fd: number, fileSize: number): GgufHeader | null {
+  const chunk = Buffer.alloc(1 << 20);
+  let chunkStart = 0;
+  let chunkLen = 0;
+  let pos = 0;
+  const take = (n: number): number => {
+    if (pos + n > Math.min(fileSize, GGUF_HEADER_MAX_BYTES) || n > chunk.length) {
+      throw new Error("GGUF header out of range");
+    }
+    if (pos < chunkStart || pos + n > chunkStart + chunkLen) {
+      chunkStart = pos;
+      chunkLen = readSync(fd, chunk, 0, chunk.length, pos);
+      if (chunkLen < n) throw new Error("GGUF header truncated");
+    }
+    const offset = pos - chunkStart;
+    pos += n;
+    return offset;
+  };
+  const u32 = () => chunk.readUInt32LE(take(4));
+  const u64 = () => Number(chunk.readBigUInt64LE(take(8)));
+  const skip = (n: number) => {
+    pos += n;
+    if (pos > Math.min(fileSize, GGUF_HEADER_MAX_BYTES)) throw new Error("GGUF header out of range");
+  };
+  const str = (): string => {
+    const len = u64();
+    if (len > 4096) {
+      skip(len);
+      return "";
+    }
+    const offset = take(len);
+    return chunk.toString("utf8", offset, offset + len);
+  };
+  const skipValue = (type: number): void => {
+    if (type === GGUF_TYPE_STRING) return skip(u64());
+    if (type === GGUF_TYPE_ARRAY) {
+      const itemType = u32();
+      const count = u64();
+      const itemBytes = GGUF_SCALAR_BYTES[itemType];
+      if (itemBytes !== undefined) return skip(count * itemBytes);
+      for (let i = 0; i < count; i++) skipValue(itemType);
+      return;
+    }
+    const bytes = GGUF_SCALAR_BYTES[type];
+    if (bytes === undefined) throw new Error(`Unknown GGUF value type ${type}`);
+    skip(bytes);
+  };
+
+  const magic = take(4);
+  if (chunk.toString("latin1", magic, magic + 4) !== "GGUF") return null;
+  const version = u32();
+  if (version !== 2 && version !== 3) return null;
+  const tensorCount = u64();
+  const kvCount = u64();
+  const strings = new Map<string, string>();
+  const pleWidths = new Map<string, number>();
+  let splitCount = 1;
+  for (let i = 0; i < kvCount; i++) {
+    const key = str();
+    const type = u32();
+    if (type === GGUF_TYPE_STRING && key.startsWith("general.")) {
+      strings.set(key, str());
+    } else if (key === "split.count" && type === 2) {
+      splitCount = chunk.readUInt16LE(take(2));
+    } else if (key.endsWith(".embedding_length_per_layer_input") && (type === 4 || type === 5)) {
+      pleWidths.set(key, chunk.readInt32LE(take(4)));
+    } else {
+      skipValue(type);
+    }
+  }
+  let hasPleTensor = false;
+  let onlyPleTensors = tensorCount > 0;
+  for (let i = 0; i < tensorCount; i++) {
+    const name = str();
+    const isPle = name.startsWith(PLE_TENSOR_PREFIX);
+    hasPleTensor ||= isPle;
+    onlyPleTensors &&= isPle;
+    skip(u32() * 8 + 4 + 8);
+  }
+  const type = strings.get("general.type") ?? null;
+  const arch = strings.get("general.architecture");
+  return {
+    type,
+    needsPle:
+      (type === null || type === "model") &&
+      splitCount <= 1 &&
+      !hasPleTensor &&
+      arch !== undefined &&
+      (pleWidths.get(`${arch}.embedding_length_per_layer_input`) ?? 0) > 0,
+    pleOnly: onlyPleTensors,
+  };
+}
+
+function fileSize(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return Number.MAX_SAFE_INTEGER;
+  }
+}
+
+const MMPROJ_NAME_RE = /(?:^|[-_.])mmproj(?:[-_.]|$)/iu;
+const SHARD_NAME_RE = /-\d{5}-of-\d{5}\.gguf$/iu;
+
+interface LmStudioGgufTarget {
+  linkName: string;
+  target: string;
+  isDir: boolean;
+  /** Set when the model needs a separate per-layer-embeddings file: served through a preset. */
+  extras?: { ple: string; mmproj?: string };
+}
+
+function collectLmStudioGgufTargets(dir: string, depth: number, out: LmStudioGgufTarget[]): void {
   if (depth < 0 || !existsSync(dir)) return;
   let entries;
   try {
-    entries = readdirSync(dir, { withFileTypes: true });
+    entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
   } catch {
     return;
   }
   const allGgufs = entries
     .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".gguf"))
     .map((entry) => entry.name);
-  const ggufs = allGgufs.filter((name) => !isHelperGgufName(name));
+  const header = (name: string) => readGgufHeader(join(dir, name));
+  // LoRA adapters, imatrix and PLE-only files can't run as models, whatever their names say.
+  const ggufs = allGgufs.filter((name) => {
+    if (isHelperGgufName(name)) return false;
+    const info = header(name);
+    return info?.type !== "adapter" && info?.type !== "imatrix" && !info?.pleOnly;
+  });
   const onlyModelAndMmproj = allGgufs.every(
-    (name) =>
-      !isHelperGgufName(name) ||
-      /(?:^|[-_.])mmproj(?:[-_.]|$)/iu.test(name) ||
-      /-\d{5}-of-\d{5}\.gguf$/iu.test(name),
+    (name) => ggufs.includes(name) || MMPROJ_NAME_RE.test(name) || SHARD_NAME_RE.test(name),
   );
-  if (ggufs.length === 1 && onlyModelAndMmproj) {
+  if (ggufs.length === 1 && onlyModelAndMmproj && !header(ggufs[0]!)?.needsPle) {
     // Symlink the model directory so llama-server router pairs split shards and mmproj automatically.
     const base = dir.split(/[\\/]/u).pop() || ggufs[0]!.replace(/\.gguf$/iu, "");
     out.push({ linkName: base, target: dir, isDir: true });
     return;
   }
   if (ggufs.length >= 1) {
+    // The router can't pair a separate per-layer-embeddings file, so those models need a preset.
+    // With several PLE files, take the smallest: it needs the least memory.
+    const ple = allGgufs
+      .filter((name) => !SHARD_NAME_RE.test(name) && header(name)?.pleOnly)
+      .map((name) => join(dir, name))
+      .sort((a, b) => fileSize(a) - fileSize(b))[0];
+    const mmprojs = allGgufs.filter((name) => MMPROJ_NAME_RE.test(name));
     for (const file of ggufs) {
-      out.push({ linkName: file, target: join(dir, file), isDir: false });
+      if (!header(file)?.needsPle) {
+        out.push({ linkName: file, target: join(dir, file), isDir: false });
+      } else if (ple) {
+        out.push({
+          linkName: file.replace(/\.gguf$/iu, ""),
+          target: join(dir, file),
+          isDir: false,
+          extras: { ple, ...(mmprojs.length === 1 ? { mmproj: join(dir, mmprojs[0]!) } : {}) },
+        });
+      }
+      // A PLE model without its PLE file can't load, so it isn't listed.
     }
     return;
   }
@@ -573,22 +760,31 @@ let fallbackSyncInFlight: Promise<boolean> | null = null;
  */
 export async function syncLmStudioGgufFallbacks(
   shouldExpose: boolean,
-  paths?: { sourceDir?: string; modelsDir?: string; manifestPath?: string },
+  paths?: { sourceDir?: string; modelsDir?: string; manifestPath?: string; presetPath?: string },
 ): Promise<boolean> {
   const run = async (): Promise<boolean> => {
     const sourceDir = paths?.sourceDir ?? lmStudioModelsDir();
     const modelsDir = paths?.modelsDir ?? managedLlamaModelsDir();
     const manifestPath = paths?.manifestPath ?? lmStudioFallbacksManifestPath();
+    const presetPath = paths?.presetPath ?? managedLlamaPresetPath();
     const desired = new Map<string, { target: string; isDir: boolean }>();
+    const presets: LmStudioGgufTarget[] = [];
     if (shouldExpose) {
-      const found: Array<{ linkName: string; target: string; isDir: boolean }> = [];
+      const found: LmStudioGgufTarget[] = [];
       collectLmStudioGgufTargets(sourceDir, 3, found);
       for (const item of found) {
-        if (!desired.has(item.linkName)) desired.set(item.linkName, { target: item.target, isDir: item.isDir });
+        if (item.extras) presets.push(item);
+        else if (!desired.has(item.linkName)) desired.set(item.linkName, { target: item.target, isDir: item.isDir });
       }
     }
+    // The router names models without ".gguf": skip presets whose ID is already taken.
+    const ids = new Set([...desired.keys()].map((name) => name.replace(/\.gguf$/iu, "")));
+    const presetsChanged = await writeManagedLlamaPresets(
+      presetPath,
+      presets.filter((item) => !ids.has(item.linkName) && ids.add(item.linkName)),
+    );
     const owned = new Set(readFallbackManifest(manifestPath));
-    if (desired.size === 0 && owned.size === 0) return false;
+    if (desired.size === 0 && owned.size === 0) return presetsChanged;
     let changed = false;
     let manifestChanged = false;
     try {
@@ -626,9 +822,9 @@ export async function syncLmStudioGgufFallbacks(
         await writeFallbackManifest(manifestPath, [...owned]);
       }
     } catch {
-      return false;
+      return presetsChanged;
     }
-    return changed;
+    return changed || presetsChanged;
   };
   if (paths) return run();
   if (!fallbackSyncInFlight) {
@@ -637,6 +833,54 @@ export async function syncLmStudioGgufFallbacks(
     });
   }
   return fallbackSyncInFlight;
+}
+
+/**
+ * Writes the llama-server router preset file (INI) for models that need extra GGUF files.
+ * Removes it when there are none. Returns true when the file changed.
+ */
+async function writeManagedLlamaPresets(
+  presetPath: string,
+  presets: readonly LmStudioGgufTarget[],
+): Promise<boolean> {
+  // INI can't hold these characters in a section name or value.
+  const iniSafe = (value: string) => !/[\r\n;#[\]]/u.test(value);
+  const sections = presets.flatMap(({ linkName, target, extras }) => {
+    const values = [target, extras?.ple, extras?.mmproj].filter((v): v is string => v !== undefined);
+    if (!extras || !values.every(iniSafe) || !iniSafe(linkName)) return [];
+    const lines = [`[${linkName}]`, `model = ${target}`, `ple = ${extras.ple}`];
+    if (extras.mmproj) lines.push(`mmproj = ${extras.mmproj}`);
+    return [lines.join("\n")];
+  });
+  const current = await readFile(presetPath, "utf8").catch(() => null);
+  if (sections.length === 0) {
+    if (current === null) return false;
+    await rm(presetPath, { force: true }).catch(() => {});
+    return true;
+  }
+  const next = `; Written by Cloudroom: LM Studio models that need extra GGUF files.\n${sections.join("\n\n")}\n`;
+  if (current === next) return false;
+  try {
+    await mkdir(dirname(presetPath), { recursive: true });
+    const tmp = `${presetPath}.${process.pid}.tmp`;
+    await writeFile(tmp, next, "utf8");
+    await rename(tmp, presetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function managedPresetHash(): Promise<string> {
+  const preset = await readFile(managedLlamaPresetPath(), "utf8").catch(() => null);
+  return preset === null ? "" : createHash("sha256").update(preset).digest("hex");
+}
+
+/** True when our router runs with another preset file than the one on disk now. */
+async function isManagedPresetStale(): Promise<boolean> {
+  if (!existsSync(managedLlamaPidFile())) return false;
+  const started = await readFile(managedLlamaPresetHashFile(), "utf8").catch(() => "");
+  return started !== (await managedPresetHash());
 }
 
 function findExistingLmStudioGguf(ggufFile: string): string | null {
@@ -655,8 +899,17 @@ function managedLlamaModelsDir(): string {
   return join(localModelsRoot(), "models");
 }
 
+function managedLlamaPresetPath(): string {
+  return join(localModelsRoot(), "lmstudio-presets.ini");
+}
+
 function managedLlamaPidFile(): string {
   return join(localModelsRoot(), "llama-server.pid");
+}
+
+/** Hash of the preset file the running router started with ("" for none). */
+function managedLlamaPresetHashFile(): string {
+  return join(localModelsRoot(), "llama-server.preset-hash");
 }
 
 function findLlamaServerBinary(): string | null {
@@ -688,11 +941,88 @@ function ollamaOrigin(): string {
   return withScheme.replace(/\/+$/u, "");
 }
 
+function ollamaModelsDir(): string {
+  return process.env.OLLAMA_MODELS?.trim() || join(homedir(), ".ollama", "models");
+}
+
+function canStartOllama(): boolean {
+  return (
+    findOnPath("ollama") !== null ||
+    (process.platform === "darwin" && existsSync("/Applications/Ollama.app"))
+  );
+}
+
+function defaultOllamaContextWindow(): number {
+  const configured = Number(process.env.OLLAMA_CONTEXT_LENGTH);
+  return Number.isFinite(configured) && configured >= 2048
+    ? Math.min(configured, 262144)
+    : MANAGED_LLAMACPP_CTX;
+}
+
+function safeReaddir(dir: string) {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).filter((entry) => !entry.name.startsWith("."));
+  } catch {
+    return [];
+  }
+}
+
+/** Reads installed Ollama models from `<models>/manifests` without waking the Ollama daemon. */
+export function listOllamaManifestModels(
+  manifestsDir: string,
+  baseUrl = `${ollamaOrigin()}/v1`,
+  unusable: UnusableLocalRecord = { models: {}, lmStudioFormats: {} },
+): DetectedLocalModel[] {
+  if (!existsSync(manifestsDir)) return [];
+  const contextWindow = defaultOllamaContextWindow();
+  const maxTokens = Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4)));
+  const names: string[] = [];
+  for (const registry of safeReaddir(manifestsDir)) {
+    if (!registry.isDirectory()) continue;
+    for (const namespace of safeReaddir(join(manifestsDir, registry.name))) {
+      if (!namespace.isDirectory()) continue;
+      for (const model of safeReaddir(join(manifestsDir, registry.name, namespace.name))) {
+        if (!model.isDirectory()) continue;
+        for (const tag of safeReaddir(join(manifestsDir, registry.name, namespace.name, model.name))) {
+          if (!tag.isFile()) continue;
+          const name =
+            registry.name === "registry.ollama.ai"
+              ? namespace.name === "library"
+                ? `${model.name}:${tag.name}`
+                : `${namespace.name}/${model.name}:${tag.name}`
+              : `${registry.name}/${namespace.name}/${model.name}:${tag.name}`;
+          if (isEmbeddingModelName(name) || unusable.models[unusableModelKey("ollama", name)]) {
+            continue;
+          }
+          names.push(name);
+          if (names.length >= 24) break;
+        }
+        if (names.length >= 24) break;
+      }
+      if (names.length >= 24) break;
+    }
+    if (names.length >= 24) break;
+  }
+  return names.map((name) => ({
+    id: name,
+    name: resolveLocalModelDisplayName(name),
+    engine: "ollama",
+    baseUrl,
+    apiKey: "ollama",
+    contextWindow,
+    maxTokens,
+    reasoning: REASONING_NAME_RE.test(name),
+    vision: /vl|vision/iu.test(name),
+    tools: true,
+  }));
+}
+
 async function fetchJson<T>(
   url: string,
-  options: { method?: string; body?: unknown; timeoutMs: number },
+  options: { method?: string; body?: unknown; timeoutMs: number; signal?: AbortSignal },
 ): Promise<T | null> {
   try {
+    const timeout = AbortSignal.timeout(options.timeoutMs);
     const response = await fetch(url, {
       method: options.method ?? "GET",
       ...(options.body !== undefined
@@ -701,12 +1031,69 @@ async function fetchJson<T>(
             body: JSON.stringify(options.body),
           }
         : {}),
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     });
     if (!response.ok) return null;
     return (await response.json()) as T;
   } catch {
     return null;
+  }
+}
+
+function ollamaTrainedCtx(modelInfo: Record<string, unknown> | undefined): number | undefined {
+  for (const [k, v] of Object.entries(modelInfo ?? {})) {
+    if (k.endsWith(".context_length") && typeof v === "number" && v >= 2048) return v;
+  }
+  return undefined;
+}
+
+const GO_ESCAPES: Readonly<Record<string, string>> = {
+  a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+};
+
+/** Decodes a Go-quoted string body, the format of Ollama's /api/show parameters. */
+function unquoteGo(value: string): string {
+  return value.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/gu, (_, e: string) =>
+    e.length > 1 ? String.fromCodePoint(Number.parseInt(e.slice(1), 16)) : (GO_ESCAPES[e] ?? e),
+  );
+}
+
+/**
+ * An Ollama we did not start (e.g. Ollama.app) loads models at its own default, often 4096
+ * tokens, too small for an agent prompt. Bakes the context size into the model as num_ctx,
+ * capped at its trained size. Resends its stop tokens: Ollama replaces them for Gemma 4.
+ */
+async function ensureOllamaContext(
+  modelId: string,
+  contextWindow: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const origin = ollamaOrigin();
+  const shown = await fetchJson<{ parameters?: string; model_info?: Record<string, unknown> }>(
+    `${origin}/api/show`,
+    { method: "POST", body: { model: modelId }, timeoutMs: 10_000, ...(signal ? { signal } : {}) },
+  );
+  signal?.throwIfAborted();
+  if (!shown) throw new LocalModelLoadError("Ollama is not reachable.", false);
+  const params = shown.parameters ?? "";
+  const numCtx = Math.min(contextWindow, ollamaTrainedCtx(shown.model_info) ?? contextWindow);
+  if (Number(/^num_ctx\s+(\d+)/mu.exec(params)?.[1]) >= numCtx) return;
+  const stop = [...params.matchAll(/^stop\s+"(.*)"$/gmu)].map((m) => unquoteGo(m[1] ?? ""));
+  const created = await fetchJson<{ status?: string }>(`${origin}/api/create`, {
+    method: "POST",
+    body: {
+      model: modelId,
+      from: modelId,
+      parameters: { num_ctx: numCtx, ...(stop.length > 0 ? { stop } : {}) },
+      stream: false,
+    },
+    timeoutMs: 120_000,
+    ...(signal ? { signal } : {}),
+  });
+  signal?.throwIfAborted();
+  if (created?.status !== "success") {
+    await markLocalModelUnusable("ollama", modelId);
+    throw new LocalModelLoadError(`Ollama could not set the context size of ${modelId}.`, true);
   }
 }
 
@@ -725,7 +1112,10 @@ async function probeOllama(
     { timeoutMs },
   );
   if (!tags || !Array.isArray(tags.models)) {
-    return { running: false, baseUrl, models: [] };
+    const models = canStartOllama()
+      ? listOllamaManifestModels(join(ollamaModelsDir(), "manifests"), baseUrl, unusable)
+      : [];
+    return { running: false, baseUrl, models };
   }
   const names = tags.models
     .map((m) => (typeof m.name === "string" ? m.name : typeof m.model === "string" ? m.model : ""))
@@ -748,17 +1138,14 @@ async function probeOllama(
       liveCtxByName.set(key, m.context_length);
     }
   }
-  const configuredOllamaCtx = Number(process.env.OLLAMA_CONTEXT_LENGTH);
-  const defaultOllamaCap =
-    Number.isFinite(configuredOllamaCtx) && configuredOllamaCtx >= 2048
-      ? Math.min(configuredOllamaCtx, 262144)
-      : MANAGED_LLAMACPP_CTX;
+  const defaultOllamaCap = defaultOllamaContextWindow();
 
   const inspected = await Promise.all(
     names.map(async (name): Promise<DetectedLocalModel | null> => {
       const info = await fetchJson<{
         capabilities?: string[];
         model_info?: Record<string, unknown>;
+        parameters?: string;
       }>(`${origin}/api/show`, {
         method: "POST",
         body: { name },
@@ -768,16 +1155,14 @@ async function probeOllama(
         ? info.capabilities.map((c) => c.toLowerCase())
         : [];
       if (caps.includes("embedding") && !caps.includes("completion")) return null;
-      let trainedCtx = defaultOllamaCap;
-      if (info?.model_info && typeof info.model_info === "object") {
-        for (const [k, v] of Object.entries(info.model_info)) {
-          if (k.endsWith(".context_length") && typeof v === "number" && v >= 2048) {
-            trainedCtx = v;
-            break;
-          }
-        }
-      }
-      const contextWindow = liveCtxByName.get(name) ?? Math.min(trainedCtx, defaultOllamaCap);
+      const trainedCtx = ollamaTrainedCtx(info?.model_info);
+      // A model's own num_ctx wins: Ollama reloads the model with it on the next request,
+      // capped at the trained size.
+      const numCtx = Number(/^num_ctx\s+(\d+)/mu.exec(info?.parameters ?? "")?.[1]);
+      const contextWindow =
+        numCtx >= 2048
+          ? Math.min(numCtx, trainedCtx ?? numCtx, 262144)
+          : (liveCtxByName.get(name) ?? Math.min(trainedCtx ?? defaultOllamaCap, defaultOllamaCap));
       return {
         id: name,
         name: resolveLocalModelDisplayName(name),
@@ -1016,19 +1401,18 @@ export async function detectLocalInference(options?: {
       : definitiveHasGguf
         ? await syncLmStudioGgufFallbacks(false)
         : false;
-    if (fallbackLinksChanged && llamaManaged.running) {
-      const origin = `http://127.0.0.1:${LLAMACPP_PORT}`;
+    const origin = `http://127.0.0.1:${LLAMACPP_PORT}`;
+    const presetStale = llamaManaged.running && (await isManagedPresetStale());
+    if (fallbackLinksChanged && llamaManaged.running && !presetStale) {
       await fetchJson(`${origin}/v1/models?reload=1`, { timeoutMs: 2_000 });
       llamaManaged = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", Math.max(timeoutMs, 1_000));
-      if (llamaManaged.models.length === 0 && hasManagedGgufFiles() && options?.autoStartManaged) {
-        await stopManagedLlamaServer();
-        for (let i = 0; i < 20 && (await fetchJson(`${origin}/v1/models`, { timeoutMs: 400 })); i++) {
-          await new Promise((r) => setTimeout(r, 150));
-        }
-        if (await ensureManagedLlamaRunning().catch(() => false)) {
-          llamaManaged = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", Math.max(timeoutMs, 1_000));
-        }
-      }
+    }
+    // A reload doesn't read presets, so the router restarts when the preset file changed.
+    const emptyAfterSync =
+      fallbackLinksChanged && llamaManaged.models.length === 0 && options?.autoStartManaged;
+    if (llamaManaged.running && (emptyAfterSync || presetStale)) {
+      await restartManagedLlamaServer();
+      llamaManaged = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", Math.max(timeoutMs, 1_000));
     }
   }
   if (
@@ -1053,7 +1437,7 @@ export async function detectLocalInference(options?: {
     ollama.running ||
     ollamaCli !== null ||
     existsSync("/Applications/Ollama.app") ||
-    existsSync(join(homedir(), ".ollama", "models"));
+    existsSync(ollamaModelsDir());
   const lmStudioHasAnyRuntime =
     lmStudioRuntimes === null || lmStudioRuntimes.gguf || lmStudioRuntimes.mlx;
   const lmStudioInstalled =
@@ -1140,6 +1524,7 @@ export async function detectLocalInference(options?: {
 }
 
 function hasManagedGgufFiles(): boolean {
+  if (existsSync(managedLlamaPresetPath())) return true;
   const dir = managedLlamaModelsDir();
   if (!existsSync(dir)) return false;
   try {
@@ -1210,20 +1595,85 @@ export async function fetchStarterLocalModels(
   }));
 }
 
-async function waitForUrlOk(url: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (signal?.aborted) return false;
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(800) });
-      if (res.ok) return true;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 350));
+async function waitForUrlOk(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  child?: ChildProcess,
+): Promise<boolean> {
+  let childExited = child ? child.exitCode !== null || child.signalCode !== null : false;
+  const onExit = () => {
+    childExited = true;
+  };
+  child?.once("exit", onExit);
+  child?.once("error", onExit);
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted || childExited) return false;
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(800) });
+        if (res.ok) return true;
+      } catch {}
+      if (signal?.aborted || childExited) return false;
+      await new Promise<void>((resolveWait) => {
+        const timer = setTimeout(done, 350);
+        function done() {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          child?.off("exit", done);
+          child?.off("error", done);
+          resolveWait();
+        }
+        signal?.addEventListener("abort", done, { once: true });
+        child?.once("exit", done);
+        child?.once("error", done);
+      });
+    }
+    return false;
+  } finally {
+    child?.off("exit", onExit);
+    child?.off("error", onExit);
   }
-  return false;
 }
 
-export async function startLocalEngine(
+const ENGINE_DISPLAY_NAMES: Record<DownloadableLocalEngineId, string> = {
+  ollama: "Ollama",
+  lmstudio: "LM Studio",
+  llamacpp: "llama.cpp",
+};
+
+const engineStartInFlight = new Map<DownloadableLocalEngineId, Promise<boolean>>();
+
+/** Maps a Pi or Hermes model id (`ollama/...`, `custom:ollama:...`, etc.) to its local engine, or null. */
+export function localEngineForModel(
+  model: string | null | undefined,
+): DownloadableLocalEngineId | null {
+  const raw = model
+    ?.trim()
+    .match(/^(?:custom:)?(ollama|lmstudio|lm-studio|llamacpp|llama\.cpp)(?:[:/]|$)/iu)?.[1]
+    ?.toLowerCase();
+  if (raw === "ollama") return "ollama";
+  if (raw === "lmstudio" || raw === "lm-studio") return "lmstudio";
+  if (raw === "llamacpp" || raw === "llama.cpp") return "llamacpp";
+  return null;
+}
+
+/** Lazily starts the local inference engine needed for a model id; no-op for cloud/API models. */
+export async function ensureLocalEngineForModel(
+  model: string | null | undefined,
+  signal?: AbortSignal,
+): Promise<DownloadableLocalEngineId | null> {
+  const engine = localEngineForModel(model);
+  if (!engine) return null;
+  const started = await startLocalEngine(engine, signal);
+  if (!started) {
+    throw new Error(`Could not start ${ENGINE_DISPLAY_NAMES[engine]}.`);
+  }
+  return engine;
+}
+
+async function startLocalEngineUncached(
   engine: DownloadableLocalEngineId,
   signal?: AbortSignal,
 ): Promise<boolean> {
@@ -1251,14 +1701,31 @@ export async function startLocalEngine(
     return waitForUrlOk(`${origin}/api/tags`, 10_000, signal);
   }
   if (engine === "lmstudio") {
-    await clearLmStudioUnusable();
     if (await waitForUrlOk("http://127.0.0.1:1234/v1/models", 500, signal)) return true;
+    await clearLmStudioUnusable();
     const lms = findLmsBinary();
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
     await execFileAsync(lms, ["server", "start"], { timeout: 15_000, windowsHide: true });
     return waitForUrlOk("http://127.0.0.1:1234/v1/models", 8_000, signal);
   }
+  if (await waitForUrlOk(`http://127.0.0.1:${LLAMACPP_PORT}/v1/models`, 500, signal)) return true;
+  if (await waitForUrlOk("http://127.0.0.1:8080/v1/models", 300, signal)) return true;
   return startManagedLlamaServer(signal);
+}
+
+export async function startLocalEngine(
+  engine: DownloadableLocalEngineId,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal) return startLocalEngineUncached(engine, signal);
+  let pending = engineStartInFlight.get(engine);
+  if (!pending) {
+    pending = startLocalEngineUncached(engine).finally(() => {
+      engineStartInFlight.delete(engine);
+    });
+    engineStartInFlight.set(engine, pending);
+  }
+  return pending;
 }
 
 let managedLlamaStartInFlight: Promise<boolean> | null = null;
@@ -1275,20 +1742,74 @@ export function ensureManagedLlamaRunning(signal?: AbortSignal): Promise<boolean
   return managedLlamaStartInFlight;
 }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (isPidAlive(pid)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return true;
+}
+
+let managedLlamaRestartInFlight: Promise<boolean> | null = null;
+
+/** Stops our router and starts it again. Overlapping callers share one restart. */
+function restartManagedLlamaServer(): Promise<boolean> {
+  managedLlamaRestartInFlight ??= (async () => {
+    await stopManagedLlamaServer();
+    const modelsUrl = `http://127.0.0.1:${LLAMACPP_PORT}/v1/models`;
+    let stillUp = false;
+    for (let i = 0; i < 20; i++) {
+      stillUp = (await fetchJson(modelsUrl, { timeoutMs: 400 })) !== null;
+      if (!stillUp) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (stillUp) return false;
+    return ensureManagedLlamaRunning().catch(() => false);
+  })().finally(() => {
+    managedLlamaRestartInFlight = null;
+  });
+  return managedLlamaRestartInFlight;
+}
+
 export async function stopManagedLlamaServer(): Promise<void> {
   const pidPath = managedLlamaPidFile();
   const raw = await readFile(pidPath, "utf8").catch(() => "");
   const pid = Number.parseInt(raw.trim(), 10);
-  await rm(pidPath, { force: true }).catch(() => {});
-  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (!Number.isInteger(pid) || pid <= 1) {
+    await rm(pidPath, { force: true }).catch(() => {});
+    return;
+  }
   try {
     process.kill(pid, "SIGTERM");
-  } catch {}
+  } catch {
+    await rm(pidPath, { force: true }).catch(() => {});
+    return;
+  }
+  if (!(await waitForPidExit(pid, 5_000))) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+    await waitForPidExit(pid, 2_000);
+  }
+  if (!isPidAlive(pid)) {
+    await rm(pidPath, { force: true }).catch(() => {});
+  }
 }
 
 async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
   const modelsUrl = `http://127.0.0.1:${LLAMACPP_PORT}/v1/models`;
   if (await waitForUrlOk(modelsUrl, 500, signal)) return true;
+  if (signal?.aborted) return false;
   const bin = findLlamaServerBinary();
   if (!bin) throw new Error("llama-server is not installed.");
   const modelsDir = managedLlamaModelsDir();
@@ -1300,13 +1821,26 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
       stdio: "ignore",
       windowsHide: true,
     });
+    child.on("error", () => {});
     child.unref();
     if (child.pid) {
       await writeFile(managedLlamaPidFile(), `${child.pid}\n`).catch(() => {});
     }
     return child;
   };
-  await spawnRouter([
+  const stopChild = async (child: ChildProcess) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+    if (child.pid && !(await waitForPidExit(child.pid, 2_000))) {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      await waitForPidExit(child.pid, 1_000);
+    }
+  };
+  const routerArgs = [
     "--models-dir",
     modelsDir,
     "--host",
@@ -1318,14 +1852,33 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
     "--models-max",
     "1",
     "--jinja",
-  ]);
-  if (await waitForUrlOk(modelsUrl, 10_000, signal)) return true;
+  ];
+  const presetPath = managedLlamaPresetPath();
+  // Recorded even if this binary rejects the preset, so a changed file restarts the router only once.
+  await writeFile(managedLlamaPresetHashFile(), await managedPresetHash()).catch(() => {});
+  if (existsSync(presetPath)) {
+    const child = await spawnRouter([...routerArgs, "--models-preset", presetPath]);
+    if (await waitForUrlOk(modelsUrl, 10_000, signal, child)) return true;
+    // An older llama-server without --models-preset: run without the preset models.
+    await stopChild(child);
+    if (signal?.aborted) {
+      await rm(managedLlamaPidFile(), { force: true }).catch(() => {});
+      return false;
+    }
+  }
+  const routerChild = await spawnRouter(routerArgs);
+  if (await waitForUrlOk(modelsUrl, 10_000, signal, routerChild)) return true;
+  await stopChild(routerChild);
+  if (signal?.aborted) {
+    await rm(managedLlamaPidFile(), { force: true }).catch(() => {});
+    return false;
+  }
   // Fallback for older user-installed llama-server binaries without router mode.
   const ggufs = (await readdir(modelsDir).catch(() => [])).filter((f) =>
     f.toLowerCase().endsWith(".gguf"),
   );
   if (ggufs[0]) {
-    await spawnRouter([
+    const singleChild = await spawnRouter([
       "-m",
       join(modelsDir, ggufs[0]),
       "--host",
@@ -1336,8 +1889,10 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
       String(MANAGED_LLAMACPP_CTX),
       "--jinja",
     ]);
-    return waitForUrlOk(modelsUrl, 10_000, signal);
+    if (await waitForUrlOk(modelsUrl, 10_000, signal, singleChild)) return true;
+    await stopChild(singleChild);
   }
+  await rm(managedLlamaPidFile(), { force: true }).catch(() => {});
   return false;
 }
 
@@ -1676,6 +2231,9 @@ export async function verifyLocalModelLoadable(
       );
     }
   }
+  if (engine === "ollama" && options.starter) {
+    await ensureOllamaContext(modelId, options.starter.contextWindow, options.signal);
+  }
 }
 
 /** Downloads with the chosen engine; if Ollama or LM Studio fails, retries once on the built-in llama.cpp. */
@@ -1753,6 +2311,7 @@ async function downloadWithEngine(
         });
       }
     }
+    await ensureOllamaContext(model.ollamaTag, model.contextWindow, options.signal);
     report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
     return { engine: "ollama", modelId: model.ollamaTag };
   }
@@ -1761,7 +2320,8 @@ async function downloadWithEngine(
     const lms = findLmsBinary();
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
     report({ stage: "starting_engine", percent: null, detail: "Starting LM Studio…" });
-    await startLocalEngine("lmstudio", options.signal);
+    const started = await startLocalEngine("lmstudio", options.signal);
+    if (!started) throw new Error("Could not start LM Studio.");
     const runtimes = await probeLmStudioRuntimes(lms);
     if (runtimes && !runtimes.gguf) {
       throw new LocalModelLoadError("LM Studio has no GGUF runtime installed.", true);

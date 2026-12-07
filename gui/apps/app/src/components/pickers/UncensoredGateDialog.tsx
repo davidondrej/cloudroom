@@ -146,7 +146,7 @@ export function UncensoredGateDialog({
                   onCheckedChange={(v) => setLawful(v === true)}
                 />
                 <span>
-                  Lawful use only (
+                  Lawful use only: defensive security, like pen testing and hardening my own code (
                   <a
                     href="https://www.cloudroom.dev/terms"
                     target="_blank"

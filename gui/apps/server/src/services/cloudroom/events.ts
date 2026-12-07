@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
@@ -199,6 +199,7 @@ export function retractStillQueuedPrompts(db: DbConnection, threadId: string, re
       tx.delete(threadSearchSegments).where(and(eq(threadSearchSegments.threadId, threadId), eq(threadSearchSegments.sourceKey, `event:${row.sequence}`))).run();
     }
     tx.delete(threadConversationOutlines).where(eq(threadConversationOutlines.threadId, threadId)).run();
+    refreshThreadEventCacheInTransaction(tx, threadId);
   });
   return true;
 }

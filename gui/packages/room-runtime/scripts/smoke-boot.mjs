@@ -261,11 +261,15 @@ try {
     `room-runtime boot smoke: ${pluginCount} plugins listed, expected builtins running\n`,
   );
 
-  const hosts = JSON.parse(await runCli(["machine", "list", "--json"], cliEnv));
-  if (hosts.length !== 1 || hosts[0].status !== "connected") {
-    throw new Error(
-      `Expected one connected machine, got ${JSON.stringify(hosts)}`,
-    );
+  // The host daemon can still be connecting after the plugins are up.
+  const hostDeadline = Date.now() + HEALTH_TIMEOUT_MS;
+  for (;;) {
+    const hosts = JSON.parse(await runCli(["machine", "list", "--json"], cliEnv));
+    if (hosts.length === 1 && hosts[0].status === "connected") break;
+    if (Date.now() > hostDeadline) {
+      throw new Error(`Expected one connected machine, got ${JSON.stringify(hosts)}`);
+    }
+    await delay(POLL_INTERVAL_MS);
   }
   process.stdout.write("room-runtime boot smoke: host daemon connected\n");
 

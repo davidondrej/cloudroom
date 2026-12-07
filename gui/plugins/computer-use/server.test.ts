@@ -995,7 +995,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.73.0",
+    version: "0.73.1",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1204,7 +1204,7 @@ it("pruneOldVersions removes sibling driver versions and keeps the active one an
   }
 });
 
-// #2745: ordinary Mac launch_app must confirm user-home prelaunch instead of falling back to the driver's private HOME.
+// #2745: ordinary Mac launch_app must confirm user-home prelaunch instead of an unconfirmed driver launch.
 it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass flags", async () => {
   const root = await mkdtemp(join(tmpdir(), "cua-prelaunch-"));
   const driverDir = join(root, "cua-driver", DRIVER.version);
@@ -1270,7 +1270,7 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
     );
   };
   try {
-    // Already-running and freshly prelaunched apps use the user's HOME, then hand off to the driver's private HOME.
+    // Already-running and freshly prelaunched apps use the user's HOME, then hand off to the driver process (private HOME).
     for (const status of ["running", "launched"]) {
       launcherReply = async () => status;
       const res = await launch({ bundle_id: "com.apple.TextEdit" });
@@ -1297,7 +1297,8 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
       expect(JSON.parse(res.stdout).error, label).toBe("launch_failed");
       expect(driverHomes, label).toEqual([]);
     }
-    // Explicit inspector, new-instance, and extra-argument launches bypass prelaunch and keep the driver's private HOME.
+    // Explicit inspector, new-instance, and extra-argument launches bypass prelaunch. This checks the driver process's
+    // private HOME; the app's own environment (user's HOME since Cua 0.73.1) needs a real Mac to test.
     launcherReply = async () => {
       throw new Error("bypass should not call osascript");
     };

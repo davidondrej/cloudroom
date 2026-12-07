@@ -260,14 +260,33 @@ describe("acpProviderDeclaration", () => {
     expect(byId.get("acp-kimi")?.experimental_bridgeOptions).toMatchObject({
       acpDialect: "kimi",
     });
+    const hermesCommit = "a428f5344f777ccafe389c79d5b09384abef1437";
+    const hermesScripts = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${hermesCommit}/scripts`;
     expect(
       byId.get("acp-hermes-agent")?.experimental_bridgeOptions,
     ).toMatchObject({
+      // Pinned and hash-checked, with the same commit passed on (#3823).
       acpInstaller: {
-        scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
-        powershellUrl: "https://hermes-agent.nousresearch.com/install.ps1",
-        args: ["--non-interactive", "--skip-browser", "--skip-computer-use"],
-        powershellArgs: ["-NonInteractive", "-SkipBrowser", "-SkipComputerUse"],
+        scriptUrl: `${hermesScripts}/install.sh`,
+        scriptSha256:
+          "c73dad4dcf7c9ecadb98578e28cc763d23d7be3fa1b513545319038795493214",
+        powershellUrl: `${hermesScripts}/install.ps1`,
+        powershellSha256:
+          "9bd2c1402427414a2ac9a3c3f33c66d78073ba81bb2d15634c13a52e9615d2d7",
+        args: [
+          "--non-interactive",
+          "--skip-browser",
+          "--skip-computer-use",
+          "--commit",
+          hermesCommit,
+        ],
+        powershellArgs: [
+          "-NonInteractive",
+          "-SkipBrowser",
+          "-SkipComputerUse",
+          "-Commit",
+          hermesCommit,
+        ],
       },
     });
     expect(

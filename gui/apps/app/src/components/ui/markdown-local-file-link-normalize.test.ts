@@ -167,6 +167,25 @@ describe("normalizeLocalFileMarkdownLinks", () => {
     );
   });
 
+  it("does not reinterpret link-like text inside normalized local destinations", () => {
+    const cases = [
+      [String.raw`[path](C:\dir\](/ .))`, String.raw`[path](<C:/dir/](/ .)>)`],
+      [
+        String.raw`[path]( C:\dir\](/ .))`,
+        String.raw`[path]( <C:/dir/](/ .)>)`,
+      ],
+      ["[path](/](/ .))", "[path](</](/ .)>)"],
+      ["[path]( \t/](/ .))", "[path]( \t</](/ .)>)"],
+      ["[path](file:///](/ .))", "[path](<file:///](/ .)>)"],
+      ["[path]( file:///](/ .))", "[path]( <file:///](/ .)>)"],
+    ];
+
+    for (const [content, normalized] of cases) {
+      expect(normalizeLocalFileMarkdownLinks(content)).toBe(normalized);
+      expect(normalizeLocalFileMarkdownLinks(normalized)).toBe(normalized);
+    }
+  });
+
   it("leaves a drive-like scheme that is not a file path alone", () => {
     const content = "[x](C:not-a-path) and [mail](mailto:me@example.com)";
     expect(normalizeLocalFileMarkdownLinks(content)).toBe(content);

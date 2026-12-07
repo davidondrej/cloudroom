@@ -7,6 +7,12 @@ import { resolveOpenCodeNativeRoots } from "./native-roots/opencode.js";
 
 const PLUGIN_ID = "provider-acp";
 
+// Hermes v0.23.5, the same pin as web/sandbox-image.sh. To bump: take a release
+// at least 48 hours old, then update this commit and both installer SHA-256s
+// (`curl -fsSL <url> | sha256sum`).
+const HERMES_COMMIT = "a428f5344f777ccafe389c79d5b09384abef1437";
+const HERMES_SCRIPTS_URL = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts`;
+
 function declaredIcon(name: string): string {
   return `${PLUGIN_ID}/${name}`;
 }
@@ -279,12 +285,31 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     signInCommand: "hermes model",
     installUrl: "https://hermes-agent.nousresearch.com",
     installer: {
-      scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
-      powershellUrl: "https://hermes-agent.nousresearch.com/install.ps1",
-      args: ["--non-interactive", "--skip-browser", "--skip-computer-use"],
-      powershellArgs: ["-NonInteractive", "-SkipBrowser", "-SkipComputerUse"],
+      scriptUrl: `${HERMES_SCRIPTS_URL}/install.sh`,
+      scriptSha256:
+        "c73dad4dcf7c9ecadb98578e28cc763d23d7be3fa1b513545319038795493214",
+      powershellUrl: `${HERMES_SCRIPTS_URL}/install.ps1`,
+      powershellSha256:
+        "9bd2c1402427414a2ac9a3c3f33c66d78073ba81bb2d15634c13a52e9615d2d7",
+      args: [
+        "--non-interactive",
+        "--skip-browser",
+        "--skip-computer-use",
+        "--commit",
+        HERMES_COMMIT,
+      ],
+      powershellArgs: [
+        "-NonInteractive",
+        "-SkipBrowser",
+        "-SkipComputerUse",
+        "-Commit",
+        HERMES_COMMIT,
+      ],
     },
     dialect: "hermes",
+    // Hermes names its speed option `service_tier` (normal/fast), not the `fast` true/false the
+    // bridge sets, and offers it only on a few cloud models, so the toggle was a no-op.
+    supportsServiceTier: false,
     fork: "tip",
     reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     launch: {

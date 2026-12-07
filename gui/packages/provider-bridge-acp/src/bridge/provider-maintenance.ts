@@ -163,12 +163,20 @@ const installerUrlSchema = z
   .string()
   .regex(/^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._~/-]*)?$/u);
 
-const installerArgSchema = z.string().regex(/^--?[A-Za-z0-9][A-Za-z0-9-]*$/u);
+/** A flag, or a pinned 40-hex commit as the value of the flag before it (#3823). */
+const installerArgSchema = z
+  .string()
+  .regex(/^(?:--?[A-Za-z0-9][A-Za-z0-9-]*|[0-9a-f]{40})$/u);
+
+/** The script's SHA-256: other bytes never run (#3823). */
+const installerSha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
 
 const acpScriptInstallerSchema = z.object({
   scriptUrl: installerUrlSchema,
+  scriptSha256: installerSha256Schema.optional(),
   /** Windows runs this PowerShell installer instead (#1696). */
   powershellUrl: installerUrlSchema.optional(),
+  powershellSha256: installerSha256Schema.optional(),
   args: z.array(installerArgSchema).max(8).default([]),
   /** Script-level flags for the Windows PowerShell installer (#2715). */
   powershellArgs: z.array(installerArgSchema).max(8).optional(),
@@ -194,12 +202,30 @@ export function acpInstallerCommand(
     return npmGlobalInstallCommand(installer.npmPackage);
   }
   if (platform === "win32" && installer.powershellUrl !== undefined) {
-    const powershellArgs = installer.powershellArgs ?? [];
-    if (powershellArgs.length > 0) {
-      const displayCommand = [
-        `& ([scriptblock]::Create((irm ${installer.powershellUrl})))`,
-        ...powershellArgs,
-      ].join(" ");
+    // Quote commit values: PowerShell reads a bare 1e5 or 12d as a number.
+    const powershellArgs = (installer.powershellArgs ?? []).map((arg) =>
+      arg.startsWith("-") ? arg : `'${arg}'`,
+    );
+    const url = installer.powershellUrl;
+    const sha256 = installer.powershellSha256;
+    if (powershellArgs.length > 0 || sha256 !== undefined) {
+      const run = (source: string) =>
+        [`& ([scriptblock]::Create(${source}))`, ...powershellArgs].join(" ");
+      // A pinned script is downloaded into memory, hashed, and those same
+      // bytes run (#3823): no file to outlive a killed install. TLS 1.2 is
+      // off by default in older Windows PowerShell.
+      const displayCommand =
+        sha256 === undefined
+          ? run(`(irm ${url})`)
+          : [
+              "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;",
+              `$b = (New-Object Net.WebClient).DownloadData('${url}');`,
+              "$sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower();",
+              `if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" };`,
+              run(
+                "[Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF)",
+              ),
+            ].join(" ");
       // Fail on download errors (a null irm result otherwise creates an empty
       // scriptblock and exits 0) and propagate $LASTEXITCODE, which scriptblock-run
       // installers like Hermes set on failure instead of calling exit (#2715).
@@ -229,6 +255,13 @@ export function acpInstallerCommand(
     'tmp=$(mktemp "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
     "trap 'rm -f \"$tmp\"' EXIT",
     `curl -fsSL ${installer.scriptUrl} -o "$tmp"`,
+    ...(installer.scriptSha256 === undefined
+      ? []
+      : [
+          // A pinned script whose bytes changed never runs (#3823).
+          'sha=$( (sha256sum "$tmp" || shasum -a 256 "$tmp") 2>/dev/null | cut -c1-64)',
+          `{ [ "$sha" = ${installer.scriptSha256} ] || { echo "Refusing to run ${installer.scriptUrl}: its SHA-256 $sha is not the pinned ${installer.scriptSha256}" >&2; exit 1; }; }`,
+        ]),
     ['bash "$tmp"', ...installer.args, "</dev/null"].join(" "),
   ].join(" && ");
   return { command: "sh", args: ["-c", script], displayCommand: script };

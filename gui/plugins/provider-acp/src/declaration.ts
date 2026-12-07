@@ -101,9 +101,15 @@ export function acpProviderDeclaration(
                 ? { npmPackage: agent.installer.npmPackage }
                 : {
                     scriptUrl: agent.installer.scriptUrl,
+                    ...(agent.installer.scriptSha256 === undefined
+                      ? {}
+                      : { scriptSha256: agent.installer.scriptSha256 }),
                     ...(agent.installer.powershellUrl === undefined
                       ? {}
                       : { powershellUrl: agent.installer.powershellUrl }),
+                    ...(agent.installer.powershellSha256 === undefined
+                      ? {}
+                      : { powershellSha256: agent.installer.powershellSha256 }),
                     args: [...(agent.installer.args ?? [])],
                     ...(agent.installer.powershellArgs === undefined
                       ? {}

@@ -168,7 +168,7 @@ Listing:
     --pinned                               Show only pinned threads
     --sort <updated|created>               Newest first by last update (default) or creation
     --limit <count>                        Maximum threads to print
-    --all                                  Print every thread in the table, not just 50
+    --all                                  Print every thread, not just 50 (1000 for --json)
     --fields <keys>                        Print only these comma-separated JSON keys, one thread per line
     --environment <id>                     Filter by environment
     --parent-thread <id>                   Filter by parent thread
@@ -186,10 +186,11 @@ Listing:
   shows the project name; the personal project shows "-".
   An archived thread is never open, whatever its status says.
 
-  The table shows the first 50 threads and says when more exist. Filter
-  first, then read the table. --json prints every match as full records,
-  about 1.5 KB per thread: pipe it to a script, don't read it. To read JSON,
-  pick keys: `room-cli thread list --status active --fields id,title,status`.
+  The table shows the first 50 threads and --json shows the first 1000; both
+  say when more exist (pass --limit or --all to change). Filter first, then
+  read the table. --json prints full records, about 1.5 KB per thread: pipe it
+  to a script, don't read it. To read JSON, pick keys:
+  `room-cli thread list --status active --fields id,title,status`.
 
   room-cli thread search <query> [--limit <1-50>]
                                              Search threads and messages

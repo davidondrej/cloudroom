@@ -110,6 +110,19 @@ describe("Cloud thread deletion hardening", () => {
     });
   });
 
+  it("starts over from a damaged thread sync file instead of rejecting (#3734)", async () => {
+    await withTestHarness(async (harness) => {
+      const stateFile = join(harness.deps.config.dataDir, "cloudroom-thread-sync.json");
+      await writeFile(stateFile, `${"\0".repeat(8)}"title":"MARKER_3734"`);
+      const warn = vi.fn();
+      const sync = new CloudSync({ ...harness.deps, logger: { warn } as never }, { sandboxes: { account: async () => ({ userId: "user_a" }) } } as unknown as SyncHost);
+      await sync.deletedHere("thr_after_crash");
+      expect(warn).toHaveBeenCalledWith({ error: "SyntaxError" }, "Cloud thread list state unreadable: starting over");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("MARKER_3734");
+      expect(JSON.parse(await readFile(stateFile, "utf8"))).toMatchObject({ account: "user_a", deleted: ["thr_after_crash"] });
+    });
+  });
+
   it("rejects non-JSON/HTML 200 replies on sandbox remove and accepts matching deleted JSON", async () => {
     let mode: "html" | "deleted" = "html";
     const server = createServer(async (req, res) => {

@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -454,6 +456,67 @@ exit 1
       ),
     });
     expect(acpInstallerCommand(installer, "linux").command).toBe("sh");
+  });
+
+  const pinnedCommit = "1234567e89abcdef0123456789abcdef01234567";
+
+  it.runIf(process.platform !== "win32")(
+    "runs a pinned install script only when its SHA-256 matches (#3823)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-pinned-"));
+      try {
+        // The fake curl "downloads" a script that records how it was run.
+        const script = `echo "$@" > '${dir}/ran'\n`;
+        await writeFile(
+          path.join(dir, "curl"),
+          `#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\ncat > "$2" <<'EOF'\n${script}EOF\n`,
+          { mode: 0o755 },
+        );
+        const run = (scriptSha256: string) => {
+          const { command, args } = acpInstallerCommand(
+            acpInstallerSchema.parse({
+              scriptUrl: "https://example.test/install.sh",
+              scriptSha256,
+              args: ["--commit", pinnedCommit],
+            }),
+            "linux",
+          );
+          return spawnSync(command, args, {
+            encoding: "utf8",
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+          });
+        };
+        const tampered = run("0".repeat(64));
+        expect(tampered.status).toBe(1);
+        expect(tampered.stderr).toContain("Refusing to run");
+        expect(existsSync(path.join(dir, "ran"))).toBe(false);
+        expect(
+          run(createHash("sha256").update(script).digest("hex")).status,
+        ).toBe(0);
+        expect(await readFile(path.join(dir, "ran"), "utf8")).toBe(
+          `--commit ${pinnedCommit}\n`,
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("hashes a pinned PowerShell installer in memory and runs those bytes, with a quoted commit (#3823)", () => {
+    const sha256 = "a".repeat(64);
+    const url = "https://example.test/install.ps1";
+    const { args } = acpInstallerCommand(
+      acpInstallerSchema.parse({
+        scriptUrl: "https://example.test/install.sh",
+        powershellUrl: url,
+        powershellSha256: sha256,
+        powershellArgs: ["-NonInteractive", "-Commit", pinnedCommit],
+      }),
+      "win32",
+    );
+    expect(args.at(-1)).toBe(
+      `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $b = (New-Object Net.WebClient).DownloadData('${url}'); $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower(); if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))) -NonInteractive -Commit '${pinnedCommit}'; if ($LASTEXITCODE) { exit $LASTEXITCODE }`,
+    );
   });
 
   it("runs Cursor's PowerShell installer on Windows, not the Unix script (#1897)", () => {

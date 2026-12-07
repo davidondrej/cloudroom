@@ -245,7 +245,7 @@ describe("room-cli thread list command output", () => {
     expect(output).toMatch(/thr_unknownproj\s+x+…\s+proj_missing\s+idle/);
   });
 
-  it("room-cli thread list --json does not fetch projects", async () => {
+  it("room-cli thread list --json caps output by default, skips projects, and supports --all", async () => {
     const list = vi.fn(async () => []);
     const projects = vi.fn(async () => []);
     stubServerApi({ "v1.threads.$get": list, "v1.projects.$get": projects });
@@ -253,6 +253,68 @@ describe("room-cli thread list command output", () => {
     await runCommand(["thread", "list", "--json"], register);
 
     expect(projects).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledWith({
+      query: { archived: "false", sort: "updated", limit: "1001" },
+    });
+
+    list.mockClear();
+    await runCommand(["thread", "list", "--json", "--all"], register);
+
+    expect(list).toHaveBeenCalledWith({
+      query: { archived: "false", sort: "created", limit: "500", offset: "0" },
+    });
+  });
+
+  it("room-cli thread list --all pages by creation time and misses no thread that changes meanwhile (#3674)", async () => {
+    const thread = (n: number) =>
+      fixtures.makeThread({
+        id: `thr_${String(n).padStart(4, "0")}`,
+        projectId: "proj-1",
+        providerId: "codex",
+        createdAt: n,
+        updatedAt: (n * 7) % 1_100,
+      });
+    let live = Array.from({ length: 1_100 }, (_, n) => thread(n));
+    const offsets: string[] = [];
+    const list = vi.fn(async ({ query }: { query: Record<string, string> }) => {
+      offsets.push(query.offset ?? "");
+      const start = Number(query.offset);
+      const page = [...live]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(start, start + Number(query.limit));
+      if (offsets.length === 1) {
+        // After the first page, 60 threads on it leave the list, an unseen one updates, and a new one starts.
+        live = live.filter((t) => t.createdAt < 1_040);
+        live[5] = { ...thread(5), updatedAt: 10_000 };
+        live.push(thread(2_000));
+      }
+      return page;
+    });
+    stubServerApi({ "v1.threads.$get": list });
+
+    await runCommand(["thread", "list", "--all", "--fields", "id"], register);
+
+    // The pages shifted by 60: it steps back to the start instead of skipping 10 threads.
+    expect(offsets).toEqual(["0", "450", "0", "450", "900"]);
+    expect(list).toHaveBeenCalledWith({
+      query: { archived: "false", sort: "created", limit: "500", offset: "0" },
+    });
+    const ids = (
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0] ?? "") as {
+        id: string;
+      }[]
+    ).map((row) => row.id);
+    const expected = [
+      { ...thread(5), updatedAt: 10_000 },
+      thread(2_000),
+      ...Array.from({ length: 1_100 }, (_, n) => thread(n)).filter(
+        (t) => t.id !== "thr_0005",
+      ),
+    ]
+      .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? 1 : -1))
+      .map((t) => t.id);
+    expect(ids).toEqual(expected);
+    expect(ids[0]).toBe("thr_0005");
   });
 
   it("room-cli thread list ignores ROOM_PROJECT_ID when --project is omitted", async () => {

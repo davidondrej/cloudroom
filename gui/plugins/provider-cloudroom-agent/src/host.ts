@@ -85,6 +85,9 @@ function describe(dir: string, { baseUrl, model }: Omit<Grant, "token">): void {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   ...piProviderBridgeDefinition,
   start: (context) => {
+    // On the deny-read list (privateDataPaths), so sandboxed agents can't read the token. The list also makes this folder
+    // before any sandbox that hides it starts; it is made here for when this provider starts first. A new Pi-based
+    // provider adds its id to that list.
     const dir = (home = join(context.dataDir, "pi-home"));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     // Pi and the bridge both read their home from here.

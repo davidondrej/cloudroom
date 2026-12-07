@@ -7,6 +7,7 @@ import {
   rm,
   stat,
   symlink,
+  writeFile,
 } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { homedir, tmpdir, userInfo } from "node:os";
@@ -219,4 +220,55 @@ it("denies config.json, env.json, and Antigravity OAuth token storage (#3722)", 
     join(dataDir, "plugins", "accounts", "antigravity", "acct-1"),
   );
   expect(new Set(scannedPaths).size).toBe(scannedPaths.length);
+});
+
+it("denies the Pi homes that hold Cloudroom Agent's and Uncensored's inference tokens", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const piHome = (plugin: string) =>
+    join(dataDir, "plugins", plugin, "bridge-data", "pi-home");
+  const known = [piHome("provider-cloudroom-agent"), piHome("provider-uncensored")];
+
+  // Made, owner-only, before the list reaches a sandbox: on Linux, a command
+  // already running could read a Pi home made after it started.
+  expect(privateDataPaths(dataDir)).toEqual(expect.arrayContaining(known));
+  for (const dir of known) {
+    const info = await stat(dir);
+    expect(info.isDirectory()).toBe(true);
+    if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o700);
+  }
+  await writeFile(join(piHome("provider-uncensored"), "token"), "unc_token");
+  // Another Pi-based provider's Pi home, once it exists.
+  await mkdir(piHome("provider-next"), { recursive: true });
+  // A bridge without a Pi home adds nothing.
+  await mkdir(join(dataDir, "plugins", "provider-codex", "bridge-data", ".cloudroom-tmp"), {
+    recursive: true,
+  });
+  // The listed snapshots folder already covers one inside it (#2579).
+  await mkdir(piHome("snapshots"), { recursive: true });
+
+  const paths = privateDataPaths(dataDir);
+  expect(paths.filter((path) => path.includes("bridge-data")).sort()).toEqual(
+    [...known, piHome("provider-next")].sort(),
+  );
+  expect(new Set(paths).size).toBe(paths.length);
+});
+
+it("makes each Pi home on its own, and never the data folder", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const piHome = (plugin: string) =>
+    join(dataDir, "plugins", plugin, "bridge-data", "pi-home");
+  // Something in the way of Cloudroom Agent's Pi home.
+  await mkdir(dirname(piHome("provider-cloudroom-agent")), { recursive: true });
+  await writeFile(piHome("provider-cloudroom-agent"), "not a folder");
+
+  expect(privateDataPaths(dataDir)).toEqual(
+    expect.arrayContaining([piHome("provider-cloudroom-agent"), piHome("provider-uncensored")]),
+  );
+  expect((await stat(piHome("provider-uncensored"))).isDirectory()).toBe(true);
+
+  const missing = join(dataDir, "missing");
+  expect(privateDataPaths(missing)).toContain(
+    join(missing, "plugins", "provider-uncensored", "bridge-data", "pi-home"),
+  );
+  await expect(stat(missing)).rejects.toThrow();
 });

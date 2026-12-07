@@ -5,6 +5,7 @@ import {
   buildAgentModelCatalog,
   buildAcpNativeReasoningSupport,
   buildModelCatalogFromConfigOptions,
+  buildModelCatalogFromSessionModels,
   acpNativeReasoningLevelToValue,
   findAcpModelConfigOption,
   findAcpThoughtLevelConfigOption,
@@ -619,5 +620,36 @@ describe("acp primary model split", () => {
     const split = splitPrimaryModels(catalog.models, ["renamed-away"]);
     expect(split.models).toEqual(catalog.models);
     expect(split.selectedOnlyModels).toEqual([]);
+  });
+});
+
+describe("acp session models catalog", () => {
+  // Real Hermes output lists local models as llamacpp:<id> and custom:llamacpp:<id>.
+  // Only custom:llamacpp:<id> reaches the local server, so that one must stay.
+  it("shows a Hermes local model once and keeps the custom: id that reaches the local server", () => {
+    const models = buildModelCatalogFromSessionModels({
+      currentModelId: "llamacpp:Qwen-B",
+      availableModels: [
+        { modelId: "openrouter:qwen-max", name: "OpenRouter · qwen-max", description: "Provider: OpenRouter" },
+        { modelId: "llamacpp:Qwen-A", name: "llamacpp · Qwen-A", description: "Provider: llamacpp" },
+        { modelId: "llamacpp:Qwen-B", name: "llamacpp · Qwen-B", description: "Provider: llamacpp" },
+        { modelId: "custom:llamacpp:Qwen-A", name: "Qwen-A", description: "Provider: llamacpp" },
+        { modelId: "custom:llamacpp:Qwen-B", name: "Qwen-B", description: "Provider: llamacpp" },
+      ],
+    });
+    expect(models.map((model) => model.id)).toEqual([
+      "openrouter:qwen-max",
+      "custom:llamacpp:Qwen-A",
+      "custom:llamacpp:Qwen-B",
+    ]);
+    expect(models.map((model) => model.displayName)).toEqual(["qwen-max (OpenRouter)", "Qwen-A", "Qwen-B"]);
+    expect(models.filter((model) => model.isDefault).map((model) => model.id)).toEqual(["custom:llamacpp:Qwen-B"]);
+  });
+
+  it("keeps a local model listed only once as it is", () => {
+    const models = buildModelCatalogFromSessionModels({
+      availableModels: [{ modelId: "llamacpp:Solo", name: "llamacpp · Solo", description: "Provider: llamacpp" }],
+    });
+    expect(models.map((model) => model.id)).toEqual(["llamacpp:Solo"]);
   });
 });

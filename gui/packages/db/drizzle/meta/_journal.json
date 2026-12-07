@@ -988,6 +988,13 @@
       "when": 1795907608865,
       "tag": "0140_rename_bb_column_and_official_marketplace",
       "breakpoints": true
+    },
+    {
+      "idx": 141,
+      "version": "6",
+      "when": 1796475768364,
+      "tag": "0141_thread_event_cache_columns",
+      "breakpoints": true
     }
   ]
 }

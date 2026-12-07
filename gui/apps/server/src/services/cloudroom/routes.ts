@@ -59,13 +59,13 @@ import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
-import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startDetectedLocalEngine, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
+import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
 import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
@@ -312,10 +312,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const input = z.object({ month: wrappedMonth, image: z.string().min(100).max(2_100_000), ref: z.string().max(256).nullable().optional() }).strict().parse(await context.req.json());
     return context.json({ url: await cloudroom(deps).sandboxes.wrappedShare(input) });
   });
+  // `?fresh=1` reads the website again (at most every 30 s): a strike is saved seconds after the turn that caused it.
   app.get("/api/v1/cloudroom/popups", async (context) => {
-    const state = await popupState(deps);
+    const state = await popupState(deps, context.req.query("fresh") === "1");
     return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
   });
+  // "I understand" on the first-strike banner (docs/scopes/uncensored.md).
+  app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
   app.post("/api/v1/cloudroom/popups", async (context) => {
     const input = z.object({ popup: z.enum(POPUPS), event: z.enum(["shown", "closed"]), detail: z.enum(POPUP_DETAILS).optional() }).strict().parse(await context.req.json());
     return context.json({ ok: await recordPopup(deps, input.popup, input.event, input.detail) });
@@ -923,11 +926,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       z.object({ action: z.literal("download"), modelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp"]).optional() }).strict(),
       z.object({ action: z.literal("cancel"), modelId: z.string().min(1).optional() }).strict(),
       z.object({ action: z.literal("ack"), modelId: z.string().min(1).optional() }).strict(),
-      z.object({ action: z.literal("start"), engine: z.enum(["ollama", "lmstudio", "llamacpp"]) }).strict(),
       z.object({ action: z.literal("use"), modelId: z.string().min(1), detectedModelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp", "vllm", "mlx"]) }).strict(),
     ]).parse(await context.req.json());
     if (body.action === "cancel" || body.action === "ack") return context.json(removeLocalModelDownloads(deps, body.modelId));
-    if (body.action === "start") return context.json(await startDetectedLocalEngine(deps, body.engine));
     if (body.action === "use") return context.json(await useDetectedLocalModel(deps, { modelId: body.modelId, detectedModelId: body.detectedModelId, engine: body.engine }));
     return context.json(await startLocalModelDownload(deps, { modelId: body.modelId, ...(body.engine ? { engine: body.engine } : {}) }), 202);
   });

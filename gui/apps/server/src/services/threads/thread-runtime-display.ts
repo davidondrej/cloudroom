@@ -2,9 +2,9 @@ import {
   getEnvironment,
   getLatestSessionForHost,
   getSessionById,
+  getThread,
   listActiveBackgroundTaskCountsByThreadIds,
   listLatestThreadStateEventRowsByThreadIds,
-  listLatestTurnSenderThreadIds,
   listLatestSessionsForHosts,
   listOpenTurnInputAcceptedRowsByThreadIds,
   listStoredClientTurnRequestRowsByKeys,
@@ -91,9 +91,13 @@ interface ToThreadListEntryResponseFromLatestSessionArgs {
   thread: ThreadWithPendingInteractionState;
 }
 
+type ThreadWithOptionalLastSender = Thread & {
+  lastSenderThreadId?: string | null;
+};
+
 interface BuildThreadStatusChangeMetadataByThreadIdArgs {
   environmentHostId: string;
-  threads: readonly Thread[];
+  threads: readonly ThreadWithOptionalLastSender[];
 }
 
 interface ToThreadStatusChangeMetadataArgs {
@@ -267,7 +271,7 @@ function resolveThreadEnvironmentHostId(
 
 export function buildThreadStatusChangeMetadata(
   deps: ThreadPromptBannerDeps,
-  thread: Thread,
+  thread: ThreadWithOptionalLastSender,
 ): ThreadChangeMetadata {
   return toThreadStatusChangeMetadata({
     activity:
@@ -278,8 +282,9 @@ export function buildThreadStatusChangeMetadata(
       status: thread.status,
     }),
     lastSenderThreadId:
-      listLatestTurnSenderThreadIds(deps.db, [thread.id]).get(thread.id) ??
-      null,
+      thread.lastSenderThreadId !== undefined
+        ? thread.lastSenderThreadId
+        : (getThread(deps.db, thread.id)?.lastSenderThreadId ?? null),
     thread,
   });
 }
@@ -302,16 +307,12 @@ export function buildThreadStatusChangeMetadataByThreadId(
   const latestSession = hostConnected
     ? null
     : getLatestSessionForHost(deps.db, { hostId: args.environmentHostId });
-  const lastSenderByThreadId = listLatestTurnSenderThreadIds(
-    deps.db,
-    args.threads.map((thread) => thread.id),
-  );
   return new Map(
     args.threads.map((thread) => [
       thread.id,
       toThreadStatusChangeMetadata({
         activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
-        lastSenderThreadId: lastSenderByThreadId.get(thread.id) ?? null,
+        lastSenderThreadId: thread.lastSenderThreadId ?? null,
         runtime: resolveThreadRuntimeStateFromLatestSession({
           environmentHostId: args.environmentHostId,
           hostConnected,
@@ -597,10 +598,6 @@ export function toThreadListEntryResponses(
     deps.db,
     args.threads.map((thread) => thread.id),
   );
-  const lastSenderByThreadId = listLatestTurnSenderThreadIds(
-    deps.db,
-    args.threads.map((thread) => thread.id),
-  );
   return args.threads.map((thread) => {
     const response = toThreadListEntryResponseFromLatestSession({
       activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
@@ -615,7 +612,7 @@ export function toThreadListEntryResponses(
       now: args.now,
       thread,
     });
-    const lastSenderThreadId = lastSenderByThreadId.get(thread.id);
+    const lastSenderThreadId = thread.lastSenderThreadId;
     return { ...response, ...transferProgressByThreadId.get(thread.id), ...(lastSenderThreadId ? { lastSenderThreadId } : {}) };
   });
 }

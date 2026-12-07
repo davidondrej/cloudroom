@@ -16,6 +16,8 @@ import {
   validatePluginProviderDeclaration,
   validatePluginMachineProviderDeclaration,
 } from "@cloudroom/plugin-sdk/internal/host-policy";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
@@ -30,7 +32,7 @@ import {
 } from "../../src/services/system/provider-auto-update.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
-import { seedHostSession } from "../helpers/seed.js";
+import { seedHostSession, seedPrimaryHost } from "../helpers/seed.js";
 import { type TestAppHarness, withTestHarness } from "../helpers/test-app.js";
 
 const API = "/api/v1";
@@ -702,5 +704,84 @@ describe("public provider installation routes", () => {
         ]),
       );
     });
+  });
+
+  it("tries a failing background Hermes install on at most three launches (#3823)", async () => {
+    // Each harness is a fresh launch; the marker counts launches that tried.
+    for (const [marker, runs] of [
+      ["2", true],
+      ["3", false],
+    ] as const) {
+      await withTestHarness(async (harness) => {
+        const { host, session } = seedHostSession(harness.deps, {
+          id: "hermes-install-host",
+        });
+        seedPrimaryHost(harness.deps, host.id);
+        const markerPath = join(
+          harness.deps.config.dataDir,
+          "hermes-auto-install-done",
+        );
+        writeFileSync(markerPath, `${marker}\n`);
+        const responder = registerHostRpcResponder(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          handle: (request) =>
+            request.command.type === "provider.installation.status"
+              ? {
+                  ok: true,
+                  result: {
+                    ...installationStatus("acp-hermes-agent"),
+                    installed: false,
+                    installAction: {
+                      kind: "install",
+                      label: "Install",
+                      command: "install.sh",
+                    },
+                  },
+                }
+              : {
+                  ok: true,
+                  result: {
+                    events: [
+                      {
+                        type: "completed",
+                        provider: "acp-hermes-agent",
+                        exitCode: 1,
+                        signal: null,
+                        success: false,
+                      },
+                    ],
+                  },
+                },
+        });
+        // It notifies once when the install starts and once when it ends.
+        let notices = 0;
+        const stop = harness.hub.onChangedMessage((message) => {
+          if (
+            message.entity === "host" &&
+            message.changes.includes("provider-cli-status-changed")
+          )
+            notices++;
+        });
+        // The background install is off under tests unless these are unset.
+        vi.stubEnv("VITEST", "");
+        vi.stubEnv("NODE_ENV", "production");
+        try {
+          await runProviderAutoUpdates(harness.deps);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+        if (runs) await vi.waitFor(() => expect(notices).toBe(2));
+        stop();
+        expect(
+          responder.requests.map((request) => request.command.type),
+        ).toEqual(
+          runs
+            ? ["provider.installation.status", "provider.installation.run"]
+            : [],
+        );
+        expect(readFileSync(markerPath, "utf8")).toBe("3\n");
+      });
+    }
   });
 });

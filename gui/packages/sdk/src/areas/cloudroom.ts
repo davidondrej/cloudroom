@@ -577,8 +577,6 @@ export interface CloudroomArea {
   cancelLocalModelDownload(modelId?: string): Promise<LocalModelDownloadSnapshot[]>;
   /** Forgets one model's finished or failed download, or all of them. Returns the downloads left. */
   ackLocalModelDownload(modelId?: string): Promise<LocalModelDownloadSnapshot[]>;
-  /** Starts an installed local inference engine (Ollama, LM Studio, or llama.cpp). */
-  startLocalEngine(engine: DownloadableLocalEngineId): Promise<LocalModelsSnapshot>;
   /** Verifies a detected starter model can load; falls back to downloading on built-in llama.cpp if not. */
   useLocalModel(input: { modelId: string; detectedModelId: string; engine: LocalEngineId }): Promise<LocalModelUseResult>;
   setAutoDelete(days: AutoDeleteDays): Promise<AutoDeleteSetting>;
@@ -829,7 +827,6 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     downloadLocalModel: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "download", ...input }) })) as Promise<LocalModelDownloadSnapshot[]>,
     cancelLocalModelDownload: (modelId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel", ...(modelId ? { modelId } : {}) }) })) as Promise<LocalModelDownloadSnapshot[]>,
     ackLocalModelDownload: (modelId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "ack", ...(modelId ? { modelId } : {}) }) })) as Promise<LocalModelDownloadSnapshot[]>,
-    startLocalEngine: (engine) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start", engine }) })) as Promise<LocalModelsSnapshot>,
     useLocalModel: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "use", ...input }) })) as Promise<LocalModelUseResult>,
     setAutoDelete: (days) => transport.readJson(request("/auto-delete", { days })) as Promise<AutoDeleteSetting>,
     threadAccess: (signal) => transport.readJson(request("/thread-access", undefined, signal)) as Promise<{ level: ThreadAccessLevel }>,

@@ -47,16 +47,13 @@ import {
   parseEnvironmentValue,
   type ParsedEnvironmentValue,
 } from "./environment-picker-value";
+import { formatHostUpdateStatus } from "@/lib/host-update-status";
+import { formatRelativeTime } from "@/lib/relative-time";
 import { selectHosts } from "@/hooks/queries/host-queries";
 import { providerInputsControlRequired } from "./environment-provider-inputs";
-import {
-  formatHostSecondaryMeta,
-  MACHINE_BADGE_CLASS_NAME,
-  orderLocalHostFirst,
-  searchMachineHosts,
-} from "./MachinePicker";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import { MachineIcon } from "@/components/machines/MachineLabel";
+import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 
 interface SelectedEnvironment {
@@ -66,6 +63,8 @@ interface SelectedEnvironment {
   usePlaceIcon?: boolean;
 }
 
+const MACHINE_BADGE_CLASS_NAME =
+  "shrink-0 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 text-2xs leading-none text-subtle-foreground";
 const MACHINE_CONTEXTUAL_MENU_MIN_OPTIONS = 3;
 const MACHINE_TARGET_CONTENT_CLASS_NAME =
   "grid min-w-0 flex-1 grid-cols-[0.375rem_0.875rem_minmax(0,1fr)] gap-x-2 max-md:pointer-coarse:grid-cols-[0.5rem_1.25rem_minmax(0,1fr)]";
@@ -73,6 +72,46 @@ const COMPACT_SHEET_PADDING_CLASS_NAME =
   "px-3.5 pt-0 pb-[max(1.5rem,env(safe-area-inset-bottom))]";
 const DISABLED_NOTICE_CLASS_NAME =
   "whitespace-normal break-words text-xs text-muted-foreground";
+
+function searchMachineHosts(
+  hosts: readonly Host[],
+  query: string,
+): readonly Host[] {
+  return searchPickerOptions({
+    options: hosts,
+    query,
+    getLabel: (host) => host.name,
+    getAliases: (host) => [host.id],
+  });
+}
+
+function formatHostSecondaryMeta(
+  host: Host,
+  now: number,
+): { label: string; isWarning: boolean } | null {
+  const updateStatus = formatHostUpdateStatus(host);
+  if (updateStatus !== null) {
+    return { label: updateStatus, isWarning: true };
+  }
+  if (host.status !== "connected" && host.lastSeenAt !== null) {
+    return {
+      label: `last seen ${formatRelativeTime({ timestamp: host.lastSeenAt, now })}`,
+      isWarning: false,
+    };
+  }
+  return null;
+}
+
+function orderLocalHostFirst(
+  hosts: readonly Host[],
+  localDaemonHostId: string | null,
+): Host[] {
+  return [...hosts].sort(
+    (left, right) =>
+      Number(left.id !== localDaemonHostId) -
+      Number(right.id !== localDaemonHostId),
+  );
+}
 
 export interface EnvironmentPickerMachines {
   hosts: readonly Host[];

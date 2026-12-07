@@ -687,6 +687,10 @@ function dropCloudroomSchema(db: DbConnection): void {
     ["threads", "purpose"],
     ["projects", "github_repo_id"],
     ["hosts", "platform"],
+    ["threads", "last_activity_at"],
+    ["threads", "last_turn_model"],
+    ["threads", "last_turn_reasoning_level"],
+    ["threads", "last_sender_thread_id"],
   ]) {
     if (
       db.$client

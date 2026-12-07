@@ -355,11 +355,50 @@ export function buildModelCatalogFromSessionModels(
       ...(localOnly ? { localOnly: true } : {}),
     };
   });
-  return models.some((model) => model.isDefault)
-    ? models
-    : models.map((model, index) =>
+  const deduped = dedupeLocalSessionModels(models);
+  return deduped.some((model) => model.isDefault)
+    ? deduped
+    : deduped.map((model, index) =>
         index === 0 ? { ...model, isDefault: true } : model,
       );
+}
+
+/**
+ * Hermes lists each model of a `providers:` local engine twice, as `llamacpp:<id>` and
+ * `custom:llamacpp:<id>`, and both get the same display name. Only the `custom:` form reaches
+ * the local server (the bare form went to the default cloud provider in a real run), so keep
+ * one row per engine and model, preferring `custom:`, and carry the current-model mark over.
+ */
+function dedupeLocalSessionModels(models: AvailableModel[]): AvailableModel[] {
+  const keyOf = (model: AvailableModel): string | null => {
+    if (!model.localOnly) return null;
+    const provider = (model.routeProviderId ?? "").toLowerCase().replace(/^custom:/u, "");
+    return `${provider}/${stripLocalProviderPrefix(model.id).toLowerCase()}`;
+  };
+  const isCustom = (model: AvailableModel) => model.id.toLowerCase().startsWith("custom:");
+  const groups = new Map<string, AvailableModel[]>();
+  for (const model of models) {
+    const key = keyOf(model);
+    if (key !== null) groups.set(key, [...(groups.get(key) ?? []), model]);
+  }
+  const keep = new Map<string, AvailableModel>();
+  for (const [key, group] of groups) {
+    const kept = group.find(isCustom) ?? group[0]!;
+    const isDefault = group.some((model) => model.isDefault);
+    keep.set(key, kept.isDefault === isDefault ? kept : { ...kept, isDefault });
+  }
+  const out: AvailableModel[] = [];
+  const placed = new Set<string>();
+  for (const model of models) {
+    const key = keyOf(model);
+    if (key === null) {
+      out.push(model);
+    } else if (!placed.has(key)) {
+      placed.add(key);
+      out.push(keep.get(key)!);
+    }
+  }
+  return out;
 }
 
 function splitVariant(id: string): {

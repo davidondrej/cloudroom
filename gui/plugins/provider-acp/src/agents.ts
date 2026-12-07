@@ -40,7 +40,9 @@ export interface AcpAgentDefinition {
   installer?:
     | {
         scriptUrl: string;
+        scriptSha256?: string;
         powershellUrl?: string;
+        powershellSha256?: string;
         args?: readonly string[];
         powershellArgs?: readonly string[];
       }

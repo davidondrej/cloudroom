@@ -8,7 +8,6 @@ import {
   getThread,
   getThreadSectionById,
   listLatestEventTimesByThreadIds,
-  listLatestTurnExecutionsByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   searchThreadsWithPendingInteractionState,
@@ -337,23 +336,29 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
     });
-    const idsOn = (cloud: boolean) =>
+    // Cloud threads carry model/effort on their session and omit lastActivityAt (#3294).
+    const cloudRuns = cloudExecutions(
+      deps.db,
       threads.flatMap((thread) =>
-        (thread.executionTarget === "cloud") === cloud ? [thread.id] : [],
-      );
-    // Local threads only: a Cloud replay can append a long backlog of older events (#3294).
-    const lastActivityAt = listLatestEventTimesByThreadIds(deps.db, idsOn(false));
-    // Model and effort: a Local thread's pick, else its last turn's; a Cloud thread's come from its session.
-    const lastTurns = listLatestTurnExecutionsByThreadIds(deps.db, idsOn(false));
-    const cloudRuns = cloudExecutions(deps.db, idsOn(true));
+        thread.executionTarget === "cloud" ? [thread.id] : [],
+      ),
+    );
     return context.json(
-      toThreadListEntryResponses(deps, { threads }).map((entry, index) => ({
-        ...entry,
-        lastActivityAt: lastActivityAt.get(entry.id) ?? null,
-        model: threads[index]?.modelOverride ?? lastTurns.get(entry.id)?.model ?? null,
-        reasoningLevel: threads[index]?.reasoningLevelOverride ?? lastTurns.get(entry.id)?.reasoningLevel ?? null,
-        ...cloudRuns.get(entry.id),
-      })) satisfies ThreadListEntry[],
+      toThreadListEntryResponses(deps, { threads }).map((entry, index) => {
+        const thread = threads[index];
+        const isCloud = thread?.executionTarget === "cloud";
+        return {
+          ...entry,
+          lastActivityAt: isCloud ? null : (thread?.lastActivityAt ?? null),
+          model:
+            thread?.modelOverride ??
+            (isCloud ? null : (thread?.lastTurnModel ?? null)),
+          reasoningLevel:
+            thread?.reasoningLevelOverride ??
+            (isCloud ? null : (thread?.lastTurnReasoningLevel ?? null)),
+          ...cloudRuns.get(entry.id),
+        };
+      }) satisfies ThreadListEntry[],
     );
   });
 
@@ -448,9 +453,11 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       lastActivityAt:
         thread.executionTarget === "cloud"
           ? null
-          : (listLatestEventTimesByThreadIds(deps.db, [thread.id]).get(
+          : (thread.lastActivityAt ??
+            listLatestEventTimesByThreadIds(deps.db, [thread.id]).get(
               thread.id,
-            ) ?? null),
+            ) ??
+            null),
     });
   });
 

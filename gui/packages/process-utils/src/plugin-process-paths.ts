@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -179,13 +180,42 @@ export function existingDataPrivateDir(dataDir: string, name: string): string {
  */
 export const CHAT_FILE_COPIES_DIR_NAME = "chat-file-copies";
 
+// A Pi-based provider's Pi home, in its bridge's data folder
+// (provider-cloudroom-agent/src/host.ts): the live inference token Pi reads
+// for each model call, and the token's temp copies. The whole folder: on Linux
+// a file rule stops holding once a rename replaces the file, and the token is
+// replaced at each refresh. Only the provider's own Pi reads it, in Full access.
+const PI_HOME = join("bridge-data", "pi-home");
+// Cloudroom Agent and Uncensored. A new Pi-based provider adds its plugin id.
+const PI_HOME_PLUGINS = ["provider-cloudroom-agent", "provider-uncensored"];
+
+// Makes these Pi homes in an existing data folder before the list goes to a
+// sandbox: on Linux, a sandbox hides only the listed paths that exist when its
+// command starts, so a Pi home made later stays readable to a command already
+// running. The Codex and Claude bridges build the list, so this holds with
+// every daemon version. Each on its own: one that can't be made stays listed,
+// and whatever blocks it also stops its provider from making its Pi home.
+function makePiHomes(root: string): void {
+  if (!existsSync(root)) return;
+  for (const plugin of PI_HOME_PLUGINS) {
+    try {
+      mkdirSync(join(root, "plugins", plugin, PI_HOME), {
+        recursive: true,
+        mode: 0o700,
+      });
+    } catch {
+      // Listed anyway.
+    }
+  }
+}
+
 // Files in the data folder that hold credentials or every thread's data: the
 // host key, Connect machine credentials and custom ACP env (`config.json`),
 // user-managed API keys (`env.json`), the cloud account token, the auth secret,
 // the browser broker token, Codex and Antigravity account tokens, share tokens,
-// plugin state backups, the app database, and chat image copies. Not the whole
-// folder: managed worktrees, attachments, and thread storage live there too,
-// and agents need them.
+// plugin state backups, the app database, chat image copies, and the Cloudroom
+// Agent and Uncensored inference tokens. Not the whole folder: managed
+// worktrees, attachments, and thread storage live there too, and agents need them.
 const PRIVATE_DATA_FILES = [
   "auth.json",
   "auth-secret",
@@ -210,6 +240,7 @@ const PRIVATE_DATA_FILES = [
   join("plugins", "accounts", "antigravity-mac-cloud"),
   join("plugins", "snapshots"),
   CHAT_FILE_COPIES_DIR_NAME,
+  ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
 ];
 
 // Real paths, not wildcards: Claude's sandbox matches wildcards differently on
@@ -225,16 +256,24 @@ function childPaths(dir: string, pick: (name: string) => string | null): string[
   }
 }
 
-/** Paths a sandboxed agent must never read (#2191); empty without a data folder. */
+/**
+ * Paths a sandboxed agent must never read (#2191); empty without a data folder.
+ * Makes the known Pi homes first (makePiHomes).
+ */
 export function privateDataPaths(dataDir: string | undefined): string[] {
   const root = dataDir?.trim();
   if (!root) return [];
+  makePiHomes(root);
   const plugins = join(root, "plugins");
   const paths = [
     ...new Set([
       ...PRIVATE_DATA_FILES.map((name) => join(root, name)),
       // Every plugin's secret settings and HTTP token.
       ...childPaths(plugins, (name) => join(name, "secrets")),
+      // Any other plugin's Pi home, once it exists.
+      ...childPaths(plugins, (name) =>
+        existsSync(join(plugins, name, PI_HOME)) ? join(name, PI_HOME) : null,
+      ),
       // Claude logins of added accounts (Linux and Windows keep them in a file).
       ...childPaths(join(plugins, "accounts", "profiles"), (name) =>
         join(name, ".credentials.json"),

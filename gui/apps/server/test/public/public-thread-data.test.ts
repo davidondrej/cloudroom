@@ -5,6 +5,7 @@ import {
   createQueuedThreadMessageId,
   createThreadSection,
   deleteQueuedThreadMessage,
+  deleteThreadEventSuffixInTransaction,
   environments,
   events,
   getEnvironment,
@@ -21,6 +22,7 @@ import {
 import {
   DIRECTOR_PLUGIN_ID,
   encodeClientTurnRequestIdNumber,
+  threadListEntrySchema,
   threadQueuedMessageSchema,
   threadScope,
   threadSchema,
@@ -324,11 +326,27 @@ describe("public thread data routes", () => {
         .run();
       seedEvent(harness.deps, {
         createdAt: 5_000,
-        data: { providerThreadId: "provider-1" },
-        scope: turnScope("turn-1"),
+        data: {
+          direction: "outbound",
+          source: "tell",
+          initiator: "agent",
+          senderThreadId: "thr_director",
+          requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+          input: textInput("hello"),
+          target: { kind: "new-turn" },
+          request: { method: "turn/start", params: {} },
+          execution: {
+            model: "gpt-5",
+            reasoningLevel: "high",
+            permissionMode: "workspace-write",
+            source: "client/turn/requested",
+            serviceTier: "default",
+          },
+        },
+        scope: threadScope(),
         sequence: 1,
         threadId: thread.id,
-        type: "turn/started",
+        type: "client/turn/requested",
       });
       // An older event appended after it does not hide the newer time.
       seedEvent(harness.deps, {
@@ -349,7 +367,7 @@ describe("public thread data routes", () => {
       });
 
       const listed = z
-        .array(threadSchema)
+        .array(threadListEntrySchema)
         .parse(await readJson(await harness.app.request("/api/v1/threads")));
       const shown = threadSchema.parse(
         await readJson(
@@ -359,11 +377,98 @@ describe("public thread data routes", () => {
       expect(listed.find((row) => row.id === thread.id)).toMatchObject({
         updatedAt: 1_000,
         lastActivityAt: 5_000,
+        model: "gpt-5",
+        reasoningLevel: "high",
+        lastSenderThreadId: "thr_director",
       });
       expect(listed.find((row) => row.id === quiet.id)?.lastActivityAt).toBeNull();
       // Cloud threads get none, as before: a Cloud replay can bury the newest time.
       expect(listed.find((row) => row.id === cloud.id)?.lastActivityAt).toBeNull();
       expect(shown).toMatchObject({ updatedAt: 1_000, lastActivityAt: 5_000 });
+
+      // Deleting an event suffix recomputes the cached columns on threads.
+      harness.db.transaction((tx) => {
+        deleteThreadEventSuffixInTransaction(tx, {
+          threadId: thread.id,
+          cutoffSequence: 1,
+          oldMaxSequence: 2,
+        });
+      });
+      const afterDelete = z
+        .array(threadListEntrySchema)
+        .parse(await readJson(await harness.app.request("/api/v1/threads")));
+      expect(afterDelete.find((row) => row.id === thread.id)).toMatchObject({
+        lastActivityAt: null,
+        model: null,
+        reasoningLevel: null,
+      });
+      expect(
+        afterDelete.find((row) => row.id === thread.id)?.lastSenderThreadId,
+      ).toBeUndefined();
+    });
+  });
+
+  it("lists each thread's last sender, model and effort from one read of its latest turn request (#3674)", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread: local } = seedThreadFixture(harness);
+      const picked = seedThread(harness.deps, { projectId: project.id });
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .update(threads)
+        .set({ executionTarget: "cloud" })
+        .where(eq(threads.id, cloud.id))
+        .run();
+      harness.db
+        .update(threads)
+        .set({ modelOverride: "gpt-5-mini", reasoningLevelOverride: "high" })
+        .where(eq(threads.id, picked.id))
+        .run();
+      for (const threadId of [local.id, picked.id, cloud.id]) {
+        seedEvent(harness.deps, {
+          threadId,
+          sequence: 1,
+          type: "client/turn/requested",
+          scope: threadScope(),
+          data: {
+            direction: "outbound",
+            requestId: encodeClientTurnRequestIdNumber({ value: 301 }),
+            input: [{ type: "text", text: "Go" }],
+            target: { kind: "thread-start" },
+            execution: {
+              model: "gpt-5",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "client/turn/requested",
+            },
+            initiator: "user",
+            senderThreadId: "thr_director",
+            request: { method: "thread/start", params: {} },
+            source: "tell",
+          },
+        });
+      }
+
+      const listed = z
+        .array(threadListEntrySchema)
+        .parse(await readJson(await harness.app.request("/api/v1/threads")));
+      const row = (id: string) => listed.find((thread) => thread.id === id);
+      expect(row(local.id)).toMatchObject({
+        lastSenderThreadId: "thr_director",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+      });
+      expect(row(picked.id)).toMatchObject({
+        lastSenderThreadId: "thr_director",
+        model: "gpt-5-mini",
+        reasoningLevel: "high",
+      });
+      // A Cloud thread's model comes from its session, not its last request.
+      expect(row(cloud.id)).toMatchObject({
+        lastSenderThreadId: "thr_director",
+        model: null,
+        reasoningLevel: null,
+      });
     });
   });
 

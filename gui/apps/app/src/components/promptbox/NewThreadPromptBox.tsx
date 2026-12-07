@@ -9,10 +9,7 @@ import {
   type RefObject,
 } from "react";
 import type { Host, ProjectSource, PromptTextMention } from "@cloudroom/domain";
-import type {
-  SystemEnvironmentProvider,
-  SystemMachineProvider,
-} from "@cloudroom/server-contract";
+import type { SystemEnvironmentProvider } from "@cloudroom/server-contract";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
 import { OverlayCloseFocusContext } from "@cloudroom/shared-ui/overlay-trigger";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
@@ -62,7 +59,6 @@ import {
   type EnvironmentPickerMachines,
   type EnvironmentPickerUIProps,
 } from "@/components/pickers/EnvironmentPicker";
-import { MachinePickerUI } from "@/components/pickers/MachinePicker";
 import { parseEnvironmentValue } from "@/components/pickers/environment-picker-value";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import {
@@ -85,7 +81,6 @@ import {
   systemExecutionOptionsQueryOptions,
   useSystemConfig,
 } from "@/hooks/queries/system-queries";
-import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 
 const NEW_THREAD_PROMPT_BOX_MIN_HEIGHT = 80;
@@ -103,7 +98,6 @@ export interface NewThreadEnvironmentConfig {
   isLoading?: boolean;
   providers?: readonly SystemEnvironmentProvider[];
   providersByHostId?: EnvironmentPickerUIProps["providersByHostId"];
-  machineProviders?: readonly SystemMachineProvider[];
   selectedProviderHostId?: string | null;
   inputsControlProviderIds?: ReadonlySet<string>;
   multiMachinePickerEnabled?: boolean;
@@ -582,45 +576,31 @@ export function EnvironmentSlot({
       : undefined;
   const showReuseEnvironmentPicker =
     !environment.cloud?.selected && parsedEnvironment?.type === "reuse";
-  const [environmentPickerOpen, setEnvironmentPickerOpen] = useState(false);
-  const showEnvironmentPicker =
-    !projectless ||
-    environment.cloud !== undefined ||
-    environment.isLoading ||
-    providers.length > 1 ||
-    showReuseEnvironmentPicker ||
-    selectedProvider?.machineInputs != null ||
-    environmentPickerOpen;
-  if (!showEnvironmentPicker) {
-    return <ProjectlessMachineSlot environment={environment} />;
-  }
 
   const picker = (
-      <EnvironmentPickerUI
-        value={environment.value}
-        projectless={projectless}
-        open={environmentPickerOpen}
-        onOpenChange={setEnvironmentPickerOpen}
-        sources={environment.sources}
-        host={environment.host}
-        isLocal={environment.isLocal}
-        machines={environment.machines}
-        cloud={environment.cloud}
-        {...(!projectless && environment.onRequestMachineSetup
-          ? { onRequestMachineSetup: environment.onRequestMachineSetup }
-          : {})}
-        disabled={environment.disabled}
-        isLoading={!environment.cloud?.selected && environment.isLoading}
-        providers={providers}
-        providersByHostId={environment.providersByHostId}
-        selectedProviderHostId={environment.selectedProviderHostId}
-        inputsControlProviderIds={environment.inputsControlProviderIds}
-        multiMachinePickerEnabled={environment.multiMachinePickerEnabled}
-        onSelectProvider={environment.onSelectProvider}
-        onSelectHost={environment.onSelectHost}
-        className="shrink-0"
-        muted
-      />
+    <EnvironmentPickerUI
+      value={environment.value}
+      projectless={projectless}
+      sources={environment.sources}
+      host={environment.host}
+      isLocal={environment.isLocal}
+      machines={environment.machines}
+      cloud={environment.cloud}
+      {...(!projectless && environment.onRequestMachineSetup
+        ? { onRequestMachineSetup: environment.onRequestMachineSetup }
+        : {})}
+      disabled={environment.disabled}
+      isLoading={!environment.cloud?.selected && environment.isLoading}
+      providers={providers}
+      providersByHostId={environment.providersByHostId}
+      selectedProviderHostId={environment.selectedProviderHostId}
+      inputsControlProviderIds={environment.inputsControlProviderIds}
+      multiMachinePickerEnabled={environment.multiMachinePickerEnabled}
+      onSelectProvider={environment.onSelectProvider}
+      onSelectHost={environment.onSelectHost}
+      className="shrink-0"
+      muted
+    />
   );
   return (
     <>
@@ -646,74 +626,6 @@ export function EnvironmentSlot({
   );
 }
 
-interface ProjectlessMachineSlotProps {
-  environment: NewThreadEnvironmentConfig;
-}
-
-export function ProjectlessMachineSlot({
-  environment,
-}: ProjectlessMachineSlotProps) {
-  const machines = environment.machines ?? null;
-  const selectedProviderHostId = environment.selectedProviderHostId ?? null;
-  const availableHosts = useMemo(() => {
-    const selectable = selectHosts(machines?.hosts, "persistent");
-    const selected = machines?.hosts.find(
-      (candidate) => candidate.id === selectedProviderHostId,
-    );
-    return selected === undefined ||
-      selectable.some((candidate) => candidate.id === selected.id)
-      ? selectable
-      : [...selectable, selected];
-  }, [machines?.hosts, selectedProviderHostId]);
-  const parsedEnvironment = useMemo(
-    () => parseEnvironmentValue(environment.value),
-    [environment.value],
-  );
-  const selectedProvider =
-    parsedEnvironment?.type === "provider"
-      ? environment.providers?.find(
-          (provider) => provider.id === parsedEnvironment.environmentProviderId,
-        )
-      : undefined;
-  const handleSelectProvider = environment.onSelectProvider;
-  const handleMachineChange = useCallback(
-    (hostId: string) => {
-      if (
-        selectedProvider !== undefined &&
-        handleSelectProvider !== undefined
-      ) {
-        handleSelectProvider(selectedProvider, hostId);
-      }
-    },
-    [handleSelectProvider, selectedProvider],
-  );
-  if (
-    selectedProvider?.machineProviderId ||
-    !machines ||
-    availableHosts.length <= 1
-  ) {
-    return null;
-  }
-  return (
-    <MachinePickerUI
-      hosts={availableHosts}
-      localDaemonHostId={machines.localDaemonHostId}
-      primaryHostId={machines.primaryHostId}
-      selectedHostId={
-        selectedProvider !== undefined
-          ? (environment.selectedProviderHostId ?? null)
-          : null
-      }
-      onChange={handleMachineChange}
-      disabled={environment.disabled}
-      className="shrink-0"
-      muted
-      machineProviders={environment.machineProviders}
-      multiMachinePickerEnabled={environment.multiMachinePickerEnabled}
-    />
-  );
-}
-
 type NewThreadConnectedEnvironmentConfig = Omit<
   NewThreadEnvironmentConfig,
   "host" | "isLocal" | "machines" | "multiMachinePickerEnabled"
@@ -736,7 +648,6 @@ export function NewThreadPromptBox({
 }: NewThreadPromptBoxProps) {
   const { data: hosts } = useHosts();
   const systemConfigQuery = useSystemConfig();
-  const { providers: machineProviders } = useSystemMachineProviders();
   const primaryHostId = systemConfigQuery.data?.primaryHostId ?? null;
   const multiMachinePickerEnabled =
     systemConfigQuery.data?.experiments.multiMachinePicker ?? false;
@@ -774,8 +685,6 @@ export function NewThreadPromptBox({
   const uiEnvironment = useMemo(
     () => ({
       ...threadConfig.environment,
-      machineProviders:
-        threadConfig.environment.machineProviders ?? machineProviders,
       host: selectedHost,
       isLocal: isLocalHost,
       machines,
@@ -783,7 +692,6 @@ export function NewThreadPromptBox({
     }),
     [
       threadConfig.environment,
-      machineProviders,
       selectedHost,
       isLocalHost,
       machines,

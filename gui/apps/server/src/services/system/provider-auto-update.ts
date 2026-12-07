@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAppSettings } from "@cloudroom/db";
@@ -16,6 +16,8 @@ import {
 
 const HERMES_PROVIDER_ID = "acp-hermes-agent";
 const HERMES_AUTO_INSTALL_MARKER = "hermes-auto-install-done";
+/** Launches that may try the background install before only Install does (#3823). */
+const HERMES_AUTO_INSTALL_MAX_ATTEMPTS = 3;
 
 export const PROVIDER_AUTO_UPDATE_INTERVAL_MS = 2 * 60_000;
 // A status read can make the host run npm lookups and `claude doctor` (#3070),
@@ -180,6 +182,17 @@ export function forgetProviderChecks(
   }
 }
 
+/** How many launches tried; "installed" or any other text counts as done. */
+function hermesAutoInstallAttempts(markerPath: string): number {
+  try {
+    const marker = readFileSync(markerPath, "utf8").trim();
+    return /^\d+$/u.test(marker) ? Number(marker) : Infinity;
+  } catch (err) {
+    // Only a missing marker means "never tried": an unreadable one skips this launch.
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? 0 : Infinity;
+  }
+}
+
 /** One-time background install of Hermes Agent on this computer (never reinstalls if removed/hidden). */
 async function ensureHermesAutoInstall(
   deps: WorkSessionDeps,
@@ -195,7 +208,8 @@ async function ensureHermesAutoInstall(
   const worker = workerFor(deps);
   if (worker.hermesInstallChecked) return;
   const markerPath = join(deps.config.dataDir, HERMES_AUTO_INSTALL_MARKER);
-  if (existsSync(markerPath)) {
+  const attempts = hermesAutoInstallAttempts(markerPath);
+  if (attempts >= HERMES_AUTO_INSTALL_MAX_ATTEMPTS) {
     worker.hermesInstallChecked = true;
     return;
   }
@@ -228,6 +242,9 @@ async function ensureHermesAutoInstall(
       return;
     }
     if (status?.installAction?.kind !== "install") return;
+    // Counted before it runs, so a quit or crash mid-install counts too, and
+    // a marker we can't write stops the install (#3823).
+    await writeFile(markerPath, `${attempts + 1}\n`);
     worker.attempts.set(key, {
       target: null,
       failures: 0,

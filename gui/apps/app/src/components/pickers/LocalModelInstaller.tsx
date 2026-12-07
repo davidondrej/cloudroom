@@ -4,7 +4,6 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import type { SystemExecutionOptionsQuery } from "@cloudroom/server-contract";
 import type {
   DetectedLocalModel,
-  DownloadableLocalEngineId,
   LocalEngineId,
   LocalModelDownloadSnapshot,
   StarterLocalModel,
@@ -89,14 +88,6 @@ export function useBackgroundLocalDownload(): LocalModelDownloadSnapshot | undef
     data.find((item) => item.status === "done")
   );
 }
-
-const ENGINE_LABELS: Record<string, string> = {
-  ollama: "Ollama",
-  lmstudio: "LM Studio",
-  llamacpp: "llama.cpp",
-  vllm: "vLLM",
-  mlx: "MLX",
-};
 
 /** The detected local model that is this starter model, if it is already downloaded. Prefers built-in llama.cpp. */
 function findInstalled(
@@ -288,31 +279,13 @@ export function LocalModelInstaller({
     onSuccess: setDownloads,
   });
 
-  const startEngine = useMutation({
-    mutationFn: async (engine: DownloadableLocalEngineId) => {
-      await sdk.cloudroom.startLocalEngine(engine);
-      await restartProviderModels(queryClient, providerId, routing);
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["cloudroom-local-models"] });
-    },
-  });
-
   const data = localQuery.data;
-  const stoppedEngines = (data?.engines ?? []).filter(
-    (engine): engine is typeof engine & { id: DownloadableLocalEngineId } =>
-      engine.installed &&
-      !engine.running &&
-      (engine.id === "ollama" || engine.id === "lmstudio" || engine.id === "llamacpp"),
-  );
-  const engineLabel = ENGINE_LABELS[data?.preferredDownloadEngine ?? "llamacpp"] ?? "llama.cpp";
 
   const failedDownload = downloads.find((item) => item.status === "error");
   const errorMessage =
     (failedDownload ? `${failedDownload.modelName}: ${failedDownload.error}` : null) ??
     (startDownload.error instanceof Error ? startDownload.error.message : null) ??
-    (selectInstalled.error instanceof Error ? selectInstalled.error.message : null) ??
-    (startEngine.error instanceof Error ? startEngine.error.message : null);
+    (selectInstalled.error instanceof Error ? selectInstalled.error.message : null);
 
   return (
     <div className="flex min-h-40 flex-1 flex-col gap-2.5 px-2.5 py-2.5 text-xs text-muted-foreground">
@@ -334,7 +307,7 @@ export function LocalModelInstaller({
         </div>
         {data ? (
           <span className="shrink-0 text-[11px] text-subtle-foreground">
-            {data.totalRamGb} GB RAM · {engineLabel}
+            {data.totalRamGb} GB RAM
           </span>
         ) : null}
       </div>
@@ -361,23 +334,6 @@ export function LocalModelInstaller({
               Dismiss
             </button>
           ) : null}
-        </div>
-      ) : null}
-
-      {stoppedEngines.length > 0 && !activeDownload ? (
-        <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-recessed px-2.5 py-2">
-          <span className="truncate text-foreground">
-            {stoppedEngines[0]!.name} is installed but stopped
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-6 shrink-0 px-2.5 text-[11px]"
-            disabled={startEngine.isPending}
-            onClick={() => startEngine.mutate(stoppedEngines[0]!.id)}
-          >
-            {startEngine.isPending ? "Starting…" : `Start ${stoppedEngines[0]!.name}`}
-          </Button>
         </div>
       ) : null}
 
@@ -422,7 +378,7 @@ export function LocalModelInstaller({
                       {running
                         ? (describeDownloadSpeed(job) ??
                           job.detail ??
-                          `Downloading via ${ENGINE_LABELS[job.engine ?? ""] ?? "local runtime"}…`)
+                          "Downloading…")
                         : `${model.sizeGb} GB · ${model.minRamGb} GB+ RAM`}
                     </span>
                   </div>

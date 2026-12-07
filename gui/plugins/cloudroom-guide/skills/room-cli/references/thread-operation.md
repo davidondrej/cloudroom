@@ -144,10 +144,10 @@ hostId, providerId, projectId, parentThreadId, groupBy, archivedOnly })`.
 - Use `room-cli thread list` to find threads, most recently updated first. Filter
   with `--project`, `--status`, `--provider`, `--machine local|cloud`, and
   `--pinned`; order with `--sort updated|created`. The table shows 50 threads
-  and says when more exist; `--limit <n>` or `--all` changes that. `--json`
-  prints every match as full records, so pipe it to a script. To read JSON,
-  pick keys with `--fields id,title,status`: one compact row per thread. Each
-  row also has the thread's `model` and `reasoningLevel` (effort). The
+  and `--json` shows 1000, saying when more exist; `--limit <n>` or `--all`
+  changes either. `--json` prints full records, so pipe it to a script. To read
+  JSON, pick keys with `--fields id,title,status`: one compact row per thread.
+  Each row also has the thread's `model` and `reasoningLevel` (effort). The
   SDK equivalent is `threads.list({ status, providerId, executionTarget,
 pinned, sort, limit })`.
 - Use `room-cli thread show <thread-id>` for status, parent, environment, pull request

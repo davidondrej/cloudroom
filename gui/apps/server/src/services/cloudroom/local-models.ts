@@ -266,6 +266,12 @@ export async function useDetectedLocalModel(
   const starterModels = await fetchStarterLocalModels();
   const starter = starterModels.find((item) => item.id === input.modelId);
   try {
+    if (input.engine === "ollama" || input.engine === "lmstudio" || input.engine === "llamacpp") {
+      const started = await startLocalEngine(input.engine);
+      if (!started) {
+        throw new Error(`Could not start ${input.engine}.`);
+      }
+    }
     await verifyLocalModelLoadable(input.engine, input.detectedModelId, {
       ...(starter ? { starter } : {}),
     });
@@ -308,26 +314,4 @@ export async function useDetectedLocalModel(
       error.message || `${input.engine} cannot load "${input.detectedModelId}".`,
     );
   }
-}
-
-export async function startDetectedLocalEngine(
-  deps: AppDeps,
-  engine: DownloadableLocalEngineId,
-): Promise<LocalModelsSnapshot> {
-  const ok = await startLocalEngine(engine);
-  if (!ok) {
-    throw new ApiError(502, "local_engine_start_failed", `Could not start ${engine}.`);
-  }
-  const detection = await detectLocalInference({
-    timeoutMs: 1_000,
-    syncLmStudioFallbacks: true,
-  });
-  await syncHermesLocalProvidersConfig(detection).catch(() => {});
-  invalidateLocalModelCatalogs(deps);
-  const starterModels = await fetchStarterLocalModels(detection.totalRamGb);
-  return {
-    ...detection,
-    starterModels,
-    downloads: downloadsFor(deps),
-  };
 }

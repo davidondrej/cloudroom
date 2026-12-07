@@ -377,8 +377,159 @@ export function deleteThreadEventSuffixInTransaction(
     .run();
   if (result.changes > 0) {
     bumpThreadEventRewriteGeneration(args.threadId);
+    refreshThreadEventCacheInTransaction(db, args.threadId);
   }
   return { deletedEventCount: result.changes };
+}
+
+interface ThreadEventCacheUpdate {
+  maxCreatedAt: number;
+  latestTurnRequest?: {
+    sequence: number;
+    model: string | null;
+    reasoningLevel: string | null;
+    senderThreadId: string | null;
+  };
+  needsTurnRequestRecompute?: boolean;
+}
+
+function extractTurnRequestCacheFields(data: unknown): {
+  model: string | null;
+  reasoningLevel: string | null;
+  senderThreadId: string | null;
+} {
+  let parsed: unknown = data;
+  if (typeof data === "string") {
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return { model: null, reasoningLevel: null, senderThreadId: null };
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { model: null, reasoningLevel: null, senderThreadId: null };
+  }
+  const record = parsed as Record<string, unknown>;
+  const execution =
+    record.execution && typeof record.execution === "object"
+      ? (record.execution as Record<string, unknown>)
+      : null;
+  const sender = record.senderThreadId;
+  return {
+    model: typeof execution?.model === "string" ? execution.model : null,
+    reasoningLevel:
+      typeof execution?.reasoningLevel === "string"
+        ? execution.reasoningLevel
+        : null,
+    senderThreadId:
+      typeof sender === "string" && sender !== "" ? sender : null,
+  };
+}
+
+function recordThreadEventCacheUpdate(
+  updates: Map<string, ThreadEventCacheUpdate>,
+  args: {
+    threadId: string;
+    createdAt: number;
+    sequence: number;
+    type: ThreadEventType;
+    data: unknown;
+    outOfOrder?: boolean;
+  },
+): void {
+  let entry = updates.get(args.threadId);
+  if (entry === undefined) {
+    entry = { maxCreatedAt: args.createdAt };
+    updates.set(args.threadId, entry);
+  } else if (args.createdAt > entry.maxCreatedAt) {
+    entry.maxCreatedAt = args.createdAt;
+  }
+  if (args.type !== "client/turn/requested") {
+    return;
+  }
+  if (args.outOfOrder) {
+    entry.needsTurnRequestRecompute = true;
+    return;
+  }
+  if (
+    entry.latestTurnRequest === undefined ||
+    args.sequence >= entry.latestTurnRequest.sequence
+  ) {
+    entry.latestTurnRequest = {
+      sequence: args.sequence,
+      ...extractTurnRequestCacheFields(args.data),
+    };
+  }
+}
+
+function flushThreadEventCacheUpdates(
+  db: DbQueryConnection,
+  updates: ReadonlyMap<string, ThreadEventCacheUpdate>,
+): void {
+  for (const [threadId, update] of updates) {
+    if (update.needsTurnRequestRecompute) {
+      refreshThreadEventCacheInTransaction(db, threadId);
+      continue;
+    }
+    if (update.latestTurnRequest !== undefined) {
+      db.update(threads)
+        .set({
+          lastActivityAt: sql`CASE WHEN ${threads.lastActivityAt} IS NULL OR ${threads.lastActivityAt} < ${update.maxCreatedAt} THEN ${update.maxCreatedAt} ELSE ${threads.lastActivityAt} END`,
+          lastTurnModel: update.latestTurnRequest.model,
+          lastTurnReasoningLevel: update.latestTurnRequest.reasoningLevel,
+          lastSenderThreadId: update.latestTurnRequest.senderThreadId,
+        })
+        .where(eq(threads.id, threadId))
+        .run();
+    } else {
+      db.update(threads)
+        .set({ lastActivityAt: update.maxCreatedAt })
+        .where(
+          and(
+            eq(threads.id, threadId),
+            or(
+              isNull(threads.lastActivityAt),
+              lt(threads.lastActivityAt, update.maxCreatedAt),
+            ),
+          ),
+        )
+        .run();
+    }
+  }
+}
+
+/** Recompute a thread's cached activity time and latest turn-request fields from its stored events. */
+export function refreshThreadEventCacheInTransaction(
+  db: DbQueryConnection,
+  threadId: string,
+): void {
+  const lastActivityAt =
+    listLatestEventTimesByThreadIds(db, [threadId]).get(threadId) ?? null;
+  const latestTurnRow = db
+    .select({ data: events.data })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, threadId),
+        eq(events.type, "client/turn/requested"),
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  const turnFields =
+    latestTurnRow !== undefined
+      ? extractTurnRequestCacheFields(latestTurnRow.data)
+      : { model: null, reasoningLevel: null, senderThreadId: null };
+  db.update(threads)
+    .set({
+      lastActivityAt,
+      lastTurnModel: turnFields.model,
+      lastTurnReasoningLevel: turnFields.reasoningLevel,
+      lastSenderThreadId: turnFields.senderThreadId,
+    })
+    .where(eq(threads.id, threadId))
+    .run();
 }
 
 export interface ListThreadIdsWithLatestHostDaemonRestartInterruptionArgs {
@@ -476,6 +627,7 @@ export function insertEvents(
     (tx) => {
       let insertedCount = 0;
       const insertedInputIndexes: number[] = [];
+      const threadCacheUpdates = new Map<string, ThreadEventCacheUpdate>();
       const highWaterMarks = getHighWaterMarks(tx, [
         ...new Set(eventInputs.map((input) => input.threadId)),
       ]);
@@ -501,9 +653,19 @@ export function insertEvents(
           insertedCount += 1;
           insertedInputIndexes.push(index);
           const highWaterMark = highWaterMarks[input.threadId];
-          if (highWaterMark !== undefined && input.sequence <= highWaterMark) {
+          const outOfOrder =
+            highWaterMark !== undefined && input.sequence <= highWaterMark;
+          if (outOfOrder) {
             bumpThreadEventRewriteGeneration(input.threadId);
           }
+          recordThreadEventCacheUpdate(threadCacheUpdates, {
+            threadId: input.threadId,
+            createdAt,
+            sequence: input.sequence,
+            type: input.type,
+            data: input.data,
+            outOfOrder,
+          });
           const eventTypes = eventTypesByThreadId.get(input.threadId);
           if (eventTypes) {
             eventTypes.add(input.type);
@@ -512,6 +674,7 @@ export function insertEvents(
           }
         }
       }
+      flushThreadEventCacheUpdates(tx, threadCacheUpdates);
       return { insertedCount, insertedInputIndexes };
     },
     { behavior: "immediate" },
@@ -808,6 +971,7 @@ export function appendDaemonEventsInTransaction(
     }
   }
   const now = Date.now();
+  const threadCacheUpdates = new Map<string, ThreadEventCacheUpdate>();
   for (const [index, input] of eventInputs.entries()) {
     const turnStartDisposition = resolveDaemonTurnStartDisposition(
       input,
@@ -860,6 +1024,13 @@ export function appendDaemonEventsInTransaction(
       turnId,
       type: input.type,
     });
+    recordThreadEventCacheUpdate(threadCacheUpdates, {
+      threadId: input.threadId,
+      createdAt: now,
+      sequence,
+      type: input.type,
+      data: input.data,
+    });
     const event = parseDaemonThreadEvent(input);
     if (event !== null) {
       upsertThreadSearchSegments(db, {
@@ -887,6 +1058,7 @@ export function appendDaemonEventsInTransaction(
     }
     nextSequencesByThreadId.set(input.threadId, sequence + 1);
   }
+  flushThreadEventCacheUpdates(db, threadCacheUpdates);
 
   return {
     acceptedEvents,
@@ -911,6 +1083,7 @@ export function copyStoredThreadEventsInTransaction(
   const highWaterMarks = getHighWaterMarks(db, [args.targetThreadId]);
   let sequence = (highWaterMarks[args.targetThreadId] ?? 0) + 1;
   const now = Date.now();
+  const threadCacheUpdates = new Map<string, ThreadEventCacheUpdate>();
   for (const row of args.rows) {
     const insertResult = insertStoredEventRow(db, {
       conflict: "error",
@@ -930,6 +1103,13 @@ export function copyStoredThreadEventsInTransaction(
     if (!insertResult.inserted) {
       throw new Error("Expected copied event row to be inserted");
     }
+    recordThreadEventCacheUpdate(threadCacheUpdates, {
+      threadId: args.targetThreadId,
+      createdAt: row.createdAt,
+      sequence,
+      type: row.type,
+      data: row.data,
+    });
     copyRetainedEventOutput(db, {
       copiedAt: now,
       sourceEventId: row.id,
@@ -960,6 +1140,7 @@ export function copyStoredThreadEventsInTransaction(
     }
     sequence += 1;
   }
+  flushThreadEventCacheUpdates(db, threadCacheUpdates);
   return args.rows.length;
 }
 
@@ -996,6 +1177,7 @@ export function appendStoredThreadEventsInTransaction(
   );
 
   const sequences: number[] = [];
+  const threadCacheUpdates = new Map<string, ThreadEventCacheUpdate>();
   for (const args of eventArgs) {
     const sequence = nextSequencesByThreadId.get(args.threadId);
     if (sequence === undefined) {
@@ -1012,10 +1194,11 @@ export function appendStoredThreadEventsInTransaction(
           : undefined,
     });
     const turnId = getThreadEventScopeTurnId(args.scope) ?? null;
+    const createdAt = args.createdAt ?? now;
 
     insertStoredEventRow(db, {
       conflict: "error",
-      createdAt: args.createdAt ?? now,
+      createdAt,
       eventId: args.eventId,
       data: JSON.stringify(args.data),
       environmentId: args.environmentId ?? null,
@@ -1029,6 +1212,13 @@ export function appendStoredThreadEventsInTransaction(
       turnId,
       type: args.type,
     });
+    recordThreadEventCacheUpdate(threadCacheUpdates, {
+      threadId: args.threadId,
+      createdAt,
+      sequence,
+      type: args.type,
+      data: args.data,
+    });
     upsertThreadSearchSegments(db, {
       updatedAt: now,
       segments: listThreadSearchSegmentsForStoredEventArgs({
@@ -1040,6 +1230,7 @@ export function appendStoredThreadEventsInTransaction(
     sequences.push(sequence);
     nextSequencesByThreadId.set(args.threadId, sequence + 1);
   }
+  flushThreadEventCacheUpdates(db, threadCacheUpdates);
 
   return sequences;
 }
@@ -1159,24 +1350,6 @@ export function listLatestTurnSenderThreadIds(
           ? [[row.threadId, row.value]]
           : [],
     ),
-  );
-}
-
-/** The model and effort of each thread's latest turn request, for those that have one. */
-export function listLatestTurnExecutionsByThreadIds(
-  db: DbQueryConnection,
-  threadIds: readonly string[],
-): Map<string, { model: string | null; reasoningLevel: string | null }> {
-  return new Map(
-    latestTurnRequestValues(
-      db,
-      threadIds,
-      "'$.execution.model', '$.execution.reasoningLevel'",
-    ).flatMap((row) => {
-      if (typeof row.value !== "string") return [];
-      const [model = null, reasoningLevel = null] = JSON.parse(row.value);
-      return [[row.threadId, { model, reasoningLevel }]];
-    }),
   );
 }
 

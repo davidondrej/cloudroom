@@ -1105,15 +1105,6 @@ async fn private_core_ca_from_node_extra_ca_certs_is_trusted() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
     let get = |extra: &str, url: String| {
         let builder = || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         let extra = (!extra.is_empty()).then(|| root.join(extra).to_string_lossy().into_owned());
@@ -1122,7 +1113,16 @@ async fn private_core_ca_from_node_extra_ca_certs_is_trusted() {
             .send()
     };
     let core = format!("https://127.0.0.1:{port}/");
-    assert_eq!(get("ca.pem", core.clone()).await.unwrap().status(), 200);
+    // Wait with the trusted request itself: a bare TCP probe can leave the one-connection s_server busy, and reset the next.
+    let mut trusted = get("ca.pem", core.clone()).await;
+    for _ in 0..100 {
+        if trusted.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        trusted = get("ca.pem", core.clone()).await;
+    }
+    assert_eq!(trusted.unwrap().status(), 200);
     for extra in ["", "missing.pem", "bad.pem"] {
         let refused = get(extra, core.clone()).await.unwrap_err();
         assert_eq!(super::net::network_error(refused).kind(), "certificate");

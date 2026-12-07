@@ -15,7 +15,9 @@ export type CornerEntry = { card: string; key: string; at: number; answer: strin
 export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
 /** `cards`: when each budgeted card above the chat input showed (the star card and the Cloud cards).
  *  `corner`: the account's last 12 showings of the cards at the top right, oldest first. */
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null };
+/** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
+export type Strike = { at: number; label: string; detail: string };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -32,6 +34,8 @@ const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; after
 const QUIET_DAYS = 3;
 const CORNER_KEPT = 12;
 const RECHECK_MS = 10 * 60_000;
+// A `fresh` read skips that memory, at most this often: the app asks once after an Uncensored turn ends.
+const FRESH_MS = 30_000;
 const MAX_STAR_CARDS = 3;
 const STAR_CARD_EVERY_MS = 3 * DAY;
 const FINAL: ReadonlySet<StarAnswer | null> = new Set(["starred", "opened", "already", "closed"]);
@@ -39,7 +43,8 @@ const asksSchema = z.array(z.object({ surface: z.enum(["popup", "card"]), at: z.
 const cardsSchema = z.array(z.string()).catch([]);
 const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z.string(), answer: z.string().nullable().catch(null), answered_at: z.string().nullable().catch(null) })).catch([]);
 const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema });
+const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300) }).nullable().catch(null);
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
@@ -54,10 +59,11 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   cards: value.cards.map((at) => Date.parse(at)),
   corner: value.corner.map((entry) => ({ card: entry.card, key: entry.key, at: Date.parse(entry.at), answer: entry.answer, answeredAt: entry.answered_at ? Date.parse(entry.answered_at) : null })),
   planLoops: value.plan_loops ?? null,
+  strike: value.strike ? { ...value.strike, at: Date.parse(value.strike.at) } : null,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -133,10 +139,10 @@ async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null
 
 const cacheKey = (deps: AppDeps, userId: string | null) => userId ? `${userId}:${cloudroom(deps).sandboxes.currentPlan() ?? ""}` : "local";
 
-export async function popupState(deps: AppDeps): Promise<PopupState | null> {
+export async function popupState(deps: AppDeps, fresh = false): Promise<PopupState | null> {
   const account = await cloudroom(deps).sandboxes.account();
   const key = cacheKey(deps, account?.userId ?? null);
-  if (cache?.key !== key || Date.now() - cache.at > RECHECK_MS) {
+  if (cache?.key !== key || Date.now() - cache.at > (fresh ? FRESH_MS : RECHECK_MS)) {
     const value = await load(deps, account !== null);
     if (!value) return cache?.key === key ? cache.value : null;
     cache = { key, at: Date.now(), value };
@@ -191,6 +197,15 @@ export async function recordPlanLoops(deps: AppDeps, event: "enabled" | "skipped
   const { ok } = z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ plan_loops: event }));
   if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null };
   return ok;
+}
+
+/** Saves "I understand" on the first-strike banner. The banner stays closed here even when the save fails (offline):
+ *  the website shows it again on a later read until the save lands. */
+export async function confirmStrike(deps: AppDeps): Promise<boolean> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) return false;
+  if (cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, strike: null };
+  return z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ strike: "seen" })).ok;
 }
 
 /** The account's call ticket: its booking link, its plan, and whether it had a call before. */

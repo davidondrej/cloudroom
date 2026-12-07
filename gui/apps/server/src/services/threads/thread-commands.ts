@@ -17,6 +17,7 @@ import {
   type ThreadStopIntent,
   type TurnSubmitTarget,
 } from "@cloudroom/host-daemon-contract";
+import { ensureLocalEngineForModel } from "@cloudroom/process-utils/local-models";
 import type { AppDeps, LoggedWorkSessionDeps } from "../../types.js";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import { ApiError } from "../../errors.js";
@@ -278,11 +279,28 @@ export async function buildExecutionOptions(
   return plan.resolvedExecution;
 }
 
+async function ensureLocalEngineForThreadTurn(
+  thread: Pick<Thread, "executionTarget">,
+  model: string | null | undefined,
+): Promise<void> {
+  if (thread.executionTarget === "cloud") return;
+  try {
+    await ensureLocalEngineForModel(model);
+  } catch (error) {
+    throw new ApiError(
+      502,
+      "local_engine_start_failed",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
 export async function buildThreadStartCommand(
   deps: LoggedWorkSessionDeps,
   args: ThreadStartCommandArgs,
 ): Promise<Extract<HostDaemonCommand, { type: "thread.start" }>> {
   await deps.providerRegistry.whenRegistrationsSettled();
+  await ensureLocalEngineForThreadTurn(args.thread, args.execution.model);
   const runtimeContext = await resolveThreadRuntimeCommandConfig(deps, {
     thread: args.thread,
     environment: args.environment,
@@ -385,6 +403,7 @@ export async function prepareTurnSubmitCommandPayload(
   args: PrepareTurnSubmitCommandPayloadArgs,
 ): Promise<PreparedTurnSubmitCommandPayload> {
   await deps.providerRegistry.whenRegistrationsSettled();
+  await ensureLocalEngineForThreadTurn(args.thread, args.execution.model);
   const resolvedProviderThreadId =
     args.providerThreadId ?? getLastProviderThreadId(deps, args.thread.id);
   const providerThreadId =

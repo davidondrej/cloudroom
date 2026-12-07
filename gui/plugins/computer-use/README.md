@@ -33,7 +33,7 @@ plugin asks the user once per thread, then forwards calls to a private
 ## Isolation
 
 - The driver runs with its own `HOME` under the plugin data folder, so it never shares config, caches, or pid files with a personal Cua install.
-- That `HOME` would reach apps the driver cold-starts, so on macOS the host starts a closed app first the driver's way (NSWorkspace in the background, `oapp` event, focus handed back) with the user's `HOME` and confirms it is running before handing off to `launch_app` (#942, #2745). If prelaunch fails, times out, or cannot be confirmed, the host returns an error instead of letting the driver cold-start the app with its private `HOME`.
+- On macOS the host starts a closed app first the driver's way (NSWorkspace in the background, `oapp` event, focus handed back) with the user's `HOME` and confirms it is running before handing off to `launch_app` (#942, #2745). If prelaunch fails, times out, or cannot be confirmed, the host returns an error instead of an unconfirmed driver launch. Inspector ports, new instances, and extra arguments go through the driver's own launch. Before Cua 0.73.1 that gave apps the driver's private `HOME`; since 0.73.1 the driver builds their environment from the user's account record (`HOME`, `USER`, `SHELL`), a fixed system `PATH`, and macOS's per-user `TMPDIR`, never its own environment.
 - Telemetry and update checks are off (`CUA_DRIVER_RS_TELEMETRY_ENABLED=false`, `CUA_DRIVER_RS_UPDATE_CHECK=false`).
 - Each thread uses one `session` label, so screenshots and snapshots stay valid across separate calls.
 

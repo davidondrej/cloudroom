@@ -965,13 +965,13 @@
 /* Top bar during a local model download: the logo and the download status take turns. */
 @keyframes room-brand-swap-mark {
   0%,
-  38%,
+  45%,
   100% {
     transform: translateY(0);
     opacity: 1;
   }
   50%,
-  88% {
+  95% {
     transform: translateY(-110%);
     opacity: 0;
   }
@@ -979,24 +979,24 @@
 
 @keyframes room-brand-swap-status {
   0%,
-  38%,
+  45%,
   100% {
     transform: translateY(110%);
     opacity: 0;
   }
   50%,
-  88% {
+  95% {
     transform: translateY(0);
     opacity: 1;
   }
 }
 
 .room-brand-swap-mark {
-  animation: room-brand-swap-mark 4.4s ease-in-out infinite;
+  animation: room-brand-swap-mark 11s ease-in-out infinite;
 }
 
 .room-brand-swap-status {
-  animation: room-brand-swap-status 4.4s ease-in-out infinite;
+  animation: room-brand-swap-status 11s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

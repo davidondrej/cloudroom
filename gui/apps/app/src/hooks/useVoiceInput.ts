@@ -259,50 +259,46 @@ async function transcribeRecordingGlobally(id: number): Promise<void> {
   }
 }
 
-function showGlobalUnsentRecordingToast(id: number): void {
+function showUnsentRecordingNotice(
+  id: number,
+  onTranscribe: () => void,
+): void {
   offeredRecordingIds.add(id);
   retryRecordingIds.delete(id);
   unsettledIds.add(id);
   removeDismissedRecording(id);
   appToast.warning("Voice recording saved on this device", {
-    id: recordingToastId(id),
     description: missingStartIds.has(id)
       ? `Recorded ${new Date(id).toLocaleString()}, but its start was not saved, so it likely can't be played or transcribed.`
       : id > 0
         ? `Recorded ${new Date(id).toLocaleString()}.`
         : "Your last recording.",
     duration: Infinity,
-    action: {
-      label: "Transcribe",
-      onClick: () => void transcribeRecordingGlobally(id),
-    },
-    extraActions: [
-      {
-        label: "Download",
-        onClick: (event) => downloadSavedRecording(event, id),
-      },
-    ],
-    cancel: { label: "Discard", onClick: () => forgetRecording(id) },
-    onClose: releaseSavedAudio(id),
-    onDismiss: releaseSavedAudio(id),
+    ...recoveryToast(id, onTranscribe, "Transcribe"),
+  });
+}
+
+function recoverUnsentVoiceRecordings(onOffer: (id: number) => void): void {
+  void loadWantedVoiceRecordings().then((saved) => {
+    for (const { id, file, keptText: text, missingStart, meta } of saved) {
+      if (retryRecordingIds.has(id)) continue;
+      const toastId = recordingToastId(id);
+      if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
+      savedAudio.set(id, file);
+      if (missingStart) missingStartIds.add(id);
+      if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
+      if (meta && !savedMeta.has(id)) savedMeta.set(id, meta);
+      onOffer(id);
+    }
   });
 }
 
 /** Offers saved IndexedDB voice recordings at app level, even when no composer is mounted (e.g. offline Local thread). */
 export function useGlobalVoiceRecordingRecovery(): void {
   useEffect(() => {
-    void loadWantedVoiceRecordings().then((saved) => {
-      for (const { id, file, keptText: text, missingStart, meta } of saved) {
-        if (retryRecordingIds.has(id)) continue;
-        const toastId = recordingToastId(id);
-        if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
-        savedAudio.set(id, file);
-        if (missingStart) missingStartIds.add(id);
-        if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
-        if (meta && !savedMeta.has(id)) savedMeta.set(id, meta);
-        showGlobalUnsentRecordingToast(id);
-      }
-    });
+    recoverUnsentVoiceRecordings((id) =>
+      showUnsentRecordingNotice(id, () => void transcribeRecordingGlobally(id)),
+    );
   }, []);
 }
 
@@ -360,11 +356,15 @@ function retryFromSaved(
   };
 }
 
-/** Retry, Download, and Discard for a saved recording. Only Discard deletes it. */
-function recoveryToast(id: number, retry: () => void): AppToastOptions {
+/** Primary action (Retry or Transcribe), Download, and Discard for a saved recording. Only Discard deletes it. */
+function recoveryToast(
+  id: number,
+  onAction: () => void,
+  actionLabel = "Retry",
+): AppToastOptions {
   return {
     id: recordingToastId(id),
-    action: { label: "Retry", onClick: retry },
+    action: { label: actionLabel, onClick: onAction },
     extraActions: [
       {
         label: "Download",
@@ -602,48 +602,23 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
 
   const showUnsentRecordingToast = useCallback(
     (id: number) => {
-      offeredRecordingIds.add(id);
-      retryRecordingIds.delete(id);
-      unsettledIds.add(id);
-      removeDismissedRecording(id);
-      appToast.warning("Voice recording saved on this device", {
-        id: recordingToastId(id),
-        description: missingStartIds.has(id)
-          ? `Recorded ${new Date(id).toLocaleString()}, but its start was not saved, so it likely can't be played or transcribed.`
-          : id > 0
-            ? `Recorded ${new Date(id).toLocaleString()}.`
-            : "Your last recording.",
-        duration: Infinity,
-        action: {
-          label: "Transcribe",
-          onClick: () => {
-            // Show progress here only if this composer is free; otherwise transcribe in the background.
-            if (
-              !openingRef.current &&
-              !recordingRef.current &&
-              !transcriptionRef.current
-            ) {
-              shownIdRef.current = id;
-            }
-            const file = savedAudio.get(id);
-            if (!file) return;
-            void transcribeRef.current(
-              id,
-              file,
-              (text, how) => onTranscriptRef.current(text, how),
-              { submit: false },
-            );
-          },
-        },
-        extraActions: [
-          {
-            label: "Download",
-            onClick: (event) => downloadSavedRecording(event, id),
-          },
-        ],
-        cancel: { label: "Discard", onClick: () => forgetRecording(id) },
-        onClose: releaseSavedAudio(id),
-        onDismiss: releaseSavedAudio(id),
+      showUnsentRecordingNotice(id, () => {
+        // Show progress here only if this composer is free; otherwise transcribe in the background.
+        if (
+          !openingRef.current &&
+          !recordingRef.current &&
+          !transcriptionRef.current
+        ) {
+          shownIdRef.current = id;
+        }
+        const file = savedAudio.get(id);
+        if (!file) return;
+        void transcribeRef.current(
+          id,
+          file,
+          (text, how) => onTranscriptRef.current(text, how),
+          { submit: false },
+        );
       });
     },
     [onTranscriptRef, transcribeRef],
@@ -661,18 +636,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       }
     }
     // Reads audio only for recordings not offered yet this session, never again on each mount (#3708).
-    void loadWantedVoiceRecordings().then((saved) => {
-      for (const { id, file, keptText: text, missingStart, meta } of saved) {
-        if (retryRecordingIds.has(id)) continue;
-        const toastId = recordingToastId(id);
-        if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
-        savedAudio.set(id, file);
-        if (missingStart) missingStartIds.add(id);
-        if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
-        if (meta && !savedMeta.has(id)) savedMeta.set(id, meta);
-        showUnsentRecordingToast(id);
-      }
-    });
+    recoverUnsentVoiceRecordings(showUnsentRecordingToast);
   }, [showUnsentRecordingToast]);
 
   const stopMediaStream = useCallback((target: MediaStream | null) => {

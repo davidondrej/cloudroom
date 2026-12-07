@@ -288,7 +288,7 @@ function repairLine(line: string): string {
     return markdownParenCloses[openParenIndex] ?? -1;
   };
 
-  const tryRepairAngleBracketWindows = (
+  const tryRepairAngleBracketLocal = (
     openAngleIndex: number,
   ): LinkRepair | null => {
     if (cachedCloseAngle === -1) {
@@ -300,10 +300,13 @@ function repairLine(line: string): string {
         return null;
       }
     }
+    const isWindows = isWindowsDriveLocalFilePath(
+      line.slice(openAngleIndex + 1, openAngleIndex + 4),
+    );
     if (
-      !isWindowsDriveLocalFilePath(
-        line.slice(openAngleIndex + 1, openAngleIndex + 4),
-      )
+      !isWindows &&
+      line.charCodeAt(openAngleIndex + 1) !== 47 &&
+      !line.startsWith("file://", openAngleIndex + 1)
     ) {
       return null;
     }
@@ -314,10 +317,7 @@ function repairLine(line: string): string {
       return null;
     }
     const rawDest = line.slice(openAngleIndex + 1, cachedCloseAngle);
-    if (!rawDest.includes("\\")) {
-      return null;
-    }
-    const normalized = rawDest.replaceAll("\\", "/");
+    const normalized = isWindows ? rawDest.replaceAll("\\", "/") : rawDest;
     if (
       parseLocalFileHref({
         absoluteLinks: TRUSTED_HOST,
@@ -376,18 +376,24 @@ function repairLine(line: string): string {
       line.charCodeAt(i + 1) === 40
     ) {
       const destStart = i + 2;
+      let firstNonSpace = destStart;
+      while (
+        firstNonSpace < line.length &&
+        isSpaceOrTab(line.charCodeAt(firstNonSpace))
+      ) {
+        firstNonSpace += 1;
+      }
       let repair: LinkRepair | null = null;
 
-      if (line.charCodeAt(destStart) === 60) {
-        repair = tryRepairAngleBracketWindows(destStart);
-      } else {
-        let firstNonSpace = destStart;
-        while (
-          firstNonSpace < line.length &&
-          isSpaceOrTab(line.charCodeAt(firstNonSpace))
-        ) {
-          firstNonSpace += 1;
+      if (line.charCodeAt(firstNonSpace) === 60) {
+        const angleRepair = tryRepairAngleBracketLocal(firstNonSpace);
+        if (angleRepair !== null) {
+          repair = {
+            ...angleRepair,
+            replacement: `${line.slice(destStart, firstNonSpace)}${angleRepair.replacement}`,
+          };
         }
+      } else {
         const isWindows = isWindowsDriveLocalFilePath(
           line.slice(firstNonSpace, firstNonSpace + 3),
         );

@@ -126,7 +126,12 @@ export class CloudSync {
     this.loadedFor = account;
     return this.loaded ??= this.writing
       .then(() => readFile(join(this.deps.config.dataDir, "cloudroom-thread-sync.json"), "utf8"))
-      .then((text) => syncSchema.parse(JSON.parse(text)), () => syncSchema.parse({}))
+      .then((text) => syncSchema.parse(JSON.parse(text)))
+      // Missing, or damaged (NUL bytes after a power loss, #3734): start over, as a new computer would.
+      .catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.deps.logger?.warn({ error: error instanceof Error ? error.name : typeof error }, "Cloud thread list state unreadable: starting over"); // Never the message: it can quote the file.
+        return syncSchema.parse({});
+      })
       .then((saved) => {
         const pendingByAccount: Record<string, string[]> = {};
         for (const [owner, ids] of Object.entries(saved.pendingDeletesByAccount)) {

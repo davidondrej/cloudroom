@@ -1,8 +1,16 @@
-import { atom, useAtom, useStore } from "jotai";
+import {
+  atom,
+  useAtom,
+  useStore,
+  type SetStateAction,
+  type WritableAtom,
+} from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { atomFamily } from "@/lib/atom-family";
 import { useCallback } from "react";
 import {
+  permissionModeInputSchema,
+  reasoningLevelSchema,
   serviceTierSchema,
   type PermissionMode,
   type ReasoningLevel,
@@ -27,29 +35,9 @@ export type StoredServiceTier = "" | ServiceTier;
 export type StoredReasoningLevel = "" | ReasoningLevel;
 export type StoredPermissionMode = "" | PermissionMode;
 
-type StringSelectionSetter = (value: string) => void;
-type StoredServiceTierSetter = (value: StoredServiceTier) => void;
-type StoredReasoningLevelSetter = (value: StoredReasoningLevel) => void;
-type StoredPermissionModeSetter = (value: StoredPermissionMode) => void;
-
-interface PersistedStringSelectionField {
-  setValue: StringSelectionSetter;
-  value: string;
-}
-
-interface PersistedServiceTierSelectionField {
-  setValue: StoredServiceTierSetter;
-  value: StoredServiceTier;
-}
-
-interface PersistedReasoningLevelSelectionField {
-  setValue: StoredReasoningLevelSetter;
-  value: StoredReasoningLevel;
-}
-
-interface PersistedPermissionModeSelectionField {
-  setValue: StoredPermissionModeSetter;
-  value: StoredPermissionMode;
+interface PersistedSelectionField<T extends string> {
+  setValue: (value: T) => void;
+  value: T;
 }
 
 interface PromptBoxProviderModelReasoningPreference {
@@ -59,38 +47,21 @@ interface PromptBoxProviderModelReasoningPreference {
   serviceTier?: ServiceTier;
 }
 
-function isReasoningLevel(value: string): value is ReasoningLevel {
-  return (
-    value === "none" ||
-    value === "low" ||
-    value === "medium" ||
-    value === "high" ||
-    value === "xhigh" ||
-    value === "ultracode" ||
-    value === "max" ||
-    value === "ultra"
-  );
+function createStoredSchemaParser<T extends string>(schema: {
+  safeParse: (value: string) => { success: true; data: T } | { success: false };
+}): (value: string) => "" | T | null {
+  return (value) => {
+    if (value === "") return "";
+    const parsed = schema.safeParse(value);
+    return parsed.success ? parsed.data : null;
+  };
 }
 
-function isPermissionMode(value: string): value is PermissionMode {
-  return value === "accept-edits" || value === "auto" || value === "full";
-}
-
-function isServiceTier(value: string): value is ServiceTier {
-  return serviceTierSchema.safeParse(value).success;
-}
-
-function isStoredServiceTier(value: string): value is StoredServiceTier {
-  return value === "" || isServiceTier(value);
-}
-
-function isStoredReasoningLevel(value: string): value is StoredReasoningLevel {
-  return value === "" || isReasoningLevel(value);
-}
-
-function isStoredPermissionMode(value: string): value is StoredPermissionMode {
-  return value === "" || isPermissionMode(value);
-}
+const parseStoredServiceTier = createStoredSchemaParser(serviceTierSchema);
+const parseStoredReasoningLevel = createStoredSchemaParser(reasoningLevelSchema);
+const parseStoredPermissionMode = createStoredSchemaParser(
+  permissionModeInputSchema,
+);
 
 const stringSelectionStorage = createTabScopedStorage<string>(
   {
@@ -106,8 +77,6 @@ const providerIdAtom = atomWithStorage<string>(
   stringSelectionStorage,
   { getOnInit: true },
 );
-const emptyModelAtom = atom("");
-const emptyReasoningLevelAtom = atom<StoredReasoningLevel>("");
 
 function getProviderSelectionStorageKey(
   storageKey: string,
@@ -126,30 +95,18 @@ function getLegacyProviderSelection(
   }, null);
 }
 
-function createProviderModelStorage(providerId: string) {
-  return createTabScopedStorage<string>(
-    {
-      parse: (storedValue, initialValue) =>
-        storedValue ??
-        getLegacyProviderSelection(providerId, MODEL_STORAGE_KEY) ??
-        initialValue,
-      serialize: (value) => value,
-    },
-    { persistInitialValue: true },
-  );
-}
-
 function createProviderSelectionStorage<T extends string>(
   providerId: string,
   storageKey: string,
-  isValid: (value: string) => value is T,
+  parseValue?: (value: string) => T | null,
 ) {
   return createTabScopedStorage<T>(
     {
       parse: (storedValue, initialValue) => {
         const value =
           storedValue ?? getLegacyProviderSelection(providerId, storageKey);
-        return value !== null && isValid(value) ? value : initialValue;
+        if (value === null) return initialValue;
+        return parseValue ? (parseValue(value) ?? initialValue) : (value as T);
       },
       serialize: (value) => value,
     },
@@ -157,50 +114,40 @@ function createProviderSelectionStorage<T extends string>(
   );
 }
 
-const modelAtomFamily = atomFamily((providerId: string) =>
-  atomWithStorage<string>(
-    getProviderSelectionStorageKey(MODEL_STORAGE_KEY, providerId),
-    "",
-    createProviderModelStorage(providerId),
-    { getOnInit: true },
-  ),
-);
-const serviceTierAtomFamily = atomFamily((providerId: string) =>
-  atomWithStorage<StoredServiceTier>(
-    getProviderSelectionStorageKey(SERVICE_TIER_STORAGE_KEY, providerId),
-    "",
-    createProviderSelectionStorage(
-      providerId,
-      SERVICE_TIER_STORAGE_KEY,
-      isStoredServiceTier,
+function createProviderSelectionAtomFamily<T extends string>(
+  storageKey: string,
+  parseValue?: (value: string) => T | null,
+) {
+  const emptyAtom = atom("" as T);
+  const family = atomFamily((providerId: string) =>
+    atomWithStorage<T>(
+      getProviderSelectionStorageKey(storageKey, providerId),
+      "" as T,
+      createProviderSelectionStorage(providerId, storageKey, parseValue),
+      { getOnInit: true },
     ),
-    { getOnInit: true },
-  ),
+  );
+  return { emptyAtom, family };
+}
+
+const modelSelection = createProviderSelectionAtomFamily<string>(MODEL_STORAGE_KEY);
+const serviceTierSelection = createProviderSelectionAtomFamily<StoredServiceTier>(
+  SERVICE_TIER_STORAGE_KEY,
+  parseStoredServiceTier,
 );
-const emptyServiceTierAtom = atom<StoredServiceTier>("");
-const reasoningLevelAtomFamily = atomFamily((providerId: string) =>
-  atomWithStorage<StoredReasoningLevel>(
-    getProviderSelectionStorageKey(REASONING_STORAGE_KEY, providerId),
-    "",
-    createProviderSelectionStorage(
-      providerId,
-      REASONING_STORAGE_KEY,
-      isStoredReasoningLevel,
-    ),
-    { getOnInit: true },
-  ),
-);
+const reasoningLevelSelection =
+  createProviderSelectionAtomFamily<StoredReasoningLevel>(
+    REASONING_STORAGE_KEY,
+    parseStoredReasoningLevel,
+  );
+
 const permissionModePreferenceStorage =
   createTabScopedStorage<StoredPermissionMode>(
     {
-      parse: (storedValue, initialValue) => {
-        if (storedValue === "workspace-write") {
-          return "accept-edits";
-        }
-        return storedValue !== null && isStoredPermissionMode(storedValue)
-          ? storedValue
-          : initialValue;
-      },
+      parse: (storedValue, initialValue) =>
+        storedValue === null
+          ? initialValue
+          : (parseStoredPermissionMode(storedValue) ?? initialValue),
       serialize: (value) => value,
     },
     { persistInitialValue: true },
@@ -226,7 +173,6 @@ const projectEnvironmentSelectionAtomFamily = atomFamily((projectId: string) =>
     { getOnInit: true },
   ),
 );
-
 const machineSelectionAtomFamily = atomFamily((projectId: string) =>
   atomWithStorage<string>(
     getProjectScopedStorageKey(MACHINE_STORAGE_KEY, projectId),
@@ -236,18 +182,44 @@ const machineSelectionAtomFamily = atomFamily((projectId: string) =>
   ),
 );
 
-export function usePromptBoxMachinePreference(
-  projectId: string,
-): PersistedStringSelectionField {
-  const [value, setAtomValue] = useAtom(machineSelectionAtomFamily(projectId));
+type SelectionAtom<T extends string> = WritableAtom<
+  T,
+  [SetStateAction<T>],
+  void
+>;
+
+function usePersistedSelectionField<T extends string>(
+  selectionAtom: SelectionAtom<T>,
+): PersistedSelectionField<T> {
+  const [value, setAtomValue] = useAtom(selectionAtom);
   const setValue = useCallback(
-    (nextValue: string) => setAtomValue(nextValue),
+    (nextValue: T) => {
+      setAtomValue(nextValue);
+    },
     [setAtomValue],
   );
-  return { value, setValue };
+  return { setValue, value };
 }
 
-export function usePromptBoxProviderPreference(): PersistedStringSelectionField {
+function useProviderSelectionField<T extends string>(
+  selection: {
+    emptyAtom: SelectionAtom<T>;
+    family: (providerId: string) => SelectionAtom<T>;
+  },
+  providerId: string,
+): PersistedSelectionField<T> {
+  return usePersistedSelectionField(
+    providerId ? selection.family(providerId) : selection.emptyAtom,
+  );
+}
+
+export function usePromptBoxMachinePreference(
+  projectId: string,
+): PersistedSelectionField<string> {
+  return usePersistedSelectionField(machineSelectionAtomFamily(projectId));
+}
+
+export function usePromptBoxProviderPreference(): PersistedSelectionField<string> {
   const [value, setAtomValue] = useAtom(providerIdAtom);
   const setValue = useCallback(
     (nextValue: string) => {
@@ -267,50 +239,20 @@ export function usePromptBoxProviderPreference(): PersistedStringSelectionField 
 
 export function usePromptBoxModelPreference(
   providerId: string,
-): PersistedStringSelectionField {
-  const selectionAtom = providerId
-    ? modelAtomFamily(providerId)
-    : emptyModelAtom;
-  const [value, setAtomValue] = useAtom(selectionAtom);
-  const setValue = useCallback(
-    (nextValue: string) => {
-      setAtomValue(nextValue);
-    },
-    [setAtomValue],
-  );
-  return { setValue, value };
+): PersistedSelectionField<string> {
+  return useProviderSelectionField(modelSelection, providerId);
 }
 
 export function usePromptBoxServiceTierPreference(
   providerId: string,
-): PersistedServiceTierSelectionField {
-  const selectionAtom = providerId
-    ? serviceTierAtomFamily(providerId)
-    : emptyServiceTierAtom;
-  const [value, setAtomValue] = useAtom(selectionAtom);
-  const setValue = useCallback(
-    (nextValue: StoredServiceTier) => {
-      setAtomValue(nextValue);
-    },
-    [setAtomValue],
-  );
-  return { setValue, value };
+): PersistedSelectionField<StoredServiceTier> {
+  return useProviderSelectionField(serviceTierSelection, providerId);
 }
 
 export function usePromptBoxReasoningLevelPreference(
   providerId: string,
-): PersistedReasoningLevelSelectionField {
-  const selectionAtom = providerId
-    ? reasoningLevelAtomFamily(providerId)
-    : emptyReasoningLevelAtom;
-  const [value, setAtomValue] = useAtom(selectionAtom);
-  const setValue = useCallback(
-    (nextValue: StoredReasoningLevel) => {
-      setAtomValue(nextValue);
-    },
-    [setAtomValue],
-  );
-  return { setValue, value };
+): PersistedSelectionField<StoredReasoningLevel> {
+  return useProviderSelectionField(reasoningLevelSelection, providerId);
 }
 
 export function useSetPromptBoxProviderModelReasoningPreference(): (
@@ -320,43 +262,29 @@ export function useSetPromptBoxProviderModelReasoningPreference(): (
   return useCallback(
     ({ providerId, model, reasoningLevel, serviceTier }) => {
       if (providerId.length === 0) return;
-      store.set(modelAtomFamily(providerId), model);
+      store.set(modelSelection.family(providerId), model);
       if (reasoningLevel !== undefined) {
-        store.set(reasoningLevelAtomFamily(providerId), reasoningLevel);
+        store.set(reasoningLevelSelection.family(providerId), reasoningLevel);
       }
       if (serviceTier !== undefined) {
-        store.set(serviceTierAtomFamily(providerId), serviceTier);
+        store.set(serviceTierSelection.family(providerId), serviceTier);
       }
     },
     [store],
   );
 }
 
-export function usePromptBoxPermissionModePreference(): PersistedPermissionModeSelectionField {
-  const [value, setAtomValue] = useAtom(permissionModeAtom);
-  const setValue = useCallback(
-    (nextValue: StoredPermissionMode) => {
-      setAtomValue(nextValue);
-    },
-    [setAtomValue],
-  );
-  return { setValue, value };
+export function usePromptBoxPermissionModePreference(): PersistedSelectionField<StoredPermissionMode> {
+  return usePersistedSelectionField(permissionModeAtom);
 }
 
 export function usePromptBoxEnvironmentPreference(
   projectId?: string | null,
-): PersistedStringSelectionField {
+): PersistedSelectionField<string> {
   const normalizedProjectId = projectId?.trim();
-  const atom =
+  const selectionAtom =
     normalizedProjectId && normalizedProjectId.length > 0
       ? projectEnvironmentSelectionAtomFamily(normalizedProjectId)
       : environmentSelectionAtom;
-  const [value, setAtomValue] = useAtom(atom);
-  const setValue = useCallback(
-    (nextValue: string) => {
-      setAtomValue(nextValue);
-    },
-    [setAtomValue],
-  );
-  return { setValue, value };
+  return usePersistedSelectionField(selectionAtom);
 }

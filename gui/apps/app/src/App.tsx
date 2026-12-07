@@ -11,6 +11,7 @@ import { AppLayout } from "./components/layout/AppLayout";
 import { CloudroomAccountPanels } from "./components/CloudroomAccountPanels";
 import { Onboarding } from "./components/Onboarding";
 import { StarPrompt } from "./components/StarPrompt";
+import { StrikeWarning } from "./components/StrikeWarning";
 import { PlanLoops } from "./components/PlanLoops";
 import { Wrapped } from "./components/Wrapped";
 import { MoveToApplicationsPrompt } from "./components/MoveToApplicationsPrompt";
@@ -455,6 +456,7 @@ export function App() {
               <CreditsExplainer />
               <PlanLoops />
               <StarPrompt />
+              <StrikeWarning />
               <Wrapped />
               <PartnerCard />
               <CallTicket />

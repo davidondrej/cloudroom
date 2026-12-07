@@ -53,11 +53,13 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
     )?.reasoningEffort ??
     supportedReasoningEfforts[0]?.reasoningEffort ??
     "none";
+  const hideRouteProvider =
+    model.provider === "uncensored" || model.provider === "cloudroom";
   return {
     id: canonicalId,
     model: canonicalId,
     displayName: model.name,
-    routeProviderId: model.provider,
+    ...(hideRouteProvider ? {} : { routeProviderId: model.provider }),
     description: describePiModel(model),
     supportedReasoningEfforts,
     defaultReasoningEffort,
@@ -157,9 +159,10 @@ function describePiModel(model: PiCatalogModel): string {
   // Cloudroom Agent and Uncensored run on this bridge but aren't "via Pi" to the user.
   if (model.provider === "cloudroom") return "A mix of frontier models";
   if (model.provider === "uncensored") {
+    if (model.id.startsWith("e2ee-")) return "Private TEE enclave (private ZDR)";
     return model.input.includes("image")
-      ? "Uncensored coding & reasoning (private ZDR, vision)"
-      : "Private TEE enclave on Venice (private ZDR)";
+      ? "Uncensored coding & reasoning (vision)"
+      : "Uncensored coding & reasoning";
   }
   if (isLocalProviderId(model.provider)) {
     const label =

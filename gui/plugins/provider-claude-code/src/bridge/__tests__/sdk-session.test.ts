@@ -570,6 +570,22 @@ describe("SdkSession", () => {
           rmSync(join(root, "CLAUDE.local.md"));
         }
 
+        // 3c. Cloudroom Agent's and Uncensored's inference tokens: their whole Pi homes.
+        for (const plugin of ["provider-cloudroom-agent", "provider-uncensored"]) {
+          const piHome = join(dataDir, "plugins", plugin, "bridge-data", "pi-home");
+          const tokenSecret = `SECRET_PI_TOKEN_${plugin}`;
+          mkdirSync(piHome, { recursive: true });
+          writeFileSync(join(piHome, "token"), tokenSecret);
+          expect(privateDataReadDenyRules({ ROOM_DATA_DIR: dataDir })).toContain(
+            `Read(/${piHome})`,
+          );
+          symlinkSync(join(piHome, "token"), join(root, "CLAUDE.local.md"));
+          expect(
+            readProjectInstructions(root, { ROOM_DATA_DIR: dataDir, HOME: root }),
+          ).not.toContain(tokenSecret);
+          rmSync(join(root, "CLAUDE.local.md"));
+        }
+
         // 4. Legitimate intra-folder symlinks and symlinked workspace roots still work.
         const realRepo = join(root, "real-repo");
         const linkedWorkspace = join(root, "linked-workspace");

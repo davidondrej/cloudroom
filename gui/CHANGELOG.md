@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 193
+
+Kimi and Ergo join Uncensored (2026-12-07)
+
+### Changes
+
+- Uncensored adds Kimi K3.1 Pro and Amazon Ergo abliterated models, and new models now appear without an app update.
+- Hermes lists each local model once, and its picker drops a Standard/Fast switch that did nothing.
+- LM Studio models that keep part of their weights in a second file now load, and adapter files no longer show up as models.
+- Local Ollama models get their full context window, and the built-in engine starts on its own and restarts cleanly.
+- The thread list no longer freezes on big accounts, and a damaged Cloud sync file no longer crashes the app.
+- Security fixes.
+
 ## 192
 
 The Director shows you around (2026-12-06)

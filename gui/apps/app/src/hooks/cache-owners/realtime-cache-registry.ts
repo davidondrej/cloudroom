@@ -80,6 +80,7 @@ import {
 } from "../queries/query-keys";
 import { systemEnvironmentProvidersQueryKey } from "../queries/environment-provider-queries";
 import { schedulePluginFrontendReconcile } from "../../lib/plugin-frontend-lazy";
+import { checkStrikeSoon } from "../../lib/popups";
 import {
   getProjectListInvalidationQueryKeys,
   getProjectPromptHistoryInvalidationQueryKeys,
@@ -500,6 +501,7 @@ export const REALTIME_THREAD_CHANGE_REGISTRY = {
       dirtyThreadPullRequestQueryForCompletedTurn,
       dirtyThreadFileExistenceQueries,
       dirtyThreadTurnRequestQueries,
+      checkStrikeForCompletedUncensoredTurn,
     ],
   },
   "history-rewritten": {
@@ -1077,6 +1079,27 @@ function dirtyThreadPullRequestQueryForCompletedTurn({
     );
   const environmentId = cachedThread?.environmentId;
   return environmentId ? [environmentPullRequestQueryKey(environmentId)] : [];
+}
+
+/** An Uncensored turn just ended: ask the website once whether it earned a strike (docs/scopes/uncensored.md). */
+function checkStrikeForCompletedUncensoredTurn({
+  eventTypes,
+  queryClient,
+  threadId,
+}: ThreadRealtimeDirtyContext): QueryKey[] {
+  if (!threadId || !eventTypes?.includes("turn/completed")) {
+    return [];
+  }
+  const cachedThread =
+    queryClient.getQueryData<ThreadWithRuntime>(threadQueryKey(threadId)) ??
+    getCachedThreadListPlaceholder(queryClient, threadId) ??
+    getCachedSidebarNavigationThreads(queryClient).find(
+      (thread) => thread.id === threadId,
+    );
+  if (cachedThread?.providerId === "uncensored") {
+    checkStrikeSoon(queryClient);
+  }
+  return [];
 }
 
 function dirtyThreadTerminalQueries({

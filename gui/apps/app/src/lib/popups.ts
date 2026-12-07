@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
 
@@ -8,16 +8,21 @@ const ORDER = ["credits", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
 type Detail = "starred" | "opened" | "already" | "migrated";
 export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null };
+/** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
+export type Strike = { at: number; label: string; detail: string };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
 const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
+const STRIKE_PATH = "/api/v1/cloudroom/strike";
+// The website saves a strike a few seconds after the message that caused it.
+const STRIKE_CHECK_MS = 8_000;
 const KEY = ["cloudroom-popups"];
 const DAY = 86_400_000;
 const UNSAVED_KEY = "cloudroom.popups.unsaved";
 const LEGACY_KEYS: Partial<Record<Popup, string>> = { credits: "cloudroom.creditsExplainerSeen", install: "cloudroom.installApp.dismissed" };
 const statusAtom = atom<Partial<Record<Popup, boolean | null>>>({});
-const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | null>(null);
+const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | "strike" | null>(null);
 
 const send = async (body: { popup: Popup | "star_card" | "cloud_card"; event: "shown" | "closed"; detail?: Detail }) => {
   const response = await fetchWithAppSurface(PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -139,6 +144,30 @@ export function usePlanLoopsPopup() {
   return { offer, save, refresh };
 }
 
+/** The first-strike banner, riding on the shared pop-up query. `confirm` closes it at once and saves "I understand". */
+export function useStrikeWarning() {
+  const strike = usePopupState().data?.strike ?? null;
+  const client = useQueryClient();
+  const confirm = useCallback(() => {
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: null });
+    void fetchWithAppSurface(STRIKE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
+  }, [client]);
+  return { strike, confirm };
+}
+
+let strikeCheck: ReturnType<typeof setTimeout> | null = null;
+/** Asks the website for a new strike once, shortly after an Uncensored turn ends. No polling. */
+export function checkStrikeSoon(client: QueryClient) {
+  if (strikeCheck) return;
+  strikeCheck = setTimeout(() => {
+    strikeCheck = null;
+    void fetchWithAppSurface(`${PATH}?fresh=1`).then(async (response) => {
+      const fresh = response.ok ? await response.json() as State | null : null;
+      if (fresh) client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: fresh.strike ?? null });
+    }).catch(() => undefined);
+  }, STRIKE_CHECK_MS);
+}
+
 export function usePopup(id: Popup, eligible: boolean | null) {
   const state = usePopupState().data;
   const client = useQueryClient();
@@ -167,7 +196,7 @@ export function usePopup(id: Popup, eligible: boolean | null) {
 
 /** A pop-up with its own rules (the one after buying a plan) takes the one pop-up slot while it wants to show, so
  *  no other pop-up opens over it. False while another one is open: it waits its turn. */
-export function usePopupSlot(id: "plan" | "computer-access", wants: boolean): boolean {
+export function usePopupSlot(id: "plan" | "computer-access" | "strike", wants: boolean): boolean {
   const [open, setOpen] = useAtom(openAtom);
   useEffect(() => {
     if (wants && open === null) setOpen(id);
