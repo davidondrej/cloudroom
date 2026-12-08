@@ -11,10 +11,18 @@ import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/config/skill-storage-paths";
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
-import { getAppSettings } from "@cloudroom/db";
+import {
+  AsyncSearchIndex,
+  CloudHistoryCache,
+  getAppSettings,
+  LiveStreamBuffer,
+  registerThreadEventTruncateObserver,
+  registerThreadSearchObserver,
+  ThreadHistoryStore,
+} from "@cloudroom/db";
 import {
   detectLocalInference,
-  stopManagedLlamaServer,
+  shutdownManagedLlamaServer,
 } from "@cloudroom/process-utils/local-models";
 import { initDb } from "./db.js";
 import { createApp } from "./server.js";
@@ -85,6 +93,33 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     dataDir: serverConfig.ROOM_DATA_DIR,
     logger,
   });
+  const liveStreamBuffer = new LiveStreamBuffer();
+  const historyStore = new ThreadHistoryStore({
+    rootDir: join(serverConfig.ROOM_DATA_DIR, "history"),
+  });
+  const cloudHistoryCache = new CloudHistoryCache({
+    rootDir: join(serverConfig.ROOM_DATA_DIR, "cache", "cloud"),
+  });
+  const searchIndex = new AsyncSearchIndex({
+    dbPath: join(serverConfig.ROOM_DATA_DIR, "search.db"),
+    onError: (error) => logger.warn({ err: error }, "Async search index error"),
+  });
+  const stopSearchObserver = registerThreadSearchObserver(db, {
+    onDeleteThread: (threadId) => {
+      searchIndex.enqueueDeleteThread(threadId);
+      historyStore.deleteThread(threadId);
+      cloudHistoryCache.delete(threadId);
+      liveStreamBuffer.clearThread(threadId);
+    },
+    onUpsert: (segments) => searchIndex.enqueueUpsert(segments),
+  });
+  const stopTruncateObserver = registerThreadEventTruncateObserver(
+    db,
+    (threadId, keepThroughSequence) => {
+      historyStore.truncateAfter(threadId, keepThroughSequence);
+      liveStreamBuffer.clearThread(threadId);
+    },
+  );
   const hub = new NotificationHub();
   const watchInterests = new WatchInterestCoordinator({ db, hub });
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
@@ -249,6 +284,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       watchInterests,
       sharedPorts,
       workspaceReadCaches,
+      historyStore,
+      liveStreamBuffer,
+      cloudHistoryCache,
+      searchIndex,
     },
     { staticDir },
   );
@@ -256,6 +295,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const cloud = cloudroom({
     db, hub, config: runtimeConfig, providerRegistry, logger, lifecycleDedupers,
     machineAuth, pluginHostArtifacts, aiServices, skillTreeRegistry, telemetry, pendingInteractions,
+    historyStore, liveStreamBuffer, cloudHistoryCache, searchIndex,
   });
   cloud.start();
   telemetry.setPlanSource(() => cloud.sandboxes.currentPlan());
@@ -293,6 +333,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     plugins: pluginService,
     telemetry,
     terminalSessions,
+    historyStore,
+    liveStreamBuffer,
+    cloudHistoryCache,
+    searchIndex,
   };
   const providerModelCatalogPrewarm =
     installProviderModelCatalogPrewarm(sweepDeps);
@@ -316,7 +360,12 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   });
   injectWebSocket(server);
   // Daemons can only reconnect once the server listens, so their grace starts then (#1956).
-  const rearmDeadlines = () => startRunningTurnDeadlinesAfterRestart(sweepDeps);
+  const rearmDeadlines = () => {
+    startRunningTurnDeadlinesAfterRestart(sweepDeps);
+    void searchIndex.backfillFromDb(db).catch((error: unknown) => {
+      logger.warn({ err: error }, "Async search index backfill failed");
+    });
+  };
   if (server.listening) rearmDeadlines();
   else server.once("listening", rearmDeadlines);
 
@@ -386,7 +435,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
     shutdownPromise = (async () => {
       // The last events get as long as shutdown takes, and at most 1.5 s.
-      telemetry.flushFeatureUsage();
+      telemetry.flushHourly();
       const sendEvents = () => Promise.race([telemetry.flush(), new Promise((resolve) => setTimeout(resolve, 1_500))]);
       let lastEvents = sendEvents();
       providerModelCatalogPrewarm.stop();
@@ -403,7 +452,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopProjectSummaries();
       clearInterval(sweepInterval);
       stopProviderReconnectChecks();
-      await stopManagedLlamaServer().catch(() => {});
+      stopSearchObserver();
+      stopTruncateObserver();
+      await historyStore.flush().catch(() => {});
+      await searchIndex.close().catch(() => {});
+      await shutdownManagedLlamaServer().catch(() => {});
       pluginCatalogService.stopPeriodicRefresh();
       await pluginService.stopPeriodicUpdateChecks();
       await pluginService.stop().catch((error: unknown) => {

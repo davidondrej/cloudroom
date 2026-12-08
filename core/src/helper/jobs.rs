@@ -150,6 +150,15 @@ const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
+pub(super) const STAGED_CHANGED: &str =
+    "The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.";
+pub(super) const STAGED_UNCHECKED: &str = "This sandbox's room-cli is too old to send the SHA-256 that Ask first needs for a copy over 16 MiB, so nothing was copied. Push 16 MiB or less at a time, or try again after this sandbox next wakes, which updates it.";
+// Core's biggest copy (transfer.rs MAX), in at most 256 pieces.
+const STAGED_MAX: u64 = 2048 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x4;
+#[cfg(not(target_os = "macos"))]
+const O_NONBLOCK: i32 = 0o4000;
 const UNCONTAINED: &str =
     "This Mac can't make sure a read-only command leaves nothing running, so it did not run.";
 
@@ -568,9 +577,7 @@ pub(super) fn copy_command(
     command +=
         r#"clean() { find "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; "#;
     command += "trap 'clean; exit 1' HUP INT TERM; ";
-    if let Some(staged) = staged {
-        command += &format!("cat {staged}/* | ");
-    }
+    // A staged copy comes on stdin too: the helper reads and checks its pieces itself (staged_archive).
     command += &format!(r#"{COPY_TAR} -xzf - -C "$x/i"; c=$?; "#);
     // Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says which
     // check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
@@ -633,6 +640,67 @@ pub(super) fn as_copy(job: &mut Value, home: &Path, tmp: &Path) -> Option<String
     job["sandbox"] = json!(temp);
     job["place"] = json!([place, inside]);
     None
+}
+
+/// A staged push's archive, which the helper reads itself, never its unpack: read-only commands from any sandbox may write
+/// in /tmp/cloudroom.*, even after the pushing sandbox checked its pieces there. Pieces 00000, 00001, ... are read in
+/// order, at most 2,048 of them and 2 GiB in all, each a regular file with no other link and never through a symlink,
+/// into an unnamed file in `data`, Cloudroom's folder, which read-only commands can neither read nor write. Their SHA-256
+/// must be `input`, the job's input in hex, which room-cli sends for a staged push. An older room-cli sends none: its push
+/// runs unchecked only at Full, where any sandbox may change the Mac anyway (refusal). Same as client.py's
+/// staged_archive.
+pub(super) fn staged_archive(
+    staged: &str,
+    input: &str,
+    data: &Path,
+) -> std::result::Result<std::fs::File, ()> {
+    use std::io::{Read, Seek, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let sent = unhex(input).ok_or(())?;
+    let path = data.join(format!(".staged.{}", super::uuid4().map_err(drop)?));
+    let mut archive = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(drop)?;
+    std::fs::remove_file(&path).map_err(drop)?;
+    let (mut digest, mut size) = (ring::digest::Context::new(&ring::digest::SHA256), 0);
+    let mut buffer = vec![0; 1024 * 1024];
+    for index in 0..2048 {
+        let piece = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::O_NOFOLLOW | O_NONBLOCK)
+            .open(format!("{staged}/{index:05}"));
+        let piece = match piece {
+            Ok(piece) => piece,
+            Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return Err(()),
+        };
+        let info = piece.metadata().map_err(drop)?;
+        if !info.is_file() || info.nlink() != 1 {
+            return Err(());
+        }
+        let mut piece = piece.take(STAGED_MAX + 1 - size);
+        loop {
+            let read = piece.read(&mut buffer).map_err(drop)?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            digest.update(&buffer[..read]);
+            archive.write_all(&buffer[..read]).map_err(drop)?;
+        }
+        if size > STAGED_MAX {
+            return Err(());
+        }
+    }
+    if !sent.is_empty() && hex(digest.finish().as_ref()).as_bytes() != sent {
+        return Err(());
+    }
+    archive.rewind().map_err(drop)?;
+    Ok(archive)
 }
 
 /// Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
@@ -1614,6 +1682,11 @@ impl Jobs {
         if current != "ask" {
             return Some(NOT_APPROVED.into());
         }
+        // Its pieces may have changed since its sandbox checked them (staged_archive).
+        if job["copy"]["staged"].is_string() && job["stdin"].as_str().unwrap_or_default().is_empty()
+        {
+            return Some(STAGED_UNCHECKED.into());
+        }
         // Ask first shows, and then runs in, the same real folder: never the agent's text, whose `..` or links could point
         // elsewhere, such as a temp folder it filled.
         let cwd = job["cwd"]
@@ -1959,6 +2032,26 @@ impl Jobs {
             remove_temp(temp).await;
             return json!({"state": "done", "code": 126, "stdout": "", "stderr": hex(CHANGED.as_bytes()), "truncated": false});
         }
+        // A staged push unpacks from stdin the pieces the helper read and checked itself, as late as it can.
+        let archive = match job["copy"]["staged"].as_str() {
+            Some(staged) => {
+                let (staged, input) = (
+                    staged.to_owned(),
+                    job["stdin"].as_str().unwrap_or_default().to_owned(),
+                );
+                let data = data.to_owned();
+                match tokio::task::spawn_blocking(move || staged_archive(&staged, &input, &data))
+                    .await
+                {
+                    Ok(Ok(archive)) => Some(archive),
+                    _ => {
+                        remove_temp(temp).await;
+                        return json!({"state": "done", "code": 126, "stdout": "", "stderr": hex(STAGED_CHANGED.as_bytes()), "truncated": false});
+                    }
+                }
+            }
+            None => None,
+        };
         let mut result =
             json!({"state": "done", "code": 127, "stdout": "", "stderr": "", "truncated": false});
         let spawned = {
@@ -2047,10 +2140,21 @@ impl Jobs {
         let (stdout, out_task) = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
         let (stderr, err_task) = read(child.stderr.take().map(|pipe| Box::new(pipe) as _));
         let input = unhex(job["stdin"].as_str().unwrap_or_default()).unwrap_or_default();
-        if let Some(mut pipe) = child.stdin.take() {
-            tokio::spawn(async move {
-                let _ = pipe.write_all(&input).await;
-            });
+        match (child.stdin.take(), archive) {
+            // Through a pipe too, so the command never gets the file.
+            (Some(pipe), Some(mut archive)) => {
+                if let Ok(pipe) = pipe.into_owned_fd() {
+                    tokio::task::spawn_blocking(move || {
+                        std::io::copy(&mut archive, &mut std::fs::File::from(pipe))
+                    });
+                }
+            }
+            (Some(mut pipe), None) => {
+                tokio::spawn(async move {
+                    let _ = pipe.write_all(&input).await;
+                });
+            }
+            _ => {}
         }
         let status = child.wait().await;
         if let Some(mark) = &mark

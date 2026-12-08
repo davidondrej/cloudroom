@@ -321,7 +321,12 @@ describe("public thread banner actions", () => {
       );
 
       expect(response.status).toBe(200);
-      expect(responder.requests).toHaveLength(0);
+      // The send checks gpt-5 against the model catalog (#3815), but never steers.
+      expect(
+        responder.requests.filter(
+          ({ command }) => command.type !== "provider.list_models",
+        ),
+      ).toHaveLength(0);
       expect(
         listQueuedThreadMessages(harness.db, fixture.threadId).map((row) =>
           JSON.parse(row.content),

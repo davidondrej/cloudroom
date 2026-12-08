@@ -28,6 +28,8 @@ import { parseSocketMessage } from "./decode-payload.js";
 import type { PluginService } from "../services/plugins/plugin-service.js";
 import { resumeEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
 
+const DAEMON_HEARTBEAT_DB_WRITE_INTERVAL_MS = 3_000;
+
 interface DaemonSocket {
   close(code?: number, reason?: string): void;
   send(data: string): void;
@@ -132,18 +134,42 @@ export function onDaemonSocketMessage(
 
   try {
     runEventLoopWorkSync(`ws:daemon ${message.type}`, () => {
-      const session = requireAuthorizedOpenSession(deps.db, {
-        hostId: args.hostId,
-        sessionId: args.sessionId,
-      });
-      heartbeatSession(
-        deps.db,
-        session.id,
-        Math.max(
-          Date.now() + session.leaseTimeoutMs,
-          session.leaseExpiresAt + 1,
-        ),
-      );
+      const now = Date.now();
+      const cached = deps.hub.getDaemonHeartbeat(args.sessionId, args.hostId);
+      const persistIntervalMs = cached
+        ? Math.min(
+            DAEMON_HEARTBEAT_DB_WRITE_INTERVAL_MS,
+            Math.max(250, Math.floor(cached.leaseTimeoutMs / 4)),
+          )
+        : 0;
+      if (
+        cached !== null &&
+        message.type !== "heartbeat" &&
+        now - cached.persistedAt < persistIntervalMs
+      ) {
+        deps.hub.recordDaemonHeartbeat(args.sessionId, {
+          ...cached,
+          leaseExpiresAt: Math.max(
+            now + cached.leaseTimeoutMs,
+            cached.leaseExpiresAt + 1,
+          ),
+        });
+      } else {
+        const session = requireAuthorizedOpenSession(deps.db, {
+          hostId: args.hostId,
+          sessionId: args.sessionId,
+        });
+        const leaseExpiresAt = Math.max(
+          now + session.leaseTimeoutMs,
+          Math.max(session.leaseExpiresAt, cached?.leaseExpiresAt ?? 0) + 1,
+        );
+        heartbeatSession(deps.db, session.id, leaseExpiresAt);
+        deps.hub.recordDaemonHeartbeat(session.id, {
+          leaseExpiresAt,
+          leaseTimeoutMs: session.leaseTimeoutMs,
+          persistedAt: now,
+        });
+      }
       if (message.type === "environment-change") {
         notifyDaemonEnvironmentChange(deps, {
           hostId: args.hostId,

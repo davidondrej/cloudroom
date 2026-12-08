@@ -168,7 +168,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
+import { buildBackendCrashLogs, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -2696,7 +2696,7 @@ async function startOwnedRuntime(
       return;
     }
     setCurrentRuntime(null);
-    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: roomProcess.logs.text().split("\n").slice(-50).join("\n"), attempt });
+    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text()), attempt });
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
     // A crash while windows still restore shows once they exist.

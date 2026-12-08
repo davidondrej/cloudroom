@@ -1182,7 +1182,7 @@ describe("public thread interaction routes", () => {
           body: JSON.stringify({
             mode: "auto",
             input: [{ type: "text", text: "Run the command" }],
-            model: "openai/codex-mini",
+            model: "requested-model",
             permissionMode: "workspace-write",
           }),
         },

@@ -1,5 +1,6 @@
 import {
   createEventId,
+  getEnvironment,
   getProjectExecutionDefaults,
   getThreadExecutionOverride,
   setThreadExecutionOverride,
@@ -8,6 +9,7 @@ import {
 import {
   threadScope,
   THREAD_MODEL_SELECTION_OPERATION,
+  unofferedModelMessage,
   type AvailableModel,
   type CallerExecutionInputSource,
   type ReasoningLevel,
@@ -21,6 +23,7 @@ import type { ProviderRegistryService } from "../providers/provider-registry.js"
 import {
   providerSetupError,
   resolveSystemExecutionOptionsForValidation,
+  resolveSystemProviderModels,
 } from "../system/execution-options.js";
 import { appendThreadEventInTransaction, getLastExecutionOptions } from "./thread-events.js";
 import {
@@ -249,6 +252,44 @@ export async function recoverThreadModelOverride(
     thread: args.thread,
     patch,
   });
+}
+
+/** A message's model must be offered too, read in the thread's folder as a create's is (#3815). An override PATCH
+ *  checked, or the last turn's model, is not new, so a send that keeps the model reads no catalog. */
+export async function requireOfferedMessageModel(
+  deps: LoggedWorkSessionDeps,
+  thread: Thread,
+  payload: {
+    model?: string | undefined;
+    executionInputSources?: { model?: CallerExecutionInputSource } | undefined;
+  },
+): Promise<void> {
+  const { model } = payload;
+  // Without a source the plan ignores the model (buildExistingThreadExecutionInput).
+  if (
+    !model ||
+    (payload.executionInputSources && !payload.executionInputSources.model)
+  )
+    return;
+  const current =
+    getThreadExecutionOverride(deps.db, thread.id)?.modelOverride ??
+    getLastExecutionOptions(deps, thread.id)?.model;
+  if (model === current) return;
+  const environment =
+    thread.environmentId === null
+      ? null
+      : getEnvironment(deps.db, thread.environmentId);
+  const hostId = environment?.hostId;
+  if (!hostId) return;
+  const unoffered = await unofferedModelMessage(thread.providerId, model, () =>
+    resolveSystemProviderModels(deps, {
+      ...(environment.path ? { cwd: environment.path } : {}),
+      hostId,
+      providerId: thread.providerId,
+      requiredModel: model,
+    }),
+  );
+  if (unoffered !== null) throw new ApiError(400, "invalid_request", unoffered);
 }
 
 async function loadThreadProviderModels(

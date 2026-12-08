@@ -46,6 +46,7 @@ export interface ManagedProcessRun {
 
 export interface ChildProcessRun extends ManagedProcessRun {
   childProcess: ChildProcess;
+  getSpawnError(): Error | null;
 }
 
 // As long as the desktop app waits (STARTUP_TIMEOUT_MS): a first start after an update can take minutes on Windows.
@@ -79,7 +80,7 @@ export function toExitCode(result: ProcessExitResult): number {
 
 /** SIGTERM (or the given signal), then SIGKILL if the process is still alive after 5 s. */
 export async function stopProcess(childProcess: ChildProcess, name: string, signal: NodeJS.Signals): Promise<void> {
-  if (hasProcessExited(childProcess)) return;
+  if (hasProcessExited(childProcess) || childProcess.pid === undefined) return;
   childProcess.kill(signal);
   if ((await waitForProcessExitWithTimeout({ childProcess, timeoutMs: STOP_TIMEOUT_MS })) === "exited") return;
   log(yellow("!"), `${name} did not stop after ${STOP_TIMEOUT_MS}ms - sending SIGKILL`);
@@ -100,9 +101,20 @@ export function spawnManaged(args: {
     logDir: args.logDir,
     logName: logName(args.processName),
   });
+  let spawnError: Error | null = null;
+  const spawnFailed = new Promise<ProcessExitResult>((resolve) => {
+    childProcess.once("error", (error) => {
+      spawnError = error;
+      resolve({ code: 1, signal: null });
+    });
+  });
   return {
     childProcess,
-    exit: waitForProcessExit(childProcess).then((result) => ({ processName: args.processName, result })),
+    getSpawnError: () => spawnError,
+    exit: Promise.race([waitForProcessExit(childProcess), spawnFailed]).then((result) => ({
+      processName: args.processName,
+      result,
+    })),
     terminate: (signal) => stopProcess(childProcess, args.processName, signal),
   };
 }
@@ -264,6 +276,7 @@ export async function waitForServerHealth(args: {
   url: string;
   expectedLaunchId: string;
   childProcess?: ChildProcess | null;
+  getSpawnError?: () => Error | null;
   timeoutMs?: number;
 }): Promise<void> {
   const timedOut = awakeTimeout(args.timeoutMs ?? HEALTH_TIMEOUT_MS);
@@ -271,6 +284,8 @@ export async function waitForServerHealth(args: {
   const fail = (reason: string): Error =>
     new Error(foreign ? `${reason}: another server is already answering at ${args.url}` : reason);
   while (!timedOut()) {
+    const spawnError = args.getSpawnError?.();
+    if (spawnError) throw spawnError;
     if (args.childProcess && hasProcessExited(args.childProcess)) throw fail("Process exited before becoming healthy");
     try {
       const body = await getJson(args.url);
@@ -298,12 +313,15 @@ export async function waitForHostDaemonStatus(args: {
   expectedHostId: string;
   expectedServerUrl: string;
   childProcess?: ChildProcess | null;
+  getSpawnError?: () => Error | null;
   timeoutMs?: number;
 }): Promise<void> {
   const timedOut = awakeTimeout(args.timeoutMs ?? HEALTH_TIMEOUT_MS);
   const expectedServer = sameServer(args.expectedServerUrl);
   const statusUrl = `http://${ROOM_LOOPBACK_HOST}:${args.port}/status`;
   while (!timedOut()) {
+    const spawnError = args.getSpawnError?.();
+    if (spawnError) throw spawnError;
     if (args.childProcess && hasProcessExited(args.childProcess)) throw new Error("Host daemon exited before becoming ready");
     try {
       const status = daemonStatusSchema.safeParse(await getJson(statusUrl)).data;

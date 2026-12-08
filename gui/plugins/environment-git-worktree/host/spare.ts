@@ -12,7 +12,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { SPARE_DIR_PREFIX, sparePathIn, spareReadyPath } from "./paths.js";
-import { removeWorktree } from "./worktree.js";
+import { canRunHooks, removeWorktree, RESET_WORKTREE_ARGS } from "./worktree.js";
 
 const SPARE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 // Where Cloudroom starts parking unused worktrees: spares go before anyone's work does.
@@ -20,6 +20,9 @@ const LOW_DISK_BYTES = 30e9;
 // Git re-reads every file written in the same second as its index, so the
 // index is refreshed once the clock has moved on. Without it a claim is slow.
 const INDEX_SETTLE_MS = 1500;
+// Let the newly created thread attach and start its agent before rebuilding
+// the next spare across all CPU cores.
+const SPARE_BUILD_DELAY_MS = 3_000;
 
 /** Spares being claimed, built, or removed. Nobody waits: a busy spare is skipped. */
 const busy = new Set<string>();
@@ -36,19 +39,6 @@ async function lowOnDisk(dir: string): Promise<boolean> {
     (disk) => disk.bavail * disk.bsize < LOW_DISK_BYTES,
     () => false,
   );
-}
-
-let hookRunSupport: Promise<boolean> | undefined;
-/** A claim runs the post-checkout hook itself, which needs `git hook run` (Git 2.36). */
-function canRunHooks(cwd: string): Promise<boolean> {
-  hookRunSupport ??= runGit(["version"], { cwd }).then(
-    ({ stdout }) => {
-      const [, major, minor] = /(\d+)\.(\d+)/u.exec(stdout) ?? [];
-      return Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 36);
-    },
-    () => false,
-  );
-  return hookRunSupport;
 }
 
 /** Runs `work` as the spare's only user, or returns null when it already has one. */
@@ -109,6 +99,7 @@ export async function claimSpareWorktree(args: {
   targetPath: string;
   branchName: string;
   startPoint: string;
+  branchAlreadyChecked?: boolean;
   signal: AbortSignal;
 }): Promise<GitCommandResult | null> {
   const { sourcePath, sparePath, targetPath, signal } = args;
@@ -116,7 +107,8 @@ export async function claimSpareWorktree(args: {
     if (
       !(await canRunHooks(sourcePath)) ||
       // Older Git lets `checkout -B` take a branch another worktree is using.
-      (await findWorktreeForBranch(sourcePath, args.branchName)) !== null ||
+      (!args.branchAlreadyChecked &&
+        (await findWorktreeForBranch(sourcePath, args.branchName)) !== null) ||
       !(await fs.unlink(spareReadyPath(sparePath)).then(
         () => true,
         () => false,
@@ -182,6 +174,7 @@ export async function claimSpareWorktree(args: {
 
 async function build(args: BuildSpareArgs): Promise<void> {
   const { sourcePath, sparePath, env, signal } = args;
+  await delay(SPARE_BUILD_DELAY_MS, undefined, { signal });
   await removeUnusedSpares(args.worktreesRoot, env);
   await whileBusy(sparePath, async () => {
     if (
@@ -208,11 +201,7 @@ async function build(args: BuildSpareArgs): Promise<void> {
         ],
         { cwd: sourcePath, env, signal },
       );
-      await runGit(["-c", "checkout.workers=0", "reset", "--hard", "--quiet"], {
-        cwd: sparePath,
-        env,
-        signal,
-      });
+      await runGit(RESET_WORKTREE_ARGS, { cwd: sparePath, env, signal });
       await delay(INDEX_SETTLE_MS, undefined, { signal });
       await runGit(["update-index", "-q", "--refresh"], {
         cwd: sparePath,

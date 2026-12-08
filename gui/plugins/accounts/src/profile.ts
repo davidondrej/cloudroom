@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -55,6 +55,27 @@ async function linkOnWindows(target: string, link: string): Promise<void> {
         ? fs.cp(target, link, { preserveTimestamps: true })
         : Promise.reject(error),
     );
+}
+
+/**
+ * Names a new account's folder in `dir`. On Windows it is 8 characters, not a 36-character UUID: a synced plugin's hook
+ * (`<folder>\plugins\synced\<uuid>_<uuid>\<uuid>\…`) can pass the 260-character path limit (#3859). Creating the
+ * folder claims the name; one a record names, or one already on disk, gets a UUID instead. Old folders keep their names.
+ */
+export async function newProfile(
+  dir: string,
+  named: (name: string) => boolean,
+): Promise<string> {
+  if (process.platform !== "win32") return randomUUID();
+  const name = randomBytes(4).toString("hex");
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const claimed =
+    !named(name) &&
+    (await fs.mkdir(path.join(dir, name), { mode: 0o700 }).then(
+      () => true,
+      () => false,
+    ));
+  return claimed ? name : randomUUID();
 }
 
 export async function releaseProfile(profile: string): Promise<void> {

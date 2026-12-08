@@ -12,6 +12,7 @@ import { toolKindPresentation } from "./presentation.js";
 import {
   type AcpToolCallOperation,
   type AcpToolCallOperationInput,
+  type AcpToolCallOperationOptions,
   type AcpToolCallPathOptions,
   classifyAcpToolCall as classifyAcpToolCallOperation,
   extractAcpCommand,
@@ -77,7 +78,7 @@ function streamedArgsCommand(
 
 function classifyAcpPermission(
   toolCall: AcpPermissionToolCall,
-  options: AcpToolCallPathOptions | undefined,
+  options: AcpToolCallOperationOptions | undefined,
   streamedArgsTitle: string | undefined,
 ): AcpToolCallOperation {
   const own = classifyAcpToolCallOperation(toolCall, options);
@@ -200,13 +201,21 @@ export function buildAcpPermissionInteractionPayload(args: {
   classifyToolCall?: AcpDialectToolCallClassifier | undefined;
   // The bare title of the agent's own call that has its command only in the streamed args.
   streamedArgsTitle?: string | undefined;
+  commandTitleInCodeTicks?: boolean | undefined;
 }): PendingInteractionPayload {
   const toolCall = args.toolCall;
   const pathOptions = { cwd: args.cwd };
   const availableDecisions = buildAcpApprovalDecisions(args.options);
   const reason = permissionReason(toolCall) ?? null;
   const operation = toolCall
-    ? classifyAcpPermission(toolCall, pathOptions, args.streamedArgsTitle)
+    ? classifyAcpPermission(
+        toolCall,
+        {
+          ...pathOptions,
+          commandTitleInCodeTicks: args.commandTitleInCodeTicks,
+        },
+        args.streamedArgsTitle,
+      )
     : undefined;
   if (toolCall && operation?.kind === "file_change") {
     const ownPaths = extractAcpToolCallPaths(toolCall, pathOptions);

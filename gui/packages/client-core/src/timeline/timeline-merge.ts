@@ -166,6 +166,18 @@ function buildTimelineRowIdentityMap(
   return rowsById;
 }
 
+const serializedTimelineRows = new WeakMap<TimelineRow, string>();
+
+function serializeTimelineRow(row: TimelineRow): string {
+  const cached = serializedTimelineRows.get(row);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const serialized = JSON.stringify(row);
+  serializedTimelineRows.set(row, serialized);
+  return serialized;
+}
+
 function preserveTimelineRowIdentity({
   nextRows,
   previousRows,
@@ -173,10 +185,15 @@ function preserveTimelineRowIdentity({
   const previousRowsById = buildTimelineRowIdentityMap(previousRows);
   return nextRows.map((row) => {
     const previous = previousRowsById.get(row.id);
+    if (previous === undefined) {
+      return row;
+    }
+    if (previous.row === row) {
+      return previous.row;
+    }
     if (
-      previous &&
       previous.signature === timelineRowIdentitySignature(row) &&
-      JSON.stringify(previous.row) === JSON.stringify(row)
+      serializeTimelineRow(previous.row) === serializeTimelineRow(row)
     ) {
       return previous.row;
     }

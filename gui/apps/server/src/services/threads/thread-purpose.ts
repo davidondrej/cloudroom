@@ -124,6 +124,8 @@ export function installThreadPurpose(
     if (
       message.entity === "thread" &&
       message.changes.includes("status-changed") &&
+      (message.metadata?.statusChange === undefined ||
+        message.metadata.statusChange.status === "idle") &&
       !cloudTurnsElsewhere.has(message.id)
     ) {
       refresh(current, message.id);

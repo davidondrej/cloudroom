@@ -69,7 +69,7 @@ const FIRST: Omit<Grant, "token"> = {
   models: [
     {
       id: "deepseek-v4-1-flash-1017-uncensored",
-      name: "DeepSeek V4.1 Flash Uncensored",
+      name: "DeepSeek V4.1 Flash Abliterated",
       reasoning: true,
       input: ["text", "image"],
       contextWindow: 256_000,
@@ -88,17 +88,6 @@ const FIRST: Omit<Grant, "token"> = {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
-      id: "e2ee-deepseek-v4-1-flash-1017-abliterated",
-      name: "DeepSeek V4.1 Flash Abliterated",
-      reasoning: true,
-      input: ["text"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { minimal: null, low: null, medium: null, high: null, xhigh: null, max: null },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: false },
     },
   ],
 };

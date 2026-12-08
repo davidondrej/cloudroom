@@ -1,5 +1,6 @@
+import os from "node:os";
 import { describe, expect, it } from "vitest";
-import { resolveHostPlatform } from "./host-platform.js";
+import { fillAccountHome, resolveHostPlatform } from "./host-platform.js";
 
 describe("resolveHostPlatform", () => {
   it("reports each supported operating system", () => {
@@ -19,5 +20,26 @@ describe("resolveHostPlatform", () => {
 
   it("reports unknown for other operating systems", () => {
     expect(resolveHostPlatform("freebsd", {})).toBe("unknown");
+  });
+});
+
+describe("fillAccountHome", () => {
+  it("fills a missing or relative HOME from passwd on POSIX only (#3834)", () => {
+    const home = os.userInfo().homedir;
+    const unset: NodeJS.ProcessEnv = {};
+    const relative: NodeJS.ProcessEnv = { HOME: "home" };
+    const kept: NodeJS.ProcessEnv = { HOME: "/custom/home" };
+    const windows: NodeJS.ProcessEnv = {};
+    fillAccountHome(unset, "linux");
+    fillAccountHome(relative, "darwin");
+    fillAccountHome(kept, "linux");
+    fillAccountHome(windows, "win32");
+
+    expect([unset.HOME, relative.HOME, kept.HOME, windows.HOME]).toEqual([
+      home,
+      home,
+      "/custom/home",
+      undefined,
+    ]);
   });
 });

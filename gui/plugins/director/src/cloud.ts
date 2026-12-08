@@ -1,7 +1,20 @@
 import { z } from "zod";
+import { agentSpecSchema } from "./failover.js";
 import { learnedSchema } from "./learn.js";
-import { syncedStateSchema } from "./prompt.js";
 import { scansMapSchema, type ScanRecord } from "./scan.js";
+
+export const syncedStateSchema = z.object({
+  threadId: z.string(),
+  at: z.number(),
+  mode: z.enum(["learning", "auto", "off"]),
+  focus: z.string(),
+  promptHash: z.string(),
+  lessons: z.record(z.string(), z.string()),
+  pingsSinceSweep: z.number().int().nonnegative(),
+  sweepsSinceBaseline: z.number().int().nonnegative().default(0),
+  /** Thread ID -> stoppedAt ms when last listed, so re-stopped threads are never dropped across the 3m quiet window. */
+  sweepThreads: z.record(z.string(), z.number()),
+});
 
 /** Harnesses that can run inside a Cloud sandbox (mirrors `CLOUD_HARNESSES` in server/cloudroom/events.ts). */
 export const CLOUD_DIRECTOR_PROVIDERS = new Set([
@@ -51,6 +64,8 @@ const remoteStateSchema = z.object({
   welcomed: z.string().nullable().optional(),
   offeredMilestones: z.array(z.number().int().positive()).optional(),
   synced: syncedStateSchema.nullable().catch(null).optional(),
+  activeAgent: agentSpecSchema.nullable().catch(null).optional(),
+  limitedAgents: z.record(z.string(), z.number()).catch({}).optional(),
 }).passthrough();
 
 /** Extended `/api/desktop/director` answer (backwards-compatible with pre-migration responses). */

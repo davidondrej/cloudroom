@@ -36,6 +36,12 @@ export interface AcpToolCallPathOptions {
   cwd?: string | undefined;
 }
 
+export interface AcpToolCallOperationOptions extends AcpToolCallPathOptions {
+  // The agent's dialect wraps a command it names only in the title in Markdown
+  // code ticks. Any other title, and every rawInput.command, is used as sent.
+  commandTitleInCodeTicks?: boolean | undefined;
+}
+
 export function resolveAcpToolCallPath(
   value: string,
   options: AcpToolCallPathOptions | undefined,
@@ -47,14 +53,28 @@ export function resolveAcpToolCallPath(
   return path.resolve(cwd, value);
 }
 
+function stripCodeTicks(title: string): string {
+  const trimmed = title.trim();
+  return trimmed.length > 2 &&
+    trimmed.startsWith("`") &&
+    trimmed.endsWith("`") &&
+    !trimmed.slice(1, -1).includes("`")
+    ? trimmed.slice(1, -1)
+    : title;
+}
+
 export function extractAcpCommand(
   event: Pick<AcpToolCallOperationInput, "rawInput" | "title">,
+  commandTitleInCodeTicks = false,
 ): string | undefined {
   const parsed = acpRawInputCommandSchema.safeParse(event.rawInput);
   if (parsed.success && parsed.data.command.trim().length > 0) {
     return parsed.data.command;
   }
-  return toOptionalString(event.title);
+  const title = toOptionalString(event.title);
+  return title !== undefined && commandTitleInCodeTicks
+    ? stripCodeTicks(title)
+    : title;
 }
 
 function isNonBlank(value: string | undefined): value is string {
@@ -96,10 +116,13 @@ export function extractAcpToolCallPaths(
 
 export function classifyAcpToolCall(
   event: AcpToolCallOperationInput,
-  options?: AcpToolCallPathOptions,
+  options?: AcpToolCallOperationOptions,
 ): AcpToolCallOperation {
   if (event.kind === "execute") {
-    const command = extractAcpCommand(event);
+    const command = extractAcpCommand(
+      event,
+      options?.commandTitleInCodeTicks === true,
+    );
     if (command) {
       return { kind: "command", command };
     }

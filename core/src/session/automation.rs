@@ -204,11 +204,27 @@ async fn automation(
 /// harness starts at medium (Pi at its own level), as the website's `withAgent` saves it. What can't be checked here
 /// (a harness not set up, no model list) is left to the run.
 async fn check_agent(m: &Arc<Manager>, session: &str, input: &Body) -> Result<(), Failure> {
-    // Agents that take turns are checked by their runs: one Cloud can't run is skipped for the next.
-    let picked = input.harness.is_some() || input.model.is_some() || input.reasoning.is_some();
+    // One --agent is the loop's single agent, as --provider/--model/--reasoning (#3683). Agents that take turns are
+    // checked by their runs: one Cloud can't run is skipped for the next.
+    let (harness, picked_model, picked_reasoning, flag) = match input.agents.as_deref() {
+        Some([one]) => (
+            Some(&one.harness),
+            Some(&one.model),
+            one.reasoning.as_ref(),
+            "--agent",
+        ),
+        _ => (
+            input.harness.as_ref(),
+            input.model.as_ref(),
+            input.reasoning.as_ref(),
+            "--model or --reasoning",
+        ),
+    };
+    let picked = harness.is_some() || picked_model.is_some() || picked_reasoning.is_some();
     if !picked || !matches!(input.action.as_str(), "create" | "update") {
         return Ok(());
     }
+    // A base not found (no website, a failed list) still checks an Antigravity model whose harness is picked here.
     let base = if input.action == "create" {
         let local = m.local.lock().unwrap();
         // As the website's snapshot reads it: the model from the session's start.
@@ -218,17 +234,16 @@ async fn check_agent(m: &Arc<Manager>, session: &str, input: &Body) -> Result<()
             (Some(s.harness), model, s.reasoning.clone())
         })
     } else {
-        let Some(api) = &m.history.api else {
-            return Ok(());
+        let list = match &m.history.api {
+            Some(api) => api.post("automation", &json!({"action":"list"})).await.ok(),
+            None => None,
         };
-        let list = api.post("automation", &json!({"action":"list"})).await;
-        let loops = list
-            .ok()
-            .and_then(|list| list["automations"].as_array().cloned());
+        let loops = list.and_then(|list| list["automations"].as_array().cloned());
+        let id = input.id.as_deref().unwrap_or_default();
         loops
             .unwrap_or_default()
             .into_iter()
-            .find(|l| l["id"].as_str() == input.id.as_deref())
+            .find(|l| l["id"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(id)))
             .filter(|l| l["agent"].is_object())
             .map(|l| {
                 let text = |key: &str| l["agent"][key].as_str().map(str::to_owned);
@@ -239,21 +254,39 @@ async fn check_agent(m: &Arc<Manager>, session: &str, input: &Body) -> Result<()
                 )
             })
     };
-    let Some((base, model, reasoning)) = base else {
-        return Ok(());
-    };
-    let Some(kind) = input
-        .harness
-        .as_deref()
+    let found = base.is_some();
+    let (base, model, reasoning) = base.unwrap_or_default();
+    let Some(kind) = harness
+        .map(String::as_str)
         .map(runtime::Kind::named)
         .unwrap_or(base)
     else {
         return Ok(());
     };
     let same = Some(kind) == base;
-    let model = input.model.clone().or(model.filter(|_| same));
+    let model = picked_model.cloned().or(model.filter(|_| same));
+    let refuse = |detail: &str| {
+        Err(fail(
+            StatusCode::BAD_REQUEST,
+            &format!("Cloud can't run this loop's agent: {detail}. Pick another with {flag}."),
+        ))
+    };
+    // Antigravity starts only a model it offers, so another failed every run without a word (#3683). A level the model
+    // lacks it skips. Only this login's `agy models` answering now proves a model gone: never a saved list.
+    if kind == runtime::Kind::Antigravity
+        && let Some(selected) = model.as_deref().map(|m| kind.normalize_model(m))
+        && selected != "default"
+        && runtime::antigravity::lists(&m.config, &m.storage, selected).await == Some(false)
+    {
+        return refuse(&format!(
+            "Antigravity doesn't offer model {selected} here (see room-cli provider models antigravity)"
+        ));
+    }
+    if !found {
+        return Ok(());
+    }
     // As `withAgent`: the same harness keeps its effort, even none (then a start checks nothing either).
-    let reasoning = match input.reasoning.clone() {
+    let reasoning = match picked_reasoning.cloned() {
         Some(reasoning) => Some(reasoning),
         None if same => reasoning,
         None => (kind != runtime::Kind::Pi).then(|| "medium".into()),
@@ -272,7 +305,8 @@ async fn check_agent(m: &Arc<Manager>, session: &str, input: &Body) -> Result<()
     };
     // Codex, Claude and Cursor name what they offer.
     let selected = model.unwrap_or_else(|| m.config.harnesses[&kind].model.clone());
-    let detail = if kind == runtime::Kind::OpenCode {
+    // Antigravity's model list is a slow probe already run above, so its levels' check names no models.
+    let detail = if matches!(kind, runtime::Kind::OpenCode | runtime::Kind::Antigravity) {
         None
     } else {
         match m.model_catalog(kind).await {
@@ -280,13 +314,7 @@ async fn check_agent(m: &Arc<Manager>, session: &str, input: &Body) -> Result<()
             Err(_) => None,
         }
     };
-    let detail = detail.unwrap_or_else(|| format!("{error} {reasoning}"));
-    Err(fail(
-        StatusCode::BAD_REQUEST,
-        &format!(
-            "Cloud can't run this loop's agent: {detail}. Pick another with --model or --reasoning."
-        ),
-    ))
+    refuse(&detail.unwrap_or_else(|| format!("{error} {reasoning}")))
 }
 
 /// Clear errors before the website, which checks the cron itself.
@@ -926,6 +954,113 @@ fn keep_active(answer: &mut Value) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn one_agent_with_a_model_antigravity_lacks_is_refused() {
+        // #3683: `--agent antigravity,neon,max` was saved, then every run failed without a word.
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        use std::time::Duration;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let id = "0b6f3c8e-9d7a-4a59-8f8e-1c2d3e4f5a6b";
+        let saved = json!({"automations":[{"id":id,"agent":{"provider":"antigravity","model":"gemini-4-neon"}}]});
+        let routes = Router::new().route("/automation", post(move || async move { Json(saved) }));
+        tokio::spawn(async move { axum::serve(site, routes).await });
+        let dir = std::env::temp_dir().join(format!("cloudroom-3683-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // As core_fixture's #3350 case: the saved list has Hydrogen, whose live variant the merged catalog drops.
+        std::fs::write(
+            dir.join("cloudroom-models"),
+            "gemini-4-hydrogen\tH\tlow,high\tlow\n",
+        )
+        .unwrap();
+        let (agy, mode) = (dir.join("agy"), dir.join("agy.mode"));
+        let script = "#!/bin/sh\ncase $(cat \"$0\".mode 2>/dev/null) in fail) exit 1;; empty) echo none; exit 0;; esac\nprintf 'gemini-4-neon-low\\tN\\ngemini-4-neon-high\\tN\\ngemini-4-hydrogen-medium\\tH\\n'\n";
+        std::fs::write(&agy, script).unwrap();
+        std::fs::set_permissions(&agy, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let profile = crate::config::HarnessConfig {
+            binary: agy,
+            home: dir.clone(),
+            model: "default".into(),
+            provider: None,
+        };
+        let m = std::sync::Arc::new(
+            super::Manager::open(crate::config::Config {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                token: String::new(),
+                state_dir: dir.clone(),
+                repository: dir.clone(),
+                api_url: Some(url),
+                store: "test".into(),
+                instance: None,
+                account_home: dir.clone(),
+                default_harness: crate::runtime::Kind::Codex,
+                harnesses: [(crate::runtime::Kind::Antigravity, profile)].into(),
+                storage: None,
+                rpc_timeout: Duration::from_secs(30),
+                diagnostic_upload: Duration::from_secs(1),
+                previous_exit_wait: Duration::ZERO,
+            })
+            .unwrap(),
+        );
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p3683", "receipt", start).unwrap();
+        let check = async |body: serde_json::Value| {
+            let body = serde_json::from_value(body).unwrap();
+            super::check_agent(&m, "p3683", &body)
+                .await
+                .map_err(|e| (e.0.as_u16(), e.1.0["error"].to_string()))
+        };
+        let agent = |action: &str, model: &str| json!({"action":action,"id":id.to_uppercase(),"agents":[{"harness":"antigravity","model":model,"reasoning":"max"}]});
+        let refused = |flag: &str| {
+            (
+                400,
+                format!(
+                    "\"Cloud can't run this loop's agent: Antigravity doesn't offer model neon here (see room-cli provider models antigravity). Pick another with {flag}.\""
+                ),
+            )
+        };
+        for action in ["create", "update"] {
+            assert_eq!(check(agent(action, "neon")).await, Err(refused("--agent")));
+            for model in [
+                "gemini-4-neon",
+                "gemini-4-neon-high",
+                "gemini-4-hydrogen-medium",
+                "default",
+                "acp-default",
+            ] {
+                assert_eq!(check(agent(action, model)).await, Ok(()), "{model}");
+            }
+        }
+        // --model alone: the saved agent's harness, found by a loop ID in other letter case; unknown without one.
+        let model = |id: &str| json!({"action":"update","id":id,"model":"neon"});
+        assert_eq!(
+            check(model(&id.to_uppercase())).await,
+            Err(refused("--model or --reasoning"))
+        );
+        assert_eq!(
+            check(model("00000000-0000-4000-8000-000000000000")).await,
+            Ok(())
+        );
+        // A named harness is checked when the list misses the loop. A level Antigravity lacks is refused.
+        let missed = json!({"action":"update","id":"00000000-0000-4000-8000-000000000000","agents":[{"harness":"antigravity","model":"neon"}]});
+        assert_eq!(check(missed).await, Err(refused("--agent")));
+        let effort = json!({"action":"update","id":id,"agents":[{"harness":"antigravity","model":"gemini-4-neon","reasoning":"ultra"}]});
+        let invalid = "\"Cloud can't run this loop's agent: invalid reasoning effort ultra. Pick another with --agent.\"";
+        assert_eq!(check(effort).await, Err((400, invalid.into())));
+        // No live answer (failed, no rows, or a hosted profile signed out) refuses nothing: a saved list can lack this
+        // login's models.
+        for answer in ["fail", "empty", "signed out"] {
+            std::fs::write(&mode, answer).unwrap();
+            if answer == "signed out" {
+                std::fs::write(dir.join(".cloudroom-managed"), "").unwrap();
+            }
+            assert_eq!(check(agent("update", "neon")).await, Ok(()), "{answer}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn list_active_keeps_only_loops_that_are_on() {
         let mut answer = serde_json::json!({"automations": [

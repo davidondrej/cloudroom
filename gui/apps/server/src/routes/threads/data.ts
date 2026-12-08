@@ -99,7 +99,15 @@ import {
 import { previewTimelineResponseOutputs } from "../../services/threads/timeline-output-preview.js";
 import { computeTimelineRowDelta } from "@cloudroom/server-contract";
 import {
+  buildThreadConversationOutlineFromJournal,
+  buildThreadTimelineFromJournal,
+  buildTimelineTurnSummaryDetailsFromJournal,
+  extractJournalContextWindowUsage,
+  listMergedThreadStoredEventRows,
+} from "../../services/threads/history-timeline.js";
+import {
   findThreadEvent,
+  formatStoredEventRows,
   getLastThreadOutput,
   getOpenTurnWarning,
   getTurnErrorText,
@@ -448,6 +456,15 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
 
   get(routes.context, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (deps.historyStore?.hasHistory(thread.id)) {
+      return context.json({
+        usage: extractJournalContextWindowUsage(
+          deps.db,
+          thread.id,
+          deps.historyStore,
+        ),
+      });
+    }
     const sequenceStart =
       getLatestCompletedThreadContextClearSequence(deps.db, {
         threadId: thread.id,
@@ -478,9 +495,12 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       settings,
       thread.providerId,
     );
-    const maxSeq = getLatestThreadSequence(deps.db, {
-      threadId: thread.id,
-    });
+    const hasJournal = Boolean(deps.historyStore?.hasHistory(thread.id));
+    const maxSeq = Math.max(
+      getLatestThreadSequence(deps.db, { threadId: thread.id }),
+      hasJournal ? deps.historyStore!.getMaxSequence(thread.id) : 0,
+    );
+    const liveVersion = deps.liveStreamBuffer?.getVersion(thread.id) ?? 0;
     const eventBudget = deps.config.featureFlags.timelineWindowEventBudget;
     const keyArgs = {
       threadId: thread.id,
@@ -495,28 +515,49 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     };
     const cachedFull = timelineCache.getOrBuild(
       thread.id,
-      buildThreadTimelineCacheKey({ ...keyArgs, maxSeq }),
+      buildThreadTimelineCacheKey({ ...keyArgs, liveVersion, maxSeq }),
       () => {
-        const { profile, response } = buildThreadTimelineWithProfile(
-          deps.db,
-          thread,
-          {
-            completedTurnDisplay,
-            eventBudget,
-            includeDiagnosticOperations,
-            includeNestedRows,
-            maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-            maxSeq,
-            page,
-            providerDisplayName,
-            planCommand: resolveProviderPlanCommand(
-              deps.providerRegistry,
-              thread.providerId,
-            ),
-            summaryOnly,
-          },
+        const planCommand = resolveProviderPlanCommand(
+          deps.providerRegistry,
+          thread.providerId,
         );
-        slowTimelineBuildLogger.log({ profile, threadId: thread.id });
+        const response = hasJournal
+          ? buildThreadTimelineFromJournal(
+              deps.db,
+              thread,
+              deps.historyStore!,
+              {
+                completedTurnDisplay,
+                eventBudget,
+                includeDiagnosticOperations,
+                includeNestedRows,
+                page,
+                planCommand,
+                providerDisplayName,
+                summaryOnly,
+              },
+              deps.liveStreamBuffer,
+            )
+          : (() => {
+              const built = buildThreadTimelineWithProfile(deps.db, thread, {
+                completedTurnDisplay,
+                eventBudget,
+                includeDiagnosticOperations,
+                includeNestedRows,
+                liveStreamBuffer: deps.liveStreamBuffer,
+                maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
+                maxSeq,
+                page,
+                providerDisplayName,
+                planCommand,
+                summaryOnly,
+              });
+              slowTimelineBuildLogger.log({
+                profile: built.profile,
+                threadId: thread.id,
+              });
+              return built.response;
+            })();
         const truncated = truncateTimelineResponseOutputs(
           response,
           DEFAULT_MAX_INLINE_OUTPUT_CHARS,
@@ -538,17 +579,19 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     );
     const paramsKey = buildThreadTimelineParamsKey(keyArgs);
     const previous =
-      afterSequence === undefined
+      afterSequence === undefined || liveVersion > 0
         ? undefined
         : timelineLatestRowsCache.get(thread.id, paramsKey, afterSequence);
     const delta =
       previous === undefined
         ? undefined
         : computeTimelineRowDelta(previous.rows, full.rows);
-    timelineLatestRowsCache.set(thread.id, paramsKey, {
-      maxSeq,
-      rows: full.rows,
-    });
+    if (liveVersion === 0) {
+      timelineLatestRowsCache.set(thread.id, paramsKey, {
+        maxSeq,
+        rows: full.rows,
+      });
+    }
 
     return context.json(
       delta === undefined ? full : { ...full, rows: [], delta },
@@ -558,11 +601,16 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   get(routes.conversationOutline, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
 
-    const maxSeq = getLatestThreadSequence(deps.db, { threadId: thread.id });
-    const outlineSequence = getLatestStoredConversationOutlineSequence(
-      deps.db,
-      { threadId: thread.id },
+    const hasJournal = Boolean(deps.historyStore?.hasHistory(thread.id));
+    const maxSeq = Math.max(
+      getLatestThreadSequence(deps.db, { threadId: thread.id }),
+      hasJournal ? deps.historyStore!.getMaxSequence(thread.id) : 0,
     );
+    const outlineSequence = hasJournal
+      ? maxSeq
+      : getLatestStoredConversationOutlineSequence(deps.db, {
+          threadId: thread.id,
+        });
     const providerDisplayName = resolveThreadProviderDisplayName(
       deps,
       thread.providerId,
@@ -595,10 +643,17 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         ...(senderTitles ? { senderTitles } : {}),
       });
     }
-    const response = loadThreadConversationOutline(deps.db, thread, {
-      ...outlineOptions,
-      outlineSequence,
-    });
+    const response = hasJournal
+      ? buildThreadConversationOutlineFromJournal(
+          deps.db,
+          thread,
+          deps.historyStore!,
+          outlineOptions,
+        )
+      : loadThreadConversationOutline(deps.db, thread, {
+          ...outlineOptions,
+          outlineSequence,
+        });
     conversationOutlineCache.set(cacheKey, response.items);
     while (
       conversationOutlineCache.size > CONVERSATION_OUTLINE_CACHE_MAX_ENTRIES
@@ -619,7 +674,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   get(routes.timelineTurnSummaryDetails, (context, query) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const settings = getAppSettings(deps.db);
-    const details = buildTimelineTurnSummaryDetails(deps.db, thread, {
+    const detailArgs = {
       beforeCursor: query.beforeCursor,
       completedTurnDisplay: resolveThreadCompletedTurnDisplay(
         deps,
@@ -634,7 +689,15 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       turnId: query.turnId,
       sourceSeqStart: parseInteger(query.sourceSeqStart, "sourceSeqStart"),
       sourceSeqEnd: parseInteger(query.sourceSeqEnd, "sourceSeqEnd"),
-    });
+    };
+    const details = deps.historyStore?.hasHistory(thread.id)
+      ? buildTimelineTurnSummaryDetailsFromJournal(
+          deps.db,
+          thread,
+          deps.historyStore,
+          detailArgs,
+        )
+      : buildTimelineTurnSummaryDetails(deps.db, thread, detailArgs);
     const hydratedRows = attachTimelineRowSenders(deps.db, details.rows);
     return context.json(
       hydratedRows === details.rows ? details : { ...details, rows: hydratedRows },
@@ -646,12 +709,19 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     // A newer reply still being written, which `output` (the last finished one) doesn't include yet (#2451).
     const partialOutput =
       thread.status === "active"
-        ? getUnfinishedAgentMessageText(deps.db, thread.id)
+        ? (deps.liveStreamBuffer?.getUnfinishedAgentMessageText(thread.id) ??
+          getUnfinishedAgentMessageText(deps.db, thread.id))
         : null;
     // A busy thread's newest message may be progress, not a final answer (#3025).
     const outputInProgress = thread.status !== "idle" && thread.status !== "error";
     return context.json({
-      output: getLastThreadOutput(deps.db, thread.id),
+      output: getLastThreadOutput(
+        deps.db,
+        thread.id,
+        undefined,
+        false,
+        deps.historyStore,
+      ),
       ...(outputInProgress ? { outputInProgress } : {}),
       ...(partialOutput === null ? {} : { partialOutput }),
       // `thread show` reports why a thread failed (feedback #571, #390), or
@@ -708,24 +778,34 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   });
 
   get(routes.events, (context, query) => {
-    requirePublicThread(deps.db, context.req.param("id"));
-    return context.json(
-      listThreadEventRows(deps.db, {
-        threadId: context.req.param("id"),
-        afterSeq: parseOptionalInteger(query.afterSeq, "afterSeq"),
-        beforeSeq: parseOptionalInteger(query.beforeSeq, "beforeSeq"),
-        limit: parseBoundedPositiveOptionalInteger({
-          defaultValue: THREAD_EVENT_LIST_PAGE_SIZE,
-          max: THREAD_EVENT_LIST_PAGE_SIZE,
-          name: "limit",
-          value: query.limit,
-        }),
-        order: query.order,
-        types: parseThreadEventTypes(query.types),
-        itemKinds: parseThreadEventItemKinds(query.itemKinds),
-        compact: query.compact === "true",
+    const threadId = context.req.param("id");
+    requirePublicThread(deps.db, threadId);
+    const eventQuery = {
+      threadId,
+      afterSeq: parseOptionalInteger(query.afterSeq, "afterSeq"),
+      beforeSeq: parseOptionalInteger(query.beforeSeq, "beforeSeq"),
+      limit: parseBoundedPositiveOptionalInteger({
+        defaultValue: THREAD_EVENT_LIST_PAGE_SIZE,
+        max: THREAD_EVENT_LIST_PAGE_SIZE,
+        name: "limit",
+        value: query.limit,
       }),
-    );
+      order: query.order,
+      types: parseThreadEventTypes(query.types),
+      itemKinds: parseThreadEventItemKinds(query.itemKinds),
+      compact: query.compact === "true",
+    };
+    if (deps.historyStore?.hasHistory(threadId)) {
+      const mergedRows = listMergedThreadStoredEventRows(
+        deps.db,
+        deps.historyStore,
+        eventQuery,
+      );
+      return context.json(
+        formatStoredEventRows(deps.db, mergedRows, eventQuery.compact),
+      );
+    }
+    return context.json(listThreadEventRows(deps.db, eventQuery));
   });
 
   get(routes.eventWait, async (context, query) => {

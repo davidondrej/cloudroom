@@ -1,8 +1,12 @@
 const DEBOUNCE_WINDOW_MS = 300;
-const SKIP_SEGMENTS = new Set(["dist", "node_modules", ".git"]);
+const SKIP_SEGMENTS = new Set(["dist", "node_modules"]);
 
 export function isIgnoredPluginDevPath(relPath: string): boolean {
-  return relPath.split(/[\\/]/).some((seg) => SKIP_SEGMENTS.has(seg));
+  return relPath
+    .split(/[\\/]/)
+    .some(
+      (seg) => SKIP_SEGMENTS.has(seg) || (seg.startsWith(".") && seg !== "."),
+    );
 }
 
 export interface PluginDevLoopTargets {

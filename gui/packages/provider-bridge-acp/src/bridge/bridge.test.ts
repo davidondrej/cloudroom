@@ -3438,6 +3438,41 @@ describe("acp bridge", () => {
     },
   );
 
+  it.each([
+    ["cursor", "pnpm test"],
+    [undefined, "`pnpm test`"],
+  ])(
+    "shows a %s approval for a command named only in a code-tick title as %s (#3094)",
+    async (dialectId, command) => {
+      const { providerThreadId } = await startThread({
+        permissionMode: "accept-edits",
+        permissionEscalation: "ask",
+        ...(dialectId ? { dialectId } : {}),
+      });
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [
+            { type: "text", text: "request-titled-permission", mentions: [] },
+          ],
+        }),
+      );
+      const forwarded = await waitFor(
+        () =>
+          output.messages.find(
+            (message) =>
+              message.method === "interaction/request" &&
+              message.id !== undefined,
+          ),
+        "forwarded permission request",
+      );
+      expect(forwarded.params).toMatchObject({
+        payload: { subject: { kind: "command", command } },
+      });
+      await denyForwardedPermission();
+      await waitForTurnCompleted();
+    },
+  );
+
   it("answers session-grant decisions with the allow_always option", async () => {
     const { providerThreadId } = await startThread({
       permissionMode: "accept-edits",
@@ -3791,7 +3826,7 @@ describe("acp bridge", () => {
     expect(agentMessageTexts().join("")).toBe(reply);
   });
 
-  it("delivers stacked steers on the same turn", async () => {
+  it("delivers stacked steers on the same turn, in one prompt", async () => {
     const { providerThreadId } = await startThread();
     const turnId = sendTurnRequest("turn/start", providerThreadId, {
       input: [{ type: "text", text: "hang", mentions: [] }],
@@ -3811,14 +3846,18 @@ describe("acp bridge", () => {
 
     const completed = await waitForTurnCompleted();
     expect(completed).toMatchObject({ status: "completed" });
-    expect(agentMessageTexts().join("")).toContain("echo:first-steer");
-    expect(agentMessageTexts().join("")).toContain("echo:second-steer");
+    expect(agentMessageTexts().join("")).toContain(
+      "echo:first-steer\nsecond-steer",
+    );
     expect(threadEventsOfType("turn/started")).toHaveLength(1);
     expect(threadEventsOfType("turn/completed")).toHaveLength(1);
   });
 
-  it("cancels a stacked steer prompt that also hangs", async () => {
-    const { providerThreadId } = await startThread();
+  it("cancels a steer prompt that also hangs", async () => {
+    const promptLog = join(workspaceDir, "steer-hang-prompts.jsonl");
+    const { providerThreadId } = await startThread({
+      envVars: { FAKE_ACP_PROMPT_LOG: promptLog },
+    });
     const turnId = sendTurnRequest("turn/start", providerThreadId, {
       input: [{ type: "text", text: "hang", mentions: [] }],
     });
@@ -3828,6 +3867,10 @@ describe("acp bridge", () => {
       expectedTurnId: "turn-1",
       input: [{ type: "text", text: "hang again", mentions: [] }],
     });
+    await waitFor(
+      () => (loggedPrompts(promptLog).length === 2 ? true : undefined),
+      "the steer's prompt",
+    );
     const secondSteerId = sendTurnRequest("turn/steer", providerThreadId, {
       expectedTurnId: "turn-1",
       input: [{ type: "text", text: "second-steer", mentions: [] }],
@@ -3840,6 +3883,82 @@ describe("acp bridge", () => {
     expect(agentMessageTexts()).toContain("echo:second-steer");
     expect(threadEventsOfType("turn/started")).toHaveLength(1);
     expect(threadEventsOfType("turn/completed")).toHaveLength(1);
+  });
+
+  it.each([
+    { burst: ["first-steer", "second-steer", "third-steer"], afterStart: true },
+    { burst: ["steered"], afterStart: false },
+  ])(
+    "steers Kimi only once its turn started, all queued steers in one prompt (#3843): %o",
+    async ({ burst, afterStart }) => {
+      const promptLog = join(workspaceDir, `kimi-steers-${burst.length}.jsonl`);
+      const { providerThreadId } = await startThread({
+        dialectId: "kimi",
+        envVars: {
+          FAKE_ACP_EARLY_CANCEL_WEDGES: "1",
+          FAKE_ACP_PROMPT_LOG: promptLog,
+        },
+      });
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text: "hang", mentions: [] }],
+        }),
+      );
+      if (afterStart) {
+        await waitFor(
+          () =>
+            emittedDeltaKinds().includes("item.textDelta") ? true : undefined,
+          "Kimi's turn started",
+        );
+      }
+      for (const text of burst) {
+        sendTurnRequest("turn/steer", providerThreadId, {
+          expectedTurnId: "turn-1",
+          input: [{ type: "text", text, mentions: [] }],
+        });
+      }
+
+      expect(await waitForTurnCompleted()).toMatchObject({
+        status: "completed",
+      });
+      expect(loggedPrompts(promptLog)).toEqual(["hang", burst.join("\n")]);
+      expect(threadEventsOfType("turn/input/accepted")).toHaveLength(
+        1 + burst.length,
+      );
+    },
+  );
+
+  it("sends a queued slash command alone, between the steers queued around it (#3843)", async () => {
+    const promptLog = join(workspaceDir, "kimi-steer-command.jsonl");
+    const { providerThreadId } = await startThread({
+      dialectId: "kimi",
+      envVars: {
+        FAKE_ACP_EARLY_CANCEL_WEDGES: "1",
+        FAKE_ACP_PROMPT_LOG: promptLog,
+      },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "hang", mentions: [] }],
+      }),
+    );
+    for (const text of ["first", "second", "/help", "notice", "other"]) {
+      sendTurnRequest("turn/steer", providerThreadId, {
+        expectedTurnId: "turn-1",
+        input: [{ type: "text", text, mentions: [] }],
+      });
+    }
+
+    expect(await waitForTurnCompleted()).toMatchObject({
+      status: "completed",
+    });
+    expect(loggedPrompts(promptLog)).toEqual([
+      "hang",
+      "first\nsecond",
+      "/help",
+      "notice\nother",
+    ]);
+    expect(threadEventsOfType("turn/input/accepted")).toHaveLength(6);
   });
 
   it("runs the builtin /compact command as compaction, not as a prompt", async () => {

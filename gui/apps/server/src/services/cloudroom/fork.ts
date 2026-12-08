@@ -494,7 +494,17 @@ async function localCode(workspace: string, id: string): Promise<Code | null> {
  *  folder when a worktree can't hold that code: a personal thread, no Git commits, or a folder outside the project's
  *  repo. A named base branch is kept; CLI, SDK and plugin forks use the source's repo when it differs (#971).
  *  A source on another machine is left as asked. */
-export async function prepareLocalForkWorktree(deps: AppDeps, source: Thread, projectId: string, requested: CreateThreadEnvironmentArgs, origin: ThreadCreateOrigin | null): Promise<{ environment: CreateThreadEnvironmentArgs; note: PromptInput | null }> {
+export async function prepareLocalForkWorktree(
+  deps: AppDeps,
+  source: Thread,
+  projectId: string,
+  requested: CreateThreadEnvironmentArgs,
+  origin: ThreadCreateOrigin | null,
+  beforeSnapshot?: (folder: { hostId: string; path: string }) => Promise<void>,
+): Promise<{
+  environment: CreateThreadEnvironmentArgs;
+  note: PromptInput | null;
+}> {
   const base: GitBranchSelection | null = requested.type === "provider" && requested.environmentProviderId === DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree
     ? (requested.inputs as { branch?: GitBranchSelection } | null)?.branch ?? { kind: "default" }
     : requested.type === "host" && requested.workspace.type === "managed-worktree" ? requested.workspace.baseBranch : null;
@@ -532,6 +542,8 @@ export async function prepareLocalForkWorktree(deps: AppDeps, source: Thread, pr
       note: null,
     };
   }
+  if (checkout)
+    await beforeSnapshot?.({ hostId: folder.hostId, path: folder.path });
   const branch = checkout ? await localForkBranch(folder.path, checkout) : null;
   if (!branch) return { environment: { type: "reuse", environmentId: folder.id }, note: null };
   // Start from the snapshot, but compare against the source's base like any other worktree, not the frozen snapshot.

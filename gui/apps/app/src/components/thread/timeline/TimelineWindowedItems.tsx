@@ -70,6 +70,40 @@ function findOwnedWindowKey(
   return null;
 }
 
+function observeScrollMarginSources(
+  observer: ResizeObserver,
+  observed: WeakSet<Element>,
+  container: HTMLElement | null,
+  scrollElement: HTMLElement,
+): void {
+  const watch = (element: Element | null | undefined) => {
+    if (!element || observed.has(element)) return;
+    observed.add(element);
+    observer.observe(element);
+  };
+  watch(scrollElement);
+  if (container === null) return;
+  if (!scrollElement.contains(container)) {
+    watch(container.parentElement);
+    return;
+  }
+  let node: HTMLElement | null = container;
+  while (node !== null && node !== scrollElement) {
+    for (
+      let sibling = node.previousElementSibling;
+      sibling !== null;
+      sibling = sibling.previousElementSibling
+    ) {
+      watch(sibling);
+    }
+    const parent: HTMLElement | null = node.parentElement;
+    if (parent !== null && parent !== scrollElement) {
+      watch(parent);
+    }
+    node = parent;
+  }
+}
+
 export function TimelineWindowedItems({
   enabled,
   alwaysMountedKeys = EMPTY_KEY_SET,
@@ -210,12 +244,21 @@ export function TimelineWindowedItems({
       if (!shownRef.current) return false;
       const scrollElement = resolvedGetScrollElement();
       if (scrollElement === null) return false;
+      const observed = new WeakSet<Element>();
 
       const sync = () => {
         if (!shownRef.current) return;
         const usable = scrollElement.clientHeight > 0;
         setScrollRootUsable(usable);
         updateScrollGeometry();
+        if (observer !== null) {
+          observeScrollMarginSources(
+            observer,
+            observed,
+            containerElementRef.current,
+            scrollElement,
+          );
+        }
         if (virtualizer.scrollElement !== scrollElement) {
           virtualizer.scrollOffset = scrollElement.scrollTop;
           if (usable && virtualizer.options.enabled) {
@@ -224,15 +267,10 @@ export function TimelineWindowedItems({
         }
       };
 
-      sync();
       if (typeof ResizeObserver !== "undefined") {
         observer = new ResizeObserver(sync);
-        observer.observe(scrollElement);
-        const containerParent = containerElementRef.current?.parentElement;
-        if (containerParent !== null && containerParent !== undefined) {
-          observer.observe(containerParent);
-        }
       }
+      sync();
       return true;
     };
 
@@ -247,9 +285,18 @@ export function TimelineWindowedItems({
       if (frame !== null) cancelAnimationFrame(frame);
       observer?.disconnect();
     };
-  }, [configured, resolvedGetScrollElement, updateScrollGeometry, virtualizer]);
+  }, [
+    configured,
+    resolvedGetScrollElement,
+    updateScrollGeometry,
+    virtualizer,
+    windowingEnabled,
+  ]);
 
-  useLayoutEffect(updateScrollGeometry);
+  useLayoutEffect(updateScrollGeometry, [
+    updateScrollGeometry,
+    windowingEnabled,
+  ]);
 
   const retainInteractedItem = useCallback(
     (event: SyntheticEvent<HTMLDivElement>) => {

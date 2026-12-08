@@ -1463,6 +1463,8 @@ fi
       expect(unit).toContain(
         container ? "WantedBy=default.target" : "WantedBy=multi-user.target",
       );
+      // Root system services start with no HOME (#3834).
+      expect(unit).toContain(`Environment="HOME=${fixture.homeDir}"`);
       const enableUnit = container
         ? "cloudroom-host-daemon-machine-cloudroom-dev-host-test.service"
         : join(

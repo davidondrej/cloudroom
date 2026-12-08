@@ -36,6 +36,7 @@ import {
 import { createAutomationId } from "./ids.js";
 import {
   providerRoutingForEnvironment,
+  requireOfferedModel,
   requireReasoningLevel,
   requireServiceTier,
   resolvePermissionMode,
@@ -84,6 +85,10 @@ type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
     projects: Pick<RoomPluginApi["sdk"]["projects"], "get" | "list"> &
       Partial<Pick<RoomPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
     providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
+    system?: Pick<
+      RoomPluginApi["sdk"]["system"],
+      "config" | "executionOptions" | "providerStates" | "usageLimits"
+    >;
     threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
       Partial<Pick<RoomPluginApi["sdk"]["threads"], "output">>;
     // Webhook loops' URLs live on the website (ADR 0262).
@@ -390,6 +395,33 @@ async function checkLoopAgents(
   }
 }
 
+/** A loop's new models must be offered where it runs (#3815). One it already stores there is kept, so a loop whose
+ *  provider has since dropped its model still loads, lists, and takes other changes. A same-thread loop or wake sends
+ *  to its thread without a model, so its model is never run and never checked. */
+async function checkLoopModels(
+  bb: Parameters<typeof requireOfferedModel>[0],
+  projectId: string,
+  execution: AutomationExecution,
+  stored?: AutomationExecution,
+): Promise<void> {
+  if (execution.mode !== "agent" || execution.targetThreadId !== undefined)
+    return;
+  const key = (agent: { providerId: string; model: string }) =>
+    `${agent.providerId}\0${agent.model}`;
+  const checked = new Set(
+    stored?.mode === "agent" &&
+      JSON.stringify(stored.environment) ===
+        JSON.stringify(execution.environment)
+      ? [stored, ...(stored.agents ?? [])].map(key)
+      : [],
+  );
+  for (const agent of [execution, ...(execution.agents ?? [])]) {
+    if (checked.has(key(agent))) continue;
+    checked.add(key(agent));
+    await requireOfferedModel(bb, agent, execution.environment, projectId);
+  }
+}
+
 function applyAgentExecutionUpdate(
   execution: AutomationExecution,
   update: AgentExecutionUpdate,
@@ -686,6 +718,7 @@ export function createAutomationService(args: {
           providerRoutingForEnvironment(payload.execution.environment),
         );
       }
+      await checkLoopModels(bb, payload.projectId, payload.execution);
       if (
         payload.execution.mode === "script" &&
         payload.execution.script === undefined
@@ -795,6 +828,12 @@ export function createAutomationService(args: {
         ) {
           throw new Error("Missing script content.");
         }
+        await checkLoopModels(
+          bb,
+          input.projectId,
+          input.execution,
+          currentExecution,
+        );
         patch.execution = input.execution;
       }
       if (input.agent !== undefined) {
@@ -841,7 +880,20 @@ export function createAutomationService(args: {
             ...updatedExecution,
             agents: input.agent.agents,
           });
-        patch.execution = updatedExecution;
+        await checkLoopModels(
+          bb,
+          input.projectId,
+          updatedExecution,
+          currentExecution,
+        );
+        // A run may have saved a newer commit or streak during the checks, so the edit goes onto the row as it is now.
+        const latest = decodeAutomationRow(
+          requireProjectAutomation(db, input),
+        ).automation;
+        patch.execution =
+          "execution" in latest
+            ? applyAgentExecutionUpdate(latest.execution, input.agent)
+            : updatedExecution;
       }
       if (patch.execution !== undefined)
         assertLoopWorkspace(project, patch.execution);

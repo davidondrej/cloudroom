@@ -153,6 +153,35 @@ const LATE_MS: u64 = 10 * 60_000;
 /// The largest prompt (all of it, as JSON) that gets the note: far below every prompt and frame limit.
 const NOTED_TEXT: usize = 64 * 1024;
 
+/// Why a restart didn't send a message from another thread (`stale_tell`). One text for all.
+pub const STALE_TELL: &str = "Cloudroom restarted while messages from other threads had waited over an hour, so they were not sent.";
+
+/// How long a message from another thread may wait before a restart drops it: an hour. Unprotected tests shorten it,
+/// as `CLOUDROOM_TEST_RPC_TIMEOUT_MS` does deadlines.
+pub fn stale_after() -> u64 {
+    let test = std::env::var("CLOUDROOM_UNPROTECTED_TEST_MODE").as_deref() == Ok("1");
+    let ms = std::env::var("CLOUDROOM_TEST_STALE_TELL_MS").ok();
+    ms.filter(|_| test)
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or(60 * 60_000)
+}
+
+/// A queued message from another thread, as last edited, that waited longer than `max` ms (#3832). Every one has
+/// `sent`, stamped where Core takes it (`thread::deliver`, the app's prompt route); a user's edit drops it. Cloudroom's
+/// own notices (child reports, a silent child's warning) start with `[Cloudroom]`, after any sender tag (either form `relay::tell_sender` reads), and never
+/// expire.
+pub fn stale_tell(input: &Value, now: u64, max: u64) -> bool {
+    let text = text(input);
+    let own = (text.strip_prefix("[bb message from thread:"))
+        .or_else(|| text.strip_prefix("[message from thread:"))
+        .and_then(|rest| rest.split_once("]\n\n"))
+        .map_or(text.as_str(), |(_, own)| own);
+    !own.starts_with("[Cloudroom]")
+        && input["sent"]
+            .as_u64()
+            .is_some_and(|sent| now.saturating_sub(sent) > max)
+}
+
 /// A message from another thread (`sent`, set as Core took it) that waited behind other work says when it was sent,
 /// after its text: newer messages may have replaced it, and it would otherwise look current (#2633). `sent` itself
 /// never reaches the harness, so what it gets and measures is otherwise as before. Pi never gets the note: its input
@@ -325,6 +354,25 @@ pub fn latest<'a>(
 mod tests {
     use serde_json::json;
     const CODEX: crate::runtime::Kind = crate::runtime::Kind::Codex;
+
+    /// #3832: Cloudroom's own notice never expires, under either sender tag a relay reads; another thread's words do.
+    #[test]
+    fn a_restart_keeps_cloudroom_notices_under_any_sender_tag() {
+        let stale = |text: &str| super::stale_tell(&json!({"text":text,"sent":1}), 10, 5);
+        for tag in [
+            "",
+            "[bb message from thread:thr_k]\n\n",
+            "[message from thread:thr_k]\n\n",
+        ] {
+            assert!(
+                !stale(&format!(
+                    "{tag}[Cloudroom] Child thread thr_k has sent nothing."
+                )),
+                "{tag}"
+            );
+            assert!(stale(&format!("{tag}do this")), "{tag}");
+        }
+    }
 
     /// The same results as web/lib/model.ts `defuse` for the same text: every opening or closing tag of the envelope,
     /// in any case or spacing, and nothing else.

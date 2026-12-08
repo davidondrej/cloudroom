@@ -11,7 +11,7 @@ and each spawn and wait saves progress for the scan's progress card (room-cli lo
                                           archived or never-started (pending 5 minutes) reader once; prints "done" (and
                                           writes DIR/lines.txt, without chat IDs that are not in a reader's slice) or
                                           "running: N/M read, F failed, P not started yet"; a failed room-cli read is retried until --max, then it exits with the error.
-                                          At "done", it names readers Cloud refused (a missing agent login, the monthly thread cap)
+                                          At "done", it names readers Cloud refused (a missing agent login, a monthly, hourly or 24-hour thread cap)
   readers.py archive DIR               -> archives every reader thread
 
 Other scans reuse it (the Cyber scan): SCAN_READER_PROMPT, SCAN_TITLE and SCAN_READER_REASONING, set on spawn, replace
@@ -30,7 +30,7 @@ NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the C
 CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
 PENDING = 300  # seconds a reader may wait to start; past it, it is restarted once, then failed (#2515)
 WAVE = 3  # readers started at once on the user's own VPS: 31 at once took one offline before its busy check saw them
-REFUSED = re.compile(r"^Connect your .+ in Cloud\b|new cloud threads this month")  # Cloud's texts for these (#3354, #3321)
+REFUSED = re.compile(r"^Connect your .+ in Cloud\b|new cloud threads (?:this month|in the last (?:hour|24 hours))", re.I)  # Cloud's texts for these (#3354, #3321, #3827)
 
 
 def cli(*args, check=False, timeout=None):
@@ -214,7 +214,7 @@ def heading(d, state, n):
 
 def refusals(state, end):
     """At "done": Cloud's refusal of each reader that read nothing, while `thread show` still says error or pending (a
-    missing agent login, Free's monthly thread cap). At most 5 s a reader and 15 s in all, never past --max."""
+    missing agent login, a monthly, hourly or 24-hour thread cap). At most 5 s a reader and 15 s in all, never past --max."""
     found, stop = {}, min(end, time.time() + 15)
     for n, r in state["readers"].items():
         budget = min(5, stop - time.time())

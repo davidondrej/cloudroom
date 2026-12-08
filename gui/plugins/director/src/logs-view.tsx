@@ -4,6 +4,7 @@ import { useRealtime, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app"
 import { Icon } from "@cloudroom/shared-ui/icon";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
 import type { LogEntry, LogKind } from "./logs.js";
+import { observeSlots } from "./parts.js";
 
 const CHANGED: typeof ChangedChannel = "changed";
 
@@ -249,21 +250,20 @@ export function DirectorLogsHost({
     const sels = attrs.map((a) => `[${a}="${CSS.escape(threadId)}"]`);
     let cur: [Element | null, Element | null] = [null, null];
 
-    const find = () => {
+    return observeSlots(() => {
+      const ok0 = cur[0]?.isConnected === true && cur[0].getAttribute(attrs[0]) === threadId;
+      const ok1 = cur[1]?.isConnected === true && cur[1].getAttribute(attrs[1]) === threadId;
+      if (ok0 && ok1) return true;
       const next: [Element | null, Element | null] = [
-        cur[0]?.isConnected && cur[0].getAttribute(attrs[0]) === threadId ? cur[0] : document.querySelector(sels[0]!),
-        cur[1]?.isConnected && cur[1].getAttribute(attrs[1]) === threadId ? cur[1] : document.querySelector(sels[1]!),
+        ok0 ? cur[0] : document.querySelector(sels[0]!),
+        ok1 ? cur[1] : document.querySelector(sels[1]!),
       ];
       if (next[0] !== cur[0] || next[1] !== cur[1]) {
         cur = next;
         setSlots(next);
       }
-    };
-
-    find();
-    const observer = new MutationObserver(find);
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: [...attrs] });
-    return () => observer.disconnect();
+      return cur[0] !== null && cur[1] !== null;
+    }, attrs);
   }, [active, threadId]);
 
   if (!active) return null;

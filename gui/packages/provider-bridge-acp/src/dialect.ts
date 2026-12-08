@@ -129,6 +129,9 @@ export interface AcpDialect {
   cumulativeText?: boolean;
   // Cancelling leaves the agent unable to take the next prompt, so a steer waits for the turn to end.
   steerWaits?: boolean;
+  // A cancel before a prompt's turn starts breaks the agent, so a steer cancels a prompt only once it shows output.
+  // Before then the steer waits; a prompt that ends without output is followed by the steer.
+  steerCancelWaitsForOutput?: boolean;
   // Its commands run in process groups of their own, so Stop kills every process it started.
   stopEndsCommands?: boolean;
   // It answers a prompt before sending the reply's last text; the turn stays open this long for it.
@@ -136,6 +139,8 @@ export interface AcpDialect {
   isBusySession?(message: string): boolean;
   // It asks for approval before sending rawInput; a call titled just this has its command only in the streamed args.
   streamedArgsTitle?: string;
+  // A command it names only in a Markdown title comes in code ticks, which its approval drops (#3094).
+  commandTitleInCodeTicks?: true;
   // Part of its restore error when it can't reach its servers: the session is intact, so never start fresh.
   unreachableError?: string;
   maintenance?: AcpMaintenanceDialect;
@@ -319,6 +324,7 @@ function cursorHandleClientRequest(
 export const CURSOR_ACP_DIALECT: AcpDialect = {
   id: "cursor",
   unreachableError: "Failed to initialize session services",
+  commandTitleInCodeTicks: true,
   classifyToolCall: cursorClassifyToolCall,
   handleClientRequest: cursorHandleClientRequest,
   maintenance: CURSOR_ACP_MAINTENANCE,
@@ -623,6 +629,9 @@ export const KIMI_ACP_DIALECT: AcpDialect = {
   emptyTurnError:
     "Kimi Code ended the turn without replying. Kimi does this when its model request fails, such as hitting a plan limit, a network error or a server error. The reason is in Kimi's session log, in the .kimi-code/sessions folder in your home folder.",
   streamedArgsTitle: "Bash",
+  // A prompt cancelled before its turn launched is never answered and every later one fails as busy (2.9), or it
+  // is dropped unseen (2.5) (#3843).
+  steerCancelWaitsForOutput: true,
 };
 
 // A signed-out `agy acp` answers session/new with "Authentication required", so the picker offers `agy acp --login`.

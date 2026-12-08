@@ -2,21 +2,23 @@
 //! about its own thread and the agents it can start. Both answer from what this Core already knows.
 use super::{
     Manager,
-    thread::{Failure, agent, caller, fail, listed, session_failure},
+    thread::{Failure, agent, caller, fail, listed, session_failure, website_failure},
 };
 use crate::{preview::Peer, runtime};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::StatusCode,
     routing::get,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io, sync::Arc, time::Duration};
 
 const USAGE: &str = "room-cli status
 room-cli provider list
-room-cli provider models PROVIDER";
+room-cli provider models PROVIDER
+room-cli project list [--include-personal]";
 
 /// How long `status` waits for the website's list of children in sandboxes of their own before it answers without
 /// them: the thread's own state must come back fast, even while the website is slow (#1977).
@@ -31,6 +33,42 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
         .route("/thread", get(status))
         .route("/providers", get(providers))
         .route("/providers/{id}/models", get(models))
+        .route("/projects", get(projects))
+}
+
+#[derive(Deserialize)]
+struct ProjectsQuery {
+    #[serde(default)]
+    include_personal: bool,
+}
+
+/// Projects this Cloud thread can spawn into, from the website's synced catalog.
+async fn projects(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Query(query): Query<ProjectsQuery>,
+) -> Result<Json<Value>, Failure> {
+    let _ = caller(&m, peer, "project list")?;
+    let Some(api) = &m.history.api else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Projects are listed through Cloudroom's website, which this Cloudroom doesn't use.",
+        ));
+    };
+    let ask = [(
+        "include_personal",
+        if query.include_personal { "1" } else { "0" },
+    )];
+    let answer = match api.get("projects", &ask).await {
+        Err(super::history::ApiError::Status(404, _)) => {
+            return Err(fail(
+                StatusCode::BAD_GATEWAY,
+                "Cloudroom's website can't list projects yet. Try again after it updates.",
+            ));
+        }
+        answer => answer.map_err(|error| website_failure(error, "list the user's projects"))?,
+    };
+    Ok(Json(answer))
 }
 
 /// The calling thread and its open children, under the Local CLI's names.
@@ -177,13 +215,12 @@ async fn models(
 }
 
 /// Local commands the app on the user's computer has and a sandbox doesn't.
-pub const LOCAL_ONLY: [&str; 17] = [
+pub const LOCAL_ONLY: [&str; 16] = [
     "cloud",
     "vm",
     "import",
     "browser",
     "settings",
-    "project",
     "machine",
     "updates",
     "terminal",
@@ -242,6 +279,33 @@ pub async fn provider_cli(args: &[String]) -> io::Result<i32> {
             println!("{USAGE}");
             let help = words.iter().any(|word| matches!(*word, "--help" | "-h"));
             Ok(if words.is_empty() || help { 0 } else { 2 })
+        }
+    }
+}
+
+/// `room-cli project list [--include-personal]`. Other project subcommands run on the user's computer.
+pub async fn project_cli(args: &[String]) -> io::Result<i32> {
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|word| *word != "--json")
+        .collect();
+    match words.as_slice() {
+        ["list"] => print("/projects", crate::mac::READ).await,
+        ["list", "--include-personal"] | ["--include-personal", "list"] => {
+            print("/projects?include_personal=1", crate::mac::READ).await
+        }
+        [] | ["--help"] | ["-h"] | ["list", "--help"] | ["list", "-h"] => {
+            println!("room-cli project list [--include-personal]");
+            Ok(0)
+        }
+        [sub, ..] if !sub.starts_with('-') && *sub != "list" => {
+            eprintln!("{}", on_computer(&format!("project {sub}")));
+            Ok(2)
+        }
+        _ => {
+            println!("room-cli project list [--include-personal]");
+            Ok(2)
         }
     }
 }

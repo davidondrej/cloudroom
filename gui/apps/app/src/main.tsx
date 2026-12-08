@@ -1,4 +1,4 @@
-import { StrictMode, useEffect } from "react";
+import { StrictMode, useEffect, useLayoutEffect } from "react";
 import { COMPUTER } from "@cloudroom/domain";
 import { createRoot } from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -111,6 +111,18 @@ initializeCloudIconStyle();
 applyCachedAppThemeCss();
 initializeFavicon();
 
+// The phone's boot checklist lives in index.html, so it shows before this file loads.
+const bootStep = (step: "connect" | "open" | "offline") =>
+  (window as { __roomBoot?: (step: string) => void }).__roomBoot?.(step);
+
+function BootDone() {
+  useLayoutEffect(() => {
+    document.getElementById("boot")?.remove();
+    delete document.documentElement.dataset.boot;
+  }, []);
+  return null;
+}
+
 const root = createRoot(document.getElementById("root")!, {
   onUncaughtError: (error, errorInfo) => {
     console.error(
@@ -185,6 +197,8 @@ function SkillsOwnerNotice() {
 function render() {
   root.render(
     <StrictMode>
+      {/* Outside the error boundary, so a crash screen is never left under the checklist. */}
+      <BootDone />
       <AppErrorBoundary>
         <QueryClientProvider client={appQueryClient}>
           <AppBrowserRouter>
@@ -217,11 +231,14 @@ if (viewingOtherMac()) {
 } else if (isPhoneRelay()) {
   document.documentElement.dataset.cloudroomPhone = "true";
   if (edgeFallbackOffline()) {
+    bootStep("offline");
     installCloudServer();
     registerPhoneWorker();
     render();
   } else {
+    bootStep("connect");
     void macOffline().then((offline) => {
+      bootStep(offline ? "offline" : "open");
       if (offline) {
         installCloudServer();
         registerPhoneWorker();

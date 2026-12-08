@@ -1164,6 +1164,37 @@ class RecoveryTests(unittest.TestCase):
         self.wait(lambda: self.status()["receipts"]["tell"]["state"] == "completed", "tell after the restart")
         self.assertEqual((self.repo / (self.native + ".requests")).read_text().splitlines(), ["tell"])
 
+    def test_a_restart_never_replays_hours_old_tells(self):
+        # #3832: messages from other threads left queued too long fail on restart, saying why; the parent hears once.
+        self.env["CLOUDROOM_TEST_STALE_TELL_MS"] = "1500"
+        self.seed(); self.start(); self.ready()
+        self.prompt("active", "no-reply")
+        self.wait(lambda: (self.repo / "no-reply").exists(), "running turn")
+        relay = lambda key, text="hello": self.service.request("POST", "/v1/sessions/cr_seed/relay", {"request_id": key, "action": "tell", "text": text})
+        relay("relay_old_queue")
+        relay("relay_silent-k_queue", "[message from thread:thr_kid]\n\n[Cloudroom] Child thread thr_kid has sent nothing for 10 minutes.")
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id": "app_tell", "text": "hello"}, 202, headers={"X-Cloudroom-Sender": "thr_x"})
+        relay("relay_edit_queue")
+        self.service.request("POST", "/v1/sessions/cr_seed/edit", {"request_id": "e1", "target_request_id": "relay_edit_queue", "expected_revision": 1, "text": "edited"}, 202)
+        self.prompt("own", "hello")
+        time.sleep(2); relay("relay_new_queue")
+        self.service.stop(); self.start()
+        self.wait(lambda: self.status()["receipts"]["relay_new_queue"]["state"] == "completed", "queue after restart")
+        receipts = self.status()["receipts"]
+        expired = [(receipts[key]["state"], receipts[key]["error"], receipts[key]["input"].get("quiet")) for key in ("relay_old_queue", "app_tell")]
+        why = "Cloudroom restarted while messages from other threads had waited over an hour, so they were not sent."
+        self.assertEqual(expired, [("failed", why, True), ("failed", why, None)])
+        sent = (self.repo / (self.native + ".requests")).read_text().splitlines()
+        self.assertEqual(sent, ["active", "relay_silent-k_queue", "relay_edit_queue", "own", "relay_new_queue"])
+
+    def test_a_restart_keeps_old_tells_for_a_manual_resume(self):
+        # #3832: a thread whose start timed out waits for the user's resume; its queue, old tells too, stays as it was.
+        self.env["CLOUDROOM_TEST_STALE_TELL_MS"] = "1500"
+        tell = {"request_id": "relay_old", "command": "prompt", "input": {"text": "hello", "sent": int(time.time() * 1000) - 7200_000}, "state": "accepted"}
+        self.seed([("state", {"state": "process_lost", "startup_error": "startup_timeout", "reason": "x"}), ("receipt", tell)])
+        self.start(); time.sleep(1)
+        self.assertEqual((self.status()["state"], self.status()["queue"]), ("process_lost", ["relay_old"]))
+
     ran_a_turn = [("receipt", {"request_id": "old", "command": "prompt", "input": {"text": "hello"}, "state": "accepted"}),
                   ("state", {"state": "starting_turn", "request_id": "old"}),
                   ("receipt", {"request_id": "old", "command": "prompt", "input": {"text": "hello"}, "state": "completed"})]

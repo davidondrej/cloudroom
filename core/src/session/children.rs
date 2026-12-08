@@ -249,10 +249,13 @@ pub(super) fn untold(s: &Session, told: impl Fn(&Receipt) -> bool) -> Vec<(&Rece
     let completed = (s.receipts.values().filter(reports))
         .filter_map(ended_at)
         .max();
-    let settled =
-        |r: &Receipt| failure(r) && ended_at(r).is_some_and(|at| completed.is_some_and(|c| c > at));
+    // Messages a restart didn't send (#3832) are never settled: the parent still hears they are gone, once (`quiet`).
+    let expired = |r: &Receipt| r.error.as_deref() == Some(super::prompt::STALE_TELL);
+    let settled = |r: &Receipt| {
+        failure(r) && !expired(r) && ended_at(r).is_some_and(|at| completed.is_some_and(|c| c > at))
+    };
     let (told, owed): (Vec<_>, Vec<_>) = (s.receipts.values())
-        .filter(|r| FINISHED.contains(&r.state.as_str()) && !settled(r))
+        .filter(|r| FINISHED.contains(&r.state.as_str()) && !settled(r) && r.input["quiet"] != true)
         .filter(|r| {
             r.command == "prompt"
                 || (r.command == "auto"
@@ -332,8 +335,10 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
         })
     };
     let asked = from_parent(&r.input) || s.receipts.values().any(steered);
+    // Each restart that didn't send messages says so (#3832), even after the same notice.
     let repeat = key.is_some()
         && key == s.told_reply
+        && r.error.as_deref() != Some(super::prompt::STALE_TELL)
         && !(s.archived || s.close_request.is_some() || s.state == SessionState::Closed)
         && if failure(r) {
             same_crash() || (!asked && cause(r).is_some())
@@ -1624,6 +1629,97 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3832: a restart fails a child's old messages from other threads, never a stopped queue's; its parent hears of
+    /// the newest sent only, even after a later turn completes.
+    #[test]
+    fn a_restart_drops_old_messages_and_its_parent_hears_once() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        for id in ["kid", "held"] {
+            let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_thread":"thr_p"}});
+            local.append(id, "receipt", start, None).unwrap();
+            // Queue order isn't send order: the parent hears of the newest sent, `t1`.
+            for (t, sent) in [("t1", 2), ("t2", 1)] {
+                let tell = json!({"request_id":t,"command":"prompt","state":"accepted","input":{"text":"x","sent":sent}});
+                local.append(id, "receipt", tell, None).unwrap();
+            }
+        }
+        let stop = json!({"request_id":"stop","command":"stop","state":"accepted","input":{}});
+        local.append("held", "receipt", stop, None).unwrap();
+        for id in ["kid", "held"] {
+            let session = local.sessions[id].clone();
+            super::super::expire_tells(&mut local, &session, 1000).unwrap();
+        }
+        assert_eq!(local.sessions["held"].queue, ["t1", "t2"]);
+        assert!(local.sessions["kid"].queue.is_empty());
+        let p =
+            json!({"request_id":"p","command":"prompt","state":"accepted","input":{"text":"y"}});
+        local.append("kid", "receipt", p, None).unwrap();
+        local.finish_receipt("kid", "p", "completed").unwrap();
+        let kid = &local.sessions["kid"];
+        let owed: Vec<_> = untold(kid, |_| false)
+            .iter()
+            .map(|(r, _)| r.request_id.clone())
+            .collect();
+        assert_eq!(owed, ["t1", "p"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3832: Core stopping after any of a restart's expiry writes still leaves its parent exactly one report, also with
+    /// the newest queued twice.
+    #[test]
+    fn a_restart_cut_off_mid_expiry_still_reports_once() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-cut-expiry-{}", std::process::id()));
+        let open = |k: usize| {
+            let _ = std::fs::remove_dir_all(dir.join(k.to_string()));
+            let mut local = Local::open(&dir.join(k.to_string())).unwrap();
+            for (t, sent) in [("t1", 3), ("t2", 1), ("t3", 2)] {
+                let tell = json!({"request_id":t,"command":"prompt","state":"accepted","input":{"text":"x","sent":sent}});
+                local.append("kid", "receipt", tell, None).unwrap();
+            }
+            // A reorder that lists the newest twice queues it twice.
+            let order = json!({"request_id":"r","command":"reorder","state":"accepted","input":{"order":["t1","t2","t1","t3"]}});
+            local.append("kid", "receipt", order, None).unwrap();
+            assert_eq!(local.sessions["kid"].queue, ["t1", "t2", "t1", "t3"]);
+            local
+        };
+        let expire = |local: &mut Local| {
+            let session = local.sessions["kid"].clone();
+            super::super::expire_tells(local, &session, 1000).unwrap();
+        };
+        let mut whole = open(9);
+        let before = whole.journal.last();
+        expire(&mut whole);
+        // Every write, in order, as a stop after each would leave them.
+        let writes: Vec<Value> = (before + 1..=whole.journal.last())
+            .map(|n| {
+                serde_json::from_slice::<Value>(&whole.journal.read(n).unwrap()).unwrap()["data"]
+                    .clone()
+            })
+            .collect();
+        let tells = |l: &Local| -> Vec<Receipt> {
+            let all = l.sessions["kid"].receipts.values();
+            all.filter(|r| r.command == "prompt").cloned().collect()
+        };
+        for k in 0..writes.len() {
+            let mut local = open(k);
+            for data in &writes[..k] {
+                local.append("kid", "receipt", data.clone(), None).unwrap();
+            }
+            expire(&mut local);
+            let loud = tells(&local)
+                .into_iter()
+                .filter(|r| r.input["quiet"] != true);
+            assert_eq!(
+                loud.map(|r| r.request_id).collect::<Vec<_>>(),
+                ["t1"],
+                "stopped after {k}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A child in this sandbox can't hide words in its parent's prompt as Cloudroom's own instructions, which every chat
     /// hides; the note the website adds after an escaped child's words in another sandbox stays whole.

@@ -1,7 +1,25 @@
 import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
 
+/** Uncensored takes at most 10 images and a 4.5 MiB body, but Pi resends every image a thread has read (#3829).
+ *  Swaps the oldest images for a note until the request fits. Core's pi-context.ts does the same for Cloud. */
+export function fitUncensoredRequest(payload: unknown): void {
+  const messages = (payload as { messages?: unknown } | null)?.messages;
+  if (!Array.isArray(messages)) return;
+  const images: Record<string, unknown>[] = messages.flatMap((message) =>
+    Array.isArray(message?.content) ? message.content.filter((part: { type?: unknown } | null) => part?.type === "image_url") : []);
+  let left = images.length, bytes = Buffer.byteLength(JSON.stringify(payload));
+  for (const part of images) {
+    if (left-- <= 10 && bytes <= 4 * 1024 * 1024) return;
+    bytes -= JSON.stringify(part).length;
+    delete part.image_url;
+    Object.assign(part, { type: "text", text: "[Earlier image omitted to fit Uncensored's request limit.]" });
+    bytes += JSON.stringify(part).length;
+  }
+}
+
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
+const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
@@ -204,6 +222,9 @@ export default function bbExtension(pi) {
     if (event.toolName !== "bash") return;
     const reason = inspectCloudroomCommand(event.input.command);
     if (reason) return { block: true, reason };
+  });
+  pi.on("before_provider_request", (event, ctx) => {
+    if (ctx?.model?.provider === "uncensored") fitUncensoredRequest(event.payload);
   });
   const pendingToolCalls = new Map();
   let nextId = 0;

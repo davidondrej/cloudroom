@@ -93,6 +93,17 @@ function reasoningRow(
 }
 
 describe("computer-use parsing and chapters", () => {
+  it("reads computer use through a system shell, never through the agent's own shell", () => {
+    const viaSystemShell = cmdRow(
+      `/bin/zsh -lc 'room-cli computer-use call list_apps {}'`,
+    );
+    const viaOwnShell = cmdRow(
+      `./tools/zsh -lc 'room-cli computer-use call list_apps {}'`,
+    );
+    expect(parseComputerUseRow(viaSystemShell)).not.toBeNull();
+    expect(parseComputerUseRow(viaOwnShell)).toBeNull();
+  });
+
   it("resolves app names from list_apps and window titles from Cua's real title key", () => {
     const rows = buildTimelineViewRows([
       cmdRow("room-cli computer-use call list_apps '{}'", {

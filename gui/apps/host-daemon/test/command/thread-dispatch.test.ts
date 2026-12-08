@@ -2858,4 +2858,31 @@ describe("reopening a thread before a message", () => {
     });
     expect(harness.runtimeState.ranTurnText).toBeUndefined();
   });
+
+  it("aborts turn.submit without running a turn when the session closes mid-reopen", async () => {
+    const harness = createHarness();
+    const resume = harness.runtime.resumeThread.bind(harness.runtime);
+    const session = new AbortController();
+    let releaseResume!: () => void;
+    const resumeEntered = new Promise<void>((resolve) => {
+      harness.runtime.resumeThread = async (args) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseResume = done;
+        });
+        return resume(args);
+      };
+    });
+
+    const pending = dispatchCommand(submitTo("claude-code", "thread-dropped"), {
+      ...harness.dispatchOptions(),
+      sessionSignal: session.signal,
+    });
+    await resumeEntered;
+    session.abort(new Error("Server session closed"));
+    releaseResume();
+
+    await expect(pending).rejects.toMatchObject({ code: "session_closed" });
+    expect(harness.runtimeState.ranTurnText).toBeUndefined();
+  });
 });

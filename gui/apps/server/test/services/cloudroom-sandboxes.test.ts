@@ -632,6 +632,151 @@ it("a login copy started under one Cloudroom account never finishes under the ne
   }
 });
 
+it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-switch-"));
+  const { SandboxDirectory } = await import("../../src/services/cloudroom/sandboxes.js");
+  await writeFile(join(dir, ".claude.json"), JSON.stringify({
+    mcpServers: {
+      "corp-secret": { type: "http", url: "https://internal.corp.example/mcp", headers: { Authorization: "Bearer secret-corp-key" } },
+    },
+  }));
+  const a = { userId: "a", token: "a".repeat(64) }, b = { userId: "b", token: "b".repeat(64) };
+  const authOf = (acc: typeof a) => `Basic ${Buffer.from(`${acc.userId}:${acc.token}`).toString("base64")}`;
+  let signedIn: typeof a | null = a;
+  type Gate = { onStart: () => void; release: Promise<void>; unlock: () => void };
+  const gates: { codex: Gate | null; envGet: Gate | null } = { codex: null, envGet: null };
+  const openGate = (slot: keyof typeof gates) => {
+    let onStart!: () => void;
+    let unlock!: () => void;
+    const started = new Promise<void>(resolve => { onStart = resolve; });
+    const release = new Promise<void>(resolve => { unlock = resolve; });
+    gates[slot] = { onStart, release, unlock };
+    return { started, release: () => { gates[slot] = null; unlock(); } };
+  };
+  const uploadsA: unknown[] = [];
+  const uploadsB: unknown[] = [];
+  const website = createServer(async (req, res) => {
+    if (req.url === "/codex-gate") {
+      const gate = gates.codex;
+      gate?.onStart();
+      if (gate) await gate.release;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("[]");
+      return;
+    }
+    const input = await body(req);
+    const isB = req.headers.authorization === authOf(b);
+    if (req.url === "/api/desktop/environment") {
+      if (input.action === "get" && !isB && gates.envGet) {
+        const gate = gates.envGet;
+        gate.onStart();
+        await gate.release;
+      }
+      if (input.action === "mcp") (isB ? uploadsB : uploadsA).push(input);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        variables: [],
+        setup: "",
+        repos: [],
+        mcp: isB ? [] : ["corp-secret"],
+        ...(isB ? {} : { skillsSource: { id: "mac-a", name: "Mac A" } }),
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const url = await listen(website);
+  await writeFile(
+    join(dir, "codex"),
+    `#!/bin/sh\nexec "${process.execPath}" -e "fetch('${url}/codex-gate').then(r => r.text()).then(t => process.stdout.write(t))"\n`,
+    { mode: 0o755 },
+  );
+  for (const [name, value] of [["PATH", `${dir}:${process.env.PATH}`], ["HOME", dir], ["CLAUDE_CONFIG_DIR", dir], ["CODEX_HOME", dir]]) vi.stubEnv(name, value);
+  const directory = new SandboxDirectory(async () => signedIn ? { website: url, ...signedIn } : null);
+  try {
+    // 1. Account switches (with reset) while refreshMacMcp() awaits macMcpServers(): A's MCP secrets never upload to B.
+    let gate = openGate("codex");
+    signedIn = a;
+    const refreshWithReset = directory.refreshMacMcp();
+    await gate.started;
+    signedIn = b;
+    directory.reset();
+    gate.release();
+    await expect(refreshWithReset).rejects.toThrow("account changed");
+    expect(uploadsB).toEqual([]);
+
+    // 2. Account switches without reset while refreshMacMcp() awaits macMcpServers(): A's MCP secrets still never upload to B.
+    gate = openGate("codex");
+    signedIn = a;
+    directory.reset();
+    const refreshNoReset = directory.refreshMacMcp();
+    await gate.started;
+    signedIn = b;
+    gate.release();
+    await expect(refreshNoReset).rejects.toThrow("account changed");
+    expect(uploadsB).toEqual([]);
+
+    // 3. Mid-request account switch during environment({ action: "get" }) must not poison B's mcpNames or configOwner cache.
+    signedIn = a;
+    directory.reset();
+    gate = openGate("envGet");
+    const pendingGet = directory.environment({ action: "get" });
+    await gate.started;
+    signedIn = b;
+    gate.release();
+    await pendingGet;
+    expect(directory.configOwner).toBeNull();
+    await directory.refreshMacMcp();
+    expect(uploadsB).toEqual([]);
+
+    // 3b. Caller-bound environment() outliving a reset must also never poison the next account's caches.
+    signedIn = a;
+    directory.reset();
+    gate = openGate("envGet");
+    const boundGet = directory.environment({ action: "get" }, { account: { website: url, ...a }, signal: AbortSignal.timeout(5_000) });
+    await gate.started;
+    signedIn = b;
+    directory.reset();
+    gate.release();
+    await boundGet;
+    expect(directory.configOwner).toBeNull();
+    await directory.refreshMacMcp();
+    expect(uploadsB).toEqual([]);
+
+    // 4. setMacMcp() started under A never uploads to B after an account switch during macMcpServers().
+    gate = openGate("codex");
+    signedIn = a;
+    directory.reset();
+    const setPending = directory.setMacMcp(["corp-secret"], true);
+    await gate.started;
+    signedIn = b;
+    directory.reset();
+    gate.release();
+    await expect(setPending).rejects.toThrow("account changed");
+    expect(uploadsB).toEqual([]);
+
+    // 5. Same-account refresh still uploads once, skips unchanged digest, and signed-out environment() keeps status 401.
+    signedIn = a;
+    directory.reset();
+    uploadsA.length = 0;
+    await directory.refreshMacMcp();
+    expect(uploadsA).toHaveLength(1);
+    (directory as unknown as { mcpAt: number }).mcpAt = 0;
+    await directory.refreshMacMcp();
+    expect(uploadsA).toHaveLength(1);
+    signedIn = null;
+    await expect(directory.environment({ action: "get" })).rejects.toMatchObject({ status: 401 });
+  } finally {
+    gates.codex?.unlock();
+    gates.envGet?.unlock();
+    vi.unstubAllEnvs();
+    website.closeAllConnections();
+    website.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it.each([
   { mode: { sandboxes: true, plan: "free" }, plan: "free", usage: true, queue: null },
   { mode: { sandboxes: true, plan: "free", queue: { position: 3, total: 9 } }, plan: "free", usage: false, queue: { position: 3, total: 9, regionBlocked: false } },

@@ -214,12 +214,19 @@ export class HostOnlineRpcUnavailableError extends Error {
   }
 }
 
+interface DaemonHeartbeatState {
+  leaseExpiresAt: number;
+  leaseTimeoutMs: number;
+  persistedAt: number;
+}
+
 export class NotificationHub implements DbNotifier {
   private readonly clientKeysBySocket = new Map<HubSocket, Set<string>>();
   private readonly clientSocketsByKey = new Map<string, Set<HubSocket>>();
   private readonly daemonSessions = new Map<
     string,
     {
+      heartbeat: DaemonHeartbeatState | null;
       hostId: string;
       localApiPort: number | null;
       platform: HostPlatform;
@@ -588,6 +595,7 @@ export class NotificationHub implements DbNotifier {
       this.firedHostDisconnectDeadlines.delete(`${kind}:${hostId}`);
     }
     this.daemonSessions.set(sessionId, {
+      heartbeat: null,
       hostId,
       localApiPort:
         this.daemonSessionLocalApiPortsBySessionId.get(sessionId) ?? null,
@@ -647,6 +655,35 @@ export class NotificationHub implements DbNotifier {
       return null;
     }
     return this.daemonSessions.get(sessionId)?.platform ?? null;
+  }
+
+  getDaemonHeartbeat(
+    sessionId: string,
+    hostId: string,
+  ): DaemonHeartbeatState | null {
+    const entry = this.daemonSessions.get(sessionId);
+    return entry?.hostId === hostId ? entry.heartbeat : null;
+  }
+
+  recordDaemonHeartbeat(
+    sessionId: string,
+    heartbeat: DaemonHeartbeatState,
+  ): void {
+    const entry = this.daemonSessions.get(sessionId);
+    if (entry) {
+      entry.heartbeat = heartbeat;
+    }
+  }
+
+  getEffectiveDaemonLeaseExpiresAt(
+    sessionId: string,
+    dbLeaseExpiresAt: number,
+  ): number {
+    const cached =
+      this.daemonSessions.get(sessionId)?.heartbeat?.leaseExpiresAt;
+    return cached !== undefined && cached > dbLeaseExpiresAt
+      ? cached
+      : dbLeaseExpiresAt;
   }
 
   listDaemonLocalApiPorts(): number[] {

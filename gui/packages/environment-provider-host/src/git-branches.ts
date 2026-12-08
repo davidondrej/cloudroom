@@ -102,21 +102,29 @@ export function createGitBranchQueries({
   async function readOriginDefaultBranch(
     cwd: string,
     localDefaultBranch: string | undefined,
+    originHeadBranch: string | undefined,
     options: GitTimeoutOptions = {},
-  ): Promise<string | undefined> {
-    const originHeadBranch = await readOriginHeadBranchName(cwd, options);
-    if (
-      originHeadBranch &&
-      (await hasRef(cwd, `refs/remotes/origin/${originHeadBranch}`, options))
-    ) {
-      return `origin/${originHeadBranch}`;
+  ): Promise<{ name: string; sha: string } | undefined> {
+    if (originHeadBranch) {
+      const sha = await revParseRef(
+        cwd,
+        `refs/remotes/origin/${originHeadBranch}`,
+        options,
+      );
+      if (sha !== undefined) {
+        return { name: `origin/${originHeadBranch}`, sha };
+      }
     }
 
-    if (
-      localDefaultBranch &&
-      (await hasRef(cwd, `refs/remotes/origin/${localDefaultBranch}`, options))
-    ) {
-      return `origin/${localDefaultBranch}`;
+    if (localDefaultBranch && localDefaultBranch !== originHeadBranch) {
+      const sha = await revParseRef(
+        cwd,
+        `refs/remotes/origin/${localDefaultBranch}`,
+        options,
+      );
+      if (sha !== undefined) {
+        return { name: `origin/${localDefaultBranch}`, sha };
+      }
     }
 
     return undefined;
@@ -160,7 +168,7 @@ export function createGitBranchQueries({
   async function readDefaultBranchRelation(
     cwd: string,
     localDefaultBranch: string | undefined,
-    originDefaultBranch: string | undefined,
+    originDefaultBranch: { name: string; sha: string } | undefined,
     options: GitTimeoutOptions = {},
   ): Promise<DefaultBranchRelation | undefined> {
     if (!localDefaultBranch || !originDefaultBranch) {
@@ -168,11 +176,9 @@ export function createGitBranchQueries({
     }
 
     const localRef = `refs/heads/${localDefaultBranch}`;
-    const originRef = `refs/remotes/${originDefaultBranch}`;
-    const [localSha, originSha] = await Promise.all([
-      revParseRef(cwd, localRef, options),
-      revParseRef(cwd, originRef, options),
-    ]);
+    const originRef = `refs/remotes/${originDefaultBranch.name}`;
+    const localSha = await revParseRef(cwd, localRef, options);
+    const originSha = originDefaultBranch.sha;
     if (!localSha || !originSha) {
       return "unknown";
     }
@@ -214,28 +220,31 @@ export function createGitBranchQueries({
     options: GitTimeoutOptions = {},
   ): Promise<DefaultBranchRefs> {
     await ensureGitRepo(cwd, options);
-    const originHeadBranch = await readOriginHeadBranchName(cwd, options);
-    const localBranches = await readLocalBranches(cwd, options);
+    const [originHeadBranch, localBranches] = await Promise.all([
+      readOriginHeadBranchName(cwd, options),
+      readLocalBranches(cwd, options),
+    ]);
     const defaultBranch = resolvePreferredLocalDefaultBranch(
       localBranches,
       originHeadBranch,
     );
-    const originDefaultBranch = await readOriginDefaultBranch(
+    const originDefault = await readOriginDefaultBranch(
       cwd,
       defaultBranch,
+      originHeadBranch,
       options,
     );
     const defaultBranchRelation = await readDefaultBranchRelation(
       cwd,
       defaultBranch,
-      originDefaultBranch,
+      originDefault,
       options,
     );
 
     return {
       defaultBranch,
       defaultBranchRelation,
-      originDefaultBranch,
+      originDefaultBranch: originDefault?.name,
     };
   }
 

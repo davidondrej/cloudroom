@@ -33,6 +33,22 @@ export default function (pi: ExtensionAPI) {
     });
     if (kept.length < messages.length) return { messages: kept };
   });
+  // Uncensored takes at most 10 images and a 4.5 MiB body, but Pi resends every image a thread has read (#3829).
+  // Swap the oldest for a note until the request fits. The GUI's room-pi-extension.ts does the same for Local.
+  pi.on("before_provider_request", ({ payload }, ctx) => {
+    const messages = ctx.model?.provider === "uncensored" ? (payload as { messages?: unknown } | null)?.messages : undefined;
+    if (!Array.isArray(messages)) return;
+    const images: Record<string, unknown>[] = messages.flatMap((message) =>
+      Array.isArray(message?.content) ? message.content.filter((part: { type?: unknown } | null) => part?.type === "image_url") : []);
+    let left = images.length, bytes = Buffer.byteLength(JSON.stringify(payload));
+    for (const part of images) {
+      if (left-- <= 10 && bytes <= 4 * 1024 * 1024) return;
+      bytes -= JSON.stringify(part).length;
+      delete part.image_url;
+      Object.assign(part, { type: "text", text: "[Earlier image omitted to fit Uncensored's request limit.]" });
+      bytes += JSON.stringify(part).length;
+    }
+  });
   const pending = new Map<string, (reply: { result?: string; error?: string; session_id?: string }) => void>();
   pi.registerCommand("cloudroom_context", {
     description: "Cloudroom context-only notice (v1)",

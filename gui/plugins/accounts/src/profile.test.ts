@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -34,7 +35,12 @@ vi.mock("node:child_process", () => ({
   },
 }));
 
-import { keychainService, mergeSignIns, syncMcpSignIns } from "./profile.js";
+import {
+  keychainService,
+  mergeSignIns,
+  newProfile,
+  syncMcpSignIns,
+} from "./profile.js";
 
 const login = { accessToken: "account", refreshToken: "account-refresh", expiresAt: 1 };
 // Expiry times an hour from now, so the copied access tokens are still valid.
@@ -67,6 +73,32 @@ const write = (dir: string, value: unknown) =>
   fs.writeFile(path.join(dir, ".credentials.json"), JSON.stringify(value));
 const read = async (dir: string) =>
   JSON.parse(await fs.readFile(path.join(dir, ".credentials.json"), "utf8"));
+
+describe("newProfile", () => {
+  it("gives a new Windows folder an 8-character name and claims it (#3859)", async () => {
+    const dir = path.join(root, "profiles");
+    setPlatform("win32");
+    const name = await newProfile(dir, () => false);
+    expect(name).toMatch(/^[0-9a-f]{8}$/);
+    setPlatform("linux");
+    expect(await newProfile(dir, () => false)).toHaveLength(36);
+    expect(await fs.readdir(dir)).toEqual([name]);
+  });
+
+  it("never reuses a name a record holds or a folder on disk", async () => {
+    const dir = path.join(root, "profiles");
+    setPlatform("win32");
+    expect(await newProfile(dir, () => true)).toHaveLength(36);
+    let taken = "";
+    // Another sign-in claims the name between the check and the claim.
+    const name = await newProfile(dir, (next) => {
+      mkdirSync(path.join(dir, (taken = next)));
+      return false;
+    });
+    expect(name).toHaveLength(36);
+    expect(await fs.readdir(dir)).toEqual([taken]);
+  });
+});
 
 describe("mergeSignIns", () => {
   it("keeps the newer sign-in per server and skips ones without tokens", () => {

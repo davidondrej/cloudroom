@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { definePluginApp, experimental_ProviderModelPicker as AgentPicker, useRoomContext, useRoomNavigate, useSidebarSplitLayout } from "@cloudroom/plugin-sdk/app";
+import { definePluginApp, useRoomContext, useRoomNavigate, useSidebarSplitLayout } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Switch } from "@cloudroom/shared-ui/switch";
-import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, Prompt, SLOT, Tile, USAGE_GUARDS, WeakModel, message, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
+import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, ModePill, Prompt, SLOT, Tile, USAGE_GUARDS, message, observeSlots, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
 import { Discovery } from "./src/discovery.js";
 import { LearningsDialog, lessonsCount } from "./src/learnings-view.js";
 import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
@@ -130,21 +130,18 @@ function Row() {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
   }, []);
 
-  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it the moment it changes,
-  // not on a timer, or the row vanishes briefly.
+  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it across remounts.
   useEffect(() => {
     let current: Element | null = null;
-    const find = () => {
-      if (current?.isConnected) return;
+    return observeSlots(() => {
+      if (current?.isConnected) return true;
       const next = document.querySelector(SLOT);
-      if (next === current) return;
-      current = next;
-      setSlot(next);
-    };
-    find();
-    const observer = new MutationObserver(find);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
+      if (next !== current) {
+        current = next;
+        setSlot(next);
+      }
+      return current !== null;
+    });
   }, []);
 
   const threadId = view?.threadId ?? null;
@@ -507,11 +504,8 @@ function Settings() {
 
   return (
     <div className="w-full space-y-6">
-      <Field title="Ping" hint="Each ping wakes the Director with stopped threads in your focus so it chooses what to unblock. When nothing changed, no model runs.">
-        <label className="flex items-center gap-3 text-sm">
-          <Switch checked={config.ping} onCheckedChange={(ping) => save({ ping })} aria-label="Wake the Director on a timer" />
-          Wake the Director on a timer
-        </label>
+      <Field title="Mode" hint="Off pauses scheduled pings. Learning asks before acting. Autonomous unblocks one stopped thread per ping while still learning from corrections.">
+        <ModePill view={view} save={save} className="max-w-xs" />
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
           {INTERVALS.map(([label, minutes]) => (
             <Button key={minutes} size="sm" variant={config.minutes === minutes ? "secondary" : "outline"} onClick={() => save({ minutes })}>
@@ -526,24 +520,12 @@ function Settings() {
         </div>
         <p className="mt-2 text-xs text-muted-foreground" role="status">
           {view.last ? `Last ping ${new Date(view.last.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${view.last.text}. ` : "No ping yet. "}
-          {config.ping ? `Next in ${timeLeft(view.nextAt)}.` : "The timer is off."}
+          {config.ping ? `Next in ${timeLeft(view.nextAt)}.` : "Off."}
         </p>
       </Field>
 
-      <Field title="Agent" hint="The harness, model and effort the Director runs on. Changes apply to the Director's thread right away.">
-        {view.resolvingAgent ? (
-          <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
-        ) : (
-          <>
-            <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
-            {switching ? (
-              <p className="mt-1.5 text-xs text-muted-foreground">Switching agent…</p>
-            ) : view.switchingAgent ? (
-              <p className="mt-1.5 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
-            ) : null}
-            <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
-          </>
-        )}
+      <Field title={config.fallbacks.length > 0 ? "Agents" : "Agent"} hint="The harness, model and effort the Director runs on. Add fallbacks to switch automatically when a model or plan hits a limit.">
+        <AgentStack view={view} config={config} save={save} switching={switching} />
       </Field>
 
       <Field
@@ -612,7 +594,7 @@ function Settings() {
             Scan threads
           </Button>
         </div>
-        <Meter view={view} onSkip={() => run("skip")} onAskFirst={() => save({ mode: "learning", autonomous: false })} />
+        <Meter view={view} onSkip={() => run("skip")} />
         <label className="mt-3 flex items-start gap-3 text-sm">
           <Switch className="mt-0.5" checked={config.discovery} disabled={!config.learning} onCheckedChange={(discovery) => save({ discovery })} aria-label="Offer to handle the thread I have open" />
           <span>

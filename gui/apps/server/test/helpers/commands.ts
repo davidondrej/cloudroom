@@ -235,6 +235,14 @@ function respondToProviderModelListCommand(
             defaultReasoningLevel: "medium",
             isDefault: true,
           }),
+          // Models tests start or send with: a create refuses one its provider doesn't list (#3815).
+          ...["gpt-5", "gpt-5-mini", "requested-model"].map((model) =>
+            availableModelFixture({
+              model,
+              reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+              defaultReasoningLevel: "medium",
+            }),
+          ),
         ],
         selectedOnlyModels: [],
       },

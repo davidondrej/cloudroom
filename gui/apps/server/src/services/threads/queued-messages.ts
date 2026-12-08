@@ -57,6 +57,7 @@ import {
   toThreadQueuedMessage,
 } from "./thread-queued-messages.js";
 import { buildExecutionOptions } from "./thread-commands.js";
+import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import {
   getLastProviderThreadId,
   isManualCompactionActive,
@@ -263,6 +264,7 @@ export async function createQueuedMessageForThread(
     input: payload.input,
     projectId: thread.projectId,
   });
+  await requireOfferedMessageModel(deps, thread, payload);
   const execution = await buildExecutionOptions(deps, payload, {
     threadId: thread.id,
   });

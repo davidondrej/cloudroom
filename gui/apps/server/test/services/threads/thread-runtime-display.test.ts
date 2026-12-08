@@ -231,6 +231,7 @@ function createThreadListEntry(
     lastTurnReasoningLevel: null,
     lastSenderThreadId: null,
     storageDeletedAt: null,
+    historyMigratedAt: null,
     environmentBranchName: null,
     environmentPath: null,
     environmentProviderId: null,

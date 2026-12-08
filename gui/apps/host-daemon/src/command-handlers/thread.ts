@@ -295,6 +295,15 @@ const RESUME_RETRY_FOR_MS = 3 * 60_000;
 const RESUME_RETRY_DELAY_MS = 5_000;
 const STOP_CHECK_MS = 500;
 
+function assertSessionOpenBeforeSend(options: CommandDispatchOptions): void {
+  if (options.sessionSignal?.aborted === true) {
+    throw new ExpectedCommandDispatchError(
+      "session_closed",
+      "Server session closed before message was sent.",
+    );
+  }
+}
+
 /**
  * Reopens a thread for a message, waiting out an agent's outage. A failed
  * resume ends that agent and the message is sent only after one succeeds, so a
@@ -307,20 +316,33 @@ async function resumeBeforeTurn(
   const { threadId } = command;
   const agent = OFFLINE_RETRY_AGENTS.get(command.resumeContext.providerId);
   const retryUntil = Date.now() + RESUME_RETRY_FOR_MS;
-  const stopped = () => options.isThreadStopPending?.(threadId) === true;
+  const stopped = () =>
+    options.isThreadStopPending?.(threadId) === true ||
+    options.sessionSignal?.aborted === true;
   const stoppedBeforeSend = (cause?: unknown) =>
-    new CommandDispatchError(
-      "stopped_before_send",
-      `Stopped before ${agent ?? "the agent"} started. Your message was not sent.`,
-      { cause },
-    );
+    options.sessionSignal?.aborted === true
+      ? new ExpectedCommandDispatchError(
+          "session_closed",
+          "Server session closed before message was sent.",
+        )
+      : new CommandDispatchError(
+          "stopped_before_send",
+          `Stopped before ${agent ?? "the agent"} started. Your message was not sent.`,
+          { cause },
+        );
+  if (stopped()) throw stoppedBeforeSend();
   for (;;) {
     try {
       const reopened = await resumeThreadRuntimeIfMissing(args);
       if (reopened && stopped()) throw stoppedBeforeSend();
       return;
     } catch (error) {
-      if (getErrorCode(error) === "stopped_before_send") throw error;
+      if (
+        getErrorCode(error) === "stopped_before_send" ||
+        getErrorCode(error) === "session_closed"
+      ) {
+        throw error;
+      }
       if (stopped()) throw stoppedBeforeSend(error);
       const code = getErrorCode(error);
       if (agent === undefined) {
@@ -568,8 +590,9 @@ async function runSubmittedTurn(
   entry: RuntimeEntry,
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
-  const runTurn = () =>
-    entry.runtime.runTurn({
+  const runTurn = () => {
+    assertSessionOpenBeforeSend(options);
+    return entry.runtime.runTurn({
       threadId: command.threadId,
       input: command.input,
       clientRequestId: command.requestId,
@@ -577,6 +600,7 @@ async function runSubmittedTurn(
       contributedEnv: command.resumeContext.contributedEnv,
       instructions: command.resumeContext.instructions,
     });
+  };
   try {
     await runTurn();
   } catch (error) {
@@ -632,6 +656,7 @@ async function steerSubmittedTurn(
   let targetTurnId = expectedTurnId;
   let activeTurnId: string | null = null;
   for (let attempt = 0; attempt < TURN_SUBMIT_STEER_ATTEMPTS; attempt += 1) {
+    assertSessionOpenBeforeSend(options);
     const result = await entry.runtime.steerTurn({
       threadId: command.threadId,
       expectedTurnId: targetTurnId,
@@ -704,6 +729,7 @@ async function resolveLiveSubmittedTurnTarget(
       (providerThreadId !== null ||
         entry.runtime.stopsUnopenedTurns?.(command.threadId))
     ) {
+      assertSessionOpenBeforeSend(options);
       await entry.runtime.stopThread({
         threadId: command.threadId,
         keepSession: true,
@@ -752,6 +778,7 @@ export async function submitTurn(
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
   const assertNotStoppedBeforeSend = () => {
+    assertSessionOpenBeforeSend(options);
     if (
       command.target.mode !== "start" &&
       options.isThreadEnded?.(command.threadId)

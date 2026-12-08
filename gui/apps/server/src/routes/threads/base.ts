@@ -7,6 +7,7 @@ import {
   getEnvironment,
   getThread,
   getThreadSectionById,
+  hydrateThreadSearchFromExternalMatches,
   listLatestEventTimesByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
@@ -362,7 +363,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     );
   });
 
-  get(routes.search, (context, query) => {
+  get(routes.search, async (context, query) => {
     const searchQuery = query.query.trim();
     if (countNonWhitespaceChars(searchQuery) < 2) {
       throw new ApiError(
@@ -375,14 +376,29 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     if (query.projectId) {
       requirePublicProject(deps.db, query.projectId);
     }
+    const filterOpts = {
+      ...(query.projectId ? { projectId: query.projectId } : {}),
+      ...(query.hasParent ? { hasParent: query.hasParent === "true" } : {}),
+    };
+    const workerMatches = deps.searchIndex
+      ? await deps.searchIndex.search(searchQuery, { limitPerGroup })
+      : null;
+    const searchResults =
+      workerMatches !== null
+        ? hydrateThreadSearchFromExternalMatches(deps.db, {
+            limitPerGroup,
+            query: searchQuery,
+            rows: workerMatches,
+            ...filterOpts,
+          })
+        : searchThreadsWithPendingInteractionState(deps.db, {
+            query: searchQuery,
+            limitPerGroup,
+            ...filterOpts,
+          });
     return context.json(
       buildThreadSearchResponse(deps, {
-        ...searchThreadsWithPendingInteractionState(deps.db, {
-          query: searchQuery,
-          limitPerGroup,
-          ...(query.projectId ? { projectId: query.projectId } : {}),
-          ...(query.hasParent ? { hasParent: query.hasParent === "true" } : {}),
-        }),
+        ...searchResults,
       }) satisfies ThreadSearchResponse,
     );
   });

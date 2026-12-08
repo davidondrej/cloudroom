@@ -84,11 +84,17 @@ export async function startServerProcess(args: {
   });
   args.processes.server = run;
   try {
-    await waitForServerHealth({ childProcess: run.childProcess, expectedLaunchId: launchId, url: `${args.context.serverUrl}/health` });
+    await waitForServerHealth({
+      childProcess: run.childProcess,
+      expectedLaunchId: launchId,
+      getSpawnError: run.getSpawnError,
+      url: `${args.context.serverUrl}/health`,
+    });
     return run;
   } catch (error) {
     await stopProcess(run.childProcess, "server", "SIGTERM");
     if (args.processes.server === run) args.processes.server = null;
+    if (run.getSpawnError() === error) throw error;
     throw new Error(`Server failed to become healthy: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
@@ -109,6 +115,7 @@ async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, p
       childProcess: run.childProcess,
       expectedHostId: hostId,
       expectedServerUrl: context.serverUrl,
+      getSpawnError: run.getSpawnError,
       port: context.daemonPort,
     });
     run.noteUnexpectedExit = (result) =>
@@ -124,6 +131,7 @@ async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, p
   } catch (error) {
     await stopProcess(run.childProcess, "daemon", "SIGTERM");
     if (processes.daemon === run) processes.daemon = null;
+    if (run.getSpawnError() === error) throw error;
     throw new Error(`Host daemon failed to become healthy: ${error instanceof Error ? error.message : String(error)}`);
   }
 }

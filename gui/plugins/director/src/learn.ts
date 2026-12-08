@@ -5,6 +5,7 @@ export const DEFAULT_GOAL = 30;
 /** Counts at which the Director offers early graduation in chat (highest first). */
 export const GRADUATE_MILESTONES = [20, 10] as const;
 export type DirectorModeSetting = "learning" | "autonomous";
+export type DirectorState = "off" | DirectorModeSetting;
 
 /** Effective autonomy: honors explicit `mode` when set; falls back to `autonomous || reviewed >= goal` for pre-mode configs (ADR 20261205-123329). */
 export function isAutonomous(
@@ -14,6 +15,27 @@ export function isAutonomous(
   if (config.learning === false || learned === null) return true;
   if (config.mode !== undefined) return config.mode === "autonomous";
   return config.autonomous === true || learned.reviewed >= learned.goal;
+}
+
+/** Unified 3-state Director mode: Off (paused), Learning (running, asks first), or Autonomous (running, acts alone). */
+export function directorState(
+  config: { ping?: boolean; learning?: boolean; autonomous?: boolean; mode?: DirectorModeSetting },
+  learned: { reviewed: number; goal: number } | null,
+): DirectorState {
+  if (!config.ping) return "off";
+  return isAutonomous(config, learned) ? "autonomous" : "learning";
+}
+
+/** Config patch for switching into Off, Learning, or Autonomous while keeping legacy fields synced. */
+export function patchForState(next: DirectorState): {
+  ping: boolean;
+  learning?: boolean;
+  mode?: DirectorModeSetting;
+  autonomous?: boolean;
+} {
+  if (next === "off") return { ping: false };
+  if (next === "learning") return { ping: true, learning: true, mode: "learning", autonomous: false };
+  return { ping: true, mode: "autonomous", autonomous: true };
 }
 
 /** Formats the learning meter: "12 of 30 learnings" while graduating in Learning mode, or uncapped "47 learnings" once autonomous or past 30. */
@@ -53,53 +75,7 @@ export const learnedSchema = z.object({
 });
 export type Learned = z.infer<typeof learnedSchema>;
 
-/** Fast deterministic base36 hash (FNV-1a 32-bit) for cache-friendly delta checks across desktop and Cloud cron. */
-export function shortHash(text: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
-  return (h >>> 0).toString(36);
-}
-
-const place = (l: Lesson) =>
-  l.scope === "general" ? "always" : l.scope === "project" ? `project ${l.target}` : l.target ? `@thread:${l.target}` : "this thread";
-
-const formatLesson = (l: Lesson) =>
-  `[${l.id}] (${place(l)}) "${l.words}"${l.meaning && l.meaning !== l.words ? ` You took it as: ${l.meaning}` : ""}`;
-
-const lessonHash = (l: Lesson) => shortHash(`${l.scope}\0${l.target ?? ""}\0${l.words}\0${l.meaning}`);
-
-/** Map of active lesson IDs to short content hashes. */
-export function lessonHashesOf(lessons: readonly Lesson[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const l of lessons) {
-    if (!l.disabled) out[l.id] = lessonHash(l);
-  }
-  return out;
-}
-
-/**
- * Cache-friendly lessons block (ADRs 20261205-092719, 20261205-123329):
- * - On turn 1 / post-compaction / periodic baseline (`prev === null`): sends all active lessons once, newest first.
- * - On later turns: sends only added (+), edited (~), or removed/paused (-) lessons by ID (empty string when unchanged).
- */
-export function lessonsDelta(lessons: readonly Lesson[], prev: Readonly<Record<string, string>> | null): string {
-  const active = lessons.filter((l) => !l.disabled);
-  if (prev === null) {
-    if (active.length === 0) return "";
-    const shown = [...active].reverse();
-    return `Lessons (precedents, not permission):\n${shown.map((l) => `- ${formatLesson(l)}`).join("\n")}`;
-  }
-  const current = lessonHashesOf(active);
-  const lines: string[] = [];
-  for (const l of active) {
-    if (!(l.id in prev)) lines.push(`+ ${formatLesson(l)}`);
-    else if (prev[l.id] !== current[l.id]) lines.push(`~ ${formatLesson(l)} (replaces earlier [${l.id}])`);
-  }
-  for (const id of Object.keys(prev)) {
-    if (!(id in current)) lines.push(`- Remove [${id}] (no longer applies)`);
-  }
-  return lines.length === 0 ? "" : `Lesson updates:\n${lines.join("\n")}`;
-}
+export { lessonHashesOf, lessonsDelta, shortHash } from "./prompt.js";
 
 /** Highest milestone (10 or 20) reached by `reviewed` if not yet offered, or null. */
 export function nextMilestone(reviewed: number, goal: number, offered: readonly number[]): number | null {

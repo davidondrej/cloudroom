@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { experimental_ProviderIcon as ProviderIcon, experimental_useProviders as useProviders, useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
+import { experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as AgentPicker, experimental_useProviders as useProviders, useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
-import { DEFAULT_GOAL, isAutonomous, type Lesson } from "./learn.js";
+import { MAX_FALLBACKS, agentKey, sameAgentCore, type AgentSpec } from "./failover.js";
+import { DEFAULT_GOAL, directorState, isAutonomous, patchForState, type DirectorState, type Lesson } from "./learn.js";
 
 export type View = StandardSchemaV1InferOutput<(typeof directorRpc)["get"]["output"]>;
 export type Config = View["config"];
@@ -19,8 +20,41 @@ export const SLOT = "[data-sidebar-top-slot]";
 export const ICONS = ["Rank", "Target", "Zap", "Star", "Brain", "Eye", "Explore", "Workflow", "Terminal", "Globe", "Puzzle", "Coffee", "Play"];
 /** The first is the default; "" is the app's own color. */
 export const COLORS = ["#a78bfa", "", "#7dd3fc", "#fdba74", "#f9a8d4", "#fca5a5", "#ffffff"];
-export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["15 min", 15], ["1 hour", 60], ["6 hours", 360]];
+export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["15 min", 15], ["30 min", 30], ["1 hour", 60], ["2 hours", 120], ["6 hours", 360]];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Follow DOM slot elements across remounts without scanning the page on every mutation.
+ * `sync` returns true once every wanted slot is connected; while missing, retries coalesce to one per frame.
+ */
+export function observeSlots(
+  sync: () => boolean,
+  attributeFilter?: readonly string[],
+): () => void {
+  let frame: number | null = null;
+  let ready = sync();
+  const root = document.getElementById("root") ?? document.body;
+  const run = () => {
+    frame = null;
+    ready = sync();
+  };
+  const observer = new MutationObserver(() => {
+    if (ready) {
+      ready = sync();
+      return;
+    }
+    if (frame === null) frame = window.requestAnimationFrame(run);
+  });
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    ...(attributeFilter ? { attributes: true, attributeFilter: [...attributeFilter] } : {}),
+  });
+  return () => {
+    observer.disconnect();
+    if (frame !== null) window.cancelAnimationFrame(frame);
+  };
+}
 
 export function useDirector(guard?: RefObject<{ version: number; busy: number }>) {
   const rpc = useRpc<typeof directorRpc>();
@@ -310,9 +344,54 @@ export function taught(view: View) {
   return { on: true, asking, showProgress, count, goal: known.goal, note };
 }
 
+const MODE_SLIDE = "duration-300 ease-[cubic-bezier(0.2,0.8,0.2,1)]";
+const MODES: ReadonlyArray<readonly [DirectorState, string]> = [
+  ["off", "Off"],
+  ["learning", "Learning"],
+  ["autonomous", "Autonomous"],
+];
+const THUMB_OFFSET = ["translate-x-0", "translate-x-full", "translate-x-[200%]"] as const;
+
+/** Unified 3-state mode pill: Off (paused), Learning (running, asks first), or Autonomous (running, acts alone). */
+export function ModePill({ view, save, className = "" }: { view: View; save(change: Partial<Config>): void; className?: string }) {
+  const current = directorState(view.config, view.learned);
+  const index = current === "off" ? 0 : current === "learning" ? 1 : 2;
+  const signedOut = view.learned === null;
+  const activeOff = current === "off";
+  return (
+    <div role="radiogroup" aria-label="Director mode" className={`relative grid h-9 grid-cols-3 rounded-full bg-state-hover p-1 text-[12px] font-medium ${className}`}>
+      <span
+        aria-hidden="true"
+        className={`absolute inset-y-1 left-1 w-[calc((100%-8px)/3)] rounded-full transition-[transform,background-color] ${MODE_SLIDE} ${THUMB_OFFSET[index]} ${activeOff ? "bg-state-active" : "bg-foreground"}`}
+      />
+      {MODES.map(([value, label]) => {
+        const on = current === value;
+        const disabled = value === "learning" && signedOut;
+        return (
+          <button
+            key={value}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            disabled={disabled}
+            onClick={() => {
+              if (!on) save(patchForState(value));
+            }}
+            className={`relative cursor-pointer rounded-full px-1 transition-colors ${MODE_SLIDE} disabled:cursor-default disabled:opacity-45 ${
+              on ? (activeOff ? "text-foreground" : "text-background") : "text-muted-foreground enabled:hover:text-foreground"
+            }`}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** The meter: "12 / 30 learnings" while graduating, or uncapped "47 learnings" once autonomous or past 30. */
-export function Meter({ view, onSkip, onAskFirst }: { view: View; onSkip(): void; onAskFirst?: () => void }) {
-  const { on, asking, showProgress, count, goal, note } = taught(view);
+export function Meter({ view, onSkip }: { view: View; onSkip(): void }) {
+  const { on, showProgress, count, goal, note } = taught(view);
   const unit = !showProgress && count === 1 ? "learning" : "learnings";
   return (
     <div>
@@ -332,10 +411,6 @@ export function Meter({ view, onSkip, onAskFirst }: { view: View; onSkip(): void
         {view.waiting ? (
           <button type="button" onClick={onSkip} className="ml-1.5 cursor-pointer font-medium text-foreground underline-offset-2 hover:underline">
             Skip it
-          </button>
-        ) : on && !asking && onAskFirst ? (
-          <button type="button" onClick={onAskFirst} className="ml-1.5 cursor-pointer font-medium text-foreground underline-offset-2 hover:underline">
-            Ask first again
           </button>
         ) : null}
       </p>
@@ -370,6 +445,121 @@ export function WeakModel({ check, onPick }: { check: View["modelCheck"]; onPick
           ))}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Primary agent plus ordered fallback stack (Design 1, ADR 20261206-111342). */
+export function AgentStack({
+  view,
+  config,
+  save,
+  switching,
+}: {
+  view: View;
+  config: Config;
+  save(change: Partial<Config>): void;
+  switching: boolean;
+}) {
+  if (view.resolvingAgent) {
+    return <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>;
+  }
+  const fallbacks = config.fallbacks ?? [];
+  const hasFallbacks = fallbacks.length > 0;
+  const addFallback = () => {
+    if (fallbacks.length >= MAX_FALLBACKS) return;
+    const used = new Set([config.agent, ...fallbacks].map(agentKey));
+    const suggested = view.modelCheck?.picks.find((pick) => !used.has(agentKey(pick.agent)))?.agent;
+    const next: AgentSpec = suggested ?? fallbacks[fallbacks.length - 1] ?? config.agent;
+    save({ fallbacks: [...fallbacks, next] });
+  };
+  const updateFallback = (idx: number, next: AgentSpec) => {
+    save({ fallbacks: fallbacks.map((each, i) => (i === idx ? next : each)) });
+  };
+  const moveUp = (idx: number) => {
+    if (idx === 0) {
+      const promoted = fallbacks[0];
+      if (!promoted) return;
+      save({ agent: promoted, fallbacks: [config.agent, ...fallbacks.slice(1)] });
+      return;
+    }
+    const copy = [...fallbacks];
+    [copy[idx - 1], copy[idx]] = [copy[idx]!, copy[idx - 1]!];
+    save({ fallbacks: copy });
+  };
+  const removeFallback = (idx: number) => {
+    save({ fallbacks: fallbacks.filter((_, i) => i !== idx) });
+  };
+
+  return (
+    <div className="space-y-1">
+      <div className="flex min-h-8 items-center gap-2">
+        {hasFallbacks ? (
+          <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-subtle-foreground">1</span>
+        ) : null}
+        <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
+      </div>
+      {fallbacks.map((fb, idx) => {
+        const isActiveFallback = view.activeAgent !== null && sameAgentCore(fb, view.activeAgent);
+        return (
+          <div
+            key={`${fb.providerId}:${fb.model}:${idx}`}
+            className="group flex min-h-8 items-center gap-2 rounded-lg pr-1 transition-colors hover:bg-state-hover/70"
+          >
+            <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-subtle-foreground">
+              {idx + 2}
+            </span>
+            <AgentPicker
+              value={fb}
+              onChange={(next) => updateFallback(idx, next)}
+              allowProviderChange
+              align="start"
+            />
+            <span className="ml-auto flex shrink-0 items-center gap-0.5">
+              {isActiveFallback ? (
+                <span className="mr-1 text-[11px] text-muted-foreground/80">active</span>
+              ) : null}
+              <button
+                type="button"
+                aria-label="Move fallback up"
+                onClick={() => moveUp(idx)}
+                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-state-active hover:text-foreground"
+              >
+                <Icon name="ArrowUp" className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Remove fallback"
+                onClick={() => removeFallback(idx)}
+                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-state-active hover:text-foreground"
+              >
+                <Icon name="X" className="size-3.5" />
+              </button>
+            </span>
+          </div>
+        );
+      })}
+      {fallbacks.length < MAX_FALLBACKS ? (
+        <button
+          type="button"
+          onClick={addFallback}
+          className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground ${
+            hasFallbacks ? "ml-4" : "-ml-2"
+          }`}
+        >
+          <Icon name="Plus" className="size-3.5" />
+          <span>Add fallback</span>
+        </button>
+      ) : null}
+      {hasFallbacks ? (
+        <p className="pt-1 text-xs text-muted-foreground">Switches down the list when a model or plan hits a limit.</p>
+      ) : null}
+      {switching ? (
+        <p className="pt-1 text-xs text-muted-foreground">Switching agent…</p>
+      ) : view.switchingAgent ? (
+        <p className="pt-1 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
+      ) : null}
+      <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
     </div>
   );
 }

@@ -55,6 +55,8 @@ interface ResolveSystemProviderModelsArgs {
   cwd?: string;
   hostId: string;
   providerId: string;
+  /** A listing older than a minute that lacks it is refreshed first, as PATCH's check does. */
+  requiredModel?: string;
 }
 
 type ModelListResult = Pick<
@@ -368,7 +370,7 @@ export async function resolveSystemProviderModels(
     cwd: args.cwd ?? null,
     hostId: args.hostId,
     provider,
-    access: { kind: "validation", requiredModel: null },
+    access: { kind: "validation", requiredModel: args.requiredModel ?? null },
   });
   // No built-in fallback (Codex): a failed or slow listing reuses what this host listed last,
   // even before an app update changed the catalog's fingerprint (#1399).

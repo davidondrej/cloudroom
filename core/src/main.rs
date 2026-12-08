@@ -7,6 +7,7 @@ Cloudroom CLI in a Cloud thread: this thread, its children, and this sandbox
 Commands:
   status        Show this thread and its children
   thread        Manage this thread and its child threads
+  project       List projects you can start threads in
   provider      List the agents and models a child thread can use
   loop          Schedule work for this thread (alias: automation)
   wake          Set a timer or reminder: wakes this thread once with a prompt
@@ -133,10 +134,11 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("status" | "provider")
+        Some("status" | "provider" | "project")
     ) {
         let result = match args[0].as_str() {
             "status" => cloudroom::session::info::status_cli(&args[1..]).await,
+            "project" => cloudroom::session::info::project_cli(&args[1..]).await,
             _ => cloudroom::session::info::provider_cli(&args[1..]).await,
         };
         match result {

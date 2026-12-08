@@ -1,7 +1,13 @@
-import { getThreadExecutionOverride, setThreadExecutionOverride } from "@cloudroom/db";
+import {
+  getAppSettings,
+  getThreadExecutionOverride,
+  setAppSettings,
+  setThreadExecutionOverride,
+} from "@cloudroom/db";
 import { describe, expect, it } from "vitest";
 import {
   recoverThreadModelOverride,
+  requireOfferedMessageModel,
   resolveHarnessSwitchOverride,
 } from "../../../src/services/threads/thread-execution-override.js";
 import { buildExecutionOptions } from "../../../src/services/threads/thread-commands.js";
@@ -165,6 +171,98 @@ describe("stale model recovery", () => {
         modelOverride: "claude-mythos-5",
         reasoningLevelOverride: null,
       });
+    });
+  });
+
+  it("refuses a message model the provider doesn't list, unless it can't tell (#3815)", async () => {
+    const customModels = [
+      { providerId: "acp-opencode", model: "opencode-go/mine" },
+    ];
+    await withTestHarness({ customModels }, async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-offered-message-model",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/offered-message-model",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/offered-message-model",
+        status: "ready",
+      });
+      const seed = (providerId: string) =>
+        seedThread(harness.deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+          providerId,
+          status: "idle",
+        });
+      const responder = registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        modelsByProviderId: {
+          "acp-opencode": {
+            models: [availableModelFixture({ model: "opencode-go/flash" })],
+            selectedOnlyModels: [],
+          },
+          // Discovery that found no list (#3815 round 1), and Pi hiding bare Ollama IDs.
+          "acp-antigravity": {
+            models: [availableModelFixture({ model: "acp-default" })],
+            selectedOnlyModels: [],
+          },
+          pi: {
+            models: [availableModelFixture({ model: "ollama/qwen3:8b" })],
+            selectedOnlyModels: [],
+          },
+        },
+        modelErrorsByProviderId: {
+          codex: { errorCode: "provider_rpc_error", errorMessage: "slow" },
+        },
+      });
+      const opencode = seed("acp-opencode");
+      const check = (thread: typeof opencode, model: string) =>
+        requireOfferedMessageModel(harness.deps, thread, { model });
+
+      await expect(check(opencode, "opencode/flash")).rejects.toMatchObject({
+        status: 400,
+        body: { message: expect.stringContaining('"opencode-go/flash"?') },
+      });
+      await expect(
+        check(opencode, "opencode-go/flash"),
+      ).resolves.toBeUndefined();
+      // Streamer mode hides config.json's custom models from the picker, not from the check.
+      setAppSettings(harness.db, {
+        ...getAppSettings(harness.db),
+        streamerMode: true,
+      });
+      await expect(
+        check(opencode, "opencode-go/mine"),
+      ).resolves.toBeUndefined();
+      // Claude Code and Pi run IDs their catalogs omit; a failed or placeholder-only listing refuses nothing.
+      await expect(
+        check(seed("claude-code"), "claude-opus-5-5"),
+      ).resolves.toBeUndefined();
+      await expect(check(seed("pi"), "qwen3:8b")).resolves.toBeUndefined();
+      await expect(check(seed("codex"), "gpt-x")).resolves.toBeUndefined();
+      await expect(
+        check(seed("acp-antigravity"), "gemini-4-neon"),
+      ).resolves.toBeUndefined();
+      // A model the plan ignores, or the one the thread already runs, reads no catalog.
+      setThreadExecutionOverride(harness.db, {
+        threadId: opencode.id,
+        modelOverride: "opencode/flash",
+      });
+      const reads = responder.requests.length;
+      await expect(check(opencode, "opencode/flash")).resolves.toBeUndefined();
+      await expect(
+        requireOfferedMessageModel(harness.deps, opencode, {
+          model: "opencode/other",
+          executionInputSources: {},
+        }),
+      ).resolves.toBeUndefined();
+      expect(responder.requests).toHaveLength(reads);
     });
   });
 });

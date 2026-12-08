@@ -22,6 +22,7 @@
     "packages/db/drizzle/meta/",
     "*.snapshot.json",
     "packages/templates/src/templates/",
-    "apps/app/src/components/ui/tw-animate.css"
+    "apps/app/src/components/ui/tw-animate.css",
+    "apps/app/src/lib/emoji-data.ts"
   ]
 }

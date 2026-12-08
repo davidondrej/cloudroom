@@ -57,7 +57,12 @@ import {
 import { afterUsage, limitMark, limitMarkSchema } from "./src/limit-mark.js";
 import { limitedThreads } from "./src/limited-threads.js";
 import { accountTelemetry, errorCode, type AddKind } from "./src/telemetry.js";
-import { prepareProfile, releaseProfile, startMcpSync } from "./src/profile.js";
+import {
+  newProfile,
+  prepareProfile,
+  releaseProfile,
+  startMcpSync,
+} from "./src/profile.js";
 import { SignInAgainError, type Secret, type SignedIn } from "./src/tokens.js";
 
 const USAGE_EVERY_MS = 5 * 60_000;
@@ -1684,7 +1689,9 @@ export default async function plugin(room: RoomPluginApi) {
       return started;
     }
     const replace = input?.id ? stored(input.id) : null;
-    const profile = randomUUID();
+    const profile = await newProfile(profilesDir, (name) =>
+      stillNamed("profile", name),
+    );
     try {
       await prepareProfile(profilePath(profile));
       const started = await claudeLogin.start(profilePath(profile));

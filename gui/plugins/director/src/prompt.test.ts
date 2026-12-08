@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { extractInspectedThreadIds, extractToldThreadIds, focusThreads, type Row } from "./pick.js";
 import { buildPing, oneLine, titleOf, type PingCandidate } from "./prompt.js";
 
 /** Every line break a model may read. */
@@ -55,4 +56,37 @@ it("titleOf puts a title on one line, cuts it at 80 characters, and falls back t
   expect(titleOf({ title: " \n ", titleFallback: "First words" })).toBe("First words");
   expect(titleOf({ title: null, titleFallback: null })).toBe("Untitled");
   expect(titleOf({ title: "😀".repeat(100), titleFallback: null })).toBe("😀".repeat(80));
+});
+
+it("focusThreads skips busy parents, prioritizes <48h threads, and backfills older open threads", () => {
+  const now = 100 * 3600_000;
+  const row = (id: string, ageHours: number, pinned = false): Row => ({
+    id,
+    title: id,
+    titleFallback: null,
+    projectId: "proj_1",
+    status: "idle",
+    parentThreadId: null,
+    visibility: "visible",
+    archivedAt: null,
+    pinnedAt: pinned ? now - 10_000 : null,
+    originPluginId: null,
+    latestAttentionAt: now - ageHours * 3600_000,
+    hasPendingInteraction: false,
+    queuedWork: "none",
+  });
+  const { unseen } = focusThreads(
+    [row("thr_busy", 1), row("thr_recent", 2), row("thr_old_unpin", 72), row("thr_old_pin", 96, true)],
+    { now, seen: {}, pinnedOnly: false, projectIds: null, watchLoops: false, busyParentIds: new Set(["thr_busy"]) },
+  );
+  // Busy parent excluded; recent (<48h) first, then older pinned before older unpinned.
+  expect(unseen.map((r) => r.id)).toEqual(["thr_recent", "thr_old_pin", "thr_old_unpin"]);
+});
+
+it("extracts inspected and told thread IDs without picking up IDs quoted inside tell messages", () => {
+  const loopCmd = 'for t in thr_a thr_b thr_c; do room-cli thread output $t > $t.out; done';
+  expect(extractInspectedThreadIds(loopCmd, "thr_dir")).toEqual(["thr_a", "thr_b", "thr_c"]);
+  const tellCmd = 'room-cli thread output thr_a && room-cli thread tell thr_a "check @thread:thr_other"';
+  expect(extractInspectedThreadIds(tellCmd, "thr_dir")).toEqual(["thr_a"]);
+  expect(extractToldThreadIds(tellCmd, "thr_dir")).toEqual(["thr_a"]);
 });

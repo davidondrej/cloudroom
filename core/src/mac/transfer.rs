@@ -229,7 +229,7 @@ async fn fetch(
         file.write_all(&bytes)?;
         progress(i, pieces);
     }
-    verify(path, sha).await
+    verify(path, sha).await.map(drop)
 }
 
 pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result<i32> {
@@ -304,17 +304,24 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
             &job(socket, MKTEMP.into(), &[], false).await?,
         ))?;
         let clean = || job(socket, format!("rm -rf {dir}"), &[], false);
-        if let Err(error) = stage(socket, &dir, &archive.0, size).await {
-            let _ = clean().await;
-            return Err(error);
-        }
+        let sha = match stage(socket, &dir, &archive.0, size).await {
+            Ok(sha) => sha,
+            Err(error) => {
+                let _ = clean().await;
+                return Err(error);
+            }
+        };
         // Only the unpack changes the Mac, so Ask first asks once. It removes the staging itself, and an
         // unknown outcome (`?`) leaves it alone, so cleanup never deletes files an unpack is still reading.
         let unpack = format!(
             "{}cat {dir}/* | tar -xzf - -C \"$x\"; {place}rm -rf {dir}; exit $s",
             unpack(&format!(" {dir}"))
         );
-        match run(socket, unpack, &[], true, copy(Some(&dir))).await? {
+        // Read-only commands from any sandbox may write in /tmp/cloudroom.*, even after `stage` checked it, so the Mac
+        // helper reads the pieces itself and unpacks them only if their SHA-256 is still this job's input. Every Core
+        // relays the input unchanged (a new `copy` field would fail on a Core older than this room-cli), and older
+        // helpers ignore it.
+        match run(socket, unpack, sha.as_bytes(), true, copy(Some(&dir))).await? {
             (Some(0), stdout, _) => stdout,
             (_, _, stderr) => {
                 let _ = clean().await; // Refused, denied, or stopped before the unpack removed the staging.
@@ -347,8 +354,8 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
     Ok(0)
 }
 
-/// Stages `path` in a Mac temp folder piece by piece and checks its SHA-256 there, all read-only.
-async fn stage(socket: &str, dir: &str, path: &Path, size: u64) -> io::Result<()> {
+/// Stages `path` in a Mac temp folder piece by piece and checks its SHA-256 there, all read-only. Returns that SHA-256.
+async fn stage(socket: &str, dir: &str, path: &Path, size: u64) -> io::Result<String> {
     let file = fs::File::open(path)?;
     let pieces = size.div_ceil(PIECE);
     // Each piece lands under a hidden name, then moves into place whole: a late copy of a retried piece
@@ -533,15 +540,18 @@ fn temp_dir(text: &str) -> io::Result<String> {
     }
 }
 
-/// Fails unless the local file's SHA-256 matches the Mac's.
-async fn verify(path: &Path, mac: &str) -> io::Result<()> {
+/// The local file's SHA-256 in lowercase hex, or an error unless it matches the Mac's.
+async fn verify(path: &Path, mac: &str) -> io::Result<String> {
     let out = tokio::process::Command::new("sha256sum")
         .arg(path)
         .output()
         .await?;
     let local = String::from_utf8_lossy(&out.stdout);
-    if out.status.success() && local.get(..64) == Some(last_line(mac)) {
-        return Ok(());
+    if let Some(sha) = local
+        .get(..64)
+        .filter(|sha| out.status.success() && *sha == last_line(mac))
+    {
+        return Ok(sha.to_owned());
     }
     Err(io::Error::other(
         "The copy was damaged on the way (SHA-256 mismatch); try again",

@@ -28,7 +28,13 @@ ROOM_PROJECT_ID        The automation project
 ROOM_AUTOMATION_ID       The automation ID
 ROOM_AUTOMATION_RUN_ID   The run ID
 ROOM_CLI               The absolute Cloudroom CLI path, when available
+ROOM_CLI_CMD           Windows only: the room-cli.cmd launcher beside ROOM_CLI
 ```
+
+On Windows, `ROOM_CLI` is a script Python and PowerShell can't start
+(`WinError 193`). Start `ROOM_CLI_CMD` instead. cmd.exe re-parses its arguments,
+so pass them as JSON in `ROOM_CLI_ARGV`:
+`subprocess.run([os.environ["ROOM_CLI_CMD"]], env={**os.environ, "ROOM_CLI_ARGV": json.dumps(args)})`.
 
 The plugin does not inject `ROOM_ENVIRONMENT_ID` or `ROOM_HOST_DAEMON_PORT`.
 

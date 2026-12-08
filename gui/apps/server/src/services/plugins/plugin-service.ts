@@ -111,6 +111,7 @@ import type {
   PluginBrandingAssetVariant,
 } from "./app-bundle.js";
 import { readPluginThemeCodeTheme } from "../system/code-themes.js";
+import { redactSecrets } from "../cloudroom/shares.js";
 import {
   npmInstallPrefix,
   parsePluginSource,
@@ -1408,8 +1409,14 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       list: listPluginServerAccessProviders,
       invoke: async (pluginId, run) => {
         const outcome = await invokeWrapped(pluginId, "server access", run);
-        if (!outcome.ok) throw new Error("Server access provider failed");
-        return outcome.value;
+        if (outcome.ok) return outcome.value;
+        // Keep the plugin's reason, scrubbed and bounded: it reaches the thread error and the host status (#3828).
+        const reason = redactSecrets(outcome.error, []).trim().slice(0, 300);
+        throw new Error(
+          reason
+            ? `Server access provider failed: ${reason}`
+            : "Server access provider failed",
+        );
       },
     },
 

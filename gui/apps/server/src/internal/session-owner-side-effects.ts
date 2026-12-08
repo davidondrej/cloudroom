@@ -379,15 +379,20 @@ function notifyHostThreadRuntimeStatusChanged(
   deps: Pick<AppDeps, "db" | "hub" | "providerRegistry">,
   hostId: string,
 ): void {
+  // Only `active` threads depend on host connection state (`active` ↔ `host-reconnecting` ↔ `waiting-for-host`).
+  const activeThreads = listActiveHostThreads(deps.db, { hostId });
+  if (activeThreads.length === 0) {
+    return;
+  }
   const metadataByThreadId = buildThreadStatusChangeMetadataByThreadId(deps, {
     environmentHostId: hostId,
-    threads: listActiveHostThreads(deps.db, { hostId }),
+    threads: activeThreads,
   });
-  for (const threadId of listHostThreadIds(deps.db, { hostId })) {
+  for (const thread of activeThreads) {
     deps.hub.notifyThread(
-      threadId,
+      thread.id,
       ["status-changed"],
-      metadataByThreadId.get(threadId),
+      metadataByThreadId.get(thread.id),
     );
   }
 }

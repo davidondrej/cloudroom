@@ -15,6 +15,7 @@ import type {
   PluginProviderOptionsContext,
 } from "@cloudroom/plugin-sdk";
 import { providerAlreadyRegisteredMessage } from "@cloudroom/plugin-sdk/internal/host-policy";
+import { PROVIDER_MAINTENANCE_CONCURRENCY } from "../system/provider-maintenance-concurrency.js";
 
 export interface ProviderHealthCacheKey {
   hostId: string;
@@ -153,19 +154,83 @@ export function createProviderRegistryService(
   >();
   const providerRegistrationWaiters = new Map<string, Set<() => void>>();
   let registrationRevision = 0;
-  const installedByHostId = new Map<
-    string,
-    Map<
-      string,
-      {
-        registrationRevision: number;
-        expiresAt: number;
-        value: Promise<boolean>;
-        revalidating: boolean;
-      }
-    >
-  >();
+  interface InstalledEntry {
+    registrationRevision: number;
+    expiresAt: number;
+    value: Promise<boolean>;
+    revalidating: boolean;
+  }
+  const installedByHostId = new Map<string, Map<string, InstalledEntry>>();
   let registrationSequence = 0;
+  // Each probe starts a bridge worker on its host: an expired cache must not start one per provider at once, and a
+  // slow machine must not hold up another's checks (#3830).
+  interface QueuedRevalidation {
+    key: ProviderHealthCacheKey;
+    entry: InstalledEntry;
+    registration: ProviderRegistration | null;
+    probe: () => Promise<boolean>;
+    done: () => void;
+  }
+  const revalidationsByHostId = new Map<
+    string,
+    { queued: QueuedRevalidation[]; running: number }
+  >();
+  const isCurrentEntry = ({ key, entry }: QueuedRevalidation) =>
+    installedByHostId.get(key.hostId)?.get(key.providerId) === entry;
+  // A check queued or run for a provider since replaced (a plugin update) must not answer for the new one.
+  const isCurrentCheck = (check: QueuedRevalidation) =>
+    isCurrentEntry(check) &&
+    getRegistration(check.key.providerId) === check.registration;
+
+  function finishRevalidation(check: QueuedRevalidation): void {
+    // A skipped or outdated check lets the next listing queue a fresh one.
+    if (isCurrentEntry(check)) check.entry.revalidating = false;
+    check.done();
+  }
+
+  async function runRevalidation(check: QueuedRevalidation): Promise<void> {
+    if (isCurrentCheck(check)) {
+      try {
+        const installed = await check.probe();
+        if (isCurrentCheck(check)) {
+          service.rememberInstalled(check.key, Promise.resolve(installed));
+          return check.done();
+        }
+      } catch {
+        if (isCurrentCheck(check)) {
+          service.forgetInstalledKey(check.key);
+          return check.done();
+        }
+      }
+    }
+    finishRevalidation(check);
+  }
+
+  function startRevalidations(hostId: string): void {
+    const lane = revalidationsByHostId.get(hostId);
+    if (lane === undefined) return;
+    while (lane.running < PROVIDER_MAINTENANCE_CONCURRENCY) {
+      const next = lane.queued.shift();
+      if (next === undefined) break;
+      lane.running += 1;
+      void runRevalidation(next).finally(() => {
+        lane.running -= 1;
+        startRevalidations(hostId);
+      });
+    }
+    if (lane.running === 0) revalidationsByHostId.delete(hostId);
+  }
+
+  function dropQueuedRevalidations(
+    matches: (check: QueuedRevalidation) => boolean,
+  ): void {
+    // A lane always has a running check; the last one to finish removes it.
+    for (const lane of revalidationsByHostId.values()) {
+      const dropped = lane.queued.filter(matches);
+      lane.queued = lane.queued.filter((check) => !matches(check));
+      for (const check of dropped) finishRevalidation(check);
+    }
+  }
 
   function compareInstallRank(
     a: ProviderRegistration,
@@ -311,20 +376,16 @@ export function createProviderRegistryService(
         return Promise.resolve();
       }
       entry.revalidating = true;
-      const isCurrent = () =>
-        installedByHostId.get(key.hostId)?.get(key.providerId) === entry;
-      return probe().then(
-        (installed) => {
-          if (isCurrent()) {
-            service.rememberInstalled(key, Promise.resolve(installed));
-          }
-        },
-        () => {
-          if (isCurrent()) {
-            service.forgetInstalledKey(key);
-          }
-        },
-      );
+      const registration = getRegistration(key.providerId);
+      return new Promise<void>((done) => {
+        let lane = revalidationsByHostId.get(key.hostId);
+        if (lane === undefined) {
+          lane = { queued: [], running: 0 };
+          revalidationsByHostId.set(key.hostId, lane);
+        }
+        lane.queued.push({ key, entry, registration, probe, done });
+        startRevalidations(key.hostId);
+      });
     },
 
     forgetInstalledKey(key) {
@@ -336,6 +397,7 @@ export function createProviderRegistryService(
 
     forgetAllInstalled() {
       installedByHostId.clear();
+      dropQueuedRevalidations(() => true);
     },
 
     getServerCapabilities(providerId) {
@@ -409,6 +471,9 @@ export function createProviderRegistryService(
             pluginRegistrations.delete(providerId);
             registrationRanks.delete(entry);
             registrationRevision += 1;
+            dropQueuedRevalidations(
+              (check) => check.key.providerId === providerId,
+            );
           }
         },
       };

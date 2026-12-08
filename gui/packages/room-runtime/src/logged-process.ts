@@ -97,7 +97,9 @@ export function spawnLoggedProcess(args: SpawnLoggedProcessArgs): ChildProcess {
       () => capProcessLog(logPath),
       LOG_CHECK_MS,
     ).unref();
-    child.once("close", () => clearInterval(timer));
+    const stopLogCap = (): void => clearInterval(timer);
+    child.once("close", stopLogCap);
+    child.once("error", stopLogCap);
     return child;
   } finally {
     closeSync(fd);

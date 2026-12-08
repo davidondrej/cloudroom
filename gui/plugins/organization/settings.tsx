@@ -98,16 +98,17 @@ function Members({ org, email, busy, change }: { org: Org; email: string; busy: 
       )}
       <ul className="divide-y divide-border">{org.members.map((member) => {
         const you = member.email === email, role = member.joined ? member.role : "invited", next = member.role === "admin" ? "member" : "admin";
+        // The person who pays stays, as an admin (#3917).
         const roleClass = `text-xs ${role === "admin" ? "text-primary" : "text-muted-foreground"}`;
         return (
           <li key={member.email} className="flex items-center gap-3 px-4 py-2.5">
             <span className={`grid size-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold ${role === "admin" ? "bg-primary text-primary-foreground" : "bg-muted text-foreground"}`}>{member.email[0]?.toUpperCase()}</span>
             <span className="min-w-0 flex-1 truncate text-sm">{member.email}{you && <span className="text-muted-foreground"> (you)</span>}</span>
-            {admin && !you && member.joined
+            {admin && !you && member.joined && !(member.payer && next === "member")
               ? <button type="button" className={`${roleClass} enabled:hover:underline`} disabled={busy} title={`Make ${next}`}
                 onClick={() => confirm(`Make ${member.email} ${next === "admin" ? "an admin" : "a member"}?`) && void change({ action: "role", email: member.email, role: next })}>{role}</button>
               : <span className={roleClass}>{role}</span>}
-            {admin && !you && (
+            {admin && !you && !member.payer && (
               <button type="button" className="text-muted-foreground enabled:hover:text-destructive" disabled={busy} aria-label={`Remove ${member.email}`}
                 onClick={() => confirm(`Remove ${member.email}?${org.inviteLink ? " They can join again with the invite link until you reset it." : ""}`) && void change({ action: "remove", email: member.email })}><Icon name="Trash2" className="size-3.5" /></button>
             )}

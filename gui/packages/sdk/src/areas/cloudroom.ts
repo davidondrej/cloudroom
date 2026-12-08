@@ -267,6 +267,12 @@ export interface StarterLocalModel {
   lmstudioId?: string;
   hfRepo: string;
   ggufFile: string;
+  /** Hugging Face commit the model's files are pinned to. */
+  revision: string;
+  /** SHA-256 of `ggufFile` at `revision`. */
+  sha256: string;
+  /** SHA-256 of the other blobs Hugging Face serves to Ollama with the model (template, projector, params, config). */
+  ollamaSha256?: string[];
   recommended?: boolean;
 }
 

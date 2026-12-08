@@ -52,9 +52,11 @@ const ACK: Duration = Duration::from_secs(10);
 /// time at this many hex bytes per second, a slow link's speed (feedback #386). Newer helpers download it after (#576).
 const SLOW_LINK: usize = 32 * 1024;
 const KEEP: Duration = Duration::from_secs(3600);
-/// The helper needs a few seconds to find a new thread's sandbox or reconnect after a wake, so early calls wait for it.
-const FRESH: Duration = Duration::from_secs(60);
-const ATTACH: Duration = Duration::from_secs(30);
+/// The helper polls for newly-awake sandboxes every 60 s (`AWAKE` in `helper/net.rs` and `preview/client.py`),
+/// plus pairing, so early calls on a fresh sandbox wait long enough for one full poll cycle to land.
+const FRESH: Duration = Duration::from_secs(90);
+const ATTACH: Duration = Duration::from_secs(75);
+const MOVE_GRACE: Duration = Duration::from_secs(60);
 /// A helper pairs with each awake sandbox once a minute, on its 10 s check (PAIR_SECONDS and POLL_SECONDS in
 /// client.py, PAIR and POLL in helper/mod.rs), so a longer silence means its Mac sleeps or is gone.
 const CHECK_IN: Duration = Duration::from_secs(90);
@@ -101,8 +103,8 @@ pub struct Run {
     browser_setup: bool,
 }
 /// What a `push` copies, for the Mac helper's own unpack: the item's `name`, its place as typed (`to`), and the Mac
-/// temp folder holding a copy over 16 MiB (`staged`). The helper places only that item, so a sandbox's archive can't
-/// add other files there. Older helpers run the job's `command` instead.
+/// temp folder holding a copy over 16 MiB (`staged`), whose SHA-256 is the job's input. The helper places only that
+/// item, so a sandbox's archive can't add other files there. Older helpers run the job's `command` instead.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Copy {
@@ -461,7 +463,7 @@ impl Mac {
             // A stream counts while its Mac answers and checks in: a proxy can hold a sleeping Mac's stream open.
             Some((true, false)) if awake || checked_in.is_none() => return false,
             // One is due (the first minute of a new thread or after a drop), so a reconnecting Mac keeps its pairing.
-            None if self.since.lock().unwrap().elapsed() < FRESH => return false,
+            None if self.since.lock().unwrap().elapsed() < MOVE_GRACE => return false,
             _ => {}
         }
         let streaming = stream.is_some_and(|(holds, _)| holds);
@@ -955,7 +957,7 @@ fn naming(m: &Manager, message: String) -> String {
 }
 type Events = mpsc::Sender<std::result::Result<Event, Infallible>>;
 /// The connected helper: generation, device, boot, fetch, and its job stream. A new thread or a dropped helper gets
-/// up to 30 s for it to connect, a computer the user just picked `at_least` that; otherwise None at once.
+/// up to 75 s for it to connect, a computer the user just picked `at_least` that; otherwise None at once.
 async fn attach(
     mac: &Mac,
     at_least: Duration,
@@ -1604,18 +1606,25 @@ fn save_shots(stdout: &[u8], mark: &str, id: &str) -> io::Result<Vec<u8>> {
         return Ok(reply.as_bytes().to_vec());
     };
     let mut count = 0;
-    shots_to_files(&mut value, id, &mut count)?;
+    shots_to_files(&mut value, SHOTS, id, &mut count)?;
     if count == 0 {
         return Ok(reply.as_bytes().to_vec());
     }
     Ok(format!("{}\n", serde_json::to_string_pretty(&value)?).into_bytes())
 }
 
-fn shots_to_files(value: &mut Value, id: &str, count: &mut usize) -> io::Result<()> {
+/// Saves each inline `NAME_png_b64`/`_jpeg_b64` image to `dir` and puts its path at `NAME_file`. Also used by
+/// `room-cli computer-use`, whose zoom answers inline (#3799).
+pub(crate) fn shots_to_files(
+    value: &mut Value,
+    dir: &str,
+    id: &str,
+    count: &mut usize,
+) -> io::Result<()> {
     match value {
         Value::Array(items) => items
             .iter_mut()
-            .try_for_each(|item| shots_to_files(item, id, count)),
+            .try_for_each(|item| shots_to_files(item, dir, id, count)),
         Value::Object(map) => {
             for key in map.keys().cloned().collect::<Vec<_>>() {
                 let image = key
@@ -1630,15 +1639,15 @@ fn shots_to_files(value: &mut Value, id: &str, count: &mut usize) -> io::Result<
                     // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
                     let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
                     let file = format!(
-                        "{SHOTS}/{name}-{id}-{count}.{}",
+                        "{dir}/{name}-{id}-{count}.{}",
                         if kind == "png" && !jpeg { "png" } else { "jpg" }
                     );
-                    fs::create_dir_all(SHOTS)?;
+                    fs::create_dir_all(dir)?;
                     fs::write(&file, bytes)?;
                     map.remove(&key);
                     map.insert(format!("{name}_file"), file.into());
                 } else if let Some(entry) = map.get_mut(&key) {
-                    shots_to_files(entry, id, count)?;
+                    shots_to_files(entry, dir, id, count)?;
                 }
             }
             Ok(())
@@ -1683,7 +1692,7 @@ mod tests {
         let id = format!("test-{}", std::process::id());
         let mut value = serde_json::json!({ "screenshot_png_b64": "/9j/4A==", "nested": { "shot_png_b64": "iVBORw==" } });
         let mut count = 0;
-        super::shots_to_files(&mut value, &id, &mut count).unwrap();
+        super::shots_to_files(&mut value, super::SHOTS, &id, &mut count).unwrap();
         let (jpeg, png) = (
             value["screenshot_file"].as_str().unwrap(),
             value["nested"]["shot_file"].as_str().unwrap(),

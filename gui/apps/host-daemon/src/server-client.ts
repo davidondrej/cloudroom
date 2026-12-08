@@ -24,6 +24,10 @@ import {
   type HostDaemonToolCallResponse,
   type HostDaemonSkillTree,
 } from "@cloudroom/host-daemon-contract";
+import {
+  CALLER_PROOF_REQUIRED_CODE,
+  CALLER_PROOF_TIMED_OUT_MESSAGE,
+} from "@cloudroom/config/caller-proof";
 import { isSecureOrLoopbackUrl } from "@cloudroom/config/loopback";
 import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract/protocol";
 import type { PendingInteractionCreate, ToolCallRequest } from "@cloudroom/domain";
@@ -488,12 +492,17 @@ export function createServerClient(
     response: Response,
   ): Promise<ServerResponseError> {
     const body = await readApiErrorResponseBody(response);
+    const isTransientCallerProofTimeout =
+      body?.code === CALLER_PROOF_REQUIRED_CODE &&
+      body.message === CALLER_PROOF_TIMED_OUT_MESSAGE;
     return new ServerResponseError({
       action,
       bodyMessage: body?.message ?? null,
       code: body?.code ?? null,
       protocolUpdateRetryRequested: body?.protocolUpdateRetryRequested ?? false,
-      retryable: body?.retryable ?? defaultRetryableForStatus(response.status),
+      retryable:
+        body?.retryable ??
+        (isTransientCallerProofTimeout || defaultRetryableForStatus(response.status)),
       status: response.status,
       statusText: response.statusText,
     });

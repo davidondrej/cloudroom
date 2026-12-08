@@ -72,6 +72,7 @@ export function createThreadTimelineCache(
 export interface ThreadTimelineCacheKeyArgs {
   threadId: string;
   maxSeq: number;
+  liveVersion?: number;
   status: ThreadStatus;
   environmentId: string | null;
   providerDisplayName?: string;
@@ -89,7 +90,7 @@ function pageKeyPart(page: ThreadTimelinePageRequest): string {
 }
 
 export function buildThreadTimelineParamsKey(
-  args: Omit<ThreadTimelineCacheKeyArgs, "maxSeq">,
+  args: Omit<ThreadTimelineCacheKeyArgs, "maxSeq" | "liveVersion">,
 ): string {
   return [
     args.threadId,
@@ -108,5 +109,5 @@ export function buildThreadTimelineCacheKey(
   args: ThreadTimelineCacheKeyArgs,
 ): string {
   // Pruning deletes rows without adding one, so the newest sequence alone would keep serving the page built before it.
-  return `${args.maxSeq}|${getThreadEventRewriteGeneration(args.threadId)}|${buildThreadTimelineParamsKey(args)}`;
+  return `${args.maxSeq}|${args.liveVersion ?? 0}|${getThreadEventRewriteGeneration(args.threadId)}|${buildThreadTimelineParamsKey(args)}`;
 }

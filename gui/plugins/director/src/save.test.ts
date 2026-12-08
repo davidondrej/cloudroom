@@ -1,7 +1,7 @@
 import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import directorPlugin, { DEFAULTS, directorRpc, type Config } from "../server.js";
-import { isAutonomous } from "./learn.js";
+import { directorState, isAutonomous, patchForState } from "./learn.js";
 
 const LEARNED = { reviewed: 30, approved: 20, goal: 30, lessons: [] };
 const disposers: Array<() => Promise<void>> = [];
@@ -124,5 +124,32 @@ describe("director save RPC", () => {
       expect(view.config.usageGuard).toBe("80");
       expect(view.config.mode).toBeUndefined();
     });
+  });
+
+  it("maps unified Off | Learning | Autonomous states and unpauses on graduate", async () => {
+    const { harness } = await bootDirector({ ping: false, autonomous: false, mode: "learning" });
+    const initial = (await harness.callRpc("get", null)) as { config: Config; learned: typeof LEARNED | null };
+    expect(directorState(initial.config, initial.learned)).toBe("off");
+
+    const learning = (await harness.callRpc("save", patchForState("learning"))) as {
+      config: Config;
+      learned: typeof LEARNED | null;
+    };
+    expect(directorState(learning.config, learning.learned)).toBe("learning");
+    expect(learning.config).toMatchObject({ ping: true, learning: true, mode: "learning", autonomous: false });
+
+    const paused = (await harness.callRpc("save", patchForState("off"))) as {
+      config: Config;
+      learned: typeof LEARNED | null;
+    };
+    expect(directorState(paused.config, paused.learned)).toBe("off");
+    expect(paused.config.ping).toBe(false);
+
+    const graduated = (await harness.callRpc("graduate", null)) as {
+      config: Config;
+      learned: typeof LEARNED | null;
+    };
+    expect(directorState(graduated.config, graduated.learned)).toBe("autonomous");
+    expect(graduated.config).toMatchObject({ ping: true, mode: "autonomous", autonomous: true });
   });
 });

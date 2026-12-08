@@ -104,6 +104,8 @@ export class CloudHostBridge {
   get db() { return this.deps.db; }
   get config() { return this.deps.config; }
   get logger() { return this.deps.logger; }
+  get liveStreamBuffer() { return this.deps.liveStreamBuffer; }
+  get cloudHistoryCache() { return this.deps.cloudHistoryCache; }
 
   /** Background sandbox work never blocks the user, but its failures must reach the log. */
   warn(message: string, error: unknown, fields: Record<string, unknown> = {}): void {

@@ -2,14 +2,14 @@
 // One quiet surface like the chat input, all visible at once: a status rail on the left (on/off, mode, progress, actions),
 // then the settings and the two prompts in two columns.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { experimental_ProviderModelPicker as AgentPicker, useRoomNavigate } from "@cloudroom/plugin-sdk/app";
+import { useRoomNavigate } from "@cloudroom/plugin-sdk/app";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
-import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, Tile, USAGE_GUARDS, WeakModel, taught, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
+import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, ModePill, Tile, USAGE_GUARDS, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
 import { RECENT_MS } from "./pick.js";
 
 type Settings = ReturnType<typeof useSettings>;
@@ -212,20 +212,9 @@ function Look({ config, save }: Ready) {
   );
 }
 
-const Agent = ({ view, config, save, switching }: Ready) =>
-  view.resolvingAgent ? (
-    <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
-  ) : (
-    <>
-      <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
-      {switching ? (
-        <p className="mt-1.5 text-xs text-muted-foreground">Switching agent…</p>
-      ) : view.switchingAgent ? (
-        <p className="mt-1.5 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
-      ) : null}
-      <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
-    </>
-  );
+const Agent = ({ view, config, save, switching }: Ready) => (
+  <AgentStack view={view} config={config} save={save} switching={switching} />
+);
 
 type PromptField = "role" | "prompt";
 const PROMPT_FIELDS: Record<PromptField, { label: string; hint: string; max: number; height: string; rows: number }> = {
@@ -414,82 +403,15 @@ function Actions({ view, run, scan, reset, busy, resetting, config, onClose }: R
 
 const EASE = "duration-500 ease-[cubic-bezier(0.2,0.8,0.2,1)]";
 const SLIDE = "duration-300 ease-[cubic-bezier(0.2,0.8,0.2,1)]";
-const every = (minutes: number) => (minutes === 1 ? "every minute" : minutes === 60 ? "every hour" : minutes % 60 === 0 ? `every ${minutes / 60} hours` : `every ${minutes} minutes`);
 /** While off, the settings stay usable but faint, so it is clear nothing runs. */
 const faint = (on: boolean) => `transition-opacity ${EASE} ${on ? "" : "opacity-25"}`;
 
-/** While off: a tinted card in the rail with a big switch. Turning it on folds the card away (David, 2026-11-27). */
-function TurnOn({ config, save }: Ready) {
-  const on = config.ping;
-  const tint = config.color || "var(--primary)";
+/** Under the title: "Off", or once running the countdown to the next ping. */
+function Status({ config, view }: Ready) {
   return (
-    <div inert={on} aria-hidden={on} className={`grid shrink-0 transition-[grid-template-rows,margin,opacity] ${EASE} ${on ? "grid-rows-[0fr] opacity-0" : "mt-6 grid-rows-[1fr]"}`}>
-      <div className="min-h-0 overflow-hidden rounded-xl" style={{ background: `color-mix(in oklab, ${tint} 16%, transparent)`, boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${tint} 40%, transparent)` }}>
-        <div className="flex items-center justify-between gap-3 px-4 pt-4">
-          <p className="text-[15px] font-semibold text-foreground">Turn on the Director</p>
-          <Switch
-            size="default"
-            checked={on}
-            onCheckedChange={(ping) => save({ ping })}
-            aria-label="Turn on the Director"
-            className="h-7 w-12 data-[state=unchecked]:bg-state-active [&>span]:size-6 [&>span[data-state=checked]]:translate-x-5 [&>span[data-state=unchecked]]:bg-muted-foreground"
-          />
-        </div>
-        <p className="px-4 pb-4 pt-2 text-[13px] leading-snug text-muted-foreground">It checks your stopped threads {every(config.minutes)} and unblocks the obvious ones.</p>
-      </div>
-    </div>
-  );
-}
-
-/** Under the title: "Off", or once on a small neutral switch and the countdown. */
-function Status({ config, save, view }: Ready) {
-  const on = config.ping;
-  return (
-    <DialogDescription className="relative h-6 text-[13px] leading-6 text-muted-foreground">
-      <span aria-hidden={on} className={`absolute inset-0 transition-opacity ${EASE} ${on ? "opacity-0" : ""}`}>
-        Off
-      </span>
-      <span inert={!on} aria-hidden={!on} className={`absolute left-0 top-0 flex h-6 items-center gap-2 whitespace-nowrap transition-[opacity,transform] ${EASE} ${on ? "" : "translate-x-6 opacity-0"}`}>
-        <Switch
-          checked={on}
-          onCheckedChange={(ping) => save({ ping })}
-          aria-label="Wake the Director on a timer"
-          className="data-[state=checked]:border-transparent data-[state=checked]:bg-state-active [&>span[data-state=checked]]:bg-muted-foreground"
-        />
-        <span className="text-subtle-foreground">Next ping in {timeLeft(view.nextAt)}</span>
-      </span>
+    <DialogDescription className="text-[13px] leading-6 text-muted-foreground">
+      {config.ping ? `Next ping in ${timeLeft(view.nextAt)}` : "Off"}
     </DialogDescription>
-  );
-}
-
-/** Learning (it asks before it acts) or Autonomous (it acts alone): one pill, unlocked anytime when signed in (ADR 20261205-123329). */
-function Mode({ view, save }: Ready) {
-  const { asking } = taught(view);
-  const locked = view.learned === null;
-  const pick = (auto: boolean) => {
-    if (auto !== asking) return;
-    save(auto ? { mode: "autonomous", autonomous: true } : { learning: true, mode: "learning", autonomous: false });
-  };
-  return (
-    <div role="radiogroup" aria-label="Director mode" className="relative grid h-9 grid-cols-2 rounded-full bg-state-hover p-1 text-[13px] font-medium">
-      <span aria-hidden="true" className={`absolute inset-y-1 left-1 w-[calc(50%-4px)] rounded-full bg-foreground transition-transform ${SLIDE} ${asking ? "" : "translate-x-full"}`} />
-      {(["Learning", "Autonomous"] as const).map((label, index) => {
-        const on = asking === (index === 0);
-        return (
-          <button
-            key={label}
-            type="button"
-            role="radio"
-            aria-checked={on}
-            disabled={index === 0 && locked}
-            onClick={() => pick(index === 1)}
-            className={`relative cursor-pointer rounded-full transition-colors ${SLIDE} disabled:cursor-default disabled:opacity-50 ${on ? "text-background" : "text-muted-foreground enabled:hover:text-foreground"}`}
-          >
-            {label}
-          </button>
-        );
-      })}
-    </div>
   );
 }
 
@@ -623,12 +545,11 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                   <Status {...props} />
                 </div>
               </div>
-              <TurnOn {...props} />
-              <div className={`mt-8 shrink-0 ${faint(config.ping)}`}>
-                <Mode {...props} />
-                <div className="mt-6">
-                  <Meter view={view} onSkip={() => props.run("skip")} />
-                </div>
+              <div className="mt-6 shrink-0">
+                <ModePill view={view} save={props.save} />
+              </div>
+              <div className={`mt-6 shrink-0 ${faint(config.ping)}`}>
+                <Meter view={view} onSkip={() => props.run("skip")} />
                 {config.learning && view.learned !== null ? (
                   <button
                     type="button"
@@ -667,8 +588,8 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                   className={`grid grid-cols-1 content-start gap-x-11 gap-y-6 px-9 pb-3 pt-6 max-md:px-4 max-md:pt-2 lg:grid-cols-2 ${faint(config.ping)}`}
                 >
                   <div className="space-y-6">
-                    {section("Ping every", <Interval {...props} />)}
-                    {section("Agent", <Agent {...props} />)}
+                    {section("Wakes up every", <Interval {...props} />)}
+                    {section(config.fallbacks.length > 0 ? "Agents" : "Agent", <Agent {...props} />)}
                     <Where {...props} />
                   </div>
                   <div className="space-y-5">

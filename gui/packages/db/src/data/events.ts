@@ -340,6 +340,38 @@ export interface DeleteThreadEventSuffixResult {
   deletedEventCount: number;
 }
 
+export type ThreadEventTruncateObserver = (
+  threadId: string,
+  keepThroughSequence: number,
+) => void;
+
+const threadEventTruncateObservers = new WeakMap<
+  object,
+  ThreadEventTruncateObserver
+>();
+
+function resolveEventDbClientKey(db: DbQueryConnection): object | null {
+  const candidate = db as unknown as {
+    $client?: object;
+    session?: { client?: object };
+  };
+  return candidate.$client ?? candidate.session?.client ?? null;
+}
+
+export function registerThreadEventTruncateObserver(
+  db: DbConnection,
+  observer: ThreadEventTruncateObserver,
+): () => void {
+  const key = resolveEventDbClientKey(db);
+  if (!key) return () => {};
+  threadEventTruncateObservers.set(key, observer);
+  return () => {
+    if (threadEventTruncateObservers.get(key) === observer) {
+      threadEventTruncateObservers.delete(key);
+    }
+  };
+}
+
 export function deleteThreadEventSuffixInTransaction(
   db: DbTransaction,
   args: DeleteThreadEventSuffixArgs,
@@ -378,6 +410,13 @@ export function deleteThreadEventSuffixInTransaction(
   if (result.changes > 0) {
     bumpThreadEventRewriteGeneration(args.threadId);
     refreshThreadEventCacheInTransaction(db, args.threadId);
+  }
+  const key = resolveEventDbClientKey(db);
+  if (key) {
+    threadEventTruncateObservers.get(key)?.(
+      args.threadId,
+      Math.max(0, args.cutoffSequence - 1),
+    );
   }
   return { deletedEventCount: result.changes };
 }

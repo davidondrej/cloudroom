@@ -2,13 +2,26 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
-## 193
+## 194
 
-Kimi and Ergo join Uncensored (2026-12-07)
+Search runs in the background (2026-12-08)
 
 ### Changes
 
-- Uncensored adds Kimi K3.1 Pro and Amazon Ergo abliterated models, and new models now appear without an app update.
+- Search and chat history move out of the main app database, so big accounts stay responsive.
+- The phone app shows a loading checklist instead of a black screen while it connects.
+- The Director has one Off, Learning, and Autonomous switch, new 30-minute and 2-hour wake-ups, and switches models when one fails.
+- A dropped connection to your computer no longer freezes the app, starts ghost turns, or sends a queued message twice.
+- New Cloud threads no longer show a false "Mac unavailable" error, and stopping a new worktree mid-setup no longer breaks the next send.
+- Security fixes.
+
+## 193
+
+Kimi K3.1 Pro joins Uncensored (2026-12-07)
+
+### Changes
+
+- Uncensored adds Kimi K3.1 Pro Abliterated, and new models now appear without an app update.
 - Hermes lists each local model once, and its picker drops a Standard/Fast switch that did nothing.
 - LM Studio models that keep part of their weights in a second file now load, and adapter files no longer show up as models.
 - Local Ollama models get their full context window, and the built-in engine starts on its own and restarts cleanly.

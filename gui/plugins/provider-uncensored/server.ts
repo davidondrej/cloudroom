@@ -5,29 +5,34 @@ import type { RoomPluginApi, JsonValue } from "@cloudroom/plugin-sdk";
 // and caches the scoped token from server memory (the server asks the website at most once a day per sign-in).
 
 export const PROVIDER_ID = "uncensored";
-const CHECK_MS = 1_000;
+const READY_POLL_MS = 60_000;
+const PENDING_POLL_MS = 5_000;
+const ERROR_POLL_MS = 15_000;
+const EXPIRY_LEAD_MS = 30_000;
 
 type ModelDef = { id: string } & Record<string, JsonValue>;
 type Grant = { token: string; expiresAt: number; baseUrl: string; models: ModelDef[] };
 type Status = Partial<Grant> & { eligible?: boolean; accepted?: boolean };
 
-function parseGrant(value: unknown): { grant: Grant | null; problem: string } {
+function parseGrant(value: unknown): { grant: Grant | null; problem: string; delayMs: number } {
   const status = value as Status | null;
   if (!status || typeof status !== "object") {
-    return { grant: null, problem: "Uncensored is still starting. Try again in a moment." };
+    return { grant: null, problem: "Uncensored is still starting. Try again in a moment.", delayMs: PENDING_POLL_MS };
   }
   if (status.eligible === false) {
-    return { grant: null, problem: "Uncensored requires a paid Cloudroom plan or at least $10 in bought Cloud Credits." };
+    return { grant: null, problem: "Uncensored requires a paid Cloudroom plan or at least $10 in bought Cloud Credits.", delayMs: READY_POLL_MS };
   }
   if (status.accepted === false) {
-    return { grant: null, problem: "Confirm the one-time Uncensored notice in the harness picker before sending a message." };
+    return { grant: null, problem: "Confirm the one-time Uncensored notice in the harness picker before sending a message.", delayMs: PENDING_POLL_MS };
   }
   if (typeof status.token !== "string" || typeof status.expiresAt !== "number" || typeof status.baseUrl !== "string" || !Array.isArray(status.models) || !status.models.length) {
-    return { grant: null, problem: "Uncensored sent no token. Sign in again and retry." };
+    return { grant: null, problem: "Uncensored sent no token. Sign in again and retry.", delayMs: ERROR_POLL_MS };
   }
+  const delayMs = Math.max(PENDING_POLL_MS, Math.min(READY_POLL_MS, status.expiresAt - Date.now() - EXPIRY_LEAD_MS));
   return {
     grant: { token: status.token, expiresAt: status.expiresAt, baseUrl: status.baseUrl, models: status.models },
     problem: "",
+    delayMs,
   };
 }
 
@@ -35,23 +40,37 @@ export default function plugin(room: RoomPluginApi): void {
   let grant: Grant | null = null;
   let problem = "Uncensored is still starting. Try again in a moment.";
   let checking = false;
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const schedule = (delayMs: number) => {
+    if (disposed) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void check();
+    }, delayMs);
+    timer.unref?.();
+  };
   const check = async () => {
-    if (checking) return;
+    if (checking || disposed) return;
     checking = true;
+    let delayMs = ERROR_POLL_MS;
     try {
       const next = parseGrant(await room.sdk.cloudroom.uncensored());
+      if (disposed) return;
       grant = next.grant;
       if (next.problem) problem = next.problem;
+      delayMs = next.delayMs;
     } catch (error) {
+      if (disposed) return;
       grant = null;
       problem = `Uncensored isn't ready: ${error instanceof Error ? error.message : String(error)}`;
     } finally {
       checking = false;
+      schedule(delayMs);
     }
   };
   void check();
-  const timer = setInterval(() => void check(), CHECK_MS);
-  timer.unref?.();
 
   const registered = room.providers.register({
     id: PROVIDER_ID,
@@ -70,8 +89,8 @@ export default function plugin(room: RoomPluginApi): void {
       fallback: [
         {
           id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
-          displayName: "DeepSeek V4.1 Flash Uncensored",
-          description: "Fast uncensored coding & reasoning (private ZDR)",
+          displayName: "DeepSeek V4.1 Flash Abliterated",
+          description: "Fast abliterated coding & reasoning (ZDR)",
           supportedReasoningEfforts: [
             { reasoningEffort: "none", description: "Off" },
             { reasoningEffort: "low", description: "Fast" },
@@ -91,14 +110,6 @@ export default function plugin(room: RoomPluginApi): void {
             { reasoningEffort: "max", description: "Maximum" },
           ],
           defaultReasoningEffort: "high",
-          isDefault: false,
-        },
-        {
-          id: "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
-          displayName: "DeepSeek V4.1 Flash Abliterated",
-          description: "Private TEE enclave, abliterated coding & reasoning",
-          supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Off" }],
-          defaultReasoningEffort: "none",
           isDefault: false,
         },
         {
@@ -145,7 +156,11 @@ export default function plugin(room: RoomPluginApi): void {
     },
   });
   room.onDispose(() => {
-    clearInterval(timer);
+    disposed = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     registered.dispose();
   });
 }

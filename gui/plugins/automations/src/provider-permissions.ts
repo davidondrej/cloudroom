@@ -1,4 +1,7 @@
-import { clampPermissionModeToCeiling } from "@cloudroom/domain";
+import {
+  clampPermissionModeToCeiling,
+  unofferedModelMessage,
+} from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AgentEnvironment, PermissionMode } from "./rpc-types.js";
 
@@ -103,4 +106,45 @@ export async function requireServiceTier(
       `Service tier ${serviceTier} is not supported by provider ${providerId}. Clear it with --service-tier none.`,
     );
   }
+}
+
+/** A loop's model must be one its provider offers where its threads start, as a thread's is (#3815): in the project's
+ *  checkout or a worktree of it, a reused folder, or no folder for a personal workspace. A folder this listing can't
+ *  read (an unmanaged path), or Streamer mode hiding config.json's custom models from it, refuses nothing. */
+export async function requireOfferedModel(
+  room: {
+    sdk: {
+      system?: Pick<
+        RoomPluginApi["sdk"]["system"],
+        "config" | "executionOptions"
+      >;
+    };
+  },
+  agent: { providerId: string; model: string },
+  environment: AgentEnvironment,
+  projectId: string,
+): Promise<void> {
+  const { system } = room.sdk;
+  const workspace = environment.type === "host" ? environment.workspace : null;
+  if (
+    system === undefined ||
+    (workspace?.type === "unmanaged" && workspace.path !== null)
+  )
+    return;
+  const unoffered = await unofferedModelMessage(
+    agent.providerId,
+    agent.model,
+    () =>
+      system.executionOptions({
+        ...providerRoutingForEnvironment(environment),
+        ...(workspace?.type === "personal" ? {} : { projectId }),
+        providerId: agent.providerId,
+      }),
+  );
+  if (unoffered === null) return;
+  const settings = await Promise.resolve()
+    .then(() => system.config())
+    .then((config) => config.generalSettings)
+    .catch(() => null);
+  if (settings?.streamerMode === false) throw new Error(unoffered);
 }

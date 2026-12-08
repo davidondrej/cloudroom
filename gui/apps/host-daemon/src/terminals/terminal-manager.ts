@@ -24,6 +24,7 @@ import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
 import { ExpectedCommandDispatchError } from "../command-dispatch-support.js";
 import { openCloudPty } from "./cloud-pty.js";
 import { corePtyAdapter } from "./core-pty.js";
+import { accountHomeDirectory, fillAccountHome } from "../host-platform.js";
 import {
   resolveWindowsTerminalShell,
   terminalShellArgs,
@@ -399,23 +400,8 @@ function buildTerminalEnv(args: BuildTerminalEnvArgs): NodeJS.ProcessEnv {
     PROMPT_EOL_MARK: "",
     TERM: "xterm-256color",
   };
-  // A root systemd service starts with no HOME, so installers wrote to
-  // `/.cargo` (#1984). Fill it from this account's passwd entry.
-  if (process.platform !== "win32" && !path.isAbsolute(env.HOME ?? "")) {
-    const home = accountHomeDirectory();
-    if (home !== undefined) env.HOME = home;
-  }
+  fillAccountHome(env);
   return env;
-}
-
-/** This account's home from the OS user database, ignoring `$HOME`. */
-function accountHomeDirectory(): string | undefined {
-  try {
-    const home = os.userInfo().homedir;
-    return path.isAbsolute(home) ? home : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /**

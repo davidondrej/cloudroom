@@ -32,7 +32,7 @@ room-cli thread move --self --project PROJECT
 room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
-room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
+room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
 room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread search WORDS [--include-archived]
@@ -206,6 +206,9 @@ pub struct SpawnBody {
     /// Pin the new thread in each Mac's sidebar once created (`room-cli thread spawn --pin`).
     #[serde(default)]
     pin: bool,
+    /// Target project ID, name, or `owner/repo` slug when spawning into another project.
+    #[serde(default)]
+    project: Option<String>,
     service_tier: Option<String>,
 }
 
@@ -564,6 +567,13 @@ async fn spawn(
     {
         return Err(bad("Use --service-tier default or fast"));
     }
+    if let Some(project) = input.project.as_deref() {
+        let project = project.trim();
+        if !valid(project) {
+            return Err(bad("Name a project by its ID or name (1-200 characters)"));
+        }
+        input.project = Some(project.to_owned());
+    }
     pi_model(&m, &parent, harness, input.model.as_deref())?;
     let key = request_key(input.request_id.clone())?;
     if input.top_level {
@@ -576,6 +586,11 @@ async fn spawn(
     }
     if !input.shared {
         return own_child(&m, &parent, key, harness, input).await;
+    }
+    if input.project.is_some() {
+        return Err(bad(
+            "A --shared-sandbox child runs in this thread's project. Omit --shared-sandbox or --project.",
+        ));
     }
     let spawn = super::Spawn {
         harness,
@@ -613,6 +628,9 @@ async fn launch(
     let mut body = json!({"request_id":key,"session":session,"prompt":input.prompt,"title":input.title,"harness":input.provider,"model":input.model,"reasoning":input.reasoning,"service_tier":input.service_tier});
     if input.pin {
         body["pin"] = json!(true);
+    }
+    if let Some(project) = input.project {
+        body["project"] = json!(project);
     }
     let started = Instant::now();
     let task = tokio::spawn(async move {
@@ -696,6 +714,9 @@ async fn own_child(
         let mut body = json!({"request_id":key,"session":parent,"prompt":input.prompt,"title":title,"harness":input.provider,"model":input.model,"reasoning":reasoning,"service_tier":input.service_tier});
         if input.pin {
             body["pin"] = json!(true);
+        }
+        if let Some(project) = input.project {
+            body["project"] = json!(project);
         }
         let _ = record(
             m,
@@ -1815,8 +1836,8 @@ fn flag<'a>(words: &[&'a str], name: &str) -> Option<&'a str> {
         .and_then(|i| words.get(i + 1).copied())
 }
 
-/// Flags `room-cli thread spawn` takes with a value. `--project` (this thread's own, from the agent instructions)
-/// and `--base-branch` (a Local habit: children copy this thread's code, see [`base_note`]) are accepted and ignored.
+/// Flags `room-cli thread spawn` takes with a value. `--base-branch` (a Local habit: children copy this thread's
+/// code, see [`base_note`]) is accepted and ignored with a note.
 const SPAWN_VALUES: [&str; 12] = [
     "--provider",
     "--model",
@@ -1919,10 +1940,14 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         );
         return Ok(2);
     }
-    // A child starts in this thread's project. Another project's ID would be silently ignored, so it is refused.
     let own = std::env::var("ROOM_PROJECT_ID").unwrap_or_default();
-    if flag(words, "--project").is_some_and(|p| !p.is_empty() && p != own) {
-        eprintln!("Cloud children start in this thread's project. Omit --project.");
+    let project = flag(words, "--project")
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && (own.is_empty() || *p != own));
+    if project.is_some() && words.contains(&"--shared-sandbox") {
+        eprintln!(
+            "A --shared-sandbox child runs in this thread's project. Omit --shared-sandbox or --project."
+        );
         return Ok(2);
     }
     // A child gets a sandbox of its own unless --shared-sandbox (ADR 0229); `--machine cloud` is a harmless Local habit.
@@ -1984,6 +2009,9 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
             body[key] = json!(value);
         }
     }
+    if let Some(project) = project {
+        body["project"] = json!(project);
+    }
     // Every start has its ID, so one Core answers too late for can be checked and continued, never doubled (#1977).
     if body["request_id"].is_null() {
         body["request_id"] = json!(random_key()?);
@@ -2007,8 +2035,12 @@ fn base_note(words: &[&str]) -> Option<&'static str> {
     if !flag(words, "--base-branch").is_some_and(|b| !b.is_empty()) {
         return None;
     }
-    Some(if words.contains(&"--top-level") {
-        "--base-branch is ignored on Cloud threads. A top-level thread starts from the project's GitHub repo."
+    let own = std::env::var("ROOM_PROJECT_ID").unwrap_or_default();
+    let other_project = flag(words, "--project")
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && (own.is_empty() || p != own));
+    Some(if words.contains(&"--top-level") || other_project {
+        "--base-branch is ignored on Cloud threads. The new thread starts from the project's GitHub repo."
     } else {
         "--base-branch is ignored on Cloud threads. The child copies this thread's code as it is now, so check out the revision you want first."
     })

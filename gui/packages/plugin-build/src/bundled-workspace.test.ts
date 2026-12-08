@@ -1,8 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
+import { pruneStaleBundledStages } from "./prepare-plugin-runtime.js";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
 
@@ -72,3 +81,27 @@ it("keeps bundled stages out of discovery without hiding real plugin packages", 
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+it("prunes stale .bundled-stage-* directories without removing active ones or real plugins", async () => {
+  const root = await mkdtemp(join(tmpdir(), "room-prune-stages-"));
+  const stale = join(root, ".bundled-stage-stale");
+  const fresh = join(root, ".bundled-stage-fresh");
+  const real = join(root, "real-plugin");
+  try {
+    await Promise.all([
+      mkdir(stale, { recursive: true }),
+      mkdir(fresh, { recursive: true }),
+      mkdir(real, { recursive: true }),
+    ]);
+    const oldTime = new Date(Date.now() - 2 * 3_600_000);
+    await utimes(stale, oldTime, oldTime);
+
+    await pruneStaleBundledStages(root);
+
+    await expect(stat(stale)).rejects.toThrow();
+    await expect(stat(fresh)).resolves.toBeDefined();
+    await expect(stat(real)).resolves.toBeDefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

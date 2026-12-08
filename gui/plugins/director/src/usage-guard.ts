@@ -15,6 +15,7 @@ export type UsageGuardMap = Record<string, UsageGuardEntry>;
 export interface GuardWindow {
   usedPercent: number;
   resetsAt: number | null;
+  model?: string | null;
 }
 export interface GuardAccount {
   id: string;
@@ -42,7 +43,9 @@ const accountsListSchema = z.array(
     needsSignIn: z.boolean().optional(),
     signedOut: z.boolean().optional(),
     localSignedOut: z.boolean().optional(),
-    windows: z.array(z.object({ usedPercent: z.number(), resetsAt: z.number().nullable() })).optional(),
+    windows: z
+      .array(z.object({ usedPercent: z.number(), resetsAt: z.number().nullable(), model: z.string().nullable().optional() }))
+      .optional(),
   }),
 );
 const usageSnapshotSchema = z.object({
@@ -57,7 +60,9 @@ const usageSnapshotSchema = z.object({
             .object({
               status: z.string(),
               planLabel: z.string().nullable().optional(),
-              windows: z.array(z.object({ usedPercent: z.number(), resetsAt: z.string().nullable() })).optional(),
+              windows: z
+                .array(z.object({ usedPercent: z.number(), resetsAt: z.string().nullable(), model: z.string().nullable().optional() }))
+                .optional(),
             })
             .nullable()
             .optional(),
@@ -73,9 +78,17 @@ export const formatGuardPause = (providerId: string, entry: UsageGuardEntry, ver
     ? `${verb} · ${providerLabel(providerId)} at 100% — switch accounts`
     : `${verb} · ${providerLabel(providerId)} at ${entry.percent}% (${entry.cap}% cap)`;
 
+/** A model-specific window (such as Claude's 7d Fable bar) applies only to matching models; provider-wide windows apply to all. */
+export function windowAppliesToModel(w: Pick<GuardWindow, "model">, model?: string | null): boolean {
+  if (!w.model) return true;
+  if (!model) return false;
+  return model.toLowerCase().includes(w.model.toLowerCase());
+}
+
 /** High-tier ($100–$200) plans cap at 90%; $20, Free, Team/Business, and unknown plans cap at 80%. */
-export function capForPlan(providerId: string, plan: string | null | undefined, mode: UsageGuardMode): number | null {
+export function capForPlan(providerId: string, plan: string | null | undefined, mode: UsageGuardMode | "100"): number | null {
   if (mode === "off") return null;
+  if (mode === "100") return 100;
   if (mode === "80") return 80;
   if (mode === "90") return 90;
   const p = plan?.trim() ?? "";
@@ -85,7 +98,12 @@ export function capForPlan(providerId: string, plan: string | null | undefined, 
   return 80;
 }
 
-function peakUsage(account: GuardAccount, cap: number, now: number): { percent: number; resetsAt: number | null } {
+function peakUsage(
+  account: GuardAccount,
+  cap: number,
+  now: number,
+  model?: string | null,
+): { percent: number; resetsAt: number | null } {
   let percent = 0;
   let resetsAt: number | null = null;
   const note = (used: number, reset: number | null) => {
@@ -94,6 +112,7 @@ function peakUsage(account: GuardAccount, cap: number, now: number): { percent: 
   };
   if (account.limitedUntil !== null && account.limitedUntil > now) note(100, account.limitedUntil);
   for (const w of account.windows) {
+    if (!windowAppliesToModel(w, model)) continue;
     if (w.resetsAt === null || w.resetsAt > now) note(w.usedPercent, w.resetsAt);
   }
   return { percent, resetsAt };
@@ -103,22 +122,23 @@ function peakUsage(account: GuardAccount, cap: number, now: number): { percent: 
 export function evaluateProviderGuard(
   providerId: string,
   accounts: readonly GuardAccount[],
-  mode: UsageGuardMode,
+  mode: UsageGuardMode | "100",
   now = Date.now(),
+  model?: string | null,
 ): UsageGuardEntry | null {
   if (mode === "off" || !GUARDED_SET.has(providerId) || accounts.length === 0) return null;
   const active = accounts.find((a) => a.inUse) ?? accounts[0]!;
   const cap = capForPlan(providerId, active.plan, mode);
   if (cap === null) return null;
-  const peak = peakUsage(active, cap, now);
+  const peak = peakUsage(active, cap, now, model);
   if (peak.percent < cap) return null;
   const hasBackup = accounts.some((other) => {
     if (other === active || !other.authenticated) return false;
     const otherCap = capForPlan(providerId, other.plan, mode) ?? cap;
-    return peakUsage(other, otherCap, now).percent < otherCap;
+    return peakUsage(other, otherCap, now, model).percent < otherCap;
   });
   if (hasBackup && peak.percent < 100) return null;
-  const resetsAt = hasBackup ? peakUsage(active, 100, now).resetsAt : peak.resetsAt;
+  const resetsAt = hasBackup ? peakUsage(active, 100, now, model).resetsAt : peak.resetsAt;
   return {
     percent: Math.min(100, Math.round(peak.percent)),
     cap,
@@ -126,6 +146,34 @@ export function evaluateProviderGuard(
     updatedAt: now,
     ...(hasBackup ? { switchAccount: true } : {}),
   };
+}
+
+/** Build a UsageGuardMap synced to Cloud cron: provider-wide keys plus `${providerId}:${modelFamily}` for model-specific windows. */
+export function buildUsageGuardSnapshot(
+  accountsByProvider: ReadonlyMap<string, readonly GuardAccount[]>,
+  mode: UsageGuardMode,
+  now = Date.now(),
+): UsageGuardMap {
+  if (mode === "off") return {};
+  const blocked: UsageGuardMap = {};
+  for (const [providerId, accounts] of accountsByProvider) {
+    const providerEntry = evaluateProviderGuard(providerId, accounts, mode, now);
+    if (providerEntry !== null) blocked[providerId] = providerEntry;
+    // Record model-scoped caps (e.g. `claude-code:fable`) so Cloud cron can fail over from Fable to Opus when the Mac is closed.
+    const active = accounts.find((a) => a.inUse) ?? accounts[0];
+    const families = new Set(
+      (active?.windows ?? [])
+        .map((w) => w.model?.trim().toLowerCase())
+        .filter((m): m is string => Boolean(m)),
+    );
+    for (const family of families) {
+      const modelEntry = evaluateProviderGuard(providerId, accounts, mode, now, family);
+      if (modelEntry !== null && (providerEntry === null || modelEntry.percent > providerEntry.percent)) {
+        blocked[`${providerId}:${family}`] = modelEntry;
+      }
+    }
+  }
+  return blocked;
 }
 
 const parseIsoMs = (v: string | null | undefined): number | null => {
@@ -152,7 +200,11 @@ async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
       if (hit?.usage?.status === "ok") {
         out.set(providerId, {
           plan: hit.usage.planLabel ?? null,
-          windows: (hit.usage.windows ?? []).map((w) => ({ usedPercent: w.usedPercent, resetsAt: parseIsoMs(w.resetsAt) })),
+          windows: (hit.usage.windows ?? []).map((w) => ({
+            usedPercent: w.usedPercent,
+            resetsAt: parseIsoMs(w.resetsAt),
+            model: w.model ?? null,
+          })),
         });
       }
     }
@@ -174,7 +226,11 @@ async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
         usage?.status === "ok"
           ? {
               plan: usage.planLabel ?? null,
-              windows: usage.windows.map((w) => ({ usedPercent: w.usedPercent, resetsAt: parseIsoMs(w.resetsAt) })),
+              windows: usage.windows.map((w) => ({
+                usedPercent: w.usedPercent,
+                resetsAt: parseIsoMs(w.resetsAt),
+                model: typeof (w as { model?: unknown }).model === "string" ? (w as { model?: string }).model : null,
+              })),
             }
           : null;
       fallbackCache.set(providerId, { at: now, value });
@@ -184,16 +240,14 @@ async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
   return out;
 }
 
-/** Checks cached plan + usage across `providers` with zero extra network polling. */
-export async function readBlockedProviders(
+/** Reads cached plan + per-window usage for `providers` with zero extra network polling. */
+export async function readProviderAccounts(
   room: RoomPluginApi,
   providers: readonly string[],
-  mode: UsageGuardMode,
-  now = Date.now(),
-): Promise<UsageGuardMap> {
-  if (mode === "off") return {};
+): Promise<Map<string, GuardAccount[]>> {
   const targets = [...new Set(providers)].filter((id) => GUARDED_SET.has(id));
-  if (targets.length === 0) return {};
+  const resolved = new Map<string, GuardAccount[]>();
+  if (targets.length === 0) return resolved;
 
   const accountsPlugin = (await room.sdk.plugins.experimental_discoverRpc({ method: "accounts.list" }).catch(() => [])).find(
     (source) => source.method === "accounts.list",
@@ -220,7 +274,11 @@ export async function readBlockedProviders(
             plan: r.plan ?? null,
             authenticated: !r.signedOut && !r.localSignedOut && !r.needsSignIn,
             limitedUntil: r.limitedUntil ?? null,
-            windows: r.windows ?? [],
+            windows: (r.windows ?? []).map((w) => ({
+              usedPercent: w.usedPercent,
+              resetsAt: w.resetsAt,
+              model: w.model ?? null,
+            })),
           })),
         );
       }),
@@ -234,7 +292,6 @@ export async function readBlockedProviders(
   });
   const nativeByProvider = await readNativeUsage(room, needNative);
 
-  const blocked: UsageGuardMap = {};
   for (const providerId of targets) {
     const native = nativeByProvider.get(providerId);
     let accounts = byProvider.get(providerId) ?? [];
@@ -245,8 +302,19 @@ export async function readBlockedProviders(
         a.id === "local" ? { ...a, plan: a.plan ?? native.plan, windows: a.windows.length ? a.windows : native.windows } : a,
       );
     }
-    const entry = evaluateProviderGuard(providerId, accounts, mode, now);
-    if (entry !== null) blocked[providerId] = entry;
+    if (accounts.length > 0) resolved.set(providerId, accounts);
   }
-  return blocked;
+  return resolved;
+}
+
+/** Checks cached plan + usage across `providers` with zero extra network polling. */
+export async function readBlockedProviders(
+  room: RoomPluginApi,
+  providers: readonly string[],
+  mode: UsageGuardMode,
+  now = Date.now(),
+): Promise<UsageGuardMap> {
+  if (mode === "off") return {};
+  const accountsByProvider = await readProviderAccounts(room, providers);
+  return buildUsageGuardSnapshot(accountsByProvider, mode, now);
 }

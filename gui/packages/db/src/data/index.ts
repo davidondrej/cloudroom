@@ -98,6 +98,8 @@ export {
   unarchiveThread,
   applyThreadLifecycleEvent,
   applyThreadLifecycleEventInTransaction,
+  hydrateThreadSearchFromExternalMatches,
+  registerThreadSearchObserver,
   statusTransitionNeedsAttention,
   requireThreadLifecycleEventApplied,
   searchThreadsWithPendingInteractionState,
@@ -107,8 +109,10 @@ export {
 export type {
   ApplyThreadLifecycleEventArgs,
   ApplyThreadLifecycleEventOutcome,
+  HydrateExternalThreadSearchArgs,
   ReorderPinnedThreadResult,
   RunningThreadRow,
+  ThreadSearchObserver,
   ThreadSearchResultGroup,
   ThreadWithPendingInteractionState,
   ThreadExecutionOverride,
@@ -365,6 +369,8 @@ export {
   pruneTokenUsageEventsBeforeSequence,
   pruneResolvedItemDeltas,
   pruneThreadEventsBeforeSequence,
+  registerThreadEventTruncateObserver,
+  type ThreadEventTruncateObserver,
 } from "./events.js";
 export {
   getDatabaseDataVersion,
@@ -478,15 +484,23 @@ export type {
 } from "./queued-thread-messages.js";
 
 export {
+  ARCHIVED_CLOUDROOM_COMMAND_RETENTION_MS,
+  ARCHIVED_CLOUD_EVENT_EVICT_DELAY_MS,
   CLOSED_SESSION_ROW_RETENTION_MS,
+  DEFAULT_ARCHIVED_CLOUDROOM_COMMAND_PRUNE_BATCH_SIZE,
+  DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_ROW_BATCH_SIZE,
+  DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_THREAD_LIMIT,
   DEFAULT_CLOSED_SESSION_PRUNE_BATCH_SIZE,
   DEFAULT_DESTROYED_ENVIRONMENT_EVENT_DETACH_BATCH_SIZE,
   DEFAULT_COMPLETED_EVENT_OUTPUT_MIGRATION_SCAN_LIMIT,
   DEFAULT_DESTROYED_ENVIRONMENT_PRUNE_BATCH_SIZE,
   DEFAULT_LEGACY_IMAGE_GENERATION_MIGRATION_SCAN_LIMIT,
   DESTROYED_ENVIRONMENT_TTL_MS,
+  evictArchivedCloudThreadEvents,
   migrateNextCompletedEventItemOutput,
+  migrateNextCompletedEventObjectOutput,
   migrateNextLegacyImageGenerationOutput,
+  pruneArchivedCloudroomCommands,
   pruneClosedSessions,
   pruneDestroyedEnvironments,
 } from "./sweeps.js";

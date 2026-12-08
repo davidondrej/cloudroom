@@ -49,8 +49,21 @@ export class CloudStream {
       let reached = at;
       try {
         if (!await this.rt.sandboxes.followsThreads().catch(() => false)) return;
-        for (let page = await this.rt.sandboxes.records(threadId, session, saved.cursor), first = true; ; first = false) {
-          if (first && saved.cursor === 0 && !this.rt.host.hasShownEvents(threadId)) await this.earlierSessions(threadId, continuedFrom(page.records));
+        let fetchAfter = saved.cursor;
+        if (fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) {
+          const cached = this.rt.host.cloudHistoryCache?.get<SessionRecord>(threadId, session);
+          if (cached && cached.records.length > 0 && !this.rt.peek(threadId)?.stream) {
+            const cachedTypes = projectShown(this.rt.host.db, threadId, cached.records).types;
+            if (cachedTypes.length) this.rt.notify(threadId, [...new Set(cachedTypes)], false);
+            fetchAfter = binding(this.rt.host.db, threadId)?.cursor ?? fetchAfter;
+            reached = `${session}:${fetchAfter}`;
+          }
+        }
+        for (let page = await this.rt.sandboxes.records(threadId, session, fetchAfter), first = true; ; first = false) {
+          if (page.records.length > 0) {
+            this.rt.host.cloudHistoryCache?.put(threadId, session, page.records);
+          }
+          if (first && fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) await this.earlierSessions(threadId, continuedFrom(page.records));
           const current = binding(this.rt.host.db, threadId);
           if (!current || current.sessionId !== session || this.rt.peek(threadId)?.stream) return;
           const state: CloudThreadState = this.rt.threadStates.get(threadId) ?? { ...this.rt.firstState(threadId), session, actFrom: 0 };
@@ -120,6 +133,7 @@ export class CloudStream {
     const hadIssue = Boolean(entry.connectionIssues?.delivery || entry.connectionIssues?.stream);
     entry.sleptAtCheck = this.rt.sandboxes.awakeChecks;
     this.rt.detach(threadId);
+    this.rt.host.liveStreamBuffer?.clearThread(threadId);
     // An open thread shows its history now, not on the next tick (needsDelivery reads it there too, once).
     const saved = this.rt.host.watching(threadId) ? binding(this.rt.host.db, threadId) : null;
     if (saved && sandboxThread(saved.coreUrl) === threadId) void this.readHistory(threadId);
@@ -227,14 +241,14 @@ export class CloudStream {
         const records = [...waiting.splice(0), ...(last ? [last] : [])];
         if (!records.length) return;
         let eventTypes: ThreadEventType[];
-        try { eventTypes = projectRecords(this.rt.host.db, saved.threadId, records); }
+        try { eventTypes = projectRecords(this.rt.host.db, saved.threadId, records, false, this.rt.host.liveStreamBuffer); }
         catch (error) {
           if (records.length === 1) throw error;
           // One record cannot be saved. Save the ones before it, as if each had come alone, then fail on it.
           eventTypes = [];
           let failure: unknown;
           for (const record of records) {
-            try { eventTypes.push(...projectRecord(this.rt.host.db, saved.threadId, record)); }
+            try { eventTypes.push(...projectRecord(this.rt.host.db, saved.threadId, record, false, this.rt.host.liveStreamBuffer)); }
             catch (inner) { failure = inner; break; }
           }
           if (eventTypes.length) this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
@@ -432,7 +446,7 @@ export class CloudStream {
     // Read before saving the cursor so a failed status check can retry.
     const mirroredArchive = userArchive ? await this.hooks.currentUserArchive(saved, client, record.session_id, signal) : null;
     if (userArchive && signal.aborted) return null;
-    const eventTypes = projectRecord(this.rt.host.db, saved.threadId, record, outage);
+    const eventTypes = projectRecord(this.rt.host.db, saved.threadId, record, outage, this.rt.host.liveStreamBuffer);
     // Past history the website only showed, progress is saved as each record is handled (projectRecord saves the
     // cursor otherwise), so a detach right after an action (an archive) never repeats it on the next connect.
     const nextHandled = Math.max(handled, record.sequence);

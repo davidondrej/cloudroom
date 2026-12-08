@@ -1,5 +1,5 @@
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { cpus } from "node:os";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpus, freemem, totalmem } from "node:os";
 import { join } from "node:path";
 import { app, type BrowserWindow, type ProcessMetric } from "electron";
 
@@ -14,6 +14,13 @@ interface Crash {
   attempt?: number;
   /** App unclean-exit only: "hung" if a window was unresponsive, else "unknown". */
   cause?: "hung" | "unknown";
+  /** Window and Electron helper crashes: recent renderer/GPU RAM, computer RAM, and app uptime. */
+  renderer_mb?: number;
+  gpu_mb?: number;
+  renderer_count?: number;
+  free_mem_mb?: number;
+  total_mem_mb?: number;
+  uptime_s?: number;
 }
 
 let target: { dataDir: string; version: string; isQuitting: () => boolean } | null = null;
@@ -27,6 +34,80 @@ let startedAt = 0;
 // Set once quitting: no more writes, but each clear still retries the delete.
 let stopped = false;
 const unresponsiveSince = new Map<number, number>();
+let lastMetrics: { renderer_mb: number; gpu_mb: number; renderer_count: number } | null = null;
+
+function readLogTail(filePath: string, maxLines: number, maxBytes = 8_192, maxChars = 2_800): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const size = fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    if (len <= 0) return "";
+    const buf = Buffer.alloc(len);
+    const bytesRead = readSync(fd, buf, 0, len, size - len);
+    const lines = buf.subarray(0, bytesRead).toString("utf8").trimEnd().split(/\r?\n/u).slice(-maxLines).join("\n");
+    return lines.length > maxChars ? lines.slice(-maxChars) : lines;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+}
+
+/**
+ * Runtime backend crashes stop printing to launcher stdout after "Press Ctrl+C to stop", so attach
+ * bounded tails of server-stdio.log and host-daemon-stdio.log when startup failure logs aren't already there.
+ */
+export function buildBackendCrashLogs(launcherLogs: string, dataDir?: string): string {
+  const launcherTail = launcherLogs.split(/\r?\n/u).slice(-50).join("\n").trimEnd();
+  if (launcherTail.includes("Recent service output:")) return launcherTail;
+  const dir = dataDir ?? target?.dataDir;
+  if (!dir) return launcherTail;
+  const sections: string[] = [];
+  const compactLauncher = launcherTail.split(/\r?\n/u).slice(-20).join("\n").slice(-2_000);
+  if (compactLauncher) sections.push(compactLauncher);
+  for (const name of ["server-stdio.log", "host-daemon-stdio.log"] as const) {
+    const tail = readLogTail(join(dir, "logs", name), 20, 8_192, 2_800);
+    if (tail) sections.push(`--- ${name} ---\n${tail}`);
+  }
+  return sections.join("\n");
+}
+
+function summarizeProcessMetrics(metrics: readonly ProcessMetric[]) {
+  let rendererCpu = 0, rendererMb = 0, rendererCount = 0;
+  let gpuCpu = 0, gpuMb = 0;
+  let browserCpu = 0, browserMb = 0;
+  for (const m of metrics) {
+    const cpu = m.cpu.percentCPUUsage;
+    const mb = m.memory.workingSetSize / 1024;
+    if (m.type === "Tab") {
+      rendererCount += 1;
+      rendererCpu = Math.max(rendererCpu, cpu);
+      rendererMb = Math.max(rendererMb, mb);
+    } else if (m.type === "GPU") {
+      gpuCpu += cpu;
+      gpuMb += mb;
+    } else if (m.type === "Browser") {
+      browserCpu += cpu;
+      browserMb += mb;
+    }
+  }
+  lastMetrics = {
+    renderer_mb: Math.round(rendererMb),
+    gpu_mb: Math.round(gpuMb),
+    renderer_count: rendererCount,
+  };
+  return { rendererCpu, rendererMb, rendererCount, gpuCpu, gpuMb, browserCpu, browserMb };
+}
+
+function crashMemoryContext(): Pick<Crash, "renderer_mb" | "gpu_mb" | "renderer_count" | "free_mem_mb" | "total_mem_mb" | "uptime_s"> {
+  return {
+    ...(lastMetrics ?? {}),
+    free_mem_mb: Math.round(freemem() / 2 ** 20),
+    total_mem_mb: Math.round(totalmem() / 2 ** 20),
+    ...(startedAt > 0 ? { uptime_s: Math.max(0, Math.round((Date.now() - startedAt) / 1_000)) } : {}),
+  };
+}
 
 // Through a temp file, so a kill mid-write (likely while frozen) can't leave bad JSON.
 const writeRunningFile = () => {
@@ -43,7 +124,9 @@ const clearRunningFile = () => {
 export function startCrashReports(dataDir: string, version: string, isQuitting: () => boolean): void {
   target = { dataDir, version, isQuitting };
   app.on("child-process-gone", (_event, details) => {
-    if (details.reason !== "clean-exit") saveCrash({ what: (details.name ?? details.type).toLowerCase(), reason: details.reason, exit_code: details.exitCode });
+    if (details.reason !== "clean-exit") {
+      saveCrash({ what: (details.name ?? details.type).toLowerCase(), reason: details.reason, exit_code: details.exitCode, ...crashMemoryContext() });
+    }
   });
   // running.json lives while the app runs. Still there at launch means the last run never quit: the app crashed,
   // was ended in Task Manager, or the PC lost power. Nothing else sees the main process die.
@@ -73,7 +156,7 @@ export function watchWindowCrashes(window: BrowserWindow, log?: (message: string
   };
   window.webContents.on("render-process-gone", (_event, details) => {
     clearUnresponsive(false);
-    if (details.reason !== "clean-exit") saveCrash({ what: "window", reason: details.reason, exit_code: details.exitCode });
+    if (details.reason !== "clean-exit") saveCrash({ what: "window", reason: details.reason, exit_code: details.exitCode, ...crashMemoryContext() });
   });
   window.on("unresponsive", () => {
     if (!unresponsiveSince.has(id)) {
@@ -114,8 +197,8 @@ export function startProcessMetricsLog(
 ): () => void {
   let lastCpu = readHostCpuTimes();
   let ticks = 0;
-  // Prime Chromium's per-process CPU counters so the first interval reads real usage.
-  try { app.getAppMetrics(); } catch {}
+  // Prime Chromium's per-process CPU counters and capture initial RAM so early crashes still have context.
+  try { summarizeProcessMetrics(app.getAppMetrics()); } catch {}
   const timer = setInterval(() => {
     ticks += 1;
     const nowCpu = readHostCpuTimes();
@@ -125,24 +208,7 @@ export function startProcessMetricsLog(
     lastCpu = nowCpu;
     const metrics = app.getAppMetrics();
     onMetrics?.(metrics);
-    let rendererCpu = 0, rendererMb = 0, rendererCount = 0;
-    let gpuCpu = 0, gpuMb = 0;
-    let browserCpu = 0, browserMb = 0;
-    for (const m of metrics) {
-      const cpu = m.cpu.percentCPUUsage;
-      const mb = m.memory.workingSetSize / 1024;
-      if (m.type === "Tab") {
-        rendererCount += 1;
-        rendererCpu = Math.max(rendererCpu, cpu);
-        rendererMb = Math.max(rendererMb, mb);
-      } else if (m.type === "GPU") {
-        gpuCpu += cpu;
-        gpuMb += mb;
-      } else if (m.type === "Browser") {
-        browserCpu += cpu;
-        browserMb += mb;
-      }
-    }
+    const { rendererCpu, rendererMb, rendererCount, gpuCpu, gpuMb, browserCpu, browserMb } = summarizeProcessMetrics(metrics);
     const spike = rendererCpu >= RENDERER_CPU_SPIKE || gpuCpu >= GPU_CPU_SPIKE || rendererMb >= RENDERER_MB_SPIKE;
     if (!spike && ticks % BASELINE_EVERY_SAMPLES !== 0) return;
     log(

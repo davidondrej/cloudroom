@@ -59,13 +59,15 @@ const awakeSchema = z.object({
 });
 export type SandboxAccount = { website: string; userId: string; token: string };
 export type AccountRequest = { account: SandboxAccount; signal: AbortSignal };
+type AccountKey = Pick<SandboxAccount, "website" | "userId">;
+const sameAccount = (a: AccountKey | null | undefined, b: AccountKey) => a?.userId === b.userId && a.website === b.website;
 const ACCOUNT_CHANGED = "The Cloudroom account changed. Try again.";
 /** Throws when a reset aborted `signal`; a caller's own timeout is left to fail as before. */
 const cancelled = (signal: AbortSignal) => { if (signal.reason instanceof CloudroomError) throw signal.reason; };
 /** Throws once a reset cancelled `only`, or `account`, just read, is not `only`'s. Call it after the last await before a write. */
 const check = (only: AccountRequest, account: SandboxAccount | null) => {
   cancelled(only.signal);
-  if (account?.userId !== only.account.userId || account.website !== only.account.website) throw new CloudroomError(ACCOUNT_CHANGED);
+  if (!sameAccount(account, only.account)) throw new CloudroomError(ACCOUNT_CHANGED);
 };
 export type SandboxConnection = { url: string; token: string };
 export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "thread_typing" | "thread_view" | "restore_retry" | "teleport_local";
@@ -1074,6 +1076,8 @@ export class SandboxDirectory {
   private uploaded = new Map<string, string>();
   /** Gets the threads automations started, from each awake check; the app shows the ones it doesn't have yet. */
   onRuns: (runs: AutomationRun[]) => void = () => {};
+  /** Runs when an awake check discovers a newly-awake remote sandbox (Loop, subagent, phone), so the helper attaches now. */
+  onRemoteAwake: () => void = () => {};
   /** Gets the token the website refused as signed out, so the app signs out too and asks to sign in again. */
   onSignedOut: (token: string) => void = () => {};
   /** `woke` runs after each wake, so the Mac helper lists the new sandbox now instead of at its next minute check. */
@@ -1090,9 +1094,9 @@ export class SandboxDirectory {
   /** Aborted by each reset (#1940): requests sent before an account switch or sign-out never fill the next one's state. */
   private session = new AbortController();
   /** Binds login work to the account signed in now, or nowhere once `signal` is aborted (#1940). */
-  private async bind(signal = this.session.signal): Promise<AccountRequest> {
+  private async bind(signal = this.session.signal, status: number | null = null): Promise<AccountRequest> {
     const account = await this.account();
-    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.");
+    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", status);
     cancelled(signal);
     return { account, signal };
   }
@@ -1348,6 +1352,7 @@ export class SandboxDirectory {
   /** Counts awake-list checks, failed ones too, so a thread found asleep is checked again after each one and a
    *  failed check shows on it as before. */
   awakeChecks = 0;
+  private awakeSeeded = false;
   private awakeNext = 0;
   private soonUntil = 0;
   private awakeEvery = 60_000;
@@ -1363,9 +1368,12 @@ export class SandboxDirectory {
       const startedAt = Date.now();
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
-        const before = this.awake.size;
+        const prev = this.awake;
+        const seeded = this.awakeSeeded;
+        const before = prev.size;
         const now = Date.now();
         this.awake = new Map(listed.sandboxes.map(({ thread, origin, token }) => [thread, { origin, token }]));
+        this.awakeSeeded = true;
         for (const [thread, view] of this.views) {
           if (view.state === "awake" && !this.awake.has(thread) && !this.wakes.has(thread) && !this.preloads.has(thread) && (view.at ?? 0) < startedAt) this.views.delete(thread);
         }
@@ -1374,10 +1382,12 @@ export class SandboxDirectory {
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
         if (this.awake.size < before) for (const [thread, waiting] of this.backoff) if (waiting.refusal?.code === CONCURRENT_LIMIT) this.backoff.delete(thread);
         this.awakeChecks++;
+        const remoteAwake = seeded && listed.sandboxes.some(({ thread }) => !prev.has(thread) && now - (this.wakeStarts.get(thread) ?? 0) >= 120_000);
         if (listed.runs.length) this.onRuns(listed.runs);
         this.awakeEvery = listed.recheck_ms;
         this.awakeIssue = null;
         this.awakeNext = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        if (remoteAwake) this.onRemoteAwake();
       }, (error: unknown) => {
         if (this.awakeCheck !== check) return;
         const now = Date.now();
@@ -1745,7 +1755,7 @@ export class SandboxDirectory {
     this.signIns = null;
     this.mcpNames = null;
     this.mcpAt = 0;
-    this.mcpDigest = "";
+    this.mcpDigest = null;
     this.deepapiNext = 0;
     this.deepapi = null;
     this.deepapiKey = null;
@@ -1753,6 +1763,7 @@ export class SandboxDirectory {
     this.burning.clear();
     this.coachBurning.clear();
     this.awake = new Map();
+    this.awakeSeeded = false;
     this.recheckedAt.clear();
     this.forgotten.clear();
     this.awakeNext = 0;
@@ -2034,11 +2045,15 @@ export class SandboxDirectory {
   }
 
   /** The account's Cloud environment, shared with the website: variables (names only), repos, and the setup script. */
-  async environment(request: CloudEnvironmentRequest | McpChange): Promise<CloudEnvironment> {
-    const environment = environmentSchema.parse(await this.call(request, "environment"));
-    const scoped = "envId" in request && Boolean(request.envId);
-    if (!scoped) this.mcpNames = environment.mcp;
-    if (environment.skillsSource) this.configOwner = environment.skillsSource;
+  async environment(request: CloudEnvironmentRequest | McpChange, only?: AccountRequest): Promise<CloudEnvironment> {
+    const session = this.session.signal;
+    const bound = only ?? await this.bind(session, 401);
+    const environment = environmentSchema.parse(await this.call(request, "environment", bound));
+    if (!session.aborted && sameAccount(await this.account().catch(() => null), bound.account) && !session.aborted) {
+      const scoped = "envId" in request && Boolean(request.envId);
+      if (!scoped) this.mcpNames = { website: bound.account.website, userId: bound.account.userId, names: environment.mcp };
+      if (environment.skillsSource) this.configOwner = environment.skillsSource;
+    }
     return environment;
   }
 
@@ -2194,50 +2209,66 @@ export class SandboxDirectory {
   }
 
   /** MCP servers in the cloud, as of the last Cloud environment answer. */
-  private mcpNames: string[] | null = null;
+  private mcpNames: { website: string; userId: string; names: string[] } | null = null;
   private mcpAt = 0;
-  private mcpDigest = "";
+  private mcpDigest: { website: string; userId: string; digest: string } | null = null;
+  private cachedMcpNames(account: SandboxAccount): string[] | null {
+    return this.mcpNames && sameAccount(this.mcpNames, account) ? this.mcpNames.names : null;
+  }
   /** Adds MCP servers from this Mac to the Cloud environment, or removes them. */
   async setMacMcp(names: string[], cloud: boolean, envId?: string | null): Promise<CloudEnvironment> {
     const target = envId ? { envId } : {};
     if (!cloud) return this.environment({ action: "mcp", ...target, servers: {}, remove: names });
+    const only = await this.bind(this.session.signal, 401);
     const servers = Object.fromEntries((await macMcpServers()).flatMap(({ name, server }) => server && names.includes(name) ? [[name, server]] : []));
+    cancelled(only.signal);
     if (!Object.keys(servers).length) throw new CloudroomError(`Those MCP servers only work on this ${COMPUTER}.`, 400);
-    return this.environment({ action: "mcp", ...target, servers, remove: [] });
+    return this.environment({ action: "mcp", ...target, servers, remove: [] }, only);
   }
   /** Copies edits to this Mac's MCP servers, such as a new key, to the ones already in the cloud. At most once a minute;
    *  never removes one, so a server missing for a moment stays in the cloud. */
   async refreshMacMcp(): Promise<void> {
     if (Date.now() - this.mcpAt < RECHECK_MS) return;
+    const session = this.session.signal;
     this.mcpAt = Date.now();
-    const names = this.mcpNames ?? (await this.environment({ action: "get" })).mcp;
+    const only = await this.bind(session, 401);
+    const names = this.cachedMcpNames(only.account) ?? (await this.environment({ action: "get" }, only)).mcp;
     if (!names.length) return;
     const servers = Object.fromEntries((await macMcpServers()).flatMap(({ name, server }) => server && names.includes(name) ? [[name, server]] : []));
+    cancelled(only.signal);
     const digest = createHash("sha256").update(JSON.stringify(servers)).digest("hex");
-    if (digest === this.mcpDigest || !Object.keys(servers).length) return;
-    await this.environment({ action: "mcp", servers, remove: [] });
-    this.mcpDigest = digest;
+    if ((this.mcpDigest && sameAccount(this.mcpDigest, only.account) && this.mcpDigest.digest === digest) || !Object.keys(servers).length) return;
+    await this.environment({ action: "mcp", servers, remove: [] }, only);
+    if (!session.aborted && sameAccount(await this.account().catch(() => null), only.account) && !session.aborted) {
+      this.mcpDigest = { website: only.account.website, userId: only.account.userId, digest };
+    }
   }
 
   /** The account's cloud MCP sign-ins: Claude Code's `mcpOAuth` records. Read from the website at most every 5 minutes. */
-  private signIns: { at: number; value: Promise<Record<string, unknown>> } | null = null;
+  private signIns: { website: string; userId: string; at: number; value: Promise<Record<string, unknown>> } | null = null;
   private cloudMcpSignIns(fresh = false, only?: AccountRequest): Promise<Record<string, unknown>> {
-    if (fresh || !this.signIns || Date.now() - this.signIns.at > 5 * 60_000) {
+    const match = this.signIns && (!only || sameAccount(this.signIns, only.account));
+    if (fresh || !match || Date.now() - this.signIns!.at > 5 * 60_000) {
+      const session = this.session.signal;
       const value = this.cloudLogin("mcp", only).then(text => {
         const saved = (text ? JSON.parse(text) : null) as { mcpOAuth?: unknown } | null;
         return saved?.mcpOAuth && typeof saved.mcpOAuth === "object" && !Array.isArray(saved.mcpOAuth) ? saved.mcpOAuth as Record<string, unknown> : {};
       });
-      value.catch(() => { this.signIns = null; });
-      this.signIns = { at: Date.now(), value };
+      if (fresh || !only) return value;
+      const entry = { website: only.account.website, userId: only.account.userId, at: Date.now(), value };
+      value.catch(() => { if (this.signIns === entry) this.signIns = null; });
+      if (!session.aborted) this.signIns = entry;
+      return value;
     }
-    return this.signIns.value;
+    return this.signIns!.value;
   }
   /** For each cloud MCP server that uses OAuth: whether the cloud has signed in to it yet. Others are left out. */
   async mcpSignIns(servers: MacMcpServer[]): Promise<Record<string, "needed" | "done">> {
-    const inCloud = this.mcpNames ?? (await this.environment({ action: "get" })).mcp;
+    const only = await this.bind(this.session.signal, 401);
+    const inCloud = this.cachedMcpNames(only.account) ?? (await this.environment({ action: "get" }, only)).mcp;
     const remote = servers.flatMap(({ name, server }) => inCloud.includes(name) && isRemoteMcp(server) ? [{ name, server }] : []);
     if (!remote.length) return {};
-    const saved = Object.values(await this.cloudMcpSignIns()) as Partial<McpSignIn>[];
+    const saved = Object.values(await this.cloudMcpSignIns(false, only)) as Partial<McpSignIn>[];
     const states = await Promise.all(remote.map(async ({ name, server }) =>
       saved.some(signIn => signIn?.serverName === name && (signIn.accessToken || signIn.refreshToken)) ? "done" as const
         : await needsMcpSignIn(server) ? "needed" as const : null));

@@ -9,7 +9,10 @@ import type { NotificationHub } from "./hub.js";
 
 interface HostSharedPortCoordinatorDeps {
   db: DbConnection;
-  hub: Pick<NotificationHub, "sendDaemonMessage">;
+  hub: Pick<
+    NotificationHub,
+    "getEffectiveDaemonLeaseExpiresAt" | "sendDaemonMessage"
+  >;
 }
 
 interface SharedPortDeclaration {
@@ -269,7 +272,13 @@ export class HostSharedPortCoordinator {
     ) {
       return null;
     }
-    return { capability, leaseExpiresAt: session.leaseExpiresAt };
+    return {
+      capability,
+      leaseExpiresAt: this.deps.hub.getEffectiveDaemonLeaseExpiresAt(
+        session.id,
+        session.leaseExpiresAt,
+      ),
+    };
   }
 
   private canReceiveSharedPorts(hostId: string): boolean {

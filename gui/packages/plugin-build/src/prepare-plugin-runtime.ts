@@ -1,10 +1,13 @@
+import { rmSync } from "node:fs";
 import {
   cp,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -20,12 +23,46 @@ import { buildPluginServer } from "./build-plugin-server.js";
 import { pathExists } from "./plugin-sdk-install.js";
 import type { PluginBuildToolchain } from "./toolchain.js";
 
+const STAGE_PREFIX = ".bundled-stage-";
+const STALE_STAGE_MS = 3_600_000;
 const STAGE_EXCLUDES = new Set([
   "dist",
   "node_modules",
   ".turbo",
   ".bundled-runtime",
 ]);
+
+const activeStages = new Set<string>();
+
+export function cleanupActiveBundledStagesSync(): void {
+  for (const dir of [...activeStages]) {
+    activeStages.delete(dir);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+export async function pruneStaleBundledStages(
+  parentDir: string,
+  maxAgeMs = STALE_STAGE_MS,
+): Promise<void> {
+  const cutoff = Date.now() - maxAgeMs;
+  const entries = await readdir(parentDir, { withFileTypes: true }).catch(
+    () => [],
+  );
+  await Promise.all(
+    entries
+      .filter((e) => e.isDirectory() && e.name.startsWith(STAGE_PREFIX))
+      .map(async (e) => {
+        const p = path.join(parentDir, e.name);
+        const info = await stat(p).catch(() => null);
+        if (info && info.mtimeMs <= cutoff) {
+          await rm(p, { recursive: true, force: true }).catch(() => {});
+        }
+      }),
+  );
+}
 
 const insideDir = (base: string, target: string) =>
   target === base || target.startsWith(base + path.sep);
@@ -100,9 +137,10 @@ export async function preparePluginRuntime(args: {
   toolchain: PluginBuildToolchain;
   shareZodWith?: string;
 }): Promise<void> {
-  const stage = await mkdtemp(
-    path.join(path.dirname(args.sourceRoot), ".bundled-stage-"),
-  );
+  const parentDir = path.dirname(args.sourceRoot);
+  await pruneStaleBundledStages(parentDir);
+  const stage = await mkdtemp(path.join(parentDir, STAGE_PREFIX));
+  activeStages.add(stage);
   try {
     await cp(args.sourceRoot, stage, {
       recursive: true,
@@ -138,6 +176,7 @@ export async function preparePluginRuntime(args: {
 
     await copyPluginRuntime({ sourceRoot: stage, targetDir: args.targetDir });
   } finally {
-    await rm(stage, { recursive: true, force: true });
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
+    activeStages.delete(stage);
   }
 }

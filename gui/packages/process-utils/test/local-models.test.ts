@@ -1,11 +1,13 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FALLBACK_STARTER_LOCAL_MODELS,
   detectLocalInference,
   downloadLocalModel,
+  ensurePinnedManagedGguf,
   fetchStarterLocalModels,
   LocalModelLoadError,
   findDetectedStarterModel,
@@ -14,6 +16,8 @@ import {
   listOllamaManifestModels,
   localEngineForModel,
   parseLmStudioRuntimes,
+  startLocalEngine,
+  stopManagedLlamaServer,
   streamToFile,
   stripLocalHermesConfigYaml,
   syncHermesLocalProvidersConfig,
@@ -117,6 +121,199 @@ describe("local-models", () => {
     ).toBe(false);
   });
 
+  it("requires every starter entry to pin its commit and SHA-256", () => {
+    const base = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const { revision: _revision, ...noRevision } = base;
+    const { sha256: _sha256, ...noSha256 } = base;
+    const { ollamaSha256: _ollama, ...noOllama } = base;
+    expect(isValidStarterLocalModel(noRevision)).toBe(false);
+    expect(isValidStarterLocalModel(noSha256)).toBe(false);
+    expect(isValidStarterLocalModel({ ...base, revision: "main" })).toBe(false);
+    expect(isValidStarterLocalModel({ ...base, sha256: base.sha256.toUpperCase() })).toBe(false);
+    expect(isValidStarterLocalModel({ ...base, ollamaSha256: ["not-a-hash"] })).toBe(false);
+    expect(isValidStarterLocalModel({ ...base, ollamaSha256: Array(17).fill(base.sha256) })).toBe(false);
+    expect(isValidStarterLocalModel(noOllama)).toBe(true);
+  });
+
+  it("ships the same pinned catalog on the website and in the app", () => {
+    const web = JSON.parse(
+      readFileSync(new URL("../../../../web/public/local-models.json", import.meta.url), "utf8"),
+    ) as unknown[];
+    expect(web).toEqual(FALLBACK_STARTER_LOCAL_MODELS);
+    expect(web.every(isValidStarterLocalModel)).toBe(true);
+  });
+
+  it("drops website catalog entries without pins and uses the built-in list", async () => {
+    const unpinned = FALLBACK_STARTER_LOCAL_MODELS.map(
+      ({ revision: _revision, sha256: _sha256, ollamaSha256: _ollama, ...rest }) => rest,
+    );
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(unpinned));
+    const models = await fetchStarterLocalModels(64);
+    expect(models.map((m) => m.sha256)).toEqual(FALLBACK_STARTER_LOCAL_MODELS.map((m) => m.sha256));
+  });
+
+  describe("pinned GGUF for the built-in engine", () => {
+    const bytes = Buffer.from("pinned gguf bytes");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+    function setup() {
+      const root = makeTmpDir();
+      const home = makeTmpDir();
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", root);
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("USERPROFILE", home);
+      const model = { ...FALLBACK_STARTER_LOCAL_MODELS[0]!, sha256, sizeGb: 0.001 };
+      const urls: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        urls.push(String(input));
+        return new Response(bytes, { status: 200 });
+      });
+      const lmStudioCopy = (modelsDir = join(home, ".lmstudio", "models")) => {
+        const dir = join(modelsDir, ...model.hfRepo.split("/"));
+        mkdirSync(dir, { recursive: true });
+        return join(dir, model.ggufFile);
+      };
+      return { model, dest: join(root, "models", model.ggufFile), home, urls, lmStudioCopy };
+    }
+
+    it("downloads the file at the pinned commit and keeps it only when its SHA-256 matches", async () => {
+      const { model, dest, urls } = setup();
+      await ensurePinnedManagedGguf(model, () => {});
+      expect(urls).toEqual([
+        `https://huggingface.co/${model.hfRepo}/resolve/${model.revision}/${model.ggufFile}`,
+      ]);
+      expect(readFileSync(dest)).toEqual(bytes);
+
+      rmSync(dest);
+      await expect(ensurePinnedManagedGguf({ ...model, sha256: "0".repeat(64) }, () => {})).rejects.toThrow(
+        /checksum mismatch/iu,
+      );
+      expect(existsSync(dest)).toBe(false);
+    });
+
+    it("reuses a file already in place only when it matches the pin", async () => {
+      const { model, dest, urls } = setup();
+      mkdirSync(join(dest, ".."), { recursive: true });
+      writeFileSync(dest, bytes);
+      await ensurePinnedManagedGguf(model, () => {});
+      expect(urls).toHaveLength(0);
+
+      writeFileSync(dest, "swapped upstream");
+      await ensurePinnedManagedGguf(model, () => {});
+      expect(urls).toHaveLength(1);
+      expect(readFileSync(dest)).toEqual(bytes);
+    });
+
+    it.skipIf(process.platform === "win32")("links LM Studio's copy only when it matches the pin", async () => {
+      const { model, dest, home, urls, lmStudioCopy } = setup();
+      const bad = lmStudioCopy();
+      writeFileSync(bad, "swapped upstream");
+      await ensurePinnedManagedGguf(model, () => {});
+      expect(urls).toHaveLength(1);
+      expect(lstatSync(dest).isSymbolicLink()).toBe(false);
+      expect(readFileSync(bad, "utf8")).toBe("swapped upstream");
+
+      rmSync(dest);
+      // LM Studio's models folder can be moved in its settings.
+      const moved = join(home, "elsewhere");
+      writeFileSync(join(home, ".lmstudio", "settings.json"), JSON.stringify({ downloadsFolder: moved }));
+      writeFileSync(lmStudioCopy(moved), bytes);
+      await ensurePinnedManagedGguf(model, () => {});
+      expect(urls).toHaveLength(1);
+      expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+    });
+  });
+
+  describe.skipIf(process.platform === "win32")("LM Studio one-click downloads", () => {
+    const bytes = Buffer.from("pinned gguf bytes");
+    const model = {
+      ...FALLBACK_STARTER_LOCAL_MODELS[0]!,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      sizeGb: 0.001,
+    };
+    const key = "gemma-4-e4b-uncensored-hauhaucs-aggressive";
+
+    /**
+     * Fakes LM Studio with its home moved by ~/.lmstudio-home-pointer and its models folder moved
+     * in settings. Hugging Face serves `served`. `lms ls --json` lists `others`, plus the model once
+     * its file is in place and `lms ls` ran `listedFrom` times.
+     */
+    function fakeLmStudio(served: Buffer, others: Array<{ modelKey: string; path: string }> = [], listedFrom = 1) {
+      const home = makeTmpDir();
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+      const lmHome = join(home, "lm-home");
+      mkdirSync(lmHome, { recursive: true });
+      writeFileSync(join(home, ".lmstudio-home-pointer"), `${lmHome}\n`);
+      writeFileSync(join(lmHome, "settings.json"), JSON.stringify({ downloadsFolder: join(home, "models") }));
+      const folder = join(home, "models", ...model.hfRepo.split("/"));
+      const bin = makeTmpDir();
+      const lmsCalls = join(bin, "calls.txt");
+      const listed = JSON.stringify([...others, { modelKey: key, path: `${model.hfRepo}/${model.ggufFile}` }]);
+      writeFileSync(
+        join(bin, "lms"),
+        [
+          "#!/bin/sh",
+          `echo "$@" >> "${lmsCalls}"`,
+          'if [ "$1" = runtime ]; then echo "llama.cpp-linux-x86_64 1.0.0"; exit 0; fi',
+          `if [ "$1" = ls ] && [ -f "${join(folder, model.ggufFile)}" ] && [ "$(grep -c '^ls' "${lmsCalls}")" -ge ${listedFrom} ]; then echo '${listed}'; exit 0; fi`,
+          `if [ "$1" = ls ]; then echo '${JSON.stringify(others)}'; fi`,
+          "exit 0",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH ?? ""}`);
+      const urls: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(String(input));
+        urls.push(url.href);
+        if (url.hostname === "huggingface.co") return new Response(new Uint8Array(served), { status: 200 });
+        if (url.port !== "1234") return new Response("not found", { status: 404 });
+        if (url.pathname === "/api/v1/models") return Response.json({ models: [] });
+        if (url.pathname === "/v1/models") return Response.json({ data: [] });
+        if (url.pathname === "/v1/chat/completions") return Response.json({ choices: [] });
+        return new Response("not found", { status: 404 });
+      });
+      return { folder, urls, lmsCalls };
+    }
+
+    it("puts the pinned file in LM Studio's models folder and never runs lms get", async () => {
+      const { folder, urls, lmsCalls } = fakeLmStudio(bytes);
+      await expect(downloadLocalModel(model, { engine: "lmstudio" })).resolves.toEqual({
+        engine: "lmstudio",
+        modelId: key,
+      });
+      expect(readFileSync(join(folder, model.ggufFile))).toEqual(bytes);
+      expect(urls).toContain(`https://huggingface.co/${model.hfRepo}/resolve/${model.revision}/${model.ggufFile}`);
+      expect(readFileSync(lmsCalls, "utf8")).not.toMatch(/^get\b/mu);
+    });
+
+    it("keeps nothing from a download that fails the pin, and moves to the built-in engine", async () => {
+      const { folder } = fakeLmStudio(Buffer.from("swapped upstream"));
+      const progress: string[] = [];
+      await expect(
+        downloadLocalModel(model, { engine: "lmstudio", onProgress: (p) => progress.push(p.detail) }),
+      ).rejects.toThrow();
+      expect(existsSync(join(folder, model.ggufFile))).toBe(false);
+      expect(existsSync(join(folder, `${model.ggufFile}.part`))).toBe(false);
+      expect(progress.some((d) => /checksum mismatch.*built-in engine/u.test(d))).toBe(true);
+    });
+
+    it("leaves a copy the user already had, even when it does not match", async () => {
+      const { folder, urls } = fakeLmStudio(bytes);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, model.ggufFile), "an older download");
+      await expect(downloadLocalModel(model, { engine: "lmstudio" })).rejects.toThrow();
+      expect(readFileSync(join(folder, model.ggufFile), "utf8")).toBe("an older download");
+      expect(urls.some((url) => url.includes("huggingface.co"))).toBe(false);
+    });
+
+    it("waits for the model made from this exact file, not another model that appeared first", async () => {
+      fakeLmStudio(bytes, [{ modelKey: "someone-elses-model", path: "someone/else/model.gguf" }], 2);
+      await expect(downloadLocalModel(model, { engine: "lmstudio" })).resolves.toMatchObject({ modelId: key });
+    });
+  });
+
   it("returns all starter models and marks oversized ones as not recommended", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
     const for16Gb = await fetchStarterLocalModels(16);
@@ -186,16 +383,130 @@ describe("local-models", () => {
     expect(() => readFileSync(`${dest}.part`)).toThrow();
   });
 
-  /** Fakes Ollama; `show` is the model's /api/show reply. Returns the request bodies by path. */
-  function fakeOllama(show: object, onShow?: () => void): Map<string, unknown> {
+  interface OllamaBlobs {
+    model: string;
+    config: string;
+    others: string[];
+  }
+
+  const OLLAMA_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json";
+
+  /** The blobs Hugging Face serves Ollama for FALLBACK_STARTER_LOCAL_MODELS[0]: other layers first, the config last. */
+  function pinnedOllamaBlobs(): OllamaBlobs {
+    const starter = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const pins = starter.ollamaSha256 ?? [];
+    return { model: starter.sha256, config: pins.at(-1)!, others: pins.slice(0, -1) };
+  }
+
+  /** The manifest Hugging Face serves Ollama for these blobs. */
+  function ollamaManifest(blobs: OllamaBlobs) {
+    return {
+      schemaVersion: 2,
+      mediaType: OLLAMA_MANIFEST,
+      config: { mediaType: "application/vnd.docker.container.image.v1+json", digest: `sha256:${blobs.config}`, size: 1 },
+      layers: [
+        { mediaType: "application/vnd.ollama.image.model", digest: `sha256:${blobs.model}`, size: 1 },
+        ...blobs.others.map((digest) => ({ mediaType: "application/vnd.ollama.image.template", digest: `sha256:${digest}`, size: 1 })),
+      ],
+    };
+  }
+
+  /** Writes a manifest for the tag in Ollama's current or older manifest folder. Returns its path. */
+  function writeOllamaManifest(
+    modelsDir: string,
+    tag: string,
+    manifest: object,
+    folder: "manifests-v2" | "manifests" = "manifests-v2",
+  ): string {
+    const colon = tag.lastIndexOf(":");
+    const file = join(modelsDir, folder, ...tag.slice(0, colon).split("/"), tag.slice(colon + 1));
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, JSON.stringify(manifest));
+    return file;
+  }
+
+  /**
+   * Stores a pull the way current Ollama does: the manifest as a blob (which can be older than the
+   * pull), a link to it in manifests-v2 (a copy on Windows), and a downgrade anchor in manifests.
+   */
+  function storeOllamaPull(modelsDir: string, tag: string, blobs: OllamaBlobs): void {
+    const manifest = ollamaManifest(blobs);
+    const bytes = Buffer.from(JSON.stringify(manifest));
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    const blob = join(modelsDir, "blobs", digest.replace(":", "-"));
+    mkdirSync(join(blob, ".."), { recursive: true });
+    writeFileSync(blob, bytes);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(blob, old, old);
+    const link = writeOllamaManifest(modelsDir, tag, manifest);
+    if (process.platform !== "win32") {
+      rmSync(link);
+      symlinkSync(blob, link);
+    }
+    writeOllamaManifest(
+      modelsDir,
+      tag,
+      { ...manifest, layers: [...manifest.layers, { mediaType: OLLAMA_MANIFEST, digest, size: bytes.length }] },
+      "manifests",
+    );
+  }
+
+  /**
+   * Fakes Ollama; `show` is the model's /api/show reply. A pull stores `pulled` (by default the
+   * pinned blobs of FALLBACK_STARTER_LOCAL_MODELS[0]; null stores nothing), then runs `afterPull`.
+   * `listed` are the models Ollama has; null leaves the list out. `deleteStatus` answers /api/delete.
+   * Change `options` to change later requests. Returns the request bodies by path.
+   */
+  function fakeOllama(
+    show: object,
+    onShow?: () => void,
+    options: {
+      pulled?: OllamaBlobs | null;
+      listed?: string[] | null;
+      failPull?: boolean;
+      afterPull?: (modelsDir: string) => void;
+      deleteStatus?: number;
+    } = {},
+  ): Map<string, unknown> {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const ollamaModels = makeTmpDir();
+    vi.stubEnv("OLLAMA_MODELS", ollamaModels);
+    const starter = FALLBACK_STARTER_LOCAL_MODELS[0]!;
     const bodies = new Map<string, unknown>();
+    // What Ollama has: a pull adds the model, a delete that works removes it.
+    const installed = new Set(options.listed ?? []);
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (typeof init?.body === "string") bodies.set(path, JSON.parse(init.body));
-      if (path === "/api/tags") return Response.json({ models: [] });
+      if (path === "/api/tags") {
+        // Answers (so Ollama counts as running) but without a model list.
+        if (options.listed === null) return Response.json({});
+        return Response.json({ models: [...installed].map((name) => ({ name })) });
+      }
       if (path === "/api/version") return Response.json({ version: "0.40.16" });
-      if (path === "/api/pull") return new Response('{"status":"success"}\n');
+      if (path === "/api/delete") {
+        const status = options.deleteStatus ?? 200;
+        if (status === 200) installed.delete(starter.ollamaTag);
+        return new Response(null, { status });
+      }
+      if (path === "/api/pull") {
+        const pulled = options.pulled === undefined ? pinnedOllamaBlobs() : options.pulled;
+        if (pulled) {
+          storeOllamaPull(ollamaModels, starter.ollamaTag, pulled);
+          installed.add(starter.ollamaTag);
+        }
+        options.afterPull?.(ollamaModels);
+        if (!options.failPull) return new Response('{"status":"success"}\n');
+        // The connection breaks (as when the download is cancelled) after Ollama stored the model.
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"status":"pulling"}\n'));
+              controller.error(new Error("connection reset"));
+            },
+          }),
+        );
+      }
       if (path === "/api/show") {
         onShow?.();
         return Response.json(show);
@@ -238,6 +549,104 @@ describe("local-models", () => {
       downloadLocalModel(FALLBACK_STARTER_LOCAL_MODELS[0]!, { engine: "ollama", signal: abort.signal }),
     ).rejects.toThrow();
     expect(bodies.has("/api/create")).toBe(false);
+  });
+
+  it("deletes an Ollama pull that is not all pinned, or that breaks off, and moves to the built-in engine", async () => {
+    const model = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const pinned = pinnedOllamaBlobs();
+    const cases: Array<[OllamaBlobs | null, boolean]> = [
+      [{ ...pinned, model: "e".repeat(64) }, false],
+      [{ ...pinned, others: [...pinned.others, "f".repeat(64)] }, false],
+      [{ ...pinned, config: "f".repeat(64) }, false],
+      [null, false],
+      [pinned, true],
+    ];
+    for (const [pulled, failPull] of cases) {
+      vi.restoreAllMocks();
+      const progress: string[] = [];
+      const bodies = fakeOllama({ parameters: "" }, undefined, { pulled, failPull });
+      await expect(
+        downloadLocalModel(model, { engine: "ollama", onProgress: (p) => progress.push(p.detail) }),
+      ).rejects.toThrow();
+      expect(bodies.get("/api/delete")).toEqual({ model: model.ollamaTag, name: model.ollamaTag });
+      expect(bodies.has("/api/create")).toBe(false);
+      expect(progress.some((d) => /built-in engine/u.test(d))).toBe(true);
+    }
+  });
+
+  it("checks only the manifests Ollama wrote for this pull, and all of them", async () => {
+    const model = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const pinned = pinnedOllamaBlobs();
+    const old = new Date(Date.now() - 60_000);
+    const unchecked = { mediaType: OLLAMA_MANIFEST, digest: `sha256:${"f".repeat(64)}`, size: 1 };
+    const tampered: Array<(modelsDir: string) => void> = [
+      // A pinned manifest from earlier (another Ollama, or an old pull) does not vouch for this pull.
+      (dir) => {
+        rmSync(join(dir, "manifests-v2"), { recursive: true, force: true });
+        rmSync(join(dir, "manifests"), { recursive: true, force: true });
+        utimesSync(writeOllamaManifest(dir, model.ollamaTag, ollamaManifest(pinned)), old, old);
+      },
+      // Ollama's older folder must hold pinned blobs too.
+      (dir) => writeOllamaManifest(dir, model.ollamaTag, ollamaManifest({ ...pinned, model: "e".repeat(64) }), "manifests"),
+      // A downgrade anchor may name only a manifest that was checked.
+      (dir) => {
+        const manifest = ollamaManifest(pinned);
+        writeOllamaManifest(dir, model.ollamaTag, { ...manifest, layers: [...manifest.layers, unchecked] }, "manifests");
+      },
+      // A manifest list makes Ollama load another manifest.
+      (dir) => writeOllamaManifest(dir, model.ollamaTag, { ...ollamaManifest(pinned), manifests: [unchecked] }, "manifests"),
+    ];
+    for (const afterPull of tampered) {
+      vi.restoreAllMocks();
+      const bodies = fakeOllama({ parameters: "" }, undefined, { afterPull });
+      await expect(downloadLocalModel(model, { engine: "ollama" })).rejects.toThrow();
+      expect(bodies.has("/api/delete")).toBe(true);
+      expect(bodies.has("/api/create")).toBe(false);
+    }
+  });
+
+  it("hides a pull whose check failed until Ollama confirms it is gone, then pulls and checks it again", async () => {
+    const model = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const pinned = pinnedOllamaBlobs();
+    const options = { pulled: { ...pinned, model: "e".repeat(64) }, deleteStatus: 500 };
+    const bodies = fakeOllama({ parameters: "" }, undefined, options);
+    await expect(downloadLocalModel(model, { engine: "ollama" })).rejects.toThrow();
+    const listed = async () => (await detectLocalInference()).models.some((m) => m.id === model.ollamaTag);
+    // Ollama still has the rejected model: detection hides it and "Use" refuses it.
+    expect(await listed()).toBe(false);
+    await expect(verifyLocalModelLoadable("ollama", model.ollamaTag, { starter: model })).rejects.toThrow(
+      LocalModelLoadError,
+    );
+    // The next download does not trust it: it pulls the model again and checks it.
+    bodies.clear();
+    Object.assign(options, { pulled: pinned, deleteStatus: 200 });
+    await expect(downloadLocalModel(model, { engine: "ollama" })).resolves.toMatchObject({ engine: "ollama" });
+    expect(bodies.has("/api/pull")).toBe(true);
+    expect(await listed()).toBe(true);
+  });
+
+  it("uses an Ollama model the user already has as it is, without pulling over it", async () => {
+    const model = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const bodies = fakeOllama({ parameters: "" }, undefined, { listed: [model.ollamaTag.toUpperCase()] });
+    await expect(downloadLocalModel(model, { engine: "ollama" })).resolves.toEqual({
+      engine: "ollama",
+      modelId: model.ollamaTag,
+    });
+    expect(bodies.has("/api/pull")).toBe(false);
+    expect(bodies.has("/api/delete")).toBe(false);
+  });
+
+  it("does not pull when Ollama does not list its models or runs on another computer", async () => {
+    const model = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    let bodies = fakeOllama({ parameters: "" }, undefined, { listed: null });
+    await expect(downloadLocalModel(model, { engine: "ollama" })).rejects.toThrow();
+    expect(bodies.has("/api/pull")).toBe(false);
+
+    vi.restoreAllMocks();
+    bodies = fakeOllama({ parameters: "" });
+    vi.stubEnv("OLLAMA_HOST", "http://192.168.1.20:11434");
+    await expect(downloadLocalModel(model, { engine: "ollama" })).rejects.toThrow();
+    expect(bodies.has("/api/pull")).toBe(false);
   });
 
   it("repairs the context of an installed Ollama starter on Use, and only when needed", async () => {
@@ -484,6 +893,96 @@ describe("local-models", () => {
     ]);
     expect(models.every((m) => m.engine === "ollama" && m.baseUrl === "http://127.0.0.1:11434/v1")).toBe(true);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "spawns one llama-server when starts overlap",
+    async () => {
+      const root = makeTmpDir();
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", root);
+      mkdirSync(join(root, "bin"));
+      mkdirSync(join(root, "models"));
+      writeFileSync(join(root, "models", "m.gguf"), "");
+      const spawnLog = join(root, "spawns.log");
+      writeFileSync(
+        join(root, "bin", "llama-server"),
+        `#!/bin/sh\necho $$ >> "${spawnLog}"\nexec sleep 30\n`,
+        { mode: 0o755 },
+      );
+      // The fake server answers once its pid is recorded.
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        if (
+          String(input).includes(":9931/") &&
+          existsSync(join(root, "llama-server.pid"))
+        )
+          return Response.json({ data: [] });
+        throw new Error("ECONNREFUSED");
+      });
+      const spawned = () => readFileSync(spawnLog, "utf8").trim().split("\n");
+      try {
+        const starts = [new AbortController(), new AbortController()].map((c) =>
+          startLocalEngine("llamacpp", c.signal),
+        );
+        await expect(Promise.all(starts)).resolves.toEqual([true, true]);
+        expect(spawned()).toHaveLength(1);
+      } finally {
+        await stopManagedLlamaServer();
+        for (const pid of existsSync(spawnLog) ? spawned() : []) {
+          try {
+            process.kill(Number(pid), "SIGKILL");
+          } catch {}
+        }
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "shutdown ends a slow llama-server start at once, and no start spawns after it",
+    async () => {
+      const root = makeTmpDir();
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", root);
+      mkdirSync(join(root, "bin"));
+      mkdirSync(join(root, "models"));
+      writeFileSync(join(root, "models", "m.gguf"), "");
+      const spawnLog = join(root, "spawns.log");
+      writeFileSync(
+        join(root, "bin", "llama-server"),
+        `#!/bin/sh\necho $$ >> "${spawnLog}"\nexec sleep 30\n`,
+        { mode: 0o755 },
+      );
+      // The fake server never answers, like a slow model load.
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(
+        new Error("ECONNREFUSED"),
+      );
+      // A fresh module, since shutdown is final for the module that sees it.
+      vi.resetModules();
+      const lm = await import("../src/local-models.js");
+      const spawned = () =>
+        existsSync(spawnLog)
+          ? readFileSync(spawnLog, "utf8").trim().split("\n")
+          : [];
+      try {
+        const starts = [new AbortController(), new AbortController()].map((c) =>
+          lm.startLocalEngine("llamacpp", c.signal),
+        );
+        await vi.waitFor(() => expect(spawned()).toHaveLength(1), {
+          timeout: 5_000,
+        });
+        const shutdownAt = Date.now();
+        await lm.shutdownManagedLlamaServer();
+        expect(Date.now() - shutdownAt).toBeLessThan(2_000);
+        expect(() => process.kill(Number(spawned()[0]), 0)).toThrow();
+        await expect(Promise.all(starts)).resolves.toEqual([false, false]);
+        await expect(lm.ensureManagedLlamaRunning()).resolves.toBe(false);
+        expect(spawned()).toHaveLength(1);
+      } finally {
+        for (const pid of spawned()) {
+          try {
+            process.kill(Number(pid), "SIGKILL");
+          } catch {}
+        }
+      }
+    },
+  );
 
   it("maps Pi and Hermes local model ids to their engine", () => {
     expect(localEngineForModel("ollama/qwen3:8b")).toBe("ollama");

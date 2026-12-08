@@ -54,7 +54,6 @@ export const THREAD_SEARCH_LIMIT_PER_GROUP_MAX = 50;
 
 const THREAD_SEARCH_MESSAGE_MATCHES_PER_THREAD = 1;
 const THREAD_SEARCH_QUERY_TOKEN_PATTERN = /[\p{L}\p{N}_]+/gu;
-const THREAD_SEARCH_TRIGRAM_MIN_CHARS = 3;
 const THREAD_SEARCH_HIGHLIGHT_RANGE_LIMIT = 8;
 const THREAD_SEARCH_SNIPPET_MAX_CHARS = 160;
 const THREAD_SEARCH_SNIPPET_LEAD_CHARS = 40;
@@ -148,7 +147,7 @@ interface UpsertThreadSearchSegmentArgs extends UpsertThreadSearchSegmentInput {
 
 interface ThreadSearchTokenMatch {
   query: string;
-  table: "thread_search_segments_fts" | "thread_search_segments_trigram";
+  table: "thread_search_segments_fts";
 }
 
 interface ListThreadSearchMatchRowsArgs {
@@ -228,6 +227,35 @@ function upsertThreadSearchSegment(
     .run();
 }
 
+export interface ThreadSearchObserver {
+  onDeleteThread(threadId: string): void;
+  onUpsert(segments: readonly (UpsertThreadSearchSegmentInput & { updatedAt: number })[]): void;
+}
+
+const threadSearchObservers = new WeakMap<object, ThreadSearchObserver>();
+
+function resolveDbClientKey(db: ThreadWriteConnection): object | null {
+  const candidate = db as unknown as {
+    $client?: object;
+    session?: { client?: object };
+  };
+  return candidate.$client ?? candidate.session?.client ?? null;
+}
+
+export function registerThreadSearchObserver(
+  db: DbConnection,
+  observer: ThreadSearchObserver,
+): () => void {
+  const key = resolveDbClientKey(db);
+  if (!key) return () => {};
+  threadSearchObservers.set(key, observer);
+  return () => {
+    if (threadSearchObservers.get(key) === observer) {
+      threadSearchObservers.delete(key);
+    }
+  };
+}
+
 export function upsertThreadSearchSegments(
   db: ThreadWriteConnection,
   args: UpsertThreadSearchSegmentsArgs,
@@ -235,6 +263,7 @@ export function upsertThreadSearchSegments(
   const updatedAt = args.updatedAt ?? Date.now();
   // Hidden threads are plugin workers nobody searches. Indexing their large prompts filled bb.db with GBs.
   const visible = new Map<string, boolean>();
+  const mirrored: (UpsertThreadSearchSegmentInput & { updatedAt: number })[] = [];
   for (const segment of args.segments) {
     if (!visible.has(segment.threadId)) {
       const row = db
@@ -250,6 +279,13 @@ export function upsertThreadSearchSegments(
       id: buildThreadSearchSegmentId(segment),
       updatedAt,
     });
+    mirrored.push({ ...segment, updatedAt });
+  }
+  if (mirrored.length > 0) {
+    const key = resolveDbClientKey(db);
+    if (key) {
+      threadSearchObservers.get(key)?.onUpsert(mirrored);
+    }
   }
 }
 
@@ -863,9 +899,7 @@ function listThreadSearchQueryTokens(query: string): string[] {
 
 function buildThreadSearchTokenMatch(token: string): ThreadSearchTokenMatch {
   const phrase = `"${token.replaceAll('"', '""')}"`;
-  return [...token].length >= THREAD_SEARCH_TRIGRAM_MIN_CHARS
-    ? { query: phrase, table: "thread_search_segments_trigram" }
-    : { query: `${phrase}*`, table: "thread_search_segments_fts" };
+  return { query: `${phrase}*`, table: "thread_search_segments_fts" };
 }
 
 function listThreadSearchTokenMatches(
@@ -1221,6 +1255,118 @@ function hydrateThreadSearchGroup(
   }
 
   return { total: firstRow.total, results };
+}
+
+export interface HydrateExternalThreadSearchArgs {
+  hasParent?: boolean;
+  limitPerGroup: number;
+  projectId?: string;
+  query: string;
+  rows: readonly {
+    isTitle: number;
+    segmentRank: number;
+    sourceKind: ThreadSearchSourceKind;
+    sourceSeq: number | null;
+    text: string;
+    threadId: string;
+  }[];
+}
+
+/**
+ * Hydrates candidate FTS5 matches produced off the main thread by `AsyncSearchIndex`
+ * against live thread state in `state.db` (`projectId`, `hasParent`, `archivedAt`, `deletedAt`,
+ * `visibility`) using the exact same snippet, highlight, and ranking rules as in-DB search.
+ */
+export function hydrateThreadSearchFromExternalMatches(
+  db: DbConnection,
+  args: HydrateExternalThreadSearchArgs,
+): ThreadSearchResults {
+  const tokens = listThreadSearchQueryTokens(args.query);
+  if (tokens.length === 0 || args.rows.length === 0) {
+    return {
+      active: { total: 0, results: [] },
+      archived: { total: 0, results: [] },
+    };
+  }
+  const limitPerGroup = Math.min(
+    Math.max(args.limitPerGroup, 1),
+    THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
+  );
+
+  const byThread = new Map<
+    string,
+    {
+      bestRank: number;
+      rows: HydrateExternalThreadSearchArgs["rows"][number][];
+    }
+  >();
+  for (const row of args.rows) {
+    const bucket = byThread.get(row.threadId);
+    if (bucket) {
+      bucket.rows.push(row);
+      if (row.segmentRank < bucket.bestRank) bucket.bestRank = row.segmentRank;
+    } else {
+      byThread.set(row.threadId, { bestRank: row.segmentRank, rows: [row] });
+    }
+  }
+
+  const candidateIds = [...byThread.keys()];
+  const filters = [
+    nonDeletedThreads(inArray(threads.id, candidateIds)),
+    eq(threads.visibility, "visible"),
+    args.projectId !== undefined ? eq(threads.projectId, args.projectId) : undefined,
+    args.hasParent === undefined
+      ? undefined
+      : args.hasParent
+        ? isNotNull(threads.parentThreadId)
+        : isNull(threads.parentThreadId),
+  ].filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+
+  const liveThreads = threadWithPendingInteractionBaseQuery(db)
+    .where(and(...filters))
+    .all()
+    .map(toThreadWithPendingInteractionState);
+
+  const scoreGroup = (groupThreads: ThreadWithPendingInteractionState[]): ThreadSearchResultGroup => {
+    const scored = groupThreads.map((thread) => {
+      const bucket = byThread.get(thread.id)!;
+      const expectedTitleKind =
+        thread.title && thread.title.trim().length > 0 ? "title" : "title_fallback";
+      const titleMatch = bucket.rows.some((row) => row.sourceKind === expectedTitleKind) ? 1 : 0;
+      return { bestRank: bucket.bestRank, rows: bucket.rows, thread, titleMatch };
+    });
+    scored.sort(
+      (a, b) =>
+        b.titleMatch - a.titleMatch ||
+        a.bestRank - b.bestRank ||
+        b.thread.updatedAt - a.thread.updatedAt ||
+        (a.thread.id < b.thread.id ? 1 : a.thread.id > b.thread.id ? -1 : 0),
+    );
+    const results: ThreadSearchResult[] = scored.slice(0, limitPerGroup).map(({ rows, thread }) => ({
+      thread,
+      matches: rows.map((row) => {
+        const sourceKind = threadSearchSourceKindSchema.parse(row.sourceKind);
+        const snippet = isThreadSearchTitleSourceKind(sourceKind)
+          ? {
+              text: row.text,
+              highlightRanges: findHighlightRanges({ text: row.text, tokens }),
+            }
+          : buildThreadSearchSnippet({ text: row.text, tokens });
+        return {
+          sourceKind,
+          text: snippet.text,
+          highlightRanges: snippet.highlightRanges,
+          sourceSeq: row.sourceSeq,
+        };
+      }),
+    }));
+    return { total: scored.length, results };
+  };
+
+  return {
+    active: scoreGroup(liveThreads.filter((thread) => thread.archivedAt === null)),
+    archived: scoreGroup(liveThreads.filter((thread) => thread.archivedAt !== null)),
+  };
 }
 
 export function searchThreadsWithPendingInteractionState(
@@ -1968,6 +2114,19 @@ export function setThreadPurpose(
     .returning({ projectId: threads.projectId })
     .get();
   if (!updated) return false;
+  const key = resolveDbClientKey(db);
+  if (key && purpose?.text) {
+    threadSearchObservers.get(key)?.onUpsert([
+      {
+        sourceKey: "purpose",
+        sourceKind: "system_message",
+        sourceSeq: null,
+        text: purpose.text,
+        threadId: id,
+        updatedAt: purpose.updatedAt,
+      },
+    ]);
+  }
   notifier.notifyThread(id, ["purpose-changed"], {
     projectId: updated.projectId,
   });
@@ -2063,6 +2222,10 @@ export function deleteThread(
   const existing = db.select().from(threads).where(eq(threads.id, id)).get();
   if (!existing) return false;
   db.delete(threads).where(eq(threads.id, id)).run();
+  const key = resolveDbClientKey(db);
+  if (key) {
+    threadSearchObservers.get(key)?.onDeleteThread(id);
+  }
   notifier.notifyThread(id, ["thread-deleted"], {
     projectId: existing.projectId,
   });

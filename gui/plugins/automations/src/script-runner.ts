@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { constants, statSync } from "node:fs";
+import { constants, existsSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, win32 } from "node:path";
 import { promisify } from "node:util";
 import { access, mkdir, rm, stat, writeFile } from "node:fs/promises";
@@ -582,6 +582,11 @@ export async function executeStoredScript(args: {
   };
   if (roomPath !== null) {
     scriptEnv.ROOM_CLI = roomPath;
+    // Windows Python and PowerShell can't start the extensionless ROOM_CLI; this launcher can, as Local threads get it (#1052).
+    // ROOM_CLI stays extensionless: room-cli re-execs any other ROOM_CLI, and Node can't start a .cmd (#3846).
+    if (process.platform === "win32" && existsSync(`${roomPath}.cmd`)) {
+      scriptEnv.ROOM_CLI_CMD = `${roomPath}.cmd`;
+    }
   }
   // The same Python Local threads get from the host daemon, which finds it from this ROOM_CLI_DIR too (#3467).
   // A ROOM_PYTHON the loop sets itself (any case on Windows) stays.

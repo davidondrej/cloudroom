@@ -24,7 +24,7 @@ const RETAINED_EVENT_OUTPUT_LOOKUP_BATCH_SIZE = 100;
 interface PreparedRetainedEventOutput {
   expiresAt: number;
   outputPath: RetainedEventOutputPath;
-  value: string;
+  value: unknown;
 }
 
 interface TruncatedOutput {
@@ -119,9 +119,15 @@ function prepareRetainedOutputData(args: {
   payload: Record<string, unknown>;
 }): PreparedCompletedEventOutputData {
   const value = args.item[args.outputPath];
+  const serialized =
+    typeof value === "string"
+      ? value
+      : value !== null && typeof value === "object"
+        ? JSON.stringify(value)
+        : null;
   if (
-    typeof value !== "string" ||
-    value.length <= COMPLETED_EVENT_OUTPUT_TRUNCATION_THRESHOLD_CHARS
+    serialized === null ||
+    serialized.length <= COMPLETED_EVENT_OUTPUT_TRUNCATION_THRESHOLD_CHARS
   ) {
     return { data: args.data, retainedOutput: null };
   }
@@ -137,10 +143,10 @@ function prepareRetainedOutputData(args: {
   const truncation = isJsonObject(existingTruncation)
     ? existingTruncation
     : {};
-  const preview = truncateOutput(value);
+  const preview = truncateOutput(serialized);
   args.item[args.outputPath] = preview.value;
   truncation[args.outputPath] = {
-    originalLength: value.length,
+    originalLength: serialized.length,
     retainedHeadLength: preview.retainedHeadLength,
     retainedTailLength: preview.retainedTailLength,
     truncatedAt: expiresAt,
@@ -245,10 +251,10 @@ export function copyRetainedEventOutput(
       AND expires_at > ${args.copiedAt}`);
 }
 
-function decodeRetainedOutputValue(encodedValue: string): string {
+function decodeRetainedOutputValue(encodedValue: string): unknown {
   const value: unknown = JSON.parse(encodedValue);
-  if (typeof value !== "string") {
-    throw new Error("Retained output value is not an encoded string");
+  if (typeof value !== "string" && (typeof value !== "object" || value === null)) {
+    throw new Error("Retained output value is not an encoded string or JSON container");
   }
   return value;
 }

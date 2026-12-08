@@ -16,10 +16,11 @@ import {
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { EmojiPicker } from "../ui/emoji-picker";
 
 // Dark mode: a lighter neutral card with a black drop shadow instead of the
 // lime-tinted theme border, so the dialog's edge reads without an outline.
-const RENAME_DIALOG_DARK_SHELL_CLASS =
+export const RENAME_DIALOG_DARK_SHELL_CLASS =
   "dark:border-transparent dark:bg-[color-mix(in_oklab,var(--ink)_10.5%,var(--canvas))] dark:shadow-[0_24px_60px_-12px_rgb(0_0_0/0.7)]";
 
 function capitalize(value: string): string {
@@ -118,6 +119,39 @@ export function RenameDialogContent({
     null,
   );
   const capitalizedLabel = capitalize(entityLabel);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // Where the emoji goes: the cursor or selection when the emoji popup opened.
+  const emojiRangeRef = useRef<[number, number] | null>(null);
+
+  const saveEmojiRange = () => {
+    const input = inputRef.current;
+    const length = nextName.length;
+    const start = input?.selectionStart ?? length;
+    const end = input?.selectionEnd ?? length;
+    // The dialog opens with the whole name selected; append instead of replacing it.
+    emojiRangeRef.current =
+      start === 0 && end === length ? [length, length] : [start, end];
+  };
+
+  const insertEmoji = (emoji: string) => {
+    const input = inputRef.current;
+    const [start, end] = emojiRangeRef.current ?? [
+      nextName.length,
+      nextName.length,
+    ];
+    const before = nextName.slice(0, start);
+    const atEnd = end === nextName.length;
+    const text = atEnd && before && !before.endsWith(" ") ? ` ${emoji}` : emoji;
+    setNextName(before + text + nextName.slice(end));
+    setValidationMessage(null);
+    const cursor = start + text.length;
+    emojiRangeRef.current = [cursor, cursor];
+    requestAnimationFrame(() => {
+      input?.focus();
+      input?.setSelectionRange(cursor, cursor);
+    });
+  };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -146,6 +180,7 @@ export function RenameDialogContent({
       >
         <div className={compact ? "space-y-1.5" : "space-y-2"}>
           <Input
+            ref={inputRef}
             aria-label={`${capitalizedLabel} name`}
             className="h-auto rounded-none border-0 border-b-2 px-0 pb-2 text-lg font-medium tracking-tight [border-image:linear-gradient(90deg,var(--primary)_60%,transparent)_1] focus-visible:ring-0"
             value={nextName}
@@ -163,12 +198,19 @@ export function RenameDialogContent({
           ) : null}
         </div>
         <div className="flex items-center gap-2">
-          <span className="mr-auto hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
+          <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
             <kbd className="rounded border border-border px-1.5 py-0.5 font-sans">
               ↵
             </kbd>
             to save
           </span>
+          <div className="mr-auto">
+            <EmojiPicker
+              onOpen={saveEmojiRange}
+              onPick={insertEmoji}
+              disabled={pending}
+            />
+          </div>
           <DialogClose asChild>
             <Button
               type="button"

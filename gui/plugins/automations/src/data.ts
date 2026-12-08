@@ -1456,6 +1456,11 @@ export function closeAutomationRun(
           restoredNextRunAt = automation.retryAt;
         }
       }
+      // A run that ends the failure streak cancels a waiting failure retry: the loop goes back to its schedule (#3793).
+      const retrySlot =
+        automation && !args.keepFailureStreak && existing.trigger !== "schedule"
+          ? pendingRetrySlot(db, automation, args.now)
+          : null;
       stmt(
         db,
         `UPDATE automations SET
@@ -1466,7 +1471,7 @@ export function closeAutomationRun(
              WHEN @threadId IS NOT NULL THEN @threadId
              ELSE last_run_thread_id
            END,
-           next_run_at = COALESCE(next_run_at, @restoredNextRunAt),
+           next_run_at = COALESCE(@retrySlot, next_run_at, @restoredNextRunAt),
            pause_reason = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
                OR @preserveOutage = 1
@@ -1498,6 +1503,7 @@ export function closeAutomationRun(
         status: args.status,
         threadId: args.threadId ?? null,
         restoredNextRunAt,
+        retrySlot,
         preserveOutage: boolToInt(preserveOutage),
         keep: args.keepFailureStreak ? 1 : 0,
         now: args.now,
@@ -1616,6 +1622,49 @@ export function releaseSignInHolds(
     });
   }
   return [...new Set(rows.map((row) => row.projectId))];
+}
+
+/** The loop's next slot when next_run_at is still the retry its last scheduled run set as it failed (#3793): the slot
+ *  that run's claim had set, or the first after `now` once that one passed. Null otherwise, such as for a --next time. */
+function pendingRetrySlot(
+  db: Db,
+  automation: AutomationRow,
+  now: number,
+): number | null {
+  if (
+    !automation.enabled ||
+    automation.pauseReason !== null ||
+    automation.nextRunAt === null ||
+    (automation.triggerType !== "schedule" &&
+      automation.triggerType !== "interval")
+  )
+    return null;
+  const run = optionalRunRow(
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_RUN_COLUMNS}
+         FROM automation_runs
+        WHERE automation_id = ? AND trigger = 'schedule'
+        ORDER BY started_at DESC, id DESC
+        LIMIT 1`,
+    ).get(automation.id),
+  );
+  if (run?.status !== "failed" || run.finishedAt === null) return null;
+  const failedAt = run.finishedAt;
+  if (
+    !AUTOMATION_RETRY_DELAYS_MS.some(
+      (delay) => failedAt + delay === automation.nextRunAt,
+    )
+  )
+    return null;
+  try {
+    const trigger = parseAutomationTrigger(automation.triggerConfig);
+    const slot = computeNextRecurringTime(trigger, run.startedAt);
+    const next = computeNextRecurringTime(trigger, now);
+    return slot === null || next === null ? null : Math.max(slot, next);
+  } catch {
+    return null;
+  }
 }
 
 /** A failed scheduled run whose thread came back and did its work (#1443) counts as succeeded, and its waiting retry

@@ -362,9 +362,21 @@ export async function readGitRepositoryState(
   cwd: string,
   options: GitTimeoutOptions = {},
 ): Promise<GitRepositoryState> {
-  if (!(await detectGitSource(cwd, options))) {
+  const [isSource, head] = await Promise.all([
+    detectGitSource(cwd, options),
+    runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], {
+      cwd,
+      ...options,
+      allowFailure: true,
+    }),
+  ]);
+  if (!isSource) {
     return "not_git";
   }
+  if (head.exitCode === 0) {
+    return "has_commits";
+  }
+  // Unborn HEAD (orphan branch or non-HEAD bare repo): fall back to scanning all refs.
   const result = await runGit(["rev-list", "--all", "--max-count=1"], {
     cwd,
     ...options,

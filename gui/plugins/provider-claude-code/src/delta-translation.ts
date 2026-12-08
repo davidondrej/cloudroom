@@ -103,6 +103,27 @@ function terminalToolShape(
   return shape;
 }
 
+// A hook that exits 2 blocks the call, and 2 is Python's exit for a script it can't open: on Windows, one whose path
+// is 260 characters or more while long paths are off (#3859). Its error quotes the path, Python doubling backslashes.
+function withLongPathHint(text: string | undefined): string | undefined {
+  if (
+    !text ||
+    !/\bhook error: /.test(text) ||
+    !/No such file or directory|cannot find the (?:path|file)/i.test(text)
+  )
+    return text;
+  const longest = Math.max(
+    0,
+    ...Array.from(
+      text.matchAll(/(['"])([A-Za-z]:[\\/][^'"\r\n]*)\1/g),
+      (match) => match[2]!.replaceAll("\\\\", "\\").length,
+    ),
+  );
+  return longest < 260
+    ? text
+    : `${text}\n\nThis hook's file path is ${longest} characters. Windows can't open paths that long unless long paths are on: set LongPathsEnabled to 1 and restart Windows, or remove the plugin.`;
+}
+
 function terminalCloseFields(
   shape: DeltaItemShape,
   outputText: string | undefined,
@@ -1074,12 +1095,13 @@ export function createClaudeDeltaTranslator(
       const startedShape = started?.shape;
       const isCommandResult =
         result.toolName === "Bash" || startedShape?.type === "command";
-      const outputText = isCommandResult
+      const output = isCommandResult
         ? extractClaudeCommandExecutionOutput({
             content: result.content,
             toolUseResult: result.toolUseResult,
           })
         : extractResultText(result.content);
+      const outputText = result.isError ? withLongPathHint(output) : output;
       const resultToolName =
         startedShape?.type === "tool" ? startedShape.tool : result.toolName;
       const base =

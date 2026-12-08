@@ -36,18 +36,23 @@ export function assetFor(platform: string, arch: string) {
   return null;
 }
 
-// The driver lets kill_app stop only apps launch_app started in the same session (#1950).
+// Tools that act on or read this thread's screenshots, apps, cursor or recording. One label per thread keeps
+// screenshots valid for zoom and parse_visual_regions (#3799), and kill_app to its own launches (#1950).
+// list_apps, list_windows, get_accessibility_tree, get_config, health_report and check_permissions need no
+// session, so they go without one: an ended label would refuse them.
 export const SESSION_TOOLS = new Set([
-  "browser_click", "browser_dialog", "browser_download", "browser_motion_policy",
+  "bring_to_front", "browser_click", "browser_dialog", "browser_download", "browser_motion_policy",
   "browser_navigate", "browser_pointer", "browser_prepare", "browser_select",
   "browser_set_input_files", "browser_type", "click", "clipboard_read",
-  "clipboard_write", "double_click", "drag", "end_session", "get_agent_cursor_state",
-  "get_browser_state", "get_cursor_position", "get_desktop_state", "get_guide",
-  "get_screen_size", "get_session", "get_window_state", "hotkey", "invoke_menu",
-  "kill_app", "launch_app", "move_cursor", "press_key", "right_click", "scroll",
+  "clipboard_write", "double_click", "drag", "end_session",
+  "get_agent_cursor_state", "get_browser_state", "get_cursor_position",
+  "get_desktop_state", "get_guide", "get_recording_state", "get_screen_size", "get_session",
+  "get_window_state", "hotkey", "invoke_menu", "kill_app", "launch_app",
+  "mouse_button_down", "mouse_button_up", "mouse_drag", "move_cursor",
+  "page", "parallel_mouse_drag", "parse_visual_regions", "press_key", "right_click", "scroll",
   "set_agent_cursor_badge", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
-  "set_value", "set_window_frame", "start_recording", "start_session",
-  "type_text", "verify_state",
+  "set_value", "set_window_frame", "start_recording", "start_session", "stop_recording",
+  "type_text", "verify_state", "zoom",
 ]);
 
 export const PID_REQUIRED_TOOLS = new Set([

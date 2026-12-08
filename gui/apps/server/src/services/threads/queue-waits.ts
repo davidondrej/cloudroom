@@ -1,9 +1,12 @@
 import {
   clearQueuedThreadMessageWaitingOn,
   createQueuedThreadMessageInTransaction,
+  deleteQueuedThreadMessage,
   getThread,
   hasQueuedRetryOfTurnRequest,
+  listQueuedThreadMessages,
   listStoredClientTurnRequestRowsByKeys,
+  listStoredTurnInputAcceptedRowsByClientRequestIds,
   listStoredTurnRejectedRowsByClientRequestIds,
   requeueClaimedQueuedThreadMessage,
   type ClaimedQueuedThreadMessageRow,
@@ -230,6 +233,14 @@ export function holdUnconfirmedQueuedMessage(
       clientRequestIds: [args.requestId],
       afterSequence: 0,
     }).length === 0 ||
+    listStoredTurnInputAcceptedRowsByClientRequestIds(deps.db, {
+      threadId,
+      clientRequestIds:
+        original === args.requestId
+          ? [args.requestId]
+          : [args.requestId, original],
+      afterSequence: 0,
+    }).length > 0 ||
     hasQueuedRetryOfTurnRequest(deps.db, {
       threadId,
       retryOfTurnRequestId: original,
@@ -268,6 +279,71 @@ export function holdUnconfirmedQueuedMessage(
   );
   emitPluginMessageQueued(toThreadQueuedMessage(row));
   deps.hub.notifyThread(threadId, ["queue-changed"]);
+}
+
+function promptBlockKey(block: PromptInput): string {
+  switch (block.type) {
+    case "text":
+      return JSON.stringify([block.type, block.text, block.mentions]);
+    case "image":
+      return JSON.stringify([block.type, block.url]);
+    case "localImage":
+    case "localFile":
+      return JSON.stringify([block.type, block.path]);
+  }
+}
+
+/**
+ * Deletes an unedited held-unconfirmed retry row (#2279) once
+ * `turn/input/accepted` confirms that its request (or retry attempt) arrived.
+ */
+export function clearAcceptedUnconfirmedQueuedRetry(
+  deps: { db: DbConnection; hub: DbNotifier },
+  args: { threadId: string; clientRequestId: ClientTurnRequestId },
+): number {
+  const candidates = listQueuedThreadMessages(deps.db, args.threadId).filter(
+    (row) =>
+      row.payloadKind === "retry" &&
+      row.failureReason === UNCONFIRMED_SEND_REASON &&
+      row.claimedAt === null &&
+      row.retryOfTurnRequestId !== null,
+  );
+  if (candidates.length === 0) return 0;
+
+  const [requestRow] = listStoredClientTurnRequestRowsByKeys(deps.db, {
+    keys: [{ threadId: args.threadId, requestId: args.clientRequestId }],
+  });
+  const parsedRequest = requestRow
+    ? parseStoredTurnRequestEvent(requestRow)
+    : null;
+  const acceptedOriginals = new Set<string>([args.clientRequestId]);
+  if (parsedRequest?.retryOfRequestId) {
+    acceptedOriginals.add(parsedRequest.retryOfRequestId);
+  }
+  const requestContentKey = parsedRequest
+    ? parsedRequest.input.map(promptBlockKey).join("\n")
+    : null;
+
+  let removed = 0;
+  for (const row of candidates) {
+    if (
+      row.retryOfTurnRequestId === null ||
+      !acceptedOriginals.has(row.retryOfTurnRequestId)
+    ) {
+      continue;
+    }
+    // Preserve user-edited retries: only auto-drop if content still matches the accepted request.
+    if (requestContentKey !== null) {
+      const rowKey = toThreadQueuedMessage(row).content
+        .map(promptBlockKey)
+        .join("\n");
+      if (rowKey !== requestContentKey) continue;
+    }
+    if (deleteQueuedThreadMessage(deps.db, deps.hub, row.id)) {
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 /**

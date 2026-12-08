@@ -9,6 +9,7 @@ import {
   installSocketTypeOfServiceGuard,
   writeSafeProcessDiagnosticReport,
 } from "@cloudroom/process-utils";
+import { fillAccountHome } from "./host-platform.js";
 import { hasMachineSuspensionMarker } from "./suspension-marker.js";
 
 interface ReportStartupFailureArgs {
@@ -76,6 +77,9 @@ const isMainModule =
   fileURLToPath(import.meta.url) === entrypointPath;
 
 if (isMainModule) {
+  // Providers and every child inherit it, also on machines installed before the
+  // unit set HOME (#3834).
+  fillAccountHome(process.env);
   const diagnosticsLogsDir = resolveDiagnosticsLogsDir();
   installSafeProcessDiagnostics({
     logsDir: diagnosticsLogsDir,

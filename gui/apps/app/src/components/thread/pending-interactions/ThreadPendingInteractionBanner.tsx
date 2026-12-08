@@ -10,7 +10,10 @@ import {
   formatPendingInteractionSubjectDetailLines,
   type PendingInteractionToolUseAsk,
 } from "@cloudroom/core-ui";
-import { extractShellCommandFromString } from "@cloudroom/thread-view";
+import {
+  extractShellCommandFromString,
+  parseTrustedShellWrapper,
+} from "@cloudroom/thread-view";
 import {
   isPluginPendingInteraction,
   type ApprovalPendingInteractionPayload,
@@ -260,14 +263,28 @@ function PlanReviewRequestBanner({
   );
 }
 
-function unwrapBacktickedCommand(command: string): string {
-  const trimmed = command.trim();
-  return trimmed.length > 2 &&
-    trimmed.startsWith("`") &&
-    trimmed.endsWith("`") &&
-    !trimmed.slice(1, -1).includes("`")
-    ? trimmed.slice(1, -1)
-    : command;
+// Characters that draw nothing or reorder text could hide or rearrange part of
+// the command, so the preview spells out each run of them, with its length,
+// and the rest of the command stays in view. U+200D and U+FE0F stay only
+// inside an emoji, so they can't hide next to a path or a blank.
+const HIDDEN_CHARACTER_RUN_RE =
+  /(?:(?![\t\n ])(?!(?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F])\u200D(?=\p{Extended_Pictographic}))(?!(?<=\p{Extended_Pictographic})\uFE0F)[\p{Cc}\p{Cf}\p{Zs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800])+/gu;
+
+function revealHiddenCharacters(command: string): string {
+  return command.replace(HIDDEN_CHARACTER_RUN_RE, (run) => {
+    const characters = [...run];
+    const kinds = [...new Set(characters)];
+    const names = kinds
+      .slice(0, 4)
+      .map(
+        (character) =>
+          `\\u{${character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}}`,
+      )
+      .join("");
+    return characters.length === 1
+      ? names
+      : `${names}${kinds.length > 4 ? "…" : ""}×${characters.length}`;
+  });
 }
 
 function ApprovalPendingInteractionBanner({
@@ -517,7 +534,7 @@ function CommandPreview({
       <pre
         className={cn(
           getDetailScrollMaxHeightClass("base"),
-          "max-w-full overflow-auto whitespace-pre px-3 py-2 font-mono text-xs leading-relaxed text-foreground",
+          "max-w-full overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]",
         )}
       >
         $ {visibleCommand}
@@ -553,27 +570,29 @@ function buildApprovalSubject({
   switch (subject.kind) {
     case "command": {
       const rawCommand = subject.command;
-      const command = rawCommand
-        ? unwrapBacktickedCommand(
-            extractShellCommandFromString(rawCommand) ?? rawCommand,
+      const command = extractShellCommandFromString(rawCommand) ?? null;
+      // The preview drops a system shell's wrapper, so a line names that shell.
+      const wrapper = parseTrustedShellWrapper(rawCommand);
+      const detailLines = [
+        ...(wrapper ? [`Shell: ${wrapper.shell}`] : []),
+        ...formatPendingInteractionSubjectDetailLines(interaction)
+          .filter(
+            (line) =>
+              !line.startsWith("Command: ") &&
+              line !== `Action: ${rawCommand}` &&
+              line !== `Action: ${command}`,
           )
-        : null;
-      const detailLines = formatPendingInteractionSubjectDetailLines(
-        interaction,
-      )
-        .filter(
-          (line) =>
-            !line.startsWith("Command: ") &&
-            line !== `Action: ${rawCommand}` &&
-            line !== `Action: ${command}`,
-        )
-        .map((line) =>
-          line.startsWith("Cwd: ") ? line.slice("Cwd: ".length) : line,
-        );
+          .map((line) =>
+            line.startsWith("Cwd: ") ? line.slice("Cwd: ".length) : line,
+          ),
+      ];
       return {
         title: payload.reason ?? "Do you want to run this command?",
         body: command ? (
-          <CommandPreview command={command} detailLines={detailLines} />
+          <CommandPreview
+            command={revealHiddenCharacters(command)}
+            detailLines={detailLines}
+          />
         ) : null,
       };
     }

@@ -3,6 +3,7 @@ import {
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
+  unofferedModelMessage,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { rememberFirstAgent } from "../system/first-agent.js";
@@ -842,10 +843,65 @@ export async function createThreadFromRequest(
   }
   const sourceId = rawRequestInput.sourceThreadId ?? rawRequestInput.parentThreadId;
   const source = sourceId ? getThread(deps.db, sourceId) : null;
+  // Imported chats are old work: they start nothing and keep the model they ran.
+  const importsChat =
+    options.importedFork !== undefined ||
+    (options.importedText !== undefined &&
+      rawRequestInput.originKind !== "fork");
+  // A model the provider doesn't offer fails every turn, so a create refuses it before anything is saved (#3815).
+  // Plugin runs (loops, workflows, tasks) start the models their config stored, and a fork that keeps its source's
+  // model carries what already ran, so neither is checked.
+  let modelCheckedOn: string | null = null;
+  const checkModel = async (
+    hostId: string | null,
+    cwd: string | undefined,
+    // The create's own resolution; only the fork's snapshot step reads it here.
+    resolved?: { providerId: string; requestedModel: string | null },
+  ) => {
+    if (
+      importsChat ||
+      rawRequestInput.origin === "plugin" ||
+      hostId === null ||
+      hostId === modelCheckedOn
+    )
+      return;
+    modelCheckedOn = hostId;
+    const { providerId, requestedModel } =
+      resolved ??
+      resolveProjectExecutionDefaultsForCreate(deps, rawRequestInput);
+    if (
+      requestedModel === null ||
+      (rawRequestInput.sourceThreadId !== undefined &&
+        source !== null &&
+        requestedModel === forkModel(deps, source.id))
+    )
+      return;
+    const unoffered = await unofferedModelMessage(
+      providerId,
+      requestedModel,
+      () =>
+        resolveSystemProviderModels(deps, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          hostId,
+          providerId,
+          requiredModel: requestedModel,
+        }),
+    );
+    if (unoffered !== null)
+      throw new ApiError(400, "invalid_request", unoffered);
+  };
   // Every Local fork (fork button, plugin, CLI) passes here, so a new worktree always gets the source's code. Once: a
   // text fork's recursion (importedText) already carries the prepared environment.
   if (source !== null && !isCloudThread(source) && rawRequestInput.originKind === "fork" && rawRequestInput.sourceThreadId && rawRequestInput.executionTarget !== "cloud" && !options.freshFork && !options.importedText) {
-    const prepared = await prepareLocalForkWorktree(deps as AppDeps, source, rawRequestInput.projectId, rawRequestInput.environment, rawRequestInput.origin);
+    // Its model is checked before the source's uncommitted work is snapshotted to a branch.
+    const prepared = await prepareLocalForkWorktree(
+      deps as AppDeps,
+      source,
+      rawRequestInput.projectId,
+      rawRequestInput.environment,
+      rawRequestInput.origin,
+      (folder) => checkModel(folder.hostId, folder.path),
+    );
     const note = prepared.note && rawRequestInput.input.length > 0 && options.providerInput === undefined ? [prepared.note] : [];
     rawRequestInput = { ...rawRequestInput, environment: prepared.environment, input: [...note, ...rawRequestInput.input] };
   }
@@ -1180,6 +1236,10 @@ export async function createThreadFromRequest(
     });
     modelCatalogCwd = source?.type === "local_path" ? source.path : undefined;
   }
+  await checkModel(childHostId, modelCatalogCwd, {
+    providerId,
+    requestedModel,
+  });
   const resolvedExecutionDefaults = await resolveCatalogExecutionDefaults(
     deps,
     {
@@ -1237,9 +1297,7 @@ export async function createThreadFromRequest(
   }
 
   const createArgs = {
-    deferFork:
-      options.importedFork !== undefined ||
-      (options.importedText !== undefined && request.originKind !== "fork"),
+    deferFork: importsChat,
     environmentId,
     environmentIntent,
     executionDefaults: resolvedExecutionDefaults,

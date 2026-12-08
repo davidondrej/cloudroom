@@ -136,6 +136,178 @@
     </script>
   </head>
   <body class="room-app-shell">
+    <!-- Phone boot checklist: shows what the app is doing until main.tsx paints,
+         instead of an empty page while the code loads and the Mac is checked.
+         main.tsx moves the steps with window.__roomBoot and removes it. -->
+    <style>
+      #boot {
+        display: none;
+      }
+      html[data-boot] #boot {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483000;
+        display: grid;
+        place-items: center;
+        padding: 32px;
+        background: var(--background, #101010);
+        animation: boot-in 0.2s 0.15s both;
+      }
+      #boot > div {
+        box-sizing: border-box;
+        width: 100%;
+        max-width: 340px;
+        padding: 20px;
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        background: var(--card);
+        font-size: 14px;
+        line-height: 20px;
+      }
+      #boot header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        color: var(--foreground);
+        font-size: 15px;
+        font-weight: 500;
+      }
+      #boot img {
+        width: 36px;
+        height: 36px;
+        border-radius: 8px;
+      }
+      #boot small {
+        margin-left: auto;
+        color: var(--muted-foreground);
+        font-size: 12px;
+        font-weight: 400;
+      }
+      #boot b {
+        display: block;
+        height: 4px;
+        margin: 16px 0 20px;
+        border-radius: 4px;
+        background: linear-gradient(var(--primary), var(--primary)) no-repeat
+          color-mix(in oklab, var(--primary) 20%, transparent);
+        background-size: 4% 100%;
+        transition: background-size 0.45s ease-out;
+      }
+      #boot ol {
+        display: grid;
+        gap: 14px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      #boot li {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        color: color-mix(in oklab, var(--muted-foreground) 50%, transparent);
+      }
+      #boot svg {
+        width: 16px;
+        height: 16px;
+        margin: 2px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.5;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      #boot li[data-s="doing"] {
+        color: var(--foreground);
+      }
+      #boot li[data-s="doing"] svg {
+        color: var(--primary-text);
+        animation: boot-spin 1.2s linear infinite;
+      }
+      #boot li[data-s="done"],
+      #boot li[data-s="off"] {
+        color: var(--muted-foreground);
+      }
+      #boot li[data-s="done"] svg {
+        color: var(--primary-text);
+      }
+      @keyframes boot-in {
+        from {
+          opacity: 0;
+        }
+      }
+      @keyframes boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+    <div id="boot" role="status">
+      <div>
+        <header><img alt="" />Opening Cloudroom<small></small></header>
+        <b></b>
+        <ol>
+          <li><svg viewBox="0 0 24 24"><path /></svg><span></span></li>
+          <li><svg viewBox="0 0 24 24"><path /></svg><span></span></li>
+          <li><svg viewBox="0 0 24 24"><path /></svg><span></span></li>
+        </ol>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var boot = document.getElementById("boot");
+        // Only the phone app waits on the network for its code and its Mac
+        // (same check as isPhoneRelay in src/cloud/phone-relay.ts).
+        if (!boot || !/\.cloudroom\.run$/.test(window.location.hostname)) {
+          if (boot) boot.remove();
+          return;
+        }
+        // Same word as COMPUTER in @cloudroom/domain.
+        var computer = /Mac|iPhone|iPad/.test(navigator.platform)
+          ? "Mac"
+          : "computer";
+        // The app's own icons: Circle, Spinner, Check, WifiOff.
+        var ICONS = {
+          todo: "M12 3.25a8.75 8.75 0 1 0 0 17.5a8.75 8.75 0 1 0 0-17.5",
+          doing:
+            "M14 2.20004C13.3538 2.06886 12.6849 2 12 2C11.3151 2 10.6462 2.06886 10 2.20004M21.8 10C21.9311 10.6462 22 11.3151 22 12C22 12.6849 21.9311 13.3538 21.8 14M14 21.8C13.3538 21.9311 12.6849 22 12 22C11.3151 22 10.6462 21.9311 10 21.8M2.20004 14C2.06886 13.3538 2 12.6849 2 12C2 11.3151 2.06886 10.6462 2.20004 10M17.5 3.64702C18.6332 4.39469 19.6053 5.36678 20.353 6.5M20.353 17.5C19.6053 18.6332 18.6332 19.6053 17.5 20.353M6.5 20.353C5.36678 19.6053 4.39469 18.6332 3.64702 17.5M3.64702 6.5C4.39469 5.36678 5.36678 4.39469 6.5 3.64702",
+          done: "M5 14L8.5 17.5L19 6.5",
+          off: "M14.5002 15L9.50016 20M14.5002 20L9.50016 15M18.5 13C14.7324 9 9.5 9 5.5 13M2 8C8.31579 2.66669 15.6842 2.66668 22 7.99989",
+        };
+        var items = boot.querySelectorAll("li");
+        function set(index, state, text) {
+          items[index].dataset.s = state;
+          items[index].querySelector("path").setAttribute("d", ICONS[state]);
+          items[index].lastElementChild.textContent = text;
+        }
+        // step: "load" | "connect" | "open" (Mac answered) | "offline" (Cloud threads only)
+        window.__roomBoot = function (step) {
+          var off = step === "offline";
+          var done = step === "load" ? 0 : step === "connect" ? 1 : 2;
+          set(0, done ? "done" : "doing", done ? "Cloudroom loaded" : "Loading Cloudroom");
+          set(
+            1,
+            done === 0 ? "todo" : done === 1 ? "doing" : off ? "off" : "done",
+            off
+              ? "Your " + computer + " is offline"
+              : done === 2
+                ? "Connected to your " + computer
+                : "Connecting to your " + computer,
+          );
+          set(
+            2,
+            done === 2 ? "doing" : "todo",
+            off ? "Opening Cloud threads" : "Opening your threads",
+          );
+          boot.querySelector("small").textContent = done + 1 + " of 3";
+          boot.querySelector("b").style.backgroundSize =
+            (done ? (done * 100) / 3 : 4) + "% 100%";
+        };
+        boot.querySelector("img").src =
+          document.getElementById("apple-touch-icon").href;
+        window.__roomBoot("load");
+        document.documentElement.dataset.boot = "";
+      })();
+    </script>
     <div id="root"></div>
     <script>
       // Pre-paint the palette (Nord, Dracula, a custom theme, ...) cached by

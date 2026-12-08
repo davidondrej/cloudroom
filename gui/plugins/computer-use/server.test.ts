@@ -2083,10 +2083,34 @@ describe("approval gate fail-closed and session isolation", () => {
         },
         ctx,
       );
+      // Both read the thread's last capture, so they fail without its session (#3799).
+      const zoom = { window_id: 7, x1: 0, y1: 0, x2: 10, y2: 10 };
+      for (const [tool, args] of [
+        ["zoom", zoom],
+        ["parse_visual_regions", { capture_id: "c1" }],
+      ] as const) {
+        await entry.handlers.call(
+          {
+            tool,
+            args: { ...args },
+            session: "cr-thr_attacker-8",
+            shotsKey: "thr_attacker",
+          },
+          ctx,
+        );
+      }
       expect(sentToDriver).toEqual([
         { tool: "end_session", args: { session: "cr-thr_attacker-8" } },
         { tool: "kill_app", args: { pid: 42, session: "cr-thr_attacker-8" } },
-        { tool: "bring_to_front", args: { pid: 42 } },
+        {
+          tool: "bring_to_front",
+          args: { pid: 42, session: "cr-thr_attacker-8" },
+        },
+        { tool: "zoom", args: { ...zoom, session: "cr-thr_attacker-8" } },
+        {
+          tool: "parse_visual_regions",
+          args: { capture_id: "c1", session: "cr-thr_attacker-8" },
+        },
       ]);
     } finally {
       await entry.dispose?.();

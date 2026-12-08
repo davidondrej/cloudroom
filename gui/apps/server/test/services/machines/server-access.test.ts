@@ -341,6 +341,53 @@ it("refreshes access status through the real recheck notification and configurat
   });
 });
 
+it("names a failing provider's scrubbed reason through the real plugin boundary (#3828)", async () => {
+  await withTestHarness(async (h) => {
+    await h.pluginService.install("builtin:keep-awake", { kind: "root" });
+    const api = h.pluginService.getApi("keep-awake");
+    if (!api) throw new Error("Test plugin did not load");
+    const availability = vi.fn(provider().availability);
+    const acquire = vi.fn<ServerAccessProviderDeclaration["acquire"]>(
+      async () => {
+        throw new Error(
+          "Cloudroom Connect returned HTTP 409. Bearer abcdefghijklmnopqrstuvwxyz0123",
+        );
+      },
+    );
+    api.experimental_serverAccess.register({
+      ...provider(),
+      availability,
+      acquire,
+    });
+    setAppSettings(h.db, {
+      ...defaultAppSettings,
+      defaultMachineAccess: "relay",
+    });
+    const host = upsertHost(h.db, h.hub, { name: "full" })!;
+    const resolve = () =>
+      serverAccess.resolve(h.deps, { key: "k", hostId: host.id, signal });
+    const reason =
+      "Server access provider failed: Cloudroom Connect returned HTTP 409. [secret removed]";
+    await expect(resolve()).rejects.toThrow(new Error(reason));
+    expect(getHost(h.db, host.id)?.statusMessage).toBe(reason);
+    acquire.mockRejectedValueOnce(new Error(" "));
+    await expect(resolve()).rejects.toThrow(
+      new Error("Server access provider failed"),
+    );
+    availability.mockRejectedValueOnce(new Error("Relay offline"));
+    await expect(resolve()).rejects.toThrow(
+      new Error("Server access provider failed: Relay offline"),
+    );
+    availability.mockResolvedValueOnce({
+      status: "broken",
+      message: "private diagnostics",
+    } as never);
+    await expect(resolve()).rejects.toThrow(
+      new Error("Server access provider returned an invalid availability"),
+    );
+  });
+});
+
 it.each([
   { status: "available", serverUrl: "https://secret:password@example.com" },
   { status: "unexpected", message: "private diagnostics" },

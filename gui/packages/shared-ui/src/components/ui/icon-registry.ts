@@ -115,6 +115,7 @@ export const EXTENDED_ICON_NAMES = [
   "Sent",
   "SideChat",
   "Smartphone",
+  "Smile",
   "Sort",
   "Square",
   "SquareUnlock02",

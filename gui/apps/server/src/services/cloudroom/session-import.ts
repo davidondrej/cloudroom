@@ -46,6 +46,8 @@ const execFileAsync = promisify(execFile);
 // Codex's model history adds these to user messages: setup context, AGENTS.md, shell commands, interrupts, image tags.
 const CODEX_CONTEXT = /^(<(environment_context|user_instructions|user_shell_command|user_action|turn_aborted|subagent_notification|skill)>[\s\S]*<\/\2>|# AGENTS\.md instructions for [\s\S]*<\/INSTRUCTIONS>|<\/?image\b[^>]*>)$/i;
 const SCRIPT = "run by a script or another app, Cloudroom included", EMPTY = "with no messages";
+// Claude's own session-list summaries: no metadata sets them apart, only this first prompt (#3844).
+const CLAUDE_SUMMARY = "Context: This summary will be shown in a list to help users and Claude choose";
 type CodexFormat = "event" | "response";
 interface CodexLine { at: number; model?: string; user: string | null; reply: string | null }
 let queue: Promise<unknown> = Promise.resolve();
@@ -241,6 +243,7 @@ async function claudeSessions(files: string[], left?: LeftOut): Promise<Found[]>
       if (cwd && first) break;
     }
     if (!cwd || (!first && !replied)) return leaveOut(left, "claude-code", EMPTY);
+    if (first?.startsWith(CLAUDE_SUMMARY)) return leaveOut(left, "claude-code", "that summarize other chats");
     const id = basename(path, ".jsonl"), tail = await tailLines(path, 64 * 1024);
     const named = (type: string, field: string) => [...tail].reverse().find((line) => line.type === type && typeof line[field] === "string" && line[field] !== "New session")?.[field] as string | undefined;
     const title = named("custom-title", "customTitle") ?? named("ai-title", "aiTitle") ?? named("summary", "summary");

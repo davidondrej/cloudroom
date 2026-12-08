@@ -15,6 +15,7 @@ import {
 } from "./presentation.js";
 import {
   applyCodexRateLimitUpdate,
+  codexMcpStartupReason,
   createCodexEventTranslationState,
 } from "./delta-translation.js";
 import {
@@ -2311,6 +2312,64 @@ describe("codex error and warning translation", () => {
       /SECRET|pw@/,
     );
     expect(readyEvents).toEqual([]);
+  });
+
+  it("tells a missing MCP error from an access-denied or unrecognized one", () => {
+    const reason = (error: unknown) =>
+      codexMcpStartupReason({ name: "docs", error });
+    expect(reason(undefined)).toBe("Codex did not say why.");
+    expect(reason(" ")).toBe("Codex did not say why.");
+    expect(
+      reason("MCP client for `docs` failed: permission denied (os error 5)"),
+    ).toBe("It was denied access.");
+    expect(reason("Access is denied. (os error 5)")).toBe(
+      "It was denied access.",
+    );
+    expect(
+      codexMcpStartupReason({
+        name: "Access",
+        error:
+          "MCP client for `Access` failed to start: Access is denied. (os error 5)",
+      }),
+    ).toBe("It was denied access.");
+    expect(
+      codexMcpStartupReason({
+        name: "timeout-tools",
+        error:
+          "MCP client for `timeout-tools` failed to start: error sending request for url (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex could not reach it.");
+    expect(
+      codexMcpStartupReason({
+        name: "time",
+        error:
+          "MCP client for `time` failed to start: error sending request for url (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex could not reach it.");
+    expect(
+      codexMcpStartupReason({
+        name: "timeout-tools",
+        error:
+          "MCP client for `timeout-tools` failed to start: 502 Bad Gateway (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      codexMcpStartupReason({
+        name: "time",
+        error:
+          "MCP client for `time` failed to start: 502 Bad Gateway (https://mcp.example.com/timeout-tools/mcp)",
+      }),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      codexMcpStartupReason({
+        name: "proxy-",
+        error:
+          "MCP client for `proxy-` failed to start: 502 Bad Gateway (https://mcp.example.com/mcpproxy-403/mcp)",
+      }),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(reason("weird failure token=SECRET8")).toBe(
+      "Codex gave an error that Cloudroom does not show.",
+    );
   });
 });
 

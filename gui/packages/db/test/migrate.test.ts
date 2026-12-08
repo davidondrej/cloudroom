@@ -679,10 +679,27 @@ function dropMarketplaceCatalogSchema(db: DbConnection): void {
 function dropCloudroomSchema(db: DbConnection): void {
   db.$client.exec("DROP TABLE IF EXISTS cloudroom_commands");
   db.$client.exec("DROP TABLE IF EXISTS cloudroom_threads");
+  db.$client.exec("DROP TABLE IF EXISTS thread_custom_instructions");
   db.$client.exec("DROP INDEX IF EXISTS threads_execution_target_updated_idx");
+  db.$client.exec("DROP INDEX IF EXISTS threads_local_starting_idx");
+  db.$client.exec("DROP INDEX IF EXISTS threads_deleted_at_idx");
+  if (
+    db.$client
+      .prepare<[], TableInfoRow>("PRAGMA table_info(plugin_state_snapshots)")
+      .all()
+      .some((row) => row.name === "rollback_room_version")
+  ) {
+    db.$client.exec(
+      "ALTER TABLE plugin_state_snapshots RENAME COLUMN rollback_room_version TO rollback_bb_version",
+    );
+  }
   for (const [table, column] of [
+    ["environments", "parked_at"],
     ["threads", "execution_target"],
+    ["threads", "history_migrated_at"],
     ["queued_thread_messages", "hard_queue"],
+    ["queued_thread_messages", "from_composer"],
+    ["plugins", "changed_at"],
     ["projects", "hidden_at"],
     ["threads", "purpose"],
     ["projects", "github_repo_id"],

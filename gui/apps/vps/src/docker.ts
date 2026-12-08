@@ -7,6 +7,10 @@ const SOCKET = process.env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 const LABEL = "cloudroom.sandbox";
 /** The only images this service ever removes: old versions of the sandbox image (`VPS_IMAGE` in web/lib/providers/vps.ts). */
 const SANDBOX_REPOSITORY = "ghcr.io/cloudroom-dev/sandbox";
+/** A sandbox image's disk use (0.1.148: 9.4 GB, almost none shared with the last), when none is here to measure. */
+const IMAGE_BYTES = 9.4e9;
+/** The folder Docker and this service share, for their disk. */
+const DATA = process.env.DATA_DIR ?? "/data";
 const IMAGE_ID = /^sha256:[a-f0-9]{64}$/;
 /** Core's port inside every sandbox, published on the host's loopback only. */
 const CORE_PORT = "9840/tcp";
@@ -134,7 +138,12 @@ export function create(name: string, image: string): Promise<{ created: boolean 
   return next;
 }
 
-type Image = { Id: string; Created: number; RepoTags: string[] | null };
+type Image = {
+  Id: string;
+  Created: number;
+  RepoTags: string[] | null;
+  Size: number;
+};
 const repositoryOf = (image: string) => image.replace(/:[^/:]+$/, "");
 async function localImages(repository: string): Promise<Image[]> {
   const filters = encodeURIComponent(
@@ -147,10 +156,11 @@ async function localImages(repository: string): Promise<Image[]> {
 
 async function usableImage(image: string): Promise<string> {
   if ((await api("GET", `/images/${encodeURIComponent(image)}/json`)).status === 200) return image;
-  const pulling = pull(image);
   const newest = (await localImages(repositoryOf(image))).sort(
     (a, b) => b.Created - a.Created,
   )[0];
+  // Started after the lookup, so its failure always has a handler: a refused pull (roomFor) fails within milliseconds.
+  const pulling = pull(image);
   if (newest) {
     pulling.catch((error: unknown) => console.error(JSON.stringify({ pull_failed: String(error) })));
     return newest.RepoTags?.[0] ?? newest.Id;
@@ -165,7 +175,16 @@ export function pull(image: string): Promise<void> {
   const existing = pulls.get(image);
   if (existing) return existing;
   const [, repository, tag] = /^(.+?)(?::([^/:]+))?$/.exec(image) ?? [];
-  const pending = ok(api("POST", `/images/create?fromImage=${encodeURIComponent(repository ?? image)}&tag=${encodeURIComponent(tag ?? "latest")}`), "Pull")
+  const pending = roomFor(image)
+    .then(() =>
+      ok(
+        api(
+          "POST",
+          `/images/create?fromImage=${encodeURIComponent(repository ?? image)}&tag=${encodeURIComponent(tag ?? "latest")}`,
+        ),
+        "Pull",
+      ),
+    )
     .then((result) => {
       // The pull streams progress as JSON lines; an error arrives as a line, not a status code.
       const failed = result.body.toString().split("\n").find((line) => line.includes('"error"'));
@@ -179,11 +198,35 @@ export function pull(image: string): Promise<void> {
   return pending;
 }
 
+/** Refuses a pull that would fill the disk (#3826). A new image takes about what the newest of its kind here does, a
+ *  quarter more while its download (2.4 GB of 9.4) unpacks, and 10% of the disk stays free: past 90% the website sends
+ *  no new threads here (busyReason in web/lib/providers/vps.ts), and the sandboxes here still need room. When short, it
+ *  prunes unused old sandbox images first, the fallback too: new sandboxes use only the newest (usableImage), and the
+ *  pull's own prune keeps the one it replaces. A refused pull leaves new sandboxes on the newest image here, or fails
+ *  the create when there is none. The refusal is logged as `pull_failed` by the caller. */
+async function roomFor(image: string): Promise<void> {
+  const [newest] = (await localImages(repositoryOf(image))).sort(
+    (a, b) => b.Created - a.Created,
+  );
+  const disk = await statfs(DATA);
+  const needed =
+    1.25 * (newest?.Size ?? IMAGE_BYTES) + 0.1 * disk.blocks * disk.bsize;
+  if (disk.bavail * disk.bsize >= needed) return;
+  await prune(undefined, false).catch(() => {});
+  const free = (await statfs(DATA)).bavail * disk.bsize;
+  const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
+  if (free < needed)
+    throw new Error(
+      `Not enough disk to download ${image}: ${gb(free)} GB free, ${gb(needed)} GB needed (the image, its download, and 10% of the disk kept free).`,
+    );
+}
+
 /** Removes old Cloudroom sandbox images, several GB each (#1581): after a new one arrives, and on start, when the
- *  newest is the one the installer just pulled. Keeps `image` (else the newest), the newest other one as a fallback,
- *  any being pulled, and any a container uses, running or stopped. Never forced, so Docker also refuses an image in
- *  use. Other images, containers, and volumes are never touched. */
-export async function prune(image?: string): Promise<void> {
+ *  newest is the one the installer just pulled. Keeps `image` (else the newest), the newest other one as a fallback
+ *  (unless `fallback` is false: roomFor, short of disk), any being pulled, and any a container uses, running or
+ *  stopped. Never forced, so Docker also refuses an image in use. Other images, containers, and volumes are never
+ *  touched. */
+export async function prune(image?: string, fallback = true): Promise<void> {
   if (image && repositoryOf(image) !== SANDBOX_REPOSITORY) return;
   const local = (await localImages(SANDBOX_REPOSITORY)).sort(
     (a, b) => b.Created - a.Created,
@@ -195,7 +238,7 @@ export async function prune(image?: string): Promise<void> {
   const used = json<{ Image: string; ImageID: string }[]>(
     await ok(api("GET", "/containers/json?all=1"), "List"),
   );
-  const [, ...old] = local.filter((each) => each !== current);
+  const old = local.filter((each) => each !== current).slice(fallback ? 1 : 0);
   for (const each of old) {
     const tags = each.RepoTags ?? [];
     if (
@@ -365,7 +408,7 @@ const hostInfo = (): Promise<HostInfo> => (host ??= ok(api("GET", "/info"), "Inf
 export async function health() {
   const first = samples[0], last = samples[samples.length - 1];
   const cpu = first && last && last.total > first.total ? (last.busy - first.busy) / (last.total - first.total) : 0;
-  const disk = await statfs(process.env.DATA_DIR ?? "/data");
+  const disk = await statfs(DATA);
   const running = (await containers()).filter((each) => each.State === "running").length;
   const memory = await memoryInfo();
   return {

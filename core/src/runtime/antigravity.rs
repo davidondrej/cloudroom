@@ -396,11 +396,7 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
         Err(_) if !saved.is_empty() => return Ok(saved),
         Err(e) => return Err(e),
     };
-    let ids: Vec<_> = text
-        .lines()
-        .filter_map(|line| line.split_once('\t').map(|(id, _)| id.trim()))
-        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.contains(char::is_whitespace))
-        .collect();
+    let ids = rows(&text);
     let mut result: Vec<Model> = Vec::new();
     for id in &ids {
         // The CLI lists concrete variants. ACP keeps a lone variant's full ID (e.g. gpt-oss-120b-medium).
@@ -444,6 +440,35 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
         return Err(io::Error::other("Antigravity returned no models"));
     }
     Ok(saved)
+}
+
+/// The model IDs in `agy models` output: one concrete variant a row.
+fn rows(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|line| line.split_once('\t').map(|(id, _)| id.trim()))
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.contains(char::is_whitespace))
+        .collect()
+}
+
+/// Whether this login's `agy models` lists `model` now, by ID or family (`gemini-4-neon` for `gemini-4-neon-high`).
+/// `None` when it can't say: signed out, not installed yet, failed, timed out after 30s, or listed nothing (#3683).
+pub(crate) async fn lists(config: &Config, storage: &Guard, model: &str) -> Option<bool> {
+    let profile = config.harnesses.get(&Kind::Antigravity)?;
+    if missing_hosted_login(config, profile) || awaits_install(profile) {
+        return None;
+    }
+    let text = cli_models(config, profile, storage, Duration::from_secs(30))
+        .await
+        .ok()?;
+    let ids = rows(&text);
+    (!ids.is_empty()).then(|| ids.iter().any(|id| family(id) == family(model)))
+}
+
+/// A model ID without its effort: `gemini-4-neon-high` is `gemini-4-neon`.
+fn family(id: &str) -> &str {
+    id.rsplit_once('-')
+        .filter(|(_, level)| LEVELS.contains(level))
+        .map_or(id, |(base, _)| base)
 }
 
 async fn cli_models(

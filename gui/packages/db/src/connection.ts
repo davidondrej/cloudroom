@@ -57,6 +57,7 @@ const DEFAULT_SLOW_DB_QUERY_LOG_THRESHOLD_MS = 100;
 export const SQLITE_CACHE_SIZE_KIB = 262_144;
 export const SQLITE_MMAP_SIZE_BYTES = 1_073_741_824;
 export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
+export const SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4_000;
 const MAX_LOGGED_SQL_LENGTH = 1_000;
 const SQL_TRUNCATION_SUFFIX = "...";
 const SQL_STRING_LITERAL_PATTERN = /'(?:''|[^'])*'/gu;
@@ -489,11 +490,21 @@ export function createConnection(
   sqlite.pragma("synchronous = NORMAL");
   sqlite.pragma(`cache_size = -${SQLITE_CACHE_SIZE_KIB}`);
   sqlite.pragma(`mmap_size = ${SQLITE_MMAP_SIZE_BYTES}`);
+  sqlite.pragma(`wal_autocheckpoint = ${SQLITE_WAL_AUTOCHECKPOINT_PAGES}`);
   sqlite.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  try {
+    sqlite.pragma("optimize = 0x10002");
+  } catch {
+    sqlite.pragma("optimize");
+  }
   registerHostPathSqlFunctions(sqlite);
   instrumentSqliteClient(sqlite, options);
 
   const db = drizzle({ client: sqlite, schema });
 
   return db;
+}
+
+export function optimizeDatabase(db: DbConnection): void {
+  db.$client.pragma("optimize");
 }

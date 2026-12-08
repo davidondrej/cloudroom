@@ -1202,6 +1202,57 @@ describe("claude tool-result translation (delta path)", () => {
     );
   });
 
+  it("adds a long-path hint to a hook error naming a Windows path of 260+ characters (#3859)", () => {
+    const harness = createClaudeDeltaHarness();
+    const bash = (id: string) => ({
+      type: "tool_use",
+      id,
+      name: "Bash",
+      input: { command: "ls" },
+    });
+    harness.translate({
+      type: "assistant",
+      message: { role: "assistant", content: [bash("tool-1"), bash("tool-2")] },
+      session_id: "sess-1",
+    });
+    // Python's message for a script it can't open, as Claude Code wraps a blocking hook's stderr.
+    const hookError = (script: string) =>
+      `PreToolUse:Bash hook error: [python hook.py]: python: can't open file '${script.replaceAll("\\", "\\\\")}': [Errno 2] No such file or directory`;
+    const long = `C:\\Users\\jsmith01\\.claude\\plugins\\synced\\${"a".repeat(223)}.py`;
+    const result = (id: string, script: string) => ({
+      type: "tool_result",
+      tool_use_id: id,
+      tool_name: "Bash",
+      content: hookError(script),
+      is_error: true,
+    });
+    const events = harness.translate({
+      type: "user",
+      message: {
+        role: "user",
+        content: [result("tool-1", long), result("tool-2", "C:\\h.py")],
+      },
+      session_id: "sess-1",
+    });
+
+    const output = (id: string, aggregatedOutput: string) =>
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          id: harness.itemId(id),
+          aggregatedOutput,
+        }),
+      });
+    expect(long).toHaveLength(267);
+    expect(events).toContainEqual(
+      output(
+        "tool-1",
+        `${hookError(long)}\n\nThis hook's file path is 267 characters. Windows can't open paths that long unless long paths are on: set LongPathsEnabled to 1 and restart Windows, or remove the plugin.`,
+      ),
+    );
+    expect(events).toContainEqual(output("tool-2", hookError("C:\\h.py")));
+  });
+
   it("recovers missing tool names from prior tool uses", () => {
     const harness = createClaudeDeltaHarness();
 

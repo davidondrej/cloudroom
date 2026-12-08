@@ -33,8 +33,10 @@ const X_LOCK: &str = "/tmp/.X99-lock";
 const STATE: &str = "/tmp/cloudroom-computer-use";
 // Cua Driver colors a session ending in "-8" with its lime palette slot, our brand color.
 const SESSION: &str = "cloudroom-8";
-// Upstream tools that accept a `session` label. One label keeps screenshots valid across calls.
+// The GUI's SESSION_TOOLS (driver.ts): tools that act on or read this thread's screenshots, apps, cursor or
+// recording. One label keeps screenshots valid across calls, for zoom and parse_visual_regions too (#3799).
 const SESSION_TOOLS: &[&str] = &[
+    "bring_to_front",
     "browser_click",
     "browser_dialog",
     "browser_download",
@@ -56,6 +58,7 @@ const SESSION_TOOLS: &[&str] = &[
     "get_cursor_position",
     "get_desktop_state",
     "get_guide",
+    "get_recording_state",
     "get_screen_size",
     "get_session",
     "get_window_state",
@@ -63,7 +66,13 @@ const SESSION_TOOLS: &[&str] = &[
     "invoke_menu",
     "kill_app",
     "launch_app",
+    "mouse_button_down",
+    "mouse_button_up",
+    "mouse_drag",
     "move_cursor",
+    "page",
+    "parallel_mouse_drag",
+    "parse_visual_regions",
     "press_key",
     "right_click",
     "scroll",
@@ -75,8 +84,10 @@ const SESSION_TOOLS: &[&str] = &[
     "set_window_frame",
     "start_recording",
     "start_session",
+    "stop_recording",
     "type_text",
     "verify_state",
+    "zoom",
 ];
 const BLOCKED_TOOLS: &[&str] = &["set_config", "install_extension", "check_for_update"];
 const USAGE: &str = "Usage: room-cli computer-use status | start | launch <command> [args...] | tools [<tool>] | call <tool> ['<json-args>']";
@@ -452,10 +463,30 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             exit = 0;
         }
     }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis();
+    let stdout = save_shots(stdout, &format!("{tool}-{stamp}-{}", std::process::id()))?;
     std::io::Write::write_all(&mut std::io::stdout(), &stdout)?;
     // Diagnostics still see the failed capture.
     report(tool, app, &output.stdout, code, started).await;
     Ok(exit)
+}
+
+/// zoom answers with its image inline (`screenshot_png_b64`), which an agent can't view. Saves it next to the window
+/// screenshots and answers its path instead, as Local threads get (#3799).
+fn save_shots(stdout: Vec<u8>, id: &str) -> std::io::Result<Vec<u8>> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(&stdout) else {
+        return Ok(stdout);
+    };
+    let mut count = 0;
+    crate::mac::shots_to_files(&mut value, &format!("{STATE}/shots"), id, &mut count)?;
+    if count == 0 {
+        return Ok(stdout);
+    }
+    let mut saved = serde_json::to_vec_pretty(&value)?;
+    saved.push(b'\n');
+    Ok(saved)
 }
 
 /// Runs one `cua-driver call`. `None` when it doesn't answer within 10 minutes, well above the driver's longest own
@@ -612,5 +643,22 @@ mod tests {
         assert!(super::x11_match(shm.as_bytes()));
         let format = "Capture error: all Linux window capture backends failed\n- XGetImage: unsupported pixel format depth 30";
         assert!(!super::x11_match(format.as_bytes()));
+    }
+
+    #[test]
+    fn an_inline_zoom_image_becomes_a_file() {
+        let id = format!("test-{}", std::process::id());
+        let zoom = br#"{"format":"jpeg","screenshot_png_b64":"/9j/4A=="}"#.to_vec();
+        let saved = super::save_shots(zoom, &id).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let file = saved["screenshot_file"].as_str().unwrap();
+        assert!(
+            file.starts_with(super::STATE) && file.ends_with(".jpg"),
+            "{file}"
+        );
+        assert!(saved.get("screenshot_png_b64").is_none());
+        let _ = std::fs::remove_file(file);
+        let plain = b"{\"windows\":[]}".to_vec();
+        assert_eq!(super::save_shots(plain.clone(), &id).unwrap(), plain);
     }
 }

@@ -1,6 +1,12 @@
 import type { CallerProofIssuer } from "@cloudroom/config/caller-proof";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
-import type { DbConnection } from "@cloudroom/db";
+import type {
+  AsyncSearchIndex,
+  CloudHistoryCache,
+  DbConnection,
+  LiveStreamBuffer,
+  ThreadHistoryStore,
+} from "@cloudroom/db";
 import type { FeatureFlags, ProviderNativeSkillRoots } from "@cloudroom/domain";
 import type { Logger } from "@cloudroom/logger";
 import type { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
@@ -67,6 +73,10 @@ export interface AppDeps {
   watchInterests: WatchInterestCoordinator;
   sharedPorts: HostSharedPortCoordinator;
   workspaceReadCaches: WorkspaceReadCaches;
+  historyStore?: ThreadHistoryStore;
+  liveStreamBuffer?: LiveStreamBuffer;
+  cloudHistoryCache?: CloudHistoryCache;
+  searchIndex?: AsyncSearchIndex;
 }
 
 export interface ServerAppDeps extends AppDeps {
@@ -88,6 +98,10 @@ export type WorkSessionDeps = Pick<
   | "aiServices"
   | "skillTreeRegistry"
   | "telemetry"
+  | "historyStore"
+  | "liveStreamBuffer"
+  | "cloudHistoryCache"
+  | "searchIndex"
 >;
 
 export type LoggedWorkSessionDeps = WorkSessionDeps & Pick<AppDeps, "logger">;

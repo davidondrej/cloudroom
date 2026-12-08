@@ -211,6 +211,8 @@ export type TelemetryEvent =
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
   /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
+  /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers only. */
+  | { name: "ui_health"; properties: UiHealthSample }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
 
@@ -244,6 +246,12 @@ export const FEATURE_USAGE_KEYS = [
 export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
 export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
 export type FeatureUsageExecution = (typeof FEATURE_USAGE_EXECUTIONS)[number];
+/** `ui_health` keeps the hour's highest value of these, and adds up the rest. */
+const UI_HEALTH_PEAKS: readonly string[] = ["max_freeze_ms", "heap_mb", "dom_nodes", "thread_open_max_ms"];
+export type UiHealthKey =
+  | "minutes" | "freezes" | "freezes_1s" | "freeze_ms" | "jank_ms" | "page_loads" | "thread_opens" | "thread_open_ms"
+  | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms";
+export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
 const PLANS = ["free", "pro", "super", "ultra"];
 
 export type PluginTelemetryProperties = Record<string, TelemetryValue>;
@@ -380,7 +388,9 @@ export interface TelemetryService {
   capture(event: TelemetryEvent): void;
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
   recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
-  flushFeatureUsage(): void;
+  recordUiHealth(sample: UiHealthSample): void;
+  /** Sends the hour's `feature_usage` and `ui_health` counts now. */
+  flushHourly(): void;
   flush(): Promise<void>;
   isEnabled(): boolean;
   pendingCount(): number;
@@ -405,7 +415,8 @@ const noopTelemetryService: TelemetryService = {
   capture: () => {},
   capturePlugin: () => {},
   recordFeatureUsage: () => {},
-  flushFeatureUsage: () => {},
+  recordUiHealth: () => {},
+  flushHourly: () => {},
   flush: () => Promise.resolve(),
   isEnabled: () => false,
   pendingCount: () => 0,
@@ -453,6 +464,7 @@ export async function createTelemetryService(
   let targetSource: (() => Promise<TelemetryTarget>) | null = null;
   const queue: { id: string; name: string; at: string; properties: object }[] = [];
   const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
+  const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -505,16 +517,27 @@ export async function createTelemetryService(
     queue.push({ id: randomUUID(), name, at: timestamp, properties });
     if (queue.length >= BATCH_SIZE) void flush();
   };
-  const flushFeatureUsage = (): void => {
-    if (featureCounts.size === 0) return;
+  const flushHourly = (): void => {
     const pending = [...featureCounts.entries()];
     featureCounts.clear();
     for (const [execution, counts] of pending) send("feature_usage", { execution, ...counts });
+    const health = [...uiHealth.entries()];
+    uiHealth.clear();
+    for (const [surface, totals] of health) telemetryAppSurfaceStorage.run(surface, () => send("ui_health", totals));
   };
-  setInterval(flushFeatureUsage, FEATURE_FLUSH_MS).unref();
+  setInterval(flushHourly, FEATURE_FLUSH_MS).unref();
   return {
     flush,
-    flushFeatureUsage,
+    flushHourly,
+    recordUiHealth(sample): void {
+      if (!telemetryEnabled) return;
+      const surface = telemetryAppSurfaceStorage.getStore() ?? args.appSurface;
+      const totals = uiHealth.get(surface) ?? {};
+      for (const [key, value] of Object.entries(sample) as [UiHealthKey, number][]) {
+        totals[key] = UI_HEALTH_PEAKS.includes(key) ? Math.max(totals[key] ?? 0, value) : (totals[key] ?? 0) + value;
+      }
+      uiHealth.set(surface, totals);
+    },
     recordFeatureUsage(execution, counts): void {
       if (!telemetryEnabled) return;
       const bucket = featureCounts.get(execution) ?? {};
@@ -535,6 +558,7 @@ export async function createTelemetryService(
         optOuts += 1;
         queue.length = 0;
         featureCounts.clear();
+        uiHealth.clear();
       }
     },
     setPlanSource(source): void {

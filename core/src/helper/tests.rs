@@ -474,8 +474,11 @@ async fn push_places_only_its_named_item() {
     let data = archive(&stage, &["proj"]);
     std::fs::write(staged.join("00000"), &data[..50]).unwrap();
     std::fs::write(staged.join("00001"), &data[50..]).unwrap();
+    // Not a piece, so never read.
+    std::fs::write(staged.join("0"), archive(&stage, &["notes.txt"])).unwrap();
+    let sha = |data: &[u8]| super::sha256(data).into_bytes(); // A staged push's input.
     assert_eq!(
-        push(Vec::new(), "proj", "~/", Some(staged.display().to_string()))
+        push(sha(&data), "proj", "~/", Some(staged.display().to_string()))
             .await
             .0,
         0
@@ -486,6 +489,103 @@ async fn push_places_only_its_named_item() {
         ["new", "b", "keep"]
     );
     assert!(!staged.exists());
+    // Security fix: read-only commands from any sandbox may change a staged copy after its sandbox checked it, so the Mac
+    // reads the pieces itself and unpacks only what still matches. A piece rewritten, swapped for a link even to the same
+    // bytes, a FIFO, hard-linked, or missing, or a SHA-256 not in lowercase hex places nothing.
+    std::fs::create_dir_all(stage.join("big")).unwrap();
+    // Over a pipe's buffer, so the helper's feed waits for the unpack.
+    let mut payload = vec![0; 300_000];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").unwrap(),
+        &mut payload,
+    )
+    .unwrap();
+    std::fs::write(stage.join("big/a"), &payload).unwrap();
+    let data = archive(&stage, &["big"]);
+    std::fs::write(stage.join("big/a"), "b").unwrap();
+    let other = archive(&stage, &["big"]);
+    std::fs::write(root.join("same"), &data).unwrap();
+    for change in 0..6 {
+        std::fs::create_dir_all(&staged).unwrap();
+        let first = staged.join("00000");
+        std::fs::write(&first, &data).unwrap();
+        let mut input = sha(&data);
+        match change {
+            0 => std::fs::write(&first, &other).unwrap(),
+            1 => {
+                std::fs::remove_file(&first).unwrap();
+                std::os::unix::fs::symlink(root.join("same"), &first).unwrap();
+            }
+            2 => assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(staged.join("00001"))
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            3 => std::fs::hard_link(&first, staged.join(".link")).unwrap(),
+            4 => std::fs::rename(&first, staged.join("00001")).unwrap(),
+            _ => input.make_ascii_uppercase(),
+        }
+        assert_eq!(
+            push(input, "big", "~/", Some(staged.display().to_string())).await,
+            (126, String::new(), jobs::STAGED_CHANGED.to_owned())
+        );
+        std::fs::remove_dir_all(&staged).unwrap(); // As the sandbox's room-cli does after a refusal.
+    }
+    // The unpack gets the helper's own unnamed copy, which no later change to the staging reaches.
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("00000"), &data).unwrap();
+    let mut copied = jobs::staged_archive(
+        &staged.display().to_string(),
+        &super::hex(&sha(&data)),
+        &root,
+    )
+    .unwrap();
+    std::fs::write(staged.join("00000"), "changed").unwrap();
+    let mut read = Vec::new();
+    std::io::Read::read_to_end(&mut copied, &mut read).unwrap();
+    assert_eq!(read, data);
+    // An older room-cli sends no SHA-256: refused at Ask first before its popup, and still placed at Full.
+    let config = root.join("config.json");
+    std::fs::write(&config, json!({"macAccess": "ask"}).to_string()).unwrap();
+    std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let asleep = super::net::Core {
+        url: String::new(),
+        headers: Vec::new(),
+        sandbox: false,
+        thread: None,
+        key: (String::new(), String::new()),
+        config: Value::Null,
+        connection: Value::Null,
+    };
+    // A checked one gets past this check, here to the next one, which needs no popup.
+    let unwanted = "The Mac stopped taking commands from this sandbox";
+    for (input, refused) in [(Vec::new(), jobs::STAGED_UNCHECKED), (sha(&data), unwanted)] {
+        let mut job = json!({"id": "ask", "stdin": super::hex(&input),
+            "copy": {"name": "big", "to": "~/", "staged": staged}});
+        let refusal = jobs.refusal(&asleep, &mut job).await.unwrap_or_default();
+        assert!(refusal.starts_with(refused), "{refusal}");
+    }
+    std::fs::remove_file(&config).unwrap();
+    std::fs::write(staged.join("00000"), &data).unwrap();
+    assert_eq!(
+        push(Vec::new(), "big", "~/", Some(staged.display().to_string()))
+            .await
+            .1,
+        format!("{}/big", home.display())
+    );
+    assert_eq!(
+        (
+            std::fs::read(home.join("big/a")).unwrap() == payload,
+            staged.exists(),
+            std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".staged."))
+        ),
+        (true, false, false)
+    );
     // A name or place the Mac can't use is refused.
     for (name, to) in [("a/b", "~"), ("..", "~"), ("x", "~/missing/.."), ("x", "")] {
         assert_eq!(push(Vec::new(), name, to, None).await.0, 126);

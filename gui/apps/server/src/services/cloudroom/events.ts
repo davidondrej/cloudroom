@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
@@ -271,19 +271,21 @@ export function projectShown(db: DbConnection, threadId: string, records: readon
   });
 }
 
-export function projectRecord(db: DbConnection, threadId: string, record: SessionRecord, codexOutage = false): ThreadEvent["type"][] {
-  return projectRecords(db, threadId, [record], codexOutage);
+export function projectRecord(db: DbConnection, threadId: string, record: SessionRecord, codexOutage = false, liveStreamBuffer?: LiveStreamBuffer): ThreadEvent["type"][] {
+  return projectRecords(db, threadId, [record], codexOutage, liveStreamBuffer);
 }
 
 /**
  * Saves records in order, in one transaction. Streamed pieces of one item that follow each other become one
- * event row: a row per token is what made streaming write so much (#1248).
+ * event row: a row per token is what made streaming write so much (#1248). When `liveStreamBuffer` is
+ * provided, live streaming deltas stay in RAM and never hit SQLite `events` (ADR 20261208-123313).
  */
 export function projectRecords(
   db: DbConnection,
   threadId: string,
   records: readonly SessionRecord[],
   codexOutage = false,
+  liveStreamBuffer?: LiveStreamBuffer,
 ): ThreadEvent["type"][] {
   let cloudPlanLimit = false;
   let receiptPlanLimit = false;
@@ -667,13 +669,40 @@ export function projectRecords(
       }
     }
     const writes: AppendStoredThreadEventArgs[] = [];
+    const useLiveRam = Boolean(liveStreamBuffer && !showingEarlier.has(threadId));
     for (const event of projected) {
+      if (useLiveRam && liveStreamBuffer) {
+        const fields = deriveStoredEventItemFields(event);
+        if (isLiveStreamEventType(event.type)) {
+          liveStreamBuffer.push({
+            createdAt: record.timestamp_ms,
+            data: JSON.stringify(event),
+            itemId: fields.itemId,
+            itemKind: fields.itemKind,
+            parentToolCallId: fields.parentToolCallId,
+            providerThreadId: saved.nativeId,
+            scopeKind: event.scope.kind,
+            threadId,
+            turnId: event.scope.kind === "turn" ? event.scope.turnId : null,
+            type: event.type,
+          });
+          continue;
+        }
+        if (event.type === "item/completed" || event.type === "item/backgroundTask/completed") {
+          liveStreamBuffer.clearItem(threadId, fields.itemId);
+        } else if (event.type === "turn/completed") {
+          liveStreamBuffer.clearTurn(threadId, event.scope.kind === "turn" ? event.scope.turnId : null);
+        }
+      }
       const joined = held.piece && joinStreamDeltas(held.piece.data as ThreadEvent, event);
       if (held.piece && joined) { held.piece = { ...held.piece, data: joined } as AppendStoredThreadEventArgs; continue; }
       writes.push(...takeHeld());
       const args = { threadId, environmentId: null, providerThreadId: saved.nativeId, createdAt: record.timestamp_ms, type: event.type, scope: event.scope, data: event } as AppendStoredThreadEventArgs;
       if (isStreamDeltaEvent(event)) held.piece = args;
       else writes.push(args);
+    }
+    if (liveStreamBuffer && (record.kind === "rewind" || record.kind === "context_cleared")) {
+      liveStreamBuffer.clearThread(threadId);
     }
     appendThreadEventsInTransaction(tx, writes);
     if (record.kind === "rewind" || projected.some((event) => event.type === "turn/started")) codexTurn = null;

@@ -12,6 +12,7 @@ import type {
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
+import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import { captureUserMessageSentTelemetry, sendThreadMessage } from "./thread-send.js";
 
 interface AcceptThreadSendRequestArgs {
@@ -96,6 +97,7 @@ export async function acceptThreadSendRequest(
     return { ok: true, delivery: "sent" };
   }
 
+  await requireOfferedMessageModel(deps, args.thread, args.payload);
   // The last attempt's request: a rolled-back one never reaches a turn.
   let requestId: string | undefined;
   const outcome = await attemptDispatch(deps, {

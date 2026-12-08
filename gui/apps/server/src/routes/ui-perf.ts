@@ -4,6 +4,7 @@ import { browserRequestProblem } from "../browser-request-guard.js";
 import { resolveRequestAppSurface } from "../request-context.js";
 import type { AppDeps } from "../types.js";
 import { reportAppReady } from "../services/cloudroom/setup-telemetry.js";
+import type { UiHealthSample } from "../services/system/telemetry.js";
 
 const boundedInt = (max: number) => z.number().int().nonnegative().max(max);
 
@@ -52,6 +53,30 @@ const uiPerfBatchSchema = z
   })
   .strict();
 
+/** What one report adds to the hourly `ui_health` usage event: numbers only, never thread IDs or `detail`. */
+function uiHealthSample(entry: z.infer<typeof uiPerfBatchSchema>["entries"][number]): UiHealthSample | null {
+  switch (entry.metric) {
+    case "ui_health":
+      return {
+        minutes: 1,
+        freezes: entry.freezeCount ?? 0,
+        freeze_ms: entry.ms,
+        max_freeze_ms: entry.maxFreezeMs ?? 0,
+        jank_ms: entry.jankMs ?? 0,
+        heap_mb: entry.heapMb ?? 0,
+        dom_nodes: entry.domNodes ?? 0,
+      };
+    case "ui_freeze":
+      return entry.ms >= 1_000 ? { freezes_1s: 1 } : null;
+    case "app_ready":
+      return { page_loads: 1 };
+    case "thread_open":
+      return { thread_opens: 1, thread_open_ms: entry.ms, thread_open_max_ms: entry.ms };
+    default:
+      return null;
+  }
+}
+
 export function registerUiPerfRoutes(app: Hono, deps: AppDeps): void {
   app.post("/api/v1/perf", async (context) => {
     const problem = browserRequestProblem(context, deps, {
@@ -68,6 +93,8 @@ export function registerUiPerfRoutes(app: Hono, deps: AppDeps): void {
     for (const entry of batch.data.entries) {
       deps.logger.info({ ...entry, surface }, "UI perf");
       if (entry.metric === "app_ready") reportAppReady();
+      const sample = uiHealthSample(entry);
+      if (sample) deps.telemetry.recordUiHealth(sample);
     }
     return context.body(null, 204);
   });

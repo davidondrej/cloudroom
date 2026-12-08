@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
+import { extractInspectedThreadIds } from "./pick.js";
 import { titleOf } from "./prompt.js";
 
 export const logKindSchema = z.enum(["unblocked", "retried", "needs_you", "finished", "proposed", "approved", "corrected"]);
@@ -24,9 +25,20 @@ export const logEntrySchema = z.object({
 });
 export type LogEntry = z.infer<typeof logEntrySchema>;
 
+export interface SyncLogsResult {
+  added: number;
+  /** Thread ID -> event timestamp for threads actually acted on, judged, or exhausted on a no-action ping turn. */
+  checked: Record<string, number>;
+  /** True when the newest completed turn in this batch was an autonomous `[Director ping]` that took no action. */
+  lastPingNoAction: boolean;
+  lastPingAt: number;
+}
+
+export const EMPTY_SYNC_LOGS: SyncLogsResult = { added: 0, checked: {}, lastPingNoAction: false, lastPingAt: 0 };
+
 export interface LogStore {
   db: ReturnType<RoomPluginApi["storage"]["database"]>;
-  inflight: Map<string, Promise<number>>;
+  inflight: Map<string, Promise<SyncLogsResult>>;
 }
 
 /** Append-only SQLite migrations in the plugin's own data.db. Never reorder or edit shipped statements. */
@@ -352,9 +364,9 @@ type Pending = {
   hadApprove: boolean;
 };
 type Draft = Omit<LogEntry, "id" | "threadTitle" | "project"> & { dedupeKey: string; sourceSeq: number };
-type ModeChange = { seq: number; mode: LogMode };
+type TurnRequestInfo = { seq: number; mode: LogMode | null; isPing: boolean };
 
-function promptMode(data: Record<string, unknown>): LogMode | null {
+function promptInfo(data: Record<string, unknown>): { mode: LogMode | null; isPing: boolean } {
   const input = Array.isArray(data.input) ? data.input : [];
   let text = "";
   for (const part of input) {
@@ -362,10 +374,11 @@ function promptMode(data: Record<string, unknown>): LogMode | null {
       text += `${(part as { text: string }).text}\n`;
     }
   }
-  if (!text) return null;
-  if (/\b(?:Learning mode,\s*turn\s+\d+\s+of\s+\d+|Mode:\s*learning\b)/i.test(text)) return "dry_run";
-  if (/\b(?:Autonomous mode is on:|Mode:\s*autonomous\b)/i.test(text)) return "autonomous";
-  return null;
+  if (!text) return { mode: null, isPing: false };
+  const isPing = text.includes("[Director ping]");
+  if (/\b(?:Learning mode,\s*turn\s+\d+\s+of\s+\d+|Mode:\s*learning\b)/i.test(text)) return { mode: "dry_run", isPing };
+  if (/\b(?:Autonomous mode is on:|Mode:\s*autonomous\b)/i.test(text)) return { mode: "autonomous", isPing };
+  return { mode: null, isPing };
 }
 
 function commandTextFromItem(item: Record<string, unknown>): string | null {
@@ -400,22 +413,24 @@ export function extractDirectorLogDrafts(
   itemEvents: readonly RawEventRow[],
   requestEvents: readonly RawEventRow[],
   options: { isActive: boolean; savedSeq?: number; savedMode?: LogMode | null; defaultMode?: LogMode },
-): { drafts: Draft[]; safeSeq: number; lastMode: LogMode | null } {
-  const modeChanges: ModeChange[] = [];
+): { drafts: Draft[]; safeSeq: number; lastMode: LogMode | null; checked: Record<string, number>; lastPingNoAction: boolean; lastPingAt: number } {
+  const reqInfos: TurnRequestInfo[] = [];
   for (const req of requestEvents) {
-    const m = promptMode((req.data ?? {}) as Record<string, unknown>);
-    if (m) modeChanges.push({ seq: req.seq, mode: m });
+    reqInfos.push({ seq: req.seq, ...promptInfo((req.data ?? {}) as Record<string, unknown>) });
   }
-  modeChanges.sort((a, b) => a.seq - b.seq);
+  reqInfos.sort((a, b) => a.seq - b.seq);
 
-  let modeIdx = 0;
+  let reqIdx = 0;
   let activeMode: LogMode =
-    options.savedMode ?? (modeChanges[0]?.mode === "dry_run" ? "dry_run" : options.defaultMode ?? "autonomous");
+    options.savedMode ?? (reqInfos.find((r) => r.mode)?.mode === "dry_run" ? "dry_run" : options.defaultMode ?? "autonomous");
+  let activeTurnIsPing = false;
 
   const advanceModeTo = (seq: number) => {
-    while (modeIdx < modeChanges.length && modeChanges[modeIdx]!.seq <= seq) {
-      activeMode = modeChanges[modeIdx]!.mode;
-      modeIdx += 1;
+    while (reqIdx < reqInfos.length && reqInfos[reqIdx]!.seq <= seq) {
+      const info = reqInfos[reqIdx]!;
+      if (info.mode) activeMode = info.mode;
+      activeTurnIsPing = info.isPing;
+      reqIdx += 1;
     }
   };
 
@@ -425,15 +440,22 @@ export function extractDirectorLogDrafts(
   let lastCmdThreadId: string | null = null;
 
   const pending = new Map<string, Pending>();
+  const inspected = new Map<string, number>();
   const replies: { text: string; at: number; seq: number }[] = [];
   let turnStartSeq = 0;
   let lastTurnId: string | null = null;
   let afterSeq = options.savedSeq ?? 0;
   let safeSeq = afterSeq;
   const drafts: Draft[] = [];
+  const checked: Record<string, number> = {};
+  let lastPingNoAction = false;
+  let lastPingAt = 0;
+  const markChecked = (id: string, at: number) => {
+    if (id && id !== directorThreadId && at > (checked[id] ?? 0)) checked[id] = at;
+  };
 
   const flushTurn = (watermark: number) => {
-    if (pending.size === 0 && replies.length === 0) {
+    if (pending.size === 0 && replies.length === 0 && inspected.size === 0) {
       safeSeq = Math.max(safeSeq, watermark);
       return;
     }
@@ -458,6 +480,7 @@ export function extractDirectorLogDrafts(
 
     const usedCmds = new Set<string>();
     const lastReply = replies.at(-1) ?? null;
+    let actedCount = 0;
 
     for (const sec of parsedSections) {
       const cmd = pending.get(sec.threadId);
@@ -479,6 +502,14 @@ export function extractDirectorLogDrafts(
         lastProposedThreadId = sec.threadId;
         lastProposedWhy.set(sec.threadId, why);
       }
+      if (turnMode === "autonomous") {
+        if (cmd && (cmd.kind === "unblocked" || cmd.kind === "retried")) {
+          actedCount += 1;
+          markChecked(sec.threadId, cmd.at || sec.at);
+        } else if (kind === "needs_you" || kind === "finished") {
+          markChecked(sec.threadId, inspected.get(sec.threadId) ?? sec.at);
+        }
+      }
       drafts.push({
         dedupeKey: `${directorThreadId}:${sec.seq}:${sec.threadId}`,
         at: sec.at,
@@ -498,6 +529,10 @@ export function extractDirectorLogDrafts(
       const seq = cmd.seq;
       const at = cmd.at || lastReply?.at || Date.now();
       const carriedWhy = cmd.kind === "approved" ? lastProposedWhy.get(threadId) : undefined;
+      if (turnMode === "autonomous" && (cmd.kind === "unblocked" || cmd.kind === "retried")) {
+        actedCount += 1;
+        markChecked(threadId, at);
+      }
       drafts.push({
         dedupeKey: `${directorThreadId}:${seq}:${threadId}`,
         at,
@@ -512,7 +547,20 @@ export function extractDirectorLogDrafts(
       });
     }
 
+    // Only on an autonomous ping turn that took zero actions do inspected threads count as exhausted.
+    if (turnMode === "autonomous" && activeTurnIsPing && lastReply !== null) {
+      if (actedCount === 0) {
+        for (const [id, at] of inspected) markChecked(id, at);
+        lastPingNoAction = true;
+        lastPingAt = lastReply.at;
+      } else {
+        lastPingNoAction = false;
+        lastPingAt = lastReply.at;
+      }
+    }
+
     pending.clear();
+    inspected.clear();
     replies.length = 0;
     lastCmdThreadId = null;
     turnStartSeq = 0;
@@ -547,6 +595,10 @@ export function extractDirectorLogDrafts(
       const cmdText = commandTextFromItem(item) ?? started ?? null;
       if (!cmdText) continue;
 
+      for (const id of extractInspectedThreadIds(cmdText, directorThreadId)) {
+        if ((inspected.get(id) ?? 0) < row.createdAt) inspected.set(id, row.createdAt);
+      }
+
       for (const act of parseDirectorCommands(cmdText)) {
         const resolvedId: string | null =
           act.threadId ?? lastCmdThreadId ?? (pending.size === 1 ? [...pending.keys()][0]! : lastProposedThreadId);
@@ -578,7 +630,7 @@ export function extractDirectorLogDrafts(
   }
 
   if (!options.isActive) flushTurn(afterSeq);
-  return { drafts, safeSeq, lastMode: activeMode };
+  return { drafts, safeSeq, lastMode: activeMode, checked, lastPingNoAction, lastPingAt };
 }
 
 /** Incrementally ingest commands + replies from one Director thread into SQLite. */
@@ -587,11 +639,11 @@ export async function syncDirectorThreadLogs(
   store: LogStore,
   directorThreadId: string,
   options: { active?: boolean; defaultMode?: LogMode } = {},
-): Promise<number> {
+): Promise<SyncLogsResult> {
   const existing = store.inflight.get(directorThreadId);
   if (existing) return existing;
 
-  const job = (async () => {
+  const job = (async (): Promise<SyncLogsResult> => {
     const cursorRow = store.db
       .prepare("SELECT last_seq, last_mode FROM director_log_cursors WHERE director_thread_id = ?")
       .get(directorThreadId) as { last_seq: number; last_mode: string | null } | undefined;
@@ -601,7 +653,7 @@ export async function syncDirectorThreadLogs(
     let isActive = options.active;
     if (isActive === undefined) {
       const t = await room.sdk.threads.get({ threadId: directorThreadId }).catch(() => null);
-      if (!t) return 0;
+      if (!t) return EMPTY_SYNC_LOGS;
       isActive = t.status === "active" || t.status === "pending";
     }
 
@@ -627,7 +679,7 @@ export async function syncDirectorThreadLogs(
       if (events.length < 100) break;
     }
 
-    if (itemEvents.length === 0) return 0;
+    if (itemEvents.length === 0) return EMPTY_SYNC_LOGS;
 
     const requestEvents: RawEventRow[] = [];
     let reqAfter = savedSeq;
@@ -650,13 +702,13 @@ export async function syncDirectorThreadLogs(
       if (reqs.length < 100) break;
     }
 
-    const { drafts, safeSeq, lastMode } = extractDirectorLogDrafts(directorThreadId, itemEvents, requestEvents, {
+    const { drafts, safeSeq, lastMode, checked, lastPingNoAction, lastPingAt } = extractDirectorLogDrafts(directorThreadId, itemEvents, requestEvents, {
       isActive,
       savedSeq,
       savedMode,
       defaultMode: options.defaultMode,
     });
-    if (drafts.length === 0 && safeSeq === savedSeq) return 0;
+    if (drafts.length === 0 && safeSeq === savedSeq) return EMPTY_SYNC_LOGS;
 
     const meta = new Map<string, { title: string; project: string }>();
     if (drafts.length > 0) {
@@ -711,7 +763,7 @@ export async function syncDirectorThreadLogs(
       }
       if (safeSeq > savedSeq) cursor.run(directorThreadId, safeSeq, lastMode, Date.now());
     })();
-    return drafts.length;
+    return { added: drafts.length, checked, lastPingNoAction, lastPingAt };
   })().finally(() => {
     store.inflight.delete(directorThreadId);
   });
@@ -735,7 +787,7 @@ export async function syncAllDirectorLogs(
   for (const t of [...open, ...archived]) ids.set(t.id, t.status === "active" || t.status === "pending");
   for (const id of known) if (id && !ids.has(id)) ids.set(id, false);
   let added = 0;
-  for (const [id, active] of ids) added += await syncDirectorThreadLogs(room, store, id, { active, defaultMode }).catch(() => 0);
+  for (const [id, active] of ids) added += (await syncDirectorThreadLogs(room, store, id, { active, defaultMode }).catch(() => EMPTY_SYNC_LOGS)).added;
   return added;
 }
 

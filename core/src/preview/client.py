@@ -22,6 +22,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -1455,7 +1456,8 @@ def copy_command(copy, token=None, tmp=True):
                f'if [ $c = 0 ] && ! {COPY_TAR} -tzf "$x/a.tgz" | awk {shlex.quote(WINDOWS_ARCHIVE_NAMES)}; then '
                'echo "The copy holds names Windows cannot store, or names that differ only in case, so nothing was copied" >&2; c=1; fi; '
                f'[ $c != 0 ] || {{ {COPY_TAR} -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
-               (f'cat {staged}/* | ' if staged else '') + f'{COPY_TAR} -xzf - -C "$x/i"; c=$?; ') +
+               # A staged copy comes on stdin too: the helper reads and checks its pieces itself (staged_archive).
+               f'{COPY_TAR} -xzf - -C "$x/i"; c=$?; ') +
             # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says
             # which check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
             'if [ $c = 0 ]; then if ! { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; }; then '
@@ -1508,6 +1510,55 @@ def as_copy(job):
     if token:  # What a stopped push leaves, for execute to remove: its unpack folder and staged pieces.
         job['leftovers'] = [posix(os.path.dirname(place)) + '/.cloudroom.' + token, *([job['copy']['staged']] if job['copy'].get('staged') else [])]
     return None
+
+
+STAGED_CHANGED = 'The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.'
+STAGED_UNCHECKED = ("This sandbox's room-cli is too old to send the SHA-256 that Ask first needs for a copy over 16 MiB, so "
+                    'nothing was copied. Push 16 MiB or less at a time, or try again after this sandbox next wakes, which updates it.')
+STAGED_MAX = 2048 * 1024 * 1024  # Core's biggest copy (transfer.rs MAX), in at most 256 pieces.
+
+
+def staged_archive(staged, sent, folder):
+    """A staged push's archive, which the helper reads itself, never its unpack: read-only commands from any sandbox may
+    write in /tmp/cloudroom.*, even after the pushing sandbox checked its pieces there. Pieces 00000, 00001, ... are read
+    in order, at most 2,048 of them and 2 GiB in all, each a regular file with no other link and never through a symlink,
+    into an unnamed file in `folder`, Cloudroom's folder, which read-only commands can neither read nor write. Their
+    SHA-256 must be `sent`, the job's input in hex, which room-cli sends for a staged push. An older room-cli sends none:
+    its push runs unchecked only at Full, where any sandbox may change the Mac anyway (refusal). Same as jobs.rs's
+    staged_archive. Raises PermissionError."""
+    try:
+        sent = bytes.fromhex(sent or '')
+        path = os.path.join(folder, f'.staged.{uuid.uuid4().hex}')
+        archive = open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), 'w+b')
+    except (OSError, ValueError):
+        raise PermissionError(STAGED_CHANGED) from None
+    try:
+        os.unlink(path)
+        digest, size = hashlib.sha256(), 0
+        for index in range(2048):
+            try:
+                fd = os.open(f'{staged}/{index:05}', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                if index:
+                    break
+                raise
+            with open(fd, 'rb') as piece:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError
+                while chunk := piece.read(min(1024 * 1024, STAGED_MAX + 1 - size)):
+                    size += len(chunk)
+                    digest.update(chunk)
+                    archive.write(chunk)
+            if size > STAGED_MAX:
+                raise OSError
+        if sent and digest.hexdigest().encode() != sent:
+            raise OSError
+        archive.seek(0)
+        return archive
+    except OSError:
+        archive.close()
+        raise PermissionError(STAGED_CHANGED) from None
 
 
 def sandbox_scope(answer):
@@ -1691,6 +1742,8 @@ class MacJobs:
             return 'Mac access is Read-only, so this command cannot change the Mac. The user can switch it to Ask first or Full in the Cloudroom sidebar.'
         if level != 'ask':
             return 'The user did not approve this command on their Mac. Do not retry it unless they ask you to.'
+        if (job.get('copy') or {}).get('staged') and not job.get('stdin'):
+            return STAGED_UNCHECKED  # Its pieces may have changed since its sandbox checked them (staged_archive).
         # Ask first shows, and then runs in, the same real folder: never the agent's text, whose `..` or links could point
         # elsewhere, such as a temp folder it filled.
         try:
@@ -1929,7 +1982,7 @@ class MacJobs:
             b = 'builtin' if login.endswith('/zsh') else 'command'
             command = (f'{b} cd -- {shlex.quote(approved)} && {b} test "$({b} pwd -P)" = {shlex.quote(approved)} '
                        f'|| {{ {b} echo {shlex.quote(changed)} >&2; {b} exit 126; }}; {command}')
-        shell, temp, command_file = [login, '-lc', path + command], None, None
+        shell, temp, command_file, archive = [login, '-lc', path + command], None, None, None
         try:
             if refused:
                 raise PermissionError(refused)
@@ -1937,6 +1990,10 @@ class MacJobs:
             # The folder the user approved must still be the same folder, at the same real path.
             if approved and real_folder(str(folder)) != (approved, job['approved_folder']):
                 raise PermissionError(changed)
+            # A staged push unpacks from stdin the pieces the helper read and checked itself, as late as it can. Windows, with
+            # only Off and Full, keeps reading them in its unpack.
+            if not WINDOWS and isinstance(job.get('copy'), dict) and job['copy'].get('staged'):
+                archive = staged_archive(job['copy']['staged'], job.get('stdin'), data)
             env = None
             if WINDOWS:
                 # The command travels in the environment, so Windows' command line rules and MSYS globbing never touch it.
@@ -1984,8 +2041,11 @@ class MacJobs:
                     if len(output[name]) <= MAC_LIMIT:
                         output[name] += chunk
             def feed():
-                with contextlib.suppress(OSError):
-                    process.stdin.write(bytes.fromhex(job.get('stdin') or ''))
+                with contextlib.suppress(OSError, ValueError):
+                    if archive:  # Through a pipe too, so the command never gets the file.
+                        shutil.copyfileobj(archive, process.stdin, 1024 * 1024)
+                    else:
+                        process.stdin.write(bytes.fromhex(job.get('stdin') or ''))
                     process.stdin.close()
             readers = [threading.Thread(target=read, args=(name,), daemon=True) for name in output]
             for thread in [*readers, threading.Thread(target=feed, daemon=True)]:
@@ -2024,6 +2084,8 @@ class MacJobs:
         finally:
             if temp:
                 shutil.rmtree(temp, ignore_errors=True)  # Never follows links the command left there.
+            if archive:
+                archive.close()
         if command_file:
             with contextlib.suppress(OSError):
                 command_file.unlink()

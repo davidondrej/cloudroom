@@ -160,11 +160,16 @@ describe("createPluginDevLoop", () => {
 });
 
 describe("isIgnoredPluginDevPath", () => {
-  it("ignores dist/, node_modules/, and .git/ (including nested), keeps sources", () => {
+  it("ignores dist/, node_modules/, and hidden dot-segments while keeping '.' and sources", () => {
     expect(isIgnoredPluginDevPath("dist/app.js")).toBe(true);
     expect(isIgnoredPluginDevPath("node_modules/react/index.js")).toBe(true);
     expect(isIgnoredPluginDevPath(".git/HEAD")).toBe(true);
+    expect(isIgnoredPluginDevPath(".bundled-runtime/package.json")).toBe(true);
+    expect(isIgnoredPluginDevPath(".turbo/turbo-prepare.log")).toBe(true);
+    expect(isIgnoredPluginDevPath("src/.DS_Store")).toBe(true);
     expect(isIgnoredPluginDevPath("packages/web/node_modules/x.js")).toBe(true);
+    expect(isIgnoredPluginDevPath(".")).toBe(false);
+    expect(isIgnoredPluginDevPath("./app.tsx")).toBe(false);
     expect(isIgnoredPluginDevPath("app.tsx")).toBe(false);
     expect(isIgnoredPluginDevPath("src/server.ts")).toBe(false);
     expect(isIgnoredPluginDevPath("distros/notes.md")).toBe(false);

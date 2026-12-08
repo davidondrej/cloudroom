@@ -271,6 +271,11 @@ async function compilePluginCss(
       { base: rootDir, pattern: "**/*", negated: false },
       { base: join(rootDir, "dist"), pattern: "**/*", negated: true },
       { base: join(rootDir, "node_modules"), pattern: "**/*", negated: true },
+      {
+        base: join(rootDir, ".bundled-runtime"),
+        pattern: "**/*",
+        negated: true,
+      },
     ],
   });
   const tokens = new Set(ownScanner.scan());

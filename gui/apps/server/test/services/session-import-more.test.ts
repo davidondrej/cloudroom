@@ -502,6 +502,8 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       "sdk": [{ type: "user", entrypoint: "sdk-ts", cwd: root, message: { content: "From a script" } }, reply],
       "side": [{ type: "user", isSidechain: true, cwd: root, message: { content: "Subtask" } }, reply],
       "agent-old": [{ type: "user", cwd: root, message: { content: "Old subagent" } }, reply],
+      // Claude's own session-list summary run, with no metadata to tell it apart (#3844).
+      "summary": [{ type: "user", entrypoint: "claude-desktop", cwd: root, message: { content: "Context: This summary will be shown in a list to help users and Claude choose which chat to open.\n\nSummarize the chat." } }, reply],
       // A Cloudroom thread that only ran /review is already in Cloudroom, not skipped, even kept under two folders.
       "own-review": [{ type: "user", cwd: root, message: { content: "<command-name>/review</command-name>" } }, reply],
       "alias": [{ type: "user", cwd: root, message: { content: "Typed once" } }, reply],
@@ -519,8 +521,8 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       expect((await listNativeSessions(harness.deps, undefined, left)).map(({ id, title }) => [id, title])).toEqual([["alias", "Typed once"]]);
       expect(left.skipped).toEqual([{ harness: "claude-code", id: "slash-only", title: "2. COO", reason: "No message typed by a person, only slash commands, images, or messages from other agents or apps.", updatedAt: Date.parse(reply.timestamp) }]);
       expect(left.leftOut.map(({ harness: app, reason, count }) => [app, reason, count]).sort()).toEqual([
-        ["claude-code", "already in Cloudroom", 1], ["claude-code", "from subagents", 2], ["claude-code", "run by a script or another app, Cloudroom included", 1], ["claude-code", "with no messages", 1],
-        ["codex", "run by a script or another app, Cloudroom included", 1], ["codex", "with no messages", 1],
+        ["claude-code", "already in Cloudroom", 1], ["claude-code", "from subagents", 2], ["claude-code", "run by a script or another app, Cloudroom included", 1], ["claude-code", "that summarize other chats", 1],
+        ["claude-code", "with no messages", 1], ["codex", "run by a script or another app, Cloudroom included", 1], ["codex", "with no messages", 1],
       ]);
     });
   });

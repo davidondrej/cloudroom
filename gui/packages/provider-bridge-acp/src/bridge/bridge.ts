@@ -186,6 +186,8 @@ interface AcpPendingTurnInput {
 interface AcpThreadSession {
   bbThreadId: string;
   turnOutput: boolean;
+  /** A steer's cancel waits for this prompt's first output (`steerCancelWaitsForOutput`). */
+  steerCancelWaiting: boolean;
   /** The agent replied in this provider session, replayed a reply while it was restored, or it forks an earlier chat (#3107). */
   replied: boolean;
   // The turn's first reply, held while it may still be the dialect's limit notice (`limitNotices`). `decided` once
@@ -1687,6 +1689,10 @@ async function selectAcpNativeServiceTier(args: {
   });
 }
 
+function startsWithCommand(input: PromptInput[]): boolean {
+  return input[0]?.type === "text" && input[0].text.startsWith("/");
+}
+
 function buildPromptContentBlocks(
   session: AcpThreadSession,
   input: PromptInput[],
@@ -1702,9 +1708,8 @@ function buildPromptContentBlocks(
       }
     : null;
   // An agent runs a slash command (agy's `/swarm`) only when the prompt starts with it, so the rules go after it.
-  const startsWithCommand =
-    input[0]?.type === "text" && input[0].text.startsWith("/");
-  if (instructionBlock && !startsWithCommand) blocks.push(instructionBlock);
+  const command = startsWithCommand(input);
+  if (instructionBlock && !command) blocks.push(instructionBlock);
 
   for (const item of input) {
     switch (item.type) {
@@ -1747,7 +1752,7 @@ function buildPromptContentBlocks(
     }
   }
 
-  if (instructionBlock && startsWithCommand) blocks.push(instructionBlock);
+  if (instructionBlock && command) blocks.push(instructionBlock);
   return blocks;
 }
 
@@ -1902,6 +1907,7 @@ function handlePermissionRequest(
       toolCall?.rawOutput === undefined
         ? session.dialect.streamedArgsTitle
         : undefined,
+    commandTitleInCodeTicks: session.dialect.commandTitleInCodeTicks,
   });
   void sendRuntimeRequest(BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest, {
     providerThreadId: session.providerThreadId,
@@ -2227,6 +2233,7 @@ async function startAgentSession(
   session = {
     bbThreadId: roomThreadId,
     turnOutput: false,
+    steerCancelWaiting: false,
     // A fork's replayed history arrives before its session ID, so it never marks a reply itself.
     replied: request.kind === "fork",
     limitReply: null,
@@ -2868,6 +2875,14 @@ function requestSteerCancel(session: AcpThreadSession): void {
   ) {
     return;
   }
+  // A prompt's first output shows its turn started (#3843).
+  if (
+    session.dialect.steerCancelWaitsForOutput === true &&
+    !session.turnOutput
+  ) {
+    session.steerCancelWaiting = true;
+    return;
+  }
   session.cancelRequested = true;
   cancelPendingPermissions(session);
   session.connection.notify("session/cancel", {
@@ -2955,22 +2970,24 @@ function runTurn(
   runPrompts(session, firstInput);
 }
 
-/** Sends the input, then each steer queued behind it, and ends the turn. */
+/** Sends the input, then the steers queued behind it, all in one prompt, and ends the turn. */
 function runPrompts(
   session: AcpThreadSession,
   firstInput: AcpPendingTurnInput,
 ): void {
   session.turnSettled = (async () => {
-    let pending = firstInput;
+    let pending = [firstInput];
     for (;;) {
       if (session.stopping) {
-        dropTurnInput(pending, "ACP session is stopping");
+        for (const input of pending)
+          dropTurnInput(input, "ACP session is stopping");
         finishTurn(session, "cancelled");
         return;
       }
 
       let stopReason: z.infer<typeof acpStopReasonSchema>;
       session.cancelRequested = false;
+      session.steerCancelWaiting = false;
       session.promptErrorEmitted = false;
       // Only this prompt's output counts: a follow-up sent after a steer's
       // cancel must not borrow the earlier reply's (#1721).
@@ -2979,7 +2996,10 @@ function runPrompts(
       session.limitReply = null as AcpThreadSession["limitReply"];
       try {
         session.promptRequestPending = true;
-        const prompt = buildPromptContentBlocks(session, pending.input);
+        const prompt = buildPromptContentBlocks(
+          session,
+          pending.flatMap((input) => input.input),
+        );
         session.contextEstimate?.addPrompt(prompt);
         const promptResult = session.connection.request({
           method: "session/prompt",
@@ -2989,10 +3009,7 @@ function runPrompts(
         if (session.connection.exited) {
           await promptResult;
         }
-        acceptTurnInput(session, pending);
-        if (session.queuedInputs.length > 0) {
-          requestSteerCancel(session);
-        }
+        for (const input of pending) acceptTurnInput(session, input);
         const result = await promptResult;
         session.wake.promptEnded();
         const lateText = session.dialect.lateTextMs;
@@ -3016,7 +3033,8 @@ function runPrompts(
           session.wake.promptEnded();
         }
         session.promptRequestPending = false;
-        dropTurnInput(pending, "ACP turn failed before the prompt was sent");
+        for (const input of pending)
+          dropTurnInput(input, "ACP turn failed before the prompt was sent");
         dropQueuedTurnInputs(
           session,
           "ACP turn failed before the steer was sent",
@@ -3099,12 +3117,19 @@ function runPrompts(
         releaseHeld(session, held.updates);
       }
 
-      if (!session.stopping) {
-        const next = session.queuedInputs.shift();
-        if (next) {
-          pending = next;
-          continue;
-        }
+      // Steers queued meanwhile go as one prompt: cancelling a prompt right after sending it could lose it (#3843).
+      // An agent runs a slash command only from a prompt's start and drops the rest, so a command goes alone, and
+      // the steers queued behind it follow once it ends.
+      if (!session.stopping && session.queuedInputs.length > 0) {
+        const queued = session.queuedInputs;
+        const command = queued.findIndex((input) =>
+          startsWithCommand(input.input),
+        );
+        pending = queued.splice(
+          0,
+          command === 0 ? 1 : command < 0 ? queued.length : command,
+        );
+        continue;
       }
 
       const emptyTurnError = session.dialect.emptyTurnError;
@@ -3289,6 +3314,11 @@ function handleAgentNotification(
   if (TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)) {
     session.turnOutput = true;
     session.replied = true;
+    // A steer that waited for the turn to start interrupts it now.
+    if (session.steerCancelWaiting) {
+      session.steerCancelWaiting = false;
+      requestSteerCancel(session);
+    }
   }
   // The turn's first reply is held while it may be the limit notice, so the limit shows once, as the turn's error.
   if (

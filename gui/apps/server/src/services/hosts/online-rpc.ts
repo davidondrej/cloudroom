@@ -489,11 +489,14 @@ export function silentDaemonSession(
 ) {
   const sessionId = deps.hub.getDaemonSessionIdForHost(hostId);
   const session = sessionId && getSessionById(deps.db, { sessionId });
-  return session &&
-    session.status === "active" &&
-    session.leaseExpiresAt <= Date.now()
-    ? session
-    : null;
+  if (!session || session.status !== "active") {
+    return null;
+  }
+  const leaseExpiresAt = deps.hub.getEffectiveDaemonLeaseExpiresAt(
+    session.id,
+    session.leaseExpiresAt,
+  );
+  return leaseExpiresAt <= Date.now() ? { ...session, leaseExpiresAt } : null;
 }
 
 /** Whether the host's daemon sent anything since `since`: every message renews its lease (#3493). */
@@ -507,7 +510,12 @@ export function daemonSpokeSince(
   return (
     !!session &&
     session.status === "active" &&
-    session.leaseExpiresAt - session.leaseTimeoutMs >= since
+    deps.hub.getEffectiveDaemonLeaseExpiresAt(
+      session.id,
+      session.leaseExpiresAt,
+    ) -
+      session.leaseTimeoutMs >=
+      since
   );
 }
 

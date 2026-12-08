@@ -3,18 +3,24 @@ import { runLowDiskWorktreeCleanup } from "../environments/low-disk-cleanup.js";
 import { and, eq, isNull, isNotNull, inArray } from "drizzle-orm";
 import { sweepMachineLifecycles } from "../machines/provider-orchestration.js";
 import {
+  ARCHIVED_CLOUDROOM_COMMAND_RETENTION_MS,
+  ARCHIVED_CLOUD_EVENT_EVICT_DELAY_MS,
   CLOSED_SESSION_ROW_RETENTION_MS,
   compactDatabase,
   DATABASE_COMPACTION_MIN_RECLAIMABLE_BYTES,
   DATABASE_COMPACTION_MIN_RECLAIMABLE_RATIO,
   DATABASE_INCREMENTAL_VACUUM_MAX_PAGES,
   DATABASE_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+  DEFAULT_ARCHIVED_CLOUDROOM_COMMAND_PRUNE_BATCH_SIZE,
+  DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_ROW_BATCH_SIZE,
+  DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_THREAD_LIMIT,
   DEFAULT_CLOSED_SESSION_PRUNE_BATCH_SIZE,
   DEFAULT_DESTROYED_ENVIRONMENT_EVENT_DETACH_BATCH_SIZE,
   DEFAULT_DESTROYED_ENVIRONMENT_PRUNE_BATCH_SIZE,
   DESTROYED_ENVIRONMENT_TTL_MS,
   deleteExpiredRetainedEventOutputs,
   dropDeferredLegacyTables,
+  evictArchivedCloudThreadEvents,
   getDatabaseAutoVacuumMode,
   getDatabaseCompactionStats,
   getDatabaseFreelistStats,
@@ -23,8 +29,11 @@ import {
   isDatabaseMaintenanceIdle,
   listDeferredLegacyTables,
   migrateNextCompletedEventItemOutput,
+  migrateNextCompletedEventObjectOutput,
   migrateNextLegacyImageGenerationOutput,
+  optimizeDatabase,
   environments,
+  pruneArchivedCloudroomCommands,
   pruneClosedSessions,
   pruneDestroyedEnvironments,
   RETAINED_EVENT_OUTPUT_TARGETS,
@@ -34,6 +43,9 @@ import {
   threads,
   DEFAULT_COMPLETED_EVENT_OUTPUT_MIGRATION_SCAN_LIMIT,
   DEFAULT_LEGACY_IMAGE_GENERATION_MIGRATION_SCAN_LIMIT,
+  DEFAULT_LOCAL_HISTORY_DRAIN_ROW_BATCH_SIZE,
+  LOCAL_HISTORY_MIGRATION_IDLE_DELAY_MS,
+  migrateNextLocalThreadHistory,
 } from "@cloudroom/db";
 import type {
   AppDeps,
@@ -72,6 +84,8 @@ type PeriodicSweepDeps = LoggedPendingInteractionWorkSessionDeps & {
 };
 
 const DATABASE_MAINTENANCE_CHECK_INTERVAL_MS = 60 * 60_000;
+const ARCHIVED_CLOUD_STORAGE_SWEEP_INTERVAL_MS = 5 * 60_000;
+const LOCAL_HISTORY_MIGRATION_SWEEP_INTERVAL_MS = 30_000;
 const COMPLETED_EVENT_OUTPUT_MIGRATION_MAX_ADVANCES_PER_SWEEP = 64;
 const RETAINED_EVENT_OUTPUT_EXPIRY_MAX_ADVANCES_PER_SWEEP = 256;
 const RETAINED_EVENT_OUTPUT_EXPIRY_BATCH_SIZE = 1;
@@ -194,26 +208,26 @@ export function runDatabaseMaintenanceSweep(
   if (autoVacuumMode === "incremental") {
     const freelistStats = getDatabaseFreelistStats(deps.db);
     if (
-      !shouldRunIncrementalVacuum({
+      shouldRunIncrementalVacuum({
         minFreelistPages: DATABASE_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
         stats: freelistStats,
       })
     ) {
+      try {
+        const result = runIncrementalVacuum(deps.db, {
+          maxPages: DATABASE_INCREMENTAL_VACUUM_MAX_PAGES,
+        });
+        deps.logger.info({ result }, "Incremental database vacuum completed");
+      } catch (error) {
+        deps.logger.warn({ err: error }, "Incremental database vacuum failed");
+        return;
+      }
+    } else {
       deps.logger.debug(
         { freelistStats },
         "Incremental database vacuum skipped below freelist threshold",
       );
-      return;
     }
-    try {
-      const result = runIncrementalVacuum(deps.db, {
-        maxPages: DATABASE_INCREMENTAL_VACUUM_MAX_PAGES,
-      });
-      deps.logger.info({ result }, "Incremental database vacuum completed");
-    } catch (error) {
-      deps.logger.warn({ err: error }, "Incremental database vacuum failed");
-    }
-    return;
   }
 
   const activity = getDatabaseMaintenanceActivity(deps.db);
@@ -223,6 +237,12 @@ export function runDatabaseMaintenanceSweep(
       "Database maintenance skipped while app work is active",
     );
     return;
+  }
+
+  try {
+    optimizeDatabase(deps.db);
+  } catch (error) {
+    deps.logger.debug({ err: error }, "Database planner optimize failed");
   }
 
   const stats = getDatabaseCompactionStats(deps.db);
@@ -367,7 +387,7 @@ async function runCompletedEventOutputMigrationSweep(
   deps: LoggedPendingInteractionWorkSessionDeps,
   now: number,
 ): Promise<void> {
-  const migrationTargetCount = RETAINED_EVENT_OUTPUT_TARGETS.length + 1;
+  const migrationTargetCount = RETAINED_EVENT_OUTPUT_TARGETS.length + 2;
   const exhaustedTargets = new Set<number>();
   const changedThreadIds = new Set<string>();
   let targetIndex = 0;
@@ -385,16 +405,23 @@ async function runCompletedEventOutputMigrationSweep(
         "sweep:completed-event-output-migration:advance",
         () => {
           const target = RETAINED_EVENT_OUTPUT_TARGETS[targetIndex];
-          return target
-            ? migrateNextCompletedEventItemOutput(deps.db, {
-                ...target,
-                limit: DEFAULT_COMPLETED_EVENT_OUTPUT_MIGRATION_SCAN_LIMIT,
-                migratedAt: now,
-              })
-            : migrateNextLegacyImageGenerationOutput(deps.db, {
-                limit: DEFAULT_LEGACY_IMAGE_GENERATION_MIGRATION_SCAN_LIMIT,
-                migratedAt: now,
-              });
+          if (target) {
+            return migrateNextCompletedEventItemOutput(deps.db, {
+              ...target,
+              limit: DEFAULT_COMPLETED_EVENT_OUTPUT_MIGRATION_SCAN_LIMIT,
+              migratedAt: now,
+            });
+          }
+          if (targetIndex === RETAINED_EVENT_OUTPUT_TARGETS.length) {
+            return migrateNextLegacyImageGenerationOutput(deps.db, {
+              limit: DEFAULT_LEGACY_IMAGE_GENERATION_MIGRATION_SCAN_LIMIT,
+              migratedAt: now,
+            });
+          }
+          return migrateNextCompletedEventObjectOutput(deps.db, {
+            limit: DEFAULT_COMPLETED_EVENT_OUTPUT_MIGRATION_SCAN_LIMIT,
+            migratedAt: now,
+          });
         },
       );
       if (result.action === "migrated") {
@@ -406,7 +433,9 @@ async function runCompletedEventOutputMigrationSweep(
         exhaustedTargets.add(targetIndex);
       }
       targetIndex = (targetIndex + 1) % migrationTargetCount;
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (exhaustedTargets.size < migrationTargetCount) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
   } finally {
     for (const threadId of changedThreadIds) {
@@ -457,6 +486,50 @@ function runClosedSessionPruneSweep(
     closedBefore: now - CLOSED_SESSION_ROW_RETENTION_MS,
     limit: DEFAULT_CLOSED_SESSION_PRUNE_BATCH_SIZE,
   });
+}
+
+function runArchivedCloudroomCommandsPruneSweep(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  now: number,
+): void {
+  pruneArchivedCloudroomCommands(deps.db, {
+    archivedBefore: now - ARCHIVED_CLOUDROOM_COMMAND_RETENTION_MS,
+    limit: DEFAULT_ARCHIVED_CLOUDROOM_COMMAND_PRUNE_BATCH_SIZE,
+  });
+}
+
+function runArchivedCloudEventsEvictSweep(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  now: number,
+): void {
+  const { evictedThreads } = evictArchivedCloudThreadEvents(deps.db, {
+    archivedBefore: now - ARCHIVED_CLOUD_EVENT_EVICT_DELAY_MS,
+    rowBatchSize: DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_ROW_BATCH_SIZE,
+    threadLimit: DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_THREAD_LIMIT,
+  });
+  for (const threadId of evictedThreads) {
+    deps.hub.notifyThread(threadId, ["history-rewritten"]);
+  }
+}
+
+function runLocalHistoryMigrationSweep(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  now: number,
+): void {
+  if (!deps.historyStore) return;
+  const result = migrateNextLocalThreadHistory(deps.db, deps.historyStore, {
+    idleBefore: now - LOCAL_HISTORY_MIGRATION_IDLE_DELAY_MS,
+    now,
+    rowDeleteBatchSize: DEFAULT_LOCAL_HISTORY_DRAIN_ROW_BATCH_SIZE,
+  });
+  if (result.action === "migrated" && result.threadId) {
+    deps.logger.debug(
+      { exportedRows: result.exportedRows, threadId: result.threadId },
+      "Migrated Local thread history to compressed journal",
+    );
+  } else if (result.action === "drained" && result.threadId) {
+    deps.hub.notifyThread(result.threadId, ["history-rewritten"]);
+  }
 }
 
 async function runDestroyedEnvironmentPruneSweep(
@@ -538,6 +611,24 @@ const PERIODIC_SWEEP_JOBS: PeriodicSweepJob[] = [
     category: "retention",
     name: "closed-session-prune",
     run: runClosedSessionPruneSweep,
+  },
+  {
+    cadenceMs: ARCHIVED_CLOUD_STORAGE_SWEEP_INTERVAL_MS,
+    category: "retention",
+    name: "archived-cloudroom-commands-prune",
+    run: runArchivedCloudroomCommandsPruneSweep,
+  },
+  {
+    cadenceMs: ARCHIVED_CLOUD_STORAGE_SWEEP_INTERVAL_MS,
+    category: "retention",
+    name: "archived-cloud-events-evict",
+    run: runArchivedCloudEventsEvictSweep,
+  },
+  {
+    cadenceMs: LOCAL_HISTORY_MIGRATION_SWEEP_INTERVAL_MS,
+    category: "maintenance",
+    name: "local-history-migration",
+    run: runLocalHistoryMigrationSweep,
   },
   {
     cadenceMs: 0,

@@ -51,7 +51,11 @@ export {
   extractThreadTimelineActivePlanTurn,
   extractThreadTimelineGoal,
 } from "./extractors.js";
-export { extractShellCommandFromString } from "./shell.js";
+export {
+  extractShellCommandFromString,
+  parseTrustedShellWrapper,
+  type ShellWrapper,
+} from "./shell.js";
 export {
   buildThreadTimelineFromEvents,
   buildThreadTimelineTurnDetailsFromEvents,

@@ -403,6 +403,11 @@ export function compactDatabase(db: DbConnection): CompactDatabaseResult {
       db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       db.$client.exec("VACUUM");
       db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      try {
+        db.$client.exec("PRAGMA optimize");
+      } catch {
+        // Best-effort planner refresh after compaction.
+      }
 
       return {
         after: getDatabaseCompactionStats(db),

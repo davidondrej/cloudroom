@@ -1044,6 +1044,7 @@ else
   escaped_room_runtime_npm_prefix=$(systemd_escape "$room_runtime_npm_prefix")
   escaped_server=$(systemd_escape "$server_url")
   escaped_data_dir=$(systemd_escape "$data_dir")
+  escaped_home=$(systemd_escape "$HOME")
   escaped_legacy_data_dir=$(systemd_escape "$legacy_default_data_dir")
   for legacy_service_name in \
     "bb-host-daemon-$service_slug" \
@@ -1069,6 +1070,7 @@ Wants=network-online.target
 ExecStart="$escaped_node_bin" "$escaped_room_runtime" host-daemon --auto-update --host-daemon-port "$host_daemon_port" --server-url "$escaped_server"
 Environment="ROOM_APP_NPM_PREFIX=$escaped_room_runtime_npm_prefix"
 Environment="ROOM_DATA_DIR=$escaped_data_dir"
+Environment="HOME=$escaped_home"
 Restart=always
 RestartSec=2
 

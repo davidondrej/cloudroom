@@ -6,7 +6,11 @@ import {
   hydrateRetainedEventOutputRows,
   listStoredEventRows as listStoredEventRowRecords,
 } from "@cloudroom/db";
-import type { DbConnection, StoredEventRow } from "@cloudroom/db";
+import type {
+  DbConnection,
+  StoredEventRow,
+  ThreadHistoryStore,
+} from "@cloudroom/db";
 import { toRecord } from "@cloudroom/core-ui";
 import {
   buildThreadEventRow,
@@ -234,6 +238,19 @@ function listStoredItemKindRows(
   return matched;
 }
 
+export function formatStoredEventRows(
+  db: DbConnection,
+  rows: StoredEventRow[],
+  compact = false,
+): ThreadEventRow[] {
+  if (compact) {
+    return rows.map((row) => parseStoredEventRow(row, true));
+  }
+  return hydrateRawThreadEventRows(db, rows).map((row) =>
+    parseStoredEventRow(row),
+  );
+}
+
 export function listThreadEventRows(
   db: DbConnection,
   args: ListThreadEventRowsArgs,
@@ -249,13 +266,7 @@ export function listThreadEventRows(
           types: args.types,
         })
       : listStoredItemKindRows(db, args, args.itemKinds);
-  if (args.compact) {
-    // Compact rows drop every retained output, so they skip hydration.
-    return rows.map((row) => parseStoredEventRow(row, true));
-  }
-  return hydrateRawThreadEventRows(db, rows).map((row) =>
-    parseStoredEventRow(row),
-  );
+  return formatStoredEventRows(db, rows, args.compact);
 }
 
 export function findThreadEvent(
@@ -279,14 +290,32 @@ export function getLastThreadOutput(
   threadId: string,
   turnId?: string,
   includeEmpty = false,
+  historyStore?: ThreadHistoryStore,
 ): string | null {
-  return threadOutputText(
-    getLatestThreadOutputEventRow(db, {
-      threadId,
-      includeEmpty,
-      ...(turnId === undefined ? {} : { turnId }),
-    }),
-  );
+  const row = getLatestThreadOutputEventRow(db, {
+    threadId,
+    includeEmpty,
+    ...(turnId === undefined ? {} : { turnId }),
+  });
+  if (row) {
+    return threadOutputText(row);
+  }
+  if (!historyStore?.hasHistory(threadId)) {
+    return null;
+  }
+  const journalRows = historyStore.readAll(threadId);
+  for (let i = journalRows.length - 1; i >= 0; i -= 1) {
+    const candidate = journalRows[i]!;
+    if (turnId !== undefined && candidate.turnId !== turnId) continue;
+    if (
+      candidate.type === "system/manager/user_message" ||
+      (candidate.type === "item/completed" && candidate.itemKind === "agentMessage")
+    ) {
+      const text = threadOutputText(candidate);
+      if (text !== null || includeEmpty) return text;
+    }
+  }
+  return null;
 }
 
 /** The text of a row `getLatestThreadOutputEventRow` returned. */

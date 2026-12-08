@@ -92,7 +92,7 @@ export function firstClientRect(range: Range): DOMRect | null {
   return pickClientRect(range, false);
 }
 
-function lastClientRect(range: Range): DOMRect | null {
+export function lastClientRect(range: Range): DOMRect | null {
   return pickClientRect(range, true);
 }
 
@@ -294,7 +294,7 @@ function isMultiLineRange(range: Range): boolean {
   return last.top > first.top + SELECTION_DRAG_DIRECTION_THRESHOLD_PX;
 }
 
-function resolveProseAnchorSide({
+export function resolveProseAnchorSide({
   pointerSide,
   preferTopForCoarse,
   range,

@@ -604,6 +604,7 @@ export const threads = sqliteTable(
     lastTurnModel: text("last_turn_model"),
     lastTurnReasoningLevel: text("last_turn_reasoning_level"),
     lastSenderThreadId: text("last_sender_thread_id"),
+    historyMigratedAt: integer("history_migrated_at"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -649,6 +650,12 @@ export const threads = sqliteTable(
     index("threads_active_maintenance_idx")
       .on(table.status)
       .where(sql`${table.deletedAt} IS NULL`),
+    index("threads_deleted_at_idx")
+      .on(table.deletedAt)
+      .where(sql`${table.deletedAt} IS NOT NULL`),
+    index("threads_local_starting_idx")
+      .on(table.executionTarget, table.status)
+      .where(sql`${table.status} = 'starting' AND ${table.deletedAt} IS NULL`),
   ],
 );
 
@@ -680,6 +687,9 @@ export const cloudroomCommands = sqliteTable("cloudroom_commands", {
   createdAt: integer("created_at").notNull(),
 }, (table) => [
   index("cloudroom_commands_thread_created_idx").on(table.threadId, table.createdAt),
+  index("cloudroom_commands_sending_thread_idx")
+    .on(table.threadId)
+    .where(sql`${table.state} = 'sending'`),
 ]);
 
 export const threadPluginMetadata = sqliteTable(

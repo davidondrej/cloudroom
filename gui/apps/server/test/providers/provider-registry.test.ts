@@ -401,6 +401,101 @@ describe("installed-state cache", () => {
     expect(probe).toHaveBeenCalledTimes(1);
   });
 
+  it("runs three revalidations at once and skips one whose answer was replaced while it waited (#3830)", async () => {
+    const registry = createProviderRegistryService({});
+    const keys = ["a", "b", "c", "d", "e"].map((providerId) => ({
+      hostId: "host_1",
+      providerId,
+    }));
+    for (const key of keys) {
+      registry.rememberInstalled(key, Promise.resolve(true));
+    }
+    registerProvider(registry, "codex", "provider-codex");
+    const held = keys.map(() => createDeferredPromise<boolean>());
+    const fourthStarted = createDeferredPromise<void>();
+    const probes = held.map((deferred, index) =>
+      vi.fn(() => {
+        if (index === 3) fourthStarted.resolve();
+        return deferred.promise;
+      }),
+    );
+    const revalidations = keys.map((key, index) =>
+      registry.revalidateInstalled(key, probes[index]!),
+    );
+    expect(probes.map((probe) => probe.mock.calls.length)).toEqual([
+      1, 1, 1, 0, 0,
+    ]);
+
+    registry.rememberInstalled(keys[4]!, Promise.resolve(true));
+    held[0]!.resolve(false);
+    await fourthStarted.promise;
+    for (const deferred of held) deferred.resolve(false);
+    await Promise.all(revalidations);
+    expect(probes[4]).not.toHaveBeenCalled();
+    expect(await registry.lookupInstalled(keys[0]!)).toBe(false);
+    expect(await registry.lookupInstalled(keys[4]!)).toBe(true);
+  });
+
+  it("gives each machine its own three revalidation slots (#3830)", async () => {
+    const registry = createProviderRegistryService({});
+    const keys = [
+      ...["a", "b", "c", "d"].map((providerId) => ({
+        hostId: "host_1",
+        providerId,
+      })),
+      { hostId: "host_2", providerId: "a" },
+    ];
+    for (const key of keys) {
+      registry.rememberInstalled(key, Promise.resolve(true));
+    }
+    registerProvider(registry, "codex", "provider-codex");
+    const held = createDeferredPromise<boolean>();
+    const probe = vi.fn(() => held.promise);
+    const revalidations = keys.map((key) =>
+      registry.revalidateInstalled(key, probe),
+    );
+    expect(probe).toHaveBeenCalledTimes(4);
+    held.resolve(false);
+    await Promise.all(revalidations);
+    expect(probe).toHaveBeenCalledTimes(5);
+  });
+
+  it("never lets a check for a replaced provider run or answer, and checks the new one next time (#3830)", async () => {
+    const registry = createProviderRegistryService({});
+    const codex = registerProvider(registry, "codex", "provider-codex");
+    const pi = registerProvider(registry, "pi", "provider-pi");
+    const keys = ["codex", "a", "b", "pi"].map((providerId) => ({
+      hostId: "host_1",
+      providerId,
+    }));
+    for (const key of keys) {
+      registry.rememberInstalled(key, Promise.resolve(true));
+    }
+    registerProvider(registry, "claude-code", "provider-claude-code");
+    const held = createDeferredPromise<boolean>();
+    const probe = vi.fn(() => held.promise);
+    const revalidations = keys.map((key) =>
+      registry.revalidateInstalled(key, probe),
+    );
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    codex.dispose();
+    pi.dispose();
+    registerProvider(registry, "codex", "provider-codex");
+    registerProvider(registry, "pi", "provider-pi");
+    held.resolve(false);
+    await Promise.all(revalidations);
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(await registry.lookupInstalled(keys[0]!)).toBe(true);
+    expect(await registry.lookupInstalled(keys[1]!)).toBe(false);
+
+    const next = vi.fn(() => Promise.resolve(false));
+    await registry.revalidateInstalled(keys[0]!, next);
+    await registry.revalidateInstalled(keys[3]!, next);
+    expect(next).toHaveBeenCalledTimes(2);
+    expect(await registry.lookupInstalled(keys[3]!)).toBe(false);
+  });
+
   it("drops an expired answer when its revalidation fails and never writes a revalidation over a newer answer", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {

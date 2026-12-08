@@ -17,7 +17,7 @@ import { CloudGitError, CloudThreadUnstarted, fetchAndSaveCloudGitStatus, savedW
 import { GpuApprovals } from "./gpu.js";
 import { ComputerPicks } from "./computer-picks.js";
 import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
-import { noteWake } from "./previews.js";
+import { checkPreviewsNow, noteWake } from "./previews.js";
 import { cloudRepository, workspaceName, type ProjectCopyJob } from "./project-copy.js";
 import {
   assertThreadOwner,
@@ -41,10 +41,7 @@ import {
   unreachableSandbox,
   WEBSITE_CHILD,
   connectionFailure,
-  type Capabilities,
-  type Connection,
-  type ConnectionIssue,
-  type ConnectionPhase,
+  type Capabilities, type Connection, type ConnectionIssue, type ConnectionPhase,
   type DiskState,
   type LabelChange,
   type Landed,
@@ -210,6 +207,7 @@ export class CloudRuntime implements SyncHost {
       for (const run of runs) this.runsSeen.add(run.thread);
       if (fresh.length) this.sync.changed();
     });
+    this.sandboxes.onRemoteAwake = () => { if (!host.config.appVersion.startsWith("0.0.0")) void checkPreviewsNow(host.deps).catch(() => {}); };
     this.sandboxes.onSignedOut = (token) => void this.hooks.disconnectRefused?.(token).catch((error: unknown) => this.host.warn("The sign-out the website asked for was not saved", error));
     this.sandboxes.keySource = (thread) => keySourceOf(command(host.db, `first_${thread}`)?.input);
     this.sandboxes.skipLogins = async () => {

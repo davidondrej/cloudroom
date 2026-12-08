@@ -99,3 +99,39 @@ it("validates blank names, clears errors on edit, trims on submit, and blocks wh
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(onRename).toHaveBeenCalledWith("Renamed thread");
 });
+
+it("searches the emoji picker and inserts the pick after the name", async () => {
+  const onRename = vi.fn();
+  render(<RenameDialogHarness open onRename={onRename} />);
+  const input = (await screen.findByRole("textbox", {
+    name: "Thread name",
+  })) as HTMLInputElement;
+
+  fireEvent.click(screen.getByRole("button", { name: "Insert emoji" }));
+  const search = await screen.findByRole("textbox", { name: "Search emoji" });
+  await waitFor(() => expect(document.activeElement).toBe(search));
+  fireEvent.change(search, { target: { value: "fire" } });
+  fireEvent.click(await screen.findByRole("button", { name: "fire" }));
+
+  await waitFor(() => expect(input.value).toBe("Current title 🔥"));
+  expect(screen.queryByRole("textbox", { name: "Search emoji" })).toBeNull();
+  fireEvent.submit(input.form!);
+  expect(onRename).toHaveBeenCalledWith("Current title 🔥");
+});
+
+it("inserts the emoji where the cursor was when the picker opened", async () => {
+  render(<RenameDialogHarness open />);
+  const input = (await screen.findByRole("textbox", {
+    name: "Thread name",
+  })) as HTMLInputElement;
+  input.focus();
+  input.setSelectionRange("Current".length, "Current".length);
+
+  fireEvent.click(screen.getByRole("button", { name: "Insert emoji" }));
+  const search = await screen.findByRole("textbox", { name: "Search emoji" });
+  fireEvent.change(search, { target: { value: "rocket" } });
+  fireEvent.click(await screen.findByRole("button", { name: "rocket" }));
+
+  await waitFor(() => expect(input.value).toBe("Current🚀 title"));
+  await waitFor(() => expect(input.selectionStart).toBe("Current🚀".length));
+});

@@ -1,6 +1,62 @@
-import { z } from "zod";
-import { lessonHashesOf, lessonsDelta, shortHash, type Lesson } from "./learn.js";
 import type { Row } from "./pick.js";
+
+/** Minimal lesson fields needed to format and hash prompt deltas (shared by desktop and Cloud cron). */
+export interface LessonLike {
+  id: string;
+  scope: "general" | "project" | "thread";
+  target: string | null;
+  words: string;
+  meaning: string;
+  disabled?: boolean | undefined;
+}
+
+/** Fast deterministic base36 hash (FNV-1a 32-bit) for cache-friendly delta checks across desktop and Cloud cron. */
+export function shortHash(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36);
+}
+
+const placeOf = (l: LessonLike) =>
+  l.scope === "general" ? "always" : l.scope === "project" ? `project ${l.target}` : l.target ? `@thread:${l.target}` : "this thread";
+
+const formatLesson = (l: LessonLike) =>
+  `[${l.id}] (${placeOf(l)}) "${l.words}"${l.meaning && l.meaning !== l.words ? ` You took it as: ${l.meaning}` : ""}`;
+
+const lessonHash = (l: LessonLike) => shortHash(`${l.scope}\0${l.target ?? ""}\0${l.words}\0${l.meaning}`);
+
+/** Map of active lesson IDs to short content hashes. */
+export function lessonHashesOf(lessons: readonly LessonLike[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const l of lessons) {
+    if (!l.disabled) out[l.id] = lessonHash(l);
+  }
+  return out;
+}
+
+/**
+ * Cache-friendly lessons block (ADRs 20261205-092719, 20261205-123329):
+ * - On turn 1 / post-compaction / periodic baseline (`prev === null`): sends all active lessons once, newest first.
+ * - On later turns: sends only added (+), edited (~), or removed/paused (-) lessons by ID (empty string when unchanged).
+ */
+export function lessonsDelta(lessons: readonly LessonLike[], prev: Readonly<Record<string, string>> | null): string {
+  const active = lessons.filter((l) => !l.disabled);
+  if (prev === null) {
+    if (active.length === 0) return "";
+    const shown = [...active].reverse();
+    return `Lessons (precedents, not permission):\n${shown.map((l) => `- ${formatLesson(l)}`).join("\n")}`;
+  }
+  const current = lessonHashesOf(active);
+  const lines: string[] = [];
+  for (const l of active) {
+    if (!(l.id in prev)) lines.push(`+ ${formatLesson(l)}`);
+    else if (prev[l.id] !== current[l.id]) lines.push(`~ ${formatLesson(l)} (replaces earlier [${l.id}])`);
+  }
+  for (const id of Object.keys(prev)) {
+    if (!(id in current)) lines.push(`- Remove [${id}] (no longer applies)`);
+  }
+  return lines.length === 0 ? "" : `Lesson updates:\n${lines.join("\n")}`;
+}
 
 /** Static learning/mode command block. Embedded in DEFAULT_ROLE and appended statically to custom roles. */
 export const LEARNING_COMMANDS = `Modes and learning:
@@ -20,6 +76,8 @@ You keep the user's other coding agents moving on work the user already asked fo
 Pings come in two forms:
 - Fresh sweep (first ping, every 5th ping, or after compaction): lists stopped threads in your focus. Pick what matters most, preferring stuck, failed, or older threads, and skip repeats unless changed.
 - Light ping (most pings): reuse your recent check from this conversation and unblock the next obvious thread (plus any newly stopped thread listed).
+- If no listed thread needs action, check earlier threads from this chat or run \`room-cli director threads\` first.
+- Reply "No action" only when none of them need anything.
 
 For each thread you inspect:
 1. Read it with \`room-cli thread log <id>\` (add \`--all\` if needed) and \`room-cli thread output <id>\`. Locally, \`room-cli thread show <id> --json\` and \`room-cli thread queue list <id>\` also work.
@@ -51,19 +109,19 @@ const every = (minutes: number) => (minutes % 60 === 0 ? `${minutes / 60} hour${
 
 /** Sent once, the first time an untaught Director is opened or pinged: it explains itself and how to work with it. */
 export function welcome(facts: { ping: boolean; minutes: number; watching: string; goal: number | null }): string {
-  const timer = facts.ping ? `on, every ${every(facts.minutes)}` : "off, so nothing happens until I turn it on or click Ping now";
+  const schedule = facts.ping ? `on, checking every ${every(facts.minutes)}` : "Off, so nothing runs until I switch you to Learning or Autonomous (or click Ping now)";
   const teach =
     facts.goal === null
-      ? "You are not learning from me (learning is off, or I'm signed out of Cloudroom), so you act on your own from the start."
-      : `Teaching (0 of ${facts.goal}, the number on your row): for the first ${facts.goal} threads you only propose the message and wait. I answer in plain words: yes, my correction, or skip. Each correction becomes a lesson you keep. After ${facts.goal}, you act on your own.`;
+      ? "You are not learning from me (learning is off, or I'm signed out of Cloudroom), so in Autonomous mode you act on your own from the start."
+      : `Learning mode (0 of ${facts.goal}, the number on your row): for the first ${facts.goal} threads you only propose the message and wait. I answer in plain words: yes, my correction, or skip. Each correction becomes a lesson you keep. After ${facts.goal}, you switch to Autonomous and act on your own.`;
   return `[Director] This is my first time using you. Explain how you work and how I should work with you. Plain English, short sentences, at most 8 short lines. No headings, no tables.
 
 Cover:
 - Your job: my other agents keep stopping to wait for me. You read a stopped one, predict what I would tell it to get it moving, and tell it for me. You direct my agents, so I don't have to babysit them.
-- How: a timer wakes you with stopped threads in my focus (${facts.watching}), and you choose one per ping. Timer: ${timer}. I change these with the three dots on your row in the sidebar.
+- How: while in Learning or Autonomous mode, you check stopped threads in my focus (${facts.watching}) and pick one per ping. Right now you are ${schedule}. I change mode and settings with the three dots on your row in the sidebar.
 - ${teach}
 - What you leave to me: real product or design choices, anything risky or costly (deploying, deleting, money, secrets), and permission prompts.
-- How I get the most out of you: ${facts.goal === null ? "keep the timer on, and glance at your notes here when your row shows a dot." : 'keep the timer on, answer your proposals fast (you wait on one at a time), say why when I correct you, and say "always" when a rule fits every thread.'}`;
+- How I get the most out of you: ${facts.goal === null ? "switch to Autonomous when ready, and glance at your notes here when your row shows a dot." : 'switch to Learning (or Autonomous when ready), answer proposals fast (you wait on one at a time), say why when I correct you, and say "always" when a rule fits every thread.'}`;
 }
 
 /** Text on one line: each run of control characters (line breaks, tabs, NEL) or line and paragraph separators (U+2028,
@@ -74,19 +132,18 @@ export const oneLine = (text: string | null | undefined) => (text ?? "").replace
 export const titleOf = (row: Pick<Row, "title" | "titleFallback">) =>
   Array.from(oneLine(row.title) || oneLine(row.titleFallback)).slice(0, 80).join("") || "Untitled";
 
-export const syncedStateSchema = z.object({
-  threadId: z.string(),
-  at: z.number(),
-  mode: z.enum(["learning", "auto", "off"]),
-  focus: z.string(),
-  promptHash: z.string(),
-  lessons: z.record(z.string(), z.string()),
-  pingsSinceSweep: z.number().int().nonnegative(),
-  sweepsSinceBaseline: z.number().int().nonnegative().default(0),
+export interface SyncedState {
+  threadId: string;
+  at: number;
+  mode: "learning" | "auto" | "off";
+  focus: string;
+  promptHash: string;
+  lessons: Record<string, string>;
+  pingsSinceSweep: number;
+  sweepsSinceBaseline: number;
   /** Thread ID -> stoppedAt ms when last listed, so re-stopped threads are never dropped across the 3m quiet window. */
-  sweepThreads: z.record(z.string(), z.number()),
-});
-export type SyncedState = z.infer<typeof syncedStateSchema>;
+  sweepThreads: Record<string, number>;
+}
 
 export interface PingCandidate {
   id: string;
@@ -103,7 +160,7 @@ export const LIGHT_PINGS_PER_SWEEP = 4;
 const SWEEPS_PER_BASELINE = 4;
 
 // The title is JSON-quoted, so its own quote or a last backslash never ends it early.
-const candidateLine = (c: PingCandidate) => {
+export const candidateLine = (c: PingCandidate) => {
   const tags = [oneLine(c.project) || "a project", c.target, ...(c.pinned ? ["pinned"] : []), ...(c.failed ? ["failed"] : [])].join(", ");
   return `- @thread:${c.id} ${JSON.stringify(oneLine(c.title) || "Untitled")} (${tags})`;
 };
@@ -116,6 +173,7 @@ const capSweepThreads = (entries: readonly [string, number][]): Record<string, n
  * - Sends mode, focus criteria, custom prompt, and lessons on turn 1 / post-compaction / periodic baseline,
  *   and only 1-line deltas on change (plus a 1-line mode reminder on every fresh sweep).
  * - Sends a compact thread list on 1 of 5 pings (fresh sweep) and a 1-sentence ping (+ newly stopped only) on 4 of 5.
+ * - Never bulk-marks untouched candidates seen; threads are marked seen only once actually checked or acted on.
  */
 export function buildPing(input: {
   threadId: string;
@@ -125,15 +183,16 @@ export function buildPing(input: {
   goal: number;
   focusLabel: string;
   prompt: string;
-  lessons: readonly Lesson[];
+  lessons: readonly LessonLike[];
   candidates: readonly PingCandidate[];
   prev: SyncedState | null;
   forceDeep?: boolean;
-}): { text: string; nextSynced: SyncedState; isDeep: boolean; markSeen: boolean; listedIds: string[] } {
+}): { text: string; nextSynced: SyncedState; isDeep: boolean; listedIds: string[] } {
   const { threadId, now, mode, turn, goal, focusLabel, candidates } = input;
   const prev = input.prev !== null && input.prev.threadId === threadId ? input.prev : null;
   const isDeep = prev === null || input.forceDeep === true || prev.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
-  const periodicBaseline = prev !== null && isDeep && prev.sweepsSinceBaseline + 1 >= SWEEPS_PER_BASELINE;
+  const prevSweeps = prev && typeof prev.sweepsSinceBaseline === "number" ? prev.sweepsSinceBaseline : 0;
+  const periodicBaseline = prev !== null && isDeep && prevSweeps + 1 >= SWEEPS_PER_BASELINE;
   const isFresh = prev === null || periodicBaseline;
 
   const trimmedPrompt = input.prompt.trim();
@@ -194,14 +253,11 @@ export function buildPing(input: {
   }
 
   const updateBlock = updates.length > 0 ? `[Director update]\n${updates.join("\n")}\n\n` : "";
-  // One thread per ping: the list counts as checked after one ping per thread, or when the sweep ends.
-  const markSeen = mode !== "learning" && pingsSinceSweep >= Math.min(LIGHT_PINGS_PER_SWEEP, candidates.length - 1);
 
   return {
     text: updateBlock + body,
     nextSynced: { threadId, at: now, mode, focus: focusLabel, promptHash, lessons, pingsSinceSweep, sweepsSinceBaseline, sweepThreads },
     isDeep,
-    markSeen,
     listedIds,
   };
 }

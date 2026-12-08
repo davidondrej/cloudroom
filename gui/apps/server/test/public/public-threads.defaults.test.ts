@@ -647,6 +647,7 @@ describe("public thread default routes", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             origin,
+            ...(origin === "plugin" ? { originPluginId: "automations" } : {}),
             projectId: project.id,
             providerId: "acp-opencode",
             model: startModel,
@@ -675,6 +676,10 @@ describe("public thread default routes", () => {
       };
 
       expect(await start()).toBe("high");
+      // A model opencode doesn't list fails at create, not at every turn (#3815).
+      expect(await start("high", "cli", "opencode/no-think")).toBe(400);
+      // A loop's or workflow's run starts the model its config stored, as on main.
+      expect(await start("high", "plugin", "opencode/no-think")).toBe("high");
       // A model sharing no level with the provider fails as on main.
       expect(await start(undefined, "cli", "opencode-go/none-only")).toBe(400);
       // An app start is saved as the project default, so it reconciles nothing, as on main.

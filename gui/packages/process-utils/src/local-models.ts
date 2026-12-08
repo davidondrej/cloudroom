@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
@@ -12,13 +13,15 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { homedir, totalmem } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { readProcessIdentity } from "./process-info.js";
 import { hermesHome } from "./windows.js";
 
 const execFileAsync = promisify(execFile);
@@ -64,6 +67,15 @@ export interface StarterLocalModel {
   lmstudioId?: string;
   hfRepo: string;
   ggufFile: string;
+  /** Hugging Face commit the model's files are pinned to. */
+  revision: string;
+  /** SHA-256 of `ggufFile` at `revision` (its Git LFS oid). */
+  sha256: string;
+  /**
+   * SHA-256 of every other blob Hugging Face serves to Ollama for `ollamaTag` at `revision`: its
+   * template, vision projector, params and config. Without it, Ollama downloads move to llama.cpp.
+   */
+  ollamaSha256?: string[];
   recommended?: boolean;
 }
 
@@ -111,6 +123,8 @@ const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/u;
 const SAFE_GGUF_RE = /^[A-Za-z0-9._-]+\.gguf$/iu;
 const SAFE_HF_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u;
 const SAFE_OLLAMA_TAG_RE = /^[A-Za-z0-9._:/-]+$/u;
+const GIT_COMMIT_RE = /^[0-9a-f]{40}$/u;
+const SHA256_RE = /^[0-9a-f]{64}$/u;
 const REASONING_NAME_RE = /r1|qwq|qwen[34]|think|reasoning/iu;
 
 const LLAMACPP_ASSETS: Readonly<Record<string, { file: string; sha256: string }>> = {
@@ -153,6 +167,14 @@ export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
     ollamaTag: "hf.co/HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive:Q4_K_M",
     hfRepo: "HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive",
     ggufFile: "Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+    revision: "45b6a334b4bcd1d7f37179df58b3b1d66a184e5d",
+    sha256: "d0027dd3a9128d9323e9f282c8bf010a8526c46477584535991dc1a869b56e96",
+    ollamaSha256: [
+      "f56e8459650d8354cf701fa5b0ddaea9a7986a271d7f55677152d1355ab5afb6",
+      "debad39ab9c1152ab67695a674fb35e8375b2320c57bfd5075835d3ccb16c7db",
+      "f5107f3ab6b0815958755af9391fb4149e62d2cd3535f3a4ecbd3c3938d47d3e",
+      "5a575b378acd5e79ab6465508972f3736b783717f11035e4577c5dad2b804a56",
+    ],
   },
   {
     id: "gemma4-12b-uncensored",
@@ -166,6 +188,14 @@ export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
     ollamaTag: "hf.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced:Q4_K_M",
     hfRepo: "HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced",
     ggufFile: "Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
+    revision: "ae8045ac2bd216293ca49a3065da2c942dde4b68",
+    sha256: "59656d7494d6376ca97e9e20b64ea2e16cd97f12ec6d47bfccba91cb785b5134",
+    ollamaSha256: [
+      "f56e8459650d8354cf701fa5b0ddaea9a7986a271d7f55677152d1355ab5afb6",
+      "b59e815479b7e5f0665bd29e6784c104a368092bcbc63120148c606f9276ab8e",
+      "f5107f3ab6b0815958755af9391fb4149e62d2cd3535f3a4ecbd3c3938d47d3e",
+      "ba52701dd96d2f29193d1700d2298d28b7e6c73335baa9a7b23725adc8aea4dc",
+    ],
   },
   {
     id: "qwen3.8-27b-abliterated-3bit",
@@ -179,6 +209,12 @@ export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
     ollamaTag: "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q3_K.gguf",
     hfRepo: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
     ggufFile: "Huihui-Qwen3.8-27B-abliterated-Q3_K.gguf",
+    revision: "c4b90228246aef7ecc6cb2be9d80575a911a0f3a",
+    sha256: "a82fe31ff8716377d1dd2f47e1dc1847b96566ddcfa9a3c394a1b6ecf7adc75c",
+    ollamaSha256: [
+      "c9a09064683620bea3d3bfed5d4462e1a97a7d2fff7e5045d6862a0a85eeb5b5",
+      "f6fa70a05d026ca4b1bcbb054fe49e4218cea86dcc18b5c57a332ea37356f9ce",
+    ],
   },
   {
     id: "qwen3.8-27b-abliterated",
@@ -192,6 +228,12 @@ export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
     ollamaTag: "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K_M",
     hfRepo: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
     ggufFile: "Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf",
+    revision: "c4b90228246aef7ecc6cb2be9d80575a911a0f3a",
+    sha256: "0c7cfe3060493485bb9a6a51195897b0c1d347a49929206adb9a52170183ea03",
+    ollamaSha256: [
+      "c9a09064683620bea3d3bfed5d4462e1a97a7d2fff7e5045d6862a0a85eeb5b5",
+      "50153b5377306fecc42afb3a03bb46766142d095d43cbe8ad54606be92fd8255",
+    ],
   },
   {
     id: "qwen4-35b-a3b-uncensored",
@@ -206,6 +248,14 @@ export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
     minOllamaVersion: "0.40.21",
     hfRepo: "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
     ggufFile: "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+    revision: "81a0b3d826fcfb27cdc3a04ee91df94218a451d7",
+    sha256: "15de1f950864ffa55ab2dcfe1da06addb69cff87e83538afed2165024d329e05",
+    ollamaSha256: [
+      "d7d5c16b6b6cd77e43041ece7adcce670e9c34df54d20ab2aa408088f332a474",
+      "b655d0bee61dd8c7832840d775fc184bf264d606412f1bf19967b5fd2416fead",
+      "5fcd38a2a742528dc7498c42f524201cb8c77da4b96a86596234214b85a24a04",
+      "f898712b88d6caea818b6c7883f02325c742942f727770c8faa47f465f2d9b99",
+    ],
   },
 ];
 
@@ -496,8 +546,27 @@ export function findDetectedStarterModel(
   return matches.find((m) => m.engine === "llamacpp") ?? matches[0];
 }
 
+/**
+ * LM Studio's models folder, found the way `lms import` finds it: the home in
+ * ~/.lmstudio-home-pointer, else ~/.cache/lm-studio, else ~/.lmstudio; then that home's
+ * `downloadsFolder` setting, else its `models` folder.
+ */
 function lmStudioModelsDir(): string {
-  return join(homedir(), ".lmstudio", "models");
+  let home = join(homedir(), ".lmstudio");
+  try {
+    home = readFileSync(join(homedir(), ".lmstudio-home-pointer"), "utf8").trim() || home;
+  } catch {
+    if (existsSync(join(homedir(), ".cache", "lm-studio"))) home = join(homedir(), ".cache", "lm-studio");
+  }
+  try {
+    const settings = JSON.parse(readFileSync(join(home, "settings.json"), "utf8")) as {
+      downloadsFolder?: unknown;
+    };
+    if (typeof settings.downloadsFolder === "string" && settings.downloadsFolder.trim()) {
+      return settings.downloadsFolder;
+    }
+  } catch {}
+  return join(home, "models");
 }
 
 function lmStudioFallbacksManifestPath(): string {
@@ -1297,19 +1366,6 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
   return { running: true, baseUrl, entries: probed };
 }
 
-async function probeLmStudio(timeoutMs: number): Promise<{
-  running: boolean;
-  baseUrl: string;
-  models: DetectedLocalModel[];
-}> {
-  const raw = await probeLmStudioRaw(timeoutMs);
-  return {
-    running: raw.running,
-    baseUrl: raw.baseUrl,
-    models: raw.entries.map((entry) => entry.model),
-  };
-}
-
 async function probeOpenAiLocal(
   origin: string,
   engine: LocalEngineId,
@@ -1370,6 +1426,10 @@ export async function detectLocalInference(options?: {
 }): Promise<LocalInferenceState> {
   const timeoutMs = options?.timeoutMs ?? 450;
   const unusable = readUnusableLocalRecord();
+  // An Ollama pull that was never checked stays hidden until a download checks or deletes it.
+  for (const tag of readFallbackManifest(unverifiedOllamaTagsPath())) {
+    unusable.models[unusableModelKey("ollama", tag)] = Date.now();
+  }
   const lmsCli = findLmsBinary();
   let [ollama, lmstudioRaw, llamaManaged, llama8080, vllm8000] = await Promise.all([
     probeOllama(timeoutMs, unusable),
@@ -1569,7 +1629,15 @@ export function isValidStarterLocalModel(entry: unknown): entry is StarterLocalM
     typeof m.hfRepo === "string" &&
     SAFE_HF_REPO_RE.test(m.hfRepo) &&
     typeof m.ggufFile === "string" &&
-    SAFE_GGUF_RE.test(m.ggufFile)
+    SAFE_GGUF_RE.test(m.ggufFile) &&
+    typeof m.revision === "string" &&
+    GIT_COMMIT_RE.test(m.revision) &&
+    typeof m.sha256 === "string" &&
+    SHA256_RE.test(m.sha256) &&
+    (m.ollamaSha256 === undefined ||
+      (Array.isArray(m.ollamaSha256) &&
+        m.ollamaSha256.length <= 16 &&
+        m.ollamaSha256.every((hash) => typeof hash === "string" && SHA256_RE.test(hash))))
   );
 }
 
@@ -1781,13 +1849,41 @@ function restartManagedLlamaServer(): Promise<boolean> {
   return managedLlamaRestartInFlight;
 }
 
-export async function stopManagedLlamaServer(): Promise<void> {
+let managedLlamaQueue: Promise<unknown> = Promise.resolve();
+
+/** Runs starts, stops and runtime swaps of our llama-server one at a time, so they never race on its port or bin folder. */
+function queueManagedLlama<T>(task: () => Promise<T>): Promise<T> {
+  const run = managedLlamaQueue.then(task, task);
+  managedLlamaQueue = run.catch(() => {});
+  return run;
+}
+
+/** Aborted on app shutdown: ends the start in progress, and later starts never spawn. */
+const managedLlamaShutdown = new AbortController();
+
+export function stopManagedLlamaServer(): Promise<void> {
+  return queueManagedLlama(() => stopManagedLlamaServerNow());
+}
+
+/** App shutdown: stops our server now, without waiting behind a slow start. */
+export function shutdownManagedLlamaServer(): Promise<void> {
+  managedLlamaShutdown.abort();
+  return stopManagedLlamaServerNow();
+}
+
+/** With `onlyFromDir`, stops the recorded pid only if it runs a binary from that folder (a stale pid may be reused). */
+async function stopManagedLlamaServerNow(onlyFromDir?: string): Promise<void> {
   const pidPath = managedLlamaPidFile();
   const raw = await readFile(pidPath, "utf8").catch(() => "");
   const pid = Number.parseInt(raw.trim(), 10);
   if (!Number.isInteger(pid) || pid <= 1) {
     await rm(pidPath, { force: true }).catch(() => {});
     return;
+  }
+  if (onlyFromDir) {
+    const command =
+      (await readProcessIdentity(pid))?.command?.replace(/^"/u, "") ?? "";
+    if (!command.startsWith(onlyFromDir + sep)) return;
   }
   try {
     process.kill(pid, "SIGTERM");
@@ -1806,7 +1902,16 @@ export async function stopManagedLlamaServer(): Promise<void> {
   }
 }
 
-async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
+function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
+  const stop = managedLlamaShutdown.signal;
+  return queueManagedLlama(() =>
+    startManagedLlamaServerNow(signal ? AbortSignal.any([signal, stop]) : stop),
+  );
+}
+
+async function startManagedLlamaServerNow(
+  signal?: AbortSignal,
+): Promise<boolean> {
   const modelsUrl = `http://127.0.0.1:${LLAMACPP_PORT}/v1/models`;
   if (await waitForUrlOk(modelsUrl, 500, signal)) return true;
   if (signal?.aborted) return false;
@@ -1814,7 +1919,9 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
   if (!bin) throw new Error("llama-server is not installed.");
   const modelsDir = managedLlamaModelsDir();
   await mkdir(modelsDir, { recursive: true });
-  const spawnRouter = async (args: string[]) => {
+  // Checks the abort and records the pid in the spawn's own tick, so a shutdown always finds the child.
+  const spawnRouter = (args: string[]): ChildProcess | null => {
+    if (signal?.aborted) return null;
     const child = spawn(bin, args, {
       cwd: dirname(bin),
       detached: true,
@@ -1824,7 +1931,9 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
     child.on("error", () => {});
     child.unref();
     if (child.pid) {
-      await writeFile(managedLlamaPidFile(), `${child.pid}\n`).catch(() => {});
+      try {
+        writeFileSync(managedLlamaPidFile(), `${child.pid}\n`);
+      } catch {}
     }
     return child;
   };
@@ -1857,7 +1966,8 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
   // Recorded even if this binary rejects the preset, so a changed file restarts the router only once.
   await writeFile(managedLlamaPresetHashFile(), await managedPresetHash()).catch(() => {});
   if (existsSync(presetPath)) {
-    const child = await spawnRouter([...routerArgs, "--models-preset", presetPath]);
+    const child = spawnRouter([...routerArgs, "--models-preset", presetPath]);
+    if (!child) return false;
     if (await waitForUrlOk(modelsUrl, 10_000, signal, child)) return true;
     // An older llama-server without --models-preset: run without the preset models.
     await stopChild(child);
@@ -1866,7 +1976,8 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
       return false;
     }
   }
-  const routerChild = await spawnRouter(routerArgs);
+  const routerChild = spawnRouter(routerArgs);
+  if (!routerChild) return false;
   if (await waitForUrlOk(modelsUrl, 10_000, signal, routerChild)) return true;
   await stopChild(routerChild);
   if (signal?.aborted) {
@@ -1878,7 +1989,7 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
     f.toLowerCase().endsWith(".gguf"),
   );
   if (ggufs[0]) {
-    const singleChild = await spawnRouter([
+    const singleChild = spawnRouter([
       "-m",
       join(modelsDir, ggufs[0]),
       "--host",
@@ -1889,8 +2000,11 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
       String(MANAGED_LLAMACPP_CTX),
       "--jinja",
     ]);
-    if (await waitForUrlOk(modelsUrl, 10_000, signal, singleChild)) return true;
-    await stopChild(singleChild);
+    if (singleChild) {
+      if (await waitForUrlOk(modelsUrl, 10_000, signal, singleChild))
+        return true;
+      await stopChild(singleChild);
+    }
   }
   await rm(managedLlamaPidFile(), { force: true }).catch(() => {});
   return false;
@@ -2003,13 +2117,31 @@ async function installLlamaAsset(
       onProgress({ stage: "starting_engine", percent, detail: "Downloading llama.cpp runtime…" }),
     ...(signal ? { signal } : {}),
   });
-  await rm(binDir, { recursive: true, force: true });
-  await mkdir(binDir, { recursive: true });
-  const tar =
-    process.platform === "win32"
-      ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
-      : "/usr/bin/tar";
-  await execFileAsync(tar, ["-xf", archive, "-C", binDir], { timeout: 60_000, windowsHide: true });
+  await queueManagedLlama(async () => {
+    // Our server runs from binDir; Windows can't delete a running binary or its working folder.
+    await stopManagedLlamaServerNow(binDir);
+    await rm(binDir, { recursive: true, force: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (
+          process.platform !== "win32" ||
+          (error.code !== "EBUSY" && error.code !== "EPERM")
+        )
+          throw error;
+        throw new Error(
+          `Could not replace the llama.cpp runtime in ${binDir}: a running llama-server.exe still uses it. End llama-server.exe in Task Manager, or restart the computer, then try again.`,
+        );
+      },
+    );
+    await mkdir(binDir, { recursive: true });
+    const tar =
+      process.platform === "win32"
+        ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
+        : "/usr/bin/tar";
+    await execFileAsync(tar, ["-xf", archive, "-C", binDir], {
+      timeout: 60_000,
+      windowsHide: true,
+    });
+  });
   await rm(archive, { force: true }).catch(() => {});
   const bin = findLlamaServerBinary();
   if (!bin) throw new Error("llama-server binary not found after extraction.");
@@ -2031,96 +2163,236 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-Za-z]|\x1b[78]/gu, "");
 }
 
-function lmStudioDownloadTarget(model: StarterLocalModel): string {
-  if (model.lmstudioId) return model.lmstudioId;
-  return `https://huggingface.co/${model.hfRepo}/blob/main/${encodeURIComponent(model.ggufFile)}`;
+/** SHA-256 of a file (a symlink's target), read as a stream. */
+async function sha256OfFile(
+  path: string,
+  options: { signal?: AbortSignal; onPercent?: (percent: number) => void } = {},
+): Promise<string> {
+  const total = statSync(path).size;
+  const hash = createHash("sha256");
+  let done = 0;
+  let lastReport = 0;
+  for await (const chunk of createReadStream(path)) {
+    options.signal?.throwIfAborted();
+    hash.update(chunk as Buffer);
+    done += (chunk as Buffer).byteLength;
+    const now = Date.now();
+    if (options.onPercent && total > 0 && now - lastReport >= 150) {
+      lastReport = now;
+      options.onPercent(Math.min(99, Math.round((done / total) * 100)));
+    }
+  }
+  return hash.digest("hex");
 }
 
-async function runLmsGet(
-  lms: string,
-  target: string,
-  options: {
-    signal?: AbortSignal;
-    onPercent?: (percent: number) => void;
-  } = {},
+/** True when the file's SHA-256 is the model's pin. An unreadable file does not match. */
+async function fileMatchesPin(
+  path: string,
+  model: StarterLocalModel,
+  report: (p: LocalModelDownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const detail = `Checking ${model.displayName}…`;
+  report({ stage: "downloading", percent: 0, detail });
+  try {
+    const hash = await sha256OfFile(path, {
+      ...(signal ? { signal } : {}),
+      onPercent: (percent) => report({ stage: "downloading", percent, detail }),
+    });
+    return hash === model.sha256;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return false;
+  }
+}
+
+/** Downloads the model's GGUF at its pinned commit. `dest` appears only after the SHA-256 matches. */
+async function downloadPinnedGguf(
+  model: StarterLocalModel,
+  dest: string,
+  report: (p: LocalModelDownloadProgress) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn(lms, ["get", target, "--yes"], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    let settled = false;
-    let lastReport = 0;
-    let recentLines: string[] = [];
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill("SIGTERM");
-      rejectPromise(new Error("LM Studio download timed out."));
-    }, 30 * 60_000);
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      child.kill("SIGTERM");
-      rejectPromise(new Error("Download canceled."));
-    };
-    if (options.signal) {
-      if (options.signal.aborted) {
-        onAbort();
+  await mkdir(dirname(dest), { recursive: true });
+  await assertFreeDiskSpace(dirname(dest), Math.round(model.sizeGb * 1.1 * 1e9) + 500_000_000);
+  const detail = `Downloading ${model.displayName} (${model.sizeGb} GB)…`;
+  report({ stage: "downloading", percent: 0, detail });
+  // streamToFile writes a .part file and renames it to `dest` only after the SHA-256 matches.
+  await streamToFile(
+    `https://huggingface.co/${model.hfRepo}/resolve/${model.revision}/${encodeURIComponent(model.ggufFile)}`,
+    dest,
+    {
+      expectedSha256: model.sha256,
+      onPercent: (percent, done, total) =>
+        report({
+          stage: "downloading",
+          percent,
+          detail,
+          ...(total > 0 ? { bytes: { done, total } } : {}),
+        }),
+      ...(signal ? { signal } : {}),
+    },
+  );
+}
+
+/**
+ * Puts the model's pinned GGUF in the managed models folder. A copy already there, or one in
+ * LM Studio's folder, is used only when its SHA-256 matches; otherwise the pinned file replaces it.
+ */
+export async function ensurePinnedManagedGguf(
+  model: StarterLocalModel,
+  report: (p: LocalModelDownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const dest = join(managedLlamaModelsDir(), model.ggufFile);
+  if (existsSync(dest)) {
+    if (await fileMatchesPin(dest, model, report, signal)) return;
+  } else {
+    const lmStudioCopy = findExistingLmStudioGguf(model.ggufFile);
+    if (lmStudioCopy && (await fileMatchesPin(lmStudioCopy, model, report, signal))) {
+      try {
+        await mkdir(dirname(dest), { recursive: true });
+        symlinkSync(lmStudioCopy, dest, "file");
         return;
-      }
-      options.signal.addEventListener("abort", onAbort, { once: true });
+      } catch {}
     }
-    const handleChunk = (chunk: Buffer) => {
-      const cleaned = stripAnsi(chunk.toString("utf8"));
-      const pctMatch = cleaned.match(/(\d{1,3}(?:\.\d+)?)%/u);
-      if (pctMatch && options.onPercent) {
-        const now = Date.now();
-        if (now - lastReport >= 150) {
-          const pct = Math.min(99, Math.max(0, Math.round(Number(pctMatch[1]))));
-          if (Number.isFinite(pct)) {
-            lastReport = now;
-            options.onPercent(pct);
-          }
-        }
+  }
+  await downloadPinnedGguf(model, dest, report, signal);
+}
+
+const OLLAMA_MODEL_LAYER = "application/vnd.ollama.image.model";
+const OLLAMA_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json";
+
+/** True for an Ollama on this computer: only there can Cloudroom read the files a pull stored. */
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname.replace(/^\[(.*)\]$/u, "$1");
+    return ["localhost", "::1", "::", "0.0.0.0"].includes(host) || /^127\./u.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when Ollama stored the pull from pinned blobs only. Current Ollama links
+ * `manifests-v2/...` to the manifest and writes a "downgrade anchor" in `manifests/...`: the same
+ * manifest plus layers that name the stored manifest. Older Ollama writes only `manifests/...`.
+ * Each manifest written since `since` must have one model layer, the pinned GGUF, a config and
+ * other layers from `ollamaSha256`, and may name only manifests checked here. Older manifests
+ * belong to another Ollama or an earlier pull, so they do not count.
+ */
+function ollamaPullIsPinned(model: StarterLocalModel, since: number): boolean {
+  const tag = model.ollamaTag;
+  const slash = tag.lastIndexOf("/");
+  const colon = tag.lastIndexOf(":");
+  const parts = colon > slash ? [...tag.slice(0, colon).split("/"), tag.slice(colon + 1)] : [];
+  if (parts.length !== 4 || parts.some((part) => !part || part === "." || part === "..")) return false;
+  const modelsDirs = process.env.OLLAMA_MODELS?.trim()
+    ? [ollamaModelsDir()]
+    : [ollamaModelsDir(), ...(process.platform === "linux" ? ["/usr/share/ollama/.ollama/models"] : [])];
+  const fresh: Buffer[] = [];
+  for (const modelsDir of modelsDirs) {
+    for (const folder of ["manifests-v2", "manifests"]) {
+      const file = join(modelsDir, folder, ...parts);
+      let written: number;
+      try {
+        // A link's own time is when Ollama wrote it. Some file systems keep 2-second times.
+        written = lstatSync(file).mtimeMs;
+      } catch {
+        continue;
       }
-      for (const line of cleaned.split(/[\r\n]+/u)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.includes("█") || trimmed.includes("▏")) continue;
-        recentLines.push(trimmed);
-        if (recentLines.length > 8) recentLines = recentLines.slice(-8);
+      if (written < since - 2_000) continue;
+      try {
+        fresh.push(readFileSync(file));
+      } catch {
+        return false;
       }
-    };
-    child.stdout?.on("data", handleChunk);
-    child.stderr?.on("data", handleChunk);
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      rejectPromise(err);
+    }
+  }
+  const allowed = new Set((model.ollamaSha256 ?? []).map((hash) => `sha256:${hash}`));
+  const checked = new Set(fresh.map((bytes) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`));
+  return (
+    fresh.length > 0 &&
+    fresh.every((bytes) => {
+      try {
+        const manifest = JSON.parse(bytes.toString("utf8")) as {
+          config?: { digest?: unknown };
+          layers?: Array<{ mediaType?: unknown; digest?: unknown }>;
+          manifests?: unknown;
+        };
+        const layers = Array.isArray(manifest.layers) ? manifest.layers : [];
+        const weights = layers.filter((layer) => layer?.mediaType === OLLAMA_MODEL_LAYER);
+        return (
+          manifest.manifests === undefined &&
+          weights.length === 1 &&
+          weights[0]!.digest === `sha256:${model.sha256}` &&
+          allowed.has(String(manifest.config?.digest)) &&
+          layers.every(
+            (layer) =>
+              layer?.mediaType === OLLAMA_MODEL_LAYER ||
+              allowed.has(String(layer?.digest)) ||
+              (layer?.mediaType === OLLAMA_MANIFEST && checked.has(String(layer?.digest))),
+          )
+        );
+      } catch {
+        return false;
+      }
+    })
+  );
+}
+
+/** Ollama tags a one-click pull stored before its check: hidden until a download checks or deletes them. */
+function unverifiedOllamaTagsPath(): string {
+  return join(localModelsRoot(), "ollama-unverified.json");
+}
+
+function isUnverifiedOllamaTag(tag: string): boolean {
+  return readFallbackManifest(unverifiedOllamaTagsPath()).includes(tag.toLowerCase());
+}
+
+async function setUnverifiedOllamaTag(tag: string, unverified: boolean): Promise<void> {
+  const path = unverifiedOllamaTagsPath();
+  const tags = new Set(readFallbackManifest(path));
+  if (unverified) tags.add(tag.toLowerCase());
+  else tags.delete(tag.toLowerCase());
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify([...tags]), "utf8");
+  await rename(tmp, path);
+}
+
+/** Deletes a model from Ollama. True when it is gone: deleted now, or not there. */
+async function deleteOllamaModel(origin: string, tag: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${origin}/api/delete`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: tag, name: tag }),
+      signal: AbortSignal.timeout(10_000),
     });
-    child.on("close", (code, sig) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      if (code === 0) {
-        resolvePromise();
-        return;
-      }
-      const errLine =
-        [...recentLines].reverse().find((l) => /error|failed|cannot|not found|denied/iu.test(l)) ??
-        recentLines.at(-1);
-      rejectPromise(
-        new Error(
-          errLine ||
-            `LM Studio download failed (${sig ? `signal ${sig}` : `exit ${code ?? "unknown"}`}).`,
-        ),
-      );
+    return response.ok || response.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+/** LM Studio's key for the model file at `path` (relative to its models folder), from `lms ls --json`. */
+async function lmStudioKeyForFile(lms: string, path: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(lms, ["ls", "--json"], {
+      timeout: 15_000,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
     });
-  });
+    const models = JSON.parse(stdout) as Array<{ modelKey?: unknown; path?: unknown }>;
+    const wanted = path.toLowerCase();
+    const found = models.find(
+      (m) => typeof m?.path === "string" && m.path.replace(/\\/gu, "/").toLowerCase() === wanted,
+    );
+    return typeof found?.modelKey === "string" && found.modelKey ? found.modelKey : null;
+  } catch {
+    return null;
+  }
 }
 
 type DownloadLocalModelOptions = {
@@ -2221,6 +2493,9 @@ export async function verifyLocalModelLoadable(
     });
     return;
   }
+  if (engine === "ollama" && isUnverifiedOllamaTag(modelId)) {
+    throw new LocalModelLoadError(`Cloudroom has not checked the files of ${modelId}.`, true);
+  }
   if (engine === "ollama" && options.starter?.minOllamaVersion) {
     const origin = ollamaOrigin();
     const version = (await fetchJson<{ version?: string }>(`${origin}/api/version`, { timeoutMs: 1_500 }))?.version;
@@ -2262,6 +2537,10 @@ async function downloadWithEngine(
   options: DownloadLocalModelOptions,
 ): Promise<{ engine: DownloadableLocalEngineId; modelId: string }> {
   const report = options.onProgress ?? (() => {});
+  // Every engine checks the files it gets against the entry's pins.
+  if (!isValidStarterLocalModel(model)) {
+    throw new Error("Invalid starter model metadata.");
+  }
 
   if (engine === "ollama") {
     report({ stage: "starting_engine", percent: null, detail: "Starting Ollama…" });
@@ -2276,39 +2555,71 @@ async function downloadWithEngine(
     ) {
       throw new Error(`Ollama ${version} is too old for ${model.displayName}.`);
     }
-    report({ stage: "downloading", percent: 0, detail: `Pulling ${model.ollamaTag}…` });
-    const res = await fetch(`${origin}/api/pull`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: model.ollamaTag, stream: true }),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    if (!res.ok || !res.body) throw new Error(`Ollama pull failed (HTTP ${res.status})`);
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for await (const chunk of Readable.fromWeb(res.body as never)) {
-      buffer += decoder.decode(chunk as Uint8Array, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const evt = JSON.parse(line) as {
-          status?: string;
-          completed?: number;
-          total?: number;
-          error?: string;
-        };
-        if (evt.error) throw new Error(evt.error);
-        const percent =
-          typeof evt.completed === "number" && typeof evt.total === "number" && evt.total > 0
-            ? Math.min(99, Math.round((evt.completed / evt.total) * 100))
-            : null;
-        report({
-          stage: "downloading",
-          percent,
-          detail: evt.status ? `${model.displayName}: ${evt.status}` : `Pulling ${model.displayName}…`,
-          ...(percent !== null ? { bytes: { done: evt.completed!, total: evt.total! } } : {}),
+    // Hugging Face serves Ollama the repo's main branch, so Cloudroom checks the files a pull
+    // stored. It can read them only for an Ollama on this computer. It never pulls over a model
+    // the user has, so a pull that fails the check can be deleted without touching their models.
+    if (!isLoopbackOrigin(origin)) {
+      throw new Error("Ollama runs on another computer, so Cloudroom cannot check the model's files.");
+    }
+    const listed = await fetchJson<{ models?: Array<{ name?: string; model?: string }> }>(
+      `${origin}/api/tags`,
+      { timeoutMs: 5_000 },
+    );
+    if (!listed || !Array.isArray(listed.models)) throw new Error("Ollama did not list its models.");
+    const wanted = model.ollamaTag.toLowerCase();
+    // A model the user already has is used as it is, like "Use" does. One that an earlier pull
+    // left unchecked is not the user's: it is pulled and checked again.
+    if (
+      !listed.models.some((m) => (m.name ?? m.model ?? "").toLowerCase() === wanted) ||
+      isUnverifiedOllamaTag(model.ollamaTag)
+    ) {
+      // Recorded first, so a crash or a failed delete leaves the pull hidden, never trusted.
+      await setUnverifiedOllamaTag(model.ollamaTag, true);
+      const pullStarted = Date.now();
+      let pinned = false;
+      try {
+        report({ stage: "downloading", percent: 0, detail: `Pulling ${model.ollamaTag}…` });
+        const res = await fetch(`${origin}/api/pull`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: model.ollamaTag, stream: true }),
+          ...(options.signal ? { signal: options.signal } : {}),
         });
+        if (!res.ok || !res.body) throw new Error(`Ollama pull failed (HTTP ${res.status})`);
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for await (const chunk of Readable.fromWeb(res.body as never)) {
+          buffer += decoder.decode(chunk as Uint8Array, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const evt = JSON.parse(line) as {
+              status?: string;
+              completed?: number;
+              total?: number;
+              error?: string;
+            };
+            if (evt.error) throw new Error(evt.error);
+            const percent =
+              typeof evt.completed === "number" && typeof evt.total === "number" && evt.total > 0
+                ? Math.min(99, Math.round((evt.completed / evt.total) * 100))
+                : null;
+            report({
+              stage: "downloading",
+              percent,
+              detail: evt.status ? `${model.displayName}: ${evt.status}` : `Pulling ${model.displayName}…`,
+              ...(percent !== null ? { bytes: { done: evt.completed!, total: evt.total! } } : {}),
+            });
+          }
+        }
+        pinned = ollamaPullIsPinned(model, pullStarted);
+        if (!pinned) throw new Error(`Ollama's copy of ${model.displayName} does not match its pinned files.`);
+      } finally {
+        // Whatever this pull stored is Cloudroom's: the tag was not there, or was left unchecked.
+        if (pinned || (await deleteOllamaModel(origin, model.ollamaTag))) {
+          await setUnverifiedOllamaTag(model.ollamaTag, false).catch(() => {});
+        }
       }
     }
     await ensureOllamaContext(model.ollamaTag, model.contextWindow, options.signal);
@@ -2326,26 +2637,23 @@ async function downloadWithEngine(
     if (runtimes && !runtimes.gguf) {
       throw new LocalModelLoadError("LM Studio has no GGUF runtime installed.", true);
     }
-    const before = await probeLmStudio(1_000);
-    const beforeIds = new Set(before.models.map((m) => m.id));
-    report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName}…` });
-    const target = lmStudioDownloadTarget(model);
-    await runLmsGet(lms, target, {
-      ...(options.signal ? { signal: options.signal } : {}),
-      onPercent: (percent) =>
-        report({ stage: "downloading", percent, detail: `Downloading ${model.displayName}…` }),
-    });
-    const after = await probeLmStudio(1_500);
-    const added = after.models.find((m) => !beforeIds.has(m.id));
-    const baseName = model.ggufFile.replace(/\.gguf$/iu, "").toLowerCase();
-    const matched =
-      added ??
-      after.models.find(
-        (m) =>
-          m.id.toLowerCase().includes(model.id.toLowerCase()) ||
-          m.id.toLowerCase().includes(baseName),
-      );
-    const modelId = matched?.id ?? model.id;
+    // `lms get` would download the repo's main branch, so Cloudroom downloads the pinned file and
+    // puts it where `lms import` would. A different file already there stays as it is.
+    const path = `${model.hfRepo}/${model.ggufFile}`;
+    const dest = join(lmStudioModelsDir(), ...path.split("/"));
+    if (!existsSync(dest)) {
+      await downloadPinnedGguf(model, dest, report, options.signal);
+    } else if (!(await fileMatchesPin(dest, model, report, options.signal))) {
+      throw new Error(`LM Studio already has another copy of ${model.displayName}.`);
+    }
+    // Load the model LM Studio made from this exact file. It may need a moment to list it.
+    let modelId: string | null = null;
+    for (let attempt = 0; attempt < 10 && !modelId; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1_000));
+      options.signal?.throwIfAborted();
+      modelId = await lmStudioKeyForFile(lms, path);
+    }
+    if (!modelId) throw new Error(`LM Studio does not list ${model.displayName}.`);
     report({ stage: "downloading", percent: 99, detail: `Checking LM Studio can run ${model.displayName}…` });
     await assertLmStudioCanLoad(modelId, options.signal ? { signal: options.signal } : {});
     report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
@@ -2353,38 +2661,8 @@ async function downloadWithEngine(
   }
 
   // Default zero-dependency path: llama.cpp binary + direct Hugging Face GGUF stream.
-  if (!isValidStarterLocalModel(model)) {
-    throw new Error("Invalid starter model metadata.");
-  }
   await ensureManagedLlamaBinary(report, options.signal);
-  const modelsDir = managedLlamaModelsDir();
-  await mkdir(modelsDir, { recursive: true });
-  const destGguf = join(modelsDir, model.ggufFile);
-  if (!existsSync(destGguf)) {
-    const existingLmStudioGguf = findExistingLmStudioGguf(model.ggufFile);
-    let reused = false;
-    if (existingLmStudioGguf) {
-      try {
-        symlinkSync(existingLmStudioGguf, destGguf, "file");
-        reused = true;
-      } catch {}
-    }
-    if (!reused) {
-      await assertFreeDiskSpace(modelsDir, Math.round(model.sizeGb * 1.1 * 1e9) + 500_000_000);
-      const url = `https://huggingface.co/${model.hfRepo}/resolve/main/${encodeURIComponent(model.ggufFile)}`;
-      report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…` });
-      await streamToFile(url, destGguf, {
-        onPercent: (percent, done, total) =>
-          report({
-            stage: "downloading",
-            percent,
-            detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…`,
-            ...(total > 0 ? { bytes: { done, total } } : {}),
-          }),
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-    }
-  }
+  await ensurePinnedManagedGguf(model, report, options.signal);
   report({ stage: "starting_engine", percent: 100, detail: "Starting local model server…" });
   let started = await startManagedLlamaServer(options.signal);
   // Windows Vulkan fallback to CPU build when GPU driver lacks Vulkan support.

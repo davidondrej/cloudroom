@@ -80,6 +80,7 @@ import {
 import type {
   DbConnection,
   InlineOutputCharLimit,
+  LiveStreamBuffer,
   ScopedItemRef,
   StoredEventRow,
 } from "@cloudroom/db";
@@ -158,6 +159,7 @@ interface BuildThreadTimelineOptions {
   responseByteBudget?: number;
   includeDiagnosticOperations: boolean;
   includeNestedRows?: boolean;
+  liveStreamBuffer?: LiveStreamBuffer;
   maxInlineOutputChars: InlineOutputCharLimit;
   maxSeq: number;
   page: ThreadTimelinePageRequest;
@@ -1396,7 +1398,21 @@ function buildThreadTimelineInternal(
           rows: hydrateRetainedEventOutputRows(db, storedEventSelection.rows),
         }
       : storedEventSelection;
-  const rawEventRows = eventSelection.rows;
+  const liveRows =
+    options.page.kind === "latest" && options.liveStreamBuffer
+      ? options.liveStreamBuffer.getThreadRows(thread.id, snapshot.maxSeq)
+      : [];
+  const rawEventRows =
+    liveRows.length > 0
+      ? [...eventSelection.rows, ...liveRows]
+      : eventSelection.rows;
+  const effectiveOwnedSequenceEnd =
+    liveRows.length > 0
+      ? Math.max(
+          eventSelection.ownedSequenceEnd,
+          liveRows[liveRows.length - 1]!.sequence,
+        )
+      : eventSelection.ownedSequenceEnd;
   profile.eventDataBytes = byteLengthOfStoredEventRows(rawEventRows);
   profile.eventRowCount = rawEventRows.length;
   profile.selectionStrategy = eventSelection.strategy;
@@ -1497,7 +1513,7 @@ function buildThreadTimelineInternal(
         maxBytes:
           options.responseByteBudget ?? THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
         ownedSequenceStart: eventSelection.ownedSequenceStart,
-        ownedSequenceEnd: eventSelection.ownedSequenceEnd,
+        ownedSequenceEnd: effectiveOwnedSequenceEnd,
         knownHasOlderSegments: eventSelection.knownHasOlderSegments,
         page: eventSelection.paginationPage,
         rows: projectedTimelineRows,

@@ -549,6 +549,12 @@ const commandHandlers: CommandHandlerMap = {
     ),
   "turn.submit": (command, options) =>
     withRetainedThreadEnvironment(command, options, async () => {
+      if (options.sessionSignal?.aborted === true) {
+        throw new ExpectedCommandDispatchError(
+          "session_closed",
+          "Server session closed before message was sent.",
+        );
+      }
       const entry = await ensureThreadRuntime(command, options);
       return submitTurn(command, entry, options);
     }),

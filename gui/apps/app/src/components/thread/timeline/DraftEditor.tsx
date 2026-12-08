@@ -14,6 +14,15 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useClipboardCopy } from "@/lib/clipboard";
 import { draftStorageKey, readDraft, writeDraft } from "@/lib/draft-edits";
+import {
+  anchorPointFromMouseEvent,
+  firstClientRect,
+  lastClientRect,
+  resolveProseAnchorSide,
+  selectionAnchorFromPointerRelease,
+  type SelectionAnchorPoint,
+  type SelectionAnchorSide,
+} from "./SelectableMessageProse.js";
 
 export interface DraftMessage {
   messageId: string;
@@ -35,7 +44,8 @@ interface Selected {
   start: number;
   end: number;
   text: string;
-  bottom: number;
+  side: SelectionAnchorSide;
+  top: number;
   left: number;
 }
 
@@ -132,14 +142,19 @@ function ActionButton({
 const SELECTION_BUTTON_CLASS =
   "flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-foreground transition-colors hover:bg-state-hover";
 
-/** Copy and Reply for the selected text. Keyed by the selection, so a new selection starts fresh. */
+/**
+ * Copy and Reply for the selected text. Keyed by the selection, so a new selection starts fresh.
+ * Like the chat selection menu, it sits above the selection, or below it after a downward drag.
+ */
 function SelectionMenu({
   text,
+  side,
   top,
   left,
   onAddToChat,
 }: {
   text: string;
+  side: SelectionAnchorSide;
   top: number;
   left: number;
   onAddToChat?: () => void;
@@ -147,7 +162,11 @@ function SelectionMenu({
   const { copied, copy } = useClipboardCopy({ text, chatMessage: true, resetMs: 1500 });
   return (
     <div
-      className="absolute z-20 flex items-center gap-0.5 rounded-lg border border-foreground/10 bg-popover p-0.5 text-[12px] shadow-lg"
+      data-draft-selection-menu=""
+      className={cn(
+        "absolute z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-foreground/10 bg-popover p-0.5 text-[12px] shadow-lg",
+        side === "top" && "-translate-y-full",
+      )}
       style={{ top, left }}
     >
       <button
@@ -209,6 +228,8 @@ export function DraftEditor({
   const textRef = useRef(original);
   const originalRef = useRef(original);
   const selectedRef = useRef<Selected | null>(null);
+  const pointerStartRef = useRef<SelectionAnchorPoint | null>(null);
+  const pointerSideRef = useRef<SelectionAnchorSide | null>(null);
   const [text, setText] = useState(original);
   const [revision, setRevision] = useState(0);
   const [selected, setSelectedState] = useState<Selected | null>(null);
@@ -275,6 +296,8 @@ export function DraftEditor({
     ) {
       return;
     }
+    // Like the chat menu, wait for the drag to end before showing the menu.
+    if (pointerStartRef.current !== null) return;
     const range = current.getRangeAt(0);
     if (
       range.collapsed ||
@@ -286,29 +309,90 @@ export function DraftEditor({
     }
     const start = textOffset(element, range.startContainer, range.startOffset);
     const end = textOffset(element, range.endContainer, range.endOffset);
+    const side =
+      resolveProseAnchorSide({
+        pointerSide: pointerSideRef.current,
+        preferTopForCoarse: false,
+        range,
+        selection: current,
+      }) ?? "top";
     const previous = selectedRef.current;
-    if (previous !== null && previous.start === start && previous.end === end) {
+    if (
+      previous !== null &&
+      previous.start === start &&
+      previous.end === end &&
+      previous.side === side
+    ) {
       return;
     }
     const selectedText = textRef.current.slice(start, end);
     if (selectedText.trim().length === 0) return;
-    const box = range.getBoundingClientRect();
+    const box =
+      (side === "bottom" ? lastClientRect(range) : firstClientRect(range)) ??
+      range.getBoundingClientRect();
     const frame = card.getBoundingClientRect();
+    const center = box.left + box.width / 2 - frame.left;
     setSelected({
       start,
       end,
       text: selectedText,
-      bottom: box.bottom - frame.top,
-      left: Math.max(8, Math.min(box.left - frame.left, frame.width - 160)),
+      side,
+      top:
+        side === "bottom"
+          ? box.bottom - frame.top + 6
+          : box.top - frame.top - 6,
+      left: Math.max(80, Math.min(center, frame.width - 80)),
     });
   }, [setSelected]);
 
   useEffect(() => {
     if (streaming) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest("[data-draft-selection-menu]") !== null
+      ) {
+        return;
+      }
+      pointerStartRef.current = anchorPointFromMouseEvent(event);
+      pointerSideRef.current = null;
+      if (selectedRef.current !== null) setSelected(null);
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      const start = pointerStartRef.current;
+      if (start === null) return;
+      pointerStartRef.current = null;
+      pointerSideRef.current =
+        selectionAnchorFromPointerRelease(start, event)?.side ?? null;
+      updateSelection();
+    };
+    const onPointerCancel = () => {
+      pointerStartRef.current = null;
+      pointerSideRef.current = null;
+      updateSelection();
+    };
+    // A drag released outside the window never sends pointerup.
+    const onWindowBlur = () => {
+      if (pointerStartRef.current !== null) onPointerCancel();
+    };
+    const onKeyDown = () => {
+      pointerSideRef.current = null;
+    };
     document.addEventListener("selectionchange", updateSelection);
-    return () =>
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("pointerup", onPointerUp, true);
+    document.addEventListener("pointercancel", onPointerCancel, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
       document.removeEventListener("selectionchange", updateSelection);
-  }, [streaming, updateSelection]);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("pointerup", onPointerUp, true);
+      document.removeEventListener("pointercancel", onPointerCancel, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [setSelected, streaming, updateSelection]);
 
   const onInput = useCallback(() => {
     const element = editorRef.current;
@@ -377,7 +461,8 @@ export function DraftEditor({
         <SelectionMenu
           key={`${selected.start}:${selected.end}`}
           text={selected.text}
-          top={selected.bottom + 6}
+          side={selected.side}
+          top={selected.top}
           left={selected.left}
           onAddToChat={
             message.onAddToChat

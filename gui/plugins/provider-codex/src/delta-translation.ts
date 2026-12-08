@@ -1341,6 +1341,8 @@ function windowsSandboxSetupWarning(
   ];
 }
 
+const MCP_ACCESS_DENIED = /permission denied|access is denied/i;
+
 // Codex MCP errors can quote URLs, headers and rejected credentials, so a
 // warning shows only a fixed reason picked from the error, never its text.
 const MCP_STARTUP_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -1349,6 +1351,7 @@ const MCP_STARTUP_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
     /\b40[13]\b|unauthori[sz]ed|forbidden|auth required|invalid (credential|api.?key|token)/i,
     "It rejected the sign-in or key.",
   ],
+  [MCP_ACCESS_DENIED, "It was denied access."],
   [/timed out|timeout/i, "It took too long to start."],
   [
     /os error 2\b|no such file|cannot find the file|program not found|not recognized as/i,
@@ -1375,12 +1378,44 @@ export function codexMcpStartupReason(params: {
   const { name, error, failureReason } = params;
   if (failureReason === "reauthenticationRequired")
     return "It needs a sign-in.";
-  if (typeof error !== "string") return "Codex did not say why.";
+  if (typeof error !== "string" || !error.trim())
+    return "Codex did not say why.";
   // Codex quotes the name in its error, so `timeout-tools` is not a timeout.
-  const text =
-    typeof name === "string" && name ? error.replaceAll(name, "") : error;
-  const match = MCP_STARTUP_REASONS.find(([pattern]) => pattern.test(text));
-  return match?.[1] ?? "Codex did not say why.";
+  const named = typeof name === "string" && name;
+  const main = named ? error.replaceAll(name, "") : error;
+  const match = MCP_STARTUP_REASONS.find(([pattern]) => pattern.test(main));
+  if (match) return match[1];
+  // Only if that finds nothing, and only for access denied, a match that runs
+  // past the name counts, so a server named Access keeps "Access is denied".
+  const denied = [...error.matchAll(new RegExp(MCP_ACCESS_DENIED, "gi"))].some(
+    (m) => !fromName(error, name, m.index, m.index + m[0].length),
+  );
+  return denied
+    ? "It was denied access."
+    : "Codex gave an error that Cloudroom does not show.";
+}
+
+// A match inside a copy of the name, or touching a copy that is part of a
+// longer word (time in /timeout-tools/), comes from the name, not the error.
+function fromName(
+  error: string,
+  name: unknown,
+  start: number,
+  end: number,
+): boolean {
+  if (typeof name !== "string" || !name) return false;
+  for (
+    let at = error.indexOf(name);
+    at !== -1;
+    at = error.indexOf(name, at + 1)
+  ) {
+    const stop = at + name.length;
+    if (end <= at || stop <= start) continue;
+    if (at <= start && end <= stop) return true;
+    if (/\w/.test(error[at - 1] ?? "") || /\w/.test(error[stop] ?? ""))
+      return true;
+  }
+  return false;
 }
 
 export function translateCodexEventToDeltas(

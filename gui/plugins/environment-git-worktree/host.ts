@@ -246,6 +246,7 @@ export function createWorktreeHostEntry({ spares = true } = {}) {
                       targetPath,
                       branchName: input.branchName,
                       startPoint,
+                      branchAlreadyChecked: true,
                       signal: context.signal,
                     }),
             ownWorktreesRoot: worktreesRoot,

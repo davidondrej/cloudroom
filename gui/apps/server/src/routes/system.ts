@@ -314,8 +314,25 @@ export function registerSystemRoutes(
           ? showUnhandledProviderEvents
           : diagnosticValue,
     });
+    // A phone over Connect may turn these on, never off (#3550).
+    if (
+      getGateAuthKind(context) !== null &&
+      ((current.commandGuardEnabled && !updatedSettings.commandGuardEnabled) ||
+        (current.macCommandReviewEnabled && !updatedSettings.macCommandReviewEnabled))
+    )
+      throw new ApiError(
+        403,
+        "forbidden",
+        "Turn off Command Guard or Mac command review on the computer, not remotely",
+      );
     if (updatedSettings.macCommandReviewEnabled !== current.macCommandReviewEnabled) {
       await setMacCommandReview(deps, updatedSettings.macCommandReviewEnabled);
+    }
+    if (getGateAuthKind(context) !== null) {
+      // A desktop save may have turned them on during the await; never write off over it.
+      const latest = getAppSettings(deps.db);
+      updatedSettings.commandGuardEnabled ||= latest.commandGuardEnabled;
+      updatedSettings.macCommandReviewEnabled ||= latest.macCommandReviewEnabled;
     }
     setAppSettings(deps.db, updatedSettings);
     deps.telemetry.setEnabled(updatedSettings.telemetryEnabled);

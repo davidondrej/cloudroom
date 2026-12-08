@@ -189,9 +189,12 @@ async function resolve(
           }),
         ]),
       );
-    } catch {
+    } catch (error) {
       args.signal.throwIfAborted();
-      throw new Error("Server access provider is unavailable");
+      // Keep the plugin boundary's scrubbed reason, but never echo invalid output (#3828).
+      throw error instanceof z.ZodError
+        ? new Error("Server access provider returned an invalid availability")
+        : error;
     } finally {
       if (onAbort) args.signal.removeEventListener("abort", onAbort);
     }
