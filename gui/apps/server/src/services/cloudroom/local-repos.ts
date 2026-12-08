@@ -54,11 +54,37 @@ export async function repoHome(): Promise<string> {
   return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? join(home, "code");
 }
 
+/** `name` as one folder name (#3919): "/" becomes "-", and "." or ".." becomes "project". Windows also
+ *  forbids \ <>:"|?*, control characters, a trailing dot or space, and device names such as CON. */
+export function cloneFolderName(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const windows = platform === "win32";
+  let safe = name.replace(
+    windows ? /[<>:"/\\|?*\u0000-\u001f]+/gu : /[/\u0000]+/gu,
+    "-",
+  );
+  if (windows) safe = safe.replace(/^\s+|[\s.]+$/gu, "");
+  if (/^\.{0,2}$/u.test(safe)) return "project";
+  return windows && /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/iu.test(safe)
+    ? `project-${safe}`
+    : safe;
+}
+
 /** A free folder for a new clone of `name`: <repo home>/<name>, then <name>-2, <name>-3, and so on. */
-export async function cloneTarget(name: string): Promise<string> {
+export async function cloneTarget(projectName: string): Promise<string> {
   const home = await repoHome();
+  const name = cloneFolderName(projectName);
   for (let n = 1; ; n++) {
     const path = join(home, n === 1 ? name : `${name}-${n}`);
-    if (!(await stat(path).then(() => true, () => false))) return path;
+    // lstat: a dangling link also takes the name.
+    if (
+      !(await lstat(path).then(
+        () => true,
+        () => false,
+      ))
+    )
+      return path;
   }
 }

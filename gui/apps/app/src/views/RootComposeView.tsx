@@ -811,7 +811,9 @@ function RootComposeSurface({
     () => setProjectPickerOpened(true),
     [],
   );
-  const projectSuggestions = useProjectSuggestions(projectPickerOpened);
+  const projectSuggestions = useProjectSuggestions(
+    !isHidden && projectPickerOpened,
+  );
   const [rootComposeIntent, setRootComposeIntent] = useAtom(
     rootComposeIntentAtom,
   );
@@ -1047,7 +1049,7 @@ function RootComposeSurface({
 
   const providerCliStatus = useHostProviderCliStatus({
     hostId: rootProjectHostId,
-    enabled: rootProjectHostId !== null,
+    enabled: !isHidden && rootProjectHostId !== null,
   });
   const { queuedJobKeys, runningJobKey, startInstall } =
     useProviderCliInstallRunner();
@@ -1137,7 +1139,7 @@ function RootComposeSurface({
     null,
   );
   const rootPanelEnvironmentQuery = useEnvironment(rootPanelEnvironmentId, {
-    enabled: rootPanelEnvironmentId !== null,
+    enabled: !isHidden && rootPanelEnvironmentId !== null,
     staleTime: 5_000,
   });
   const rootPanelEnvironment = rootPanelEnvironmentQuery.data;
@@ -1178,18 +1180,22 @@ function RootComposeSurface({
     checkThreadStorageFileExists: checkRootThreadStorageFileExists,
     threadStorageFiles: rootThreadStorageFiles,
   } = useThreadStorageViewer({
-    fileListEnabled: shouldLoadThreadStorageFileList({
-      hasThread: rootPanelThreadId !== null,
-      isSecondaryPanelOpen,
-      secondaryTabs: fixedPanelTabsState.secondary.tabs,
-    }),
+    fileListEnabled:
+      !isHidden &&
+      shouldLoadThreadStorageFileList({
+        hasThread: rootPanelThreadId !== null,
+        isSecondaryPanelOpen,
+        secondaryTabs: fixedPanelTabsState.secondary.tabs,
+      }),
     threadId: rootPanelThreadId ?? undefined,
   });
   const environmentTerminalsListQuery = useEnvironmentTerminals(
     rootPanelEnvironmentId ?? "",
     {
       enabled:
-        isSecondaryPanelOpen && rootPanelTerminalTarget?.kind === "environment",
+        !isHidden &&
+        isSecondaryPanelOpen &&
+        rootPanelTerminalTarget?.kind === "environment",
     },
   );
   const globalTerminalsListQuery = useTerminals(
@@ -1204,7 +1210,9 @@ function RootComposeSurface({
       : null,
     {
       enabled:
-        isSecondaryPanelOpen && rootPanelTerminalTarget?.kind === "host_path",
+        !isHidden &&
+        isSecondaryPanelOpen &&
+        rootPanelTerminalTarget?.kind === "host_path",
     },
   );
   const loadedTerminalSessions = useMemo(

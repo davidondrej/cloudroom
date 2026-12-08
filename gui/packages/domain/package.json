@@ -44,6 +44,11 @@
       "types": "./src/cloud-login.ts",
       "default": "./src/cloud-login.ts"
     },
+    "./provider-model-catalog": {
+      "source": "./src/provider-model-catalog.ts",
+      "types": "./src/provider-model-catalog.ts",
+      "default": "./src/provider-model-catalog.ts"
+    },
     "./update-state": {
       "source": "./src/update-state.ts",
       "types": "./src/update-state.ts",

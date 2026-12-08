@@ -123,6 +123,21 @@ describe("Cloud thread deletion hardening", () => {
     });
   });
 
+  it("keeps running when a Codex sandbox leaves an empty mode-444 cloudroom.json (#3947)", async () => {
+    await withTestHarness(async (harness) => {
+      await writeFile(join(harness.deps.config.dataDir, "cloudroom.json"), "", { mode: 0o444 });
+      const warn = vi.spyOn(harness.deps.logger, "warn");
+      const service = cloudroom(harness.deps);
+      const auth = (service as unknown as { auth: { syncLogins(): Promise<void>; uploadMacConfig(): Promise<void> } }).auth;
+      // Background copies, never awaited at start or on the 1.5 s timer: they resolve instead of crashing the server.
+      await expect(auth.syncLogins()).resolves.toBeUndefined();
+      await expect(auth.uploadMacConfig()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ error: "The private Cloudroom connection could not be read safely." }), "Logins could not be copied");
+      // A foreground call keeps its clear error.
+      await expect(service.copyLoginsNow()).rejects.toMatchObject({ status: 503, body: { code: "cloudroom_config_invalid" } });
+    });
+  });
+
   it("rejects non-JSON/HTML 200 replies on sandbox remove and accepts matching deleted JSON", async () => {
     let mode: "html" | "deleted" = "html";
     const server = createServer(async (req, res) => {

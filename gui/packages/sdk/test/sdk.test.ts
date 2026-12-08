@@ -2051,6 +2051,8 @@ describe("@cloudroom/sdk", () => {
     ["socket closed", ["UND_ERR_SOCKET", "idle"], 2, true],
     ["lasting resets", Array(4).fill("ECONNRESET"), 4, false],
     ["refused", ["ECONNREFUSED"], 1, false],
+    // A refusal after the server answered is a local server restart (#3872).
+    ["refused after an answer", ["active", "ECONNREFUSED", "idle"], 3, true],
     ["one relay 502", ["502", "idle"], 2, true],
     ["lasting relay 502s", Array(4).fill("502"), 4, false],
     [

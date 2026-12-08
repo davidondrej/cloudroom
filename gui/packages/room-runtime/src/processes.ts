@@ -103,9 +103,12 @@ export function spawnManaged(args: {
   });
   let spawnError: Error | null = null;
   const spawnFailed = new Promise<ProcessExitResult>((resolve) => {
-    childProcess.once("error", (error) => {
-      spawnError = error;
-      resolve({ code: 1, signal: null });
+    childProcess.on("error", (error) => {
+      // Only a pre-spawn error (no pid) means the child never started; keep listening so later signal errors stay handled.
+      if (childProcess.pid === undefined && spawnError === null) {
+        spawnError = error;
+        resolve({ code: 1, signal: null });
+      }
     });
   });
   return {

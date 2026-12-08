@@ -148,7 +148,7 @@ export class CloudHostBridge {
 
   /** A thread's newest `limit` user messages and agent replies, for another thread's agent (ADR 0286). */
   recentMessages(threadId: string, limit: number): { messages: ThreadMessage[]; cut: boolean } {
-    const rows = threadMessageRows(this.deps.db, threadId, { newest: limit + 1 });
+    const rows = threadMessageRows(this.deps.db, threadId, { newest: limit + 1 }, this.deps.historyStore);
     return { messages: messagesFromRows(rows.slice(-limit)), cut: rows.length > limit };
   }
 

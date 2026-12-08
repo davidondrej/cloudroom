@@ -37,6 +37,7 @@ import { createAutomationId } from "./ids.js";
 import {
   providerRoutingForEnvironment,
   requireOfferedModel,
+  type OfferedModelsRead,
   requireReasoningLevel,
   requireServiceTier,
   resolvePermissionMode,
@@ -104,7 +105,11 @@ export interface AutomationService {
     projectId: string;
     automationId: string;
   }): Promise<AutomationReadResult>;
-  create(input: ResolvedCreateAutomationInput): Promise<AutomationResponse>;
+  /** `models`: the read a template's model fallback already made where the loop runs, so the check reuses it (#3907). */
+  create(
+    input: ResolvedCreateAutomationInput,
+    models?: OfferedModelsRead | null,
+  ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
   delete(input: {
     projectId: string;
@@ -403,6 +408,7 @@ async function checkLoopModels(
   projectId: string,
   execution: AutomationExecution,
   stored?: AutomationExecution,
+  models?: OfferedModelsRead | null,
 ): Promise<void> {
   if (execution.mode !== "agent" || execution.targetThreadId !== undefined)
     return;
@@ -418,7 +424,13 @@ async function checkLoopModels(
   for (const agent of [execution, ...(execution.agents ?? [])]) {
     if (checked.has(key(agent))) continue;
     checked.add(key(agent));
-    await requireOfferedModel(bb, agent, execution.environment, projectId);
+    await requireOfferedModel(
+      bb,
+      agent,
+      execution.environment,
+      projectId,
+      models,
+    );
   }
 }
 
@@ -701,7 +713,7 @@ export function createAutomationService(args: {
       );
     },
 
-    async create(payload) {
+    async create(payload, models) {
       const project = await requireProjectAvailable(bb, payload.projectId);
       assertLoopWorkspace(project, payload.execution);
       const now = Date.now();
@@ -718,7 +730,13 @@ export function createAutomationService(args: {
           providerRoutingForEnvironment(payload.execution.environment),
         );
       }
-      await checkLoopModels(bb, payload.projectId, payload.execution);
+      await checkLoopModels(
+        bb,
+        payload.projectId,
+        payload.execution,
+        undefined,
+        models,
+      );
       if (
         payload.execution.mode === "script" &&
         payload.execution.script === undefined

@@ -4,6 +4,14 @@ import { z } from "zod";
 export const DEFAULT_GOAL = 30;
 /** Counts at which the Director offers early graduation in chat (highest first). */
 export const GRADUATE_MILESTONES = [20, 10] as const;
+/** Minimum learnings kept and acceptance ratio required to offer Autonomous right after saving a scan. */
+export const POST_SCAN_MIN_KEPT = 10;
+export const POST_SCAN_MIN_RATIO = 0.7;
+
+export function qualifiesForPostScanAutonomous(keptCount: number, totalCount: number): boolean {
+  return keptCount >= POST_SCAN_MIN_KEPT && totalCount > 0 && keptCount / totalCount > POST_SCAN_MIN_RATIO;
+}
+
 export type DirectorModeSetting = "learning" | "autonomous";
 export type DirectorState = "off" | DirectorModeSetting;
 

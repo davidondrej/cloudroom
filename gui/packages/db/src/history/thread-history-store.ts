@@ -13,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { ThreadEventType } from "@cloudroom/domain";
 import type { StoredEventRow } from "../data/events.js";
@@ -72,6 +72,19 @@ function safeThreadDirName(threadId: string): string {
   return threadId.replace(/[^a-zA-Z0-9._-]/gu, "_");
 }
 
+function fsyncDirSync(dirPath: string): void {
+  try {
+    const fd = openSync(dirPath, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Directory fsync is unsupported on Windows and some virtual filesystems.
+  }
+}
+
 function atomicWriteFileSync(filePath: string, data: string | Buffer, fsyncFile = false): void {
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   if (fsyncFile) {
@@ -86,6 +99,9 @@ function atomicWriteFileSync(filePath: string, data: string | Buffer, fsyncFile 
     writeFileSync(tmpPath, data);
   }
   renameSync(tmpPath, filePath);
+  if (fsyncFile) {
+    fsyncDirSync(dirname(filePath));
+  }
 }
 
 function truncateOversizedField(value: unknown): { changed: boolean; value: unknown } {
@@ -260,6 +276,66 @@ export class ThreadHistoryStore {
 
   hasHistory(threadId: string): boolean {
     return existsSync(join(this.threadDir(threadId), META_FILE_NAME));
+  }
+
+  /**
+   * Verifies directly on disk (bypassing RAM cache) that every `.jsonl.gz` segment and
+   * `tail.jsonl` decompresses cleanly and matches `meta.json`. Used before deleting any
+   * backup rows from SQLite.
+   */
+  verifyIntegritySync(threadId: string): {
+    ok: boolean;
+    rows: StoredEventRow[];
+    sequences: Set<number>;
+  } {
+    const meta = this.readMeta(threadId);
+    const dir = this.threadDir(threadId);
+    if (!meta || !existsSync(dir)) {
+      return { ok: false, rows: [], sequences: new Set() };
+    }
+    try {
+      const segments: { file: string; first: number }[] = [];
+      let hasTail = false;
+      for (const entry of readdirSync(dir)) {
+        if (entry === TAIL_FILE_NAME) {
+          hasTail = true;
+          continue;
+        }
+        const match = SEGMENT_FILE_PATTERN.exec(entry);
+        if (match) {
+          segments.push({ file: entry, first: Number(match[1]) });
+        }
+      }
+      segments.sort((a, b) => a.first - b.first);
+
+      const bySeq = new Map<number, StoredEventRow>();
+      for (const seg of segments) {
+        const text = gunzipSync(readFileSync(join(dir, seg.file))).toString("utf8");
+        for (const line of text.split("\n")) {
+          if (line.length === 0) continue;
+          const row = JSON.parse(line) as StoredEventRow;
+          bySeq.set(row.sequence, row);
+        }
+      }
+      if (hasTail) {
+        const tailText = readFileSync(join(dir, TAIL_FILE_NAME), "utf8");
+        for (const line of tailText.split("\n")) {
+          if (line.length === 0) continue;
+          const row = JSON.parse(line) as StoredEventRow;
+          bySeq.set(row.sequence, row);
+        }
+      }
+      const rows = [...bySeq.values()].sort((a, b) => a.sequence - b.sequence);
+      const maxSeq = rows.length > 0 ? rows[rows.length - 1]!.sequence : 0;
+      if (meta.count > 0 && (rows.length === 0 || maxSeq < meta.maxSeq)) {
+        return { ok: false, rows: [], sequences: new Set() };
+      }
+      this.setCache(threadId, rows);
+      return { ok: true, rows, sequences: new Set(bySeq.keys()) };
+    } catch {
+      this.deleteCache(threadId);
+      return { ok: false, rows: [], sequences: new Set() };
+    }
   }
 
   getMaxSequence(threadId: string): number {
@@ -477,9 +553,10 @@ export class ThreadHistoryStore {
     const lastSeq = tailRows[tailRows.length - 1]!.sequence;
     const segPath = join(dir, segmentFileName(firstSeq, lastSeq));
     const gz = gzipSync(Buffer.from(serializeJsonl(tailRows), "utf8"), { level: 6 });
-    atomicWriteFileSync(segPath, gz);
+    atomicWriteFileSync(segPath, gz, true);
     try {
       unlinkSync(tailPath);
+      fsyncDirSync(dir);
     } catch {
       // Ignore if already removed by delete/truncate.
     }
@@ -491,6 +568,7 @@ export class ThreadHistoryStore {
           ...prevMeta,
           lastCompactedSeq: Math.max(prevMeta.lastCompactedSeq, lastSeq),
         } satisfies ThreadHistoryMeta),
+        true,
       );
     }
     this.tailCounts.set(threadId, 0);

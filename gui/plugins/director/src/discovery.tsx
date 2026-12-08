@@ -114,7 +114,8 @@ export function Discovery() {
 /** The line itself. `rule: null` is the quiet state after Delegate. */
 export function OfferLine({ rule, icon, color, busy, error, onDelegate }: { rule: string | null; icon: string; color: string; busy: boolean; error: string | null; onDelegate(): void }) {
   const tint = color || "var(--primary)";
-  const line = "h-px min-w-4 flex-1 from-transparent to-border";
+  // Neutral hairline: the default theme tints `--border` with electric lime.
+  const line = "h-px min-w-4 flex-1 from-transparent to-foreground/18";
   return (
     <div data-director-offer="" data-room-plugin="director" role="separator" aria-label={rule === null ? "Delegated to the Director" : "The Director can handle this thread"} className="mt-3 px-2" style={{ "--director-tint": tint } as CSSProperties}>
       <style>{OFFER_CSS}</style>

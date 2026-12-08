@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { threadNotFoundHint } from "../action.js";
+import { describe, expect, it, vi } from "vitest";
+import { action, CliExitError, threadNotFoundHint } from "../action.js";
 import { getErrorMessage } from "../commands/helpers.js";
 
 describe("getErrorMessage", () => {
@@ -67,5 +67,25 @@ describe("threadNotFoundHint", () => {
     // The folder and the URL name different apps: which one answered is unknown.
     expect(threadNotFoundHint({ ROOM_DATA_DIR: b, ROOM_SERVER_URL: "http://[::1]:4321" }, home)).toBe("");
     expect(threadNotFoundHint({ ROOM_DATA_DIR: a, ROOM_SERVER_URL: "http://127.0.0.1:4321" }, home)).toContain("asked the Cloudroom app at a.cloudroom.run");
+  });
+});
+
+describe("action", () => {
+  it("keeps a failure's exit code when its release folder is gone (#3872)", async () => {
+    vi.doMock("../plugin-cli-proxy.js", () => {
+      throw new Error("Cannot find module plugin-cli-proxy-7ECIRZJM.js");
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await action(async () => {
+        throw new CliExitError("children still work", 2);
+      })();
+      expect(process.exitCode).toBe(2);
+      expect(console.error).toHaveBeenCalledWith("Error: children still work");
+    } finally {
+      process.exitCode = undefined;
+      vi.doUnmock("../plugin-cli-proxy.js");
+      vi.restoreAllMocks();
+    }
   });
 });

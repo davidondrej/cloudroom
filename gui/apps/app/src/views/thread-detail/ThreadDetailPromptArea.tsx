@@ -551,7 +551,7 @@ export function ThreadDetailPromptArea({
   const defaultExecutionOptionsQuery = useThreadDefaultExecutionOptions(
     thread.id,
     {
-      enabled: !isCloud,
+      enabled: isPaneVisible && !isCloud,
     },
   );
   const defaultExecutionOptions = isCloud && cloudState.data
@@ -574,7 +574,7 @@ export function ThreadDetailPromptArea({
   const isDefaultExecutionOptionsLoading =
     defaultExecutionOptionsState === "loading";
   const queuedMessagesQuery = useThreadQueuedMessages(thread.id, {
-    enabled: true,
+    enabled: isPaneVisible,
   });
   const queuedMessages = queuedMessagesQuery.data ?? EMPTY_QUEUED_MESSAGES;
   const queuedMessagesPending =
@@ -613,7 +613,7 @@ export function ThreadDetailPromptArea({
   const { data: promptHistoryEntries = [] } = useThreadPromptHistory(
     thread.id,
     {
-      enabled: promptHistoryEnabled,
+      enabled: isPaneVisible && promptHistoryEnabled,
     },
   );
   const createQueuedMessage = useCreateThreadQueuedMessage();
@@ -766,7 +766,7 @@ export function ThreadDetailPromptArea({
     executionInputSources,
   } = useThreadCreationOptions({
     cloud: isCloud,
-    enabled: thread.archivedAt === null,
+    enabled: isPaneVisible && thread.archivedAt === null,
     environmentId: thread.environmentId ?? undefined,
     environmentHostId,
     scope: "component-local",

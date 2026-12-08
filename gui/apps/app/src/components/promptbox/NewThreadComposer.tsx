@@ -110,9 +110,10 @@ import {
 import { usePromptBoxMachinePreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
 import { agentExecutionTarget, saveNewThreadMachine, saveStartedMachine, startingExecutionTarget } from "@/hooks/useStartingMachine";
 import { useCloudVps, vpsSummary } from "@/components/settings/VpsSettings";
+import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
+import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 
 const CLOUD_TARGET_KEY = "cloudroom.cloudTarget";
-import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 import type { ExecutionPermissionConfig } from "@/components/promptbox/ExecutionControls";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { useComposerTextEffects } from "@/lib/composer-text-effects";
@@ -597,8 +598,9 @@ export function NewThreadComposer({
   focusRequest,
   children,
 }: NewThreadComposerProps) {
+  const isPaneVisible = !(useOptionalPaneContext()?.isHidden ?? false);
   const navigate = useNavigate();
-  const cloudConnection = useCloudroomConnection();
+  const cloudConnection = useCloudroomConnection(isPaneVisible);
   const cloudLocked = useCloudLocked();
   const [storedExecutionTarget, setExecutionTarget] = useState<
     "local" | "cloud"
@@ -703,7 +705,7 @@ export function NewThreadComposer({
     [sidebarNavigationQuery.data],
   );
 
-  const hostsQuery = useHosts();
+  const hostsQuery = useHosts({ enabled: isPaneVisible });
   const availableHosts = useMemo(
     () => selectHosts(hostsQuery.data, "persistent"),
     [hostsQuery.data],
@@ -806,7 +808,7 @@ export function NewThreadComposer({
     ],
   );
   const { providers: machineProviders } = useSystemMachineProviders();
-  const pluginList = usePluginList({ enabled: true });
+  const pluginList = usePluginList({ enabled: isPaneVisible });
 
   const composerSeedSignature = JSON.stringify([
     draftStorage,
@@ -1024,6 +1026,7 @@ export function NewThreadComposer({
     { projectId },
     {
       enabled:
+        isPaneVisible &&
         currentProject !== undefined &&
         currentProject.defaultExecutionOptions === null,
     },
@@ -1049,6 +1052,7 @@ export function NewThreadComposer({
       seed?.permissionMode === undefined);
   const creationOptions = useThreadCreationOptions({
     cloud: !cloudLocked && (macIsOff() || storedExecutionTarget === "cloud"),
+    enabled: isPaneVisible,
     scope: selectionScope,
     preferenceProjectId: projectId,
     resetKey: `${projectId}\0${composerSeedSignature}`,
@@ -1137,7 +1141,7 @@ export function NewThreadComposer({
   const agyNeedsLogin = agyState !== "ready";
   const cloudAgentMissing = cloudKnown && !cloudHarness(cloudConnection.data, selectedProviderId);
   // Most first Cloud prompts that failed were Claude Code with no Claude login anywhere: the strip in the composer says so first.
-  const claudeMissing = useCloudClaudeMissing(executionTarget === "cloud" && !vps.isLoading && !vps.isError && !landsOnVps && !cloudQueue && !cloudAgentMissing && selectedProviderId === "claude-code");
+  const claudeMissing = useCloudClaudeMissing(isPaneVisible && executionTarget === "cloud" && !vps.isLoading && !vps.isError && !landsOnVps && !cloudQueue && !cloudAgentMissing && selectedProviderId === "claude-code");
   const cloudChoiceReason: CloudChoiceReason | null = cloudLocked
     ? "signed_out"
     : storedExecutionTarget === "cloud" && executionTarget === "local"
@@ -1769,7 +1773,7 @@ export function NewThreadComposer({
   const promptHistoryEnabled = usePromptHistoryEnabled();
   const { data: projectPromptHistory = [] } = useProjectPromptHistory(
     projectId,
-    { enabled: promptHistoryEnabled && sidebarNavigationSettled },
+    { enabled: isPaneVisible && promptHistoryEnabled && sidebarNavigationSettled },
   );
   const promptHistoryDrafts = useMemo(
     () => promptHistoryEntriesToDrafts(projectPromptHistory),

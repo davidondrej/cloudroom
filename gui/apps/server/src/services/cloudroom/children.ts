@@ -28,6 +28,8 @@ import {
   harnessProfile,
   isCloudThread,
   LABEL_FIELDS,
+  LOOP_RUN_SESSION,
+  LOOPS_PLUGIN_ID,
   publicError,
   takesNoEffort,
   WEBSITE_CHILD,
@@ -228,6 +230,9 @@ export class CloudChildren {
       const thread = this.rt.host.createThread(tx, {
         id: run.thread, executionTarget: "cloud", projectId: run.project, providerId,
         ...(parent ? { parentThreadId: parent.id } : {}),
+        // A Loop run carries the Loops tag like a Local one, so the Director scan skips it. Only a Loop run's session
+        // starts `cr_auto_` (web/lib/automations.ts requestFor); a launch or phone thread's may not keep its prefix.
+        ...(LOOP_RUN_SESSION.test(run.session) ? { originPluginId: LOOPS_PLUGIN_ID } : {}),
         title: run.title, titleFallback: parent ? `${HARNESS_NAMES[providerId as CloudProvider] ?? "Cloud"} child` : "Loop run", status: "pending",
       });
       tx.insert(cloudroomThreads).values({

@@ -30,7 +30,10 @@ function dayOf(range: Range, at: number): number {
 const dateOf = (range: Range, day: number) =>
   new Date(range.start + range.offset + day * DAY_MS).toISOString().slice(0, 10);
 
-/** Hours agents spent in turns per day, Local and Cloud. A turn past midnight is split between its days. */
+/**
+ * Hours agents spent in turns per day, Local and Cloud. A turn past midnight is split between its days. Late Cloud
+ * history leaves a thread's `updated_at` as it was (cloudroom/events.ts `projectShown`), so its newest event counts too.
+ */
 export function agentHours(db: DbQueryConnection, range: Range) {
   const rows = db.all<{ thread: string; turn: string; startedAt: number; completedAt: number; target: string }>(sql`
     SELECT c.thread_id AS thread, c.turn_id AS turn, MAX(s.created_at) AS startedAt, MAX(c.created_at) AS completedAt, t.execution_target AS target
@@ -39,7 +42,7 @@ export function agentHours(db: DbQueryConnection, range: Range) {
         ON c.thread_id = t.id AND c.type = 'turn/completed'
       INNER JOIN events AS s INDEXED BY events_thread_turn_type_item_sequence_idx
         ON s.thread_id = c.thread_id AND s.turn_id = c.turn_id AND s.type = 'turn/started'
-    WHERE t.updated_at >= ${range.start}
+    WHERE (t.updated_at >= ${range.start} OR t.last_activity_at >= ${range.start})
       AND c.created_at >= ${range.start}
       AND c.turn_id IS NOT NULL
       AND c.parent_tool_call_id IS NULL

@@ -7,6 +7,7 @@ import {
   DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS,
   DEFAULT_THREAD_WAIT_TIMEOUT_MS,
   retryConnectionReset,
+  SERVER_RESTART_GRACE_MS,
   ThreadWaitTimeoutError,
   ThreadWaitUnreachableError,
 } from "./areas/threads.js";
@@ -107,6 +108,7 @@ export {
   DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS,
   DEFAULT_THREAD_WAIT_TIMEOUT_MS,
   retryConnectionReset,
+  SERVER_RESTART_GRACE_MS,
   ThreadWaitTimeoutError,
   ThreadWaitUnreachableError,
 };

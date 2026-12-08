@@ -99,7 +99,10 @@ export function spawnLoggedProcess(args: SpawnLoggedProcessArgs): ChildProcess {
     ).unref();
     const stopLogCap = (): void => clearInterval(timer);
     child.once("close", stopLogCap);
-    child.once("error", stopLogCap);
+    // Only a failed spawn (no pid) never emits "close"; keep listening so later signal errors don't stop log capping or throw.
+    child.on("error", () => {
+      if (child.pid === undefined) stopLogCap();
+    });
     return child;
   } finally {
     closeSync(fd);

@@ -1157,9 +1157,12 @@ export default async function plugin(room: RoomPluginApi) {
       ]);
     }
     const needsCloud = macNeedsCloud();
-    return rows("claude-code", mac?.email ?? null, macLogin()).map((row) =>
-      row.id === LOCAL && needsCloud ? { ...row, needsSignIn: true } : row,
-    );
+    const macRemote = macCloudReady();
+    return rows("claude-code", mac?.email ?? null, macLogin()).map((row) => ({
+      ...row,
+      ...(row.id === LOCAL && needsCloud ? { needsSignIn: true } : {}),
+      remoteReady: row.id === LOCAL ? macRemote : true,
+    }));
   };
   // "This Mac" is the Mac's own Cursor login and stays selectable: Cloud then uses a copy of it, as before accounts.
   const cursorView = async (): Promise<AccountView[]> => {
@@ -2209,6 +2212,16 @@ export default async function plugin(room: RoomPluginApi) {
     },
   );
 
+  const claudeTokenEnv = (
+    token: string,
+    plan: string | null | undefined,
+    reason: string,
+  ) => [
+    { name: "CLAUDE_CODE_OAUTH_TOKEN", value: token, reason },
+    { name: "CLAUDE_CODE_SUBSCRIPTION_TYPE", value: plan ?? "", reason },
+    { name: "ANTHROPIC_API_KEY", value: "", reason },
+  ];
+
   room.providers.experimental_contributeEnv(
     "claude-code",
     async (context: { threadId?: string; hostId?: string }) => {
@@ -2217,23 +2230,36 @@ export default async function plugin(room: RoomPluginApi) {
       const id = current("claude-code");
       noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
-      const reason = `Cloudroom account ${account?.email ?? account?.id}`;
-      // An account's one-year token works on any machine, so it never waits for host-id (#2758).
-      const secret =
-        account && !account.profile
-          ? await readSecret(account.id).catch(() => null)
-          : null;
-      if (secret) {
-        noteOwnLogin(threadId, false);
-        return [
-          { name: "CLAUDE_CODE_OAUTH_TOKEN", value: secret.accessToken, reason },
-          { name: "ANTHROPIC_API_KEY", value: "", reason },
-        ];
+      const reason = `Cloudroom account ${account?.email ?? account?.id ?? mac?.email ?? LOCAL}`;
+      // A token-only account works on any machine, so it never waits for host-id (#2758).
+      if (account && !account.profile) {
+        const secret = await readSecret(account.id).catch(() => null);
+        if (secret) {
+          noteOwnLogin(threadId, false);
+          return claudeTokenEnv(secret.accessToken, account.plan, reason);
+        }
+        noteOwnLogin(threadId, await onAnotherMachine(context.hostId));
+        room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
+        return [];
       }
-      // Another machine runs on its own login: the account's folder exists only on this computer (#531).
+      // Remote machines lack this computer's profile folders, so send the saved 1-year token instead.
       const remote = await onAnotherMachine(context.hostId);
-      noteOwnLogin(threadId, remote);
-      if (account?.profile && !remote) {
+      if (remote) {
+        const tokenId = account ? account.id : macCloudReady() ? LOCAL : null;
+        const secret = tokenId ? await readSecret(tokenId).catch(() => null) : null;
+        if (secret) {
+          noteOwnLogin(threadId, false);
+          return claudeTokenEnv(
+            secret.accessToken,
+            account ? account.plan : macCloud?.plan,
+            reason,
+          );
+        }
+        noteOwnLogin(threadId, true);
+        return [];
+      }
+      noteOwnLogin(threadId, false);
+      if (account?.profile) {
         const profile = profilePath(account.profile);
         await prepareProfile(profile).catch((error: unknown) =>
           room.log.warn(
@@ -2253,9 +2279,6 @@ export default async function plugin(room: RoomPluginApi) {
           { name: "ANTHROPIC_API_KEY", value: "", reason },
         ];
       }
-      // Otherwise this turn silently runs on this computer's own login, and only this plugin knows why (#1190).
-      if (account && !account.profile)
-        room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
       return [];
     },
   );

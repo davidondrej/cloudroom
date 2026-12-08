@@ -594,7 +594,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const setSplitLayout = useSetAtom(splitLayoutAtom);
   useFixedPanelTabsStorageMaintenance();
   const systemConfigQuery = useSystemConfig();
-  const threadDetailBootstrapQuery = useThreadDetailBootstrap(threadId);
+  const threadDetailBootstrapQuery = useThreadDetailBootstrap(threadId, {
+    enabled: isPaneVisible,
+  });
   const hasThreadDetailBootstrapSettled =
     threadDetailBootstrapQuery.isSuccess || threadDetailBootstrapQuery.isError;
   const {
@@ -604,7 +606,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     isPlaceholderData,
     error,
   } = useThread(threadId, {
-    enabled: hasThreadDetailBootstrapSettled,
+    enabled: isPaneVisible && hasThreadDetailBootstrapSettled,
     refetchOnMount: didThreadDetailBootstrapRefreshAfterMount(
       threadDetailBootstrapQuery,
     )
@@ -612,7 +614,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       : "always",
   });
   const environmentQuery = useEnvironment(thread?.environmentId, {
-    enabled: hasThreadDetailBootstrapSettled,
+    enabled: isPaneVisible && hasThreadDetailBootstrapSettled,
     staleTime: 5_000,
   });
   const environment = environmentQuery.data;
@@ -708,12 +710,19 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const threadSourceThreadId =
     thread?.sourceThreadId ??
     (thread && threadOriginKind ? thread.parentThreadId : null);
-  const { data: parentThread } = useThread(thread?.parentThreadId ?? "");
-  const { data: sourceThread } = useThread(threadSourceThreadId ?? "");
+  const { data: parentThread } = useThread(thread?.parentThreadId ?? "", {
+    enabled: isPaneVisible,
+  });
+  const { data: sourceThread } = useThread(threadSourceThreadId ?? "", {
+    enabled: isPaneVisible,
+  });
   const pendingInteractionsQuery = useThreadPendingInteractions(
     thread?.id ?? "",
     {
-      enabled: threadQueryState.status === "ready" && Boolean(thread?.id),
+      enabled:
+        isPaneVisible &&
+        threadQueryState.status === "ready" &&
+        Boolean(thread?.id),
     },
   );
   const pendingInteractions = pendingInteractionsQuery.data ?? [];
@@ -734,7 +743,10 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       : null;
   const { data: queuedMessagesForEditEligibility = [] } =
     useThreadQueuedMessages(thread?.id ?? "", {
-      enabled: threadQueryState.status === "ready" && Boolean(thread?.id),
+      enabled:
+        isPaneVisible &&
+        threadQueryState.status === "ready" &&
+        Boolean(thread?.id),
     });
   const unreadDividerState = useThreadUnreadDividerState({
     routeThreadId: threadId,
@@ -762,11 +774,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     threadStorageFilesError,
     threadStorageRootPath,
   } = useThreadStorageViewer({
-    fileListEnabled: shouldLoadThreadStorageFiles,
+    fileListEnabled: isPaneVisible && shouldLoadThreadStorageFiles,
     threadId,
   });
   const terminalsListQuery = useThreadTerminals(threadId, {
-    enabled: isSecondaryPanelOpen,
+    enabled: isPaneVisible && isSecondaryPanelOpen,
   });
   const {
     activeBrowserTab,
@@ -910,13 +922,16 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     isThreadRoot &&
     parentThreadsRequestedForThreadId === thread?.id;
   const parentThreadSubsetQuery = useProjectThreadSubset({
-    enabled: shouldLoadParentThreads,
+    enabled: isPaneVisible && shouldLoadParentThreads,
     filters: EMPTY_PROJECT_THREAD_SUBSET_FILTERS,
     projectId,
   });
   const showSubagentBar = useAtomValue(showSubagentBarAtom);
   const childThreadSubsetQuery = useChildThreads({
-    enabled: threadQueryState.status === "ready" && Boolean(thread?.id),
+    enabled:
+      isPaneVisible &&
+      threadQueryState.status === "ready" &&
+      Boolean(thread?.id),
     parentThreadId: thread?.id,
   });
   const parentThreads = useMemo(
@@ -952,6 +967,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     timelineLoading,
     timelineRows,
   } = useThreadTimelineController({
+    enabled: isPaneVisible,
     threadId,
   });
   const sendMessage = useSendThreadMessage();
@@ -1004,6 +1020,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   ]);
   const hostsQuery = useHosts({
     enabled:
+      isPaneVisible &&
       hasThreadDetailBootstrapSettled &&
       thread?.environmentId !== null &&
       thread?.environmentId !== undefined,
@@ -1464,8 +1481,10 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     activeSecondaryTab: openFixedSecondaryTab,
     clearActiveFileTabs,
     defaultMergeBaseBranch: environmentMergeBaseBranch,
+    enabled: isPaneVisible,
     environmentId: canUseGitUi ? (gitEnvironmentId ?? undefined) : undefined,
-    mergeBaseBranchOptionsEnabled: hasRequestedMergeBaseOptions,
+    mergeBaseBranchOptionsEnabled:
+      isPaneVisible && hasRequestedMergeBaseOptions,
     setThreadSecondaryPanel,
     threadId,
   });
@@ -2192,7 +2211,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     preferredDirectoryTarget,
     revealPathInFinder,
   } = useLocalOpenTargets({
-    enabled: threadOpenContext !== null,
+    enabled: isPaneVisible && threadOpenContext !== null,
     ...(threadOpenContext ? { openContext: threadOpenContext } : {}),
   });
   const threadOrigin: ThreadOrigin | null = useMemo(() => {
@@ -2260,8 +2279,10 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           })),
       [childThreadSubsetQuery.data],
     );
-  const childPendingInteractions =
-    useChildThreadPendingAttention(pendingChildThreads);
+  const childPendingInteractions = useChildThreadPendingAttention(
+    pendingChildThreads,
+    { enabled: isPaneVisible },
+  );
   const isThreadTimelinePending = timelineLoading && timelineRows.length === 0;
   useThreadOpenTiming(
     threadId,

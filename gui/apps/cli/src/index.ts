@@ -32,11 +32,11 @@ const CORE_NAMES: ReadonlySet<string> = new Set([...CORE_COMMAND_GROUPS.map((g) 
 const supportsUndici = typeof globalThis.File === "function";
 
 async function shutdown(code: number): Promise<void> {
-  if (!supportsUndici) {
-    process.exitCode = code;
-    return;
-  }
-  await (await import("./plugin-cli-proxy.js")).exitWhenIdle(code);
+  // Set first: a long command can outlive its release folder, and with it this chunk (#3872).
+  process.exitCode = code;
+  if (!supportsUndici) return;
+  const proxy = await import("./plugin-cli-proxy.js").catch(() => undefined);
+  await proxy?.exitWhenIdle(code);
 }
 
 function buildDeps(envMod: typeof import("./context-env.js")): CommandGroupDeps {

@@ -108,43 +108,66 @@ export async function requireServiceTier(
   }
 }
 
-/** A loop's model must be one its provider offers where its threads start, as a thread's is (#3815): in the project's
- *  checkout or a worktree of it, a reused folder, or no folder for a personal workspace. A folder this listing can't
- *  read (an unmanaged path), or Streamer mode hiding config.json's custom models from it, refuses nothing. */
-export async function requireOfferedModel(
-  room: {
-    sdk: {
-      system?: Pick<
-        RoomPluginApi["sdk"]["system"],
-        "config" | "executionOptions"
-      >;
-    };
-  },
-  agent: { providerId: string; model: string },
+type ModelsRoom = {
+  sdk: {
+    system?: Pick<
+      RoomPluginApi["sdk"]["system"],
+      "config" | "executionOptions"
+    >;
+  };
+};
+export type OfferedModelsRead = (
+  providerId: string,
+) => ReturnType<RoomPluginApi["sdk"]["system"]["executionOptions"]>;
+
+/** Each provider's models where a loop's threads start, read once per provider, so a template's fallback and the
+ *  model check share one read (#3907). Null where no model is checked: an unmanaged folder this listing can't read. */
+export function offeredModelsRead(
+  room: ModelsRoom,
   environment: AgentEnvironment,
   projectId: string,
-): Promise<void> {
+): OfferedModelsRead | null {
   const { system } = room.sdk;
   const workspace = environment.type === "host" ? environment.workspace : null;
   if (
     system === undefined ||
     (workspace?.type === "unmanaged" && workspace.path !== null)
   )
-    return;
-  const unoffered = await unofferedModelMessage(
-    agent.providerId,
-    agent.model,
-    () =>
+    return null;
+  const reads = new Map<string, ReturnType<OfferedModelsRead>>();
+  return (providerId) => {
+    const read =
+      reads.get(providerId) ??
       system.executionOptions({
         ...providerRoutingForEnvironment(environment),
         ...(workspace?.type === "personal" ? {} : { projectId }),
-        providerId: agent.providerId,
-      }),
+        providerId,
+      });
+    reads.set(providerId, read);
+    return read;
+  };
+}
+
+/** A loop's model must be one its provider offers where its threads start, as a thread's is (#3815): in the project's
+ *  checkout or a worktree of it, a reused folder, or no folder for a personal workspace. A folder this listing can't
+ *  read (an unmanaged path), or Streamer mode hiding config.json's custom models from it, refuses nothing. */
+export async function requireOfferedModel(
+  room: ModelsRoom,
+  agent: { providerId: string; model: string },
+  environment: AgentEnvironment,
+  projectId: string,
+  models = offeredModelsRead(room, environment, projectId),
+): Promise<void> {
+  if (models === null) return;
+  const unoffered = await unofferedModelMessage(
+    agent.providerId,
+    agent.model,
+    () => models(agent.providerId),
   );
   if (unoffered === null) return;
   const settings = await Promise.resolve()
-    .then(() => system.config())
-    .then((config) => config.generalSettings)
+    .then(() => room.sdk.system?.config())
+    .then((config) => config?.generalSettings)
     .catch(() => null);
   if (settings?.streamerMode === false) throw new Error(unoffered);
 }

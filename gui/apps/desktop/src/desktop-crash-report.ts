@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, freemem, totalmem } from "node:os";
 import { join } from "node:path";
 import { app, type BrowserWindow, type ProcessMetric } from "electron";
@@ -36,16 +36,123 @@ let stopped = false;
 const unresponsiveSince = new Map<number, number>();
 let lastMetrics: { renderer_mb: number; gpu_mb: number; renderer_count: number } | null = null;
 
-function readLogTail(filePath: string, maxLines: number, maxBytes = 8_192, maxChars = 2_800): string {
+const BACKEND_LOG_FILES = ["server-stdio.log", "host-daemon-stdio.log"] as const;
+export type BackendLogOffsets = Partial<Record<(typeof BACKEND_LOG_FILES)[number], number>>;
+
+const ANSI_ESCAPE = /\u001b\[[0-9;]*m/gu;
+const STRUCTURED_LOG_LINE = /^(\[\d{2}:\d{2}:\d{2}\]\s+(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL):\s+\[(?:server|host-daemon)\]\s+)(.*)$/u;
+const SAFE_STRUCTURED_MESSAGES = [
+  /^Shutting down host daemon\b/u,
+  /^(?:Host daemon )?[Ee]vent loop stalled\b/u,
+  /^Daemon lock\b/u,
+  /^Re-acquiring the compromised daemon lock failed\b/u,
+  /^Disconnected from server\b/u,
+  /^Waiting for server connection\b/u,
+  /^WebSocket error\b/u,
+  /^Failed to finish websocket open handling\b/u,
+  /^Memory guard check failed\b/u,
+  /^Shutdown step failed\b/u,
+  /^Self-update shutdown failed\b/u,
+  /^Startup recovery sweep failed\b/u,
+  /^Plugin startup failed\b/u,
+  /^Fatal\b/u,
+];
+const SAFE_STRUCTURED_KEYS = new Set([
+  "mode", "reason", "code", "cycle", "step",
+  "stallMs", "maxDelayMs", "p99DelayMs", "cpuMs", "gcMs", "maxGcMs", "heapUsedMb", "rssMb",
+  "count", "exitCode", "signal",
+]);
+const SAFE_RAW_CRASH_LINE =
+  /^(?:FATAL ERROR:|<--- (?:Last few GCs|JS stacktrace) --->$|Node\.js v[\d.]+$|(?:Aborted|Segmentation fault|Bus error|Killed|Trace\/BPT trap)\b|(?:Uncaught )?(?:[A-Z][A-Za-z0-9]*Error|Error)(?:\s+\[[A-Z0-9_]+\])?:)/u;
+const SAFE_INDENTED_CRASH_LINE =
+  /^(?:\s+at\s+|\s+(?:errno|code|syscall|address|port|signal):\s+|\s+\d+:\s+0x[0-9a-f]+\s+|\s+(?:Uncaught )?(?:[A-Z][A-Za-z0-9]*Error|Error)(?:\s+\[[A-Z0-9_]+\])?:)/u;
+
+function sanitizeStructuredLine(prefix: string, body: string): string | null {
+  if (!SAFE_STRUCTURED_MESSAGES.some((pattern) => pattern.test(body))) return null;
+  const jsonIndex = body.indexOf(" {");
+  if (jsonIndex === -1) return `${prefix}${body.trimEnd()}`;
+  const message = body.slice(0, jsonIndex).trimEnd();
+  try {
+    const parsed = JSON.parse(body.slice(jsonIndex + 1)) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const safe: Record<string, string | number | boolean> = {};
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!SAFE_STRUCTURED_KEYS.has(key)) continue;
+        if (typeof value === "number" || typeof value === "boolean") safe[key] = value;
+        else if (typeof value === "string") safe[key] = value.slice(0, 80);
+      }
+      if (Object.keys(safe).length > 0) return `${prefix}${message} ${JSON.stringify(safe)}`;
+    }
+  } catch {}
+  return `${prefix}${message}`;
+}
+
+/** Keeps only allowlisted Cloudroom crash/lifecycle/stall diagnostics; drops plugin stderr and arbitrary text. */
+function filterSafeBackendLogLines(text: string): string[] {
+  const out: string[] = [];
+  let allowIndented = false;
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const clean = rawLine.replace(ANSI_ESCAPE, "");
+    if (!clean.trim()) continue;
+    const structured = STRUCTURED_LOG_LINE.exec(clean);
+    if (structured) {
+      const safe = sanitizeStructuredLine(structured[1]!, structured[2]!);
+      if (safe) {
+        out.push(safe);
+        allowIndented = true;
+      } else {
+        allowIndented = false;
+      }
+      continue;
+    }
+    if (/^\s/u.test(clean)) {
+      if (allowIndented && SAFE_INDENTED_CRASH_LINE.test(clean)) out.push(clean);
+      continue;
+    }
+    if (SAFE_RAW_CRASH_LINE.test(clean)) {
+      out.push(clean);
+      allowIndented = true;
+    } else {
+      allowIndented = false;
+    }
+  }
+  return out;
+}
+
+/** Snapshots backend stdio log sizes before spawning a backend run so crash tails never pull prior runs. */
+export function captureBackendLogStart(dataDir?: string): BackendLogOffsets {
+  const dir = dataDir ?? target?.dataDir;
+  if (!dir) return {};
+  const offsets: BackendLogOffsets = {};
+  for (const name of BACKEND_LOG_FILES) {
+    try {
+      offsets[name] = statSync(join(dir, "logs", name)).size;
+    } catch {
+      offsets[name] = 0;
+    }
+  }
+  return offsets;
+}
+
+function readLogTail(filePath: string, startOffset: number, maxLines: number, maxBytes = 32_768, maxChars = 2_800): string {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, "r");
     const size = fstatSync(fd).size;
-    const len = Math.min(size, maxBytes);
-    if (len <= 0) return "";
+    // Only bytes appended during this run; if the log rotated and shrank, start from 0.
+    const floor = size < startOffset ? 0 : startOffset;
+    const available = size - floor;
+    if (available <= 0) return "";
+    const len = Math.min(available, maxBytes);
+    const start = size - len;
     const buf = Buffer.alloc(len);
-    const bytesRead = readSync(fd, buf, 0, len, size - len);
-    const lines = buf.subarray(0, bytesRead).toString("utf8").trimEnd().split(/\r?\n/u).slice(-maxLines).join("\n");
+    const bytesRead = readSync(fd, buf, 0, len, start);
+    let raw = buf.subarray(0, bytesRead).toString("utf8");
+    if (start > floor) {
+      const nl = raw.indexOf("\n");
+      raw = nl === -1 ? "" : raw.slice(nl + 1);
+    }
+    const lines = filterSafeBackendLogLines(raw).slice(-maxLines).join("\n");
     return lines.length > maxChars ? lines.slice(-maxChars) : lines;
   } catch {
     return "";
@@ -56,18 +163,27 @@ function readLogTail(filePath: string, maxLines: number, maxBytes = 8_192, maxCh
 
 /**
  * Runtime backend crashes stop printing to launcher stdout after "Press Ctrl+C to stop", so attach
- * bounded tails of server-stdio.log and host-daemon-stdio.log when startup failure logs aren't already there.
+ * bounded, allowlisted tails of server-stdio.log and host-daemon-stdio.log from this run only.
  */
-export function buildBackendCrashLogs(launcherLogs: string, dataDir?: string): string {
-  const launcherTail = launcherLogs.split(/\r?\n/u).slice(-50).join("\n").trimEnd();
-  if (launcherTail.includes("Recent service output:")) return launcherTail;
-  const dir = dataDir ?? target?.dataDir;
+export function buildBackendCrashLogs(
+  launcherLogs: string,
+  options?: { dataDir?: string; offsets?: BackendLogOffsets },
+): string {
+  const rawLines = launcherLogs.split(/\r?\n/u);
+  const serviceIdx = rawLines.findIndex((line) => line.includes("Recent service output:"));
+  if (serviceIdx !== -1) {
+    const header = rawLines.slice(Math.max(0, serviceIdx - 20), serviceIdx + 1).join("\n").trimEnd();
+    const safeService = filterSafeBackendLogLines(rawLines.slice(serviceIdx + 1).join("\n")).slice(-30).join("\n");
+    return safeService ? `${header}\n${safeService}` : header;
+  }
+  const launcherTail = rawLines.slice(-50).join("\n").trimEnd();
+  const dir = options?.dataDir ?? target?.dataDir;
   if (!dir) return launcherTail;
   const sections: string[] = [];
   const compactLauncher = launcherTail.split(/\r?\n/u).slice(-20).join("\n").slice(-2_000);
   if (compactLauncher) sections.push(compactLauncher);
-  for (const name of ["server-stdio.log", "host-daemon-stdio.log"] as const) {
-    const tail = readLogTail(join(dir, "logs", name), 20, 8_192, 2_800);
+  for (const name of BACKEND_LOG_FILES) {
+    const tail = readLogTail(join(dir, "logs", name), options?.offsets?.[name] ?? 0, 20, 32_768, 2_800);
     if (tail) sections.push(`--- ${name} ---\n${tail}`);
   }
   return sections.join("\n");
@@ -222,8 +338,19 @@ export function startProcessMetricsLog(
   return () => clearInterval(timer);
 }
 
+const TELEMETRY_OFF_VALUES = new Set(["0", "false", "no", "n", "off"]);
+
+function isTelemetryEnvOptedOut(env: NodeJS.ProcessEnv = process.env): boolean {
+  for (const raw of [env.ROOM_TELEMETRY ?? env.BB_TELEMETRY, env.CLOUDROOM_TELEMETRY]) {
+    const val = raw?.trim().toLowerCase();
+    if (val && TELEMETRY_OFF_VALUES.has(val)) return true;
+  }
+  const dnt = env.DO_NOT_TRACK?.trim().toLowerCase();
+  return Boolean(dnt && !TELEMETRY_OFF_VALUES.has(dnt));
+}
+
 export function saveCrash(crash: Crash): void {
-  if (!target || target.isQuitting() || sessionEnding) return;
+  if (!target || target.isQuitting() || sessionEnding || isTelemetryEnvOptedOut()) return;
   const file = join(target.dataDir, CRASH_FILE_NAME);
   try {
     let crashes: unknown[] = [];

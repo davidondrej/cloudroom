@@ -14,9 +14,12 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  CACHE_DIR_NAME,
   createPluginProcessTempDir,
   ensureDataTempDir,
   privateDataPaths,
+  SEARCH_INDEX_DIR_NAME,
+  THREAD_HISTORY_DIR_NAME,
 } from "../src/plugin-process-paths.js";
 
 const roots: string[] = [];
@@ -175,6 +178,13 @@ it("lists the data folder's secret files, including ones found by scanning", asy
         join("plugins", "accounts", "profiles", "p1", ".credentials.json"),
         join("cloudroom-preview-old", "id_ed25519"),
         "chat-file-copies",
+        "history",
+        "cache",
+        "search",
+        "search.db",
+        "search.db-wal",
+        "search.db-shm",
+        "search.db-journal",
       ].map((name) => join(dataDir, name)),
     ),
   );
@@ -253,18 +263,43 @@ it("denies the Pi homes that hold Cloudroom Agent's and Uncensored's inference t
   expect(new Set(paths).size).toBe(paths.length);
 });
 
+it("denies chat history and the search index, and makes their folders first", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const folders = [
+    THREAD_HISTORY_DIR_NAME,
+    CACHE_DIR_NAME,
+    SEARCH_INDEX_DIR_NAME,
+  ].map((name) => join(dataDir, name));
+
+  // Made, owner-only, before the list reaches a sandbox: on Linux, a command
+  // already running could read a folder made after it started.
+  expect(privateDataPaths(dataDir)).toEqual(expect.arrayContaining(folders));
+  for (const dir of folders) {
+    const info = await stat(dir);
+    expect(info.isDirectory()).toBe(true);
+    if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o700);
+  }
+});
+
 it("makes each Pi home on its own, and never the data folder", async () => {
   const dataDir = await makeRoot(tmpdir());
   const piHome = (plugin: string) =>
     join(dataDir, "plugins", plugin, "bridge-data", "pi-home");
-  // Something in the way of Cloudroom Agent's Pi home.
+  // Something in the way of Cloudroom Agent's Pi home and of the history folder.
   await mkdir(dirname(piHome("provider-cloudroom-agent")), { recursive: true });
   await writeFile(piHome("provider-cloudroom-agent"), "not a folder");
+  await writeFile(join(dataDir, "history"), "not a folder");
 
   expect(privateDataPaths(dataDir)).toEqual(
-    expect.arrayContaining([piHome("provider-cloudroom-agent"), piHome("provider-uncensored")]),
+    expect.arrayContaining([
+      piHome("provider-cloudroom-agent"),
+      piHome("provider-uncensored"),
+      join(dataDir, "history"),
+    ]),
   );
   expect((await stat(piHome("provider-uncensored"))).isDirectory()).toBe(true);
+  expect((await stat(join(dataDir, "search"))).isDirectory()).toBe(true);
+  expect((await stat(join(dataDir, "cache"))).isDirectory()).toBe(true);
 
   const missing = join(dataDir, "missing");
   expect(privateDataPaths(missing)).toContain(

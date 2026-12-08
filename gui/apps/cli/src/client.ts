@@ -215,12 +215,17 @@ export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
       } catch (error) {
         noteLoopTransportFailure(input, error);
         if (error instanceof RoomRequestTimeoutError) {
-          const proxy = await import("./plugin-cli-proxy.js");
-          error.message = proxy.describeUnreachableServer(
-            baseUrl,
-            error,
-            timeoutMs,
+          // Without the chunk (its release folder replaced, #3872) the timeout keeps its own message.
+          const proxy = await import("./plugin-cli-proxy.js").catch(
+            () => undefined,
           );
+          if (proxy) {
+            error.message = proxy.describeUnreachableServer(
+              baseUrl,
+              error,
+              timeoutMs,
+            );
+          }
         }
         throw error;
       }

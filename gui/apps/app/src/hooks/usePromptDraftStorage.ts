@@ -113,6 +113,11 @@ function notifyPromptDraftAfterPaint(storageKey: string): void {
   });
 }
 
+/** True while recent typing is waiting for the post-paint React notification. */
+export function hasPendingPromptDraftNotifies(): boolean {
+  return pendingPromptDraftNotifies.size > 0;
+}
+
 /** Tells React about typing now instead of after paint. Returns false when nothing was waiting. */
 export function flushPromptDraftNotifies(): boolean {
   if (pendingPromptDraftNotifies.size === 0) return false;

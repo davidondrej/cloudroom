@@ -40,6 +40,7 @@ import {
   getLastExecutionOptions,
   getLastProviderThreadId,
 } from "../threads/thread-events.js";
+import { loadMergedJournalEventRows } from "../threads/history-timeline.js";
 import { pendingImportFork } from "../threads/thread-fork-history.js";
 import { stopThreadForCurrentState } from "../threads/thread-lifecycle.js";
 import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../threads/background-task-reconciliation.js";
@@ -1110,20 +1111,30 @@ class Teleport {
           threadId: source.threadId,
           title: getThread(this.deps.db, source.threadId)?.title,
           harness: source.harness,
-          events: this.deps.db
-            .select({
-              sequence: events.sequence,
-              type: events.type,
-              data: events.data,
-            })
-            .from(events)
-            .where(eq(events.threadId, source.threadId))
-            .orderBy(asc(events.sequence))
-            .all()
-            .map((row) => ({
-              ...row,
-              data: maskStoredShellEnvValues(row.type, JSON.parse(row.data)),
-            })),
+          events: (this.deps.historyStore?.hasHistory(source.threadId)
+            ? loadMergedJournalEventRows(
+                this.deps.db,
+                source.threadId,
+                this.deps.historyStore,
+              ).rows.map((row) => ({
+                sequence: row.sequence,
+                type: row.type,
+                data: row.data,
+              }))
+            : this.deps.db
+                .select({
+                  sequence: events.sequence,
+                  type: events.type,
+                  data: events.data,
+                })
+                .from(events)
+                .where(eq(events.threadId, source.threadId))
+                .orderBy(asc(events.sequence))
+                .all()
+          ).map((row) => ({
+            ...row,
+            data: maskStoredShellEnvValues(row.type, JSON.parse(row.data)),
+          })),
         })),
         queued: state.queuedDisplay,
         goals,

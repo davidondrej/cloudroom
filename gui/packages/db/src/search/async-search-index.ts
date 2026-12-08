@@ -9,6 +9,8 @@ import { threadSearchSegments, threads } from "../schema.js";
 
 const SEARCH_QUERY_TIMEOUT_MS = 2_500;
 const BACKFILL_CHUNK_SIZE = 500;
+// The mark waits for every queued row before it.
+const BACKFILL_MARK_TIMEOUT_MS = 120_000;
 
 export interface SearchIndexSegment {
   sourceKey: string;
@@ -30,10 +32,10 @@ export interface ExternalSearchMatchRow {
 
 interface WorkerResponse {
   error?: string;
+  filled?: boolean;
   id?: number;
   rows?: ExternalSearchMatchRow[];
-  total?: number;
-  type: "closed" | "count" | "error" | "search";
+  type: "closed" | "error" | "filled" | "marked" | "search";
 }
 
 /**
@@ -96,7 +98,11 @@ const upsertStmt = db.prepare(\`
 \`);
 const deleteByIdStmt = db.prepare("DELETE FROM search_segments WHERE id = ?");
 const deleteThreadStmt = db.prepare("DELETE FROM search_segments WHERE thread_id = ?");
-const countStmt = db.prepare("SELECT COUNT(*) AS total FROM search_segments");
+const deleteThreadAfterSeqStmt = db.prepare(
+  "DELETE FROM search_segments WHERE thread_id = ? AND source_seq IS NOT NULL AND source_seq > ?",
+);
+// user_version 1: a backfill from cloudroom.db finished.
+const FILLED_VERSION = 1;
 
 let pendingWrites = [];
 let flushTimer = null;
@@ -105,6 +111,14 @@ const applyBatch = db.transaction((ops) => {
   for (const op of ops) {
     if (op.op === "deleteThread") {
       deleteThreadStmt.run(op.threadId);
+      continue;
+    }
+    if (op.op === "deleteThreadAfterSeq") {
+      deleteThreadAfterSeqStmt.run(op.threadId, op.keepThroughSequence);
+      continue;
+    }
+    if (op.op === "deleteSegment") {
+      deleteByIdStmt.run(op.threadId + ":" + op.sourceKey);
       continue;
     }
     const text = typeof op.text === "string" ? op.text.trim() : "";
@@ -146,12 +160,17 @@ function scheduleFlush() {
   }
 }
 
-function runSearch(ftsQueries, maxCandidateThreads) {
+function runSearch(ftsQueries, maxCandidateThreads, filterThreadIds) {
   if (!Array.isArray(ftsQueries) || ftsQueries.length === 0) return [];
+  if (Array.isArray(filterThreadIds) && filterThreadIds.length === 0) return [];
   const selects = ftsQueries.map(
     (_, idx) =>
       \`SELECT rowid AS segmentRowid, rank AS segmentRank, \${idx} AS tokenIndex FROM search_segments_fts WHERE search_segments_fts MATCH ?\`,
   );
+  const hasFilter = Array.isArray(filterThreadIds);
+  const filterClause = hasFilter
+    ? "WHERE s.thread_id IN (SELECT value FROM json_each(?))"
+    : "";
   const querySql = \`
     WITH matched_segments AS MATERIALIZED (
       \${selects.join(" UNION ALL ")}
@@ -165,6 +184,7 @@ function runSearch(ftsQueries, maxCandidateThreads) {
         MAX(s.updated_at) AS maxUpdatedAt
       FROM matched_segments
       JOIN search_segments AS s ON s.rowid = matched_segments.segmentRowid
+      \${filterClause}
       GROUP BY s.thread_id, matched_segments.tokenIndex
     ),
     matched_threads AS (
@@ -205,7 +225,10 @@ function runSearch(ftsQueries, maxCandidateThreads) {
     WHERE isTitle = 1 OR segmentOrder <= 3
     ORDER BY threadId ASC, isTitle DESC, segmentOrder ASC
   \`;
-  return db.prepare(querySql).all(...ftsQueries, ftsQueries.length, maxCandidateThreads);
+  const params = hasFilter
+    ? [...ftsQueries, JSON.stringify(filterThreadIds), ftsQueries.length, maxCandidateThreads]
+    : [...ftsQueries, ftsQueries.length, maxCandidateThreads];
+  return db.prepare(querySql).all(...params);
 }
 
 parentPort.on("message", (msg) => {
@@ -220,15 +243,38 @@ parentPort.on("message", (msg) => {
       scheduleFlush();
       return;
     }
-    if (msg.type === "count") {
+    if (msg.type === "deleteThreadAfterSeq") {
+      pendingWrites.push({
+        op: "deleteThreadAfterSeq",
+        threadId: msg.threadId,
+        keepThroughSequence: msg.keepThroughSequence,
+      });
+      scheduleFlush();
+      return;
+    }
+    if (msg.type === "deleteSegment") {
+      pendingWrites.push({
+        op: "deleteSegment",
+        threadId: msg.threadId,
+        sourceKey: msg.sourceKey,
+      });
+      scheduleFlush();
+      return;
+    }
+    if (msg.type === "filled") {
+      const filled = db.pragma("user_version", { simple: true }) >= FILLED_VERSION;
+      parentPort.postMessage({ type: "filled", id: msg.id, filled });
+      return;
+    }
+    if (msg.type === "markFilled") {
       flushWrites();
-      const row = countStmt.get();
-      parentPort.postMessage({ type: "count", id: msg.id, total: row ? row.total : 0 });
+      db.pragma("user_version = " + FILLED_VERSION);
+      parentPort.postMessage({ type: "marked", id: msg.id });
       return;
     }
     if (msg.type === "search") {
       flushWrites();
-      const rows = runSearch(msg.ftsQueries, msg.maxCandidateThreads);
+      const rows = runSearch(msg.ftsQueries, msg.maxCandidateThreads, msg.filterThreadIds);
       parentPort.postMessage({ type: "search", id: msg.id, rows });
       return;
     }
@@ -264,7 +310,7 @@ export interface AsyncSearchIndexOptions {
 }
 
 /**
- * Off-main-thread SQLite FTS5 search index (`<dataDir>/search.db`, ADR 20261208-123313).
+ * Off-main-thread SQLite FTS5 search index (`<dataDir>/search/search.db`, ADR 20261208-123313).
  * Indexes only thread titles, purposes, user prompts, and assistant replies with external-content
  * FTS5 (no trigram table, no tool outputs) so search never blocks the main Node event loop.
  */
@@ -273,6 +319,7 @@ export class AsyncSearchIndex {
   private readonly onError?: (error: unknown) => void;
   private worker: Worker | null = null;
   private closed = false;
+  private closing = false;
   private nextRequestId = 1;
   private readonly inflight = new Map<
     number,
@@ -363,26 +410,46 @@ export class AsyncSearchIndex {
   }
 
   enqueueUpsert(segments: readonly SearchIndexSegment[]): void {
-    if (this.closed || segments.length === 0) return;
+    if (this.closed || this.closing || segments.length === 0) return;
     if (!this.worker) this.startWorker();
     this.worker?.postMessage({ type: "upsert", segments });
   }
 
   enqueueDeleteThread(threadId: string): void {
-    if (this.closed) return;
+    if (this.closed || this.closing) return;
     if (!this.worker) this.startWorker();
     this.worker?.postMessage({ type: "deleteThread", threadId });
   }
 
+  enqueueDeleteThreadAfterSeq(threadId: string, keepThroughSequence: number): void {
+    if (this.closed || this.closing) return;
+    if (!this.worker) this.startWorker();
+    this.worker?.postMessage({
+      keepThroughSequence,
+      threadId,
+      type: "deleteThreadAfterSeq",
+    });
+  }
+
+  enqueueDeleteSegment(threadId: string, sourceKey: string): void {
+    if (this.closed || this.closing) return;
+    if (!this.worker) this.startWorker();
+    this.worker?.postMessage({ sourceKey, threadId, type: "deleteSegment" });
+  }
+
   async search(
     query: string,
-    options: { limitPerGroup: number },
+    options: { filterThreadIds?: readonly string[]; limitPerGroup: number },
   ): Promise<ExternalSearchMatchRow[] | null> {
+    if (this.closed || this.closing) return null;
     const ftsQueries = tokenizeSearchQuery(query);
     if (ftsQueries.length === 0) return [];
-    const maxCandidateThreads = Math.max(options.limitPerGroup * 8, 200);
+    const maxCandidateThreads = Math.max(options.limitPerGroup * 20, 2_000);
     try {
       const res = await this.request({
+        ...(options.filterThreadIds !== undefined
+          ? { filterThreadIds: options.filterThreadIds }
+          : {}),
         ftsQueries,
         maxCandidateThreads,
         type: "search",
@@ -394,16 +461,15 @@ export class AsyncSearchIndex {
   }
 
   /**
-   * Non-blocking one-time backfill from existing `thread_search_segments` + `threads.purpose`
-   * when `search.db` starts empty. Yields between 500-row chunks so the event loop stays responsive.
+   * Non-blocking backfill from `thread_search_segments` + `threads.purpose`, until one finishes.
+   * search.db marks a finished one, so a backfill that stopped partway runs again, even when live
+   * writes already put rows in the index. Yields between 500-row chunks so the event loop stays
+   * responsive.
    */
   async backfillFromDb(db: DbConnection): Promise<{ indexed: number }> {
     if (this.closed) return { indexed: 0 };
     try {
-      const countRes = await this.request({ type: "count" });
-      if ((countRes.total ?? 0) > 0) {
-        return { indexed: 0 };
-      }
+      if ((await this.request({ type: "filled" })).filled) return { indexed: 0 };
     } catch {
       return { indexed: 0 };
     }
@@ -474,21 +540,27 @@ export class AsyncSearchIndex {
         this.enqueueUpsert(segments);
         indexed += segments.length;
       }
+      // The worker handles messages in order, so the mark lands after every row above.
+      await this.request({ type: "markFilled" }, BACKFILL_MARK_TIMEOUT_MS);
     }
 
     return { indexed };
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.closed || this.closing) return;
+    this.closing = true;
     const worker = this.worker;
-    if (!worker) return;
+    if (!worker) {
+      this.closed = true;
+      return;
+    }
     try {
       await this.request({ type: "close" }, 2_000);
     } catch {
       // Force terminate below if close timed out.
     } finally {
+      this.closed = true;
       this.worker = null;
       await worker.terminate().catch(() => {});
     }

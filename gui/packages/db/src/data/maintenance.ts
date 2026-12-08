@@ -11,7 +11,9 @@ export const DATABASE_COMPACTION_MIN_RECLAIMABLE_BYTES = 128 * 1024 * 1024;
 export const DATABASE_COMPACTION_MIN_RECLAIMABLE_RATIO = 0.15;
 
 export const DATABASE_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES = 1_024;
-export const DATABASE_INCREMENTAL_VACUUM_MAX_PAGES = 20_000;
+// Keep each synchronous incremental_vacuum slice small (~8 MB at 4 KiB pages)
+// so hourly maintenance never stalls Node's event loop on multi-GB databases.
+export const DATABASE_INCREMENTAL_VACUUM_MAX_PAGES = 2_000;
 export const DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS = 100;
 
 const ACTIVE_THREAD_STATUSES = ["active", "starting"] as const;
@@ -426,7 +428,6 @@ export function runIncrementalVacuum(
     work: () => {
       const before = getDatabaseFreelistStats(db);
 
-      db.$client.exec("PRAGMA wal_checkpoint(PASSIVE)");
       db.$client.exec(`PRAGMA incremental_vacuum(${args.maxPages})`);
       db.$client.exec("PRAGMA wal_checkpoint(PASSIVE)");
 

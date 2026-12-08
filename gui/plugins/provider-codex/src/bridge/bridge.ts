@@ -838,8 +838,8 @@ function trackCodexExecs(
   }
   const { turnId, turn, item } = parsed.data;
   if (method === "item/commandExecution/terminalInteraction") {
-    // A poll means Codex started it, and its exit still sends item/completed:
-    // shown at its turn end without the list, which Codex may not answer.
+    // A poll means Codex started it: shown at its turn end without waiting
+    // for the list, which Codex may not answer.
     const exec = session.runningExecs.get(parsed.data.itemId ?? "");
     if (exec !== undefined) exec.spawned = true;
     return [];
@@ -856,13 +856,9 @@ function trackCodexExecs(
       return [];
     }
     const shown: ThreadDelta[] = [];
-    const approved: string[] = [];
+    const tracked = [...session.runningExecs.keys()];
     for (const [itemId, exec] of session.runningExecs) {
-      if (exec.shown) continue;
-      if (!exec.spawned) {
-        approved.push(itemId);
-        continue;
-      }
+      if (exec.shown || !exec.spawned) continue;
       exec.shown = true;
       shown.push(
         backgroundExecDelta(itemId, "running", {
@@ -870,7 +866,7 @@ function trackCodexExecs(
         }),
       );
     }
-    if (approved.length > 0) void showListedExecs(session, approved, turn.id);
+    if (tracked.length > 0) void syncListedExecs(session, tracked, turn.id);
     return shown;
   }
   if (item === undefined) return [];
@@ -897,7 +893,10 @@ function trackCodexExecs(
 }
 
 const backgroundTerminalsListResultSchema = z
-  .object({ data: z.array(z.object({ itemId: z.string() }).passthrough()) })
+  .object({
+    data: z.array(z.object({ itemId: z.string() }).passthrough()),
+    nextCursor: z.string().nullish(),
+  })
   .passthrough();
 
 /**
@@ -905,40 +904,54 @@ const backgroundTerminalsListResultSchema = z
  * start (say, a missing cwd) never sends item/completed. One check per turn
  * end shows those Codex still runs and drops the rest. Codex before 0.140.0
  * can't list them, so they're dropped too: unprotected, as before this fix,
- * but never a row that stays open forever.
+ * but never a row that stays open forever. Codex can also lose a parallel
+ * command's item/completed (#3905): a shown row it no longer lists ends here.
  */
-async function showListedExecs(
+async function syncListedExecs(
   session: CodexBridgeSession,
   itemIds: readonly string[],
   providerTurnId: string,
 ): Promise<void> {
   let listed = new Set<string>();
+  // Only a full answer proves a shown command ended.
+  let complete = false;
   if (session.connection !== null && session.codexThreadId !== null) {
     try {
-      const { data } = await session.connection.request({
+      const { data, nextCursor } = await session.connection.request({
         method: "thread/backgroundTerminals/list",
         params: { threadId: session.codexThreadId },
         resultSchema: backgroundTerminalsListResultSchema,
         timeoutMs: INTERRUPT_SETTLEMENT_TIMEOUT_MS,
       });
       listed = new Set(data.map((terminal) => terminal.itemId));
+      complete = nextCursor == null;
     } catch {
       // Unknown method on an older Codex, or Codex went away.
     }
   }
-  const shown: ThreadDelta[] = [];
+  const deltas: ThreadDelta[] = [];
   for (const itemId of itemIds) {
     const exec = session.runningExecs.get(itemId);
-    if (exec === undefined || exec.shown) continue;
+    if (exec === undefined) continue;
+    if (exec.shown) {
+      if (!complete || listed.has(itemId)) continue;
+      session.runningExecs.delete(itemId);
+      deltas.push(
+        backgroundExecDelta(itemId, "completed", {
+          summary: "Ended; Codex sent no exit code",
+        }),
+      );
+      continue;
+    }
     if (!listed.has(itemId)) {
       // Polled meanwhile: its own turn end shows it.
       if (!exec.spawned) session.runningExecs.delete(itemId);
       continue;
     }
     exec.shown = true;
-    shown.push(backgroundExecDelta(itemId, "running", { providerTurnId }));
+    deltas.push(backgroundExecDelta(itemId, "running", { providerTurnId }));
   }
-  sendThreadDeltas(session, shown);
+  sendThreadDeltas(session, deltas);
 }
 
 /** Records shown commands as ended when their app-server goes away. */

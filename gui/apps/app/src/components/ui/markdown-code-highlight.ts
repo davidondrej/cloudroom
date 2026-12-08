@@ -30,12 +30,14 @@ const HIGHLIGHT_CACHE_MAX_CODE_LENGTH = 128_000;
 const highlightCache = new Map<string, string>();
 let highlightCacheChars = 0;
 
+export const ASYNC_HIGHLIGHT_MIN_CODE_LENGTH = 20_000;
+
 interface HighlightMarkdownCodeArgs {
   code: string;
   language: string | null;
 }
 
-function highlightUncached({
+export function highlightMarkdownCodeUncached({
   code,
   language,
 }: HighlightMarkdownCodeArgs): string {
@@ -69,21 +71,37 @@ function highlightCacheKey({
     : `${language.length}:${language}:${code}`;
 }
 
-export function highlightMarkdownCode(args: HighlightMarkdownCodeArgs): string {
+export function getCachedMarkdownCodeHighlight(
+  args: HighlightMarkdownCodeArgs,
+): string | undefined {
   if (args.code.length > HIGHLIGHT_CACHE_MAX_CODE_LENGTH) {
-    return highlightUncached(args);
+    return undefined;
   }
   const key = highlightCacheKey(args);
   const cached = highlightCache.get(key);
   if (cached !== undefined) {
     highlightCache.delete(key);
     highlightCache.set(key, cached);
-    return cached;
   }
-  const html = highlightUncached(args);
+  return cached;
+}
+
+export function cacheMarkdownCodeHighlight(
+  args: HighlightMarkdownCodeArgs,
+  html: string,
+): void {
+  if (args.code.length > HIGHLIGHT_CACHE_MAX_CODE_LENGTH) {
+    return;
+  }
+  const key = highlightCacheKey(args);
+  const previous = highlightCache.get(key);
+  if (previous !== undefined) {
+    highlightCache.delete(key);
+    highlightCacheChars -= key.length + previous.length;
+  }
   const entryChars = key.length + html.length;
   if (entryChars > HIGHLIGHT_CACHE_MAX_CHARS) {
-    return html;
+    return;
   }
   highlightCache.set(key, html);
   highlightCacheChars += entryChars;
@@ -97,5 +115,14 @@ export function highlightMarkdownCode(args: HighlightMarkdownCodeArgs): string {
     highlightCache.delete(oldestKey);
     highlightCacheChars -= oldestKey.length + oldestHtml.length;
   }
+}
+
+export function highlightMarkdownCode(args: HighlightMarkdownCodeArgs): string {
+  const cached = getCachedMarkdownCodeHighlight(args);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const html = highlightMarkdownCodeUncached(args);
+  cacheMarkdownCodeHighlight(args, html);
   return html;
 }

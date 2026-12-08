@@ -198,7 +198,7 @@ export type TelemetryEvent =
     }
   /** The plan-limit card showed, once per limit per app run. Its clicks are `account_switch` (`where: limit_card`) and `harness_switched` (`resend`). */
   | { name: "limit_card"; properties: { provider: string; execution: TelemetryExecution; can_switch_account: boolean; other_agents: number } }
-  | { name: "upgrade_prompt"; properties: { where: (typeof UPGRADE_PROMPTS)[number]; action: "viewed" | "clicked" } }
+  | { name: "upgrade_prompt"; properties: { where: (typeof UPGRADE_PROMPTS)[number]; action: "viewed" | "clicked"; detail?: UpgradePromptDetail } }
   | { name: "activation_step"; properties: { step: ActivationStep; action: "clicked" | "done" | "hidden" } }
   | { name: "popup"; properties: { popup: Popup; action: "viewed" | "closed" | PopupDetail } }
   /** A card at the top right (docs/scopes/corner-cards.md). `viewed`: a new showing started. `key` names the showing; `variant` is its design. */
@@ -224,6 +224,8 @@ export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied",
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
 export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "uncensored_gate"] as const;
+export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
+export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
 export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
@@ -288,11 +290,14 @@ const BUILTIN_MODELS = new Set([
   "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
   "e2ee-deepseek-v4-1-flash-1017-abliterated",
   "DeepSeek V4.1 Flash Abliterated",
+  "uncensored/amazon-ergo-abliterated",
+  "amazon-ergo-abliterated",
+  "Amazon Ergo Abliterated",
 ]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;
 const PUBLIC_MODEL_FAMILY =
-  /^(?:(?:claude|opus|sonnet|haiku|fable|gpt|chatgpt|codex|gemini|gemma|grok|kimi|moonshot|deepseek|qwen|qwq|llama|muse|mistral|mixtral|codestral|devstral|pixtral|ministral|magistral|glm|minimax|composer|nova|command|sonar|phi|nemotron|granite|trinity|mercury|doubao|seed|step|swe|devin|jamba|hermes|mimo|big-pickle)(?:$|[0-9._ -])|o[134](?:$|[- .]))/;
+  /^(?:(?:claude|opus|sonnet|haiku|fable|gpt|chatgpt|codex|gemini|gemma|grok|kimi|moonshot|deepseek|qwen|qwq|llama|muse|mistral|mixtral|codestral|devstral|pixtral|ministral|magistral|glm|minimax|composer|nova|command|sonar|phi|nemotron|granite|trinity|mercury|doubao|seed|step|swe|devin|jamba|hermes|mimo|big-pickle|tencent|hy4)(?:$|[0-9._ -])|o[134](?:$|[- .]))/;
 
 /** Allowlist for public model names (raw IDs or normalized display names). Anything else becomes "custom". */
 export function isPublicModel(raw: string): boolean {

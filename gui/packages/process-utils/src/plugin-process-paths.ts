@@ -180,6 +180,21 @@ export function existingDataPrivateDir(dataDir: string, name: string): string {
  */
 export const CHAT_FILE_COPIES_DIR_NAME = "chat-file-copies";
 
+/**
+ * Where the server keeps chat history (ADR 20261208-123313), each in a folder
+ * on the list below: every Local thread's history (`history/<thread>/`), Cloud
+ * threads' history cached as they are read (`cache/cloud/`), and the search
+ * index (`search/search.db`), a copy of every thread's prompts and replies.
+ * Folders, not files: on Linux a file rule stops holding once a rename
+ * replaces the file or SQLite makes its `-wal` and `-shm` files again. All of
+ * `cache` is listed, not `cache/cloud`: Codex's Linux sandbox doesn't start
+ * when a listed path's parent is a file.
+ */
+export const THREAD_HISTORY_DIR_NAME = "history";
+export const CACHE_DIR_NAME = "cache";
+export const CLOUD_HISTORY_CACHE_DIR_NAME = join(CACHE_DIR_NAME, "cloud");
+export const SEARCH_INDEX_DIR_NAME = "search";
+
 // A Pi-based provider's Pi home, in its bridge's data folder
 // (provider-cloudroom-agent/src/host.ts): the live inference token Pi reads
 // for each model call, and the token's temp copies. The whole folder: on Linux
@@ -189,20 +204,26 @@ const PI_HOME = join("bridge-data", "pi-home");
 // Cloudroom Agent and Uncensored. A new Pi-based provider adds its plugin id.
 const PI_HOME_PLUGINS = ["provider-cloudroom-agent", "provider-uncensored"];
 
-// Makes these Pi homes in an existing data folder before the list goes to a
+// Listed folders that something writes while agents run.
+const PRIVATE_DATA_DIRS = [
+  THREAD_HISTORY_DIR_NAME,
+  CACHE_DIR_NAME,
+  SEARCH_INDEX_DIR_NAME,
+  ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
+];
+
+// Makes these folders in an existing data folder before the list goes to a
 // sandbox: on Linux, a sandbox hides only the listed paths that exist when its
-// command starts, so a Pi home made later stays readable to a command already
-// running. The Codex and Claude bridges build the list, so this holds with
-// every daemon version. Each on its own: one that can't be made stays listed,
-// and whatever blocks it also stops its provider from making its Pi home.
-function makePiHomes(root: string): void {
+// command starts, so a folder made later stays readable to a command already
+// running. One that exists then stays hidden, with the files made in it later.
+// The Codex and Claude bridges build the list, so this holds with every daemon
+// version. Each on its own: one that can't be made stays listed, and whatever
+// blocks it also stops its writer from making it.
+function makePrivateDataDirs(root: string): void {
   if (!existsSync(root)) return;
-  for (const plugin of PI_HOME_PLUGINS) {
+  for (const dir of PRIVATE_DATA_DIRS) {
     try {
-      mkdirSync(join(root, "plugins", plugin, PI_HOME), {
-        recursive: true,
-        mode: 0o700,
-      });
+      mkdirSync(join(root, dir), { recursive: true, mode: 0o700 });
     } catch {
       // Listed anyway.
     }
@@ -213,9 +234,10 @@ function makePiHomes(root: string): void {
 // host key, Connect machine credentials and custom ACP env (`config.json`),
 // user-managed API keys (`env.json`), the cloud account token, the auth secret,
 // the browser broker token, Codex and Antigravity account tokens, share tokens,
-// plugin state backups, the app database, chat image copies, and the Cloudroom
-// Agent and Uncensored inference tokens. Not the whole folder: managed
-// worktrees, attachments, and thread storage live there too, and agents need them.
+// plugin state backups, the app database, chat image copies, chat history and
+// the search index, and the Cloudroom Agent and Uncensored inference tokens.
+// Not the whole folder: managed worktrees, attachments, and thread storage live
+// there too, and agents need them.
 const PRIVATE_DATA_FILES = [
   "auth.json",
   "auth-secret",
@@ -234,13 +256,18 @@ const PRIVATE_DATA_FILES = [
   "bb.db-wal",
   "bb.db-shm",
   "bb.db-journal",
+  // v194's search index, in case the server can't delete it at start.
+  "search.db",
+  "search.db-wal",
+  "search.db-shm",
+  "search.db-journal",
   join("plugins", "accounts", "secrets"),
   join("plugins", "accounts", "antigravity"),
   join("plugins", "accounts", "antigravity-local-backup.json"),
   join("plugins", "accounts", "antigravity-mac-cloud"),
   join("plugins", "snapshots"),
   CHAT_FILE_COPIES_DIR_NAME,
-  ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
+  ...PRIVATE_DATA_DIRS,
 ];
 
 // Real paths, not wildcards: Claude's sandbox matches wildcards differently on
@@ -258,12 +285,13 @@ function childPaths(dir: string, pick: (name: string) => string | null): string[
 
 /**
  * Paths a sandboxed agent must never read (#2191); empty without a data folder.
- * Makes the known Pi homes first (makePiHomes).
+ * Makes the listed folders that get written while agents run first
+ * (makePrivateDataDirs).
  */
 export function privateDataPaths(dataDir: string | undefined): string[] {
   const root = dataDir?.trim();
   if (!root) return [];
-  makePiHomes(root);
+  makePrivateDataDirs(root);
   const plugins = join(root, "plugins");
   const paths = [
     ...new Set([

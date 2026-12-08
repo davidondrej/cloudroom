@@ -39,7 +39,8 @@ A project maps to a code repository. All threads belong to a project.
 
 Discovery:
 
-  room-cli project branches <id> --host <id>   List branches for a machine source
+  room-cli project branches <id> --machine <id-or-name>
+                                          List branches for a machine source
   room-cli project paths <id>                   Search workspace paths
   room-cli project files <id>                   List workspace files
   room-cli project content <id> <path>          Read file content (binary is base64)

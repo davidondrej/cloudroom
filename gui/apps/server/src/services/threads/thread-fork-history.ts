@@ -31,6 +31,7 @@ import {
   parseStoredTurnRequestEvent,
 } from "./thread-events.js";
 import { resolveTurnProviderCheckpointId } from "./thread-edit-message.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import {
   threadForkDescriptorSchema,
   type ThreadForkDescriptor,
@@ -208,9 +209,10 @@ function resolveAnchoredForkPoint(
 }
 
 export function resolveThreadForkPoint(
-  deps: Pick<AppDeps, "db" | "providerRegistry">,
+  deps: Pick<AppDeps, "db" | "providerRegistry" | "historyStore">,
   args: { sourceSeqEnd: number | undefined; sourceThread: Thread },
 ): ThreadForkPoint | null {
+  rehydrateThreadJournalToSqlite(deps.db, args.sourceThread.id, deps.historyStore);
   if (args.sourceSeqEnd !== undefined) {
     return resolveAnchoredForkPoint(deps, {
       sourceSeqEnd: args.sourceSeqEnd,
@@ -265,7 +267,7 @@ export function resolveThreadForkPoint(
  *  the chat as text, so every harness can fork (ADR 20261121-141157). Waits for harnesses to register, so a fork right
  *  after launch doesn't miss a native one. */
 export async function nativeForkPoint(
-  deps: Pick<AppDeps, "db" | "providerRegistry">,
+  deps: Pick<AppDeps, "db" | "providerRegistry" | "historyStore">,
   args: { sourceSeqEnd: number | undefined; sourceThread: Thread },
 ): Promise<ThreadForkPoint | null> {
   await deps.providerRegistry.whenRegistrationsSettled();

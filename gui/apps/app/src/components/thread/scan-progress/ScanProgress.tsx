@@ -54,7 +54,8 @@ const fmt = (n: number) => n.toLocaleString("en-US");
 
 export function ScanProgress({ threadId }: { threadId: string }) {
   const { data: thread } = useThread(threadId, { refetchOnMount: false });
-  if (thread?.originPluginId !== LOOPS_PLUGIN_ID) return null;
+  // Workflow scans run Local only; a Cloud Loop run has no progress card to poll for.
+  if (thread?.originPluginId !== LOOPS_PLUGIN_ID || thread.executionTarget === "cloud") return null;
   return (
     <ScanProgressLoader
       threadId={threadId}

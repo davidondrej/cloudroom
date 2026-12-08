@@ -245,15 +245,19 @@ export function registerProjectCommands(
   project
     .command("branches <id>")
     .description("List branches available for a project source")
-    .requiredOption("--host <id>", "Source machine ID")
+    .option("--machine <id-or-name>", "Source machine ID or unambiguous name")
+    .option("--host <id-or-name>", "Alias for --machine")
     .option("--query <query>", "Branch-name filter")
     .option("--limit <count>", "Maximum branches")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (id: string, opts: DiscoveryFlags) => {
-        const res = await createCliRoomSdk(getUrl()).projects.branches({
+        const url = getUrl();
+        const target = resolveMachineTargetOption(opts);
+        if (!target) throw new Error("Provide --machine or --host.");
+        const res = await createCliRoomSdk(url).projects.branches({
           projectId: id,
-          hostId: opts.host ?? "",
+          hostId: await resolveMachineHostId({ serverUrl: url, target }),
           ...(opts.query ? { query: opts.query } : {}),
           ...(opts.limit ? { limit: opts.limit } : {}),
         });

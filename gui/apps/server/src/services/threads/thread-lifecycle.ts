@@ -29,6 +29,7 @@ import {
   listThreadTurnInterruptionEventStates,
   markThreadDeleted,
   markThreadStorageDeleted,
+  runAfterTransactionCommit,
   threads,
   type DbConnection,
   type DbNotifier,
@@ -74,6 +75,7 @@ import {
   appendThreadProvisioningEventInTransaction,
   getActiveTurnId,
   getLastProviderThreadId,
+  materializeBufferedLiveDeltasInTransaction,
 } from "./thread-events.js";
 import {
   applyLoggedThreadLifecycleEvent,
@@ -479,6 +481,7 @@ interface ThreadLifecycleReadDeps {
 interface ThreadLifecycleTransactionDeps extends ThreadLifecycleReadDeps {
   db: DbTransaction;
   hub: DbNotifier;
+  liveStreamBuffer?: AppDeps["liveStreamBuffer"];
   logger: AppDeps["logger"];
 }
 
@@ -574,6 +577,7 @@ function appendThreadInterruptedEventIfMissingInTransaction(
   appendThreadInterruptedEventInTransaction(deps.db, {
     threadId: args.threadId,
     reason: args.reason,
+    liveStreamBuffer: deps.liveStreamBuffer,
   });
   deps.hub.notifyThread(args.threadId, ["events-appended"], {
     eventTypes: ["system/thread/interrupted"],
@@ -600,6 +604,7 @@ function markThreadStoppingWithEventInTransaction(
     reason: args.reason,
     memory: args.memory,
     archived: args.archived,
+    liveStreamBuffer: deps.liveStreamBuffer,
   });
   deps.hub.notifyThread(args.threadId, ["events-appended"], {
     eventTypes: ["system/thread/interrupted"],
@@ -2224,6 +2229,18 @@ function interruptActiveThreads(
         const providerThreadId = state?.latestProviderThreadId ?? null;
         const failureMessage =
           threadCommandFailureMessageForInterruption(effectiveReason);
+
+        if (deps.liveStreamBuffer) {
+          materializeBufferedLiveDeltasInTransaction(tx, deps.liveStreamBuffer, {
+            environmentId: thread.environmentId,
+            threadId: thread.threadId,
+          });
+          const buffer = deps.liveStreamBuffer;
+          const interruptedThreadId = thread.threadId;
+          runAfterTransactionCommit(tx, () => {
+            buffer.clearThread(interruptedThreadId);
+          });
+        }
 
         if (activeTurnId !== null) {
           eventArgs.push({

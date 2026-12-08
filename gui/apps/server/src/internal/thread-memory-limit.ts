@@ -79,6 +79,7 @@ export function registerInternalThreadMemoryLimitRoutes(
             threadId: thread.id,
             reason: "memory-limit",
             memory,
+            liveStreamBuffer: deps.liveStreamBuffer,
           }),
         );
         deps.hub.notifyThread(thread.id, ["events-appended"], {

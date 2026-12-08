@@ -32,8 +32,12 @@ import {
   evaluateThreadLifecycleEvent,
   threadSearchSourceKindSchema,
 } from "@cloudroom/domain";
-import type { DbConnection, DbTransaction } from "../connection.js";
-import type { DbQueryConnection } from "../connection.js";
+import {
+  runAfterTransactionCommit,
+  type DbConnection,
+  type DbQueryConnection,
+  type DbTransaction,
+} from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
 import {
   environments,
@@ -228,6 +232,7 @@ function upsertThreadSearchSegment(
 }
 
 export interface ThreadSearchObserver {
+  onDeleteSegment?(threadId: string, sourceKey: string): void;
   onDeleteThread(threadId: string): void;
   onUpsert(segments: readonly (UpsertThreadSearchSegmentInput & { updatedAt: number })[]): void;
 }
@@ -284,8 +289,31 @@ export function upsertThreadSearchSegments(
   if (mirrored.length > 0) {
     const key = resolveDbClientKey(db);
     if (key) {
-      threadSearchObservers.get(key)?.onUpsert(mirrored);
+      runAfterTransactionCommit(db, () => {
+        threadSearchObservers.get(key)?.onUpsert(mirrored);
+      });
     }
+  }
+}
+
+export function deleteThreadSearchSegment(
+  db: ThreadWriteConnection,
+  threadId: string,
+  sourceKey: string,
+): void {
+  db.delete(threadSearchSegments)
+    .where(
+      and(
+        eq(threadSearchSegments.threadId, threadId),
+        eq(threadSearchSegments.sourceKey, sourceKey),
+      ),
+    )
+    .run();
+  const key = resolveDbClientKey(db);
+  if (key) {
+    runAfterTransactionCommit(db, () => {
+      threadSearchObservers.get(key)?.onDeleteSegment?.(threadId, sourceKey);
+    });
   }
 }
 
@@ -2116,16 +2144,17 @@ export function setThreadPurpose(
   if (!updated) return false;
   const key = resolveDbClientKey(db);
   if (key && purpose?.text) {
-    threadSearchObservers.get(key)?.onUpsert([
-      {
-        sourceKey: "purpose",
-        sourceKind: "system_message",
-        sourceSeq: null,
-        text: purpose.text,
-        threadId: id,
-        updatedAt: purpose.updatedAt,
-      },
-    ]);
+    const segment = {
+      sourceKey: "purpose",
+      sourceKind: "system_message" as const,
+      sourceSeq: null,
+      text: purpose.text,
+      threadId: id,
+      updatedAt: purpose.updatedAt,
+    };
+    runAfterTransactionCommit(db, () => {
+      threadSearchObservers.get(key)?.onUpsert([segment]);
+    });
   }
   notifier.notifyThread(id, ["purpose-changed"], {
     projectId: updated.projectId,
@@ -2224,7 +2253,9 @@ export function deleteThread(
   db.delete(threads).where(eq(threads.id, id)).run();
   const key = resolveDbClientKey(db);
   if (key) {
-    threadSearchObservers.get(key)?.onDeleteThread(id);
+    runAfterTransactionCommit(db, () => {
+      threadSearchObservers.get(key)?.onDeleteThread(id);
+    });
   }
   notifier.notifyThread(id, ["thread-deleted"], {
     projectId: existing.projectId,

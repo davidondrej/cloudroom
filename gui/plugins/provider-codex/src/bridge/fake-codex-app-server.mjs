@@ -602,7 +602,7 @@ async function handleRequest(message) {
       }
       respond(id, {
         data: script.backgroundTerminals.map((itemId) => ({ itemId })),
-        nextCursor: null,
+        nextCursor: script.backgroundTerminalsNextCursor ?? null,
       });
       return;
     case "thread/archive":

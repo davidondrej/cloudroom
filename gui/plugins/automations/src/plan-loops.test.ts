@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { LOOP_TEMPLATES } from "../templates.js";
+import { BUNDLED_LOOP_TEMPLATES_CATALOG, LOOP_TEMPLATES } from "../templates.js";
 import { agentFor, enablePlanLoops, planLoops, planLoopsEvent, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 
 // The 1-click Loops pop-up plugin payload and creation (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan).
@@ -25,7 +25,8 @@ function world() {
     failCreate: null as string | null, failList: false,
     createdCloud: [] as Record<string, unknown>[], createdLocal: [] as Record<string, unknown>[],
     ranCloud: [] as string[], ranLocal: [] as { projectId: string; automationId: string }[],
-    tracked: [] as Record<string, unknown>[], lists: 0,
+    tracked: [] as Record<string, unknown>[], lists: 0, modelReads: 0,
+    models: {} as Record<string, { model: string; isDefault: boolean; supportedReasoningEfforts: { reasoningEffort: string }[]; defaultReasoningEffort: string }[] | "fail">,
   };
   const deps = {
     service: {
@@ -65,7 +66,19 @@ function world() {
         },
       },
       projects: { list: async () => state.projects, defaultExecutionOptions: async () => state.defaults },
-      providers: { list: async () => state.providers },
+      providers: {
+        list: async () => state.providers,
+        models: async ({ providerId }: { providerId: string }) => {
+          state.modelReads += 1;
+          const models = state.models[providerId];
+          if (models === "fail") throw new Error("offline");
+          return {
+            models: models ?? [],
+            selectedOnlyModels: [],
+            modelLoadError: null,
+          };
+        },
+      },
     },
   } as unknown as PlanLoopsDeps;
   return { state, deps };
@@ -89,6 +102,8 @@ describe("planLoops and enablePlanLoops", () => {
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toMatchObject({ mode: "existing-paid", activeLoops: 2 });
     state.local.p_local.push({ name: "Local 3", enabled: true, trigger: { triggerType: "schedule" } });
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toBeNull();
+    // Only the two pop-ups that show list Codex's models (#3907).
+    expect(state.modelReads).toBe(2);
   });
 
   it("ranks non-Personal projects by recency, marks GitHub and GitLab repos, and skips Personal-only accounts", async () => {
@@ -115,6 +130,71 @@ describe("planLoops and enablePlanLoops", () => {
     expect(state.createdCloud).toHaveLength(3);
     expect(state.ranCloud).toEqual(["cld_1", "cld_2", "cld_3"]);
     expect(state.tracked.at(-1)).toEqual({ action: "enabled", plan: "pro", execution: "cloud", mode: "existing-paid", added: 3, failed: 0 });
+  });
+
+  it("gives a template the provider's default model when the signed-in account doesn't list its own (#3907)", async () => {
+    state.plan = "pro";
+    state.models.codex = [
+      {
+        model: "gpt-6.1-terra",
+        isDefault: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "max" }],
+        defaultReasoningEffort: "medium",
+      },
+      {
+        model: "gpt-6.2-sol",
+        isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+        defaultReasoningEffort: "high",
+      },
+    ];
+    const shown = await planLoops(deps, { mode: "existing-paid", day: 1 }, T0);
+    expect(shown?.projects[0]?.agents["side-effects-review"]).toEqual({
+      providerId: "codex",
+      model: "GPT-6.2 Sol",
+      level: "high",
+    });
+    // Turn-taking agents get the same check.
+    const turns = [
+      { providerId: "codex", model: "gpt-6.1-sol", reasoningLevel: "max" },
+      { providerId: "claude-code", model: "claude-opus-5-5" },
+    ];
+    deps.catalog = {
+      get: async () => ({
+        catalog: {
+          ...BUNDLED_LOOP_TEMPLATES_CATALOG,
+          templates: BUNDLED_LOOP_TEMPLATES_CATALOG.templates.map((t) =>
+            t.id === "side-effects-review" ? { ...t, agents: turns } : t,
+          ),
+        },
+      }),
+    } as never;
+    await enablePlanLoops(deps, {
+      projectId: "p_new",
+      templates: ["side-effects-review"],
+      timezone: "UTC",
+      execution: "cloud",
+    });
+    expect(state.createdCloud[0]?.agents).toEqual([
+      { harness: "codex", model: "gpt-6.2-sol", reasoning: "high" },
+      { harness: "claude-code", model: "claude-opus-5-5" },
+    ]);
+  });
+
+  it("keeps the template's model when the model list can't load", async () => {
+    state.plan = "pro";
+    state.models.codex = "fail";
+    await enablePlanLoops(deps, {
+      projectId: "p_new",
+      templates: ["side-effects-review"],
+      timezone: "UTC",
+      execution: "local",
+    });
+    expect(state.createdLocal[0]?.execution).toMatchObject({
+      providerId: "codex",
+      model: "gpt-6.1-sol",
+      reasoningLevel: "max",
+    });
   });
 
   it("tracks viewed / later / closed events with mode", async () => {

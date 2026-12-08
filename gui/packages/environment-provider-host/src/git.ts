@@ -124,15 +124,25 @@ function createGitCommandCancelledError(
   );
 }
 
+/** What Apple's /usr/bin/git stub prints with the Command Line Tools missing, or broken by a macOS update (#3899). */
+const MISSING_MAC_DEVELOPER_TOOLS =
+  /xcode-select: note: no developer tools were found|xcrun: error: invalid active developer path/iu;
+
+/** A failed Git command's error text. */
+export function describeGitFailure(args: string[], stderr: string): string {
+  if (MISSING_MAC_DEVELOPER_TOOLS.test(stderr))
+    return "Git needs Apple's Command Line Tools. Run `xcode-select --install` in Terminal, then try again.";
+  return `${describeCommand(args)} failed${stderr ? `: ${stderr}` : ""}`;
+}
+
 function createGitCommandFailedError(
   args: string[],
   stderr: string,
   cause?: unknown,
 ): WorkspaceError {
-  const detail = stderr ? `: ${stderr}` : "";
   return new WorkspaceError(
     "git_command_failed",
-    `${describeCommand(args)} failed${detail}`,
+    describeGitFailure(args, stderr),
     { cause },
   );
 }

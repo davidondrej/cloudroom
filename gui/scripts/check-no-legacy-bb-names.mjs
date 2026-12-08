@@ -174,6 +174,7 @@ const ALLOWED = new Map([
     "gui/apps/desktop/test/desktop-browser-view-manager.test.ts",
     new Set(["bb-browser-automation-"]),
   ],
+  ["gui/apps/desktop/src/desktop-crash-report.ts", new Set(["BB_TELEMETRY"])],
   ["gui/apps/desktop/src/room-cli-shim.ts", new Set(["bb-app"])],
 
   // CLI legacy enrollment inspection and version package name fallback

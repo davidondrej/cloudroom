@@ -215,12 +215,22 @@ function useDirectorThreadWarmup(
     let cancelScheduled: (() => void) | undefined;
     if (isAlreadyCached) {
       warm();
-    } else if (typeof window.requestIdleCallback === "function") {
-      const id = window.requestIdleCallback(warm);
-      cancelScheduled = () => window.cancelIdleCallback(id);
     } else {
-      const id = window.setTimeout(warm, 200);
-      cancelScheduled = () => window.clearTimeout(id);
+      // Wait past first paint before mounting the hidden Director <Activity> pane.
+      let idleId: number | null = null;
+      const timerId = window.setTimeout(() => {
+        if (typeof window.requestIdleCallback === "function") {
+          idleId = window.requestIdleCallback(warm);
+        } else {
+          warm();
+        }
+      }, 1_500);
+      cancelScheduled = () => {
+        window.clearTimeout(timerId);
+        if (idleId !== null && typeof window.cancelIdleCallback === "function") {
+          window.cancelIdleCallback(idleId);
+        }
+      };
     }
     return () => {
       cancelled = true;

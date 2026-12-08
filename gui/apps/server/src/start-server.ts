@@ -12,13 +12,10 @@ import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/conf
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
 import {
-  AsyncSearchIndex,
-  CloudHistoryCache,
   getAppSettings,
   LiveStreamBuffer,
   registerThreadEventTruncateObserver,
   registerThreadSearchObserver,
-  ThreadHistoryStore,
 } from "@cloudroom/db";
 import {
   detectLocalInference,
@@ -57,6 +54,11 @@ import { installTokenTelemetry } from "./services/system/token-telemetry.js";
 import { startOrgPlugin } from "./services/cloudroom/org-plugin.js";
 import { setMacCommandReview } from "./services/cloudroom/previews.js";
 import { startSetupTelemetry } from "./services/cloudroom/setup-telemetry.js";
+import {
+  isThreeLayerStorageEnabled,
+  openChatStorage,
+  openCompatHistoryStorage,
+} from "./services/threads/chat-storage.js";
 import { installTitleRecheck } from "./services/threads/title-recheck.js";
 import { installThreadPurpose } from "./services/threads/thread-purpose.js";
 import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
@@ -93,31 +95,39 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     dataDir: serverConfig.ROOM_DATA_DIR,
     logger,
   });
-  const liveStreamBuffer = new LiveStreamBuffer();
-  const historyStore = new ThreadHistoryStore({
-    rootDir: join(serverConfig.ROOM_DATA_DIR, "history"),
-  });
-  const cloudHistoryCache = new CloudHistoryCache({
-    rootDir: join(serverConfig.ROOM_DATA_DIR, "cache", "cloud"),
-  });
-  const searchIndex = new AsyncSearchIndex({
-    dbPath: join(serverConfig.ROOM_DATA_DIR, "search.db"),
-    onError: (error) => logger.warn({ err: error }, "Async search index error"),
-  });
+  const threeLayerEnabled = isThreeLayerStorageEnabled();
+  const onSearchError = (error: unknown) =>
+    logger.warn({ err: error }, "Async search index error");
+  const liveStreamBuffer = threeLayerEnabled
+    ? new LiveStreamBuffer()
+    : undefined;
+  const storage = threeLayerEnabled
+    ? openChatStorage(serverConfig.ROOM_DATA_DIR, { onSearchError })
+    : {
+        ...openCompatHistoryStorage(serverConfig.ROOM_DATA_DIR, {
+          onSearchError,
+        }),
+        cloudHistoryCache: undefined,
+        searchIndex: undefined,
+      };
+  const { cloudHistoryCache, historyStore, searchIndex } = storage;
   const stopSearchObserver = registerThreadSearchObserver(db, {
+    onDeleteSegment: (threadId, sourceKey) =>
+      searchIndex?.enqueueDeleteSegment(threadId, sourceKey),
     onDeleteThread: (threadId) => {
-      searchIndex.enqueueDeleteThread(threadId);
+      searchIndex?.enqueueDeleteThread(threadId);
       historyStore.deleteThread(threadId);
-      cloudHistoryCache.delete(threadId);
-      liveStreamBuffer.clearThread(threadId);
+      cloudHistoryCache?.delete(threadId);
+      liveStreamBuffer?.clearThread(threadId);
     },
-    onUpsert: (segments) => searchIndex.enqueueUpsert(segments),
+    onUpsert: (segments) => searchIndex?.enqueueUpsert(segments),
   });
   const stopTruncateObserver = registerThreadEventTruncateObserver(
     db,
     (threadId, keepThroughSequence) => {
       historyStore.truncateAfter(threadId, keepThroughSequence);
-      liveStreamBuffer.clearThread(threadId);
+      liveStreamBuffer?.clearThread(threadId);
+      searchIndex?.enqueueDeleteThreadAfterSeq(threadId, keepThroughSequence);
     },
   );
   const hub = new NotificationHub();
@@ -362,9 +372,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   // Daemons can only reconnect once the server listens, so their grace starts then (#1956).
   const rearmDeadlines = () => {
     startRunningTurnDeadlinesAfterRestart(sweepDeps);
-    void searchIndex.backfillFromDb(db).catch((error: unknown) => {
-      logger.warn({ err: error }, "Async search index backfill failed");
-    });
+    if (searchIndex) {
+      void searchIndex.backfillFromDb(db).catch((error: unknown) => {
+        logger.warn({ err: error }, "Async search index backfill failed");
+      });
+    }
   };
   if (server.listening) rearmDeadlines();
   else server.once("listening", rearmDeadlines);
@@ -455,7 +467,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopSearchObserver();
       stopTruncateObserver();
       await historyStore.flush().catch(() => {});
-      await searchIndex.close().catch(() => {});
+      await searchIndex?.close().catch(() => {});
       await shutdownManagedLlamaServer().catch(() => {});
       pluginCatalogService.stopPeriodicRefresh();
       await pluginService.stopPeriodicUpdateChecks();

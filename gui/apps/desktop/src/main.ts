@@ -168,7 +168,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { buildBackendCrashLogs, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
+import { buildBackendCrashLogs, captureBackendLogStart, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -2654,6 +2654,7 @@ async function startOwnedRuntime(
     ? join(process.resourcesPath, "app.asar.unpacked", "node_modules", "room-runtime", "server", "dist", "assets", "pi", "dist", "bundle", "cli.js")
     : join(app.getAppPath(), ".bundled-runtimes", "pi", "dist", "bundle", "cli.js");
   const bundledPiCli = existsSync(bundledPiCandidate) ? bundledPiCandidate : undefined;
+  const backendLogOffsets = captureBackendLogStart();
   const roomProcess = startRoomAppProcess({
     bridgePath: args.bridgePath,
     cwd: homedir(),
@@ -2696,7 +2697,7 @@ async function startOwnedRuntime(
       return;
     }
     setCurrentRuntime(null);
-    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text()), attempt });
+    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
     // A crash while windows still restore shows once they exist.

@@ -68,6 +68,7 @@ import {
   type QueueWaitPluginDirectory,
 } from "../threads/queued-message-dispatch.js";
 import { deliverLegacyDeferredThreadMessages } from "../threads/legacy-deferred-messages.js";
+import { isThreeLayerStorageEnabled } from "../threads/chat-storage.js";
 import { runEventLoopWork, runEventLoopWorkSync } from "./event-loop-work.js";
 import { runLeftoverStreamPiecePruneSweep } from "./event-pruning.js";
 
@@ -492,6 +493,7 @@ function runArchivedCloudroomCommandsPruneSweep(
   deps: LoggedPendingInteractionWorkSessionDeps,
   now: number,
 ): void {
+  if (!isThreeLayerStorageEnabled()) return;
   pruneArchivedCloudroomCommands(deps.db, {
     archivedBefore: now - ARCHIVED_CLOUDROOM_COMMAND_RETENTION_MS,
     limit: DEFAULT_ARCHIVED_CLOUDROOM_COMMAND_PRUNE_BATCH_SIZE,
@@ -502,6 +504,7 @@ function runArchivedCloudEventsEvictSweep(
   deps: LoggedPendingInteractionWorkSessionDeps,
   now: number,
 ): void {
+  if (!isThreeLayerStorageEnabled()) return;
   const { evictedThreads } = evictArchivedCloudThreadEvents(deps.db, {
     archivedBefore: now - ARCHIVED_CLOUD_EVENT_EVICT_DELAY_MS,
     rowBatchSize: DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_ROW_BATCH_SIZE,
@@ -516,7 +519,7 @@ function runLocalHistoryMigrationSweep(
   deps: LoggedPendingInteractionWorkSessionDeps,
   now: number,
 ): void {
-  if (!deps.historyStore) return;
+  if (!isThreeLayerStorageEnabled() || !deps.historyStore) return;
   const result = migrateNextLocalThreadHistory(deps.db, deps.historyStore, {
     idleBefore: now - LOCAL_HISTORY_MIGRATION_IDLE_DELAY_MS,
     now,

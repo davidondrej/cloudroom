@@ -31,7 +31,10 @@ export function resolveProjectCloneDefaultPath(
   return path.resolve(dataDir, "checkouts", normalizeProjectSlug(projectSlug));
 }
 
-async function requireEmptyOrMissingTarget(targetPath: string): Promise<void> {
+/** True when the target does not exist yet. */
+async function requireEmptyOrMissingTarget(
+  targetPath: string,
+): Promise<boolean> {
   try {
     const stat = await fs.stat(targetPath);
     if (!stat.isDirectory() || (await fs.readdir(targetPath)).length > 0) {
@@ -40,14 +43,49 @@ async function requireEmptyOrMissingTarget(targetPath: string): Promise<void> {
         `Clone target is not empty: ${targetPath}`,
       );
     }
+    return false;
   } catch (error) {
     if (error instanceof ExpectedCommandDispatchError) {
       throw error;
     }
     if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return;
+      // A dangling link is not missing: a failed clone must never remove it.
+      return fs.lstat(targetPath).then(
+        () => false,
+        () => true,
+      );
     }
     throw error;
+  }
+}
+
+/** The folders a failed clone made: the target, then each parent up to the first one `mkdir` created.
+ *  On Windows `mkdir` returns that one namespaced (\\?\C:\…), so both sides compare in that form.
+ *  Lists nothing if the two never meet. */
+export function cloneCreatedFolders(
+  targetPath: string,
+  createdParent: string | undefined,
+  paths: path.PlatformPath = path,
+): string[] {
+  const last = paths.toNamespacedPath(createdParent ?? targetPath);
+  const folders = [targetPath];
+  for (let dir = targetPath; paths.toNamespacedPath(dir) !== last;) {
+    const parent = paths.dirname(dir);
+    if (parent === dir) return [];
+    folders.push((dir = parent));
+  }
+  return folders;
+}
+
+/** Removes each folder in order, stopping at the first one that is not empty. */
+async function removeEmptyFolders(folders: string[]): Promise<void> {
+  for (const folder of folders) {
+    // Git removes its own work tree when a clone fails, so a missing folder is already gone.
+    const removed = await fs.rmdir(folder).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+    );
+    if (!removed) return;
   }
 }
 
@@ -85,8 +123,11 @@ export async function cloneProject(args: {
     args.targetPath ??
       resolveProjectCloneDefaultPath(args.dataDir, args.projectSlug),
   );
-  await requireEmptyOrMissingTarget(targetPath);
-  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  const targetWasMissing = await requireEmptyOrMissingTarget(targetPath);
+  // The first parent folder this clone creates, if any.
+  const createdParent = await fs.mkdir(path.dirname(targetPath), {
+    recursive: true,
+  });
   let pendingProgress = "";
   const onStderr =
     args.onProgress === undefined
@@ -116,6 +157,9 @@ export async function cloneProject(args: {
       ...(onStderr === undefined ? {} : { onStderr }),
     });
   } catch (error) {
+    // A failed clone removes the folders it created, while they are empty (#3919).
+    if (targetWasMissing)
+      await removeEmptyFolders(cloneCreatedFolders(targetPath, createdParent));
     // The message repeats git's argv, so the remote's token too. Redact that exact
     // URL first: free-text parsing stops at whitespace, but userinfo can contain spaces.
     const rawMessage = error instanceof Error ? error.message : String(error);

@@ -57,6 +57,7 @@ import {
 import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "./background-task-reconciliation.js";
 import { getLeadingAgentOnlyInput } from "./deferred-first-turn-context.js";
 import { messagesSeed } from "./thread-harness-switch.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import { threadMessages } from "./thread-transcript.js";
 
 const TRANSCRIPT_REWIND_INTRO =
@@ -506,6 +507,7 @@ export async function editThreadMessage(
   }
   const initialThread = getThread(deps.db, args.thread.id);
   if (!initialThread) conflict("Thread not found");
+  rehydrateThreadJournalToSqlite(deps.db, initialThread.id, deps.historyStore);
   // Rejects an unknown agent caller before any history is rewritten.
   resolveMessageSenderThreadId(deps, {
     senderThreadId: args.payload.senderThreadId,

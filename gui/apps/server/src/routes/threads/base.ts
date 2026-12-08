@@ -1,3 +1,4 @@
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import {
   THREAD_SEARCH_LIMIT_PER_GROUP_DEFAULT,
   THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
@@ -12,6 +13,7 @@ import {
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   searchThreadsWithPendingInteractionState,
+  threads as threadsTable,
   updateThread,
   type ThreadSearchResultGroup as DbThreadSearchResultGroup,
   type UpdateThreadInput,
@@ -380,8 +382,34 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(query.projectId ? { projectId: query.projectId } : {}),
       ...(query.hasParent ? { hasParent: query.hasParent === "true" } : {}),
     };
+    const filterThreadIds =
+      deps.searchIndex &&
+      (query.projectId !== undefined || query.hasParent !== undefined)
+        ? deps.db
+            .select({ id: threadsTable.id })
+            .from(threadsTable)
+            .where(
+              and(
+                isNull(threadsTable.deletedAt),
+                eq(threadsTable.visibility, "visible"),
+                query.projectId
+                  ? eq(threadsTable.projectId, query.projectId)
+                  : undefined,
+                query.hasParent === "true"
+                  ? isNotNull(threadsTable.parentThreadId)
+                  : query.hasParent === "false"
+                    ? isNull(threadsTable.parentThreadId)
+                    : undefined,
+              ),
+            )
+            .all()
+            .map((row) => row.id)
+        : undefined;
     const workerMatches = deps.searchIndex
-      ? await deps.searchIndex.search(searchQuery, { limitPerGroup })
+      ? await deps.searchIndex.search(searchQuery, {
+          filterThreadIds,
+          limitPerGroup,
+        })
       : null;
     const searchResults =
       workerMatches !== null

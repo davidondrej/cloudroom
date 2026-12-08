@@ -15,6 +15,7 @@ import type { CreateThreadEnvironmentArgs } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { checkTurnForkCutoff, messageForkPoint, nativeForkPoint, resolveThreadForkPoint } from "../threads/thread-fork-history.js";
+import { rehydrateThreadJournalToSqlite } from "../threads/history-timeline.js";
 import { getLastExecutionOptions } from "../threads/thread-events.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
@@ -196,7 +197,8 @@ type ForkFile = { path: string; kind: "native" | "lineage"; data: Buffer };
 type ForkSource = { nativeId: string; files: (transfer: string) => Promise<ForkFile[]>; code: (id: string) => Promise<Code | null> };
 const asError = (error: unknown) => error instanceof Error ? error : new Error(String(error));
 
-export function localForkPoint(deps: Pick<AppDeps, "db" | "providerRegistry">, source: Thread, sourceSeqEnd: number | undefined): CloudFork {
+export function localForkPoint(deps: Pick<AppDeps, "db" | "providerRegistry" | "historyStore">, source: Thread, sourceSeqEnd: number | undefined): CloudFork {
+  rehydrateThreadJournalToSqlite(deps.db, source.id, deps.historyStore);
   const point = resolveThreadForkPoint(deps, { sourceSeqEnd: sourceSeqEnd ?? forkTurn(deps.db, source.id, undefined).endSequence, sourceThread: source });
   const nativeId = point?.descriptor.sourceProviderThreadId;
   if (point?.history?.kind !== "thread" || !nativeId || !/^[A-Za-z0-9_-]+$/.test(nativeId))
@@ -354,6 +356,7 @@ export function localCheckpoint(harness: string, native: Buffer, fork: Pick<Clou
  * are equivalent only when no more messages or tool work followed it in that turn. */
 export async function previewMessageFork(deps: Parameters<typeof cloudroom>[0], source: Thread, sequence: number) {
   const { db } = deps;
+  rehydrateThreadJournalToSqlite(db, source.id, deps.historyStore);
   async function available(read: () => number | null | Promise<number | null>) {
     try {
       return await read();

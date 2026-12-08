@@ -9,6 +9,7 @@ import {
   experimental_privateDataPaths as privateDataPaths,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ReasoningEffort as CodexReasoningEffort } from "./generated/codex-app-server/schema/ReasoningEffort.js";
 import type { JsonValue } from "./generated/codex-app-server/schema/serde_json/JsonValue.js";
@@ -73,6 +74,8 @@ interface ToCodexPermissionSettingsArgs {
 
 interface BuildCodexConfigArgs {
   additionalWorkspaceWriteRoots: readonly string[];
+  /** The session's folder, which its sandbox can write. */
+  cwd?: string;
   gitWritableRoots: readonly string[];
   options?: CodexSessionOptions;
   threadId: string;
@@ -852,12 +855,19 @@ export function buildCodexConfig(
   config["memories.use_memories"] = args.options?.memoryEnabled ?? true;
   config["memories.generate_memories"] = args.options?.memoryEnabled ?? true;
   if (args.options?.permissionScope === "workspace") {
-    // Workspace only: Full access runs commands unsandboxed, and with the
-    // profile on, Codex still runs bwrap to read AGENTS.md (#3622).
-    Object.assign(config, buildPrivateDataDenyConfig(args.options.envVars));
     const writableRoots = combineWorkspaceWriteRoots(
       args.gitWritableRoots,
       args.additionalWorkspaceWriteRoots,
+    );
+    // Workspace only: Full access runs commands unsandboxed, and with the
+    // profile on, Codex still runs bwrap to read AGENTS.md (#3622).
+    Object.assign(
+      config,
+      buildPrivateDataDenyConfig(
+        args.options.envVars,
+        process.platform,
+        args.cwd ? [args.cwd, ...writableRoots] : writableRoots,
+      ),
     );
     if (writableRoots.length > 0) {
       config["sandbox_workspace_write.writable_roots"] = [...writableRoots];
@@ -878,15 +888,34 @@ const CLOUDROOM_PERMISSION_PROFILE = "cloudroom";
 export function buildPrivateDataDenyConfig(
   envVars: Record<string, string> | undefined,
   platform: NodeJS.Platform = process.platform,
+  writableRoots: readonly string[] = [],
 ): { [key in string]?: JsonValue } {
   // The data folder's real path: Codex also hides a symlinked path's target,
   // and its Linux sandbox fails to start when it hides the same file twice
   // (Fedora Atomic's `/home` -> `var/home`).
   const dataDir = envVars?.ROOM_DATA_DIR?.trim();
-  const paths =
-    platform === "win32" || !dataDir
-      ? []
-      : privateDataPaths(realpathDirectoryIfPresent(dataDir) ?? dataDir);
+  if (platform === "win32" || !dataDir) return {};
+  // On Linux, to hide a missing path in a folder the sandbox can write
+  // (the session's folder, its writable roots, /tmp, $TMPDIR), Codex's bwrap
+  // makes an empty mode-444 file there, and a killed sandbox leaves it:
+  // Cloudroom can't read that `cloudroom.json` (#3947). Such paths are left
+  // out; a sandbox that can write the data folder can't protect it anyway.
+  // Anywhere else bwrap makes no file, and hides a missing path from the
+  // first command after it appears.
+  const writable =
+    platform === "linux"
+      ? [...writableRoots, "/tmp", os.tmpdir()].flatMap((root) => [
+          root,
+          realpathDirectoryIfPresent(root) ?? root,
+        ])
+      : [];
+  const paths = privateDataPaths(
+    realpathDirectoryIfPresent(dataDir) ?? dataDir,
+  ).filter(
+    (entry) =>
+      fs.existsSync(entry) ||
+      !writable.some((root) => isPathInsideOrEqual(root, entry)),
+  );
   if (paths.length === 0) return {};
   return {
     default_permissions: CLOUDROOM_PERMISSION_PROFILE,

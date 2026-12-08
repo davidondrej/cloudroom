@@ -187,7 +187,7 @@ async function checkCanUploadShare(deps: AppDeps, threadId: string): Promise<boo
 
 function readRawShareTranscript(deps: AppDeps, thread: NonNullable<ReturnType<typeof getThread>>) {
   const title = threadTitle(thread);
-  const messages = threadMessages(deps.db, thread.id);
+  const messages = threadMessages(deps.db, thread.id, {}, deps.historyStore);
   const rawHash = createHash("sha256").update(JSON.stringify({ thread: thread.id, title, harness: thread.providerId, messages })).digest("hex");
   return { title, messages, rawHash };
 }

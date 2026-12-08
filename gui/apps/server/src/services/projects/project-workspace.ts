@@ -79,7 +79,7 @@ export function resolveProjectWorkspaceTarget(
     "invalid_request",
     args.hostId !== undefined
       ? "Project has no local-path source for host"
-      : "Project has no local-path source for the primary host",
+      : "Project has no local-path source for the primary host. Choose its machine or environment (--machine or --environment).",
   );
 }
 

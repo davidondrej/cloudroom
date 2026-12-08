@@ -431,14 +431,15 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           if (base === null) continue;
           let mapped: UsageProvider[];
           if (!machine.primary && providerId === CLAUDE_PROVIDER_ID) {
-            // Only token-only Claude accounts apply on other machines (#531); drop primary's local and profile-backed accounts.
+            // Remote machines follow Claude accounts with a saved one-year token; otherwise they use their own login.
             const remoteAccounts = accounts.filter(
               (account) =>
-                account.id !== "local" && account.limitedLogin === true,
+                account.remoteReady ??
+                (account.id !== "local" && account.limitedLogin === true),
             );
             const remoteInUse = remoteAccounts.some((account) => account.inUse);
             mapped = [
-              ...(local ? [{ ...local, inUse: !remoteInUse }] : []),
+              ...(local && !remoteInUse ? [{ ...local, inUse: true }] : []),
               ...remoteAccounts.map((account) => ({
                 ...base,
                 id: `accounts:${account.id}`,

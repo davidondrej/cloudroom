@@ -480,6 +480,7 @@ export function createCodexEventTranslator(
     return {
       config: buildCodexConfig({
         additionalWorkspaceWriteRoots,
+        cwd: command.cwd,
         gitWritableRoots: writableRoots,
         options: command.options,
         threadId: command.threadId,

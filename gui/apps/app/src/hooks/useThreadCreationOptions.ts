@@ -403,9 +403,7 @@ export function useThreadCreationOptions(
   ]);
   const rawSelectedProviderId =
     selectedProviderIdBeforeReadyFallback || readyProviderId || "";
-  const executionOptionsProviderId = executionOptionsQueryEnabled
-    ? rawSelectedProviderId || undefined
-    : undefined;
+  const executionOptionsProviderId = rawSelectedProviderId || undefined;
   // Cloud lists Antigravity's models; Hermes only on a self-hosted Core, since managed Cloud runs the Mac's synced Hermes.
   const cloudCatalogProviderId =
     options?.cloud === true &&
@@ -415,7 +413,7 @@ export function useThreadCreationOptions(
       ? rawSelectedProviderId
       : undefined;
   const cloudStatus = useCloudroomConnection(
-    cloudCatalogProviderId !== undefined,
+    executionOptionsQueryEnabled && cloudCatalogProviderId !== undefined,
   );
   const cloudProfile = cloudHarness(cloudStatus.data, cloudCatalogProviderId);
   const hermesSelfHosted =
@@ -433,7 +431,7 @@ export function useThreadCreationOptions(
         ? undefined
         : executionOptionsProviderId,
   });
-  const hostsQuery = useHosts();
+  const hostsQuery = useHosts({ enabled: executionOptionsQueryEnabled });
   const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
   // A self-hosted Core whose Hermes lists no models gets `default`: an older Core runs it; after a failed probe
   // (`models: null`) the server refuses the start as "Cloud model discovery is unavailable" (protocol.ts).

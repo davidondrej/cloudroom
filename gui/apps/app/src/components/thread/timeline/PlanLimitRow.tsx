@@ -25,7 +25,8 @@ import { formatUsageReset } from "@cloudroom/shared-ui/lib/usage-format";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { sdk } from "@/lib/sdk";
-import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import {
   getProviderIconInfo,
@@ -124,10 +125,22 @@ export function PlanLimitRow({
     cloudroomAgentMissing,
   );
   const [setup, setSetup] = useState<"running" | "failed" | null>(null);
-  const accounts = usePlanLimitAccounts(
-    thread?.providerId ?? "",
-    thread?.executionTarget !== "cloud",
-  );
+  const isCloud = thread?.executionTarget === "cloud";
+  const environmentQuery = useEnvironment(isCloud ? null : environmentId);
+  const hostId = environmentQuery.data?.hostId ?? null;
+  const systemConfig = useSystemConfig({
+    enabled: !isCloud && Boolean(hostId),
+  });
+  const hostKnown =
+    isCloud ||
+    ((!environmentId || !environmentQuery.isPending) &&
+      (!hostId || !systemConfig.isPending));
+  const isRemote =
+    !isCloud && Boolean(hostId) && hostId !== systemConfig.data?.primaryHostId;
+  const accounts = usePlanLimitAccounts(thread?.providerId ?? "", !isCloud, {
+    enabled: Boolean(thread) && hostKnown,
+    remote: isRemote,
+  });
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
@@ -289,7 +302,6 @@ export function PlanLimitRow({
       />
     );
   }
-  const isCloud = thread.executionTarget === "cloud";
   const cloudAgy = isCloud && thread.providerId === "acp-antigravity";
   const cloudAgySignIn = cloudAgy && accounts.others.length === 0;
   const pickAccount = (accountId?: string) => {

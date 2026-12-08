@@ -870,6 +870,8 @@ export function pruneArchivedCloudroomCommands(
       WHERE t.archived_at IS NOT NULL
         AND t.archived_at < ${args.archivedBefore}
         AND c.state IN ('completed', 'cancelled', 'failed', 'interrupted', 'unknown', 'unknown_after_restart')
+        AND c.id != ('first_' || c.thread_id)
+        AND c.command != 'teleport'
       LIMIT ${args.limit}
     )
   `);
@@ -878,6 +880,7 @@ export function pruneArchivedCloudroomCommands(
 
 export interface EvictArchivedCloudThreadEventsArgs {
   archivedBefore: number;
+  now?: number;
   rowBatchSize: number;
   threadLimit: number;
 }
@@ -888,9 +891,10 @@ export interface EvictArchivedCloudThreadEventsResult {
 }
 
 /**
- * Deletes cached local `events` rows for archived Cloud threads whose history already lives in R2
- * (ADR 20261208-123313). Resets `cloudroom_threads.cursor = 0` once a thread's cached rows are drained
- * so reopening it re-hydrates on demand from R2.
+ * Deletes cached local `events` rows for archived R2-backed Cloud threads (ADR 20261208-123313).
+ * Evicts each thread atomically in one transaction together with `cloudroom_threads.cursor = 0`
+ * so reopening never hits a partially-evicted gap, and skips threads holding unexpired 7-day
+ * retained tool outputs.
  */
 export function evictArchivedCloudThreadEvents(
   db: DbConnection,
@@ -899,6 +903,7 @@ export function evictArchivedCloudThreadEvents(
   if (args.rowBatchSize <= 0 || args.threadLimit <= 0) {
     return { deletedEvents: 0, evictedThreads: [] };
   }
+  const now = args.now ?? Date.now();
   const candidates = db.all<{ threadId: string }>(sql`
     SELECT ct.thread_id AS threadId
     FROM ${cloudroomThreads} AS ct
@@ -912,41 +917,37 @@ export function evictArchivedCloudThreadEvents(
       AND EXISTS (
         SELECT 1 FROM ${events} AS e WHERE e.thread_id = ct.thread_id
       )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM ${events} AS e2
+        INNER JOIN retained_event_outputs AS r ON r.event_id = e2.id
+        WHERE e2.thread_id = ct.thread_id
+          AND r.expires_at > ${now}
+      )
     LIMIT ${args.threadLimit}
   `);
 
   let deletedEvents = 0;
   const evictedThreads: string[] = [];
   for (const { threadId } of candidates) {
-    const result = db.transaction(
+    const deleted = db.transaction(
       (tx) => {
-        const deleted = tx.run(sql`
+        const changes = tx.run(sql`
           DELETE FROM ${events}
-          WHERE rowid IN (
-            SELECT rowid FROM ${events}
-            WHERE thread_id = ${threadId}
-            LIMIT ${args.rowBatchSize}
-          )
+          WHERE thread_id = ${threadId}
         `).changes;
-        if (deleted === 0) {
-          return { deleted: 0, drained: false };
-        }
-        const remaining = tx.get<{ exists: number }>(sql`
-          SELECT 1 AS "exists" FROM ${events} WHERE thread_id = ${threadId} LIMIT 1
-        `);
-        if (!remaining) {
+        if (changes > 0) {
           tx.update(cloudroomThreads)
             .set({ cursor: 0 })
             .where(eq(cloudroomThreads.threadId, threadId))
             .run();
-          return { deleted, drained: true };
         }
-        return { deleted, drained: false };
+        return changes;
       },
       { behavior: "immediate" },
     );
-    deletedEvents += result.deleted;
-    if (result.drained) {
+    if (deleted > 0) {
+      deletedEvents += deleted;
       bumpThreadEventRewriteGeneration(threadId);
       evictedThreads.push(threadId);
     }

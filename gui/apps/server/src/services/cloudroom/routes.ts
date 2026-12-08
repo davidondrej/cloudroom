@@ -75,7 +75,7 @@ import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggesti
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
-import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
+import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPT_DETAILS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
 
 const SAFE_SETTINGS_SEARCH = /^(?=.{2,40}$)\p{L}+(?: \p{L}+){0,3}$/u;
 // A Cloud loop run's request (auto_<loop>_<due>), the website's name for the run that starts its thread.
@@ -378,10 +378,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   const viewedUpgradePrompts = new Set<string>();
   app.post("/api/v1/cloudroom/upgrade-prompt", async (context) => {
-    const parsed = z.object({ where: z.enum(UPGRADE_PROMPTS), action: z.enum(["viewed", "clicked"]) }).strict().safeParse(await context.req.json().catch(() => null));
+    const parsed = z.object({ where: z.enum(UPGRADE_PROMPTS), action: z.enum(["viewed", "clicked"]), detail: z.enum(UPGRADE_PROMPT_DETAILS).optional() }).strict().safeParse(await context.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, "invalid_upgrade_prompt", "Invalid upgrade prompt.");
-    if (parsed.data.action === "clicked" || !viewedUpgradePrompts.has(parsed.data.where)) {
-      if (parsed.data.action === "viewed") viewedUpgradePrompts.add(parsed.data.where);
+    const key = parsed.data.detail ? `${parsed.data.where}:${parsed.data.detail}` : parsed.data.where;
+    if (parsed.data.action === "clicked" || !viewedUpgradePrompts.has(key)) {
+      if (parsed.data.action === "viewed") viewedUpgradePrompts.add(key);
       deps.telemetry.capture({ name: "upgrade_prompt", properties: parsed.data });
     }
     return context.json({ ok: true });

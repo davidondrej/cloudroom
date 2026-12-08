@@ -16,6 +16,8 @@ export const DEFAULT_CLOUD_HISTORY_CACHE_MAX_BYTES = 100 * 1024 * 1024;
 
 export interface CloudHistoryCacheEntry<TRecord = unknown> {
   cursor: number;
+  /** True only when records cover contiguously from sequence 0 (safe to hydrate from cursor=0). */
+  fromStart: boolean;
   records: TRecord[];
   sessionId: string;
   updatedAt: number;
@@ -60,13 +62,17 @@ export class CloudHistoryCache {
       if (entry.sessionId !== sessionId || !Array.isArray(entry.records)) {
         return null;
       }
+      const normalized: CloudHistoryCacheEntry<TRecord> = {
+        ...entry,
+        fromStart: entry.fromStart === true,
+      };
       const now = new Date();
       try {
         utimesSync(target, now, now);
       } catch {
         // Ignore mtime touch failure on read-only filesystems.
       }
-      return entry;
+      return normalized;
     } catch {
       rmSync(target, { force: true });
       return null;
@@ -77,14 +83,30 @@ export class CloudHistoryCache {
     threadId: string,
     sessionId: string,
     incomingRecords: readonly TRecord[],
+    options: { fetchedAfter?: number } = {},
   ): { bytes: number; cursor: number } {
     if (incomingRecords.length === 0) {
       return { bytes: 0, cursor: 0 };
     }
     mkdirSync(this.rootDir, { recursive: true });
     const existing = this.get<TRecord>(threadId, sessionId);
+    const fetchedAfter = options.fetchedAfter;
+    const minIncomingSeq = incomingRecords.reduce(
+      (min, record) => Math.min(min, record.sequence),
+      Infinity,
+    );
+    const isFromStart =
+      fetchedAfter === 0 ||
+      (fetchedAfter === undefined && minIncomingSeq <= 1) ||
+      (existing?.fromStart === true &&
+        ((fetchedAfter !== undefined && fetchedAfter <= existing.cursor) ||
+          (fetchedAfter === undefined && minIncomingSeq <= existing.cursor + 1)));
+    if (!isFromStart) {
+      // Never persist a non-contiguous tail slice that could trick cursor=0 replay into skipping the start.
+      return { bytes: 0, cursor: existing?.cursor ?? 0 };
+    }
     const bySeq = new Map<number, TRecord>();
-    if (existing) {
+    if (existing?.fromStart) {
       for (const record of existing.records) {
         bySeq.set(record.sequence, record);
       }
@@ -96,6 +118,7 @@ export class CloudHistoryCache {
     const cursor = merged[merged.length - 1]?.sequence ?? 0;
     const payload: CloudHistoryCacheEntry<TRecord> = {
       cursor,
+      fromStart: true,
       records: merged,
       sessionId,
       updatedAt: Date.now(),

@@ -17,7 +17,16 @@ export const MINI_SCAN_THRESHOLD = 20;
 export const MAX_AUTO_SCAN_LESSONS = 90;
 
 const LOOPS = "automations";
-const CANDIDATE_LIMIT = 40;
+/** Threads with the user's own messages one scan reads. */
+const SCAN_THREADS = 40;
+/** Newest threads one scan looks through to find them: Loop runs and relays have none, so they must not fill the 40. */
+const READ_LIMIT = 120;
+/** Thread rows one list page holds. */
+const PAGE_SIZE = 60;
+/** Rows each page repeats from the one before. */
+const PAGE_OVERLAP = 10;
+/** Most thread rows one list (open or archived, per project or all) pages through, Loop runs included. */
+const LIST_CAP = 1_200;
 const DIGEST_CHAR_BUDGET = 11_000;
 const MESSAGE_CHAR_LIMIT = 240;
 const EVENT_BATCH_SIZE = 8;
@@ -118,7 +127,9 @@ const repeatKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, " 
 
 /** Extract a real human user's message text from a `client/turn/requested` payload, or null for automated/agent turns. */
 function humanTurnText(data: Record<string, unknown>): string | null {
-  if (data.initiator !== "user" || data.senderThreadId || data.retryOfRequestId || data.systemMessageKind) return null;
+  // The events API fills `systemMessageKind: "unlabeled"` into every stored turn that has none, the user's own included.
+  const systemKind = data.systemMessageKind !== undefined && data.systemMessageKind !== null && data.systemMessageKind !== "unlabeled";
+  if (data.initiator !== "user" || data.senderThreadId || data.retryOfRequestId || systemKind) return null;
   const input = Array.isArray(data.input) ? data.input : [];
   const raw = input
     .map((part) => {
@@ -263,41 +274,75 @@ export function formatScanDigest(collected: readonly ScanThreadInput[]): ScanDig
   };
 }
 /**
- * Collect a compact, fast (~150 ms) digest of the user's recent threads and follow-up messages.
+ * Collect a compact, fast digest of the user's recent threads and follow-up messages.
  * Plain local SDK reads only — no model calls, no shell commands. Returns null when the user has too few threads.
  */
 export async function buildScanDigest(
   room: RoomPluginApi,
   options: { projectIds: readonly string[] | null; watchLoops: boolean; excludeThreadId: string | null },
 ): Promise<ScanDigest | null> {
-  const [projects, openRows, archivedRows] = await Promise.all([
-    room.sdk.projects.list({ includePersonal: true }).catch(() => []),
-    room.sdk.threads.list({ archived: false, hasParent: false, sort: "updated", limit: 60 }).catch(() => []),
-    room.sdk.threads.list({ archived: true, hasParent: false, sort: "updated", limit: 40 }).catch(() => []),
+  type Row = Awaited<ReturnType<RoomPluginApi["sdk"]["threads"]["list"]>>[number];
+  const keep = (row: Row) =>
+    row.id !== options.excludeThreadId &&
+    row.visibility === "visible" &&
+    row.parentThreadId === null &&
+    row.deletedAt === null &&
+    (options.projectIds === null || options.projectIds.includes(row.projectId)) &&
+    (options.watchLoops || row.originPluginId !== LOOPS);
+  /** One newest-first list (open or archived, all projects or one), paged only when the merge reaches its end. Rows
+   *  are merged before `keep` drops Loop runs, so an older list never pages ahead; LIST_CAP bounds one list. */
+  const list = (archived: boolean, projectId: string | null) => {
+    const rows: Row[] = [];
+    let offset = 0, done = false;
+    const head = async () => {
+      if (rows.length === 0 && !done) {
+        const page = await room.sdk.threads
+          .list({ archived, hasParent: false, sort: "updated", limit: PAGE_SIZE, offset, ...(projectId === null ? {} : { projectId }) })
+          .catch(() => []);
+        // Pages overlap, so a thread archived or updated between reads can't shift one past the scan; repeats are dropped.
+        offset += PAGE_SIZE - PAGE_OVERLAP;
+        done = page.length < PAGE_SIZE || offset >= LIST_CAP;
+        rows.push(...page);
+      }
+      return rows[0] ?? null;
+    };
+    return { head, take: () => rows.shift()! };
+  };
+  // Open and archived lists apart, so a flood of archived Loop runs never hides open threads; each chosen project
+  // apart, so busy Loops elsewhere never use up its pages.
+  const lists = (options.projectIds === null ? [null] : [...new Set(options.projectIds)]).flatMap((projectId) => [
+    list(false, projectId),
+    list(true, projectId),
   ]);
-  const projectById = new Map(projects.map(({ id, name }) => [id, name]));
+  /** The next `count` newest threads across every list. */
   const seen = new Set<string>();
-  const candidates = [...openRows, ...archivedRows]
-    .filter((row) => {
-      if (seen.has(row.id)) return false;
+  const next = async (count: number) => {
+    const out: Row[] = [];
+    while (out.length < count) {
+      const heads = await Promise.all(lists.map((item) => item.head()));
+      let best = -1;
+      for (let i = 0; i < heads.length; i += 1) if (heads[i] && (best < 0 || heads[i]!.updatedAt > heads[best]!.updatedAt)) best = i;
+      if (best < 0) break;
+      const row = lists[best]!.take();
+      // A thread archived or restored mid-scan can show in both lists.
+      if (keep(row) && !seen.has(row.id)) out.push(row);
       seen.add(row.id);
-      return (
-        row.id !== options.excludeThreadId &&
-        row.visibility === "visible" &&
-        row.parentThreadId === null &&
-        row.deletedAt === null &&
-        (options.projectIds === null || options.projectIds.includes(row.projectId)) &&
-        (options.watchLoops || row.originPluginId !== LOOPS)
-      );
-    })
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, CANDIDATE_LIMIT);
+    }
+    return out;
+  };
 
-  if (candidates.length < MIN_SCAN_THREADS) return null;
-
+  const projects = await room.sdk.projects.list({ includePersonal: true }).catch(() => []);
+  const projectById = new Map(projects.map(({ id, name }) => [id, name]));
   const collected: ScanThreadInput[] = [];
-  for (let i = 0; i < candidates.length; i += EVENT_BATCH_SIZE) {
-    const batch = candidates.slice(i, i + EVENT_BATCH_SIZE);
+  // Reads histories newest first, never more than the slots still open, and looks at READ_LIMIT threads at most.
+  for (let checked = 0; checked < READ_LIMIT && collected.length < SCAN_THREADS; ) {
+    const want = Math.min(EVENT_BATCH_SIZE, SCAN_THREADS - collected.length, READ_LIMIT - checked);
+    const batch = await next(want);
+    if (batch.length === 0) break;
+    checked += batch.length;
+    // The last threads can't reach the minimum: return without reading them.
+    const last = batch.length < want || checked >= READ_LIMIT;
+    if (last && collected.length + batch.length < MIN_SCAN_THREADS) return null;
     const results = await Promise.all(
       batch.map(async (row) => {
         const events = await room.sdk.threads.events

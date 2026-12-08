@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 195
+
+No more hourly app reloads (2026-12-08)
+
+### Changes
+
+- The app no longer reloads itself every hour, and typing in the message box no longer freezes.
+- Huge code blocks render in the background, and long threads and app start-up load faster.
+- Codex no longer shows a running background command after a thread finishes, or crash-loops Linux sandboxes.
+- Loop starter templates pick a model your account can run, and a failed Local clone leaves no empty folders behind.
+- Security fixes.
+
 ## 194
 
 Search runs in the background (2026-12-08)

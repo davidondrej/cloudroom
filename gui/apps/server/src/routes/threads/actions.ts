@@ -480,6 +480,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         appendThreadInterruptedEventInTransaction(tx, {
           threadId: thread.id,
           reason: "manual-stop",
+          liveStreamBuffer: deps.liveStreamBuffer,
         }),
       );
       deps.hub.notifyThread(thread.id, ["events-appended"], {

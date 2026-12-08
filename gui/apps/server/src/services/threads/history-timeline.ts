@@ -1,6 +1,10 @@
+import { eq, sql } from "drizzle-orm";
 import {
+  bumpThreadEventRewriteGeneration,
   getEnvironment,
+  getThread,
   listStoredEventRows,
+  threads,
   type DbConnection,
   type LiveStreamBuffer,
   type StoredEventRow,
@@ -38,6 +42,7 @@ import {
 import {
   bindTimelineCursor,
   readTimelineContentCursor,
+  resolveTimelineSnapshot,
   timelineSnapshotKey,
   type TimelineSnapshot,
 } from "./timeline-snapshot.js";
@@ -48,13 +53,101 @@ import {
 
 const EXCLUDED_TIMELINE_TYPES = new Set<string>(THREAD_TIMELINE_EXCLUDED_EVENT_TYPES);
 const CONTEXT_USAGE_TYPES = new Set<ThreadEventType>([
-  "thread/tokenUsage/updated",
+  "thread/contextWindowUsage/updated",
   "thread/compacted",
 ]);
 const OUTLINE_PREVIEW_MAX_CHARS = 200;
+const CONTEXT_USAGE_HISTORY_MAX_TURNS = 40;
 
 function toMetaEvent(row: StoredEventRow): ThreadEventWithMeta {
   return toThreadEventWithMeta(row);
+}
+
+/**
+ * Restores a migrated Local thread's `.jsonl.gz` journal rows back into SQLite `events`,
+ * clears `history_migrated_at`, and deletes the journal files so SQLite is once again the
+ * single lossless source of truth for structural operations (fork, message edit).
+ */
+export function rehydrateThreadJournalToSqlite(
+  db: DbConnection,
+  threadId: string,
+  historyStore?: ThreadHistoryStore,
+): boolean {
+  if (!historyStore?.hasHistory(threadId)) return false;
+  const rows = historyStore.readAll(threadId);
+  if (rows.length === 0) return false;
+  const environmentId = getThread(db, threadId)?.environmentId ?? null;
+  db.transaction((tx) => {
+    for (const row of rows) {
+      tx.run(sql`INSERT OR IGNORE INTO events
+        (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
+        VALUES (
+          ${row.id},
+          ${row.threadId},
+          ${environmentId},
+          ${row.scopeKind},
+          ${row.turnId},
+          ${row.providerThreadId},
+          ${row.sequence},
+          ${row.type},
+          ${row.itemId},
+          ${row.itemKind},
+          ${row.parentToolCallId},
+          ${row.data},
+          ${row.createdAt}
+        )`);
+    }
+    tx.update(threads)
+      .set({ historyMigratedAt: null })
+      .where(eq(threads.id, threadId))
+      .run();
+  });
+  historyStore.deleteThread(threadId);
+  bumpThreadEventRewriteGeneration(threadId);
+  return true;
+}
+
+function extractContextUsageHistoryAndCompactions(
+  rows: readonly StoredEventRow[],
+  epochStart: number,
+  maxSeq: number,
+): { compactions: number; history: number[] } {
+  const byTurn = new Map<string, number>();
+  const compactionTurns = new Set<string>();
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (row.sequence > maxSeq) continue;
+    if (row.sequence < epochStart) break;
+    if (row.parentToolCallId !== null || row.turnId === null) continue;
+    if (
+      row.type === "thread/compacted" ||
+      (row.type === "item/completed" && row.itemKind === "contextCompaction")
+    ) {
+      compactionTurns.add(row.turnId);
+      continue;
+    }
+    if (
+      row.type === "thread/contextWindowUsage/updated" &&
+      byTurn.size < CONTEXT_USAGE_HISTORY_MAX_TURNS &&
+      !byTurn.has(row.turnId)
+    ) {
+      try {
+        const parsed = JSON.parse(row.data) as {
+          contextWindowUsage?: { usedTokens?: unknown };
+        };
+        const used = parsed.contextWindowUsage?.usedTokens;
+        if (typeof used === "number" && Number.isFinite(used)) {
+          byTurn.set(row.turnId, used);
+        }
+      } catch {
+        // Ignore malformed usage JSON.
+      }
+    }
+  }
+  return {
+    compactions: compactionTurns.size,
+    history: [...byTurn.values()].reverse(),
+  };
 }
 
 /**
@@ -147,21 +240,24 @@ export function buildThreadTimelineFromJournal(
   );
   const effectiveMaxSeq =
     allRows.length > 0 ? allRows[allRows.length - 1]!.sequence : durableMaxSeq;
-  const snapshot: TimelineSnapshot = {
-    maxSeq: effectiveMaxSeq,
-    status: thread.status,
-    surface: "journal",
-    threadId: thread.id,
-    version: 1,
-  };
+  const snapshot: TimelineSnapshot =
+    options.page.kind === "older"
+      ? resolveTimelineSnapshot(db, thread, options.page, "journal")
+      : {
+          maxSeq: effectiveMaxSeq,
+          status: thread.status,
+          surface: "journal",
+          threadId: thread.id,
+          version: 1,
+        };
   const contentCursor = readTimelineContentCursor(options.page);
-  const contextBoundarySeq = findLatestContextClearSeq(allRows, effectiveMaxSeq);
+  const contextBoundarySeq = findLatestContextClearSeq(allRows, snapshot.maxSeq);
   const epochStart = contextBoundarySeq ?? 0;
 
   const visibleRows = allRows.filter(
     (row) =>
       row.sequence >= epochStart &&
-      row.sequence <= effectiveMaxSeq &&
+      row.sequence <= snapshot.maxSeq &&
       !EXCLUDED_TIMELINE_TYPES.has(row.type),
   );
   const decodedRawEvents = visibleRows.map(toMetaEvent);
@@ -170,7 +266,8 @@ export function buildThreadTimelineFromJournal(
     .filter(
       (row) =>
         row.sequence >= epochStart &&
-        row.sequence <= effectiveMaxSeq &&
+        row.sequence <= snapshot.maxSeq &&
+        row.parentToolCallId === null &&
         (CONTEXT_USAGE_TYPES.has(row.type) ||
           (row.type === "item/completed" && row.itemKind === "contextCompaction")),
     )
@@ -203,17 +300,38 @@ export function buildThreadTimelineFromJournal(
     decodedEvents,
     null,
   );
+  const ownedSequenceEnd =
+    options.page.kind === "older"
+      ? (contentCursor?.beforeSequence ?? options.page.beforeCursor.anchorSeq)
+      : snapshot.maxSeq + 1;
   const paginated = paginateTimelineRows({
     contentCursor,
     contextBoundarySeq,
-    knownHasOlderSegments: false,
+    knownHasOlderSegments: null,
     maxBytes: THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
     maxLeaves: Math.max(1, options.eventBudget),
-    ownedSequenceEnd: effectiveMaxSeq,
+    ownedSequenceEnd,
     ownedSequenceStart: epochStart,
     page: options.page,
     rows: orderedRows,
   });
+
+  const usageHistory =
+    options.page.kind === "latest" && timeline.contextWindowUsage
+      ? extractContextUsageHistoryAndCompactions(allRows, epochStart, snapshot.maxSeq)
+      : null;
+  const contextWindowUsage =
+    options.page.kind === "latest" && timeline.contextWindowUsage
+      ? {
+          ...timeline.contextWindowUsage,
+          ...(usageHistory && usageHistory.history.length > 0
+            ? { history: usageHistory.history }
+            : {}),
+          ...(usageHistory && usageHistory.compactions > 0
+            ? { compactions: usageHistory.compactions }
+            : {}),
+        }
+      : undefined;
 
   return {
     activeBackgroundCommands:
@@ -226,12 +344,9 @@ export function buildThreadTimelineFromJournal(
       options.page.kind === "latest" ? timeline.activeWorkflows : [],
     completedTurnDisplay: options.completedTurnDisplay,
     contextBoundarySeq,
-    contextWindowUsage:
-      options.page.kind === "latest"
-        ? (timeline.contextWindowUsage ?? undefined)
-        : undefined,
+    contextWindowUsage,
     goal: timeline.goal,
-    maxSeq: durableMaxSeq,
+    maxSeq: snapshot.maxSeq,
     modelFallback:
       options.page.kind === "latest" ? timeline.modelFallback : null,
     pendingTodos: timeline.pendingTodos,
@@ -421,11 +536,23 @@ export function extractJournalContextWindowUsage(
     .filter(
       (row) =>
         row.sequence >= boundary &&
+        row.parentToolCallId === null &&
         (CONTEXT_USAGE_TYPES.has(row.type) ||
           (row.type === "item/completed" && row.itemKind === "contextCompaction")),
     )
     .map(toMetaEvent);
-  return extractThreadContextWindowUsage(usageEvents);
+  const usage = extractThreadContextWindowUsage(usageEvents);
+  if (!usage) return null;
+  const { compactions, history } = extractContextUsageHistoryAndCompactions(
+    rows,
+    boundary,
+    durableMaxSeq,
+  );
+  return {
+    ...usage,
+    ...(history.length > 0 ? { history } : {}),
+    ...(compactions > 0 ? { compactions } : {}),
+  };
 }
 
 export function listMergedThreadStoredEventRows(

@@ -151,6 +151,38 @@ describe("room-cli thread wait command output", () => {
     );
   });
 
+  it("room-cli thread wait --children waits out a server restart, but not a server that never answered (#3872)", async () => {
+    const child = (status: "idle" | "active") =>
+      fixtures.makeThread({
+        id: "child-1",
+        projectId: "proj-1",
+        providerId: "codex",
+        status,
+        title: "child-1",
+      });
+    const refused = () =>
+      new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    const list = vi.fn().mockRejectedValueOnce(refused());
+    stubServerApi({ "v1.threads.$get": list });
+    await expect(
+      runCommand(["thread", "wait", "parent", "--children"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(list).toHaveBeenCalledTimes(1);
+
+    list
+      .mockResolvedValueOnce([child("active")])
+      .mockRejectedValueOnce(refused())
+      .mockResolvedValueOnce([child("idle")]);
+    await runCommand(
+      ["thread", "wait", "parent", "--children", "--poll-interval", "1"],
+      register,
+    );
+    expect(list).toHaveBeenCalledTimes(4);
+    expect(collectLogLines(vi.mocked(console.log))).toEqual([
+      `${"done".padEnd(11)}  @thread:child-1  child-1`,
+    ]);
+  });
+
   it("room-cli thread wait --status exits with timeout code when the status is not reached", async () => {
     const get = vi.fn(async () =>
       fixtures.makeThread({

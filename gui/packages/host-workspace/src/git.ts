@@ -3,7 +3,10 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { gitSafetyArgs } from "room-environment-provider-host/git";
+import {
+  describeGitFailure,
+  gitSafetyArgs,
+} from "room-environment-provider-host/git";
 import {
   createGitBranchQueries,
   resolvePreferredLocalDefaultBranch,
@@ -229,10 +232,9 @@ function createGitCommandFailedError(
   stderr: string,
   cause?: unknown,
 ): WorkspaceError {
-  const detail = stderr ? `: ${stderr}` : "";
   return new WorkspaceError(
     "git_command_failed",
-    `git ${args.join(" ")} failed${detail}`,
+    describeGitFailure(args, stderr),
     { cause },
   );
 }
@@ -315,14 +317,10 @@ export async function runGit(
       };
     }
 
-    const stderr = trimOutput(execError?.stderr ?? "");
-    const detail = stderr ? `: ${stderr}` : "";
-    throw new WorkspaceError(
-      "git_command_failed",
-      `git ${args.join(" ")} failed${detail}`,
-      {
-        cause: error,
-      },
+    throw createGitCommandFailedError(
+      args,
+      trimOutput(execError?.stderr ?? ""),
+      error,
     );
   }
 }

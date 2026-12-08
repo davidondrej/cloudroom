@@ -337,6 +337,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Before the bootstrap bundle's node -e parsing, which would report usage instead (#3897).
+if ! command -v node >/dev/null 2>&1; then
+  fail_step "room-runtime requires Node.js 22.19 or newer (22.19, 24, and 26 are tested), but node is not on PATH."
+  exit 1
+fi
+
 if [ -n "$lifecycle_action" ]; then
   [ -z "$bootstrap_env$join_code$requested_host_daemon_port" ] || usage
 elif [ -n "$bootstrap_env" ]; then
@@ -379,10 +385,6 @@ case "$(uname -s)" in
     ;;
 esac
 
-if ! command -v node >/dev/null 2>&1; then
-  fail_step "room-runtime requires Node.js 22.19 or newer (22.19, 24, and 26 are tested), but node is not on PATH."
-  exit 1
-fi
 node_version=$(node -p 'process.versions.node')
 # Open-ended floor rather than an allow-list of tested majors: Pi only requires
 # >=22.19, and a closed list turns every future release line into a hard

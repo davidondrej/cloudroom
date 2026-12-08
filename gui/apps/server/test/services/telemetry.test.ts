@@ -35,6 +35,7 @@ import {
 } from "../../src/services/system/telemetry.js";
 import { createProviderRegistryService } from "../../src/services/providers/provider-registry.js";
 import { localTokenUse } from "../../src/services/system/token-telemetry.js";
+import { agentHoursByDay, daysToRevisit } from "../../src/services/system/agent-hours-telemetry.js";
 import { eq } from "drizzle-orm";
 
 function createTestLogger() {
@@ -637,4 +638,34 @@ it("reads only Local threads with token events written since the last send", () 
   expect(second.state.threads).toEqual({ thr_idle: first.state.threads.thr_idle, thr_busy: expect.objectContaining({ seq: 2 }) });
   reading("thr_idle", 3, now + hour + 10_000, 160);
   expect(output(localTokenUse(db, second.state, now + 2 * hour).use)).toBe(60);
+});
+
+// Hourly agent hours (#3874): after a send, only the days that turns written since reach are read again. Late Cloud
+// history leaves its thread's `updated_at` as it was, so the thread is found by its newest event.
+it("reads agent hours again only for the days new turns reach", () => {
+  const db = createTestDb(), hour = 3_600_000, day = 24 * hour, now = Date.UTC(2026, 11, 8, 12), today = now - 12 * hour;
+  db.insert(projects).values({ id: "proj_1", name: "p", createdAt: 1, updatedAt: 1 } as never).run();
+  db.insert(threads).values({ id: "thr_1", projectId: "proj_1", providerId: "claude-code", status: "idle", latestAttentionAt: 1, createdAt: 1, updatedAt: 1, executionTarget: "cloud" } as never).run();
+  let sequence = 0, newest = 0;
+  // `written` is when the row was written (its ID); `at` is the event's own time. Writes move `last_activity_at`.
+  const event = (turnId: string, type: string, at: number, written: number) => {
+    db.insert(events).values({ id: `${eventIdTime(written)}${++sequence}`, threadId: "thr_1", scopeKind: "turn", turnId, sequence, type, data: "{}", createdAt: at } as never).run();
+    db.update(threads).set({ lastActivityAt: (newest = Math.max(newest, at)) }).where(eq(threads.id, "thr_1")).run();
+  };
+  event("t1", "turn/started", now - 5 * day, now - 5 * day);
+  event("t1", "turn/completed", now - 5 * day + hour, now - 5 * day + hour);
+  expect([undefined, now - 8 * day, now + hour].map((through) => daysToRevisit(db, through, now))).toEqual([7, 7, 7]);
+  expect(daysToRevisit(db, now - hour, now)).toBe(0);
+  event("t2", "turn/started", today - hour, today - hour); // running at the last send, since yesterday
+  event("t2", "turn/completed", today + hour, now);
+  expect(daysToRevisit(db, now - hour, now)).toBe(2);
+  event("t3", "turn/started", now - 3 * day, now); // Cloud history from 3 days ago, written now
+  event("t3", "turn/completed", now - 3 * day + hour, now);
+  expect(daysToRevisit(db, now - hour, now)).toBe(4);
+  expect(agentHoursByDay(db, today, 4)).toEqual([
+    { day: "2026-12-05", local_s: 0, cloud_s: 3600 },
+    { day: "2026-12-07", local_s: 0, cloud_s: 3600 },
+    { day: "2026-12-08", local_s: 0, cloud_s: 3600 },
+  ]);
+  expect(agentHoursByDay(db, today, 7).slice(1)).toEqual(agentHoursByDay(db, today, 4));
 });

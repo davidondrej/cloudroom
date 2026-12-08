@@ -191,7 +191,11 @@ export class CloudAccountAuth {
   }
 
   async uploadMacConfig(): Promise<void> {
-    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
+    try {
+      if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
+    } catch {
+      return; // An unreadable cloudroom.json, every 1.5 s and never awaited: skipped, not fatal. syncLogins logs it (#3947).
+    }
     await Promise.all([
       this.rt.sandboxes.copyMacConfig(skillInCloud(await cloudSkills(this.rt.host.deps))).catch((error) => this.rt.host.warn("Skills could not be copied to cloud sandboxes", error)),
       this.rt.sandboxes.refreshMacMcp().catch((error) => this.rt.host.warn("MCP servers could not be copied to cloud sandboxes", error)),
@@ -228,13 +232,18 @@ export class CloudAccountAuth {
   }
 
   /** Copies logins both ways when the user allowed it (ADRs 0130, 0175), and the DeepAPI key to this Mac
-   *  (ADR 20261111-214204). Only the Mac → cloud copy is awaited. */
+   *  (ADR 20261111-214204). Only the Mac → cloud copy is awaited. Never throws: most callers don't wait for it, so an
+   *  unreadable cloudroom.json would crash the server (#3947). A wake still fails on its own read, with the clear error. */
   async syncLogins(cloudChanged = false): Promise<void> {
-    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
-    void this.rt.sandboxes.copyDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be copied to this Mac", error));
-    if (await copyLogins(this.rt.host.deps) !== true) return;
-    void this.rt.sandboxes.copyCloudLogins(cloudChanged).catch((error) => this.rt.host.warn("Cloud logins could not be copied to this Mac", error));
-    await this.rt.sandboxes.copyMacLogins().catch((error) => this.rt.host.warn("Logins could not be copied to cloud sandboxes", error));
+    try {
+      if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) return;
+      void this.rt.sandboxes.copyDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be copied to this Mac", error));
+      if (await copyLogins(this.rt.host.deps) !== true) return;
+      void this.rt.sandboxes.copyCloudLogins(cloudChanged).catch((error) => this.rt.host.warn("Cloud logins could not be copied to this Mac", error));
+      await this.rt.sandboxes.copyMacLogins().catch((error) => this.rt.host.warn("Logins could not be copied to cloud sandboxes", error));
+    } catch (error) {
+      this.rt.host.warn("Logins could not be copied", error);
+    }
   }
 
   resetSignInCopy(): void {

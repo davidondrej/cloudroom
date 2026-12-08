@@ -2,6 +2,7 @@ export {
   createConnection,
   migrateLegacyDatabaseFile,
   optimizeDatabase,
+  runAfterTransactionCommit,
 } from "./connection.js";
 export type {
   DbConnection,

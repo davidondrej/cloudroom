@@ -19,6 +19,7 @@ const accountsSchema = z.array(
     needsSignIn: z.boolean().optional(),
     limitedLogin: z.boolean().optional(),
     localSignedOut: z.boolean().optional(),
+    remoteReady: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
     windows: z.array(
       z.object({
@@ -38,6 +39,7 @@ export interface PlanLimitAccount {
   windows: AccountView["windows"];
   limitedLogin?: boolean;
   localSignedOut?: boolean;
+  remoteReady?: boolean;
 }
 
 /**
@@ -80,9 +82,13 @@ export function nextAccount(
 export function usePlanLimitAccounts(
   providerId: string,
   local: boolean,
-  options?: { enabled?: boolean; fresh?: boolean },
+  options?: { enabled?: boolean; fresh?: boolean; remote?: boolean },
 ) {
-  const enabled = (options?.enabled ?? true) && PROVIDERS.has(providerId);
+  const remote = Boolean(options?.remote);
+  const enabled =
+    (options?.enabled ?? true) &&
+    PROVIDERS.has(providerId) &&
+    !(remote && providerId === "acp-antigravity");
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!enabled) return;
@@ -110,7 +116,10 @@ export function usePlanLimitAccounts(
       (account) =>
         !account.needsSignIn &&
         (account.inUse ||
-          (!(local && account.localSignedOut) &&
+          ((!remote ||
+            providerId !== "claude-code" ||
+            Boolean(account.remoteReady ?? account.limitedLogin)) &&
+            !(local && account.localSignedOut) &&
             (account.id !== "local" || account.email))),
     )
     .map((account) => ({
@@ -121,6 +130,9 @@ export function usePlanLimitAccounts(
       windows: account.windows,
       limitedLogin: Boolean(account.limitedLogin),
       localSignedOut: Boolean(account.localSignedOut),
+      ...(account.remoteReady === undefined
+        ? {}
+        : { remoteReady: account.remoteReady }),
     }));
   return {
     inUse: accounts.find((account) => account.inUse) ?? null,

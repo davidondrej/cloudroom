@@ -1101,6 +1101,7 @@ function selectStandardTimelineEventRows(
     (end, row) => Math.max(end, row.sequence),
     beforeSequence - 1,
   );
+  const loadedSequences = new Set(rows.map((row) => row.sequence));
   const contextRows = measureThreadTimelineStage(
     profile,
     "group-context-query",
@@ -1109,6 +1110,7 @@ function selectStandardTimelineEventRows(
         threadId: thread.id,
         afterSequence: contextStart - 1,
         beforeSequence: contextEnd + 1,
+        excludeSequences: loadedSequences,
         types: [
           "client/turn/requested",
           "client/turn/rejected",

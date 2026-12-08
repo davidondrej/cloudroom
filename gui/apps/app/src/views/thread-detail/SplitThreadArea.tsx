@@ -245,7 +245,7 @@ function usePreservedSplitScrollPositions(maximizedPaneId: string | null) {
 
 const SINGLE_PANE_KEEP_ALIVE_LIMIT = 2;
 const SINGLE_PANE_NEW_THREAD_CONTENT: PaneContent = { kind: "new-thread" };
-const NEW_THREAD_PREWARM_DELAY_MS = 800;
+const NEW_THREAD_PREWARM_DELAY_MS = 2_500;
 
 interface KeptSinglePaneThread {
   projectId: string;

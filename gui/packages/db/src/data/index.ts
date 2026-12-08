@@ -1,4 +1,8 @@
 export {
+  bumpThreadEventRewriteGeneration,
+} from "./event-rewrite-generation.js";
+
+export {
   createProject,
   ensurePersonalProject,
   createRemoteProject,
@@ -99,6 +103,7 @@ export {
   applyThreadLifecycleEvent,
   applyThreadLifecycleEventInTransaction,
   hydrateThreadSearchFromExternalMatches,
+  deleteThreadSearchSegment,
   registerThreadSearchObserver,
   statusTransitionNeedsAttention,
   requireThreadLifecycleEventApplied,

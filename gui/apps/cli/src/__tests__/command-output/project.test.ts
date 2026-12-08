@@ -242,10 +242,16 @@ describe("room-cli project command output", () => {
   it("room-cli project branches waits for remote refs implicitly", async () => {
     const branches = { branches: ["main"], remoteBranches: ["origin/main"] };
     const get = vi.fn(async () => branches);
-    stubServerApi({ "v1.projects.:id.branches.$get": get });
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [
+        { id: "host-1", name: "wsl", status: "connected", lastSeenAt: 1 },
+      ]),
+      "v1.projects.:id.branches.$get": get,
+    });
 
+    // A machine name resolves to its host ID, like the other project commands (#3897).
     await runCommand(
-      ["project", "branches", "proj-1", "--host", "host-1", "--json"],
+      ["project", "branches", "proj-1", "--host", "wsl", "--json"],
       register,
     );
 
@@ -256,6 +262,16 @@ describe("room-cli project command output", () => {
     expect(
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual(branches);
+  });
+
+  it("room-cli project branches requires a machine selector", async () => {
+    await expect(
+      runCommand(["project", "branches", "proj-1"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: Provide --machine or --host.",
+    );
   });
 
   it("room-cli project list renders the shared borderless table", async () => {

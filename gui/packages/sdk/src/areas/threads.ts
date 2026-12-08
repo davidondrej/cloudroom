@@ -143,6 +143,9 @@ const QUEUED_IDLE_GRACE_MS = 5_000;
 const EVENT_LONG_POLL_MAX_MS = 20_000;
 const RESET_MAX_RETRIES = 3;
 const RESET_CODES = new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"]);
+/** How long a wait retries a refused connection after the server last answered: a local server restart (#3872). */
+export const SERVER_RESTART_GRACE_MS = 2 * 60_000;
+const SERVER_RESTART_RETRY_MS = 1_000;
 
 export interface ThreadListArgs {
   archived?: boolean;
@@ -570,17 +573,34 @@ export interface ThreadsArea {
 }
 
 // Retry transient socket resets and relay 502/504s on idempotent wait reads before deadline (#1046, #2446, #3401).
-// `thread wait --children` reuses this for its list reads (#2283).
-export async function retryConnectionReset<T>(deadline: number, fn: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
+// `thread wait --children` reuses this for its list reads (#2283). A refused connection is retried every second until
+// `refusedUntil`, which a wait sets once the server has answered, so a local server restart doesn't end it (#3872).
+export async function retryConnectionReset<T>(
+  deadline: number,
+  fn: () => Promise<T>,
+  refusedUntil = 0,
+): Promise<T> {
+  for (let resets = 0; ;) {
     try {
       return await fn();
     } catch (err) {
       const code = err instanceof TypeError ? (err.cause as { code?: unknown } | null | undefined)?.code : undefined;
+      // The SDK wraps a refused fetch in "Cannot connect to Cloudroom server" (http.ts).
+      const refused =
+        err instanceof Error &&
+        err.cause instanceof TypeError &&
+        (err.cause.cause as { code?: unknown } | null | undefined)?.code ===
+          "ECONNREFUSED";
+      if (refused && Date.now() < Math.min(refusedUntil, deadline)) {
+        await pause(SERVER_RESTART_RETRY_MS);
+        continue;
+      }
       const transient =
         (err instanceof RoomHttpError && (err.status === 502 || err.status === 504)) ||
         (typeof code === "string" && RESET_CODES.has(code));
-      if (!transient || attempt >= RESET_MAX_RETRIES || Date.now() >= deadline) throw err;
+      if (!transient || resets >= RESET_MAX_RETRIES || Date.now() >= deadline)
+        throw err;
+      resets += 1;
     }
   }
 }
@@ -1045,11 +1065,17 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
       const { pollIntervalMs, target, timeoutMs } = parseWaitOptions(input);
       const deadline = Date.now() + timeoutMs;
       let queuedGraceEnd: number | null = null;
+      let refusedUntil = 0;
 
       while (true) {
         if (target.kind === "status") {
-          const thread = await retryConnectionReset(deadline, () => get({ signal: input.signal, threadId: input.threadId }));
+          const thread = await retryConnectionReset(
+            deadline,
+            () => get({ signal: input.signal, threadId: input.threadId }),
+            refusedUntil,
+          );
           const now = Date.now();
+          refusedUntil = now + SERVER_RESTART_GRACE_MS;
           // A turn briefly reaches idle before a queued follow-up dispatches (#1111).
           const hasPendingFollowup =
             target.status === "idle" &&
@@ -1071,14 +1097,25 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         }
 
         // Cap each long-poll below the proxy deadline to leave headroom for transit and a busy host (#2446).
-        const matchedEvent = await retryConnectionReset(deadline, () =>
-          events.wait({
-            signal: input.signal,
-            threadId: input.threadId,
-            type: target.eventType,
-            waitMs: String(Math.floor(Math.min(Math.max(0, deadline - Date.now()), EVENT_LONG_POLL_MAX_MS))),
-          }),
+        const matchedEvent = await retryConnectionReset(
+          deadline,
+          () =>
+            events.wait({
+              signal: input.signal,
+              threadId: input.threadId,
+              type: target.eventType,
+              waitMs: String(
+                Math.floor(
+                  Math.min(
+                    Math.max(0, deadline - Date.now()),
+                    EVENT_LONG_POLL_MAX_MS,
+                  ),
+                ),
+              ),
+            }),
+          refusedUntil,
         );
+        refusedUntil = Date.now() + SERVER_RESTART_GRACE_MS;
         if (matchedEvent !== null) {
           return { event: matchedEvent, matched: true, target, threadId: input.threadId };
         }

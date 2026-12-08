@@ -12,6 +12,12 @@ export const OPTION_MENU_CONTENT_CLASS_NAME =
   "max-h-[min(var(--radix-dropdown-menu-content-available-height),calc(100dvh-0.5rem))] w-max min-w-0 max-w-96 overflow-auto overflow-x-hidden overscroll-contain";
 export const OPTION_MUTED_CLASS_NAME =
   "text-muted-foreground hover:text-muted-foreground";
+/** Desktop menu of the Project, Environment, and Branch pickers: gray lines, not the theme's accent-tinted border, and a slightly lifted surface in dark mode. */
+export const PICKER_SURFACE_CLASS_NAME =
+  "[--picker-surface:var(--popover)] dark:[--picker-surface:color-mix(in_oklch,var(--ink)_4%,var(--canvas))] md:rounded-xl md:border-muted md:bg-[var(--picker-surface)] md:shadow-xl";
+/** The check on the chosen row of those menus. */
+export const PICKER_CHECK_CLASS_NAME =
+  "md:size-3.5! md:text-primary-text md:[&_*]:stroke-2";
 
 export interface OptionDisplayProps {
   label: string;

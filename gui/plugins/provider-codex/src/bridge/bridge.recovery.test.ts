@@ -477,6 +477,8 @@ it("keeps an exec that outlives its turn open as background work until it exits 
     ],
     // What Codex still runs: the approved dev server.
     backgroundTerminals: ["dev"],
+    // More pages: no proof the polled command ended, so its row stays (#3905).
+    backgroundTerminalsNextCursor: "page-2",
     // Stop's cleanup ends the dev server.
     cleanNotifications: [exited("dev", -1)],
   });
@@ -552,6 +554,66 @@ it("keeps an exec that outlives its turn open as background work until it exits 
     "item.close:stopped",
     "item.close:stopped",
   ]);
+});
+
+it("ends a command's row once Codex's full list leaves it out (#3905)", async () => {
+  const turn = (method: string, status: string) => ({
+    method,
+    params: { threadId: "x", turn: { id: "t", status } },
+  });
+  const started = (id: string) => ({
+    method: "item/started",
+    params: {
+      threadId: "x",
+      turnId: "t",
+      item: { type: "commandExecution", id, processId: "41", exitCode: null },
+    },
+  });
+  stubFakeAppServer({
+    // Parallel commands: Codex lost "lost"'s item/completed; "dev" still runs.
+    turns: [
+      [
+        turn("turn/started", "inProgress"),
+        started("lost"),
+        started("dev"),
+        turn("turn/completed", "completed"),
+      ],
+    ],
+    backgroundTerminals: ["dev"],
+  });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  harness.sendRequest(1, "thread/resume", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(1)).error).toBeUndefined();
+  harness.sendRequest(2, "turn/start", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    clientRequestId: "creq_cdxmissexc",
+    input: [{ type: "text", text: "run them", mentions: [] }],
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(2)).error).toBeUndefined();
+  type Delta = {
+    kind: string;
+    key?: { providerItemId?: string };
+    item?: { type: string; taskStatus?: string };
+  };
+  const rows = () =>
+    (threadDeltas() as Delta[])
+      .filter((delta) => delta.item?.type === "backgroundTask")
+      .map((d) => `${d.key?.providerItemId}:${d.item?.taskStatus}`);
+  await vi.waitFor(() =>
+    expect(rows()).toEqual([
+      "lost:background:running",
+      "dev:background:running",
+      "lost:background:completed",
+    ]),
+  );
 });
 
 it("names each startup step's time when thread/start never answers (#2881)", async () => {

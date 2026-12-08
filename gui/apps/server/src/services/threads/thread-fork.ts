@@ -6,6 +6,7 @@ import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
 import { getLastExecutionOptions } from "./thread-events.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import { createThreadFromRequest } from "./thread-create.js";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { binding } from "../cloudroom/store.js";
@@ -144,6 +145,7 @@ export async function createThreadForkFromRequest(
   request: ForkThreadRequest,
 ) {
   const sourceThread = requireForkSourceThread(deps, request.sourceThreadId);
+  rehydrateThreadJournalToSqlite(deps.db, sourceThread.id, deps.historyStore);
   const target =
     request.executionTarget ??
     (isCloudThread(sourceThread) && request.environment === undefined

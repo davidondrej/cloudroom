@@ -3,6 +3,7 @@ import { gitlabRepository } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { formatModelName, PERSONAL_PROJECT_ID } from "../lib/format-schedule.js";
 import {
+  offeredAgent,
   parseBackoffMaxMs,
   templateIfChanged,
   templateNames,
@@ -79,6 +80,7 @@ type Status = Awaited<ReturnType<PlanLoopsDeps["sdk"]["cloudroom"]["status"]>>;
 type Providers = Awaited<ReturnType<PlanLoopsDeps["sdk"]["providers"]["list"]>>;
 type Defaults = Awaited<ReturnType<PlanLoopsDeps["sdk"]["projects"]["defaultExecutionOptions"]>>;
 type Agent = Pick<LoopTemplate, "providerId" | "model" | "reasoningLevel">;
+type Models = Parameters<typeof offeredAgent>[1];
 type CloudLoop = { name: string; thread_id: string; project_id?: string | null; enabled?: boolean; cron?: string | null; run_at?: string | null };
 type LocalLoop = { name: string; enabled?: boolean; trigger?: { triggerType?: string } };
 
@@ -103,6 +105,18 @@ function inCloud(status: Status, providerId: string): boolean {
   const offered = harnessesSchema.safeParse(status);
   return !offered.success || offered.data.harnesses.some((harness) => providerId === harness.id || providerId.startsWith(`acp-${harness.id}`));
 }
+
+/** A template whose agent is set up here keeps its model only where that account lists it, else gets the provider's default (#3907). */
+const ownModel = (
+  template: LoopTemplate,
+  providers: Providers,
+  models: Models,
+) =>
+  providers.some(
+    (provider) => provider.id === template.providerId && provider.available,
+  )
+    ? offeredAgent(template, models)
+    : template;
 
 /** The agent a template's loop gets: the template's own when available, else the project's default. */
 export function agentFor(template: LoopTemplate, providers: Providers, defaults: Defaults, status: Status, cloud = true): Agent | null {
@@ -147,6 +161,35 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
   const cloudList = (cloud.automations ?? []) as CloudLoop[];
   const activeLoops = localActiveCount + cloudList.filter(isRecurringCloud).length;
   if (maxActiveLoops !== null && activeLoops > maxActiveLoops) return null;
+  const onByProject = new Map(
+    sorted.map((project) => {
+      const names = running(
+        localByProject.get(project.id) ?? [],
+        cloudList,
+        project.id,
+      );
+      return [
+        project.id,
+        essential
+          .filter((template) =>
+            templateNames(template).some((name) => names.has(name)),
+          )
+          .map((template) => template.id),
+      ];
+    }),
+  );
+  // A pop-up that won't show lists no models (#3907).
+  if (
+    sorted.every(
+      (project) => onByProject.get(project.id)!.length === essential.length,
+    )
+  )
+    return null;
+  const models: Models = (providerId) =>
+    deps.sdk.providers.models({ providerId });
+  const offered = await Promise.all(
+    essential.map((template) => ownModel(template, providers, models)),
+  );
 
   const ownAll = essential.every((template) => providers.some((provider) => provider.id === template.providerId && provider.available));
   const projects = await Promise.all(
@@ -156,19 +199,17 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
         : gitlabRepository(project.gitRemoteUrl ?? null)
           ? "gitlab"
           : null;
-      const names = running(localByProject.get(project.id) ?? [], cloudList, project.id);
       const defaults = ownAll ? null : await deps.sdk.projects.defaultExecutionOptions({ projectId: project.id }).catch(() => null);
       return {
         id: project.id,
         name: project.name,
         gitHost,
-        on: essential.filter((template) => templateNames(template).some((name) => names.has(name))).map((template) => template.id),
-        agents: agentsMap(essential, providers, defaults, mine.status, offer.mode !== "free" && gitHost !== null),
+        on: onByProject.get(project.id)!,
+        agents: agentsMap(offered, providers, defaults, mine.status, offer.mode !== "free" && gitHost !== null),
       };
     }),
   );
   const open = projects.filter((project) => project.on.length < essential.length);
-  if (open.length === 0) return null;
 
   return {
     account: mine.id,
@@ -208,11 +249,27 @@ export async function enablePlanLoops(deps: PlanLoopsDeps, input: z.output<typeo
   const essential = popupTemplates(catalog);
   const names = running(deps.service.list({ projectId: input.projectId }), (cloud.automations ?? []) as CloudLoop[], input.projectId);
   const todo = essential.filter((template) => input.templates.includes(template.id) && !templateNames(template).some((name) => names.has(name)));
+  const models: Models = (providerId) =>
+    deps.sdk.providers.models({ providerId, projectId: input.projectId });
   const results = await Promise.allSettled(
     todo.map(async (template) => {
-      const agent = agentFor(template, providers, defaults, mine.status, cloudMode);
+      const agent = agentFor(
+        await ownModel(template, providers, models),
+        providers,
+        defaults,
+        mine.status,
+        cloudMode,
+      );
       if (!agent) throw new Error(`${template.name} needs an agent${cloudMode ? " that runs in the Cloud" : ""}.`);
-      const turns = template.agents?.filter((a) => providers.some((p) => p.id === a.providerId && p.available));
+      const turns =
+        template.agents &&
+        (await Promise.all(
+          template.agents
+            .filter((a) =>
+              providers.some((p) => p.id === a.providerId && p.available),
+            )
+            .map((a) => offeredAgent(a, models)),
+        ));
       const useTurns = turns && turns.length >= 2 ? turns : undefined;
       if (cloudMode) {
         const agentFields = useTurns

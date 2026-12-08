@@ -9,7 +9,9 @@ import {
   hasOpenTurnContextCompaction,
   listStoredTurnStartedKeys,
   noopNotifier,
+  runAfterTransactionCommit,
   updateThread,
+  type LiveStreamBuffer,
   type StoredTurnRequestEventRow,
 } from "@cloudroom/db";
 import {
@@ -23,6 +25,7 @@ import {
   systemErrorEventDataSchema,
   threadScope,
   turnRequestEventDataSchema,
+  turnScope,
   WORKSPACE_PROVISIONING_STEP_KEYS,
 } from "@cloudroom/domain";
 import { randomBytes } from "node:crypto";
@@ -170,6 +173,7 @@ interface AppendThreadInterruptedEventArgs {
   threadId: string;
   memory?: SystemThreadInterruptedEventData["memory"];
   archived?: true;
+  liveStreamBuffer?: LiveStreamBuffer;
 }
 
 const LEGACY_THREAD_START_TARGET = {
@@ -749,10 +753,77 @@ export function buildSystemErrorEventData(
   });
 }
 
+/**
+ * Materializes unfinished streaming deltas from `LiveStreamBuffer` into SQLite inside
+ * the current transaction so interrupted or uncompleted replies survive reload/restart.
+ */
+export function materializeBufferedLiveDeltasInTransaction(
+  tx: DbTransaction,
+  liveBuffer: LiveStreamBuffer | undefined,
+  args: {
+    environmentId?: string | null;
+    skipItemIds?: ReadonlySet<string>;
+    threadId: string;
+    turnId?: string | null;
+  },
+): number {
+  if (!liveBuffer?.hasThread(args.threadId)) return 0;
+  const rows = liveBuffer.getThreadRows(args.threadId, 0).filter((row) => {
+    if (
+      args.turnId !== undefined &&
+      args.turnId !== null &&
+      row.turnId !== args.turnId
+    ) {
+      return false;
+    }
+    if (
+      args.skipItemIds &&
+      row.itemId !== null &&
+      args.skipItemIds.has(row.itemId)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  if (rows.length === 0) return 0;
+  const appends: AppendThreadEventArgs[] = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.data) as Record<string, unknown>;
+      appends.push({
+        createdAt: row.createdAt,
+        data: parsed,
+        environmentId: args.environmentId ?? null,
+        providerThreadId: row.providerThreadId,
+        scope:
+          row.scopeKind === "turn" && row.turnId !== null
+            ? turnScope(row.turnId)
+            : threadScope(),
+        threadId: row.threadId,
+        type: row.type,
+      } as AppendThreadEventArgs);
+    } catch {
+      // Ignore malformed buffered delta payloads.
+    }
+  }
+  if (appends.length === 0) return 0;
+  appendStoredThreadEventsInTransaction(tx, appends);
+  return appends.length;
+}
+
 export function appendThreadInterruptedEventInTransaction(
   db: DbTransaction,
   args: AppendThreadInterruptedEventArgs,
 ): number {
+  if (args.liveStreamBuffer) {
+    materializeBufferedLiveDeltasInTransaction(db, args.liveStreamBuffer, {
+      threadId: args.threadId,
+    });
+    const buffer = args.liveStreamBuffer;
+    runAfterTransactionCommit(db, () => {
+      buffer.clearThread(args.threadId);
+    });
+  }
   return appendThreadEventInTransaction(db, {
     threadId: args.threadId,
     type: "system/thread/interrupted",

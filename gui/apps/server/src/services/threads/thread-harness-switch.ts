@@ -510,7 +510,7 @@ export function requireSwitchableThread(
 }
 
 export async function historySeed(
-  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "config" | "db">,
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "config" | "db" | "historyStore">,
   thread: Thread,
   intro: string,
   projectId = thread.projectId,
@@ -526,14 +526,14 @@ export async function historySeed(
 
 /** The thread's message events since its last context clear. */
 function historyRows(
-  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db">,
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db" | "historyStore">,
   thread: Thread,
 ): ReturnType<typeof threadMessageRows> {
   const after =
     getLatestCompletedThreadContextClearSequence(deps.db, {
       threadId: thread.id,
     }) ?? undefined;
-  return threadMessageRows(deps.db, thread.id, { after });
+  return threadMessageRows(deps.db, thread.id, { after }, deps.historyStore);
 }
 
 /** The conversation so far, as hidden input for a fresh session: a short note with the latest messages, plus the full history as a file. */

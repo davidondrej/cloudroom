@@ -386,7 +386,7 @@ export function AuthFailureRow({
     accountsReady &&
     claudeAccounts.inUse &&
     claudeAccounts.inUse.id !== "local" &&
-    (onThisComputer || claudeAccounts.inUse.limitedLogin)
+    (onThisComputer || claudeAccounts.inUse.remoteReady || claudeAccounts.inUse.limitedLogin)
       ? claudeAccounts.inUse
       : null;
   // A thread on another machine runs on the account's one-year token. Signing in here would give the account a full

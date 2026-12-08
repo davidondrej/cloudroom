@@ -586,6 +586,24 @@ describe("SdkSession", () => {
           rmSync(join(root, "CLAUDE.local.md"));
         }
 
+        // 3d. Chat history, the Cloud history cache, and the search index: whole folders.
+        const historySecret = "SECRET_IN_ANOTHER_THREADS_HISTORY";
+        const historyDir = join(dataDir, "history", "thr_other");
+        mkdirSync(historyDir, { recursive: true });
+        writeFileSync(join(historyDir, "tail.jsonl"), historySecret);
+        expect(privateDataReadDenyRules({ ROOM_DATA_DIR: dataDir })).toEqual(
+          expect.arrayContaining(
+            ["history", "cache", "search"].map(
+              (name) => `Read(/${join(dataDir, name)})`,
+            ),
+          ),
+        );
+        symlinkSync(join(historyDir, "tail.jsonl"), join(root, "CLAUDE.local.md"));
+        expect(
+          readProjectInstructions(root, { ROOM_DATA_DIR: dataDir, HOME: root }),
+        ).not.toContain(historySecret);
+        rmSync(join(root, "CLAUDE.local.md"));
+
         // 4. Legitimate intra-folder symlinks and symlinked workspace roots still work.
         const realRepo = join(root, "real-repo");
         const linkedWorkspace = join(root, "linked-workspace");

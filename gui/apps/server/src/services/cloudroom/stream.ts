@@ -52,16 +52,17 @@ export class CloudStream {
         let fetchAfter = saved.cursor;
         if (fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) {
           const cached = this.rt.host.cloudHistoryCache?.get<SessionRecord>(threadId, session);
-          if (cached && cached.records.length > 0 && !this.rt.peek(threadId)?.stream) {
+          if (cached && cached.fromStart && cached.records.length > 0 && !this.rt.peek(threadId)?.stream) {
             const cachedTypes = projectShown(this.rt.host.db, threadId, cached.records).types;
             if (cachedTypes.length) this.rt.notify(threadId, [...new Set(cachedTypes)], false);
             fetchAfter = binding(this.rt.host.db, threadId)?.cursor ?? fetchAfter;
             reached = `${session}:${fetchAfter}`;
           }
         }
-        for (let page = await this.rt.sandboxes.records(threadId, session, fetchAfter), first = true; ; first = false) {
+        let pageAfter = fetchAfter;
+        for (let page = await this.rt.sandboxes.records(threadId, session, pageAfter), first = true; ; first = false) {
           if (page.records.length > 0) {
-            this.rt.host.cloudHistoryCache?.put(threadId, session, page.records);
+            this.rt.host.cloudHistoryCache?.put(threadId, session, page.records, { fetchedAfter: pageAfter });
           }
           if (first && fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) await this.earlierSessions(threadId, continuedFrom(page.records));
           const current = binding(this.rt.host.db, threadId);
@@ -81,7 +82,8 @@ export class CloudStream {
           if (nextCursor !== undefined && nextCursor > current.cursor) this.rt.state(threadId).needsStatusSync = true;
           reached = `${session}:${nextCursor}`;
           if (!page.more || !page.records.length) break;
-          page = await this.rt.sandboxes.records(threadId, session, binding(this.rt.host.db, threadId)!.cursor);
+          pageAfter = binding(this.rt.host.db, threadId)!.cursor;
+          page = await this.rt.sandboxes.records(threadId, session, pageAfter);
         }
       } catch (error) {
         this.rt.host.warn("A Cloud thread's history could not be read", error, { threadId });

@@ -2510,6 +2510,84 @@ it("room-cli wake says it made a loop, shows it in loop list, and how to cancel 
   expect(await list()).toBe("No Local loops found\n");
 });
 
+it("create --template falls back where the Local loop runs, once, and only for the template's own model (#3907)", async () => {
+  const room = createAutomationServiceRoom();
+  const reads: unknown[] = [];
+  const listed = (model: string) => ({
+    model,
+    isDefault: model === "gpt-6.2-sol",
+    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+    defaultReasoningEffort: "high",
+  });
+  const sdk = {
+    ...room.sdk,
+    projects: {
+      ...room.sdk.projects,
+      defaultExecutionOptions: async () => null,
+    },
+    providers: {
+      list: async () => [
+        {
+          id: "codex",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+    },
+    // A second machine's environment (env_2) still offers gpt-6.1-sol; the primary one doesn't.
+    system: {
+      config: async () => ({ generalSettings: { streamerMode: false } }),
+      executionOptions: async (input: { environmentId?: string }) => {
+        reads.push(input);
+        const models = input.environmentId ? ["gpt-6.1-sol"] : [];
+        return {
+          models: [...models, "gpt-6.2-sol"].map(listed),
+          selectedOnlyModels: [],
+          modelLoadError: null,
+        };
+      },
+    },
+  } as never;
+  let cli: PluginCliRegistration | undefined;
+  const service = createAutomationService({
+    bb: { ...room, sdk },
+    db: createTestDb(),
+    pluginDataDir: "/tmp",
+    serverUrl: "",
+  });
+  registerAutomationCli({
+    bb: { sdk, cli: { register: (r) => void (cli = r) } },
+    service,
+  });
+  const create = async (...flags: string[]) => {
+    const base = [
+      "--template",
+      "side-effects-review",
+      "--project",
+      "proj_test",
+    ];
+    const created = await cli!.run(
+      ["create", ...base, "--local", "--json", ...flags],
+      {},
+    );
+    expect(created.stderr ?? "").toBe("");
+    return JSON.parse(created.stdout!).execution;
+  };
+  const execution = (model: string, reasoningLevel: string) =>
+    expect.objectContaining({ providerId: "codex", model, reasoningLevel });
+  expect(await create()).toEqual(execution("gpt-6.2-sol", "high"));
+  expect(await create("--environment", "env_2")).toEqual(
+    execution("gpt-6.1-sol", "max"),
+  );
+  // A caller's model never falls back, and keeps the template's effort.
+  expect(await create("--model", "gpt-6.2-sol")).toEqual(
+    execution("gpt-6.2-sol", "max"),
+  );
+  // One read per loop: the fallback's, which the model check reuses.
+  const read = { projectId: "proj_test", providerId: "codex" };
+  expect(reads).toEqual([read, { ...read, environmentId: "env_2" }, read]);
+});
+
 it("loop list shows the Local loops when the Cloud lookup stalls, before Connect's 30 s 504 (#3506)", async () => {
   const room = createAutomationServiceRoom();
   const answers: ((value: unknown) => void)[] = [];
@@ -4040,6 +4118,47 @@ describe("loop review", () => {
       expect(Object.fromEntries(review.items.map((item) => [item.id, { status: item.status, report: item.report }]))).toEqual(expected);
       expect(automations).toHaveBeenCalledWith({ action: "reports", runs: [run.id], threads: ["thr_cloud", "thr_busy", "thr_quiet"] });
     }
+  });
+});
+
+it("scans_start leads with Codex's default model when the account doesn't list gpt-6.1-sol (#3907)", async () => {
+  const spawned: unknown[] = [];
+  const models = [
+    {
+      model: "gpt-6.2-sol",
+      isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+      defaultReasoningEffort: "high",
+    },
+  ];
+  const sdk = {
+    cloudroom: {
+      status: async () => ({ plan: "pro" }),
+      claudeAuth: async () => null,
+      codexAuth: async () => ({ state: "connected" }),
+    },
+    system: {
+      executionOptions: async () => ({
+        models,
+        selectedOnlyModels: [],
+        modelLoadError: null,
+      }),
+    },
+    threads: {
+      spawn: async (input: unknown) => {
+        spawned.push(input);
+        return { id: "thr_scan" };
+      },
+      pin: async () => null,
+    },
+  };
+  await createRpcHandlers({} as never, sdk as never).scans_start({
+    kind: "workflow",
+  });
+  expect(spawned[0]).toMatchObject({
+    providerId: "codex",
+    model: "gpt-6.2-sol",
+    reasoningLevel: "xhigh",
   });
 });
 

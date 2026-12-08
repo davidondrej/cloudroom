@@ -59,10 +59,16 @@ it.each([
     limited: ["claude-code:a"],
   },
   {
-    name: "turn on another machine, which runs on its own login (#531)",
-    target: "machine",
+    name: "turn on another machine with no saved token, which runs on its own login (#531)",
+    target: "machine-own",
     ranOnA: true,
     limited: [],
+  },
+  {
+    name: "turn on another machine with a profile account that gets A's saved one-year token",
+    target: "machine",
+    ranOnA: true,
+    limited: ["claude-code:a"],
   },
   {
     name: "turn on another machine that got A's one-year token",
@@ -96,14 +102,15 @@ it.each([
     },
   });
   await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
-  // A has a one-year token; on another machine it also has a folder, except in the token row.
+  // A has a saved one-year token except in the machine-own row; profile rows also have a local folder.
   const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
   await fs.mkdir(secrets, { recursive: true });
-  await fs.writeFile(
-    path.join(secrets, "a.json"),
-    JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
-  );
-  const profile = ["machine", "machine-cloud"].includes(target) ? "pa" : null;
+  if (target !== "machine-own")
+    await fs.writeFile(
+      path.join(secrets, "a.json"),
+      JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
+    );
+  const profile = ["machine", "machine-own", "machine-cloud"].includes(target) ? "pa" : null;
   await bb.storage.kv.set("accounts:v1", [
     { ...account("a"), profile },
     account("b"),

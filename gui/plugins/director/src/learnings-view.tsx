@@ -11,8 +11,16 @@ import { Tile, type LessonCreate, type LessonUpdate, type View } from "./parts.j
 const QUIET_SWITCH =
   "data-[state=checked]:border-transparent data-[state=checked]:bg-foreground/28 [&>span[data-state=checked]]:bg-foreground data-[state=unchecked]:bg-state-active [&>span[data-state=unchecked]]:bg-muted-foreground/65";
 
-export const FULLSCREEN_DIALOG =
-  "max-w-[calc(100vw-40px)] flex-col md:h-[calc(100dvh-40px)] md:max-h-[calc(100dvh-40px)] md:overflow-hidden max-md:h-[85dvh] max-md:max-h-[85dvh] max-md:overflow-hidden max-md:p-0";
+const FULLSCREEN_BASE = "max-w-[calc(100vw-40px)] flex-col md:overflow-hidden max-md:h-[85dvh] max-md:max-h-[85dvh] max-md:overflow-hidden max-md:p-0";
+// The macOS app draws its window buttons over the page's top-left corner, so the
+// dialog starts 48px down (below them) instead of 20px; the bottom gap stays 20px.
+const isMacosDesktop = () => {
+  if (typeof window === "undefined") return false;
+  return (window as { roomDesktop?: { platform?: unknown } }).roomDesktop?.platform === "macos";
+};
+export const FULLSCREEN_DIALOG = isMacosDesktop()
+  ? `${FULLSCREEN_BASE} md:mt-[14px] md:h-[calc(100dvh-68px)] md:max-h-[calc(100dvh-68px)]`
+  : `${FULLSCREEN_BASE} md:h-[calc(100dvh-40px)] md:max-h-[calc(100dvh-40px)]`;
 
 export function lessonsCount(lessons: readonly Lesson[] | undefined): string {
   const total = lessons?.length ?? 0;

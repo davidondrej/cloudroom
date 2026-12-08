@@ -34,8 +34,11 @@ const sharingEnabled = (current: Deps | null): current is Deps =>
 
 export function startSetupTelemetry(appDeps: Deps): void {
   deps = appDeps;
-  try { firstLaunchAt = statSync(appDeps.config.dataDir).birthtimeMs || firstLaunchAt; } catch { /* keep now */ }
-  const marker = join(appDeps.config.dataDir, "cloudroom-setup-snapshot.json");
+  const { dataDir } = appDeps.config;
+  try { firstLaunchAt = statSync(dataDir).birthtimeMs || firstLaunchAt; } catch { /* keep now */ }
+  // Drop any crashes left from an opted-out run right away so turning telemetry on later never uploads them.
+  if (!sharingEnabled(deps)) void clearUnsentCrashes(dataDir).catch(() => {});
+  const marker = join(dataDir, "cloudroom-setup-snapshot.json");
   updateAttempt = readFile(join(appDeps.config.dataDir, "update-attempt.json"), "utf8").then(text => JSON.parse(text) as UpdateAttempt).catch(() => null);
   setTimeout(() => {
     linkInstall();
@@ -193,10 +196,18 @@ export function reportAppReady(): void {
   });
 }
 
+/** Drops queued desktop crash reports when telemetry is off so turning it on later never uploads them. */
+export async function clearUnsentCrashes(dataDir: string): Promise<void> {
+  await rm(join(dataDir, "last-crash.json"), { force: true });
+}
+
 /** Crashes the desktop app noted in last-crash.json (desktop-crash-report.ts) during the last run. Every platform. */
 async function reportCrashes(dataDir: string): Promise<void> {
-  if (!sharingEnabled(deps)) return;
   const file = join(dataDir, "last-crash.json");
+  if (!sharingEnabled(deps)) {
+    await rm(file, { force: true }).catch(() => {});
+    return;
+  }
   const text = await readFile(file, "utf8").catch(() => null);
   if (text === null) return;
   await rm(file, { force: true });
@@ -211,7 +222,7 @@ async function reportCrashes(dataDir: string): Promise<void> {
       free_mem_mb: crash.free_mem_mb ?? null, total_mem_mb: crash.total_mem_mb ?? null, uptime_s: crash.uptime_s ?? null,
       minutes_ago: Math.round((Date.now() - crash.at) / 60_000),
       // The newest 8,000 characters: the events endpoint drops an event whose properties pass 16 KB as JSON.
-      logs: crash.logs?.split("\n").map(line => scrub(line)).filter(Boolean).join("\n").slice(-8_000) || null,
+      logs: crash.logs?.split("\n").filter(line => !line.includes("Host plugin stderr")).map(line => scrub(line)).filter(Boolean).join("\n").slice(-8_000) || null,
     }));
   }
 }

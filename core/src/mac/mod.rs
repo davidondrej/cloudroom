@@ -1453,6 +1453,8 @@ else under that new name, which must not exist yet.";
                     "--cwd" if words.is_empty() => cwd = rest.next().cloned(),
                     "--stdin" if words.is_empty() => stdin = true,
                     "--write" if words.is_empty() => write = true,
+                    // `--` ends the flags: everything after it is the command (#3899).
+                    "--" if words.is_empty() => words.extend(rest.by_ref().cloned()),
                     _ => words.push(word.clone()),
                 }
             }
@@ -1918,6 +1920,11 @@ mod tests {
         }
         // The missing socket proves it went to the Mac.
         let error = cli("run ls --help").await.unwrap_err().to_string();
+        assert!(error.contains("not installed"), "{error}");
+        // #3899: `--` ends the flags, so it is never the command, and a flag after it is.
+        let error = cli("run --write --").await.unwrap_err().to_string();
+        assert!(error.starts_with("room-cli mac run"), "{error}");
+        let error = cli("run -- --help").await.unwrap_err().to_string();
         assert!(error.contains("not installed"), "{error}");
         let error = cli("push /nonexistent/x").await.unwrap_err().to_string();
         assert!(error.starts_with("VM path /nonexistent/x: "), "{error}");

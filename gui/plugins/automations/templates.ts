@@ -1,3 +1,4 @@
+import { unofferedModelMessage } from "@cloudroom/domain/provider-model-catalog";
 import type { ReasoningLevel, ServiceTier } from "./src/rpc-types.js";
 
 // Ready-made loops (docs/scopes/loops.md, Templates). Live list is served from www.cloudroom.dev/loops/templates.json;
@@ -575,6 +576,52 @@ export function parseBackoffMaxMs(maxInterval?: string): number {
 export function templateIfChanged(template: Pick<LoopTemplate, "ifChanged">): { branch?: string } | undefined {
   if (!template.ifChanged) return undefined;
   return typeof template.ifChanged === "string" ? { branch: template.ifChanged } : {};
+}
+
+type ModelList = {
+  models: readonly {
+    model: string;
+    isDefault: boolean;
+    supportedReasoningEfforts: readonly { reasoningEffort: string }[];
+    defaultReasoningEffort: ReasoningLevel;
+  }[];
+  selectedOnlyModels: readonly { model: string }[];
+  modelLoadError: unknown;
+};
+
+/** A template's agent with a model its signed-in account runs: its own when the provider lists it (or can't say, as for a
+ *  thread), else that provider's default model at a level it takes, so a loop never saves a model the account lacks (#3907). */
+export async function offeredAgent<
+  T extends {
+    providerId: string;
+    model: string;
+    reasoningLevel?: ReasoningLevel;
+  },
+>(
+  agent: T,
+  listModels: (providerId: string) => Promise<ModelList>,
+): Promise<T> {
+  let list: ModelList | undefined;
+  const unoffered = await unofferedModelMessage(
+    agent.providerId,
+    agent.model,
+    async () => (list = await listModels(agent.providerId)),
+  );
+  const fallback =
+    unoffered === null
+      ? undefined
+      : (list?.models.find((model) => model.isDefault) ?? list?.models[0]);
+  if (!fallback) return agent;
+  const level = fallback.supportedReasoningEfforts.some(
+    (effort) => effort.reasoningEffort === agent.reasoningLevel,
+  )
+    ? agent.reasoningLevel
+    : agent.reasoningLevel && fallback.defaultReasoningEffort;
+  return {
+    ...agent,
+    model: fallback.model,
+    ...(level ? { reasoningLevel: level } : {}),
+  };
 }
 
 function parseVersionParts(raw: string): number[] | null {

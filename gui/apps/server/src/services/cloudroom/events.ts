@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
-import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction } from "../threads/thread-events.js";
+import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
@@ -196,7 +196,7 @@ export function retractStillQueuedPrompts(db: DbConnection, threadId: string, re
   db.transaction((tx) => {
     for (const [, row] of matches) {
       tx.delete(events).where(eq(events.id, row.id)).run();
-      tx.delete(threadSearchSegments).where(and(eq(threadSearchSegments.threadId, threadId), eq(threadSearchSegments.sourceKey, `event:${row.sequence}`))).run();
+      deleteThreadSearchSegment(tx, threadId, `event:${row.sequence}`);
     }
     tx.delete(threadConversationOutlines).where(eq(threadConversationOutlines.threadId, threadId)).run();
     refreshThreadEventCacheInTransaction(tx, threadId);
@@ -294,6 +294,10 @@ export function projectRecords(
   const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
     const held: { piece: AppendStoredThreadEventArgs | null } = { piece: null };
+    // Live-buffer mutations run only after the SQLite transaction commits, so a rolled-back batch retry never doubles text.
+    const pendingLiveOps: (() => void)[] = [];
+    const clearedItemsInTx = new Set<string>();
+    const inTxLiveDeltas: { itemId: string | null; turnId: string | null; args: AppendStoredThreadEventArgs }[] = [];
     // Where Codex output goes for the newest request, looked up once per request and started turn, not per frame.
     let codexTurn: { request: string; turn: string | null } | null = null;
     const takeHeld = () => {
@@ -673,8 +677,9 @@ export function projectRecords(
     for (const event of projected) {
       if (useLiveRam && liveStreamBuffer) {
         const fields = deriveStoredEventItemFields(event);
+        const turnId = event.scope.kind === "turn" ? event.scope.turnId : null;
         if (isLiveStreamEventType(event.type)) {
-          liveStreamBuffer.push({
+          const livePayload = {
             createdAt: record.timestamp_ms,
             data: JSON.stringify(event),
             itemId: fields.itemId,
@@ -683,15 +688,36 @@ export function projectRecords(
             providerThreadId: saved.nativeId,
             scopeKind: event.scope.kind,
             threadId,
-            turnId: event.scope.kind === "turn" ? event.scope.turnId : null,
+            turnId,
             type: event.type,
+          };
+          pendingLiveOps.push(() => liveStreamBuffer.push(livePayload));
+          inTxLiveDeltas.push({
+            itemId: fields.itemId,
+            turnId,
+            args: { threadId, environmentId: null, providerThreadId: saved.nativeId, createdAt: record.timestamp_ms, type: event.type, scope: event.scope, data: event } as AppendStoredThreadEventArgs,
           });
           continue;
         }
         if (event.type === "item/completed" || event.type === "item/backgroundTask/completed") {
-          liveStreamBuffer.clearItem(threadId, fields.itemId);
+          if (fields.itemId) clearedItemsInTx.add(fields.itemId);
+          pendingLiveOps.push(() => liveStreamBuffer.clearItem(threadId, fields.itemId));
         } else if (event.type === "turn/completed") {
-          liveStreamBuffer.clearTurn(threadId, event.scope.kind === "turn" ? event.scope.turnId : null);
+          // Preserve partial streamed replies if the turn ended without item/completed (e.g. Stop or failure).
+          materializeBufferedLiveDeltasInTransaction(tx, liveStreamBuffer, {
+            skipItemIds: clearedItemsInTx,
+            threadId,
+            turnId,
+          });
+          const flushedItemIds = new Set<string>();
+          for (const delta of inTxLiveDeltas) {
+            if (turnId !== null && delta.turnId !== turnId) continue;
+            if (delta.itemId !== null && clearedItemsInTx.has(delta.itemId)) continue;
+            writes.push(delta.args);
+            if (delta.itemId !== null) flushedItemIds.add(delta.itemId);
+          }
+          for (const id of flushedItemIds) clearedItemsInTx.add(id);
+          pendingLiveOps.push(() => liveStreamBuffer.clearTurn(threadId, turnId));
         }
       }
       const joined = held.piece && joinStreamDeltas(held.piece.data as ThreadEvent, event);
@@ -702,7 +728,8 @@ export function projectRecords(
       else writes.push(args);
     }
     if (liveStreamBuffer && (record.kind === "rewind" || record.kind === "context_cleared")) {
-      liveStreamBuffer.clearThread(threadId);
+      pendingLiveOps.push(() => liveStreamBuffer.clearThread(threadId));
+      inTxLiveDeltas.length = 0;
     }
     appendThreadEventsInTransaction(tx, writes);
     if (record.kind === "rewind" || projected.some((event) => event.type === "turn/started")) codexTurn = null;
@@ -710,6 +737,11 @@ export function projectRecords(
     return projected.map((event) => event.type);
     });
     appendThreadEventsInTransaction(tx, takeHeld());
+    if (pendingLiveOps.length > 0) {
+      runAfterTransactionCommit(tx, () => {
+        for (const op of pendingLiveOps) op();
+      });
+    }
     return types;
   });
   if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {

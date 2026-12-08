@@ -25,18 +25,19 @@ import {
   OPTION_INTERACTIVE_CLASS_NAME,
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
+  PICKER_CHECK_CLASS_NAME,
+  PICKER_SURFACE_CLASS_NAME,
 } from "./option-display";
 import { blurActiveKeyboardInputWithin } from "./overlay-trigger";
 import { Popover, PopoverContent, PopoverTrigger } from "./popover";
 
 const BRANCH_PICKER_ROW_CLASS_NAME =
-  "flex w-full min-w-0 items-center gap-2 rounded-sm px-2 py-[0.3125rem] text-left text-xs outline-none hover:bg-state-hover hover:text-foreground focus-visible:bg-state-hover focus-visible:text-foreground";
+  "flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left text-xs outline-none hover:bg-state-hover hover:text-foreground focus-visible:bg-state-hover focus-visible:text-foreground";
 const BRANCH_PICKER_HEADER_BASE_CLASS_NAME =
   "text-xs font-medium text-muted-foreground";
 const BRANCH_PICKER_HEADER_STICKY_CLASS_NAME =
-  "sticky top-0 z-20 -mx-1 bg-background px-3";
-export const BRANCH_PICKER_CONTENT_CLASS_NAME =
-  "flex w-full min-w-0 flex-col overflow-hidden p-0 md:w-max md:max-w-[min(18rem,calc(100vw-2rem))] md:max-h-[calc(100vh-6rem)]";
+  "sticky top-0 z-20 -mx-1 bg-background px-3 md:bg-[var(--picker-surface)]";
+export const BRANCH_PICKER_CONTENT_CLASS_NAME = `flex w-full min-w-0 flex-col overflow-hidden p-0 md:w-max md:max-w-[min(18.75rem,calc(100vw-2rem))] md:max-h-[calc(100vh-6rem)] ${PICKER_SURFACE_CLASS_NAME}`;
 
 interface BranchPickerSectionHeaderProps {
   label: string;
@@ -116,6 +117,7 @@ export function BranchPickerRow({
         BRANCH_PICKER_ROW_CLASS_NAME,
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
+        selected && "font-medium",
         disabled &&
           "cursor-not-allowed text-muted-foreground opacity-60 hover:bg-transparent hover:text-muted-foreground",
       )}
@@ -127,7 +129,8 @@ export function BranchPickerRow({
       <Icon
         name={icon}
         className={cn(
-          "text-muted-foreground",
+          // Desktop rows are plain text, like the project menu: the section header says where a branch lives.
+          "text-muted-foreground md:hidden",
           COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
         )}
       />
@@ -137,6 +140,7 @@ export function BranchPickerRow({
         className={cn(
           selected ? "opacity-100" : "opacity-0",
           COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+          PICKER_CHECK_CLASS_NAME,
         )}
       />
     </button>
@@ -152,12 +156,9 @@ export function BranchPickerSearch({
   ariaLabel,
 }: BranchPickerSearchProps) {
   return (
-    <div className="shrink-0 border-b border-border p-1.5">
-      <div className="relative">
-        <Icon
-          name="Search"
-          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
-        />
+    <div className="shrink-0 border-b border-accent px-3">
+      <div className="flex items-center">
+        <Icon name="Search" className="mr-2 size-4 shrink-0 opacity-50" />
         <Input
           ref={inputRef}
           aria-label={ariaLabel}
@@ -170,7 +171,7 @@ export function BranchPickerSearch({
             if (enterSelection) onEnterSelection(enterSelection);
           }}
           placeholder="Search branches"
-          className="h-8 border-0 bg-transparent pl-8 pr-2 text-xs shadow-none focus-visible:ring-0"
+          className="h-9 border-0 bg-transparent px-0 text-xs caret-primary shadow-none placeholder:text-muted-foreground/50 focus-visible:ring-0"
         />
       </div>
     </div>
@@ -324,7 +325,7 @@ export function StartBranchPicker({
             ariaLabel="Search branches"
           />
           <div
-            className="min-h-0 max-h-[60vh] overflow-y-auto overscroll-contain px-1 pb-1 md:max-h-80"
+            className="min-h-0 max-h-[60vh] overflow-y-auto overscroll-contain p-1 md:max-h-80"
             onWheel={(event) => event.stopPropagation()}
           >
             {visible.map((section, index) => (
@@ -349,7 +350,7 @@ export function StartBranchPicker({
                   >
                     <span className="min-w-0 flex-1 truncate">{branch}</span>
                     {badges?.[branch] ? (
-                      <span className="shrink-0 rounded border border-border px-1 text-[10px] leading-4 text-muted-foreground">
+                      <span className="shrink-0 rounded border border-muted px-1 text-[10px] leading-4 text-muted-foreground">
                         {badges[branch]}
                       </span>
                     ) : null}
@@ -364,7 +365,7 @@ export function StartBranchPicker({
             ) : null}
           </div>
           {note ? (
-            <div className="border-t border-border px-3 py-2 text-xs text-muted-foreground">
+            <div className="border-t border-accent px-3 py-2 text-xs text-muted-foreground/70">
               {note}
             </div>
           ) : null}

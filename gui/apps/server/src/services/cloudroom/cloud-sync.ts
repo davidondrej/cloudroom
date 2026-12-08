@@ -16,6 +16,7 @@ import { copyThreadAttachmentsToProject } from "../projects/attachments.js";
 import { ELSEWHERE, type CloudThreadStates } from "./cloud-threads.js";
 import { isCloudProvider } from "./events.js";
 import { cloudRepository } from "./project-copy.js";
+import { LOOPS_PLUGIN_ID } from "./protocol.js";
 import { SANDBOX_PREFIX, type SandboxDirectory, type ThreadChange } from "./sandboxes.js";
 import { binding, bindings, commands, coreInUse, saveBinding } from "./store.js";
 
@@ -473,6 +474,10 @@ export class CloudSync {
     }
     // An agent pin applies once per timestamp: a local unpin stays unpinned until an agent pins it again later.
     this.applyPin(row, state, buffer, thread.id);
+    // An older app adopted a Cloud Loop run without the Loops tag: tag it once its row comes again.
+    if (row.loop && row.director !== true && thread.originPluginId === null) {
+      this.deps.db.update(threads).set({ originPluginId: LOOPS_PLUGIN_ID }).where(eq(threads.id, thread.id)).run();
+    }
     // An older app adopted the account's Cloud Director as a normal visible thread: hide it once upgraded.
     if (row.director === true && thread.parentThreadId === null) {
       if (thread.originPluginId !== DIRECTOR_PLUGIN_ID) {
@@ -573,6 +578,8 @@ export class CloudSync {
         id: row.thread, executionTarget: "cloud", projectId, providerId: row.harness!,
         ...(parent ? { parentThreadId: parent } : {}),
         ...(isDirector ? { visibility: "hidden" as const, originPluginId: DIRECTOR_PLUGIN_ID, pluginMetadata: { pluginId: DIRECTOR_PLUGIN_ID, metadata: { role: "director" } } } : {}),
+        // A Cloud Loop run carries the Loops tag like a Local one, so the Director scan and the checklist know it.
+        ...(row.loop && !isDirector ? { originPluginId: LOOPS_PLUGIN_ID } : {}),
         title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at),
       });
       tx.insert(cloudroomThreads).values({ threadId: row.thread, coreUrl: SANDBOX_PREFIX + row.thread, sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), model: row.model!, reasoning: row.reasoning ?? "medium" }).run();

@@ -67,9 +67,13 @@ export function action<TArgs extends readonly unknown[]>(
       let text = caught instanceof CliExitError ? caught.message : getErrorMessage(caught);
       if (caught instanceof RoomHttpError && caught.code === "thread_not_found") text += threadNotFoundHint();
       console.error(`Error: ${text}`);
-      const proxy = await import("./plugin-cli-proxy.js");
+      // Set first: a long `thread wait` can outlive its release folder, and with it this chunk (#3872).
+      process.exitCode = code;
+      const proxy = await import("./plugin-cli-proxy.js").catch(
+        () => undefined,
+      );
       // Tear down sockets gracefully instead of hard process.exit to avoid Windows UV_HANDLE_CLOSING crashes and hanging requests (#828, #1815).
-      await proxy.exitWhenIdle(code, true);
+      await proxy?.exitWhenIdle(code, true);
     }
   };
 }

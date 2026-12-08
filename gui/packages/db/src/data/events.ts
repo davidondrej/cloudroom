@@ -43,10 +43,11 @@ import {
   systemThreadInterruptedReasonSchema,
   threadEventTypeValues,
 } from "@cloudroom/domain";
-import type {
-  DbConnection,
-  DbQueryConnection,
-  DbTransaction,
+import {
+  runAfterTransactionCommit,
+  type DbConnection,
+  type DbQueryConnection,
+  type DbTransaction,
 } from "../connection.js";
 import { alias, unionAll } from "drizzle-orm/sqlite-core";
 import type { DbNotifier } from "../notifier.js";
@@ -412,11 +413,14 @@ export function deleteThreadEventSuffixInTransaction(
     refreshThreadEventCacheInTransaction(db, args.threadId);
   }
   const key = resolveEventDbClientKey(db);
-  if (key) {
-    threadEventTruncateObservers.get(key)?.(
-      args.threadId,
-      Math.max(0, args.cutoffSequence - 1),
-    );
+  if (key && result.changes > 0) {
+    const keepThroughSequence = Math.max(0, args.cutoffSequence - 1);
+    runAfterTransactionCommit(db, () => {
+      threadEventTruncateObservers.get(key)?.(
+        args.threadId,
+        keepThroughSequence,
+      );
+    });
   }
   return { deletedEventCount: result.changes };
 }
@@ -1493,6 +1497,7 @@ function storedEventRowSqlFields(maxInlineOutputChars: InlineOutputCharLimit) {
 export interface ListStoredEventRowsArgs {
   afterSequence?: number;
   beforeSequence?: number;
+  excludeSequences?: ReadonlySet<number>;
   limit?: number;
   order?: "asc" | "desc";
   threadId: string;
@@ -1778,6 +1783,65 @@ export function listStoredEventRows(
 
   if (args.types === undefined) {
     return listTypePage(undefined);
+  }
+
+  // When callers already loaded most rows in the range, probe only the covering
+  // (thread_id, type, sequence) index first and fetch main-table payloads for misses.
+  if (
+    args.excludeSequences !== undefined &&
+    args.excludeSequences.size > 0 &&
+    args.itemKinds === undefined &&
+    args.limit === undefined
+  ) {
+    const missingSequences: number[] = [];
+    for (const type of new Set(args.types)) {
+      const seqRows = db
+        .select({ sequence: events.sequence })
+        .from(events)
+        .where(
+          and(
+            eq(events.threadId, args.threadId),
+            args.afterSequence === undefined
+              ? undefined
+              : gt(events.sequence, args.afterSequence),
+            args.beforeSequence === undefined
+              ? undefined
+              : lt(events.sequence, args.beforeSequence),
+            eq(events.type, type),
+          ),
+        )
+        .all();
+      for (const row of seqRows) {
+        if (!args.excludeSequences.has(row.sequence)) {
+          missingSequences.push(row.sequence);
+        }
+      }
+    }
+    if (missingSequences.length === 0) {
+      return [];
+    }
+    const fetched = queryInSqliteVariableBatches({
+      values: missingSequences,
+      variableCountPerValue: 1,
+      dedupeKey: (sequence) => String(sequence),
+      fixedVariableCount: 4,
+      queryBatch: (sequences) =>
+        db
+          .select(storedEventRowFields)
+          .from(events)
+          .where(
+            and(
+              eq(events.threadId, args.threadId),
+              inArray(events.sequence, [...sequences]),
+            ),
+          )
+          .all(),
+    });
+    return fetched.sort((left, right) =>
+      order === "desc"
+        ? right.sequence - left.sequence
+        : left.sequence - right.sequence,
+    );
   }
 
   const rowsByType = [...new Set(args.types)].map((type) => listTypePage(type));
@@ -2720,6 +2784,7 @@ export function listLatestBackgroundTaskStateRowsByItemIds(
             .where(
               and(
                 eq(latest.threadId, args.threadId),
+                eq(latest.itemKind, "backgroundTask"),
                 args.beforeSequence === undefined ? undefined : lt(latest.sequence, args.beforeSequence),
                 inArray(latest.itemId, [...args.itemIds]),
                 inArray(latest.type, stateTypes),
@@ -2763,6 +2828,7 @@ export function listLatestOpenBackgroundTaskStateRowsForThread(
     .where(
       and(
         eq(completed.threadId, args.threadId),
+        eq(completed.itemKind, "backgroundTask"),
         eq(completed.type, completedType),
         isNotNull(completed.itemId),
       ),
@@ -3632,16 +3698,41 @@ export function listTimelineRootWindowTurnIds(
   db: DbConnection,
   args: ListStoredTimelineWindowEventRowsArgs,
 ): string[] {
-  return db.selectDistinct({ turnId: sql<string>`${events.turnId}` }).from(events).where(and(
-    ...storedTimelineWindowConditions(args),
-    isNotNull(events.turnId),
-    isNull(events.parentToolCallId),
-    sql`EXISTS (SELECT 1 FROM events AS root_start
-      WHERE root_start.thread_id = ${events.threadId}
-        AND root_start.turn_id = ${events.turnId}
-        AND root_start.type = 'turn/started'
-        AND root_start.parent_tool_call_id IS NULL)`,
-  )).all().map((row) => row.turnId);
+  // Deduplicate candidate window turn_ids first so the root turn/started check
+  // runs once per distinct turn instead of once per raw event row in the window.
+  const candidateTurnIds = db
+    .selectDistinct({ turnId: sql<string>`${events.turnId}` })
+    .from(events)
+    .where(
+      and(
+        ...storedTimelineWindowConditions(args),
+        isNotNull(events.turnId),
+        isNull(events.parentToolCallId),
+      ),
+    )
+    .all()
+    .map((row) => row.turnId);
+  if (candidateTurnIds.length === 0) return [];
+  return queryInSqliteVariableBatches({
+    values: candidateTurnIds,
+    variableCountPerValue: 1,
+    dedupeKey: (turnId) => turnId,
+    fixedVariableCount: 8,
+    queryBatch: (turnIds) =>
+      db
+        .selectDistinct({ turnId: sql<string>`${events.turnId}` })
+        .from(events)
+        .where(
+          and(
+            eq(events.threadId, args.threadId),
+            inArray(events.turnId, [...turnIds]),
+            eq(events.type, "turn/started"),
+            isNull(events.parentToolCallId),
+          ),
+        )
+        .all()
+        .map((row) => row.turnId),
+  });
 }
 
 export function listStoredTimelineThreadWindowEventRows(

@@ -41,6 +41,8 @@ import {
   OPTION_INTERACTIVE_CLASS_NAME,
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
+  PICKER_CHECK_CLASS_NAME,
+  PICKER_SURFACE_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
 import {
   encodeProviderValue,
@@ -482,7 +484,7 @@ export function EnvironmentPickerUI({
   };
   const separator = (
     <CommandSeparator
-      className={isCompactViewport ? "mx-4 my-2 shrink-0" : "mx-0 shrink-0"}
+      className={isCompactViewport ? "mx-4 my-2 shrink-0" : "mx-0 shrink-0 bg-accent"}
     />
   );
 
@@ -670,7 +672,7 @@ export function EnvironmentPickerUI({
                     onSelectHost?.(machineHost.id);
                   }}
                   className={cn(
-                    "flex items-center gap-3 py-[0.3125rem] text-xs max-md:py-2",
+                    "flex min-h-7 items-center gap-3 rounded-md py-1 text-xs max-md:py-2",
                     LIST_HOVER_TRANSITION,
                     active && "font-medium text-foreground",
                   )}
@@ -705,6 +707,7 @@ export function EnvironmentPickerUI({
                     name="Check"
                     className={cn(
                       COARSE_POINTER_ICON_SIZE_CLASS,
+                      PICKER_CHECK_CLASS_NAME,
                       "shrink-0",
                       active ? "opacity-100" : "opacity-0",
                     )}
@@ -899,7 +902,8 @@ export function EnvironmentPickerUI({
           isLoading ? undefined : showSearch ? searchInputRef : commandRef
         }
         className={cn(
-          "flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] w-80 flex-col overflow-hidden p-0 max-md:min-h-0 max-md:w-full max-md:flex-1",
+          "flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] w-[18.75rem] flex-col overflow-hidden p-0 max-md:min-h-0 max-md:w-full max-md:flex-1",
+          PICKER_SURFACE_CLASS_NAME,
           isLoading && "min-w-52",
           isCompactViewport && COMPACT_SHEET_PADDING_CLASS_NAME,
         )}
@@ -919,7 +923,7 @@ export function EnvironmentPickerUI({
             ref={commandRef}
             label="Search machines"
             shouldFilter={false}
-            className="min-h-0"
+            className="min-h-0 md:bg-transparent [&_[cmdk-input-wrapper]]:border-accent"
           >
             {showSearch ? (
               <CommandInput
@@ -928,7 +932,7 @@ export function EnvironmentPickerUI({
                 placeholder="Search machines"
                 value={searchQuery}
                 onValueChange={setSearchQuery}
-                className="h-8 text-xs"
+                className="h-9 text-xs caret-primary placeholder:text-muted-foreground/50"
               />
             ) : null}
             <CommandList
@@ -1109,13 +1113,13 @@ function EnvironmentMenuItem({
         "flex items-start justify-between gap-3 whitespace-normal",
         compact
           ? "min-h-[54px] items-center rounded-[18px] px-4 py-2.5 [&>[data-icon-root]]:!size-5"
-          : "py-[0.3125rem] text-xs max-md:py-2",
+          : cn("min-h-7 rounded-md py-1 text-xs max-md:py-2", selected && "font-medium"),
         compact && !alignIconWithMachine && "[&_[data-icon-root]]:!size-[22px]",
         compact &&
           (selected
             ? "bg-composer font-medium shadow-message data-[selected=true]:bg-composer"
             : "data-[selected=true]:bg-transparent"),
-        muted && "text-subtle-foreground",
+        muted && (compact ? "text-subtle-foreground" : "text-muted-foreground/70"),
         LIST_HOVER_TRANSITION,
       )}
     >
@@ -1173,6 +1177,7 @@ function EnvironmentMenuItem({
         name="Check"
         className={cn(
           COARSE_POINTER_ICON_SIZE_CLASS,
+          !compact && PICKER_CHECK_CLASS_NAME,
           "shrink-0",
           selected ? "opacity-100" : "opacity-0",
         )}

@@ -1,6 +1,6 @@
 import { type ThreadListEntry, withoutHtmlPages } from "@cloudroom/domain";
 import { sliceUtf16HeadAndTail } from "@cloudroom/domain/utf16";
-import { retryConnectionReset } from "@cloudroom/sdk";
+import { retryConnectionReset, SERVER_RESTART_GRACE_MS } from "@cloudroom/sdk";
 import { CliExitError } from "../../action.js";
 import type { createCliRoomSdk } from "../../client.js";
 import { truncateCell } from "../../table.js";
@@ -73,15 +73,21 @@ export async function waitForChildren(
   const { parentThreadId } = args;
   const deadline = Date.now() + args.timeoutMs;
   const queuedSince = new Map<string, number>();
+  // Once the server has answered, a refused read is its restart: retried for a while (#3872).
+  let refusedUntil = 0;
   for (;;) {
     // A brief connection reset must not end the wait while children run (#2283).
-    const threads = await retryConnectionReset(deadline, () =>
-      args.sdk.threads.list({
-        parentThreadId,
-        archived: false,
-        includeHidden: true,
-      }),
+    const threads = await retryConnectionReset(
+      deadline,
+      () =>
+        args.sdk.threads.list({
+          parentThreadId,
+          archived: false,
+          includeHidden: true,
+        }),
+      refusedUntil,
     );
+    refusedUntil = Date.now() + SERVER_RESTART_GRACE_MS;
     const children = threads.map((child) => ({
       id: child.id,
       state: childState(child),
@@ -133,8 +139,10 @@ export async function waitForChildren(
         }
         if (child.state !== "needs input") continue;
         // Name the exact next command: a blocked child otherwise waits for hours.
-        const interactions = await retryConnectionReset(deadline, () =>
-          args.sdk.threads.interactions.list({ threadId: child.id }),
+        const interactions = await retryConnectionReset(
+          deadline,
+          () => args.sdk.threads.interactions.list({ threadId: child.id }),
+          refusedUntil,
         );
         for (const interaction of interactions) {
           if (interaction.status !== "pending") continue;

@@ -56,6 +56,7 @@ import { ScanCard } from "./scan-card";
 import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
+  offeredAgent,
   parseBackoffMaxMs,
   templateIfChanged,
   type LoopTemplate,
@@ -580,11 +581,20 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       const defaults = await sdk.projects.defaultExecutionOptions({
         projectId,
       });
-      const availableTurns = template.agents?.filter((candidate) =>
-        providers.some(
-          (provider) => provider.id === candidate.providerId && provider.available,
-        ),
-      );
+      const models = (providerId: string) =>
+        sdk.providers.models({ providerId, projectId });
+      const availableTurns =
+        template.agents &&
+        (await Promise.all(
+          template.agents
+            .filter((candidate) =>
+              providers.some(
+                (provider) =>
+                  provider.id === candidate.providerId && provider.available,
+              ),
+            )
+            .map((candidate) => offeredAgent(candidate, models)),
+        ));
       const turns =
         availableTurns && availableTurns.length >= 2
           ? availableTurns
@@ -599,9 +609,9 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
               reasoningLevel:
                 availableTurns[0]!.reasoningLevel ?? template.reasoningLevel,
             }
-          : ownAgent || defaults === null
-            ? template
-            : defaults;
+          : ownAgent
+            ? await offeredAgent(template, models)
+            : (defaults ?? template);
       const agent = turns
         ? {
             providerId: turns[0]!.providerId,

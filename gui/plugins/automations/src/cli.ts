@@ -10,7 +10,7 @@ import {
 import { looksLikePath, permissionModeRank } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AutomationService } from "./service.js";
-import { type LoopTemplate } from "../templates.js";
+import { offeredAgent, type LoopTemplate } from "../templates.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import type {
   AgentEnvironment,
@@ -32,8 +32,10 @@ import type {
   UpdateAutomationInput,
 } from "./rpc-types.js";
 import {
+  offeredModelsRead,
   providerRoutingForEnvironment,
   resolvePermissionMode,
+  type OfferedModelsRead,
 } from "./provider-permissions.js";
 import {
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
@@ -355,14 +357,19 @@ function parseLimit(args: ParsedArgs, fallback: number): number {
 
 /** `create --template ID`: the template fills every setting the flags leave out, like the Templates tab: a Cloud loop
  *  on paid plans (Local by default on Free so scheduled runs don't burn the 10/month Cloud cap), and the template's
- *  agent when it is set up here, else the project's default agent. */
+ *  agent when it is set up here, else the project's default agent. A Local loop's environment and model read come back,
+ *  so creating it resolves the one and its model check reuses the other (#3907). */
 async function applyTemplate(
   room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
+  ctx: Pick<PluginCliContext, "threadId">,
   ceiling: PermissionMode | undefined,
   catalog: TemplatesCatalogReader,
-): Promise<void> {
-  if (!args.flags.has("template")) return;
+): Promise<
+  | { environment: AgentEnvironment; models: OfferedModelsRead | null }
+  | undefined
+> {
+  if (!args.flags.has("template")) return undefined;
   const id = requireFlag(args, "template");
   const { templates } = (await catalog.get({ refresh: true })).catalog;
   const template = templates.find((candidate) => candidate.id === id);
@@ -391,9 +398,32 @@ async function applyTemplate(
   const callerPickedAgent = ["agent", "provider", "model", "reasoning", "service-tier"].some((name) =>
     args.flags.has(name),
   );
-  const availableTurns = template.agents?.filter((candidate) =>
-    providers.some((provider) => provider.id === candidate.providerId && provider.available),
-  );
+  // Only the template's own model falls back; a Local loop's reads the models where its threads start (#3907).
+  const environment = local
+    ? await buildAgentEnvironment(room, args, ctx)
+    : undefined;
+  const read = environment && offeredModelsRead(room, environment, projectId);
+  const models =
+    args.flags.has("model") || args.flags.has("agent")
+      ? null
+      : environment
+        ? read
+        : (providerId: string) =>
+            room.sdk.providers.models({ providerId, projectId });
+  const availableTurns =
+    template.agents &&
+    (await Promise.all(
+      template.agents
+        .filter((candidate) =>
+          providers.some(
+            (provider) =>
+              provider.id === candidate.providerId && provider.available,
+          ),
+        )
+        .map((candidate) =>
+          models ? offeredAgent(candidate, models) : candidate,
+        ),
+    ));
   const turns =
     availableTurns && availableTurns.length >= 2
       ? availableTurns
@@ -411,9 +441,11 @@ async function applyTemplate(
           model: fallbackSingle.model,
           reasoningLevel: fallbackSingle.reasoningLevel ?? template.reasoningLevel,
         }
-      : ownAgent || defaults === null
-        ? template
-        : defaults;
+      : ownAgent
+        ? models
+          ? await offeredAgent(template, models)
+          : template
+        : (defaults ?? template);
   const mode = defaults?.permissionMode ?? "full";
   const nonCron = ["every", "at", "in", "webhook"].some((name) =>
     args.flags.has(name),
@@ -470,6 +502,7 @@ async function applyTemplate(
   for (const [name, value] of Object.entries(filled)) {
     if (!args.flags.has(name)) args.flags.set(name, value);
   }
+  return environment && { environment, models: read ?? null };
 }
 
 function printTemplates(templates: readonly LoopTemplate[]): string {
@@ -892,6 +925,7 @@ async function buildExecution(
   ctx: Pick<PluginCliContext, "cwd" | "threadId">,
   current?: ScriptExecution,
   ceiling?: PermissionMode,
+  resolved?: AgentEnvironment,
 ): Promise<BuiltExecution> {
   const prompt = flag(args, "prompt");
   const script = optionalFlag(args, "script");
@@ -928,7 +962,8 @@ async function buildExecution(
       );
     }
     validateAgentTargetOptions(args);
-    const environment = await buildAgentEnvironment(room, args, ctx);
+    const environment =
+      resolved ?? (await buildAgentEnvironment(room, args, ctx));
     const targetThreadId = flag(args, "target-thread");
     const reasoning = flag(args, "reasoning");
     const serviceTier = flag(args, "service-tier");
@@ -2087,7 +2122,10 @@ export function registerAutomationCli(args: {
         const ceiling = limited.includes(command)
           ? await callerCeiling(bb, ctx)
           : undefined;
-        if (command === "create") await applyTemplate(bb, parsed, ceiling, catalog);
+        const fromTemplate =
+          command === "create"
+            ? await applyTemplate(bb, parsed, ctx, ceiling, catalog)
+            : undefined;
         // A loop made in a Workflow scan's thread is what the scan is for. Tracking never fails the command.
         const trackScanLoop = async (cloud: boolean) => {
           if (command !== "create" || !ctx.threadId) return;
@@ -2121,6 +2159,7 @@ export function registerAutomationCli(args: {
             ctx,
             undefined,
             ceiling,
+            fromTemplate?.environment,
           );
           await refuseBroaderLoop(bb, ceiling, execution);
           // A Manual loop waits for approvals at every run, so a thread gets one only when it asks for it. A
@@ -2150,7 +2189,7 @@ export function registerAutomationCli(args: {
             ...(ctx.threadId ? { createdByThreadId: ctx.threadId } : {}),
             ...parsePriority(parsed),
           };
-          const created = await service.create(request);
+          const created = await service.create(request, fromTemplate?.models);
           await trackScanLoop(false);
           const json = optionalJson(parsed, created);
           const paused =

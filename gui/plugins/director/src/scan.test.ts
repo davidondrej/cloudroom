@@ -1,6 +1,8 @@
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { describe, expect, it } from "vitest";
 import type { Lesson } from "./learn.js";
 import {
+  buildScanDigest,
   consumeUpskillBatch,
   extractHumanMessages,
   formatCompactLessons,
@@ -83,12 +85,16 @@ describe("autonomous 20-message mini-scan", () => {
       turnEvent(7, "[Director ping] check stopped threads", {}, 2_500),
       turnEvent(8, "New comment on task CR-12 from Maty: check CI", {}, 2_550),
       turnEvent(9, "never push without asking me", {}, 2_600),
+      // The events API fills "unlabeled" into the user's own turns; a real system kind is skipped.
+      turnEvent(10, "always run the tests first", { systemMessageKind: "unlabeled" }, 2_700),
+      turnEvent(11, "child finished its work", { systemMessageKind: "child-completed" }, 2_800),
     ];
     const res = extractHumanMessages(events, { sinceAt: 1_000 });
-    expect(res.maxSeq).toBe(9);
+    expect(res.maxSeq).toBe(11);
     expect(res.messages.map((m) => m.text)).toEqual([
       "keep replies short and plain",
       "never push without asking me",
+      "always run the tests first",
     ]);
   });
 
@@ -126,5 +132,138 @@ describe("autonomous 20-message mini-scan", () => {
     expect(prompt).toContain("Already saved (skip duplicates):\n- (always) Push straight to main");
     expect(prompt).not.toContain("Skip me");
     expect(prompt).toContain("room-cli director learn correct");
+  });
+});
+
+describe("scan thread window", () => {
+  /** A fake room: threads newest first, each with one turn, shaped like the real events API (which fills in
+   *  `systemMessageKind: "unlabeled"`). Loop runs carry only the Loop prompt. */
+  const fakeRoom = (
+    threads: { id: string; text: string; originPluginId?: string; projectId?: string; archived?: boolean }[],
+    reads: string[],
+    lists: unknown[] = [],
+    afterList?: (rows: { id: string; archived: boolean }[]) => void,
+  ) => {
+    const rows = threads.map((thread, i) => ({
+      id: thread.id,
+      projectId: thread.projectId ?? "p1",
+      title: thread.id,
+      titleFallback: null,
+      visibility: "visible",
+      parentThreadId: null,
+      deletedAt: null,
+      originPluginId: thread.originPluginId ?? null,
+      archived: thread.archived ?? false,
+      updatedAt: 10_000 - i,
+    }));
+    return {
+      sdk: {
+        projects: { list: async () => [{ id: "p1", name: "app" }, { id: "p2", name: "other" }] },
+        threads: {
+          list: async (args: { archived?: boolean; projectId?: string; limit: number; offset?: number }) => {
+            lists.push(args);
+            const { archived, projectId, limit, offset = 0 } = args;
+            const page = rows
+              .filter((row) => (archived === undefined || row.archived === archived) && (!projectId || row.projectId === projectId))
+              .slice(offset, offset + limit);
+            afterList?.(rows);
+            return page;
+          },
+          events: {
+            list: async ({ threadId }: { threadId: string }) => {
+              reads.push(threadId);
+              const text = threads.find(({ id }) => id === threadId)!.text;
+              return [{ type: "client/turn/requested", data: { initiator: "user", senderThreadId: null, systemMessageKind: "unlabeled", input: [{ type: "text", text }] } }];
+            },
+          },
+        },
+      },
+    } as unknown as RoomPluginApi;
+  };
+  const options = { projectIds: null, watchLoops: false, excludeThreadId: null };
+  const loopRun = (i: number) => ({ id: `loop${i}`, text: `[Cloudroom automation "Fix my issues" due: a1]\n\nFix my issues` });
+  const mine = (i: number) => ({ id: `mine${i}`, text: `Please fix the login bug number ${i}` });
+
+  it("reads past untagged Cloud Loop runs to find the user's own threads", async () => {
+    const reads: string[] = [];
+    const threads = [...Array.from({ length: 45 }, (_, i) => loopRun(i)), ...Array.from({ length: 6 }, (_, i) => mine(i))];
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(6);
+  });
+
+  it("pages past more than a page of tagged Loop runs, never reads them, and reads only as many as it needs", async () => {
+    const reads: string[] = [];
+    const threads = [
+      ...Array.from({ length: 130 }, (_, i) => ({ ...loopRun(i), originPluginId: "automations" })),
+      loopRun(999),
+      ...Array.from({ length: 60 }, (_, i) => mine(i)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(40);
+    expect(reads.filter((id) => id.startsWith("loop"))).toEqual(["loop999"]);
+    expect(reads.length).toBe(41);
+  });
+
+  it("lists a chosen project by itself, so busy Loops in another project never use up its pages", async () => {
+    const reads: string[] = [], lists: unknown[] = [];
+    const threads = [
+      ...Array.from({ length: 1_300 }, (_, i) => ({ ...loopRun(i), originPluginId: "automations", projectId: "p2" })),
+      ...Array.from({ length: 40 }, (_, i) => mine(i)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads, lists), { ...options, projectIds: ["p1", "p1"] });
+    expect(digest?.scannedThreads).toBe(40);
+    expect(reads.length).toBe(40);
+    // One page each of p1's open and archived threads, once though p1 is chosen twice.
+    expect(lists).toHaveLength(2);
+  });
+
+  it("never lets a flood of archived Loop runs hide open threads", async () => {
+    const reads: string[] = [];
+    const threads = [
+      ...Array.from({ length: 1_300 }, (_, i) => ({ ...loopRun(i), originPluginId: "automations", archived: true })),
+      ...Array.from({ length: 40 }, (_, i) => mine(i)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(40);
+    expect(reads.length).toBe(40);
+  });
+
+  it("merges open and archived threads newest first", async () => {
+    const reads: string[] = [];
+    const threads = Array.from({ length: 50 }, (_, i) => ({ ...mine(i), archived: i % 2 === 1 }));
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(40);
+    expect(reads).toEqual(Array.from({ length: 40 }, (_, i) => `mine${i}`));
+  });
+
+  it("pages an older archived list only as far as the scan reaches it", async () => {
+    const reads: string[] = [], lists: { archived?: boolean; offset?: number }[] = [];
+    const threads = [
+      ...Array.from({ length: 40 }, (_, i) => mine(i)),
+      ...Array.from({ length: 1_200 }, (_, i) => ({ ...loopRun(i), originPluginId: "automations", archived: true })),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads, lists), options);
+    expect(digest?.scannedThreads).toBe(40);
+    expect(lists.filter((args) => args.archived === true)).toHaveLength(1);
+  });
+
+  it("reads no history when fewer than 5 threads can be scanned", async () => {
+    const reads: string[] = [];
+    const digest = await buildScanDigest(fakeRoom(Array.from({ length: 4 }, (_, i) => mine(i)), reads), options);
+    expect(digest).toBeNull();
+    expect(reads).toEqual([]);
+  });
+
+  it("still finds a thread when a Loop run is archived between two page reads", async () => {
+    const reads: string[] = [];
+    const threads = [...Array.from({ length: 60 }, (_, i) => loopRun(i)), ...Array.from({ length: 5 }, (_, i) => mine(i))];
+    let archivedOne = false;
+    const archiveFirstLoop = (rows: { id: string; archived: boolean }[]) => {
+      if (archivedOne) return;
+      archivedOne = true;
+      rows.find(({ id }) => id === "loop0")!.archived = true;
+    };
+    const digest = await buildScanDigest(fakeRoom(threads, reads, [], archiveFirstLoop), options);
+    expect(digest?.scannedThreads).toBe(5);
   });
 });

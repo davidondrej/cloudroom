@@ -339,6 +339,20 @@ exec '${process.execPath}' "$@"
     );
   });
 
+  it("reports a missing node before parsing a bootstrap bundle (#3897)", () => {
+    const fixture = createFixture();
+    rmSync(join(fixture.binDir, "node"));
+    symlinkSync("/bin/sh", join(fixture.binDir, "sh"));
+    const result = runScript(["--bootstrap-env", "TEST_BUNDLE"], fixture, {
+      PATH: fixture.binDir,
+      TEST_BUNDLE: '{"hostId":"host-test","serverUrl":"https://x.test"}',
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("but node is not on PATH.");
+    expect(result.stderr).not.toContain("Usage:");
+  });
+
   it("stops and uninstalls an owned Linux service through installer flags", () => {
     const fixture = createFixture();
     mkdirSync(join(fixture.homeDir, ".cloudroom-machines", "owned"), {

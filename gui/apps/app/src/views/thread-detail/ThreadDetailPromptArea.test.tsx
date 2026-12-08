@@ -582,6 +582,7 @@ vi.mock("@/hooks/useCommandSuggestions", () => ({
 
 vi.mock("@/hooks/usePromptDraftStorage", () => ({
   flushPromptDraftNotifies: () => false,
+  hasPendingPromptDraftNotifies: () => false,
   usePromptDraftStorage: () => mocks.promptDraft,
   useFailedPromptMessages: () => ({ message: null, count: 0, restore: vi.fn(), dismiss: vi.fn() }),
 }));

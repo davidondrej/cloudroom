@@ -31,6 +31,7 @@ import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnable
 import { agentSessions, agentSessionsSchema } from "./agent-sessions.js";
 import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
+import { offeredAgent } from "../templates.js";
 import {
   forgetCloud,
   loopThreads,
@@ -384,7 +385,7 @@ async function lastScanAt(sdk: Sdk, kv: Kv, pluginId: string): Promise<number> {
   const threads = z
     .array(z.object({ title: z.string().nullable(), createdAt: z.number() }).passthrough())
     .catch([])
-    .parse(await sdk.threads.list({ projectId: PERSONAL_PROJECT_ID, originPluginId: pluginId, sort: "created", limit: 50 }).catch(() => []));
+    .parse(await sdk.threads.list({ projectId: PERSONAL_PROJECT_ID, originPluginId: pluginId, executionTarget: "local", sort: "created", limit: 50 }).catch(() => []));
   const found = threads.find((thread) => thread.title === SCAN_TITLE)?.createdAt ?? 0;
   await kv.set(LAST_SCAN_KEY, found).catch(() => {});
   return found;
@@ -563,16 +564,25 @@ export function createRpcHandlers(
         sdk.cloudroom.claudeAuth().catch(() => null),
         sdk.cloudroom.codexAuth().catch(() => null),
       ]);
-      const lead =
+      const lead = await offeredAgent(
         !connected(claude) && connected(codex)
-          ? { providerId: "codex", model: "gpt-6.1-sol" }
-          : { providerId: "claude-code", model: "claude-opus-5-5" };
+          ? {
+              providerId: "codex",
+              model: "gpt-6.1-sol",
+              reasoningLevel: "xhigh" as const,
+            }
+          : {
+              providerId: "claude-code",
+              model: "claude-opus-5-5",
+              reasoningLevel: "xhigh" as const,
+            },
+        (providerId) => sdk.system.executionOptions({ providerId }),
+      );
       const spawned = await sdk.threads.spawn({
           projectId: PERSONAL_PROJECT_ID,
           executionTarget: "local",
           environment: { type: "project-default" },
           ...lead,
-          reasoningLevel: "xhigh",
           title: cyber ? "Cyber scan" : SCAN_TITLE,
           prompt: (cyber
             ? "Run a cyber scan of my computer and active repos. Follow the cyber-scan skill."

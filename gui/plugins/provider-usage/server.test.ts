@@ -848,6 +848,7 @@ it("keeps remote machines on their own Claude/Antigravity logins while preservin
     plan: string | null;
     inUse: boolean;
     limitedLogin?: boolean;
+    remoteReady?: boolean;
     limitedUntil: number | null;
     windows: { label: string; usedPercent: number; resetsAt: number | null }[];
   };
@@ -1068,7 +1069,6 @@ it("keeps remote machines on their own Claude/Antigravity logins while preservin
       .find((m) => m.id === "wsl")!
       .providers.filter((p) => p.providerId === "claude-code");
     expect(wslWithToken).toMatchObject([
-      { id: "host-usage:wsl-claude", inUse: false },
       {
         id: "accounts:token-only",
         accountId: "token-only",
@@ -1076,7 +1076,30 @@ it("keeps remote machines on their own Claude/Antigravity logins while preservin
         inUse: true,
       },
     ]);
-    expect(wslWithToken[0]!.accountId).toBeUndefined();
+
+    // When both primary's local login (Cloud-approved) and added account are remoteReady, WSL shows both without duplicating daniel@peakbot.com.
+    claudeAccounts = [
+      { ...claudeAccounts[0]!, inUse: true, remoteReady: true },
+      { ...claudeAccounts[1]!, inUse: false, remoteReady: true },
+    ];
+    const withRemoteReady = await load();
+    const wslRemoteReady = withRemoteReady.machines
+      .find((m) => m.id === "wsl")!
+      .providers.filter((p) => p.providerId === "claude-code");
+    expect(wslRemoteReady).toMatchObject([
+      {
+        id: "accounts:local",
+        accountId: "local",
+        accountLabel: "danielcor@gmail.com",
+        inUse: true,
+      },
+      {
+        id: "accounts:peakbot",
+        accountId: "peakbot",
+        accountLabel: "daniel@peakbot.com",
+        inUse: false,
+      },
+    ]);
   } finally {
     await harness.lifecycle.dispose();
   }

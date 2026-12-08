@@ -22,6 +22,7 @@ import {
   OPTION_INTERACTIVE_CLASS_NAME,
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
+  PICKER_SURFACE_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
@@ -494,7 +495,6 @@ export function ProjectSelector({
             commandRef.current?.focus();
           }
         }}
-        // Gray lines, not the theme's accent-tinted border, and a slightly lifted surface in dark mode.
         className={cn(
           isCompactViewport
             ? cn(
@@ -502,7 +502,8 @@ export function ProjectSelector({
                 COMPACT_SHEET_PADDING_CLASS_NAME,
               )
             : cn(
-                "flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] flex-col overflow-hidden rounded-xl border-muted bg-[var(--picker-surface)] p-0 shadow-xl [--picker-surface:var(--popover)] dark:[--picker-surface:color-mix(in_oklch,var(--ink)_4%,var(--canvas))]",
+                "flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] flex-col overflow-hidden p-0",
+                PICKER_SURFACE_CLASS_NAME,
                 suggestions ? "w-[18.75rem]" : "w-52",
               ),
         )}

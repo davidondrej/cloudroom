@@ -78,7 +78,12 @@ import {
   getMarkdownCodeLanguage,
   isMarkdownCodeBlock,
 } from "./markdown-code-block.js";
-import { highlightMarkdownCode } from "./markdown-code-highlight.js";
+import {
+  ASYNC_HIGHLIGHT_MIN_CODE_LENGTH,
+  cacheMarkdownCodeHighlight,
+  getCachedMarkdownCodeHighlight,
+  highlightMarkdownCode,
+} from "./markdown-code-highlight.js";
 import "./markdown-code-highlight.css";
 import remarkDirective from "./markdown-directive.js";
 import remarkGfm from "./markdown-gfm.js";
@@ -827,6 +832,143 @@ function MarkdownInlineCode({
   );
 }
 
+const MARKDOWN_HIGHLIGHT_WORKER_IDLE_MS = 60_000;
+
+interface HighlightWorkerJob {
+  id: number;
+  code: string;
+  language: string | null;
+  onResult: (html: string) => void;
+}
+
+let markdownHighlightWorker: Worker | null = null;
+let markdownHighlightWorkerUnavailable = false;
+let markdownHighlightIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let markdownHighlightNextId = 1;
+let markdownHighlightActiveJob: HighlightWorkerJob | null = null;
+const markdownHighlightQueue: HighlightWorkerJob[] = [];
+
+function canUseMarkdownHighlightWorker(): boolean {
+  return !markdownHighlightWorkerUnavailable && typeof Worker === "function";
+}
+
+function scheduleMarkdownHighlightWorkerIdle(): void {
+  if (markdownHighlightIdleTimer !== null) {
+    clearTimeout(markdownHighlightIdleTimer);
+  }
+  markdownHighlightIdleTimer = setTimeout(() => {
+    markdownHighlightIdleTimer = null;
+    if (markdownHighlightActiveJob === null && markdownHighlightQueue.length === 0) {
+      markdownHighlightWorker?.terminate();
+      markdownHighlightWorker = null;
+    }
+  }, MARKDOWN_HIGHLIGHT_WORKER_IDLE_MS);
+}
+
+function flushMarkdownHighlightSyncFallback(job: HighlightWorkerJob): void {
+  job.onResult(highlightMarkdownCode({ code: job.code, language: job.language }));
+}
+
+function pumpMarkdownHighlightQueue(): void {
+  if (markdownHighlightActiveJob !== null) return;
+  let next: HighlightWorkerJob | undefined;
+  while ((next = markdownHighlightQueue.shift()) !== undefined) {
+    const cached = getCachedMarkdownCodeHighlight({
+      code: next.code,
+      language: next.language,
+    });
+    if (cached !== undefined) {
+      next.onResult(cached);
+      continue;
+    }
+    break;
+  }
+  if (!next) {
+    scheduleMarkdownHighlightWorkerIdle();
+    return;
+  }
+  if (markdownHighlightIdleTimer !== null) {
+    clearTimeout(markdownHighlightIdleTimer);
+    markdownHighlightIdleTimer = null;
+  }
+  if (markdownHighlightWorkerUnavailable) {
+    flushMarkdownHighlightSyncFallback(next);
+    pumpMarkdownHighlightQueue();
+    return;
+  }
+  if (!markdownHighlightWorker) {
+    try {
+      const worker = new Worker(
+        new URL("./markdown-code-highlight.worker.ts", import.meta.url),
+        { name: "markdown-highlight-worker", type: "module" },
+      );
+      worker.onmessage = (event: MessageEvent<{ id: number; html: string }>) => {
+        const current = markdownHighlightActiveJob;
+        if (!current || current.id !== event.data.id) return;
+        markdownHighlightActiveJob = null;
+        cacheMarkdownCodeHighlight(
+          { code: current.code, language: current.language },
+          event.data.html,
+        );
+        current.onResult(event.data.html);
+        pumpMarkdownHighlightQueue();
+      };
+      worker.onerror = () => {
+        markdownHighlightWorkerUnavailable = true;
+        worker.terminate();
+        if (markdownHighlightWorker === worker) markdownHighlightWorker = null;
+        const failed = markdownHighlightActiveJob;
+        markdownHighlightActiveJob = null;
+        if (failed) flushMarkdownHighlightSyncFallback(failed);
+        while (markdownHighlightQueue.length > 0) {
+          const queued = markdownHighlightQueue.shift();
+          if (queued) flushMarkdownHighlightSyncFallback(queued);
+        }
+      };
+      markdownHighlightWorker = worker;
+    } catch {
+      markdownHighlightWorkerUnavailable = true;
+      flushMarkdownHighlightSyncFallback(next);
+      while (markdownHighlightQueue.length > 0) {
+        const queued = markdownHighlightQueue.shift();
+        if (queued) flushMarkdownHighlightSyncFallback(queued);
+      }
+      return;
+    }
+  }
+  markdownHighlightActiveJob = next;
+  markdownHighlightWorker.postMessage({
+    id: next.id,
+    code: next.code,
+    language: next.language,
+  });
+}
+
+function enqueueMarkdownHighlightWorker(args: {
+  code: string;
+  language: string | null;
+  onResult: (html: string) => void;
+}): () => void {
+  let cancelled = false;
+  const job: HighlightWorkerJob = {
+    id: markdownHighlightNextId++,
+    code: args.code,
+    language: args.language,
+    onResult: (html) => {
+      if (!cancelled) args.onResult(html);
+    },
+  };
+  markdownHighlightQueue.push(job);
+  pumpMarkdownHighlightQueue();
+  return () => {
+    cancelled = true;
+    const queuedIndex = markdownHighlightQueue.indexOf(job);
+    if (queuedIndex !== -1) {
+      markdownHighlightQueue.splice(queuedIndex, 1);
+    }
+  };
+}
+
 function MarkdownCode({
   className: codeClassName,
   children,
@@ -840,14 +982,47 @@ function MarkdownCode({
   const isBlock = isMarkdownCodeBlock({ codeText, language });
   const draftMessage = useDraftMessage();
   const isDraft = isBlock && language === "draft" && draftMessage !== null;
+  const shouldHighlight = isBlock && !isDraft && language !== "mermaid";
 
-  const highlightedHtml = useMemo(
-    () =>
-      isBlock && !isDraft && language !== "mermaid"
-        ? highlightMarkdownCode({ code: codeText, language })
-        : null,
-    [isBlock, isDraft, language, codeText],
-  );
+  const syncHighlightedHtml = useMemo(() => {
+    if (!shouldHighlight) return null;
+    const args = { code: codeText, language };
+    const cached = getCachedMarkdownCodeHighlight(args);
+    if (cached !== undefined) return cached;
+    if (
+      codeText.length >= ASYNC_HIGHLIGHT_MIN_CODE_LENGTH &&
+      canUseMarkdownHighlightWorker()
+    ) {
+      return null;
+    }
+    return highlightMarkdownCode(args);
+  }, [shouldHighlight, language, codeText]);
+
+  const [asyncHighlight, setAsyncHighlight] = useState<{
+    code: string;
+    language: string | null;
+    html: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shouldHighlight || syncHighlightedHtml !== null) return;
+    return enqueueMarkdownHighlightWorker({
+      code: codeText,
+      language,
+      onResult: (html) => {
+        setAsyncHighlight({ code: codeText, language, html });
+      },
+    });
+  }, [shouldHighlight, syncHighlightedHtml, codeText, language]);
+
+  const highlightedHtml =
+    syncHighlightedHtml ??
+    (asyncHighlight !== null &&
+    asyncHighlight.language === language &&
+    (asyncHighlight.code === codeText ||
+      codeText.startsWith(asyncHighlight.code))
+      ? asyncHighlight.html
+      : null);
   const highlightedMarkup = useMemo(
     () => (highlightedHtml === null ? null : { __html: highlightedHtml }),
     [highlightedHtml],

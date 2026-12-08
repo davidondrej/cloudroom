@@ -1,6 +1,5 @@
 import type { BrowserWindow, ProcessMetric } from "electron";
 
-const AGE_MS = 60 * 60_000;
 const RAM_MB = 1400;
 const RAM_SAMPLES = 3;
 const FREEZE_COUNT = 3;
@@ -9,7 +8,7 @@ const BLUR_IDLE_MS = 30_000;
 const SYSTEM_IDLE_S = 120;
 const CHECK_TIMEOUT_MS = 1_000;
 
-type Reason = "age" | "ram" | "freezes";
+type Reason = "ram" | "freezes";
 
 interface TrackedWindow {
   window: BrowserWindow;
@@ -35,9 +34,11 @@ export function createRendererAutoRefresh(args: {
   beforeReload(window: BrowserWindow): void;
   isQuitting(): boolean;
   log(message: string): void;
+  platform?: NodeJS.Platform;
   sendCheck(window: BrowserWindow): void;
   systemIdleSeconds(): number;
 }): RendererAutoRefreshController {
+  const platform = args.platform ?? process.platform;
   const windows = new Map<number, TrackedWindow>();
 
   const settle = (entry: TrackedWindow, ok: boolean) => {
@@ -147,16 +148,23 @@ export function createRendererAutoRefresh(args: {
       const now = Date.now();
       const mbByPid = new Map<number, number>();
       for (const m of metrics) {
-        if (m.type === "Tab") mbByPid.set(m.pid, m.memory.workingSetSize / 1024);
+        if (m.type === "Tab") {
+          // Prefer privateBytes when Electron exposes it (Windows); workingSetSize includes shared/reclaimable pages.
+          mbByPid.set(m.pid, (m.memory.privateBytes ?? m.memory.workingSetSize) / 1024);
+        }
       }
       for (const entry of windows.values()) {
         if (!entry.loaded || entry.window.isDestroyed()) continue;
         const ramMb = mbByPid.get(entry.window.webContents.getOSProcessId());
         if (ramMb !== undefined) {
           entry.lastRamMb = ramMb;
-          entry.highRamSamples = ramMb > RAM_MB ? entry.highRamSamples + 1 : 0;
+          // On macOS, workingSetSize counts MADV_FREE reclaimable + shared pages, and same-process reload
+          // does not shrink OS working set (it fragments VM and causes reload freezes). Keep RAM reloads
+          // on Windows/Linux where memory pressure leads to OOM crashes; macOS still recovers via freezes.
+          if (platform !== "darwin") {
+            entry.highRamSamples = ramMb > RAM_MB ? entry.highRamSamples + 1 : 0;
+          }
         }
-        arm(entry, "age", AGE_MS, now);
         if (entry.highRamSamples >= RAM_SAMPLES) arm(entry, "ram", HEALTH_COOLDOWN_MS, now);
         attemptReload(entry, false);
       }
@@ -170,10 +178,8 @@ export function createRendererAutoRefresh(args: {
     },
 
     onPowerEvent(kind) {
-      const now = Date.now();
       for (const entry of windows.values()) {
         if (!entry.loaded || entry.window.isDestroyed()) continue;
-        arm(entry, "age", AGE_MS, now);
         if (kind === "lock-screen" || !entry.window.isFocused() || !entry.window.isVisible()) {
           attemptReload(entry, true);
         }

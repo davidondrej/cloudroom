@@ -2,6 +2,7 @@ import { reportEnvironmentHookProgress } from "../../../src/services/environment
 import { getProjectSourceByHost, projectSourceOwnsPath } from "@cloudroom/db";
 import { describe, expect, it, vi } from "vitest";
 import { ensureProjectSourceOnHost } from "../../../src/services/projects/project-source-setup.js";
+import { cloneFolderName } from "../../../src/services/cloudroom/local-repos.js";
 import {
   listQueuedCommands,
   reportQueuedCommandSuccess,
@@ -225,3 +226,20 @@ it("does not register a checkout or dispatch a turn after private repository aut
     expect(listQueuedCommands(harness, "thread.start")).toEqual([]);
   });
 });
+
+it.each([
+  ["linux", "Group / repo-name", "Group - repo-name"],
+  ["darwin", "..", "project"],
+  ["darwin", ".github", ".github"],
+  ["darwin", "a:b\\c ", "a:b\\c "],
+  ["win32", "Group / repo-name", "Group - repo-name"],
+  ["win32", ' x<>:"|?*\\y. ', "x-y"],
+  ["win32", "..", "project"],
+  ["win32", "../escape", "..-escape"],
+  ["win32", "con.txt", "project-con.txt"],
+] as const)(
+  "on %s clones project %j into one safe folder %j (#3919)",
+  (platform, name, folder) => {
+    expect(cloneFolderName(name, platform)).toBe(folder);
+  },
+);

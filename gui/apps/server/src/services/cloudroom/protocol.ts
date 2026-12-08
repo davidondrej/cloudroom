@@ -31,6 +31,10 @@ export const CHILD_REPORTS = "cloudroom-child-reports.json";
 /** How a child the website started names its first request: `sub_` and a hash (web/lib/cloud-start.ts spawnChild).
  *  An agent switch or project move keeps the prefix on the new session's request (restartSession). */
 export const WEBSITE_CHILD = "sub_";
+/** Local Loop runs carry this plugin ID (the Loops plugin is still "automations" inside); Cloud ones get it here too. */
+export const LOOPS_PLUGIN_ID = "automations";
+/** A Loop run's first session: `cr_auto_`, the loop's ID and its due time (web/lib/automations.ts requestFor). */
+export const LOOP_RUN_SESSION = /^cr_auto_[0-9a-f]{32}_\d+$/;
 /** Prompts Core or a loop queues for itself, which a Teleport may leave behind: loop runs, Core's child notices and
  *  tasks, its own continue after a usage limit, and Teleport's handoff (core/src/session, web/lib/automations.ts). */
 export const CORE_OWN = /^(auto_|notice_|task_|continue_|teleport_)/;

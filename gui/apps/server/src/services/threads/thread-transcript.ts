@@ -13,8 +13,11 @@ import {
 import {
   events,
   findStoredEventRow,
+  type DbConnection,
   type DbQueryConnection,
+  type ThreadHistoryStore,
 } from "@cloudroom/db";
+import { loadMergedJournalEventRows } from "./history-timeline.js";
 import {
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_IMPORT_OPERATION,
@@ -34,8 +37,9 @@ export function threadMessages(
   db: DbQueryConnection,
   threadId: string,
   range: { after?: number; before?: number } = {},
+  historyStore?: ThreadHistoryStore,
 ): ThreadMessage[] {
-  return messagesFromRows(threadMessageRows(db, threadId, range));
+  return messagesFromRows(threadMessageRows(db, threadId, range, historyStore));
 }
 
 /** The event rows `threadMessages` reads. */
@@ -43,7 +47,29 @@ export function threadMessageRows(
   db: DbQueryConnection,
   threadId: string,
   range: { after?: number; before?: number; newest?: number } = {},
+  historyStore?: ThreadHistoryStore,
 ): { type: string; data: string }[] {
+  if (historyStore?.hasHistory(threadId)) {
+    const merged = loadMergedJournalEventRows(
+      db as DbConnection,
+      threadId,
+      historyStore,
+    ).rows;
+    const matched: { type: string; data: string }[] = [];
+    for (const row of merged) {
+      if (row.parentToolCallId !== null) continue;
+      if (range.after !== undefined && row.sequence <= range.after) continue;
+      if (range.before !== undefined && row.sequence >= range.before) continue;
+      if (
+        row.type === "client/turn/requested" ||
+        (row.type === "item/completed" &&
+          (row.itemKind === "agentMessage" || row.itemKind === null))
+      ) {
+        matched.push({ type: row.type, data: row.data });
+      }
+    }
+    return range.newest ? matched.slice(-range.newest) : matched;
+  }
   const query = db
     .select({ type: events.type, data: events.data })
     .from(events)

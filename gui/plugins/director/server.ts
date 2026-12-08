@@ -19,7 +19,7 @@ import {
   sameAgentSpec,
   type AgentSpec,
 } from "./src/failover.js";
-import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, type Learned } from "./src/learn.js";
+import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned } from "./src/learn.js";
 import { EMPTY_SYNC_LOGS, EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode, type SyncLogsResult } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, focusThreads, pruneSeen } from "./src/pick.js";
@@ -47,10 +47,11 @@ const SYNC_MS = 10 * 60_000;
 const FIRST_PING_MS = 60_000;
 /** Fires with `{ threadId }` when another thread starts or stops a turn, so the app asks again about the one it shows. */
 export const MOVED = "moved";
-/** Discovery (docs/scopes/director-discovery.md): how many lessons one check carries, and how long a "not on a paid
- *  plan" answer stops further checks. */
+/** Discovery (docs/scopes/director-discovery.md): how many lessons one check carries, how long a "not on a paid plan"
+ *  answer stops further checks, and the quiet window after an ignored offer. */
 const MATCH_LESSONS = 40;
 const MATCH_PAUSE_MS = 10 * 60_000;
+const OFFER_COOLDOWN_MS = 60 * 60_000;
 /** A harness's model list is read again at most this often. */
 const MODELS_MS = 10 * 60_000;
 /** How long learning mode waits for the user's answer before moving on. */
@@ -1651,7 +1652,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** Messages already delegated, so their offer never comes back. Kept across restarts. */
   let delegated: string[] = z.array(z.string()).catch([]).parse((await kv.get<unknown>("delegated")) ?? []);
   let matchPausedUntil = 0;
-  async function discover(threadId: string): Promise<Offer | null> {
+  /** Quiet window after showing an offer so ignored offers never spam across threads; cleared when Delegate is clicked. */
+  let offerCooldownUntil = Math.min(z.number().finite().nonnegative().catch(0).parse((await kv.get<unknown>("offerCooldownUntil")) ?? 0), Date.now() + OFFER_COOLDOWN_MS);
+  let offerCooldownKey: string | null = null;
+  async function discover(threadId: string, verify = false): Promise<Offer | null> {
     if (!config.discovery) return null;
     if (threadId === state.threadId || threadId === state.fallbackThreadId || threadId === state.migratingFromThreadId) return null;
     const known = await learned();
@@ -1674,46 +1678,57 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (last === undefined || text.length < 12) return null;
     const key = `${threadId}:${last.seq}`;
     if (delegated.includes(key)) return null;
-    const asked = offers.get(key);
-    if (asked || Date.now() < matchPausedUntil) return asked ?? null;
-    const asking = (async () => {
-      const project = (await projects().catch(() => [])).find(({ id }) => id === thread.projectId)?.name ?? "";
-      // The lessons that may apply here: general ones, this project's and this thread's. Never paused ones. Newest first.
-      const lessons = known.lessons
-        .filter((lesson) => !lesson.disabled && (lesson.scope === "general" || lesson.target === (lesson.scope === "project" ? project : threadId)))
-        .slice(-MATCH_LESSONS)
-        .reverse();
-      if (lessons.length === 0) return null;
-      const answer = (await room.sdk.cloudroom.director({
-        action: "match",
-        message: text.slice(-1000),
-        lessons: lessons.map(({ id, words, meaning }) => ({ id, words, meaning })),
-      })) as { match?: { id?: unknown } | null; allowed?: unknown } | null;
-      // Free plan or out of Cloud Credits: not an answer, so it is not remembered. Stop asking for a while.
-      if (answer?.allowed === false) {
+    const cooledDown = () => !verify && Date.now() < offerCooldownUntil && key !== offerCooldownKey;
+    if (cooledDown()) return null;
+    let asking = offers.get(key);
+    if (!asking) {
+      if (Date.now() < matchPausedUntil) return null;
+      asking = (async () => {
+        const project = (await projects().catch(() => [])).find(({ id }) => id === thread.projectId)?.name ?? "";
+        // The lessons that may apply here: general ones, this project's and this thread's. Never paused ones. Newest first.
+        const lessons = known.lessons
+          .filter((lesson) => !lesson.disabled && (lesson.scope === "general" || lesson.target === (lesson.scope === "project" ? project : threadId)))
+          .slice(-MATCH_LESSONS)
+          .reverse();
+        if (lessons.length === 0) return null;
+        const answer = (await room.sdk.cloudroom.director({
+          action: "match",
+          message: text.slice(-1000),
+          lessons: lessons.map(({ id, words, meaning }) => ({ id, words, meaning })),
+        })) as { match?: { id?: unknown } | null; allowed?: unknown } | null;
+        // Free plan or out of Cloud Credits: not an answer, so it is not remembered. Stop asking for a while.
+        if (answer?.allowed === false) {
+          offers.delete(key);
+          matchPausedUntil = Date.now() + MATCH_PAUSE_MS;
+          return null;
+        }
+        const lesson = lessons.find(({ id }) => id === answer?.match?.id);
+        // `rule` is only what the line shows; Delegate sends the whole lesson.
+        return lesson ? { key, id: lesson.id, rule: lesson.words.replace(/\s+/g, " ").trim().slice(0, 140) } : null;
+      })().catch((error) => {
+        // Rate limit or a failing website: not remembered, so a later look asks again. Left alone for a minute.
         offers.delete(key);
-        matchPausedUntil = Date.now() + MATCH_PAUSE_MS;
+        matchPausedUntil = Date.now() + 60_000;
+        room.log.info(`Director match failed: ${message(error)}`);
         return null;
-      }
-      const lesson = lessons.find(({ id }) => id === answer?.match?.id);
-      // `rule` is only what the line shows; Delegate sends the whole lesson.
-      return lesson ? { key, id: lesson.id, rule: lesson.words.replace(/\s+/g, " ").trim().slice(0, 140) } : null;
-    })().catch((error) => {
-      // Rate limit or a failing website: not remembered, so a later look asks again. Left alone for a minute.
-      offers.delete(key);
-      matchPausedUntil = Date.now() + 60_000;
-      room.log.info(`Director match failed: ${message(error)}`);
-      return null;
-    });
-    offers.set(key, asking);
-    if (offers.size > 200) offers.delete(offers.keys().next().value as string);
-    return asking;
+      });
+      offers.set(key, asking);
+      if (offers.size > 200) offers.delete(offers.keys().next().value as string);
+    }
+    const offer = await asking;
+    if (offer === null || cooledDown()) return null;
+    if (!verify && (key !== offerCooldownKey || Date.now() >= offerCooldownUntil)) {
+      offerCooldownKey = key;
+      offerCooldownUntil = Date.now() + OFFER_COOLDOWN_MS;
+      void kv.set("offerCooldownUntil", offerCooldownUntil).catch(() => {});
+    }
+    return offer;
   }
   /** One very short message to the Director. It acts right away, learning or not. Runs one at a time with pings. */
   const delegate = (threadId: string, key: string) =>
     inTurn(async () => {
       // Checked again (no second Jev call), so a thread that ran on or a lesson that is gone is never delegated.
-      const offer = await discover(threadId);
+      const offer = await discover(threadId, true);
       const lesson = (await learned())?.lessons.find(({ id }) => id === offer?.id);
       const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
       if (offer?.key !== key || !lesson || thread === null) throw new Error("This thread moved on. Nothing was delegated.");
@@ -1721,6 +1736,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const sent = await say(delegateText(threadId, titleOf(thread), lesson));
       delegated = [...delegated, key].slice(-200);
       await kv.set("delegated", delegated);
+      // Clicking Delegate used the offer, so clear the ignored-offer cooldown.
+      offerCooldownUntil = 0;
+      offerCooldownKey = null;
+      await kv.set("offerCooldownUntil", 0);
       // Like a ping: this turn answers no proposal, and the next ping does not hand the same stop over again.
       const now = Date.now(), seen = pruneSeen({ ...state.seen, [threadId]: Math.max(thread.latestAttentionAt, now) }, now);
       const spentTurn = before?.latestAttentionAt ?? (await currentTurn().catch(() => null));
@@ -1729,7 +1748,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (after !== null && after.id === sent && after.executionTarget === "cloud") void pushToCloud({ markSpentTurn: true, state: { seen } });
     });
 
-  /** Fast 1-turn scan of recent threads; must run inside `inTurn`. Returns null when fewer than 5 user threads exist. */
+  /** Fast 1-turn scan of recent threads; must run inside `inTurn`. Returns null when fewer than 5 recent threads have the user's own messages. */
   async function startScan(firstOpen: boolean): Promise<{ threadId: string; scannedThreads: number } | null> {
     const live = await director();
     if (!firstOpen && live !== null && live.status !== "idle" && live.status !== "error") {
@@ -1760,7 +1779,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const scanNow = () =>
     inTurn(async () => {
       const result = await startScan(false);
-      if (result === null) throw new Error("Need at least 5 past threads to scan.");
+      if (result === null) throw new Error("Need at least 5 recent threads with your own messages to scan.");
       return result;
     });
   /** Autonomous 20-message mini-scan (ADR 20261205-093530). Must run inside `inTurn`. */
@@ -1849,6 +1868,32 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const chosen = record.items.filter((item) => picked.has(item.id));
       if (chosen.length === 0) throw new Error("Pick at least one learning to save.");
       const before = await learned();
+      const finishSave = async (after: Learned) => {
+        const graduated = await maybeAutoGraduate(before, after);
+        // When the post-scan Autonomous modal will fire, record the reached milestone so declining doesn't immediately re-offer on the next turn.
+        const reached =
+          !graduated && directorState(config, after) !== "autonomous" && qualifiesForPostScanAutonomous(chosen.length, record.items.length)
+            ? nextMilestone(after.reviewed, after.goal, state.offeredMilestones)
+            : null;
+        const offeredMilestones = reached !== null ? [...new Set([...state.offeredMilestones, reached])].sort((a, b) => a - b).slice(0, 10) : null;
+        if (offeredMilestones !== null) await setState({ offeredMilestones });
+        if (graduated || offeredMilestones !== null) {
+          void pushToCloud({
+            ...(graduated ? { config: cloudConfig(), configUpdatedAt } : {}),
+            ...(offeredMilestones !== null ? { state: { offeredMilestones } } : {}),
+          });
+        }
+        await saveScans({
+          ...scans,
+          [id]: {
+            ...record,
+            savedAt: Date.now(),
+            keptIds: chosen.map((item) => item.id),
+            savedMeter: { reviewed: after.reviewed, goal: after.goal },
+          },
+        });
+        return view();
+      };
       // Try syncing saved scan state directly through the website when signed in; fall back to local seed.
       const owner = config.learning ? await account() : null;
       if (owner !== null) {
@@ -1856,34 +1901,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           .director({ action: "save_scan", id, keptIds: chosen.map((item) => item.id) })
           .then((ans) => keep(ans, owner))
           .catch(() => null);
-        if (synced !== null) {
-          if (await maybeAutoGraduate(before, synced)) void pushToCloud({ config: cloudConfig(), configUpdatedAt });
-          await saveScans({
-            ...scans,
-            [id]: {
-              ...record,
-              savedAt: Date.now(),
-              keptIds: chosen.map((item) => item.id),
-              savedMeter: { reviewed: synced.reviewed, goal: synced.goal },
-            },
-          });
-          return view();
-        }
+        if (synced !== null) return finishSave(synced);
       }
       const updated = await teachSeed(
         chosen.map((item) => ({ scope: item.scope, target: item.target, words: item.lesson, meaning: item.observation })),
       );
-      if (await maybeAutoGraduate(before, updated)) void pushToCloud({ config: cloudConfig(), configUpdatedAt });
-      await saveScans({
-        ...scans,
-        [id]: {
-          ...record,
-          savedAt: Date.now(),
-          keptIds: chosen.map((item) => item.id),
-          savedMeter: { reviewed: updated.reviewed, goal: updated.goal },
-        },
-      });
-      return view();
+      return finishSave(updated);
     });
   const proposeScan = (args: string[], fromDirector: boolean) =>
     inTurn(async () => {

@@ -823,6 +823,7 @@ describe("slow query index plans", () => {
       "item/started",
       "item/backgroundTask/progress",
       thread.id,
+      "backgroundTask",
       "item/backgroundTask/completed",
     ];
     assertEmittedQueryPlanUsesIndex({

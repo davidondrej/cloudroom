@@ -17,6 +17,7 @@ import type {
   AcceptedDaemonEvent,
   AppendDaemonEventInput,
   AppendDaemonEventsResult,
+  LiveStreamEventInput,
 } from "@cloudroom/db";
 import {
   hostDaemonEventBatchRequestSchema,
@@ -80,6 +81,8 @@ import {
 import { getAuthenticatedDaemon } from "./auth.js";
 import { validateExtensionPayloads } from "./extension-payloads.js";
 import { validatePresentationIcons } from "./presentation-icons.js";
+import { isThreeLayerStorageEnabled } from "../services/threads/chat-storage.js";
+import { materializeBufferedLiveDeltasInTransaction } from "../services/threads/thread-events.js";
 
 interface ToStoredEventArgs {
   envelope: HostDaemonEventEnvelope;
@@ -1165,6 +1168,10 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
       const durableIndices: number[] = [];
       const liveDeltaAccepted: HostDaemonEventBatchResponse["acceptedEvents"] = [];
       const liveNotifiedTypesByThread = new Map<string, Set<ThreadEventType>>();
+      const pendingLivePushes: LiveStreamEventInput[] = [];
+      const completedItemIdsByThread = new Map<string, Set<string>>();
+      const interruptedThreads = new Set<string>();
+      const endedTurnsByThread = new Map<string, Set<string>>();
       if (liveBuffer) {
         // Items completed in this exact batch should not leave stale deltas in RAM.
         const completedInBatch = new Set<string>();
@@ -1175,6 +1182,27 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
             input.itemId !== null
           ) {
             completedInBatch.add(`${input.threadId}\0${input.itemId}`);
+            let set = completedItemIdsByThread.get(input.threadId);
+            if (!set) {
+              set = new Set();
+              completedItemIdsByThread.set(input.threadId, set);
+            }
+            set.add(input.itemId);
+          } else if (input.type === "system/thread/interrupted") {
+            interruptedThreads.add(input.threadId);
+          } else if (input.type === "turn/completed") {
+            const turnId =
+              input.scope.kind === "turn" ? input.scope.turnId : null;
+            if (turnId === null) {
+              interruptedThreads.add(input.threadId);
+            } else {
+              let turns = endedTurnsByThread.get(input.threadId);
+              if (!turns) {
+                turns = new Set();
+                endedTurnsByThread.set(input.threadId, turns);
+              }
+              turns.add(turnId);
+            }
           }
         }
         const liveSeqCache = new Map<string, number>();
@@ -1187,8 +1215,21 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
           }
           const completedKey =
             input.itemId !== null ? `${input.threadId}\0${input.itemId}` : null;
-          if (completedKey === null || !completedInBatch.has(completedKey)) {
-            liveBuffer.push({
+          const isCompletedInBatch =
+            completedKey !== null && completedInBatch.has(completedKey);
+          const turnId = input.scope.kind === "turn" ? input.scope.turnId : null;
+          const endsUncompletedInBatch =
+            !isCompletedInBatch &&
+            (interruptedThreads.has(input.threadId) ||
+              (turnId !== null &&
+                (endedTurnsByThread.get(input.threadId)?.has(turnId) ?? false)));
+          if (endsUncompletedInBatch) {
+            // Keep deltas durable when the turn/thread stops in this batch without item/completed.
+            durableIndices.push(i);
+            continue;
+          }
+          if (!isCompletedInBatch) {
+            pendingLivePushes.push({
               data: input.data,
               itemId: input.itemId,
               itemKind: input.itemKind,
@@ -1196,15 +1237,9 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
               providerThreadId: input.providerThreadId,
               scopeKind: input.scope.kind,
               threadId: input.threadId,
-              turnId: input.scope.kind === "turn" ? input.scope.turnId : null,
+              turnId,
               type: input.type,
             });
-            let types = liveNotifiedTypesByThread.get(input.threadId);
-            if (!types) {
-              types = new Set();
-              liveNotifiedTypesByThread.set(input.threadId, types);
-            }
-            types.add(input.type);
           }
           let seq = liveSeqCache.get(input.threadId);
           if (seq === undefined) {
@@ -1236,14 +1271,34 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
                 skippedTurnUnstartedInputIndexes: [],
               }
             : deps.db.transaction(
-                (tx) =>
-                  appendDaemonEventsInTransaction(
+                (tx) => {
+                  if (liveBuffer) {
+                    for (const threadId of interruptedThreads) {
+                      materializeBufferedLiveDeltasInTransaction(tx, liveBuffer, {
+                        skipItemIds: completedItemIdsByThread.get(threadId),
+                        threadId,
+                      });
+                    }
+                    for (const [threadId, turnIds] of endedTurnsByThread) {
+                      if (interruptedThreads.has(threadId)) continue;
+                      const skipItemIds = completedItemIdsByThread.get(threadId);
+                      for (const turnId of turnIds) {
+                        materializeBufferedLiveDeltasInTransaction(tx, liveBuffer, {
+                          skipItemIds,
+                          threadId,
+                          turnId,
+                        });
+                      }
+                    }
+                  }
+                  return appendDaemonEventsInTransaction(
                     tx,
                     eventInputs,
                     (input) =>
                       input.type === "item/backgroundTask/completed" &&
                       isLostBackgroundTask(session.hostId, input),
-                  ),
+                  );
+                },
                 { behavior: "immediate" },
               );
       } catch (error) {
@@ -1261,6 +1316,15 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
         throw error;
       }
       if (liveBuffer) {
+        for (const push of pendingLivePushes) {
+          liveBuffer.push(push);
+          let types = liveNotifiedTypesByThread.get(push.threadId);
+          if (!types) {
+            types = new Set();
+            liveNotifiedTypesByThread.set(push.threadId, types);
+          }
+          types.add(push.type);
+        }
         for (const index of appendResult.insertedInputIndexes) {
           const input = eventInputs[index];
           if (!input) continue;
@@ -1279,29 +1343,33 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
           }
         }
       }
-      if (deps.historyStore && appendResult.acceptedEvents.length > 0) {
-        const minSeqByThread = new Map<string, number>();
+      if (
+        isThreeLayerStorageEnabled() &&
+        deps.historyStore &&
+        appendResult.acceptedEvents.length > 0
+      ) {
+        const touchedMigratedThreads = new Set<string>();
         const compactThreads = new Set<string>();
         for (let idx = 0; idx < appendResult.acceptedEvents.length; idx += 1) {
           const accepted = appendResult.acceptedEvents[idx]!;
           if (!deps.historyStore.hasHistory(accepted.threadId)) continue;
-          const prev = minSeqByThread.get(accepted.threadId);
-          if (prev === undefined || accepted.sequence < prev) {
-            minSeqByThread.set(accepted.threadId, accepted.sequence);
-          }
+          touchedMigratedThreads.add(accepted.threadId);
           const inputIndex = appendResult.insertedInputIndexes[idx];
           const input = inputIndex !== undefined ? eventInputs[inputIndex] : undefined;
           if (input?.type === "turn/completed") {
             compactThreads.add(accepted.threadId);
           }
         }
-        for (const [threadId, minSeq] of minSeqByThread) {
+        for (const threadId of touchedMigratedThreads) {
+          const journalMaxSeq = deps.historyStore.getMaxSequence(threadId);
           const committedRows = listStoredEventRows(deps.db, {
-            afterSequence: minSeq - 1,
+            afterSequence: journalMaxSeq,
             order: "asc",
             threadId,
           });
-          deps.historyStore.appendSync(threadId, committedRows);
+          if (committedRows.length > 0) {
+            deps.historyStore.appendSync(threadId, committedRows);
+          }
           if (compactThreads.has(threadId)) {
             deps.historyStore.scheduleCompact(threadId);
           }

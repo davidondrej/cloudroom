@@ -66,7 +66,9 @@ function combinePendingInteractionLists(
 
 export function useChildThreadPendingAttention(
   children: readonly ChildThreadPendingAttentionSource[],
+  options?: { enabled?: boolean },
 ): readonly ChildThreadPendingAttention[] {
+  const enabled = options?.enabled ?? true;
   const pendingChildIds = useMemo(
     () =>
       children
@@ -83,7 +85,7 @@ export function useChildThreadPendingAttention(
           threadId,
           signal,
         }),
-      enabled: true,
+      enabled,
       refetchOnMount: true,
       ...REALTIME_OWNED_NO_FOCUS_QUERY_POLICY,
     })),

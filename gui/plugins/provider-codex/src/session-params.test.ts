@@ -997,7 +997,56 @@ describe("private data deny profile", () => {
       "/data/plugins/accounts/antigravity-mac-cloud": "deny",
       "/data/plugins/provider-cloudroom-agent/bridge-data/pi-home": "deny",
       "/data/plugins/provider-uncensored/bridge-data/pi-home": "deny",
+      "/data/history": "deny",
+      "/data/cache": "deny",
+      "/data/search": "deny",
     });
+  });
+
+  it("leaves a missing path out on Linux only where bwrap would make an empty file for it (#3947)", () => {
+    // Outside every folder the sandbox can write: kept, so a secret made
+    // mid-session is hidden from the next command.
+    expect(
+      buildPrivateDataDenyConfig(envVars, "linux")[
+        "permissions.cloudroom.filesystem"
+      ],
+    ).toHaveProperty(["/data/cloudroom.json"], "deny");
+    // Inside the session's folder: nothing there exists, so nothing is listed.
+    const inProject = buildCodexConfig({
+      threadId: "bb-thread-1",
+      cwd: "/",
+      additionalWorkspaceWriteRoots: [],
+      gitWritableRoots: [],
+      options: { ...WORKSPACE_ASK_OPTIONS, envVars },
+    });
+    expect(usesPrivateDataDenyProfile(inProject)).toBe(
+      process.platform === "darwin",
+    );
+    // Inside the temp folder, as here: only what exists.
+    const dataDir = mkdtempSync(path.join(tmpdir(), "codex-private-data-"));
+    try {
+      writeFileSync(path.join(dataDir, "auth.json"), "{}");
+      const real = realpathSync(dataDir);
+      const linux = buildPrivateDataDenyConfig(
+        { ROOM_DATA_DIR: dataDir },
+        "linux",
+      );
+      expect(linux["permissions.cloudroom.filesystem"]).toMatchObject({
+        [path.join(real, "auth.json")]: "deny",
+        [path.join(real, "history")]: "deny",
+      });
+      expect(linux["permissions.cloudroom.filesystem"]).not.toHaveProperty([
+        path.join(real, "cloudroom.json"),
+      ]);
+      // macOS makes no file for a missing path.
+      expect(
+        buildPrivateDataDenyConfig({ ROOM_DATA_DIR: dataDir }, "darwin")[
+          "permissions.cloudroom.filesystem"
+        ],
+      ).toHaveProperty([path.join(real, "cloudroom.json")], "deny");
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("adds nothing in Full access, so Codex never runs bwrap to start it (#3622)", () => {

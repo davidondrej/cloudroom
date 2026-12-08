@@ -1009,6 +1009,13 @@
       "when": 1796733475890,
       "tag": "0143_drop_trigram_external_fts",
       "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "6",
+      "when": 1796756633894,
+      "tag": "0144_tag_cloud_loop_runs",
+      "breakpoints": true
     }
   ]
 }
