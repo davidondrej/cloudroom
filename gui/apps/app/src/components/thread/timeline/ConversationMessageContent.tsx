@@ -168,6 +168,7 @@ interface ConversationMessageContentAssistantProps
   forkDisabled?: boolean;
   onSelectProse?: (selection: MessageProseSelection | null) => void;
   showActions: boolean;
+  isFinalMessage?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
   workspaceRootPath?: string;
@@ -223,6 +224,7 @@ interface AssistantConversationMessageProps extends AssistantMessageRowIdentity 
   onOpenPluginPanel?: MarkdownMessageDirectives["openThreadPanel"];
   projectId?: string;
   showActions: boolean;
+  isFinalMessage?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
   text: string;
@@ -708,6 +710,7 @@ function AssistantConversationMessage({
   pluginActions,
   projectId,
   showActions,
+  isFinalMessage,
   mobileActionDisplay,
   streaming,
   text,
@@ -805,6 +808,7 @@ function AssistantConversationMessage({
         PROSE_COLUMN_INSET_CLASS,
       )}
       data-message-column=""
+      data-assistant-final-message={isFinalMessage ? "" : undefined}
     >
       {contextReport ? (
         <ClaudeContextReportCard report={contextReport} />
@@ -940,6 +944,7 @@ export function ConversationMessageContent(
       onOpenPluginPanel={onOpenPluginPanel}
       projectId={projectId}
       showActions={props.showActions}
+      isFinalMessage={props.isFinalMessage}
       mobileActionDisplay={props.mobileActionDisplay}
       streaming={props.streaming}
       text={text}

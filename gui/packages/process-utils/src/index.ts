@@ -387,6 +387,25 @@ export async function gitShell(
 export const msysPathToWindows = (path: string): string =>
   path.replace(/^\/([a-z])\//i, "$1:/");
 
+/**
+ * The binary for Cloudroom's own Node-mode children (ELECTRON_RUN_AS_NODE).
+ * On macOS a child of the app's main binary that sets `process.title` (Pi,
+ * npm) checks in with LaunchServices as a Dock app that never answers
+ * (#3765). Electron's Helper runs Node the same way and is LSUIElement.
+ */
+export function nodeModeExecPath(
+  execPath: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const app =
+    platform === "darwin"
+      ? /^(.+\.app)\/Contents\/MacOS\/([^/]+)$/u.exec(execPath)
+      : null;
+  if (app === null) return execPath;
+  const helper = `${app[1]}/Contents/Frameworks/${app[2]} Helper.app/Contents/MacOS/${app[2]} Helper`;
+  return existsSync(helper) ? helper : execPath;
+}
+
 /** The command that opens a folder in this OS's file manager. */
 export function folderOpenerCommand(
   platform: NodeJS.Platform = process.platform,

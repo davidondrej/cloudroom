@@ -288,6 +288,7 @@ interface TimelineRowViewProps {
   activeComputerUseChapterId: string | null;
   activeLatestBundleId: string | null;
   compactActivityIntents: boolean;
+  isFinalAssistantMessage?: boolean;
   row: ThreadTimelineViewRow;
   scopeActive: boolean;
   showAssistantMessageActions: boolean;
@@ -390,6 +391,7 @@ type TimelineRowsListItem =
     };
 
 interface ConversationRowProps {
+  isFinalAssistantMessage?: boolean;
   row: TimelineConversationViewRow;
   showAssistantMessageActions: boolean;
 }
@@ -576,6 +578,7 @@ function areTimelineRowViewPropsEqual(
 ): boolean {
   return (
     previous.compactActivityIntents === next.compactActivityIntents &&
+    previous.isFinalAssistantMessage === next.isFinalAssistantMessage &&
     previous.scopeActive === next.scopeActive &&
     previous.showAssistantMessageActions === next.showAssistantMessageActions &&
     previous.spacing === next.spacing &&
@@ -956,6 +959,7 @@ function buildRowConsumerMessageActions(args: {
 }
 
 function ConversationRow({
+  isFinalAssistantMessage,
   row,
   showAssistantMessageActions,
 }: ConversationRowProps) {
@@ -974,6 +978,7 @@ function ConversationRow({
       : latestActionableAssistantMessageId;
   return (
     <ConversationRowContent
+      isFinalAssistantMessage={isFinalAssistantMessage}
       row={row}
       showAssistantMessageActions={showAssistantMessageActions}
       mobileActionDisplay={
@@ -1002,6 +1007,7 @@ function InlineMessageEditorHost({
 }
 
 const ConversationRowContent = memo(function ConversationRowContent({
+  isFinalAssistantMessage,
   row,
   showAssistantMessageActions,
   mobileActionDisplay,
@@ -1177,6 +1183,7 @@ const ConversationRowContent = memo(function ConversationRowContent({
       resolveUserAttachmentImageSrc={resolveUserAttachmentImageSrc}
       role="assistant"
       showActions={showAssistantMessageActions}
+      isFinalMessage={isFinalAssistantMessage}
       mobileActionDisplay={mobileActionDisplay}
       streaming={streaming}
       text={row.text}
@@ -1614,6 +1621,7 @@ function TimelineRowView({
   activeComputerUseChapterId,
   activeLatestBundleId,
   compactActivityIntents,
+  isFinalAssistantMessage,
   row,
   scopeActive,
   showAssistantMessageActions,
@@ -1748,6 +1756,7 @@ function TimelineRowView({
   if (row.kind === "conversation") {
     return (
       <ConversationRow
+        isFinalAssistantMessage={isFinalAssistantMessage}
         row={row}
         showAssistantMessageActions={showAssistantMessageActions}
       />
@@ -2054,6 +2063,52 @@ function isAssistantReplyRow(row: ThreadTimelineViewRow): boolean {
   return row.kind === "conversation" && row.role === "assistant";
 }
 
+function isAgentActivityRow(row: ThreadTimelineViewRow): boolean {
+  if (
+    row.kind === "work" ||
+    row.kind === "turn" ||
+    row.kind === "bundle-summary" ||
+    row.kind === "step-summary"
+  ) {
+    return true;
+  }
+  return (
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind === "reasoning"
+  );
+}
+
+/** Top-level assistant messages that end a response block (not followed by more tools, reasoning, or replies before the next prompt). */
+function collectFinalAssistantMessageIds(
+  rows: readonly ThreadTimelineViewRow[],
+): ReadonlySet<string> {
+  const finalIds = new Set<string>();
+  let candidateId: string | null = null;
+
+  for (const row of rows) {
+    if (row.kind === "conversation" && row.role === "user") {
+      if (candidateId !== null) {
+        finalIds.add(candidateId);
+        candidateId = null;
+      }
+      continue;
+    }
+    if (row.kind === "conversation" && row.role === "assistant") {
+      candidateId = row.id;
+      continue;
+    }
+    if (isAgentActivityRow(row)) {
+      candidateId = null;
+    }
+  }
+
+  if (candidateId !== null) {
+    finalIds.add(candidateId);
+  }
+  return finalIds;
+}
+
 function buildTimelineRowsListItems({
   rows,
   scopeActive,
@@ -2265,6 +2320,13 @@ function TimelineRowsList({
     () => findActiveComputerUseChapterId(rows),
     [rows],
   );
+  const finalAssistantMessageIds = useMemo(
+    () =>
+      spacing === "top-level"
+        ? collectFinalAssistantMessageIds(rows)
+        : EMPTY_ROW_ID_SET,
+    [rows, spacing],
+  );
   const items = useMemo(
     () =>
       buildTimelineRowsListItems({ rows, scopeActive, unreadDividerPlacement }),
@@ -2401,6 +2463,9 @@ function TimelineRowsList({
                   <MemoizedTimelineRowView
                     activeComputerUseChapterId={activeComputerUseChapterId}
                     activeLatestBundleId={activeLatestBundleId}
+                    isFinalAssistantMessage={finalAssistantMessageIds.has(
+                      item.row.id,
+                    )}
                     row={item.row}
                     scopeActive={scopeActive}
                     showAssistantMessageActions={showAssistantMessageActions}

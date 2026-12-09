@@ -65,7 +65,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
@@ -317,8 +317,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const state = await popupState(deps, context.req.query("fresh") === "1");
     return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
   });
-  // "I understand" on the first-strike banner (docs/scopes/uncensored.md).
+  // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
+  app.post("/api/v1/cloudroom/local-handoff", async (context) => context.json({ ok: await confirmLocalHandoff(deps).catch(() => false) }));
   app.post("/api/v1/cloudroom/popups", async (context) => {
     const input = z.object({ popup: z.enum(POPUPS), event: z.enum(["shown", "closed"]), detail: z.enum(POPUP_DETAILS).optional() }).strict().parse(await context.req.json());
     return context.json({ ok: await recordPopup(deps, input.popup, input.event, input.detail) });

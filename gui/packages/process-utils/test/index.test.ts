@@ -8,7 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import {
@@ -16,6 +16,7 @@ import {
   findCliExecutable,
   installSafeProcessDiagnostics,
   isPathWithinDirectory,
+  nodeModeExecPath,
   officialCodexPath,
   readProcessLimitCounters,
   resolveContainedPath,
@@ -366,6 +367,30 @@ describe("process utils", () => {
       PATH: "/bin",
     });
     expect(env).toEqual(originalEnv);
+  });
+
+  it("runs Node-mode children on the macOS app's Helper, which gets no Dock icon (#3765)", () => {
+    const root = mkdtempSync(join(tmpdir(), "node-mode-exec-"));
+    try {
+      const app = join(root, "Cloudroom.app", "Contents");
+      const main = join(app, "MacOS", "Cloudroom");
+      const helper = join(
+        app,
+        "Frameworks",
+        "Cloudroom Helper.app",
+        "Contents",
+        "MacOS",
+        "Cloudroom Helper",
+      );
+      expect(nodeModeExecPath(main, "darwin")).toBe(main);
+      mkdirSync(dirname(helper), { recursive: true });
+      writeFileSync(helper, "");
+      expect(nodeModeExecPath(main, "darwin")).toBe(helper);
+      expect(nodeModeExecPath(helper, "darwin")).toBe(helper);
+      expect(nodeModeExecPath(main, "linux")).toBe(main);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("prefers OpenAI's official Codex over a codex on PATH", () => {

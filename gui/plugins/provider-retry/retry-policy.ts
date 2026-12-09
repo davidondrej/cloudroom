@@ -8,6 +8,7 @@ export const OVERLOAD_RETRY_BASE_MS = 5_000;
 export const MAX_RETRY_ATTEMPTS = 5;
 
 const RESTART_RETRY_DELAY_MS = 5_000;
+const LOCAL_SERVER_RESTART_DELAY_MS = 2_000;
 
 export type RetryDeclineReason =
   | "machine-restarted"
@@ -21,7 +22,8 @@ export type RetryDeclineReason =
 export type RetryReason =
   | "Rate limited"
   | "Provider overloaded"
-  | "App restarted";
+  | "App restarted"
+  | "Local model server restarted";
 
 export type RetryDecision =
   | { kind: "decline"; reason: RetryDeclineReason }
@@ -85,6 +87,15 @@ export function decideRetry({
   }
   if (failure.interruptionReason === "host-daemon-restarted") {
     return retry(now + RESTART_RETRY_DELAY_MS, "App restarted");
+  }
+  if (
+    failure.errorInfo?.providerCode === "llamacpp_disconnected" &&
+    failure.attemptNumber === 1
+  ) {
+    return retry(
+      now + LOCAL_SERVER_RESTART_DELAY_MS,
+      "Local model server restarted",
+    );
   }
   if (failure.errorInfo?.category === "overloaded") {
     const backoff =

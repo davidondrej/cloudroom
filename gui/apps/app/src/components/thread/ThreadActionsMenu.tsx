@@ -80,7 +80,7 @@ interface ThreadActionsMenuItemsProps extends ThreadActionsMenuBaseProps {
 }
 
 export function canTeleportLocalThread(thread: Thread): boolean {
-  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "uncensored", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
 }
 
 /** Each cloud thread works on its own branch; the user decides how the work comes back (docs/scopes/sandboxes.md). */

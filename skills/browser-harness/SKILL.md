@@ -24,7 +24,7 @@ Native `<select>` dropdowns: choose with `select_option(selector or backendNodeI
 - **Local threads:** the user's own browser, with their logins. Cloudroom uses their default browser when it is Chromium-based (Chrome, Brave, Edge, Arc, Dia, Comet). Safari and Firefox can't be driven; say so if the user asks.
   - Work in your own tabs. Never close or reuse the user's tabs.
   - `browser-harness` not found? A shell profile can reset PATH: run `"$ROOM_DATA_DIR/bin/browser-harness"` instead. If that file is missing too, tell the user.
-  - The first `browser-harness` command installs browser-harness 0.1.15, uv, and Python 3.12 into Cloudroom's data folder.
+  - The first `browser-harness` command installs browser-harness 0.1.16, uv, and Python 3.12 into Cloudroom's data folder.
   - It downloads them from GitHub and PyPI.
   - If the user said not to install anything, ask before that command.
   - On Windows, `browser-harness skill`, `--help`, and `--version` install nothing.

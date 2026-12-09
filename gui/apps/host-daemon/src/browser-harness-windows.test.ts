@@ -100,7 +100,7 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     for (const [args, text, status] of [
       [["skill"], "name: browser-harness", 0],
       [["--help"], "Browser Harness", 0],
-      [["--version"], "0.1.15", 0],
+      [["--version"], "0.1.16", 0],
       [["skill", "--help"], "usage: browser-harness skill", 2],
     ] as const) {
       const run = spawnSync(

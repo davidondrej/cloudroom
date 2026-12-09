@@ -6,7 +6,10 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { omitNpmScriptPolicyEnv } from "@cloudroom/process-utils";
+import {
+  nodeModeExecPath,
+  omitNpmScriptPolicyEnv,
+} from "@cloudroom/process-utils";
 import toolchainLock from "../toolchain/package-lock.json" with { type: "json" };
 import toolchainPkg from "../toolchain/package.json" with { type: "json" };
 import { resolvePluginNpmCli } from "./npm-cli.js";
@@ -164,7 +167,7 @@ export async function resolvePluginBuildToolchain(
     ]);
 
     await execFileAsync(
-      process.execPath,
+      nodeModeExecPath(),
       [
         resolvePluginNpmCli(),
         "ci",

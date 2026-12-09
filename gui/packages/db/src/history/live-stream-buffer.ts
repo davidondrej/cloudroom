@@ -201,6 +201,10 @@ export class LiveStreamBuffer {
     return state !== undefined && state.entries.size > 0;
   }
 
+  listThreadIds(): string[] {
+    return [...this.threads.keys()];
+  }
+
   getVersion(threadId: string): number {
     return this.threads.get(threadId)?.version ?? 0;
   }

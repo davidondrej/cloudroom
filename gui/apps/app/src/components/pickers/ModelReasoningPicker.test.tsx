@@ -5,15 +5,19 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import type { AvailableModel, ReasoningLevel } from "@cloudroom/domain";
 import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsResponse,
+  SystemProviderState,
   SystemProvidersQuery,
+  TerminalSession,
 } from "@cloudroom/server-contract";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
@@ -45,8 +49,9 @@ const commandHandlers = vi.hoisted(
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
-    system: { executionOptions: vi.fn() },
+    system: { executionOptions: vi.fn(), providerStates: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
+    terminals: { create: vi.fn(), close: vi.fn(async () => undefined) },
   },
 }));
 
@@ -456,6 +461,16 @@ describe("ModelReasoningPicker", () => {
         signInHint: "Run `pi`, type /login, and pick a provider.",
       },
     ];
+    const piState = (
+      state: Pick<SystemProviderState, "status" | "loginCommand">,
+    ) => ({
+      providers: [{ providerId: "pi", ...state } as SystemProviderState],
+    });
+    beforeEach(() => {
+      vi.mocked(sdk.system.providerStates).mockResolvedValue(
+        piState({ status: "unauthenticated", loginCommand: "pi" }),
+      );
+    });
     const openEmptyPiPicker = () => {
       renderPicker({
         pickerProviderOptions: piOptions,
@@ -470,14 +485,161 @@ describe("ModelReasoningPicker", () => {
       );
     };
 
-    it("runs the provider's login on the machine that checks its models", () => {
+    it("runs the provider's login on the machine that checks its models", async () => {
       openEmptyPiPicker();
 
       expect(screen.getByText("Download a local model")).not.toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
 
       expect(providerLogin.hostId).toBe("host_pi");
-      expect(providerLogin.start).toHaveBeenCalledWith("pi", "Pi");
+      // Only Pi is checked, not every harness on that machine.
+      expect(sdk.system.providerStates).toHaveBeenCalledWith({
+        hostId: "host_pi",
+        providerId: "pi",
+        signal: expect.any(AbortSignal),
+      });
+      await waitFor(() =>
+        expect(providerLogin.start).toHaveBeenCalledWith("pi", "Pi", "host_pi"),
+      );
+    });
+
+    it("runs that machine's own login command, like the bundled Pi", async () => {
+      const bundled =
+        "/usr/bin/env ELECTRON_RUN_AS_NODE=1 /Applications/Cloudroom.app/Contents/MacOS/Cloudroom /bundle/cli.js";
+      vi.mocked(sdk.system.providerStates).mockResolvedValue(
+        piState({ status: "unauthenticated", loginCommand: bundled }),
+      );
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+
+      await waitFor(() =>
+        expect(providerLogin.start).toHaveBeenCalledWith(
+          bundled,
+          "Pi",
+          "host_pi",
+        ),
+      );
+    });
+
+    it("skips the login when Pi isn't installed, and falls back to `pi` when the lookup fails", async () => {
+      vi.mocked(sdk.system.providerStates).mockResolvedValueOnce(
+        piState({ status: "not_installed", loginCommand: null }),
+      );
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      await act(async () => {});
+      expect(providerLogin.start).not.toHaveBeenCalled();
+
+      vi.mocked(sdk.system.providerStates).mockRejectedValueOnce(
+        new Error("offline"),
+      );
+      cleanup();
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      await waitFor(() =>
+        expect(providerLogin.start).toHaveBeenCalledWith("pi", "Pi", "host_pi"),
+      );
+    });
+
+    it("starts no login after the picker unmounts during the lookup", async () => {
+      const lookup = Promise.withResolvers<{
+        providers: SystemProviderState[];
+      }>();
+      vi.mocked(sdk.system.providerStates).mockReturnValue(lookup.promise);
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      const { signal } = vi.mocked(sdk.system.providerStates).mock
+        .calls[0]![0]!;
+
+      cleanup();
+      expect(signal?.aborted).toBe(true);
+      await act(async () =>
+        lookup.resolve(
+          piState({ status: "unauthenticated", loginCommand: "pi" }),
+        ),
+      );
+
+      expect(providerLogin.start).not.toHaveBeenCalled();
+    });
+
+    it("starts only the latest lookup's login when Sign in is clicked again", async () => {
+      vi.mocked(sdk.providers.restartModelDiscovery).mockResolvedValue(
+        executionOptions({ models: [] }),
+      );
+      const first = Promise.withResolvers<{
+        providers: SystemProviderState[];
+      }>();
+      const second = Promise.withResolvers<{
+        providers: SystemProviderState[];
+      }>();
+      vi.mocked(sdk.system.providerStates)
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise);
+      openEmptyPiPicker();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      await act(async () =>
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: "Provider and model",
+            hidden: true,
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
+      const [[firstQuery], [secondQuery]] = vi.mocked(sdk.system.providerStates)
+        .mock.calls;
+      expect(firstQuery?.signal?.aborted).toBe(true);
+      expect(secondQuery?.signal?.aborted).toBe(false);
+
+      await act(async () =>
+        second.resolve(
+          piState({ status: "unauthenticated", loginCommand: "latest" }),
+        ),
+      );
+      await act(async () =>
+        first.resolve(
+          piState({ status: "unauthenticated", loginCommand: "stale" }),
+        ),
+      );
+
+      expect(providerLogin.start).toHaveBeenCalledExactlyOnceWith(
+        "latest",
+        "Pi",
+        "host_pi",
+      );
+    });
+
+    it("closes a login terminal that opens after a newer login or unmount", async () => {
+      const { useProviderLogin } = await vi.importActual<
+        typeof import("@/components/settings/ProviderLoginButton")
+      >("@/components/settings/ProviderLoginButton");
+      const opens = [0, 1, 2].map(() =>
+        Promise.withResolvers<TerminalSession>(),
+      );
+      for (const open of opens) {
+        vi.mocked(sdk.terminals.create).mockReturnValueOnce(open.promise);
+      }
+      const terminal = (id: string) => ({ id }) as TerminalSession;
+      const closed = () =>
+        vi
+          .mocked(sdk.terminals.close)
+          .mock.calls.map(([input]) => input.terminalId);
+      const { wrapper } = createQueryClientTestHarness();
+      const { result, unmount } = renderHook(
+        () => useProviderLogin("host_pi", vi.fn()),
+        { wrapper },
+      );
+
+      act(() => result.current.start("pi", "Pi"));
+      act(() => result.current.start("pi", "Pi"));
+      await act(async () => opens[0]!.resolve(terminal("term_old")));
+      await act(async () => opens[1]!.resolve(terminal("term_new")));
+      expect(closed()).toEqual(["term_old"]);
+
+      act(() => result.current.start("pi", "Pi"));
+      unmount();
+      await act(async () => opens[2]!.resolve(terminal("term_late")));
+      expect(closed()).toEqual(["term_old", "term_new", "term_late"]);
     });
 
     it("reloads models on that machine when the login ends", async () => {

@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 196
+
+Idle Local threads reply again (2026-12-09)
+
+### Changes
+
+- Local threads left idle since v194 open and reply normally again.
+- Local models through Pi are more reliable, and Pi sign-in works even when pi is not on your PATH.
+- Pi and npm no longer leave stray "exec" icons in the macOS Dock.
+- Uncensored sorts models by popularity and size, and shows each model's parameter count.
+- Security fixes.
+
 ## 195
 
 No more hourly app reloads (2026-12-08)

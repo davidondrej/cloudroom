@@ -11,7 +11,7 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 - No model turn when nothing in focus has changed.
 - Discovery: under the last message of the thread you have open, a quiet “Director can handle this · Delegate” line shows when one of your lessons clearly covers what the agent asks. Paid plans, a small Cloud Credit charge per check, one switch turns it off ([scope](../../../docs/scopes/director-discovery.md)).
 - A learning mode. For its first 30 turns the Director asks before it acts, and it remembers each correction you give it. At 10 and 20 learnings (or whenever you ask in chat) it offers a one-click card to start acting on its own early while keeping your lessons. Lessons are saved with your Cloudroom account, so they follow you to every computer.
-- Settings for the interval, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, its focus (pinned threads only, chosen projects, loop threads), and its icon and color.
+- Settings for the interval, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, its focus (pinned threads only, chosen projects), and its icon and color.
 - The same settings from the terminal: `room-cli director`, `room-cli director set <setting> <value>`.
 
 ## How it works

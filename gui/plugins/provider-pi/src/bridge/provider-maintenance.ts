@@ -326,6 +326,42 @@ export async function getPiProviderInstallationRun(
   };
 }
 
+// Cloudroom.exe as Node leaves stdin on `nul`, so Pi would start in print
+// mode and exit 0 at once. Read the console instead, then run Pi's cli.js.
+// No `"`, `%`, or `|`: cmd.exe and PowerShell's `--%` pass it as-is.
+const WINDOWS_CONSOLE_STDIN = String.raw`const tty=require('tty');if(!tty.isatty(0))try{const s=new tty.ReadStream(require('fs').openSync('\\\\.\\CONIN$','r+'));Object.defineProperty(process,'stdin',{configurable:true,get(){return s}})}catch{}import(require('url').pathToFileURL(process.argv[1]).href)`;
+
+/**
+ * What the Log in terminal runs. With no `pi` on PATH Cloudroom runs its
+ * bundled CLI, so run that one, as Node, the way the bridge does.
+ */
+function piLoginCommand(): string {
+  const launch = resolvePiLaunch(process.env);
+  if (!launch.bundled) return "pi";
+  const env = Object.entries(launch.envOverrides ?? {});
+  if (process.platform === "win32") {
+    // Windows terminals run PowerShell, which doesn't wait for a GUI-subsystem
+    // exe like Cloudroom.exe; cmd.exe does (#757). `--%` passes cmd's quotes as-is.
+    const argv = [
+      launch.command,
+      ...(env.length > 0 ? ["-e", WINDOWS_CONSOLE_STDIN] : []),
+      ...launch.args,
+    ];
+    return [
+      ...env.map(
+        ([name, value]) => `$env:${name}='${value.replaceAll("'", "''")}';`,
+      ),
+      `cmd.exe /d /s /c --% "${argv.map((part) => `"${part}"`).join(" ")}"`,
+    ].join(" ");
+  }
+  // `env` sets the variable and runs a quoted path in any shell (Nushell, fish, csh).
+  return [
+    "/usr/bin/env",
+    ...env.map(([name, value]) => `${name}=${formatCommand(value, [])}`),
+    formatCommand(launch.command, launch.args),
+  ].join(" ");
+}
+
 export function piHealthResult(
   status:
     | "ready"
@@ -349,7 +385,7 @@ export function piHealthResult(
       minimumSupportedVersion: PI_MINIMUM_SUPPORTED_VERSION,
       canInstall: true,
       canUpdate: status !== "not_installed",
-      loginCommand: "pi",
+      loginCommand: status === "not_installed" ? null : piLoginCommand(),
     },
   };
 }

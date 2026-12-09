@@ -21,6 +21,7 @@ export interface PiCatalogModel {
   provider: string;
   reasoning: boolean;
   supportedThinkingLevels: readonly string[];
+  parameterCount?: string;
 }
 
 interface BuildPiAvailableModelsArgs {
@@ -65,6 +66,7 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
     defaultReasoningEffort,
     isDefault: false,
     ...(isLocalProviderId(model.provider) ? { localOnly: true } : {}),
+    ...(model.parameterCount ? { parameterCount: model.parameterCount } : {}),
   };
 }
 
@@ -144,6 +146,11 @@ export function toCanonicalPiModelId(
 }
 
 function getPiReasoningEfforts(model: PiCatalogModel): ModelReasoningEffort[] {
+  // Local GGUF/Ollama models have inconsistent Jinja templates for reasoning_effort;
+  // omit effort overrides so Cloudroom never sends an unsupported default like "medium".
+  if (isLocalProviderId(model.provider)) {
+    return [NONE_REASONING_EFFORT];
+  }
   const supportedLevels = new Set(model.supportedThinkingLevels);
   const efforts: ModelReasoningEffort[] = [];
   if (supportedLevels.has("off")) efforts.push(NONE_REASONING_EFFORT);

@@ -1,6 +1,7 @@
-import { eq, sql } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import {
   bumpThreadEventRewriteGeneration,
+  events,
   getEnvironment,
   getThread,
   listStoredEventRows,
@@ -64,9 +65,10 @@ function toMetaEvent(row: StoredEventRow): ThreadEventWithMeta {
 }
 
 /**
- * Restores a migrated Local thread's `.jsonl.gz` journal rows back into SQLite `events`,
- * clears `history_migrated_at`, and deletes the journal files so SQLite is once again the
- * single lossless source of truth for structural operations (fork, message edit).
+ * Restores a verified migrated Local thread's `.jsonl.gz` journal rows back into SQLite
+ * `events`, verifies every journal sequence landed in SQLite before committing, clears
+ * `history_migrated_at`, and deletes the journal files only after the transaction commits.
+ * Refuses to delete damaged or unverified journals.
  */
 export function rehydrateThreadJournalToSqlite(
   db: DbConnection,
@@ -74,11 +76,11 @@ export function rehydrateThreadJournalToSqlite(
   historyStore?: ThreadHistoryStore,
 ): boolean {
   if (!historyStore?.hasHistory(threadId)) return false;
-  const rows = historyStore.readAll(threadId);
-  if (rows.length === 0) return false;
+  const verified = historyStore.verifyIntegritySync(threadId);
+  if (!verified.ok || verified.rows.length === 0) return false;
   const environmentId = getThread(db, threadId)?.environmentId ?? null;
   db.transaction((tx) => {
-    for (const row of rows) {
+    for (const row of verified.rows) {
       tx.run(sql`INSERT OR IGNORE INTO events
         (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
         VALUES (
@@ -97,6 +99,21 @@ export function rehydrateThreadJournalToSqlite(
           ${row.createdAt}
         )`);
     }
+    const storedSeqs = new Set(
+      tx
+        .select({ sequence: events.sequence })
+        .from(events)
+        .where(eq(events.threadId, threadId))
+        .all()
+        .map((r) => r.sequence),
+    );
+    for (const seq of verified.sequences) {
+      if (!storedSeqs.has(seq)) {
+        throw new Error(
+          `Journal rehydration verification failed for ${threadId}: sequence ${seq} missing in SQLite`,
+        );
+      }
+    }
     tx.update(threads)
       .set({ historyMigratedAt: null })
       .where(eq(threads.id, threadId))
@@ -105,6 +122,104 @@ export function rehydrateThreadJournalToSqlite(
   historyStore.deleteThread(threadId);
   bumpThreadEventRewriteGeneration(threadId);
   return true;
+}
+
+/** Moved threads a restore could not put back (journal missing or damaged): tried once per app run. */
+const unrestorableThreadIds = new Set<string>();
+
+/**
+ * Puts one Local thread v194 moved into `history/` back into SQLite, open threads first, newest first.
+ * Runs while three-layer storage is gated off, so SQLite again holds each thread's saved model, effort and
+ * permission mode. Returns the restored thread's ID.
+ */
+export function restoreNextMovedThread(
+  db: DbConnection,
+  historyStore: ThreadHistoryStore,
+): string | null {
+  const next = db
+    .select({ id: threads.id })
+    .from(threads)
+    .where(
+      sql`${threads.historyMigratedAt} IS NOT NULL AND ${threads.deletedAt} IS NULL AND ${threads.status} IN ('idle', 'error')`,
+    )
+    .orderBy(sql`${threads.archivedAt} IS NOT NULL`, desc(threads.updatedAt))
+    .all()
+    .find((row) => !unrestorableThreadIds.has(row.id));
+  if (!next) return null;
+  if (rehydrateThreadJournalToSqlite(db, next.id, historyStore)) return next.id;
+  unrestorableThreadIds.add(next.id);
+  return null;
+}
+
+const READ_ONLY_JOURNAL_ROLLBACK = Symbol("read-only-journal-rollback");
+
+/**
+ * Runs a synchronous SQLite-based reader against a migrated Local thread's journal without
+ * mutating SQLite or deleting any journal file on disk (rolls back temporary inserts).
+ */
+export function withReadOnlyJournalEvents<T>(
+  db: DbConnection,
+  threadId: string,
+  historyStore: ThreadHistoryStore | undefined,
+  reader: (txDb: DbConnection) => T,
+): T {
+  if (!historyStore?.hasHistory(threadId)) {
+    return reader(db);
+  }
+  const verified = historyStore.verifyIntegritySync(threadId);
+  const rows = verified.ok ? verified.rows : verified.salvagedRows;
+  if (rows.length === 0) {
+    return reader(db);
+  }
+  const environmentId = getThread(db, threadId)?.environmentId ?? null;
+  let captured!: T;
+  let hasCaptured = false;
+  try {
+    db.transaction((tx) => {
+      for (const row of rows) {
+        tx.run(sql`INSERT OR IGNORE INTO events
+          (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
+          VALUES (
+            ${row.id},
+            ${row.threadId},
+            ${environmentId},
+            ${row.scopeKind},
+            ${row.turnId},
+            ${row.providerThreadId},
+            ${row.sequence},
+            ${row.type},
+            ${row.itemId},
+            ${row.itemKind},
+            ${row.parentToolCallId},
+            ${row.data},
+            ${row.createdAt}
+          )`);
+      }
+      captured = reader(tx as unknown as DbConnection);
+      hasCaptured = true;
+      throw READ_ONLY_JOURNAL_ROLLBACK;
+    });
+  } catch (error) {
+    if (error !== READ_ONLY_JOURNAL_ROLLBACK) throw error;
+  }
+  if (!hasCaptured) {
+    throw new Error(`Read-only journal projection failed for ${threadId}`);
+  }
+  return captured;
+}
+
+/** Finds the latest completed context-clear sequence across both journal and SQLite rows. */
+export function findLatestJournalContextClearSequence(
+  db: DbConnection,
+  threadId: string,
+  historyStore: ThreadHistoryStore,
+): number | null {
+  const { durableMaxSeq, rows } = loadMergedJournalEventRows(
+    db,
+    threadId,
+    historyStore,
+  );
+  return findLatestContextClearSeq(rows, durableMaxSeq);
 }
 
 function extractContextUsageHistoryAndCompactions(

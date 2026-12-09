@@ -263,7 +263,7 @@ function toRuntimeExecutionOptions(
 
 export async function buildExecutionOptions(
   deps: Pick<AppDeps, "db" | "hub" | "providerRegistry"> &
-    Partial<Pick<AppDeps, "lifecycleDedupers">>,
+    Partial<Pick<AppDeps, "historyStore" | "lifecycleDedupers">>,
   request: ExecutionOptionsRequest,
   args: BuildExecutionOptionsArgs,
 ): Promise<ResolvedThreadExecutionOptions> {

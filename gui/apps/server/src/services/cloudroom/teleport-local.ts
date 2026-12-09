@@ -51,10 +51,11 @@ import { scrub } from "./setup-telemetry.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
 import { binding, localTeleports, teleportProgress } from "./store.js";
 
-type Harness = "codex" | "pi" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity";
+type Harness = "codex" | "pi" | "uncensored" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity";
 const VM_SESSIONS: Record<Harness, string> = {
   codex: "$HOME/.codex/sessions",
   pi: "$HOME/.pi/agent/sessions",
+  uncensored: "$HOME/.pi/agent/sessions",
   "claude-code": "$HOME/.claude/projects",
   "acp-cursor": "$HOME/.cursor/chats",
   "acp-opencode": "$HOME/.local/share/opencode",
@@ -152,7 +153,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     throw new ApiError(409, "teleport_unavailable", hostId && hostId === readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ? `This thread is already on this ${computer}.` : "This thread is not in Cloud.");
   }
   if (!thread || thread.parentThreadId || thread.archivedAt || thread.deletedAt || !harness || !(harness in VM_SESSIONS))
-    throw new ApiError(409, "teleport_unavailable", "Teleport to Local needs a Codex, Pi, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.");
+    throw new ApiError(409, "teleport_unavailable", "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.");
   const nativeId = getLastProviderThreadId(deps, threadId);
   if (!saved?.sessionId || !nativeId || !/^[A-Za-z0-9_-]+$/.test(nativeId))
     throw new ApiError(409, "teleport_unavailable", "This cloud thread has no saved conversation yet.");
@@ -878,7 +879,7 @@ async function installNative(harness: Harness, nativeId: string, vmPath: string,
         header.payload.runtime_workspace_roots = mapped.length || !roots.length ? mapped : [cwd]; // [] would mean "no workspace"
       }
     }
-    if (harness === "pi" && header.type === "session") header.cwd = cwd;
+    if ((harness === "pi" || harness === "uncensored") && header.type === "session") header.cwd = cwd;
     data = Buffer.concat([Buffer.from(JSON.stringify(header)), bytes.subarray(end)]);
   }
   if (!nativeId) throw new Error("The cloud conversation file has an unexpected name.");
@@ -999,7 +1000,7 @@ async function installCursor(nativeId: string, archive: Buffer, cwd: string) {
 }
 
 async function nativeTarget(harness: Harness, nativeId: string, name: string, cwd: string): Promise<string> {
-  if (harness === "pi")
+  if (harness === "pi" || harness === "uncensored")
     return join(
       process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
         process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||

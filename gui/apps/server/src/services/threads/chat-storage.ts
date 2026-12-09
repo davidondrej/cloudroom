@@ -62,6 +62,12 @@ export function openCompatHistoryStorage(
   options: { onSearchError: (error: unknown) => void },
 ) {
   dropLegacySearchIndex(dataDir, options.onSearchError);
+  // Drop any experimental worker search DB while gated off so re-enabling the flag later backfills fresh from SQLite.
+  try {
+    removeSqliteDatabase(join(dataDir, SEARCH_INDEX_DIR_NAME, SEARCH_INDEX_FILE_NAME));
+  } catch (error) {
+    options.onSearchError(error);
+  }
   return {
     historyStore: new ThreadHistoryStore({
       rootDir: join(dataDir, THREAD_HISTORY_DIR_NAME),

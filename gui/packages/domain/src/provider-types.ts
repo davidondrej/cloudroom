@@ -35,6 +35,8 @@ export const availableModelSchema = z.object({
   serviceTiers: z.array(serviceTierSchema).optional(),
   /** True when this model runs on a local inference server (Ollama, LM Studio, llama.cpp, vLLM, MLX). */
   localOnly: z.boolean().optional(),
+  /** Optional total parameter count label shown right-aligned in faint neutral gray (e.g. `2.8T`, `552B`). */
+  parameterCount: z.string().min(1).optional(),
 });
 export type AvailableModel = z.infer<typeof availableModelSchema>;
 

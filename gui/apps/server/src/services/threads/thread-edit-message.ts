@@ -507,7 +507,12 @@ export async function editThreadMessage(
   }
   const initialThread = getThread(deps.db, args.thread.id);
   if (!initialThread) conflict("Thread not found");
-  rehydrateThreadJournalToSqlite(deps.db, initialThread.id, deps.historyStore);
+  if (
+    deps.historyStore?.hasHistory(initialThread.id) &&
+    !rehydrateThreadJournalToSqlite(deps.db, initialThread.id, deps.historyStore)
+  ) {
+    conflict("This thread's local history journal could not be verified. Nothing was modified or deleted.");
+  }
   // Rejects an unknown agent caller before any history is rewritten.
   resolveMessageSenderThreadId(deps, {
     senderThreadId: args.payload.senderThreadId,

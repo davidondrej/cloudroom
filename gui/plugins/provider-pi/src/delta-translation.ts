@@ -1020,6 +1020,8 @@ function extractCustomMessageText(
  */
 const PI_NETWORK_ERROR =
   /^fetch failed$|\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b/;
+const PI_LLAMACPP_DISCONNECTED =
+  /\bECONNREFUSED\b.*(?:127\.0\.0\.1|localhost|\[::1\]):9931\b/i;
 const PI_HTTP_STATUS_PREFIX = /^(?:HTTP\s+)?(\d{3})(?=[\s:]|$)/i;
 const PI_EMBEDDED_HTTP_STATUS = /\\?"code\\?"\s*:\s*(401|402|403|429|503|529)\b/;
 const PI_HTTP_STATUS_CATEGORY = {
@@ -1065,7 +1067,10 @@ function piErrorInfo(detail: string) {
     ? {
         errorInfo: {
           category,
-          providerCode: null,
+          providerCode:
+            category === "connection-failed" && PI_LLAMACPP_DISCONNECTED.test(trimmed)
+              ? "llamacpp_disconnected"
+              : null,
           httpStatusCode: statusCategory ? status : null,
         },
       }

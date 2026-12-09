@@ -70,14 +70,13 @@ it("focusThreads skips busy parents, prioritizes <48h threads, and backfills old
     visibility: "visible",
     archivedAt: null,
     pinnedAt: pinned ? now - 10_000 : null,
-    originPluginId: null,
     latestAttentionAt: now - ageHours * 3600_000,
     hasPendingInteraction: false,
     queuedWork: "none",
   });
   const { unseen } = focusThreads(
     [row("thr_busy", 1), row("thr_recent", 2), row("thr_old_unpin", 72), row("thr_old_pin", 96, true)],
-    { now, seen: {}, pinnedOnly: false, projectIds: null, watchLoops: false, busyParentIds: new Set(["thr_busy"]) },
+    { now, seen: {}, pinnedOnly: false, projectIds: null, busyParentIds: new Set(["thr_busy"]) },
   );
   // Busy parent excluded; recent (<48h) first, then older pinned before older unpinned.
   expect(unseen.map((r) => r.id)).toEqual(["thr_recent", "thr_old_pin", "thr_old_unpin"]);

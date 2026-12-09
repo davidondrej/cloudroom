@@ -1,5 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
+import { nodeModeExecPath } from "@cloudroom/process-utils";
 import {
   normalizeProviderThreadNameEvent,
   toProviderExternalThreadName,
@@ -414,7 +415,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     additionalWorkspaceWriteRoots,
     bridgeBundleDir: options.bridgeBundleDir,
     ...(bridgeNodeEnv !== undefined ? { bridgeNodeEnv } : {}),
-    bridgeNodeExecutablePath: process.execPath,
+    bridgeNodeExecutablePath: nodeModeExecPath(),
     captureThreadExitState: (threadId) => ({
       activeTurnId: turnState.getActiveTurnId(threadId),
       pendingTurnStart: pendingTurnStarts.has(threadId),

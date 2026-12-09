@@ -72,7 +72,6 @@ export const configSchema = z.object({
   pinnedOnly: z.boolean(),
   /** null watches every project. */
   projectIds: z.array(z.string().min(1)).max(500).nullable(),
-  watchLoops: z.boolean(),
   /** Learn from the user's corrections, and ask before acting until the Director is taught. Lessons are saved with the Cloudroom account. */
   learning: z.boolean(),
   /** Offer to handle the thread the user has open when a lesson clearly covers it. On with the plugin; it uses Cloud
@@ -105,7 +104,6 @@ export const DEFAULTS: Config = {
   fallbacks: [],
   pinnedOnly: false,
   projectIds: null,
-  watchLoops: false,
   learning: true,
   discovery: true,
   autonomous: false,
@@ -1241,7 +1239,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       ...options,
       pinnedOnly: config.pinnedOnly,
       projectIds: config.projectIds,
-      watchLoops: config.watchLoops,
       busyParentIds,
     });
     return { rows, busyParentIds, ...picked };
@@ -1430,7 +1427,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
               seen,
               pinnedOnly: config.pinnedOnly,
               projectIds: config.projectIds,
-              watchLoops: config.watchLoops,
               directorThreadId: live?.id ?? null,
               busyParentIds,
             }).unseen.find((row) => row.providerId && providerWideBlocked[row.providerId]);
@@ -1755,7 +1751,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       throw new Error("The Director is still working. Wait for its current turn to finish.");
     }
     const known = await learned();
-    const digest = await buildScanDigest(room, { projectIds: config.projectIds, watchLoops: config.watchLoops, excludeThreadId: live?.id ?? null });
+    const digest = await buildScanDigest(room, { projectIds: config.projectIds, excludeThreadId: live?.id ?? null });
     if (digest === null) return null;
     const pending = {
       scannedThreads: digest.scannedThreads,
@@ -2271,7 +2267,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     },
     pinned: (value) => ({ pinnedOnly: onOff(value) as boolean }),
     projects: (value) => ({ projectIds: value === "all" ? null : value.split(",") }),
-    loops: (value) => ({ watchLoops: onOff(value) as boolean }),
     learning: (value) => ({ learning: onOff(value) as boolean }),
     discovery: (value) => ({ discovery: onOff(value) as boolean }),
     autonomous: (value) => {
@@ -2304,7 +2299,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 Settings:
   mode off|learning|autonomous · minutes 1-1440 · provider <id> <model> · model <id> · effort <level> · tier default|fast|ultrafast
   fallbacks clear|<provider:model[:effort],...>
-  pinned on|off · projects all|<id,id> · loops on|off · learning on|off · discovery on|off · compact on|off|30-95 · guard auto|80|90|off · icon <name or emoji> · color <CSS color|default>
+  pinned on|off · projects all|<id,id> · learning on|off · discovery on|off · compact on|off|30-95 · guard auto|80|90|off · icon <name or emoji> · color <CSS color|default>
   role <text|default> · prompt <text|default>
 `;
   room.cli.register({
@@ -2339,7 +2334,7 @@ Settings:
           fallbacks.length === 0
             ? "none"
             : fallbacks.map((fb) => `${fb.providerId}:${fb.model}:${fb.reasoningLevel}`).join(", ");
-        const lines = Object.entries({ mode: currentMode, ...plain, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", fallbacks: fallbackSummary, ...(activeAgent ? { active: `${activeAgent.providerId}:${activeAgent.model}:${activeAgent.reasoningLevel}` } : {}), pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", loops: plain.watchLoops, compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "pinnedOnly" && name !== "projectIds" && name !== "watchLoops" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
+        const lines = Object.entries({ mode: currentMode, ...plain, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", fallbacks: fallbackSummary, ...(activeAgent ? { active: `${activeAgent.providerId}:${activeAgent.model}:${activeAgent.reasoningLevel}` } : {}), pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "pinnedOnly" && name !== "projectIds" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
         const actingAlone = isAutonomous(settings, known);
         const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
         return { exitCode: 0, stdout: `${text.join("\n")}\n` };

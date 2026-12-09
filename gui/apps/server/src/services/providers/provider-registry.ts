@@ -96,10 +96,10 @@ export interface ProviderRegistryService {
 }
 
 // The default harness order starts with these, when installed; every other harness follows in install order
-// (ADR 20261126-220000).
+// (ADR 20261208-232500, replacing 20261126-220000 for the 4th slot).
 const CLOUDROOM_AGENT_ID = "cloudroom-agent";
 const UNCENSORED_ID = "uncensored";
-const LEADING_PROVIDER_IDS = ["claude-code", "codex", "acp-antigravity", CLOUDROOM_AGENT_ID, UNCENSORED_ID, "pi", "acp-hermes-agent", "acp-cursor"];
+const LEADING_PROVIDER_IDS = ["claude-code", "codex", "acp-antigravity", UNCENSORED_ID, CLOUDROOM_AGENT_ID, "pi", "acp-hermes-agent", "acp-cursor"];
 function leadingIndex(id: string): number {
   const index = LEADING_PROVIDER_IDS.indexOf(id);
   return index === -1 ? LEADING_PROVIDER_IDS.length : index;
@@ -322,10 +322,17 @@ export function createProviderRegistryService(
         return usage.get(id) ?? 0;
       };
       const sorted = entries.sort((a, b) => rank(b) - rank(a));
-      // In the usage order Cloudroom Agent never drops below 4th: it is the way past a plan limit. A dragged order wins.
+      // In the usage order Uncensored never drops below 4th (ADR 20261208-232500), and Cloudroom Agent stays at least
+      // 5th (or 4th when Uncensored is hidden/uninstalled) as the way past a plan limit. A dragged order wins.
+      const uncensoredAt = sorted.findIndex(({ info }) => info.id === UNCENSORED_ID);
+      const uncensoredVisible = uncensoredAt !== -1 && !hiddenProviderIds.includes(UNCENSORED_ID);
+      if (customOrder.length === 0 && uncensoredVisible && uncensoredAt > 3) {
+        sorted.splice(3, 0, ...sorted.splice(uncensoredAt, 1));
+      }
       const agentAt = sorted.findIndex(({ info }) => info.id === CLOUDROOM_AGENT_ID);
-      if (customOrder.length === 0 && agentAt > 3 && !hiddenProviderIds.includes(CLOUDROOM_AGENT_ID)) {
-        sorted.splice(3, 0, ...sorted.splice(agentAt, 1));
+      const agentFloor = uncensoredVisible ? 4 : 3;
+      if (customOrder.length === 0 && agentAt > agentFloor && !hiddenProviderIds.includes(CLOUDROOM_AGENT_ID)) {
+        sorted.splice(agentFloor, 0, ...sorted.splice(agentAt, 1));
       }
       return sorted;
     },

@@ -184,7 +184,7 @@ it.skipIf(!supported).each(["browser-harness", "python"])(
   "reinstalls when .ready remains but bin/%s is gone",
   async (gone) => {
     const run = await firstRun(0);
-    const venv = join(run.home, "0.1.15");
+    const venv = join(run.home, "0.1.16");
     mkdirSync(join(venv, "bin"), { recursive: true });
     writeFileSync(join(venv, ".ready"), "");
     for (const name of ["browser-harness", "python"]) {
@@ -197,7 +197,7 @@ it.skipIf(!supported).each(["browser-harness", "python"])(
       env: run.env,
     });
 
-    expect(result.stderr).toContain("installing 0.1.15");
+    expect(result.stderr).toContain("installing 0.1.16");
     expect(result.stderr).toContain("uv checksum mismatch");
   },
 );
@@ -213,7 +213,7 @@ it.skipIf(!supported).each([
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.15");
+    const venv = join(root, "browser-harness", "0.1.16");
     mkdirSync(join(venv, "bin"), { recursive: true });
     writeFileSync(join(venv, ".ready"), "");
     writeFileSync(
@@ -249,7 +249,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(join(root, "data"));
-    const venv = join(root, "data", "browser-harness", "0.1.15");
+    const venv = join(root, "data", "browser-harness", "0.1.16");
     mkdirSync(join(venv, "bin"), { recursive: true });
     writeFileSync(join(venv, ".ready"), "");
     writeFileSync(
@@ -294,7 +294,7 @@ it.skipIf(!supported || process.platform !== "linux")(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(join(root, "data"));
-    const venv = join(root, "data", "browser-harness", "0.1.15");
+    const venv = join(root, "data", "browser-harness", "0.1.16");
     const pkg = join(
       venv,
       "lib",
@@ -311,7 +311,7 @@ it.skipIf(!supported || process.platform !== "linux")(
     );
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
     writeFileSync(join(venv, "bin", "python"), "#!/bin/sh\n", { mode: 0o755 });
-    // The last folder in 0.1.15's _LINUX_PROFILES, verbatim.
+    // The last folder in 0.1.16's _LINUX_PROFILES, verbatim.
     writeFileSync(
       join(pkg, "daemon.py"),
       '    ".var/app/com.microsoft.Edge/config/microsoft-edge",\n',
@@ -347,11 +347,11 @@ it.skipIf(!supported || process.platform !== "linux")(
   },
 );
 
-// 0.1.15 messages that sent agents the wrong way: mac-approve sees only English Google Chrome sheets on the
+// 0.1.16 messages that sent agents the wrong way: mac-approve sees only English Google Chrome sheets on the
 // current Space, yet said to run it again (#1295); Chrome rejects at once while it has no window, yet the
 // message named no fix, so every retry failed the same way (#1702); the Allow popup wait had no limit (#2521); a busy
 // built-in browser lease looked like a network fault (#1830).
-// Each source is 0.1.15's, verbatim.
+// Each source is 0.1.16's, verbatim.
 it.skipIf(!supported).each([
   [
     "mac-approve not-found asks the user to click Allow instead of retrying (#1295)",
@@ -397,7 +397,7 @@ it.skipIf(!supported).each([
   const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
   roots.push(root);
   const bin = await installBrowserHarnessShim(root);
-  const venv = join(root, "browser-harness", "0.1.15");
+  const venv = join(root, "browser-harness", "0.1.16");
   const pkg = join(venv, "lib", "python3.12", "site-packages");
   mkdirSync(join(venv, "bin"), { recursive: true });
   mkdirSync(join(pkg, "browser_harness"), { recursive: true });
@@ -430,7 +430,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.15");
+    const venv = join(root, "browser-harness", "0.1.16");
     const pkg = join(
       venv,
       "lib",
@@ -448,7 +448,7 @@ it.skipIf(!supported)(
     writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
     chmodSync(join(venv, "bin", "python"), 0o755);
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
-    // 0.1.15's _send() and cdp() with its constants inlined; ipc, NAME and OWNER stand in for its imports.
+    // 0.1.16's _send() and cdp() with its constants inlined; ipc, NAME and OWNER stand in for its imports.
     writeFileSync(
       join(pkg, "helpers.py"),
       [
@@ -539,7 +539,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.15");
+    const venv = join(root, "browser-harness", "0.1.16");
     const pkg = join(
       venv,
       "lib",
@@ -629,7 +629,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.15");
+    const venv = join(root, "browser-harness", "0.1.16");
     const pkg = join(
       venv,
       "lib",
@@ -647,7 +647,7 @@ it.skipIf(!supported)(
     writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
     chmodSync(join(venv, "bin", "python"), 0o755);
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
-    // 0.1.15's _enable_default_domains() and _switch(), verbatim.
+    // 0.1.16's _enable_default_domains() and _switch(), verbatim.
     writeFileSync(
       join(pkg, "daemon.py"),
       [
@@ -745,7 +745,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.15");
+    const venv = join(root, "browser-harness", "0.1.16");
     const pkg = join(
       venv,
       "lib",
@@ -763,12 +763,15 @@ it.skipIf(!supported)(
     writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
     chmodSync(join(venv, "bin", "python"), 0o755);
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
-    // 0.1.15's _ws_from_devtools_active_port() and get_ws_url() profile scan, verbatim.
+    // 0.1.16's _ws_from_devtools_active_port() and get_ws_url() profile scan, verbatim; cdp_path is cdp_urls.py's.
     writeFileSync(
       join(pkg, "daemon.py"),
       [
         "import json, os, time, urllib.error, urllib.request",
-        "from urllib.parse import urlparse",
+        "from urllib.parse import urlparse, urlsplit, urlunsplit",
+        "def cdp_path(url, path, scheme=None):",
+        "    u = urlsplit(url)",
+        '    return urlunsplit((scheme or u.scheme, u.netloc, u.path.rstrip("/") + path, u.query, ""))',
         "PROFILES = []",
         "NO_TOGGLE_GRACE = 0",
         "TOGGLE_BOOT_GRACE = 0",
@@ -780,9 +783,6 @@ it.skipIf(!supported)(
         '    want_port = str(p.port) if p.port else ""',
         "    if not want_port:",
         "        return None",
-        '    host = p.hostname or "127.0.0.1"',
-        '    if ":" in host:',
-        '        host = f"[{host}]"',
         "    for base in PROFILES:",
         "        try:",
         '            active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()',
@@ -791,7 +791,7 @@ it.skipIf(!supported)(
         '        port = active[0].strip() if active else ""',
         '        ws_path = active[1].strip() if len(active) > 1 else ""',
         "        if port == want_port and ws_path:",
-        '            return f"ws://{host}:{port}{ws_path}"',
+        '            return cdp_path(p._replace(path="", params="").geturl(), ws_path, scheme="ws")',
         "    return None",
         "def get_ws_url():",
         "    deadline = time.time() + 30",
@@ -807,7 +807,7 @@ it.skipIf(!supported)(
         "            if not port:",
         "                continue",
         "            try:",
-        '                return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1).read())["webSocketDebuggerUrl"]',
+        '                return json.loads(urllib.request.urlopen(cdp_path(f"http://127.0.0.1:{port}", "/json/version"), timeout=1).read())["webSocketDebuggerUrl"]',
         "            except urllib.error.HTTPError as e:",
         "                if e.code == 403:",
         '                    raise RuntimeError("permission-blocked")',
@@ -828,7 +828,7 @@ it.skipIf(!supported)(
         "        time.sleep(0.2)",
         "    for probe_port in (9222, 9223):",
         "        try:",
-        '            with urllib.request.urlopen(f"http://127.0.0.1:{probe_port}/json/version", timeout=1) as r:',
+        '            with urllib.request.urlopen(cdp_path(f"http://127.0.0.1:{probe_port}", "/json/version"), timeout=1) as r:',
         '                return json.loads(r.read())["webSocketDebuggerUrl"]',
         "        except urllib.error.HTTPError as e:",
         "            if e.code == 403:",
@@ -919,7 +919,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.15");
+    const venv = join(root, "browser-harness", "0.1.16");
     const pkg = join(
       venv,
       "lib",

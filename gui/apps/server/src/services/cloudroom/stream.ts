@@ -53,6 +53,9 @@ export class CloudStream {
         if (fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) {
           const cached = this.rt.host.cloudHistoryCache?.get<SessionRecord>(threadId, session);
           if (cached && cached.fromStart && cached.records.length > 0 && !this.rt.peek(threadId)?.stream) {
+            await this.earlierSessions(threadId, continuedFrom(cached.records));
+            const currentAfterEarlier = binding(this.rt.host.db, threadId);
+            if (!currentAfterEarlier || currentAfterEarlier.sessionId !== session || this.rt.peek(threadId)?.stream) return;
             const cachedTypes = projectShown(this.rt.host.db, threadId, cached.records).types;
             if (cachedTypes.length) this.rt.notify(threadId, [...new Set(cachedTypes)], false);
             fetchAfter = binding(this.rt.host.db, threadId)?.cursor ?? fetchAfter;
@@ -62,7 +65,11 @@ export class CloudStream {
         let pageAfter = fetchAfter;
         for (let page = await this.rt.sandboxes.records(threadId, session, pageAfter), first = true; ; first = false) {
           if (page.records.length > 0) {
-            this.rt.host.cloudHistoryCache?.put(threadId, session, page.records, { fetchedAfter: pageAfter });
+            try {
+              this.rt.host.cloudHistoryCache?.put(threadId, session, page.records, { fetchedAfter: pageAfter });
+            } catch {
+              // Cache write failures (e.g. disk full) must never block network history replay.
+            }
           }
           if (first && fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) await this.earlierSessions(threadId, continuedFrom(page.records));
           const current = binding(this.rt.host.db, threadId);

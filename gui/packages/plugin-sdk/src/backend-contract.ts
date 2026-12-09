@@ -1479,6 +1479,8 @@ export interface PluginProviderFallbackModel {
   defaultReasoningEffort: PluginProviderReasoningLevel | (string & {});
   /** Exactly one entry in the list is the default. */
   isDefault: boolean;
+  /** Optional total parameter count label shown in faint gray on the right (e.g. "2.8T", "552B"). */
+  parameterCount?: string;
 }
 
 /**

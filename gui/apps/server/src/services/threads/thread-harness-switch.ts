@@ -35,6 +35,7 @@ import { teleportBlocked } from "../cloudroom/store.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { storeAttachment } from "../projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
+import { findLatestJournalContextClearSequence } from "./history-timeline.js";
 import { withThreadContextClearGuard } from "./thread-context-mutation-guard.js";
 import {
   appendThreadEvent,
@@ -529,10 +530,11 @@ function historyRows(
   deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db" | "historyStore">,
   thread: Thread,
 ): ReturnType<typeof threadMessageRows> {
-  const after =
-    getLatestCompletedThreadContextClearSequence(deps.db, {
-      threadId: thread.id,
-    }) ?? undefined;
+  const after = deps.historyStore?.hasHistory(thread.id)
+    ? (findLatestJournalContextClearSequence(deps.db, thread.id, deps.historyStore) ?? undefined)
+    : (getLatestCompletedThreadContextClearSequence(deps.db, {
+        threadId: thread.id,
+      }) ?? undefined);
   return threadMessageRows(deps.db, thread.id, { after }, deps.historyStore);
 }
 

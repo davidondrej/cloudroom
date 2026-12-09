@@ -54,7 +54,16 @@ function readToken(dir: string): string {
 }
 
 type Model = { id: string } & Record<string, unknown>;
-type Grant = { token: string; baseUrl: string; models: Model[] };
+type Grant = { token: string; baseUrl: string; models: Model[]; parameterCounts?: Record<string, string> };
+
+function parseParameterCounts(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const counts: Record<string, string> = {};
+  for (const [id, count] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof count === "string" && count.trim().length > 0) counts[id] = count.trim();
+  }
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
 
 const COMPAT_BASE = {
   supportsStore: false,
@@ -66,7 +75,60 @@ const COMPAT_BASE = {
 
 const FIRST: Omit<Grant, "token"> = {
   baseUrl: "https://www.cloudroom.dev/api/uncensored/v1",
+  parameterCounts: {
+    "kimi-k3-1-pro-abliterated": "2.8T",
+    "amazon-ergo-abliterated": "1.1T",
+    "hy4-abliterated": "770B",
+    "glm-5-3-abliterated": "744B",
+    "deepseek-v4-1-flash-1017-uncensored": "552B",
+    "glm-5-3-flash-uncensored": "320B",
+    "qwen4-35b-a3b-abliterated": "35B",
+  },
   models: [
+    {
+      id: "kimi-k3-1-pro-abliterated",
+      name: "Kimi K3.1 Pro Abliterated",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 256_000,
+      maxTokens: 32_768,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
+    },
+    {
+      id: "amazon-ergo-abliterated",
+      name: "Amazon Ergo Abliterated",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 256_000,
+      maxTokens: 32_768,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
+    },
+    {
+      id: "hy4-abliterated",
+      name: "Tencent HY4 Abliterated",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 256_000,
+      maxTokens: 32_768,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
+    },
+    {
+      id: "glm-5-3-abliterated",
+      name: "GLM 5.3 Abliterated",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 256_000,
+      maxTokens: 32_768,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
+    },
     {
       id: "deepseek-v4-1-flash-1017-uncensored",
       name: "DeepSeek V4.1 Flash Abliterated",
@@ -100,28 +162,6 @@ const FIRST: Omit<Grant, "token"> = {
       thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
-    {
-      id: "glm-5-3-abliterated",
-      name: "GLM 5.3 Abliterated",
-      reasoning: true,
-      input: ["text"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
-      id: "hy4-abliterated",
-      name: "Tencent HY4 Abliterated",
-      reasoning: true,
-      input: ["text", "image"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
   ],
 };
 
@@ -131,13 +171,22 @@ function grantOf(line: string): Grant | null {
     const grant = (JSON.parse(line) as { params?: { options?: { providerOptions?: { uncensored?: Partial<Grant> } } } }).params?.options?.providerOptions?.uncensored;
     if (typeof grant?.token !== "string" || typeof grant.baseUrl !== "string" || !Array.isArray(grant.models) || !grant.models.length) return null;
     if (!grant.models.every((m) => typeof m?.id === "string")) return null;
-    return grant as Grant;
+    const parameterCounts = parseParameterCounts(grant.parameterCounts);
+    return {
+      token: grant.token,
+      baseUrl: grant.baseUrl,
+      models: grant.models,
+      ...(parameterCounts ? { parameterCounts } : {}),
+    };
   } catch {
     return null;
   }
 }
 
-function describe(dir: string, { baseUrl, models }: Omit<Grant, "token">): void {
+function describe(dir: string, { baseUrl, models, parameterCounts }: Omit<Grant, "token">): void {
+  if (parameterCounts) {
+    writePrivate(join(dir, "model-meta.json"), JSON.stringify({ parameterCounts }, null, 2));
+  }
   const payload = JSON.stringify({
     providers: {
       [PI_PROVIDER]: {
@@ -187,11 +236,16 @@ function refreshCatalog(dir: string): Promise<void> {
     try {
       const res = await fetch(`${baseUrl.replace(/\/$/, "")}/models`, { signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS) });
       if (!res.ok) return;
-      const body = (await res.json()) as { baseUrl?: unknown; models?: unknown };
+      const body = (await res.json()) as { baseUrl?: unknown; models?: unknown; parameterCounts?: unknown };
       if (!Array.isArray(body.models) || !body.models.length || !body.models.every((m) => typeof (m as Model)?.id === "string")) return;
       if (gen !== catalogGen) return;
       const nextBaseUrl = typeof body.baseUrl === "string" && /^https?:\/\//.test(body.baseUrl) ? body.baseUrl : baseUrl;
-      describe(dir, { baseUrl: nextBaseUrl, models: body.models as Model[] });
+      const parameterCounts = parseParameterCounts(body.parameterCounts);
+      describe(dir, {
+        baseUrl: nextBaseUrl,
+        models: body.models as Model[],
+        ...(parameterCounts ? { parameterCounts } : {}),
+      });
       catalogFetchedAt = Date.now();
     } catch {
       // Keep existing models.json when offline or unreachable.

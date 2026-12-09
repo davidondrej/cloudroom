@@ -90,10 +90,21 @@ export function migrateNextLocalThreadHistory(
     const threadId = drainCandidate.threadId;
     let verified = historyStore.verifyIntegritySync(threadId);
     if (!verified.ok) {
-      // Journal is missing or damaged on disk — rebuild it from SQLite rather than deleting backup rows.
+      // Journal is missing or damaged on disk — merge any intact segments with remaining SQLite rows
+      // instead of overwriting readable compressed segments with only leftover SQLite rows.
       const sqliteRows = readAllSqliteThreadEvents(db, threadId);
-      if (sqliteRows.length > 0) {
-        const rebuilt = historyStore.writeSnapshotSync(threadId, sqliteRows, {
+      const mergedBySeq = new Map<number, StoredEventRow>();
+      for (const row of verified.salvagedRows) {
+        mergedBySeq.set(row.sequence, row);
+      }
+      for (const row of sqliteRows) {
+        mergedBySeq.set(row.sequence, row);
+      }
+      const mergedRows = [...mergedBySeq.values()].sort(
+        (a, b) => a.sequence - b.sequence,
+      );
+      if (mergedRows.length > 0) {
+        const rebuilt = historyStore.writeSnapshotSync(threadId, mergedRows, {
           migratedAt: now,
         });
         return {
@@ -109,6 +120,20 @@ export function migrateNextLocalThreadHistory(
         exportedRows: 0,
         threadId: null,
       };
+    }
+
+    // Compact any un-fsynced tail.jsonl into an fsynced .jsonl.gz segment before deleting SQLite rows.
+    if (historyStore.hasTail(threadId)) {
+      historyStore.compactSync(threadId);
+      verified = historyStore.verifyIntegritySync(threadId);
+      if (!verified.ok) {
+        return {
+          action: "idle",
+          deletedEvents: 0,
+          exportedRows: 0,
+          threadId: null,
+        };
+      }
     }
 
     // Rescue any durable SQLite row whose sequence is missing from the journal (not just > maxSeq).
@@ -130,18 +155,14 @@ export function migrateNextLocalThreadHistory(
         completedItems.add(row.itemId);
       }
     }
-    const missingDurable = sqliteRows.filter((row) => {
-      if (verified.sequences.has(row.sequence)) return false;
-      if (isLiveStreamEventType(row.type)) return false;
-      if (
-        row.type === "item/started" &&
-        row.itemId !== null &&
-        completedItems.has(row.itemId)
-      ) {
-        return false;
-      }
-      return true;
-    });
+    const isSupersededNoise = (row: StoredEventRow): boolean =>
+      row.itemId !== null &&
+      completedItems.has(row.itemId) &&
+      (isLiveStreamEventType(row.type) || row.type === "item/started");
+
+    const missingDurable = sqliteRows.filter(
+      (row) => !verified.sequences.has(row.sequence) && !isSupersededNoise(row),
+    );
     if (missingDurable.length > 0) {
       historyStore.appendSync(threadId, missingDurable);
       historyStore.compactSync(threadId);
@@ -156,7 +177,20 @@ export function migrateNextLocalThreadHistory(
       }
     }
 
-    // Only delete rows confirmed in the journal (or intentionally dropped stream/superseded noise).
+    // Exclude rows holding unexpired 7-day retained outputs before filling the batch so they never stall draining.
+    const protectedEventIds = new Set(
+      db
+        .all<{ eventId: string }>(sql`
+          SELECT r.event_id AS eventId
+          FROM ${retainedEventOutputs} AS r
+          INNER JOIN ${events} AS e ON e.id = r.event_id
+          WHERE e.thread_id = ${threadId}
+            AND r.expires_at > ${now}
+        `)
+        .map((r) => r.eventId),
+    );
+
+    // Only delete rows confirmed in the journal (or intentionally superseded by item/completed).
     const deletableIds: string[] = [];
     const latestSeqId = sqliteRows.at(-1)?.id ?? null;
     let latestProviderId: string | null = null;
@@ -167,14 +201,15 @@ export function migrateNextLocalThreadHistory(
       }
     }
     for (const row of sqliteRows) {
-      if (row.id === latestSeqId || row.id === latestProviderId) continue;
+      if (
+        row.id === latestSeqId ||
+        row.id === latestProviderId ||
+        protectedEventIds.has(row.id)
+      ) {
+        continue;
+      }
       const inJournal = verified.sequences.has(row.sequence);
-      const isDroppableNoise =
-        isLiveStreamEventType(row.type) ||
-        (row.type === "item/started" &&
-          row.itemId !== null &&
-          completedItems.has(row.itemId));
-      if (!inJournal && !isDroppableNoise) continue;
+      if (!inJournal && !isSupersededNoise(row)) continue;
       deletableIds.push(row.id);
       if (deletableIds.length >= rowDeleteBatchSize) break;
     }

@@ -1712,6 +1712,62 @@ const ENGINE_DISPLAY_NAMES: Record<DownloadableLocalEngineId, string> = {
 };
 
 const engineStartInFlight = new Map<DownloadableLocalEngineId, Promise<boolean>>();
+const ensuredOllamaContextModels = new Set<string>();
+
+function ollamaModelIdFromSpec(model: string | null | undefined): string | null {
+  const match = model?.trim().match(/^(?:custom:)?ollama[:/](.+)$/iu);
+  const id = match?.[1]?.trim();
+  return id ? id : null;
+}
+
+function ramSafeOllamaContextWindow(): number {
+  const ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3));
+  const ramCap = ramGb <= 12 ? 16384 : MANAGED_LLAMACPP_CTX;
+  return Math.min(defaultOllamaContextWindow(), ramCap);
+}
+
+/**
+ * Best-effort check before sending to any Ollama model: if it lacks an explicit `num_ctx`
+ * (or is below our RAM-capped minimum) and its trained context allows more, bakes a safe
+ * `num_ctx` once per process so Ollama.app's 4096-token default doesn't reject our prompt.
+ */
+async function ensureOllamaModelContextBestEffort(
+  modelId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (ensuredOllamaContextModels.has(modelId)) return;
+  const origin = ollamaOrigin();
+  const shown = await fetchJson<{ parameters?: string; model_info?: Record<string, unknown> }>(
+    `${origin}/api/show`,
+    { method: "POST", body: { model: modelId }, timeoutMs: 5_000, ...(signal ? { signal } : {}) },
+  );
+  if (!shown) return;
+  const params = shown.parameters ?? "";
+  const trained = ollamaTrainedCtx(shown.model_info);
+  const desired = ramSafeOllamaContextWindow();
+  const numCtx = Math.min(desired, trained ?? desired);
+  const existing = Number(/^num_ctx\s+(\d+)/mu.exec(params)?.[1]);
+  const minCtx = Math.min(16384, numCtx);
+  if (numCtx <= 4096 || (Number.isFinite(existing) && existing >= minCtx)) {
+    ensuredOllamaContextModels.add(modelId);
+    return;
+  }
+  const stop = [...params.matchAll(/^stop\s+"(.*)"$/gmu)].map((m) => unquoteGo(m[1] ?? ""));
+  const created = await fetchJson<{ status?: string }>(`${origin}/api/create`, {
+    method: "POST",
+    body: {
+      model: modelId,
+      from: modelId,
+      parameters: { num_ctx: numCtx, ...(stop.length > 0 ? { stop } : {}) },
+      stream: false,
+    },
+    timeoutMs: 30_000,
+    ...(signal ? { signal } : {}),
+  });
+  if (created?.status === "success") {
+    ensuredOllamaContextModels.add(modelId);
+  }
+}
 
 /** Maps a Pi or Hermes model id (`ollama/...`, `custom:ollama:...`, etc.) to its local engine, or null. */
 export function localEngineForModel(
@@ -1737,6 +1793,12 @@ export async function ensureLocalEngineForModel(
   const started = await startLocalEngine(engine, signal);
   if (!started) {
     throw new Error(`Could not start ${ENGINE_DISPLAY_NAMES[engine]}.`);
+  }
+  if (engine === "ollama") {
+    const ollamaModelId = ollamaModelIdFromSpec(model);
+    if (ollamaModelId) {
+      await ensureOllamaModelContextBestEffort(ollamaModelId, signal).catch(() => {});
+    }
   }
   return engine;
 }
@@ -1777,7 +1839,7 @@ async function startLocalEngineUncached(
     return waitForUrlOk("http://127.0.0.1:1234/v1/models", 8_000, signal);
   }
   if (await waitForUrlOk(`http://127.0.0.1:${LLAMACPP_PORT}/v1/models`, 500, signal)) return true;
-  if (await waitForUrlOk("http://127.0.0.1:8080/v1/models", 300, signal)) return true;
+  if (!hasManagedGgufFiles() && (await waitForUrlOk("http://127.0.0.1:8080/v1/models", 300, signal))) return true;
   return startManagedLlamaServer(signal);
 }
 

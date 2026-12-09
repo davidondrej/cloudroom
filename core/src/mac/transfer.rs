@@ -1,5 +1,6 @@
 //! `room-cli mac pull` and `push`. Up to 15 MiB still travels in one Mac job. Bigger copies, up to
 //! 2 GiB, go in 8 MiB pieces through the same jobs: staged in a Mac temp folder, then checked with SHA-256.
+//! Every pull is checked with SHA-256 too.
 //! Every piece of a copy runs the same command, with its number in stdin, so the Mac helper's Jev check
 //! (ADR 0224) reviews one command per copy, not one per piece.
 use super::{LIMIT, finished, hex, literal, quote, request};
@@ -107,29 +108,37 @@ async fn copy_in(
     // macOS tar packs a file at the size it had when tar started and still succeeds, so a file that grows or shrinks
     // meanwhile arrives cut short or padded: its size before and after must match (#1104). tar stores a link as itself,
     // so only a regular file is measured; anything else passes, since a login profile may set errexit.
+    // Read-only commands from any sandbox may change "$t" (the Mac helpers' READ_ONLY), so nothing read back from it is
+    // trusted: the SHA-256 comes from tar's own stream, and a failure is an `x` in it (never hex), not a file there,
+    // also when errexit and pipefail are set. The VM unpacks only bytes with that SHA-256; the size read back only says
+    // how many to take.
     let size = "$([ ! -f \"$n\" ] || [ -L \"$n\" ] || wc -c < \"$n\")";
     let pack = format!(
         "p={}; {RESOLVE} t={dir}; (umask 077 && mkdir \"$t\") || exit 1; cd -- \"$(dirname -- \"$p\")\" || {{ rm -rf \"$t\"; exit 1; }}; \
          b={size} || {{ rm -rf \"$t\"; exit 1; }}; \
-         {{ COPYFILE_DISABLE=1 tar --no-xattrs -czf - -- \"$n\" || touch \"$t/failed\"; }} \
-         | head -c {} > \"$t/a.tgz\"; s=$(wc -c < \"$t/a.tgz\" | tr -d ' '); \
+         h=$( {{ {{ COPYFILE_DISABLE=1 tar --no-xattrs -czf - -- \"$n\" || echo x >&3; }} \
+         | head -c {} | tee \"$t/a.tgz\" | {SHA}; }} 3>&1 ) || h=x; s=$(wc -c < \"$t/a.tgz\" | tr -d ' ') || h=x; \
          if [ \"$s\" -gt {MAX} ]; then rm -rf \"$t\"; echo 'The packed files are over the 2 GiB limit' >&2; exit 1; fi; \
-         [ \"{size}\" = \"$b\" ] || {{ touch \"$t/failed\"; \
+         [ \"{size}\" = \"$b\" ] || {{ h=x; \
          echo 'The file changed while it was packed, so nothing was copied; try again when it is complete' >&2; }}; \
-         if [ -e \"$t/failed\" ]; then rm -rf \"$t\"; exit 1; fi; printf '%s\\n' \"$n\" >&2; \
-         if [ \"$s\" -le {SMALL} ]; then printf '\\n%s\\n%s\\n' {mark} \"$s\"; cat \"$t/a.tgz\"; rm -rf \"$t\"; exit 0; fi; \
-         printf '\\n%s\\n%s %s\\n' {mark} \"$s\" \"$(cat \"$t/a.tgz\" | {SHA})\"; exit {STAGED}",
+         case $h in *[!0-9a-f]*|'') rm -rf \"$t\"; exit 1;; esac; printf '%s\\n' \"$n\" >&2; \
+         printf '\\n%s\\n%s %s\\n' {mark} \"$s\" \"$h\"; if [ \"$s\" -le {SMALL} ]; then cat \"$t/a.tgz\"; rm -rf \"$t\"; exit 0; fi; \
+         exit {STAGED}",
         quote(source),
         MAX + 1
     );
     let archive = Temp::file("pull")?;
     let name = match run(socket, pack, &[], false, Value::Null).await? {
         (Some(0), stdout, stderr) => {
-            let (size, data) = framed(&stdout, mark)?;
-            let Some(data) = size.parse().ok().and_then(|size| data.get(..size)) else {
+            let (head, data) = framed(&stdout, mark)?;
+            let Some((data, sha)) = head
+                .split_once(' ')
+                .and_then(|(size, sha)| Some((data.get(..size.parse().ok()?)?, sha)))
+            else {
                 return Err(invalid());
             };
             fs::write(&archive.0, data)?;
+            verify(&archive.0, sha).await?;
             stderr
         }
         (Some(STAGED), stdout, stderr) => {
@@ -483,8 +492,9 @@ fn framed<'a>(stdout: &'a [u8], mark: &str) -> io::Result<(&'a str, &'a [u8])> {
     Ok((line, &rest[end + 1..]))
 }
 
-/// A pull job's output (#1936): its mark line, then a size and the gzip archive, a staged archive's size and SHA-256,
-/// or an empty line and a binary piece. Text that only names a mark, like `ls /tmp`, is no pull.
+/// A pull job's output (#1936): its mark line, then the archive's size and SHA-256 (and the gzip archive unless it is
+/// staged), an older room-cli's size and gzip archive, or an empty line and a binary piece. Text that only names a mark,
+/// like `ls /tmp`, is no pull.
 pub(super) fn archive(stdout: &[u8]) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     // One UTF-8 pass answers every empty header's binary-piece check without rescanning its suffix.

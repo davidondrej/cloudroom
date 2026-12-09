@@ -180,7 +180,7 @@ describe("scan thread window", () => {
       },
     } as unknown as RoomPluginApi;
   };
-  const options = { projectIds: null, watchLoops: false, excludeThreadId: null };
+  const options = { projectIds: null, excludeThreadId: null };
   const loopRun = (i: number) => ({ id: `loop${i}`, text: `[Cloudroom automation "Fix my issues" due: a1]\n\nFix my issues` });
   const mine = (i: number) => ({ id: `mine${i}`, text: `Please fix the login bug number ${i}` });
 

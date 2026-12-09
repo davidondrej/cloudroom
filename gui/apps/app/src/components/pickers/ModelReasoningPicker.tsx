@@ -90,6 +90,8 @@ import {
 } from "./ModelUnavailable";
 import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
+import { appToast } from "@/components/ui/app-toast";
+import { sdk } from "@/lib/sdk";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
@@ -167,10 +169,14 @@ const COMPACT_SELECTED_ROW_CLASS_NAME = "bg-composer font-medium shadow-message"
 
 function splitModelLabelTag(label: string): ModelLabelParts {
   const match = label.match(/^(.*\S)\s*\(([^()]+)\)$/u);
-  if (!match) {
-    return { base: label, tag: null };
+  if (match) {
+    return { base: match[1], tag: match[2] };
   }
-  return { base: match[1], tag: match[2] };
+  const suffixMatch = label.match(/^(.*\S)\s+(Abliterated|Uncensored)$/u);
+  if (suffixMatch) {
+    return { base: suffixMatch[1], tag: suffixMatch[2] };
+  }
+  return { base: label, tag: null };
 }
 
 type ModelNavRow =
@@ -380,8 +386,9 @@ export function ModelReasoningPicker({
   // Signs in on the machine that checks models (in a Cloud thread, this Mac),
   // then reloads them. It lives here because the popover closes for its drawer.
   const loginProviderId = useRef<string | null>(null);
+  const loginHostId = useRoutedHostId(providerRouting, open);
   const providerLogin = useProviderLogin(
-    useRoutedHostId(providerRouting, open),
+    loginHostId,
     () => {
       if (loginProviderId.current === null) return;
       void restartProviderModels(
@@ -391,6 +398,40 @@ export function ModelReasoningPicker({
       ).catch(() => undefined);
     },
   );
+  // Each machine reports its own login command, as in Settings: Pi's runs the
+  // bundled Pi when `pi` isn't on PATH. The static one is only a fallback.
+  // Only the latest lookup may start a login, and none after unmount.
+  const signInLookup = useRef<AbortController | null>(null);
+  const startLogin = useRef(providerLogin.start);
+  useEffect(() => {
+    startLogin.current = providerLogin.start;
+  });
+  useEffect(() => () => signInLookup.current?.abort(), []);
+  const signIn = (providerId: string, fallback: string, label: string) => {
+    setOpen(false);
+    loginProviderId.current = providerId;
+    signInLookup.current?.abort();
+    signInLookup.current = null;
+    const hostId = loginHostId;
+    if (hostId === null) return providerLogin.start(fallback, label);
+    const lookup = new AbortController();
+    signInLookup.current = lookup;
+    void sdk.system
+      .providerStates({ hostId, providerId, signal: lookup.signal })
+      .then(
+        ({ providers }) => providers.find((p) => p.providerId === providerId),
+        () => undefined,
+      )
+      .then((state) => {
+        if (lookup.signal.aborted || signInLookup.current !== lookup) return;
+        signInLookup.current = null;
+        if (state?.status === "not_installed") {
+          appToast.error(`Install ${label} first, then sign in.`);
+        } else {
+          startLogin.current(state?.loginCommand ?? fallback, label, hostId);
+        }
+      });
+  };
   const prefetchRoutingEnvironmentId = providerRouting?.environmentId;
   const prefetchRoutingHostId = providerRouting?.hostId;
   const prefetchRoutingProjectId = providerRouting?.projectId;
@@ -1317,14 +1358,12 @@ export function ModelReasoningPicker({
                           ? { onBack: () => setShowLocalInstaller(false) }
                           : activeProvider?.signInCommand
                             ? {
-                                onSignIn: () => {
-                                  setOpen(false);
-                                  loginProviderId.current = activeProviderId;
-                                  providerLogin.start(
+                                onSignIn: () =>
+                                  signIn(
+                                    activeProviderId,
                                     activeProvider.signInCommand!,
                                     activeProviderLabel,
-                                  );
-                                },
+                                  ),
                               }
                             : {})}
                       />
@@ -1363,6 +1402,7 @@ export function ModelReasoningPicker({
                                   activeBrandPrefix,
                                 )}
                                 qualifier={option.routeProviderId}
+                                parameterCount={option.parameterCount}
                                 local={option.localOnly === true}
                                 selected={
                                   !isPreviewing && option.value === modelValue
@@ -1414,14 +1454,12 @@ export function ModelReasoningPicker({
                           ? {}
                           : {
                               signInCommand: activeProvider.signInCommand,
-                              onSignIn: () => {
-                                setOpen(false);
-                                loginProviderId.current = activeProviderId;
-                                providerLogin.start(
+                              onSignIn: () =>
+                                signIn(
+                                  activeProviderId,
                                   activeProvider.signInCommand!,
                                   activeProviderLabel,
-                                );
-                              },
+                                ),
                             })}
                         {...(activeProvider?.signInHint === undefined
                           ? {}
@@ -1573,6 +1611,7 @@ function ResetBrowseStateOnContentUnmount({
 function MenuRowButton({
   label,
   qualifier,
+  parameterCount,
   selected,
   disabled = false,
   onClick,
@@ -1583,6 +1622,7 @@ function MenuRowButton({
 }: {
   label: string;
   qualifier?: string;
+  parameterCount?: string;
   /** A model on this computer: marked green so it stands out. */
   local?: boolean;
   selected: boolean;
@@ -1595,6 +1635,16 @@ function MenuRowButton({
   const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   const { base, tag } = splitModelLabelTag(label);
+  const checkIcon = (
+    <Icon
+      name="Check"
+      className={cn(
+        COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+        isCompactViewport ? "text-muted-foreground" : "text-foreground",
+        selected ? "opacity-100" : "opacity-0",
+      )}
+    />
+  );
   return (
     <button
       type="button"
@@ -1616,8 +1666,8 @@ function MenuRowButton({
       {...hoverProps}
     >
       <span
-        className="truncate"
-        title={qualifier ? `${label} · ${qualifier}` : label}
+        className="min-w-0 truncate"
+        title={[label, qualifier, parameterCount].filter(Boolean).join(" · ")}
       >
         {local ? (
           <span
@@ -1635,14 +1685,16 @@ function MenuRowButton({
           <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}
       </span>
-      <Icon
-        name="Check"
-        className={cn(
-          COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
-          isCompactViewport ? "text-muted-foreground" : "text-foreground",
-          selected ? "opacity-100" : "opacity-0",
-        )}
-      />
+      {parameterCount ? (
+        <span className="flex shrink-0 items-center gap-2">
+          <span className="tabular-nums text-[11px] text-subtle-foreground/80">
+            {parameterCount}
+          </span>
+          {checkIcon}
+        </span>
+      ) : (
+        checkIcon
+      )}
     </button>
   );
 }

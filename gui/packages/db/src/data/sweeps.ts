@@ -914,6 +914,18 @@ export function evictArchivedCloudThreadEvents(
       AND t.deleted_at IS NULL
       AND ct.session_id IS NOT NULL
       AND ct.core_url = ('sandbox:' || ct.thread_id)
+      AND (t.origin_kind IS NULL OR t.origin_kind NOT IN ('fork', 'import'))
+      AND ct.start_request_id NOT LIKE 'teleport_%'
+      AND NOT EXISTS (
+        SELECT 1 FROM ${cloudroomCommands} AS cc
+        WHERE cc.thread_id = ct.thread_id
+          AND cc.command = 'teleport'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM ${events} AS e3
+        WHERE e3.thread_id = ct.thread_id
+          AND e3.environment_id IS NOT NULL
+      )
       AND EXISTS (
         SELECT 1 FROM ${events} AS e WHERE e.thread_id = ct.thread_id
       )

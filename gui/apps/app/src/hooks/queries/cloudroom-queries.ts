@@ -13,6 +13,7 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { appToast } from "@/components/ui/app-toast";
 import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-errors";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
+import { checkStrikeSoon } from "@/lib/popups";
 
 export const cloudroomStatusSchema = z.object({
   ready: z.boolean(),
@@ -332,7 +333,10 @@ export function useHostDesktopUpdate(enabled: boolean) {
 
 export type HostDesktopUpdate = NonNullable<ReturnType<typeof useHostDesktopUpdate>>;
 
+const checkedPauseErrors = new Set<string>();
+
 export function useCloudroomThread(threadId: string, enabled: boolean) {
+  const client = useQueryClient();
   return useQuery({ queryKey: ["cloudroom-thread", threadId], enabled, queryFn: async ({ signal }) => {
     const response = await fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}`, { signal });
     if (!response.ok) {
@@ -340,7 +344,16 @@ export function useCloudroomThread(threadId: string, enabled: boolean) {
       const body = await response.json().catch(() => null);
       throw new Error(typeof body?.message === "string" ? body.message : `Could not load the Cloud thread (HTTP ${response.status}).`);
     }
-    return threadStatusSchema.parse(await response.json());
+    const status = threadStatusSchema.parse(await response.json());
+    if (status?.error?.startsWith("Paused")) {
+      const key = `${threadId}:${status.error}`;
+      if (!checkedPauseErrors.has(key)) {
+        if (checkedPauseErrors.size >= 100) checkedPauseErrors.clear();
+        checkedPauseErrors.add(key);
+        checkStrikeSoon(client);
+      }
+    }
+    return status;
   }, refetchInterval: 1500 });
 }
 

@@ -30,6 +30,7 @@ import {
   DEFAULT_SERVICE_TIER,
   resolveThreadExecutionPermissionMode,
 } from "./thread-default-policy.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import { getLastExecutionOptions } from "./thread-events.js";
 import {
   getSupportedReasoningLevelsForProvider,
@@ -312,7 +313,7 @@ type ExistingThreadExecutionPlanDeps = Pick<
   AppDeps,
   "db" | "providerRegistry"
 > &
-  Partial<Pick<AppDeps, "lifecycleDedupers">>;
+  Partial<Pick<AppDeps, "historyStore" | "lifecycleDedupers">>;
 
 function findKnownProviderModel(
   deps: ExistingThreadExecutionPlanDeps,
@@ -359,6 +360,8 @@ export async function resolveExistingThreadExecutionPlan(
   deps: ExistingThreadExecutionPlanDeps,
   args: ResolveExistingThreadExecutionPlanArgs,
 ): Promise<ExistingThreadExecutionPlan> {
+  // A thread v194 moved into `history/` has no saved model in SQLite until it is put back.
+  rehydrateThreadJournalToSqlite(deps.db, args.threadId, deps.historyStore);
   const lastExecution = getLastExecutionOptions(deps, args.threadId);
   const thread = getThread(deps.db, args.threadId);
   if (!thread) {

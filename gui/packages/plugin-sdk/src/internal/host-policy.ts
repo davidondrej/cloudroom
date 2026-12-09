@@ -1125,6 +1125,15 @@ function validateProviderFallbackModels(
         );
       }
       if (record.isDefault) defaults += 1;
+      const rawParameterCount = record.parameterCount;
+      let parameterCount: string | undefined;
+      if (rawParameterCount !== undefined) {
+        parameterCount = requireNonBlankString({
+          providerId,
+          field: `${field}.parameterCount`,
+          value: rawParameterCount,
+        });
+      }
       return Object.freeze({
         id,
         displayName,
@@ -1132,6 +1141,7 @@ function validateProviderFallbackModels(
         supportedReasoningEfforts: Object.freeze(supportedReasoningEfforts),
         defaultReasoningEffort,
         isDefault: record.isDefault,
+        ...(parameterCount === undefined ? {} : { parameterCount }),
       });
     },
   );

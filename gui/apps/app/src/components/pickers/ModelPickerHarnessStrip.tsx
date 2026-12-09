@@ -62,7 +62,7 @@ export function ModelPickerHarnessStrip({
   const { measure, style } = useEdgeFade(viewportRef, "x");
 
   useLayoutEffect(() => {
-    revealHarness(activeButtonRef.current, "center");
+    revealHarness(activeButtonRef.current, "nearest");
   }, [activeButtonRef, activeId, options.length]);
 
   return (

@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "cloudroom"
-version = "0.1.152"
+version = "0.1.153"
 dependencies = [
  "axum",
  "flate2",

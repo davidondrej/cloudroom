@@ -279,7 +279,7 @@ export function formatScanDigest(collected: readonly ScanThreadInput[]): ScanDig
  */
 export async function buildScanDigest(
   room: RoomPluginApi,
-  options: { projectIds: readonly string[] | null; watchLoops: boolean; excludeThreadId: string | null },
+  options: { projectIds: readonly string[] | null; excludeThreadId: string | null },
 ): Promise<ScanDigest | null> {
   type Row = Awaited<ReturnType<RoomPluginApi["sdk"]["threads"]["list"]>>[number];
   const keep = (row: Row) =>
@@ -288,7 +288,7 @@ export async function buildScanDigest(
     row.parentThreadId === null &&
     row.deletedAt === null &&
     (options.projectIds === null || options.projectIds.includes(row.projectId)) &&
-    (options.watchLoops || row.originPluginId !== LOOPS);
+    row.originPluginId !== LOOPS;
   /** One newest-first list (open or archived, all projects or one), paged only when the merge reaches its end. Rows
    *  are merged before `keep` drops Loop runs, so an older list never pages ahead; LIST_CAP bounds one list. */
   const list = (archived: boolean, projectId: string | null) => {

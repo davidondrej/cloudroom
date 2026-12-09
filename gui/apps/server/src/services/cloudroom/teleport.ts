@@ -40,7 +40,10 @@ import {
   getLastExecutionOptions,
   getLastProviderThreadId,
 } from "../threads/thread-events.js";
-import { loadMergedJournalEventRows } from "../threads/history-timeline.js";
+import {
+  loadMergedJournalEventRows,
+  rehydrateThreadJournalToSqlite,
+} from "../threads/history-timeline.js";
 import { pendingImportFork } from "../threads/thread-fork-history.js";
 import { stopThreadForCurrentState } from "../threads/thread-lifecycle.js";
 import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../threads/background-task-reconciliation.js";
@@ -350,6 +353,23 @@ class Teleport {
         if (child.executionTarget !== "cloud") all.push(child);
         else if (blocksTeleport(this.deps, child)) throw openCloudChild(child);
       }
+    // Restore migrated Local history journals into SQLite so model lookup, size check, goals, and children see complete history.
+    for (const source of all) {
+      if (
+        this.deps.historyStore?.hasHistory(source.id) &&
+        !rehydrateThreadJournalToSqlite(
+          this.deps.db,
+          source.id,
+          this.deps.historyStore,
+        )
+      ) {
+        throw new ApiError(
+          409,
+          "teleport_unavailable",
+          `Local history journal for ${source.title ?? source.id} could not be verified. Nothing was transferred or deleted.`,
+        );
+      }
+    }
     // Archived children the agent ever worked in: any item besides the user's own messages, in one read.
     const archived = all.flatMap((source) =>
       source.archivedAt ? [source.id] : [],

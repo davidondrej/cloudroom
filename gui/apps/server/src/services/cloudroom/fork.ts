@@ -15,7 +15,7 @@ import type { CreateThreadEnvironmentArgs } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { checkTurnForkCutoff, messageForkPoint, nativeForkPoint, resolveThreadForkPoint } from "../threads/thread-fork-history.js";
-import { rehydrateThreadJournalToSqlite } from "../threads/history-timeline.js";
+import { rehydrateThreadJournalToSqlite, withReadOnlyJournalEvents } from "../threads/history-timeline.js";
 import { getLastExecutionOptions } from "../threads/thread-events.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
@@ -356,7 +356,49 @@ export function localCheckpoint(harness: string, native: Buffer, fork: Pick<Clou
  * are equivalent only when no more messages or tool work followed it in that turn. */
 export async function previewMessageFork(deps: Parameters<typeof cloudroom>[0], source: Thread, sequence: number) {
   const { db } = deps;
-  rehydrateThreadJournalToSqlite(db, source.id, deps.historyStore);
+  if (source.executionTarget === "local" && deps.historyStore?.hasHistory(source.id)) {
+    await deps.providerRegistry.whenRegistrationsSettled();
+    const supportsNative = deps.providerRegistry.supportsFork(source.providerId);
+    return withReadOnlyJournalEvents(db, source.id, deps.historyStore, (txDb) => {
+      const availableSync = (read: () => number | null): number | null => {
+        try {
+          return read();
+        } catch (error) {
+          if (error instanceof ApiError && error.body.code === "fork_source_session_unavailable") return null;
+          throw error;
+        }
+      };
+      const cutoffSync = (at: number) => {
+        const local = supportsNative
+          ? availableSync(() => {
+              const resolved = resolveThreadForkPoint(
+                { db: txDb, historyStore: undefined, providerRegistry: deps.providerRegistry },
+                { sourceThread: source, sourceSeqEnd: at },
+              );
+              return resolved?.history?.kind === "thread" ? resolved.history.endSequence : null;
+            })
+          : null;
+        if (local !== null) return { sequence: local };
+        const text = availableSync(() => textForkSequence(txDb, source, at));
+        return text === null ? null : { sequence: text };
+      };
+      const point = cutoffSync(sequence);
+      if (point?.sequence === sequence) return { exact: true, ...point };
+      const turn = findLastRootStoredTurnStarted(txDb, { threadId: source.id, atOrBeforeSequence: sequence });
+      if (!turn) return { exact: false, sequence: null };
+      if (point && point.sequence > sequence) {
+        const finalReply = txDb.select({ id: events.id }).from(events).where(and(
+          eq(events.threadId, source.id), eq(events.sequence, sequence), eq(events.turnId, turn.turnId),
+          eq(events.type, "item/completed"), eq(events.itemKind, "agentMessage"), isNull(events.parentToolCallId),
+        )).get();
+        if (finalReply) return { exact: true, ...point };
+      }
+      const previous = findLastCompletedRootStoredTurn(txDb, { threadId: source.id, atOrBeforeSequence: turn.sequence - 1 });
+      const at = previous?.completedSequence;
+      const fallback = at !== undefined && at < sequence ? cutoffSync(at) : null;
+      return { exact: false, ...(fallback && fallback.sequence === at ? fallback : { sequence: null }) };
+    });
+  }
   async function available(read: () => number | null | Promise<number | null>) {
     try {
       return await read();

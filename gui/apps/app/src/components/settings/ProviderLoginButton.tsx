@@ -49,15 +49,29 @@ export function useProviderLogin(hostId: string | null, onDone: () => void) {
   const [antigravity, setAntigravity] = useState(false);
   const primaryHostId = useSystemConfig().data?.primaryHostId ?? null;
   const terminalId = useRef<string | null>(null);
-  useEffect(() => () => closeTerminal(terminalId.current), []);
+  // Each start, close, and unmount ends the attempt before it: a terminal
+  // that opens after that is closed, never shown.
+  const attempt = useRef(0);
+  useEffect(
+    () => () => {
+      attempt.current += 1;
+      closeTerminal(terminalId.current);
+    },
+    [],
+  );
 
   const start = (command: string, name: string, onHost = hostId) => {
     if (onHost === null) {
       appToast.error(`Couldn't find the machine to log in to ${name}. Try again in a moment.`);
       return;
     }
+    const current = ++attempt.current;
+    closeTerminal(terminalId.current);
+    terminalId.current = null;
+    setSession(null);
     setDisplayName(name);
     if (ANTIGRAVITY_LOGIN.test(command) && onHost === primaryHostId && !WINDOWS) {
+      setStarting(false);
       setAntigravity(true);
       return;
     }
@@ -72,20 +86,24 @@ export function useProviderLogin(hostId: string | null, onDone: () => void) {
       })
       .then(
         (created) => {
+          if (attempt.current !== current) return closeTerminal(created.id);
           terminalId.current = created.id;
           setSession(created);
         },
         (error: unknown) =>
+        attempt.current === current &&
         appToast.error(
           error instanceof Error ? error.message : "Couldn't start the login.",
         ),
       )
-      .finally(() => setStarting(false));
+      .finally(() => attempt.current === current && setStarting(false));
   };
   const close = () => {
+    attempt.current += 1;
     closeTerminal(terminalId.current);
     terminalId.current = null;
     setSession(null);
+    setStarting(false);
     copyLoginsToCloud();
     onDone();
   };

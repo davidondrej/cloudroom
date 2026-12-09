@@ -1,5 +1,5 @@
 import type { AvailableModel } from "@cloudroom/plugin-sdk/provider-bridge";
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,7 +53,10 @@ export function getSupportedThinkingLevels(
   });
 }
 
-function toCatalogModel(model: PiRpcModel): PiCatalogModel | undefined {
+function toCatalogModel(
+  model: PiRpcModel,
+  parameterCounts?: Readonly<Record<string, string>>,
+): PiCatalogModel | undefined {
   if (
     typeof model.id !== "string" ||
     model.id.length === 0 ||
@@ -62,6 +65,7 @@ function toCatalogModel(model: PiRpcModel): PiCatalogModel | undefined {
   ) {
     return undefined;
   }
+  const parameterCount = parameterCounts?.[model.id];
   return {
     id: model.id,
     input: Array.isArray(model.input)
@@ -73,6 +77,7 @@ function toCatalogModel(model: PiRpcModel): PiCatalogModel | undefined {
     provider: model.provider,
     reasoning: model.reasoning === true,
     supportedThinkingLevels: getSupportedThinkingLevels(model),
+    ...(parameterCount ? { parameterCount } : {}),
   };
 }
 
@@ -127,6 +132,25 @@ function piModelsFilePath(cwd: string, env: NodeJS.ProcessEnv): string {
     return resolve(realpathSync(cwd), modelsPath);
   } catch {
     return resolve(cwd, modelsPath);
+  }
+}
+
+/** Optional sibling metadata file (`model-meta.json`) written by wrappers like provider-uncensored. */
+function readModelParameterCounts(modelsPath: string): Record<string, string> | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(join(modelsPath, "..", "model-meta.json"), "utf8")) as {
+      parameterCounts?: unknown;
+    };
+    if (!raw?.parameterCounts || typeof raw.parameterCounts !== "object" || Array.isArray(raw.parameterCounts)) {
+      return undefined;
+    }
+    const counts: Record<string, string> = {};
+    for (const [id, value] of Object.entries(raw.parameterCounts as Record<string, unknown>)) {
+      if (typeof value === "string" && value.trim().length > 0) counts[id] = value.trim();
+    }
+    return Object.keys(counts).length > 0 ? counts : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -340,9 +364,10 @@ async function spawnCatalog(
   return {
     async listModels() {
       const { active, raw } = await fetchGeneration();
+      const parameterCounts = readModelParameterCounts(active.modelsPath);
       const models: PiCatalogModel[] = [];
       for (const model of raw) {
-        const catalogModel = toCatalogModel(model);
+        const catalogModel = toCatalogModel(model, parameterCounts);
         if (catalogModel) {
           models.push(catalogModel);
         } else {

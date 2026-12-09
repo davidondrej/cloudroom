@@ -17,9 +17,38 @@ export function fitUncensoredRequest(payload: unknown): void {
   }
 }
 
+/** Local GGUF/Ollama Jinja templates disagree on valid reasoning_effort strings (e.g. rejecting "medium").
+ *  Omitting reasoning_effort lets each local model use its template's own default without HTTP 400s. */
+export function isLocalPiModel(model: unknown): boolean {
+  if (!model || typeof model !== "object") return false;
+  const { provider, baseUrl } = model as { provider?: unknown; baseUrl?: unknown };
+  if (typeof provider === "string") {
+    const head = provider.trim().toLowerCase().replace(/^custom:/u, "").split(/[:/]/u)[0] ?? "";
+    if (["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "vllm", "mlx", "localai", "local"].includes(head)) {
+      return true;
+    }
+  }
+  if (typeof baseUrl === "string" && baseUrl.trim().length > 0) {
+    try {
+      const host = new URL(baseUrl.includes("://") ? baseUrl : `http://${baseUrl}`).hostname.toLowerCase();
+      return host === "localhost" || host === "0.0.0.0" || host === "::1" || host === "[::1]" || host.startsWith("127.") || host.endsWith(".localhost");
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function stripLocalReasoningEffort(payload: unknown): void {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
+  delete (payload as Record<string, unknown>).reasoning_effort;
+}
+
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
 const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
+const isLocalPiModel = (${isLocalPiModel.toString()});
+const stripLocalReasoningEffort = (${stripLocalReasoningEffort.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
@@ -192,20 +221,25 @@ export default function bbExtension(pi) {
     try {
       const providers = JSON.parse(rawLocalProviders);
       if (Array.isArray(providers)) {
+        const localCompat = {
+          supportsStore: false,
+          supportsDeveloperRole: false,
+          supportsReasoningEffort: false,
+          supportsStrictMode: false,
+          maxTokensField: "max_tokens",
+        };
         for (const provider of providers) {
           if (provider && typeof provider.id === "string" && typeof provider.baseUrl === "string" && Array.isArray(provider.models) && provider.models.length > 0) {
             pi.registerProvider(provider.id, {
               baseUrl: provider.baseUrl,
               apiKey: provider.apiKey || "local",
               api: "openai-completions",
-              compat: {
-                supportsStore: false,
-                supportsDeveloperRole: false,
-                supportsReasoningEffort: false,
-                supportsStrictMode: false,
-                maxTokensField: "max_tokens",
-              },
-              models: provider.models,
+              compat: localCompat,
+              models: provider.models.map((model) =>
+                model && typeof model === "object"
+                  ? { ...model, compat: { ...localCompat, ...(model.compat && typeof model.compat === "object" ? model.compat : {}) } }
+                  : model,
+              ),
             });
           }
         }
@@ -225,6 +259,7 @@ export default function bbExtension(pi) {
   });
   pi.on("before_provider_request", (event, ctx) => {
     if (ctx?.model?.provider === "uncensored") fitUncensoredRequest(event.payload);
+    if (isLocalPiModel(ctx?.model)) stripLocalReasoningEffort(event.payload);
   });
   const pendingToolCalls = new Map();
   let nextId = 0;

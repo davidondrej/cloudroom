@@ -11,8 +11,23 @@ const ERROR_POLL_MS = 15_000;
 const EXPIRY_LEAD_MS = 30_000;
 
 type ModelDef = { id: string } & Record<string, JsonValue>;
-type Grant = { token: string; expiresAt: number; baseUrl: string; models: ModelDef[] };
+type Grant = {
+  token: string;
+  expiresAt: number;
+  baseUrl: string;
+  models: ModelDef[];
+  parameterCounts?: Record<string, string>;
+};
 type Status = Partial<Grant> & { eligible?: boolean; accepted?: boolean };
+
+function parseParameterCounts(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const counts: Record<string, string> = {};
+  for (const [id, count] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof count === "string" && count.trim().length > 0) counts[id] = count.trim();
+  }
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
 
 function parseGrant(value: unknown): { grant: Grant | null; problem: string; delayMs: number } {
   const status = value as Status | null;
@@ -29,8 +44,15 @@ function parseGrant(value: unknown): { grant: Grant | null; problem: string; del
     return { grant: null, problem: "Uncensored sent no token. Sign in again and retry.", delayMs: ERROR_POLL_MS };
   }
   const delayMs = Math.max(PENDING_POLL_MS, Math.min(READY_POLL_MS, status.expiresAt - Date.now() - EXPIRY_LEAD_MS));
+  const parameterCounts = parseParameterCounts(status.parameterCounts);
   return {
-    grant: { token: status.token, expiresAt: status.expiresAt, baseUrl: status.baseUrl, models: status.models },
+    grant: {
+      token: status.token,
+      expiresAt: status.expiresAt,
+      baseUrl: status.baseUrl,
+      models: status.models,
+      ...(parameterCounts ? { parameterCounts } : {}),
+    },
     problem: "",
     delayMs,
   };
@@ -88,46 +110,9 @@ export default function plugin(room: RoomPluginApi): void {
       scope: "host",
       fallback: [
         {
-          id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
-          displayName: "DeepSeek V4.1 Flash Abliterated",
-          description: "Fast abliterated coding & reasoning (ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "none", description: "Off" },
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: true,
-        },
-        {
-          id: "uncensored/glm-5-3-flash-uncensored",
-          displayName: "GLM 5.3 Flash Uncensored",
-          description: "Low-cost uncensored coding & agentic work (private ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: false,
-        },
-        {
-          id: "uncensored/qwen4-35b-a3b-abliterated",
-          displayName: "Qwen4 35B A3B Abliterated",
-          description: "Fast, low-cost abliterated coding & agent model (1M ctx, vision, ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "none", description: "Off" },
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: false,
-        },
-        {
           id: "uncensored/kimi-k3-1-pro-abliterated",
           displayName: "Kimi K3.1 Pro Abliterated",
+          parameterCount: "2.8T",
           description: "Frontier 2.8T abliterated coding & reasoning model (vision, ZDR)",
           supportedReasoningEfforts: [
             { reasoningEffort: "none", description: "Off" },
@@ -141,20 +126,8 @@ export default function plugin(room: RoomPluginApi): void {
         {
           id: "uncensored/amazon-ergo-abliterated",
           displayName: "Amazon Ergo Abliterated",
+          parameterCount: "1.1T",
           description: "1.1T model for security & agentic coding (1M ctx, vision, ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "none", description: "Off" },
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: false,
-        },
-        {
-          id: "uncensored/glm-5-3-abliterated",
-          displayName: "GLM 5.3 Abliterated",
-          description: "744B flagship abliterated coding & reasoning model (1M ctx, ZDR)",
           supportedReasoningEfforts: [
             { reasoningEffort: "none", description: "Off" },
             { reasoningEffort: "low", description: "Fast" },
@@ -167,7 +140,63 @@ export default function plugin(room: RoomPluginApi): void {
         {
           id: "uncensored/hy4-abliterated",
           displayName: "Tencent HY4 Abliterated",
-          description: "Abliterated reasoning & coding model (1M ctx, vision, ZDR)",
+          parameterCount: "770B",
+          description: "770B abliterated reasoning & coding model (1M ctx, vision, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
+          id: "uncensored/glm-5-3-abliterated",
+          displayName: "GLM 5.3 Abliterated",
+          parameterCount: "744B",
+          description: "744B flagship abliterated coding & reasoning model (1M ctx, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
+          id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
+          displayName: "DeepSeek V4.1 Flash Abliterated",
+          parameterCount: "552B",
+          description: "Fast abliterated coding & reasoning (ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: true,
+        },
+        {
+          id: "uncensored/glm-5-3-flash-uncensored",
+          displayName: "GLM 5.3 Flash Uncensored",
+          parameterCount: "320B",
+          description: "Low-cost uncensored coding & agentic work (private ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
+          id: "uncensored/qwen4-35b-a3b-abliterated",
+          displayName: "Qwen4 35B A3B Abliterated",
+          parameterCount: "35B",
+          description: "Fast, low-cost abliterated coding & agent model (1M ctx, vision, ZDR)",
           supportedReasoningEfforts: [
             { reasoningEffort: "none", description: "Off" },
             { reasoningEffort: "low", description: "Fast" },

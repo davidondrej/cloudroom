@@ -375,6 +375,16 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
 
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
+  if (harness === "uncensored") {
+    // Core's `pi` harness advertises all Pi levels (including medium/xhigh), which Uncensored models reject (HTTP 409).
+    const modelId = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
+    const allowed = modelId === "glm-5-3-flash-uncensored"
+      ? ["low", "high", "max"]
+      : ["none", "low", "high", "max"];
+    return profile?.reasoning_levels?.length
+      ? allowed.filter((level) => profile.reasoning_levels.includes(level))
+      : allowed;
+  }
   const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
   if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
   if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === resolved)?.reasoning_levels ?? profile?.reasoning_levels;

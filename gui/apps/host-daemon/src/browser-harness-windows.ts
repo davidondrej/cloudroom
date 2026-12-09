@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-// browser-harness 0.1.15's own guide, its SKILL.md (MIT, Copyright (c) 2026 Browser Use), as `browser-harness skill`
+// browser-harness 0.1.16's own guide, its SKILL.md (MIT, Copyright (c) 2026 Browser Use), as `browser-harness skill`
 // prints it. The launcher serves it, so reading it never installs anything (#3120). Replace it whenever VERSION changes.
 const GUIDE = `---
 name: browser-harness
@@ -107,6 +107,20 @@ If you get stuck on a browser mechanic, check https://github.com/browser-use/bro
   that daemon or fails closed; it never auto-starts or discovers another Chrome.
 - Orchestrators that spawn a daemon can pass \`BH_OWNER_PID=<pid>\` in its env.
   The daemon then exits, and stops its cloud browser, when that process dies.
+- Orchestrators using browser tokens can start the daemon with \`BH_CDP_DENY=tokens\`.
+  The daemon then passes only allowlisted CDP domains/methods (no \`Fetch\`,
+  \`Tracing\`, \`IO\`, \`Security\`, \`Target.openDevTools\`, \`createBrowserContext\`,
+  \`setAutoAttach\`, and no CDP methods that return response/post bodies or
+  cookies; page JS can still read what the page can), refuses sessions on \`devtools:\`,
+  \`chrome:\`, extension and browser-UI targets, limits uploads/downloads to
+  \`BH_UPLOAD_DIR\`/\`BH_DOWNLOAD_DIR\`, and drops \`*ExtraInfo\` events from
+  \`drain_events()\`. The mode belongs to that daemon (\`BU_NAME\`) and covers every
+  agent (\`BH_OWNER\`) that shares it; it sticks for that name across respawns
+  (to clear it, stop the daemon with \`--reload\` and start it once with
+  \`BH_CDP_DENY=off\`), and a caller that requires it is refused a
+  daemon running without it. It is a speed bump, not a security boundary:
+  the real value is only safe if the swap happens outside Chrome and responses
+  never echo it.
 - Core helpers stay short. Put task-specific helper additions in \`$BH_AGENT_WORKSPACE/agent_helpers.py\`.
 
 ## Feedback
@@ -124,8 +138,9 @@ curl -s -X POST https://api.browser-use.com/api/v4/feedback \\
   -d '{"message":"kind: integration_report\\nBuilt: ...\\nTested: ...\\nWorked: ...\\nProblems: ...\\nMissing: ..."}'
 \`\`\`
 
-Without a key, send it anonymously from the harness itself. It is sent even when telemetry is off
-(only \`BROWSER_USE_OFFLINE=1\` stops it), at most 3 times per hour:
+Without a key, send it anonymously from the harness itself. It is sent only when telemetry is on (otherwise it
+prints \`Not sent: telemetry is off (...)\`; with \`BROWSER_USE_OFFLINE=1\` it prints \`BROWSER_USE_OFFLINE=1: nothing was
+sent.\`), at most 3 times per hour:
 
 \`\`\`bash
 browser-harness feedback --category other "kind: integration_report
@@ -170,7 +185,7 @@ const LAUNCHER = String.raw`# Written by the Cloudroom host daemon (ADR 0190); e
 import hashlib, os, re, shutil, ssl, subprocess, sys, tempfile, time, urllib.request, zipfile, zlib
 from pathlib import Path
 
-VERSION = "0.1.15"  # Replace GUIDE and HELP with its own when this changes (#3120).
+VERSION = "0.1.16"  # Replace GUIDE and HELP with its own when this changes (#3120).
 UV_URL = "https://github.com/astral-sh/uv/releases/download/0.13.4/uv-x86_64-pc-windows-msvc.zip"
 UV_SHA256 = "ccec7508a07d9933d7cb1261880633efcf1f30d6e6eddab21823f1dae6f23225"
 UV_SIZE = 15237259
@@ -308,7 +323,7 @@ def swap(path, pairs, marker=None):
     tmp.unlink(missing_ok=True)
 
 
-# The shim's fixes to 0.1.15 that apply on Windows; each skips itself once a release changes its lines.
+# The shim's fixes to 0.1.16 that apply on Windows; each skips itself once a release changes its lines.
 def patch(pkg):
     # #981: check the default browser's profile folder (BH_CLOUDROOM_PREFER_PROFILE) first; unchanged without it.
     swap(pkg / "daemon.py", [("\nPROFILES = profile_dirs()\n", '\nPROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))\n')])
@@ -477,7 +492,7 @@ SPAWN = '''# Cloudroom (#3134): Antigravity runs each command in a Windows Job O
 # Only the env keys the daemon reads go there (BROWSER_HARNESS_DAEMON_ENV), never the agent's secrets.
 _CLOUDROOM_ENV = ("BU_NAME", "BH_HOME", "BROWSER_HARNESS_HOME", "XDG_CONFIG_HOME", "BH_CONFIG_DIR", "BH_RUNTIME_DIR",
                   "BH_RUNTIME_DIR_SHARED", "BH_TMP_DIR", "BH_TMP_DIR_SHARED", "BH_AGENT_WORKSPACE", "BH_TAB_MARKER",
-                  "BH_CLOUDROOM_PREFER_PROFILE")
+                  "BH_CLOUDROOM_PREFER_PROFILE", "BH_CDP_DENY", "BH_UPLOAD_DIR", "BH_DOWNLOAD_DIR")
 
 
 class _CloudroomDaemon:
@@ -556,7 +571,7 @@ def default_profile():
     return ""
 
 
-# 0.1.15's answers to skill, --help and --version, served before the lock so reading them installs nothing (#3120).
+# 0.1.16's answers to skill, --help and --version, served before the lock so reading them installs nothing (#3120).
 GUIDE = ${JSON.stringify(GUIDE)}
 HELP = """Browser Harness
 
@@ -689,8 +704,9 @@ echo "browser-harness: Git Bash's cygpath was not found." >&2
 exit 1
 `;
 
-/** The env keys browser-harness 0.1.15's local daemon reads: its name, where its files live, and its two switches. The
- * launcher's _CLOUDROOM_ENV sends only these to the host daemon, which takes only these from the request (#3134). */
+/** The env keys browser-harness 0.1.16's local daemon reads: its name, where its files live, its two switches, and its
+ * opt-in BH_CDP_DENY=tokens mode with that mode's upload and download folders. The launcher's _CLOUDROOM_ENV sends only
+ * these to the host daemon, which takes only these from the request (#3134). */
 export const BROWSER_HARNESS_DAEMON_ENV: ReadonlySet<string> = new Set([
   "BU_NAME",
   "BH_HOME",
@@ -704,6 +720,9 @@ export const BROWSER_HARNESS_DAEMON_ENV: ReadonlySet<string> = new Set([
   "BH_AGENT_WORKSPACE",
   "BH_TAB_MARKER",
   "BH_CLOUDROOM_PREFER_PROFILE",
+  "BH_CDP_DENY",
+  "BH_UPLOAD_DIR",
+  "BH_DOWNLOAD_DIR",
 ]);
 
 /** Writes the Windows launcher and its two starters to `<dataDir>/bin` and returns that folder for agents' PATH. */

@@ -17,6 +17,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import * as semver from "@cloudroom/domain/semver";
 import { resolvePluginNpmCli } from "@cloudroom/plugin-build";
 import {
+  nodeModeExecPath,
   omitNpmScriptPolicyEnv,
   spawnPortableOutputProcess,
 } from "@cloudroom/process-utils";
@@ -638,7 +639,7 @@ export async function runInstallCommand(
   const timeoutMs = 5 * 60_000;
   const npmCliPath = command === "npm" ? resolvePluginNpmCli() : null;
   const child = spawnPortableOutputProcess({
-    command: npmCliPath === null ? command : process.execPath,
+    command: npmCliPath === null ? command : nodeModeExecPath(),
     args: npmCliPath === null ? args : [npmCliPath, ...args],
     env: omitNpmScriptPolicyEnv(process.env),
   });

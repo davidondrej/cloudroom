@@ -970,29 +970,13 @@ function ReposCard({
   const now = Date.now();
   return (
     <Card icon="Github" title="GitHub repos" description="Click a GitHub repo to clone it into every cloud sandbox, next to the project.">
+      {/* The search comes first, so a new chip never moves it or its open list. */}
       <div className="flex flex-wrap gap-1.5 border-t border-border px-4 py-3">
-        {chips.map((repo) => {
-          const on = Boolean(picked(repo));
-          return (
-            <button
-              key={repo}
-              type="button"
-              title={repo}
-              aria-pressed={on}
-              disabled={busy}
-              onClick={() => toggle(repo)}
-              className={`${chipClass(on)} disabled:cursor-wait`}
-            >
-              <ChipIcon on={on} />
-              {label(repo)}
-            </button>
-          );
-        })}
         <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch(""); }}>
           <PopoverTrigger asChild>
             <button type="button" className={`group inline-flex items-center gap-1.5 rounded-full bg-surface-recessed px-2.5 py-1 text-xs text-muted-foreground transition duration-200 hover:text-foreground enabled:active:scale-95 ${GLOW}`}>
               <Icon name="Search" className="size-3 transition-transform duration-200 group-hover:scale-110" />
-              {available.length > chips.length ? `All ${available.length} repos…` : "Add a GitHub repo…"}
+              {available.length > recent.length ? `All ${available.length} repos…` : "Add a GitHub repo…"}
             </button>
           </PopoverTrigger>
           <PopoverContent align="start" aria-label="GitHub repos" className="w-96 p-0">
@@ -1031,6 +1015,23 @@ function ReposCard({
             </Command>
           </PopoverContent>
         </Popover>
+        {chips.map((repo) => {
+          const on = Boolean(picked(repo));
+          return (
+            <button
+              key={repo}
+              type="button"
+              title={repo}
+              aria-pressed={on}
+              disabled={busy}
+              onClick={() => toggle(repo)}
+              className={`${chipClass(on)} disabled:cursor-wait`}
+            >
+              <ChipIcon on={on} />
+              {label(repo)}
+            </button>
+          );
+        })}
       </div>
       <div className="flex items-center justify-between gap-3 border-t border-border bg-surface-recessed/40 px-4 py-2 text-xs text-subtle-foreground">
         <span>

@@ -59,6 +59,7 @@ import {
   openChatStorage,
   openCompatHistoryStorage,
 } from "./services/threads/chat-storage.js";
+import { materializeBufferedLiveDeltasInTransaction } from "./services/threads/thread-events.js";
 import { installTitleRecheck } from "./services/threads/title-recheck.js";
 import { installThreadPurpose } from "./services/threads/thread-purpose.js";
 import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
@@ -466,6 +467,28 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopProviderReconnectChecks();
       stopSearchObserver();
       stopTruncateObserver();
+      if (liveStreamBuffer) {
+        const bufferedThreadIds = liveStreamBuffer.listThreadIds();
+        if (bufferedThreadIds.length > 0) {
+          try {
+            db.transaction(
+              (tx) => {
+                for (const threadId of bufferedThreadIds) {
+                  materializeBufferedLiveDeltasInTransaction(tx, liveStreamBuffer, {
+                    threadId,
+                  });
+                }
+              },
+              { behavior: "immediate" },
+            );
+            for (const threadId of bufferedThreadIds) {
+              liveStreamBuffer.clearThread(threadId);
+            }
+          } catch (error: unknown) {
+            logger.warn({ err: error }, "Failed to flush buffered live stream deltas on shutdown");
+          }
+        }
+      }
       await historyStore.flush().catch(() => {});
       await searchIndex?.close().catch(() => {});
       await shutdownManagedLlamaServer().catch(() => {});

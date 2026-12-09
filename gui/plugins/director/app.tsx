@@ -424,7 +424,7 @@ function Row() {
 }
 
 /**
- * Puts the Director's icon and name above each of its messages, in its color (David, 2026-11-28, option 2 of 8).
+ * Puts the Director's icon and name above each final reply, in its color (David, 2026-11-28, option 2 of 8).
  * A message it sent to another thread is one row there, lit from the left like its sidebar row (David, 2026-12-03, design D of 4).
  */
 function Byline({ threadId, icon, color }: { threadId: string | null; icon: string; color: string }) {
@@ -461,7 +461,7 @@ function Byline({ threadId, icon, color }: { threadId: string | null; icon: stri
         `[data-thread-mention-label="${threadId}"]{color:${name};font-weight:500}`
       : "";
     setCss(
-      `${threadView} [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
+      `${threadView} [data-assistant-final-message]::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
         `${sent}{background-image:linear-gradient(90deg,${glow(30)} 0%,${glow(10)} 55%,transparent 100%)}` +
         `${sent} [data-plugin-sender-name]{color:${name};padding-left:${svg ? 21 : 0}px;background:${image}}` +
         (svg ? "" : `${sent} [data-plugin-sender-name]::before{content:${JSON.stringify(`${glyph.current?.textContent ?? ""}  `)}}`) +
@@ -578,10 +578,6 @@ function Settings() {
               </label>
             ))
           : null}
-        <label className="flex items-center gap-3 py-1 text-sm">
-          <Checkbox checked={config.watchLoops} onCheckedChange={(on) => save({ watchLoops: on === true })} />
-          Also threads that loops started
-        </label>
       </Field>
 
       <Field title="Learning" hint="Until it is taught, the Director asks before it acts. It remembers each correction with the place it applies to. Lessons are saved with your Cloudroom account, so they work on every computer and from your phone.">

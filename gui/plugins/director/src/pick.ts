@@ -10,7 +10,6 @@ export interface Row {
   visibility: string;
   archivedAt: number | null;
   pinnedAt?: number | null | undefined;
-  originPluginId: string | null;
   executionTarget?: "local" | "cloud" | undefined;
   /** When its last turn stopped. Unlike `updatedAt`, reading, pinning or renaming a thread does not move it. */
   latestAttentionAt: number;
@@ -26,7 +25,6 @@ export interface FocusOptions {
   pinnedOnly: boolean;
   /** null watches every project. */
   projectIds: readonly string[] | null;
-  watchLoops: boolean;
   /** Never include the Director's own thread. */
   directorThreadId?: string | null;
   /** Harnesses currently paused by the usage guard (skip waking threads on them). */
@@ -50,7 +48,6 @@ export const MAX_FOCUS_THREADS = 30;
 /** Child thread statuses that mean a parent is still actively waiting on subagent work. */
 export const LIVE_THREAD_STATUSES = new Set(["pending", "starting", "active", "stopping"]);
 const MAX_SEEN_ENTRIES = 500;
-const LOOPS = "automations";
 
 /** Keep recent seen timestamps, newest first, bounded in size. */
 export function pruneSeen(seen: Readonly<Record<string, number>>, now: number): Record<string, number> {
@@ -127,7 +124,7 @@ function pickFocus(
  */
 export function focusThreads(
   rows: readonly Row[],
-  { now, seen, pinnedOnly, projectIds, watchLoops, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
+  { now, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
 ): { all: Row[]; unseen: Row[] } {
   const eligible = rows.filter(
     (row) =>
@@ -143,7 +140,6 @@ export function focusThreads(
       row.queuedWork === "none" &&
       (!pinnedOnly || row.pinnedAt != null) &&
       (projectIds === null || projectIds.includes(row.projectId)) &&
-      (watchLoops || row.originPluginId !== LOOPS) &&
       row.latestAttentionAt > 0 &&
       now - row.latestAttentionAt >= QUIET_MS,
   );

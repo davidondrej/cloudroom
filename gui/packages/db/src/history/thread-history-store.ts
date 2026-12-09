@@ -37,6 +37,7 @@ export interface ThreadHistoryMeta {
   lastCompactedSeq: number;
   maxSeq: number;
   migratedAt: number | null;
+  segments?: string[];
   version: 1;
 }
 
@@ -148,7 +149,10 @@ export function compactEventRowForJournal(row: StoredEventRow): StoredEventRow {
   }
 }
 
-/** Drops superseded `item/started`, leftover deltas, and progress noise when writing a compact snapshot. */
+/**
+ * Drops superseded `item/started` rows and streaming deltas whose item already completed,
+ * while preserving materialized deltas for interrupted/uncompleted replies.
+ */
 export function filterRowsForJournalSnapshot(rows: readonly StoredEventRow[]): StoredEventRow[] {
   const completedItems = new Set<string>();
   for (const row of rows) {
@@ -161,7 +165,13 @@ export function filterRowsForJournalSnapshot(rows: readonly StoredEventRow[]): S
   }
   const result: StoredEventRow[] = [];
   for (const row of rows) {
-    if (isLiveStreamEventType(row.type)) continue;
+    if (
+      isLiveStreamEventType(row.type) &&
+      row.itemId !== null &&
+      completedItems.has(row.itemId)
+    ) {
+      continue;
+    }
     if (row.type === "item/started" && row.itemId !== null && completedItems.has(row.itemId)) {
       continue;
     }
@@ -278,21 +288,44 @@ export class ThreadHistoryStore {
     return existsSync(join(this.threadDir(threadId), META_FILE_NAME));
   }
 
+  hasTail(threadId: string): boolean {
+    return existsSync(join(this.threadDir(threadId), TAIL_FILE_NAME));
+  }
+
   /**
    * Verifies directly on disk (bypassing RAM cache) that every `.jsonl.gz` segment and
-   * `tail.jsonl` decompresses cleanly and matches `meta.json`. Used before deleting any
-   * backup rows from SQLite.
+   * `tail.jsonl` decompresses cleanly, parses valid rows owned by `threadId`, and matches
+   * `meta.json`. Also returns `salvagedRows` from intact segments/lines when `ok` is false
+   * so recovery never discards readable compressed history.
    */
   verifyIntegritySync(threadId: string): {
     ok: boolean;
     rows: StoredEventRow[];
+    salvagedRows: StoredEventRow[];
     sequences: Set<number>;
   } {
     const meta = this.readMeta(threadId);
     const dir = this.threadDir(threadId);
     if (!meta || !existsSync(dir)) {
-      return { ok: false, rows: [], sequences: new Set() };
+      return { ok: false, rows: [], salvagedRows: [], sequences: new Set() };
     }
+    const isValidRow = (value: unknown): value is StoredEventRow => {
+      if (!value || typeof value !== "object") return false;
+      const r = value as Partial<StoredEventRow>;
+      return (
+        r.threadId === threadId &&
+        typeof r.id === "string" &&
+        r.id.length > 0 &&
+        typeof r.sequence === "number" &&
+        Number.isInteger(r.sequence) &&
+        r.sequence > 0 &&
+        typeof r.type === "string" &&
+        typeof r.data === "string"
+      );
+    };
+
+    const bySeq = new Map<number, StoredEventRow>();
+    let damaged = false;
     try {
       const segments: { file: string; first: number }[] = [];
       let hasTail = false;
@@ -308,33 +341,70 @@ export class ThreadHistoryStore {
       }
       segments.sort((a, b) => a.first - b.first);
 
-      const bySeq = new Map<number, StoredEventRow>();
+      if (meta.segments && meta.segments.length > 0) {
+        const present = new Set(segments.map((s) => s.file));
+        for (const expectedSeg of meta.segments) {
+          if (!present.has(expectedSeg)) {
+            damaged = true;
+          }
+        }
+      }
+
       for (const seg of segments) {
-        const text = gunzipSync(readFileSync(join(dir, seg.file))).toString("utf8");
-        for (const line of text.split("\n")) {
-          if (line.length === 0) continue;
-          const row = JSON.parse(line) as StoredEventRow;
-          bySeq.set(row.sequence, row);
+        try {
+          const text = gunzipSync(readFileSync(join(dir, seg.file))).toString("utf8");
+          for (const line of text.split("\n")) {
+            if (line.length === 0) continue;
+            try {
+              const parsed: unknown = JSON.parse(line);
+              if (!isValidRow(parsed)) {
+                damaged = true;
+                continue;
+              }
+              bySeq.set(parsed.sequence, parsed);
+            } catch {
+              damaged = true;
+            }
+          }
+        } catch {
+          damaged = true;
         }
       }
       if (hasTail) {
-        const tailText = readFileSync(join(dir, TAIL_FILE_NAME), "utf8");
-        for (const line of tailText.split("\n")) {
-          if (line.length === 0) continue;
-          const row = JSON.parse(line) as StoredEventRow;
-          bySeq.set(row.sequence, row);
+        try {
+          const tailText = readFileSync(join(dir, TAIL_FILE_NAME), "utf8");
+          for (const line of tailText.split("\n")) {
+            if (line.length === 0) continue;
+            try {
+              const parsed: unknown = JSON.parse(line);
+              if (!isValidRow(parsed)) {
+                damaged = true;
+                continue;
+              }
+              bySeq.set(parsed.sequence, parsed);
+            } catch {
+              damaged = true;
+            }
+          }
+        } catch {
+          damaged = true;
         }
       }
       const rows = [...bySeq.values()].sort((a, b) => a.sequence - b.sequence);
       const maxSeq = rows.length > 0 ? rows[rows.length - 1]!.sequence : 0;
       if (meta.count > 0 && (rows.length === 0 || maxSeq < meta.maxSeq)) {
-        return { ok: false, rows: [], sequences: new Set() };
+        damaged = true;
+      }
+      if (damaged) {
+        this.deleteCache(threadId);
+        return { ok: false, rows: [], salvagedRows: rows, sequences: new Set() };
       }
       this.setCache(threadId, rows);
-      return { ok: true, rows, sequences: new Set(bySeq.keys()) };
+      return { ok: true, rows, salvagedRows: rows, sequences: new Set(bySeq.keys()) };
     } catch {
       this.deleteCache(threadId);
-      return { ok: false, rows: [], sequences: new Set() };
+      const salvaged = [...bySeq.values()].sort((a, b) => a.sequence - b.sequence);
+      return { ok: false, rows: [], salvagedRows: salvaged, sequences: new Set() };
     }
   }
 
@@ -459,6 +529,7 @@ export class ThreadHistoryStore {
       lastCompactedSeq: maxSeq,
       maxSeq,
       migratedAt: options.migratedAt ?? Date.now(),
+      segments: newSegmentName ? [newSegmentName] : [],
       version: 1,
     };
     atomicWriteFileSync(join(dir, META_FILE_NAME), JSON.stringify(meta), true);
@@ -469,8 +540,24 @@ export class ThreadHistoryStore {
 
   /** Appends settled rows to `tail.jsonl` and schedules background gzip compaction when large. */
   appendSync(threadId: string, rawRows: readonly StoredEventRow[]): void {
+    const completedInBatch = new Set<string>();
+    for (const row of rawRows) {
+      if (
+        (row.type === "item/completed" || row.type === "item/backgroundTask/completed") &&
+        row.itemId !== null
+      ) {
+        completedInBatch.add(row.itemId);
+      }
+    }
     const rows = rawRows
-      .filter((row) => !isLiveStreamEventType(row.type))
+      .filter(
+        (row) =>
+          !(
+            isLiveStreamEventType(row.type) &&
+            row.itemId !== null &&
+            completedInBatch.has(row.itemId)
+          ),
+      )
       .map(compactEventRowForJournal);
     if (rows.length === 0) return;
 
@@ -486,6 +573,7 @@ export class ThreadHistoryStore {
       lastCompactedSeq: prevMeta?.lastCompactedSeq ?? 0,
       maxSeq: Math.max(prevMeta?.maxSeq ?? 0, maxIncoming),
       migratedAt: prevMeta?.migratedAt ?? null,
+      ...(prevMeta?.segments ? { segments: prevMeta.segments } : {}),
       version: 1,
     };
     atomicWriteFileSync(join(dir, META_FILE_NAME), JSON.stringify(meta));
@@ -562,11 +650,18 @@ export class ThreadHistoryStore {
     }
     const prevMeta = this.readMeta(threadId);
     if (prevMeta) {
+      const segName = segmentFileName(firstSeq, lastSeq);
+      const knownSegments = new Set(prevMeta.segments ?? []);
+      for (const entry of readdirSync(dir)) {
+        if (SEGMENT_FILE_PATTERN.test(entry)) knownSegments.add(entry);
+      }
+      knownSegments.add(segName);
       atomicWriteFileSync(
         join(dir, META_FILE_NAME),
         JSON.stringify({
           ...prevMeta,
           lastCompactedSeq: Math.max(prevMeta.lastCompactedSeq, lastSeq),
+          segments: [...knownSegments].sort(),
         } satisfies ThreadHistoryMeta),
         true,
       );

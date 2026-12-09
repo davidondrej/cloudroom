@@ -17,7 +17,7 @@ import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
 const SHIM = `#!/bin/sh
 # Written by the Cloudroom host daemon (ADR 0190); edits are overwritten.
 set -e
-version=0.1.15
+version=0.1.16
 uv_version=0.13.4
 home=$(cd "$(dirname "$0")/.." && pwd)/browser-harness
 venv="$home/$version"
@@ -61,7 +61,7 @@ if ! ready; then
   rm -rf "$tmp"; rmdir "$home/install.lock"; trap - EXIT HUP INT TERM
 fi
 
-# 0.1.15 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
+# 0.1.16 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
 py="$venv/lib/python3.12/site-packages/browser_harness/daemon.py"
 if [ "$(uname -s)" = Linux ] && ! grep -qs '".config/BraveSoftware/Brave-Browser"' "$py"; then
   sed -i 's|".config/google-chrome",|".config/google-chrome", ".config/BraveSoftware/Brave-Browser", ".config/BraveSoftware/Brave-Origin",|' "$py" 2>/dev/null || true
@@ -71,13 +71,13 @@ fi
 if [ "$(uname -s)" = Linux ] && ! grep -qs '"snap/chromium/common/chromium"' "$py"; then
   sed -i 's|".var/app/com.microsoft.Edge/config/microsoft-edge",|".var/app/com.microsoft.Edge/config/microsoft-edge", "snap/chromium/common/chromium", ".config/google-chrome-unstable",|' "$py" 2>/dev/null || true
 fi
-# 0.1.15 attaches to the first live browser in a fixed list, Chrome first, so a default Brave lost to an
+# 0.1.16 attaches to the first live browser in a fixed list, Chrome first, so a default Brave lost to an
 # open Chrome (#981). Check the profile folder in BH_CLOUDROOM_PREFER_PROFILE first; the order is
 # unchanged without it. Swapped in by rename like run.py; skips itself once a release changes the line.
 if grep -qs '^PROFILES = profile_dirs()$' "$py"; then
   sed 's|^PROFILES = profile_dirs()$|PROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))|' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
 fi
-# 0.1.15 leaves hidden Local tabs unfocused, so Chromium pauses frames and times out screenshots/input behind the
+# 0.1.16 leaves hidden Local tabs unfocused, so Chromium pauses frames and times out screenshots/input behind the
 # user's active tab or window (#1962 in Cloud; browser-harness #882). Turn on focus emulation on each active session
 # and toggle it in _switch() when moving between tabs, without raising the window. Swapped in by rename.
 if [ -f "$py" ] && ! grep -qsF 'Cloudroom (focus emulation)' "$py"; then
@@ -99,7 +99,7 @@ if src.count(enable_old) == 1 and src.count(net_old) == 1:
     os.replace(tmp, path)
 PY
 fi
-# 0.1.15 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
+# 0.1.16 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
 # or probing ports 9222/9223 (browser-harness #867). Skip locked folders, keep probing fallbacks, and re-raise the
 # saved PermissionError only if nothing connected and the preferred browser or every browser was locked, so the
 # Full Disk Access hint (#1115) still fires. Swapped in by rename; skips itself once upstream fixes it.
@@ -235,7 +235,7 @@ if src.count(ret) == 1:
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi
-# 0.1.15 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
+# 0.1.16 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
 # which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly. Swapped in by rename.
 if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (click approach)' "$helpers"; then
   "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
@@ -267,7 +267,7 @@ if src.count(old) == 1:
     os.replace(tmp, path)
 PY
 fi
-# 0.1.15 has no helper for a native <select>, so agents clicked it open and chose with keys. In a background Mac browser
+# 0.1.16 has no helper for a native <select>, so agents clicked it open and chose with keys. In a background Mac browser
 # that menu ignored the keys and stalled every later mouse event into 5 s timeouts (#3763). select_option chooses through
 # the DOM and never opens the menu. Swapped in by rename; skips itself once a release has its own.
 if [ -f "$helpers" ] && ! grep -qsF 'def select_option(' "$helpers"; then
@@ -376,7 +376,7 @@ if [ -f "$admin" ] && grep -qsF '_CLOUDROOM_HINTS' "$admin" && ! grep -qsF 'ROOM
   "$venv/bin/python" -c 'import os,sys;p=sys.argv[1];s=open(p,encoding="utf-8").read();o="                return \". \" + hint";n="                if os.environ.get(\"ROOM_CLOUD_MAC_RUN\") == \"1\":\n                    hint = hint.replace(\"room-cli computer-use setup --browser\", \"room-cli mac computer-use setup --browser\")\n"+o
 if s.count(o)==1:t=f"{p}.tmp{os.getpid()}";open(t,"w",encoding="utf-8").write(s.replace(o,n,1));os.replace(t,p)' "$admin" 2>/dev/null || true
 fi
-# 0.1.15 mac-approve sees only English sheets on the current Space, yet its not-found answer said to
+# 0.1.16 mac-approve sees only English sheets on the current Space, yet its not-found answer said to
 # run it again, so agents looped while the sheet waited elsewhere (#1295). Say to ask the user instead. Swapped in by
 # rename like run.py; skips itself once a release changes the line.
 mac="$venv/lib/python3.12/site-packages/browser_harness/macos.py"
@@ -385,14 +385,14 @@ if grep -qs "$old" "$mac"; then
   sed "s|$old|the Allow sheet was not found here: it can be on another Space or desktop, in another language, or in a browser other than Google Chrome. Do not run mac-approve again. Ask the user to switch to the browser and click Allow; the waiting browser command then continues. If they see no prompt, retry the browser command once|" "$mac" > "$mac.$$" 2>/dev/null && mv -f "$mac.$$" "$mac" 2>/dev/null || rm -f "$mac.$$"
 fi
 # Chrome rejects a connection at once, with no popup, while it has no open window (a Mac keeps Chrome running after its
-# last window closes), so every retry failed with 0.1.15's bare "ended before approval" (#1702). Name the fix. Swapped in
+# last window closes), so every retry failed with 0.1.16's bare "ended before approval" (#1702). Name the fix. Swapped in
 # by rename like run.py; skips itself once a release changes the line.
 old='^                    "browser-harness did not retry or create another connection[.]"$'
 new='                    "browser-harness did not retry or create another connection. Chrome rejects the connection at once, with no popup, when it has no open browser window. Ask the user to open a Chrome window and confirm, then retry once; they click Allow on the popup that appears. Do not retry before they confirm."'
 if grep -qs "$old" "$admin"; then
   sed "s|$old|$new|" "$admin" > "$admin.$$" 2>/dev/null && mv -f "$admin.$$" "$admin" 2>/dev/null || rm -f "$admin.$$"
 fi
-# 0.1.15 waits with no time limit while Chrome's Allow popup is open, so an unattended run hung until something killed it
+# 0.1.16 waits with no time limit while Chrome's Allow popup is open, so an unattended run hung until something killed it
 # (#2521). Give up after 90 s, under agents' usual 2-minute command limit: upstream's permission-blocked error then fires
 # and the pending daemon keeps the popup up, so a later click still connects. Swapped in by rename like run.py; skips
 # itself once a release changes the line.
@@ -404,10 +404,10 @@ if grep -qs "$old" "$admin"; then
   sed -e "s|$old|$new|" -e "s|$old_msg|$new_msg|" "$admin" > "$admin.$$" 2>/dev/null && mv -f "$admin.$$" "$admin" 2>/dev/null || rm -f "$admin.$$"
 fi
 
-# 0.1.15 reads BU_CDP_URL as an HTTP address and polls its /json/version, so a WebSocket address there, such as a
+# 0.1.16 reads BU_CDP_URL as an HTTP address and polls its /json/version, so a WebSocket address there, such as a
 # built-in browser lease's endpoint, failed after 30 s (#1335). Pass a ws:// or wss:// one on as BU_CDP_WS.
 case "$BU_CDP_URL" in ws://* | wss://*) [ -n "$BU_CDP_WS" ] || BU_CDP_WS=$BU_CDP_URL; export BU_CDP_WS; unset BU_CDP_URL ;; esac
-# A lease's endpoint takes one client at a time, yet 0.1.15 blamed a refusal on the network or a wrong URL, so a busy
+# A lease's endpoint takes one client at a time, yet 0.1.16 blamed a refusal on the network or a wrong URL, so a busy
 # lease looked dead (#1830). Name a busy and an ended lease. Swapped in by rename like run.py; skips itself once a release changes the line.
 old='^                    "This can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. "$'
 new='                    "On a Cloudroom browser lease (ws://127.0.0.1:PORT/cdp/...), HTTP 409 means another client, such as a browser-harness daemon with another BU_NAME, holds it: keep using that client (in a Cloudroom agent shell leave BU_NAME unset) or stop it, then retry. A refused connection there (Connect call failed) means the browser endpoint is unreachable: the lease may have ended (then acquire a new lease and connection), or the browser host is not reachable from here (check that host, and that loopback is not sent through a proxy). Otherwise this can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. "'

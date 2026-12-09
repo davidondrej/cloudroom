@@ -107,17 +107,17 @@ const SCOPES: [Scope, string][] = [
 const listed = (names: string[]) => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 const LINK = "cursor-pointer text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
 
-/** Where the Director can work: one-click presets, then Custom for projects, pins and loops. One line says the result in plain words (David, 2026-12-03). */
+/** Where the Director can work: one-click presets, then Custom for projects and pins. One line says the result in plain words (David, 2026-12-03). */
 function Where({ view, config, save }: Ready) {
   const all = view.projects.map((project) => project.id);
   const watched = config.projectIds;
-  const preset: Scope = watched === null && !config.watchLoops ? (config.pinnedOnly ? "pinned" : "all") : "custom";
+  const preset: Scope = watched === null ? (config.pinnedOnly ? "pinned" : "all") : "custom";
   // Custom stays open while it is being set up, even when the choices match a preset.
   const [custom, setCustom] = useState(preset === "custom");
   const scope: Scope = custom ? "custom" : preset;
   const pick = (next: Scope) => {
     setCustom(next === "custom");
-    if (next !== "custom") save({ pinnedOnly: next === "pinned", projectIds: null, watchLoops: false });
+    if (next !== "custom") save({ pinnedOnly: next === "pinned", projectIds: null });
   };
   const names = view.projects.filter((project) => watched === null || watched.includes(project.id)).map((project) => project.name);
   // A list with none of this computer's projects in it watches nothing, so say it in red.
@@ -125,11 +125,7 @@ function Where({ view, config, save }: Ready) {
   const where = watched === null ? "in every project" : names.length > 3 ? `in ${names.length} projects` : `in ${listed(names)}`;
   const summary = nowhere
     ? "No project is selected, so the Director works nowhere."
-    : `${config.pinnedOnly ? "Pinned threads" : `Stopped threads from the last ${RECENT_MS / 3_600_000} hours`} ${where}${config.watchLoops ? ", loop threads too" : ""}.`;
-  const switches = [
-    ["Only pinned threads", config.pinnedOnly, (pinnedOnly: boolean) => save({ pinnedOnly })],
-    ["Include loop threads", config.watchLoops, (watchLoops: boolean) => save({ watchLoops })],
-  ] as const;
+    : `${config.pinnedOnly ? "Pinned threads" : `Stopped threads from the last ${RECENT_MS / 3_600_000} hours`} ${where}.`;
   return (
     <div className="rounded-xl bg-state-hover p-4">
       <p className="text-[13px] font-medium text-foreground">Where the Director can work</p>
@@ -169,13 +165,11 @@ function Where({ view, config, save }: Ready) {
               </Chip>
             ))}
           </div>
-          <div className="mt-4 grid grid-cols-2 gap-x-8 border-t border-border/50 pt-3.5 max-md:grid-cols-1 max-md:gap-y-3">
-            {switches.map(([label, checked, onChange]) => (
-              <label key={label} className="flex items-center justify-between gap-3 text-[13px] text-muted-foreground">
-                {label}
-                <Switch checked={checked} onCheckedChange={onChange} aria-label={label} />
-              </label>
-            ))}
+          <div className="mt-4 border-t border-border/50 pt-3.5">
+            <label className="flex items-center justify-between gap-3 text-[13px] text-muted-foreground">
+              Only pinned threads
+              <Switch checked={config.pinnedOnly} onCheckedChange={(pinnedOnly) => save({ pinnedOnly })} aria-label="Only pinned threads" />
+            </label>
           </div>
         </div>
       ) : null}

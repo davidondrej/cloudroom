@@ -1083,7 +1083,6 @@ function EnvironmentMenuItem({
       <Icon
         name={icon}
         className={cn(
-          !alignIconWithMachine && "mt-px max-md:pointer-coarse:mt-0",
           alignIconWithMachine ? "!size-full" : iconSizeClass,
           icon === "Cloud"
             ? "cloud-icon"
@@ -1094,8 +1093,7 @@ function EnvironmentMenuItem({
       <EnvironmentProviderIcon
         provider={provider}
         className={cn(
-          !alignIconWithMachine &&
-            "mt-px text-muted-foreground max-md:pointer-coarse:mt-0",
+          !alignIconWithMachine && "text-muted-foreground",
           alignIconWithMachine ? "!size-full !min-h-0 !min-w-0" : iconSizeClass,
         )}
       />
@@ -1113,7 +1111,7 @@ function EnvironmentMenuItem({
         "flex items-start justify-between gap-3 whitespace-normal",
         compact
           ? "min-h-[54px] items-center rounded-[18px] px-4 py-2.5 [&>[data-icon-root]]:!size-5"
-          : cn("min-h-7 rounded-md py-1 text-xs max-md:py-2", selected && "font-medium"),
+          : cn("min-h-7 rounded-md py-1.5 text-xs max-md:py-2", selected && "font-medium"),
         compact && !alignIconWithMachine && "[&_[data-icon-root]]:!size-[22px]",
         compact &&
           (selected
@@ -1149,8 +1147,11 @@ function EnvironmentMenuItem({
               {menuIcon}
             </span>
           </>
-        ) : (
+        ) : compact ? (
           menuIcon
+        ) : (
+          // One text line tall, so any icon size centers on the first line.
+          <span className="flex h-4 shrink-0 items-center">{menuIcon}</span>
         )}
         <span className="flex min-w-0 flex-col">
           <span
@@ -1178,6 +1179,7 @@ function EnvironmentMenuItem({
         className={cn(
           COARSE_POINTER_ICON_SIZE_CLASS,
           !compact && PICKER_CHECK_CLASS_NAME,
+          !compact && "mt-px",
           "shrink-0",
           selected ? "opacity-100" : "opacity-0",
         )}

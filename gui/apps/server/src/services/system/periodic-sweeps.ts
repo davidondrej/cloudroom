@@ -69,6 +69,7 @@ import {
 } from "../threads/queued-message-dispatch.js";
 import { deliverLegacyDeferredThreadMessages } from "../threads/legacy-deferred-messages.js";
 import { isThreeLayerStorageEnabled } from "../threads/chat-storage.js";
+import { restoreNextMovedThread } from "../threads/history-timeline.js";
 import { runEventLoopWork, runEventLoopWorkSync } from "./event-loop-work.js";
 import { runLeftoverStreamPiecePruneSweep } from "./event-pruning.js";
 
@@ -519,7 +520,13 @@ function runLocalHistoryMigrationSweep(
   deps: LoggedPendingInteractionWorkSessionDeps,
   now: number,
 ): void {
-  if (!isThreeLayerStorageEnabled() || !deps.historyStore) return;
+  if (!deps.historyStore) return;
+  if (!isThreeLayerStorageEnabled()) {
+    // Gated off: put the threads v194 moved back into SQLite, one per run.
+    const restored = restoreNextMovedThread(deps.db, deps.historyStore);
+    if (restored) deps.hub.notifyThread(restored, ["history-rewritten"]);
+    return;
+  }
   const result = migrateNextLocalThreadHistory(deps.db, deps.historyStore, {
     idleBefore: now - LOCAL_HISTORY_MIGRATION_IDLE_DELAY_MS,
     now,
