@@ -24,6 +24,7 @@ import { appendStartProgress, isCloudProvider, isPi, projectFollowUp, projectIni
 import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
 import {
+  assertCloudPiModel,
   cloudOffersTier,
   cloudPromptLimit,
   cloudStep,
@@ -127,6 +128,7 @@ export class CloudMessaging {
     // A model whose own row takes no effort, such as Claude's Haiku, starts without one; others keep medium (#1059).
     const reasoning = request.reasoningLevel ?? (takesNoEffort(capabilities, request.providerId, model) ? "none" : defaultReasoningLevel(undefined));
     if (!model) throw new ApiError(400, "model_required", "Select a Codex model");
+    assertCloudPiModel(request.providerId, model);
     const startRequestId = request.requestId ?? randomUUID();
     const existingThread = (db: DbQueryConnection) => {
       const previous = db.select().from(cloudroomThreads).where(eq(cloudroomThreads.startRequestId, startRequestId)).get();

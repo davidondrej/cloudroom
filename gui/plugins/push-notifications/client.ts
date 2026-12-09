@@ -79,30 +79,52 @@ function focusWindowsBridge(): void {
 }
 
 export function createClientDelivery(navigate: (threadId: string) => void) {
-  const active = new Set<Notification>();
+  const active = new Map<string, Notification>();
   const memorySeen = new Set<string>();
   let disposed = false;
 
   const canNotify = () => !disposed && notificationPermission() === "granted";
+  const closeAll = () => {
+    for (const notification of active.values()) notification.close();
+    active.clear();
+  };
+  // A desktop reload leaves notifications whose clicks reach no page (#4036).
+  // Browsers keep them (a click opens a new tab), and a cached page comes back.
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (!event.persisted && clientChannel() === "desktop") closeAll();
+  };
+  window.addEventListener("pagehide", onPageHide);
 
   function openNotification(message: ClientNotification): void {
-    const options: NotificationOptions = {
-      body: message.body,
-      tag: `room-${message.threadId ?? message.id}`,
-    };
-    if (getDesktopBridge()?.platform !== "macos") {
+    const tag = `room-${message.threadId ?? message.id}`;
+    const options: NotificationOptions = { body: message.body };
+    const platform = getDesktopBridge()?.platform;
+    if (platform !== "macos") {
       options.icon = new URL(ICON_PATH, window.location.origin).href;
     }
+    // Electron's same-tag replace sends the old notification's late close event
+    // to the new one, which then ignores clicks (#4036), so Linux and macOS
+    // replace it themselves. Windows keeps the tag: Action Center replaces by
+    // it, and a tagless toast's ID-based tag can pass Windows' 64-char limit.
+    if (clientChannel() === "desktop" && platform !== "windows") {
+      active.get(tag)?.close();
+    } else {
+      options.tag = tag;
+    }
     const notification = new Notification(message.title, options);
-    active.add(notification);
-    notification.onclose = () => active.delete(notification);
+    active.set(tag, notification);
+    const forget = () => {
+      if (active.get(tag) === notification) active.delete(tag);
+    };
+    notification.onclose = forget;
+    notification.onerror = forget;
     notification.onclick = () => {
       if (disposed) return;
       window.focus();
       focusWindowsBridge();
       if (message.threadId !== null) navigate(message.threadId);
       notification.close();
-      active.delete(notification);
+      forget();
     };
   }
 
@@ -139,8 +161,8 @@ export function createClientDelivery(navigate: (threadId: string) => void) {
     },
     dispose() {
       disposed = true;
-      for (const notification of active) notification.close();
-      active.clear();
+      window.removeEventListener("pagehide", onPageHide);
+      closeAll();
     },
   };
 }

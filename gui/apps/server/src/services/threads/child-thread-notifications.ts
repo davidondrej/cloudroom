@@ -1069,12 +1069,15 @@ const words = (text: string | null | undefined) =>
 /** A completed turn's empty reply: a repeat only when the child did nothing else either (#2887). */
 const EMPTY_REPLY_KEY = "empty";
 
+/** Antigravity's quota notice counts down to its reset, so each retry's same failure would read as new (#3995). */
+const QUOTA_COUNTDOWN = /\bResets in (?:\d+ ?[dhms] ?)+/gu;
+
 function replyKey(report: ChildTurnReport): string | null {
   const text =
     report.turnStatus === "completed"
       ? words(report.reply)
       : report.turnStatus === "failed" && words(report.failure)
-        ? `failed\n${words(report.failure)}`
+        ? `failed\n${words(report.failure).replace(QUOTA_COUNTDOWN, "Resets in ")}`
         : "";
   if (!text) return report.turnStatus === "completed" ? EMPTY_REPLY_KEY : null;
   return createHash("sha256").update(text).digest("hex");

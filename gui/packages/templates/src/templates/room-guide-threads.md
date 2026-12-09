@@ -261,30 +261,16 @@ Inspecting:
                                          is done, failed, or needs input; prints one line per child.
                                          Times out after 9 minutes (exit 2): run it again to keep waiting
 
-Opening threads and files in the app:
+Opening threads in the app:
 
   In chat, reference a thread as @thread:thr_abc123, substituting its actual ID.
   Cloudroom renders the correct project-aware link; do not construct thread URLs manually.
 
-  room-cli thread open <path>                    Open a file in the current Cloudroom thread panel
-  room-cli thread open <thread-id> [path]        Open a thread, optionally with a panel file
-    --line <number>                        Line number to focus
-    --split <placement>                    right, down, left, top, or replace
   room-cli thread pane <action> [thread-id]      Maximize, restore, toggle, spotlight, or clear spotlight
 
-  Inside a Cloudroom thread, ROOM_THREAD_ID selects the current thread automatically and
-  the thread ID argument is omitted for file-only opens. Pass an explicit thread
-  ID with --split to open another thread. Outside a Cloudroom thread, pass the thread ID
-  as the first argument. A thread already open in a pane is focused instead of
-  duplicated. Edge placement creates panes through the eighth pane; at eight
-  panes, it replaces the focused pane.
   Pane actions broadcast to connected Cloudroom app windows and affect the matching
   already-open pane without changing its split tree. Spotlight focuses that
   pane and dims the others; clear-spotlight focuses it and removes split dimming.
-  Paths can be thread-relative workspace paths, or absolute paths inside the
-  target thread workspace. Absolute paths under ROOM_THREAD_STORAGE open as
-  thread-storage files for the current thread. Use this for Markdown or HTML
-  artifacts you create for the user so they open in the Cloudroom IDE.
 
 Messaging:
 

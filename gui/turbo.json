@@ -954,6 +954,9 @@
     "room-plugin-side-chat#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
+    "room-plugin-skill-cleanup#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
     "room-plugin-theme-preview#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },

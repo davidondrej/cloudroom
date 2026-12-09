@@ -251,8 +251,7 @@ target? })`. Inside the fixed-tab component,
   right-clicking a file link in rendered markdown offers a one-off
   "Open with …" choice; matching files opened in the right panel then
   render your component in a plugin tab instead of the built-in preview —
-  this includes links clicked in rendered markdown, the file picker, and
-  `room-cli thread open`. `source` is
+  this includes links clicked in rendered markdown and the file picker. `source` is
   `{ kind: "workspace" | "host" | "thread-storage", threadId, environmentId,
 projectId, experimental_hostId? }` (nullable fields). The optional host ID
   selects a project-backed workspace host and persists in opener-tab parameters.

@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { screen } from "electron";
 import { z } from "zod";
@@ -15,6 +15,7 @@ import {
 
 const WINDOW_STATE_FILE_NAME = "window-state.json";
 const MIN_VISIBLE_AREA = 10_000;
+let writeCounter = 0;
 
 const windowBoundsSchema = z.object({
   height: z.number().int().positive(),
@@ -205,7 +206,19 @@ export async function readPersistedWindowStateEntries(
   try {
     const rawState = await readFile(windowStatePath(args.userDataPath), "utf8");
     const parsed = parsePersistedWindowStateFile(rawState);
-    return parsed === null ? [] : parsed.windows;
+    if (parsed === null) {
+      return [];
+    }
+    const seen = new Set<WindowStateKey>();
+    const deduped: PersistedWindowStateEntry[] = [];
+    for (const entry of parsed.windows) {
+      if (seen.has(entry.stateKey)) {
+        continue;
+      }
+      seen.add(entry.stateKey);
+      deduped.push(entry);
+    }
+    return deduped;
   } catch {
     return [];
   }
@@ -215,14 +228,20 @@ export async function writePersistedWindowStateEntries(
   args: WritePersistedWindowStateEntriesArgs,
 ): Promise<void> {
   await mkdir(args.userDataPath, { recursive: true });
-  await writeFile(
-    windowStatePath(args.userDataPath),
-    `${JSON.stringify({ windows: args.entries }, null, 2)}\n`,
-    "utf8",
-  );
+  const targetPath = windowStatePath(args.userDataPath);
+  writeCounter += 1;
+  const tempPath = `${targetPath}.${process.pid}.${writeCounter}.tmp`;
+  const payload = `${JSON.stringify({ windows: args.entries }, null, 2)}\n`;
+  try {
+    await writeFile(tempPath, payload, "utf8");
+    await rename(tempPath, targetPath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
-function getDisplayWorkAreas(): DisplayWorkArea[] {
+export function getDisplayWorkAreas(): DisplayWorkArea[] {
   return screen.getAllDisplays().map((display) => display.workArea);
 }
 

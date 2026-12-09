@@ -1298,7 +1298,7 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
     display_name?: string;
     type?: string;
     format?: string;
-    loaded_instances?: unknown[];
+    loaded_instances?: Array<{ config?: { context_length?: number } }>;
     max_context_length?: number;
     capabilities?: { vision?: boolean; trained_for_tool_use?: boolean };
   }
@@ -1315,9 +1315,13 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
       if (!id || item.type === "embedding" || item.type === "embeddings" || isEmbeddingModelName(id)) {
         continue;
       }
+      // A loaded model runs with the context it was loaded with, not the most it supports.
+      const rawCtx =
+        item.loaded_instances?.[0]?.config?.context_length ??
+        item.max_context_length;
       const contextWindow =
-        typeof item.max_context_length === "number" && item.max_context_length >= 2048
-          ? Math.min(item.max_context_length, 262144)
+        typeof rawCtx === "number" && rawCtx >= 2048
+          ? Math.min(rawCtx, 262144)
           : 32768;
       const caps = item.capabilities;
       probed.push({
@@ -1378,13 +1382,24 @@ async function probeOpenAiLocal(
       id?: string;
       owned_by?: string;
       context_length?: number;
-      meta?: { n_ctx_train?: number };
+      max_model_len?: number;
+      meta?: { n_ctx?: number; n_ctx_train?: number };
       architecture?: { input_modalities?: string[] };
     }>;
   }>(`${baseUrl}/models`, { timeoutMs });
   if (!payload || !Array.isArray(payload.data)) {
     return { running: false, baseUrl, models: [] };
   }
+  // An older llama-server reports its -c size only in /props. A router says 0 there.
+  const props = payload.data.some(
+    (item) => item.meta && typeof item.meta.n_ctx !== "number",
+  )
+    ? await fetchJson<{ default_generation_settings?: { n_ctx?: number } }>(
+        `${origin}/props`,
+        { timeoutMs },
+      )
+    : null;
+  const propsCtx = props?.default_generation_settings?.n_ctx || undefined;
   const models: DetectedLocalModel[] = [];
   for (const item of payload.data) {
     const id = typeof item.id === "string" ? item.id.trim() : "";
@@ -1393,13 +1408,21 @@ async function probeOpenAiLocal(
       engine === "vllm" && typeof item.owned_by === "string" && /mlx/iu.test(item.owned_by)
         ? "mlx"
         : engine;
-    const rawCtx = item.meta?.n_ctx_train ?? item.context_length;
+    // The context the server runs with (llama.cpp -c, vLLM --max-model-len), not the trained one.
+    const rawCtx =
+      item.meta?.n_ctx ??
+      item.max_model_len ??
+      propsCtx ??
+      item.meta?.n_ctx_train ??
+      item.context_length;
     const isManagedLlama = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
-    const trainedCtx =
-      typeof rawCtx === "number" && rawCtx >= 2048 ? Math.min(rawCtx, 262144) : MANAGED_LLAMACPP_CTX;
+    const serverCtx =
+      typeof rawCtx === "number" && rawCtx >= 2048
+        ? Math.min(rawCtx, 262144)
+        : MANAGED_LLAMACPP_CTX;
     const contextWindow = isManagedLlama
-      ? Math.min(trainedCtx, MANAGED_LLAMACPP_CTX)
-      : trainedCtx;
+      ? Math.min(serverCtx, MANAGED_LLAMACPP_CTX)
+      : serverCtx;
     const modalities = item.architecture?.input_modalities;
     const hasVisionModality = Array.isArray(modalities) && modalities.includes("image");
     models.push({

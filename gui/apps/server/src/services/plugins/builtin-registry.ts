@@ -322,6 +322,11 @@ export const OFFICIAL_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "skill-cleanup",
+    pluginId: "skill-cleanup",
+    defaultEnabled: true,
+  },
+  {
     name: "tasks",
     pluginId: "tasks",
     defaultEnabled: true,

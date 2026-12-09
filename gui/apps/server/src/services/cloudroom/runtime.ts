@@ -171,6 +171,7 @@ export class CloudRuntime implements SyncHost {
   /** What sandboxes run, kept apart from a VM's: an account with both starts new threads in sandboxes. */
   sandboxCapabilities: Capabilities | null = null;
   private nextCapabilitiesAsk = 0;
+  private capabilitiesRetryMs = 15_000;
   private configurationWrite: Promise<void> = Promise.resolve();
   private readonly recordWrites = new Map<string, Promise<void>>();
   private savedCache: { key: string; value: z.infer<typeof savedConnectionSchema> } | null = null;
@@ -424,14 +425,14 @@ export class CloudRuntime implements SyncHost {
   }
 
   /** Asks the website what the cloud offers, so a new account knows before its first sandbox runs. The saved copy is
-   *  only a fallback: ask every minute, or every 15 s until a spare can answer. */
+   *  only a fallback: ask every minute, or back off from 15 s up to 5 min while sandboxes cannot answer. */
   async learnSandboxCapabilities(): Promise<void> {
     if (Date.now() < this.nextCapabilitiesAsk) return;
-    this.nextCapabilitiesAsk = Date.now() + 15_000;
+    this.nextCapabilitiesAsk = Date.now() + this.capabilitiesRetryMs; this.capabilitiesRetryMs = Math.min(this.capabilitiesRetryMs * 2, 300_000);
     const raw = await this.sandboxes.capabilities();
     if (!raw) return;
     await this.rememberCapabilities(capabilitiesSchema.parse(raw), true);
-    this.nextCapabilitiesAsk = Date.now() + 60_000;
+    this.capabilitiesRetryMs = 15_000; this.nextCapabilitiesAsk = Date.now() + 60_000;
   }
 
   async savedCapabilities(): Promise<Capabilities | null> {

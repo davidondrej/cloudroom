@@ -293,11 +293,6 @@ export function TimelineWindowedItems({
     windowingEnabled,
   ]);
 
-  useLayoutEffect(updateScrollGeometry, [
-    updateScrollGeometry,
-    windowingEnabled,
-  ]);
-
   const retainInteractedItem = useCallback(
     (event: SyntheticEvent<HTMLDivElement>) => {
       const container = containerElementRef.current;

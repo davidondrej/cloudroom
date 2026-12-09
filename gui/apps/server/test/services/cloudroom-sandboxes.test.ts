@@ -461,6 +461,7 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
   const service = cloudroom(harness.deps);
   let sandboxesOn = true;
   const savedLogins: string[] = [];
+  let cloudCodex = false;
   const coreServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     if (req.url === "/v1/health") return json({});
@@ -477,7 +478,7 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
   const websiteServer = createServer(async (req, res) => {
     const input = await body(req);
     res.writeHead(200, { "Content-Type": "application/json" });
-    if (req.url === "/api/desktop/logins") { if (input.name) savedLogins.push(input.name); return res.end(JSON.stringify({ saved: true, claude: false, codex: false, pi: false, github: false, cursor: false })); }
+    if (req.url === "/api/desktop/logins") { if (input.name) savedLogins.push(input.name); return res.end(JSON.stringify({ saved: true, claude: false, codex: cloudCodex, pi: false, github: false, cursor: false })); }
     if (input.action === "mode") return res.end(JSON.stringify({ sandboxes: sandboxesOn }));
     res.end(JSON.stringify({ thread: input.thread, state: "awake", generation: 1, issue: null, origin: coreUrl, token: "t".repeat(64) }));
   });
@@ -503,6 +504,26 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
     await vi.waitFor(async () => expect((await service.status()).harnesses?.map(h => h.id)).toEqual(["codex"]));
     // Setup closed early leaves login copying unset: Connect Codex names the real Settings section (#2085).
     await expect(service.codexAuth("login")).rejects.toThrow('"Auth my agents in the cloud automatically" in Settings → Cloud environment');
+    // A sign-in finished on this Mac alone stays here while login copying is unset; a status check never uploads it (#3061).
+    const fakeCodex = await mkdtemp(join(tmpdir(), "codex-local-only-"));
+    try {
+      await writeFile(join(fakeCodex, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      vi.stubEnv("PATH", `${fakeCodex}:${process.env.PATH}`);
+      const { cancelMacCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+      const run = startMacCodexLogin({} as never);
+      await waitFor(() => run.done, "local codex login exit");
+      await service.codexAuth();
+      expect(run).toMatchObject({ error: null, cloudCopied: false, cloudCopy: null });
+      cancelMacCodexLogin();
+      // A failed sign-in shows its error, even while Cloud still holds an old Codex login it refuses.
+      await writeFile(join(fakeCodex, "codex"), "#!/bin/sh\necho 'Login cancelled' >&2\nexit 1\n", { mode: 0o755 });
+      cloudCodex = true;
+      const failed = startMacCodexLogin({} as never);
+      await waitFor(() => failed.done, "failed codex login exit");
+      expect(await service.codexAuth()).toMatchObject({ state: "error", message: expect.stringContaining("cancelled in your browser") });
+      cloudCodex = false;
+      cancelMacCodexLogin();
+    } finally { vi.unstubAllEnvs(); await rm(fakeCodex, { recursive: true, force: true }); }
     sandboxesOn = false;
     (service.sandboxes as unknown as { mode: null }).mode = null;
     const onVm = await start("moved-back");
@@ -1026,6 +1047,29 @@ it("tells the user to remove forced API login when Codex refuses ChatGPT sign-in
   } finally {
     process.env.PATH = path;
     if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.runIf(process.platform !== "win32")("reads a sign-in link split across chunks, and Cancel stops Codex with no error (#3061)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-cancel-"));
+  const path = process.env.PATH;
+  try {
+    // The link arrives in two writes, in color, then Codex waits for the browser.
+    await writeFile(join(dir, "codex"), "#!/bin/sh\nprintf '\\033[94mhttps://auth.openai.com/oauth/authorize?a=1'\nsleep 0.3\nprintf '&b=2\\033[0m\\n'\nsleep 30\n", { mode: 0o755 });
+    process.env.PATH = `${dir}:${path}`;
+    const { cancelMacCodexLogin, codexLoginFailure, macCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+    const run = startMacCodexLogin({} as never);
+    await waitFor(() => run.url !== null, "sign-in link");
+    expect(run.url).toBe("https://auth.openai.com/oauth/authorize?a=1&b=2");
+    expect(macCodexLogin()).toBe(run);
+    cancelMacCodexLogin();
+    expect(macCodexLogin()).toBeNull();
+    expect(run).toMatchObject({ done: true, stopReason: "cancelled", error: null });
+    expect(codexLoginFailure("Login cancelled\n")).toContain("cancelled in your browser");
+    expect(codexLoginFailure("anything", "timed_out")).toContain("timed out");
+  } finally {
+    process.env.PATH = path;
     await rm(dir, { recursive: true, force: true });
   }
 });

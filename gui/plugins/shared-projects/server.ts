@@ -32,6 +32,11 @@ export default async function plugin(room: RoomPluginApi) {
   const pollNow = () => { fresh = true; wake?.(); };
   // Invites already answered, and projects already reported or looked up, since the app started.
   const answered = new Set<string>(), reported = new Set<string>(), asked = new Set<string>(), archiveTries = new Map<string, number>();
+  // Take overs this account handled here (thread -> `taken_at`, "" when the website sent none), saved pending before
+  // each archive and done after it: the website lists one for a week, and a restore by its owner must survive an app
+  // restart (#3782). A pending one is archived again, also after a restart.
+  type Takeovers = Record<string, { at: string; done: boolean }>;
+  let handled: { account: string; takeovers: Takeovers } | null = null;
   const website = (input: { action: string } & Record<string, unknown>) => room.sdk.cloudroom.projectShares(input);
   const publish = () => room.realtime.publish(STATE_CHANNEL, { at: Date.now() });
   const account = async () => (await room.sdk.cloudroom.status().catch(() => null))?.account ?? null;
@@ -62,7 +67,7 @@ export default async function plugin(room: RoomPluginApi) {
       state = next;
       if (next.shares.length) {
         await loadProjects();
-        for (const threadId of next.taken) await archiveTaken(threadId);
+        await archiveTakeovers(me.id, next);
         // A member whose project the website doesn't know yet (accepting could not add it) reports it, once.
         for (const share of next.shares) {
           const projectId = !share.owner && share.joined && !share.project && !reported.has(share.id) ? [...repos].find(([, repo]) => repo === share.repo)?.[0] : undefined;
@@ -82,19 +87,54 @@ export default async function plugin(room: RoomPluginApi) {
     }
   }
 
-  // Someone took this thread over: it leaves its owner's sidebar. A thread this computer doesn't have yet, or an
-  // archive that failed, is tried again at the next polls.
-  async function archiveTaken(threadId: string) {
-    const tries = archiveTries.get(threadId) ?? 0;
-    if (tries >= ARCHIVE_TRIES) return;
-    archiveTries.set(threadId, tries + 1);
+  // Someone took these threads over: each leaves its owner's sidebar, once per take over. Nothing is archived until this
+  // account's saved take overs are read, and each is saved before its archive. Only take overs still listed stay saved.
+  async function archiveTakeovers(userId: string, next: SharesState) {
+    const key = `taken-archived:${userId}`;
+    const save = async (takeovers: Takeovers) => {
+      try { await room.storage.kv.set(key, takeovers); handled = { account: userId, takeovers }; return true; }
+      catch (failure) { room.log.warn(`Could not save archived take overs: ${message(failure)}`); return false; }
+    };
+    if (handled?.account !== userId) {
+      const saved = await room.storage.kv.get<unknown>(key).then((value) => ({ value }), (failure: unknown) => { room.log.warn(`Could not read archived take overs: ${message(failure)}`); return null; });
+      if (!saved) return;
+      handled = { account: userId, takeovers: z.record(z.string(), z.object({ at: z.string(), done: z.boolean() })).catch({}).parse(saved.value ?? {}) };
+    }
+    // Another account signed in during this poll: its answer is not this account's, so nothing is pruned.
+    if ((await account())?.id !== userId) return;
+    const listed = next.taken.map((threadId) => ({ threadId, at: next.taken_at[threadId] ?? "" }));
+    for (const id of archiveTries.keys()) if (!listed.some(({ threadId, at }) => id === `${threadId}@${at}`)) archiveTries.delete(id);
+    const kept = Object.fromEntries(Object.entries(handled.takeovers).filter(([threadId]) => next.taken.includes(threadId)));
+    if (Object.keys(kept).length !== Object.keys(handled.takeovers).length) await save(kept);
+    for (const takeover of listed) if (!await archiveTaken(takeover, save)) return;
+  }
+
+  // A take over matches a saved one for the same thread, by time only when both have one: a new time is a new take over.
+  // Saved pending, archived, then saved done. Only failed archives count toward the tries. False: the save failed, so
+  // nothing more is archived this poll.
+  async function archiveTaken({ threadId, at }: { threadId: string; at: string }, save: (takeovers: Takeovers) => Promise<boolean>) {
+    if (!handled) return true;
+    const seen = handled.takeovers[threadId], same = seen && (!seen.at || !at || seen.at === at);
+    if (same && seen.done) {
+      // A record saved before the website sent times gets this one, so a later take over is told apart.
+      if (!seen.at && at) await save({ ...handled.takeovers, [threadId]: { at, done: true } });
+      return true;
+    }
+    const id = `${threadId}@${at}`;
+    if ((archiveTries.get(id) ?? 0) >= ARCHIVE_TRIES) return true;
     const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
-    if (!thread) return;
+    if (!thread) return true;
+    if (!same && !await save({ ...handled.takeovers, [threadId]: { at, done: false } })) return false;
     if (!thread.archivedAt) {
       try { await room.sdk.threads.archive({ threadId }); }
-      catch (failure) { room.log.warn(`Could not archive taken-over thread ${threadId}: ${message(failure)}`); return; }
+      catch (failure) {
+        room.log.warn(`Could not archive taken-over thread ${threadId}: ${message(failure)}`);
+        archiveTries.set(id, (archiveTries.get(id) ?? 0) + 1);
+        return true;
+      }
     }
-    archiveTries.set(threadId, ARCHIVE_TRIES);
+    await save({ ...handled.takeovers, [threadId]: { at: at || seen?.at || "", done: true } });
+    return true;
   }
 
   room.background.service("poll", {

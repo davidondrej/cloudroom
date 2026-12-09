@@ -634,6 +634,26 @@ export const KIMI_ACP_DIALECT: AcpDialect = {
   steerCancelWaitsForOutput: true,
 };
 
+const DURATION_UNIT_MS = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+} as const;
+
+// Every held agy notice is a limit; one ending "Resets in 93h21m5s." also says when it lifts, so provider-retry and
+// Accounts wait until then instead of an hour (#3995).
+function antigravityLimitError(reply: string): { resetsInMs: number | null } {
+  const reset = /\bResets in ((?:\d+\s*[dhms]\s*)+?)\.?\s*$/u.exec(reply)?.[1];
+  let ms = 0;
+  for (const [, count, unit] of reset?.matchAll(/(\d+)\s*([dhms])/gu) ?? [])
+    ms +=
+      Number(count) * DURATION_UNIT_MS[unit as keyof typeof DURATION_UNIT_MS];
+  return {
+    resetsInMs: reset !== undefined && Number.isSafeInteger(ms) ? ms : null,
+  };
+}
+
 // A signed-out `agy acp` answers session/new with "Authentication required", so the picker offers `agy acp --login`.
 export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   id: "antigravity",
@@ -646,6 +666,7 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
   // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
   limitNotices: ["Individual quota reached", "Third-party quota reached", ANTIGRAVITY_VERIFY_NOTICE],
+  limitError: antigravityLimitError,
   // Only the notice alone is Google's check: a reply that goes on after it streams as it comes.
   mayBeLimitNotice: (reply) => !reply.startsWith(ANTIGRAVITY_VERIFY_NOTICE) || reply.trim() === ANTIGRAVITY_VERIFY_NOTICE,
   noticeError: (notice, agent) =>

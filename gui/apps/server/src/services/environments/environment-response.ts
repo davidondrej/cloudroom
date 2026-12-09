@@ -84,6 +84,12 @@ export function toEnvironmentResponse(row: EnvironmentRow): Environment {
       ...(phase === "parked" && row.teardownMessage !== null
         ? { restoreError: row.teardownMessage }
         : {}),
+      // A removal that kept the folder until its recheck saves why here (#3991).
+      ...(phase === "retiring" &&
+      row.parkedAt === null &&
+      row.teardownMessage !== null
+        ? { keepReason: row.teardownMessage }
+        : {}),
       retireAt: row.retireAt,
       teardown:
         row.teardownStatus === null

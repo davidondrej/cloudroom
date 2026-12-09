@@ -297,6 +297,19 @@ fn failure(r: &Receipt) -> bool {
     !matches!(r.state.as_str(), "completed" | "interrupted")
 }
 
+/// The cause without Antigravity's countdown to its quota reset ("Resets in 93h21m5s"), so each retry of the same
+/// failure doesn't read as new (#3995).
+fn without_countdown(cause: String) -> String {
+    const AT: &str = "Resets in ";
+    let Some(start) = cause.find(AT).map(|i| i + AT.len()) else {
+        return cause;
+    };
+    let end = cause[start..]
+        .find(|c: char| !c.is_ascii_digit() && !" dhms".contains(c))
+        .map_or(cause.len(), |i| start + i);
+    format!("{}{}", &cause[..start], &cause[end..])
+}
+
 /// How a due turn reaches its parent (#1395): `None` when its reply only repeats the one the parent last got, so it is
 /// marked reported, unsent; else the key to remember once it is sent (null for an interruption or empty reply).
 /// A turn a message from its parent started or steered, and an archived or closing child's, always reports, except a
@@ -304,7 +317,9 @@ fn failure(r: &Receipt) -> bool {
 /// alike (#700). Otherwise a failure repeats only one with the same cause, never one without a cause.
 pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cause = |x: &Receipt| (x.error.as_deref().map(words)).filter(|e| !e.is_empty());
+    let cause = |x: &Receipt| {
+        (x.error.as_deref().map(|e| without_countdown(words(e)))).filter(|e| !e.is_empty())
+    };
     let key = if failure(r) {
         Some(format!("failed\n{}", cause(r).unwrap_or_default()))
     } else {

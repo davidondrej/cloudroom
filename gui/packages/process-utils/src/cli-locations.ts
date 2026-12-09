@@ -69,8 +69,8 @@ function providerInstallPaths(cli: string, home: string): string[] {
 
 // Claude's native installer, npm's global bin and agents' own folders (Grok's
 // %USERPROFILE%\.grok\bin, #1256; Cursor's %LOCALAPPDATA%\cursor-agent,
-// #1709; Hermes's %HERMES_HOME%\bin or %LOCALAPPDATA%\hermes\bin, #2715),
-// none always on PATH.
+// #1709; Hermes's %HERMES_HOME%\bin or %LOCALAPPDATA%\hermes\bin, #2715;
+// Antigravity's %LOCALAPPDATA%\agy\bin, #3961), none always on PATH.
 function windowsFallbackCandidates(
   cli: string,
   env: NodeJS.ProcessEnv,
@@ -84,6 +84,9 @@ function windowsFallbackCandidates(
     ...(appData ? [join(appData, "npm", cli)] : []),
     ...(localAppData && cli === "cursor-agent"
       ? [join(localAppData, "cursor-agent", cli)]
+      : []),
+    ...(localAppData && cli === "agy"
+      ? [join(localAppData, "agy", "bin", cli)]
       : []),
     ...(cli === "hermes"
       ? [

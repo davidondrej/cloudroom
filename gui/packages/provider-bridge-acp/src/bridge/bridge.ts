@@ -970,6 +970,15 @@ let cachedModelCatalog: { key: string; catalog: AgentModelCatalog } | null =
   null;
 const SESSION_MODEL_DISCOVERY_TTL_MS = 60_000;
 const DISCOVERY_SESSION_DELETE_TIMEOUT_MS = 5_000;
+// Under the runtime's 5 s stop timeout: its kill of the bridge's group would also skip the temp folder's cleanup.
+const DISCOVERY_STOP_WAIT_MS = 4_000;
+// Each model discovery's agent, until its probe session's delete ends. The bridge exits only after them: the runtime
+// then ends the bridge's process group, and a delete still running with it (#4037).
+const runningDiscoveries = new Set<{
+  connection: AcpAgentConnection;
+  stopped: boolean;
+  cleanedUp: Promise<void>;
+}>();
 let cachedSessionDiscoveredModels: {
   key: string;
   models: AvailableModel[];
@@ -1104,9 +1113,22 @@ async function loadSessionDiscoveredModels(
     onExit: () => {},
   });
 
+  let cleanUp!: () => void;
+  const discovery = {
+    connection,
+    stopped: false,
+    cleanedUp: new Promise<void>((resolve) => {
+      cleanUp = resolve;
+    }),
+  };
+  runningDiscoveries.add(discovery);
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let probeSessionId: string | undefined;
   const timedOut = acpModelListTimeoutError(dialect);
+  // A list a stop cut short fails, so the server keeps its last good one rather than "Agent default" (#4037).
+  const stopped = new Error(
+    "Model discovery stopped because the agent's bridge is shutting down.",
+  );
   const timeoutReached = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
       void connection.kill({ descendants: true });
@@ -1184,6 +1206,9 @@ async function loadSessionDiscoveredModels(
               buildAcpNativeReasoningSupport(reasoningOption),
             ]),
           );
+    if (discovery.stopped) {
+      throw stopped;
+    }
     const models =
       reasoningByModel === null
         ? configOptionModels
@@ -1195,6 +1220,9 @@ async function loadSessionDiscoveredModels(
     };
     return { models };
   } catch (error) {
+    if (discovery.stopped) {
+      throw stopped;
+    }
     if (error === timedOut) {
       throw error;
     }
@@ -1222,20 +1250,37 @@ async function loadSessionDiscoveredModels(
       probeSessionId === undefined
         ? undefined
         : dialect?.deleteSessionArgs?.(agent.args, probeSessionId);
-    if (deleteArgs !== undefined) {
-      // Best effort, in the background once the agent is gone: a delete never fails or slows the list.
-      void exited
-        .then(() =>
-          execPortableFile(agent.command, deleteArgs, {
-            cwd: agent.cwd ?? process.cwd(),
-            env: childEnv,
-            timeoutMs: DISCOVERY_SESSION_DELETE_TIMEOUT_MS,
-          }),
-        )
-        // Not logged: the error quotes the whole command, which can carry a key (`env OPENAI_API_KEY=… opencode`).
-        .catch(() => undefined);
-    }
+    // Best effort, in the background once the agent is gone: a delete never fails or slows the list.
+    void exited
+      .then(() =>
+        deleteArgs === undefined
+          ? undefined
+          : execPortableFile(agent.command, deleteArgs, {
+              cwd: agent.cwd ?? process.cwd(),
+              env: childEnv,
+              timeoutMs: DISCOVERY_SESSION_DELETE_TIMEOUT_MS,
+            }),
+      )
+      // Not logged: the error quotes the whole command, which can carry a key (`env OPENAI_API_KEY=… opencode`).
+      .catch(() => undefined)
+      .finally(() => {
+        runningDiscoveries.delete(discovery);
+        cleanUp();
+      });
   }
+}
+
+// Ends running discoveries' agents, so their probe sessions are deleted before the bridge exits (#4037).
+function endDiscoveries(): Promise<unknown> {
+  const ended = Array.from(runningDiscoveries, (discovery) => {
+    discovery.stopped = true;
+    void discovery.connection.kill({ descendants: true });
+    return discovery.cleanedUp;
+  });
+  return Promise.race([
+    Promise.all(ended),
+    delay(DISCOVERY_STOP_WAIT_MS, undefined, { ref: false }),
+  ]);
 }
 
 async function discoverAcpNativeReasoningByModel(args: {
@@ -4129,7 +4174,14 @@ if (process.argv.includes("--mcp-stdio")) {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   onClose: () => {
-    void stopAllSessions().finally(() => {
+    const stopped = [stopAllSessions(), endDiscoveries()];
+    void Promise.allSettled(stopped).finally(() => {
+      process.exit(0);
+    });
+  },
+  // The runtime stops a bridge with SIGTERM. Exiting, not dying by it, still removes the bridge's temp folder.
+  onSigterm: () => {
+    void endDiscoveries().finally(() => {
       process.exit(0);
     });
   },

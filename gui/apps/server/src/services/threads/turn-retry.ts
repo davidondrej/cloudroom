@@ -16,6 +16,7 @@ import {
   providerErrorCategorySchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
 } from "@cloudroom/domain";
 import type {
@@ -242,20 +243,26 @@ function retryInput(
   };
 }
 
-/** Whether the thread moved to another provider after the failed request (ADR 0211). */
-function switchedProviderSince(
+/**
+ * Whether the thread moved to another provider after a request's sequence, or after a time in ms (ADR 0211). An
+ * unstarted side chat's switch writes a model pick naming both providers instead (#4018).
+ */
+export function switchedProviderSince(
   deps: Pick<TurnRetryDeps, "db">,
-  args: { threadId: string; failed: FailedTurnRecord },
+  threadId: string,
+  since: { sequence: number } | { at: number },
 ): boolean {
   const row = deps.db
     .select({ sequence: events.sequence })
     .from(events)
     .where(
       and(
-        eq(events.threadId, args.threadId),
+        eq(events.threadId, threadId),
         eq(events.type, "system/operation"),
-        gt(events.sequence, args.failed.requestSequence),
-        sql`json_extract(${events.data}, '$.operation') = ${THREAD_HARNESS_SWITCH_OPERATION}`,
+        "sequence" in since
+          ? gt(events.sequence, since.sequence)
+          : gt(events.createdAt, since.at),
+        sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
         sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
       ),
     )
@@ -284,7 +291,9 @@ function refuseRejectedModelReplay(
   const errorInfo = loadProviderError(deps.db, failed)?.errorInfo;
   if (
     !MODEL_NOT_FOUND_CODES.has(errorInfo?.providerCode ?? "") ||
-    switchedProviderSince(deps, failed)
+    switchedProviderSince(deps, args.thread.id, {
+      sequence: args.failed.requestSequence,
+    })
   ) {
     return;
   }
@@ -327,7 +336,12 @@ function retryExecution(
   serviceTier?: SendMessageRequest["serviceTier"];
   permissionMode?: PermissionMode;
 } {
-  if (switchedProviderSince(deps, args)) return {};
+  if (
+    switchedProviderSince(deps, args.threadId, {
+      sequence: args.failed.requestSequence,
+    })
+  )
+    return {};
   const { execution } = args.failed.request;
   const permissionMode = permissionModeSchema.safeParse(
     execution.permissionMode,

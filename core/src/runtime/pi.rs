@@ -91,8 +91,70 @@ pub(super) fn command(
     Ok((command, path, helper))
 }
 
-pub(super) async fn apply_thinking(handle: &Handle, reasoning: &str) -> io::Result<()> {
-    let level = if reasoning == "none" {
+fn fit_thinking_level<'a>(requested: &str, levels: &[&'a str]) -> Option<&'a str> {
+    const ORDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let rank = |level: &str| ORDER.iter().position(|known| *known == level).unwrap_or(0);
+    if let Some(&exact) = levels.iter().find(|&&value| value == requested) {
+        return Some(exact);
+    }
+    levels
+        .iter()
+        .copied()
+        .filter(|level| rank(level) <= rank(requested))
+        .max_by_key(|level| rank(level))
+        .or_else(|| levels.iter().copied().min_by_key(|level| rank(level)))
+}
+
+/// Maps known Pi startup stderr lines to safe, fixed messages. Never emits raw stderr.
+fn stderr_hint(stderr: &str) -> Option<&'static str> {
+    for line in stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(40)
+    {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("unknown provider") {
+            return Some(
+                "This Pi model provider is not available in Cloud. Use a cloud provider or run this model locally.",
+            );
+        }
+        if lower.contains("unsupported pi version") {
+            return Some("The sandbox's Pi CLI is too old for this session.");
+        }
+        if lower.contains("no api key") || lower.contains("provider is not configured") {
+            return Some("Missing API key for this Pi provider in Cloud.");
+        }
+        if lower.contains("no models available")
+            || (lower.contains("model ") && lower.contains("not found"))
+        {
+            return Some("This Pi model is not available in Cloud. Pick another model.");
+        }
+    }
+    None
+}
+
+async fn explain_start_error(handle: &Handle, error: io::Error) -> io::Error {
+    let message = error.to_string();
+    if !message.contains("harness response lost") && !message.contains("harness unavailable") {
+        return error;
+    }
+    // Give the stderr reader a brief tick to drain lines flushed right before exit.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let stderr = handle.stderr_tail();
+    match stderr_hint(&stderr) {
+        Some(hint) => io::Error::new(error.kind(), hint),
+        None => error,
+    }
+}
+
+pub(super) async fn apply_thinking(
+    handle: &Handle,
+    reasoning: &str,
+    clamp: bool,
+) -> io::Result<Option<String>> {
+    let requested = if reasoning == "none" {
         "off"
     } else {
         reasoning
@@ -100,9 +162,17 @@ pub(super) async fn apply_thinking(handle: &Handle, reasoning: &str) -> io::Resu
     let supported = handle
         .call("get_available_thinking_levels", json!({}))
         .await?;
-    let levels = supported["levels"].as_array().cloned().unwrap_or_default();
-    if !levels.iter().any(|value| value == level) {
-        let levels: Vec<&str> = levels.iter().filter_map(Value::as_str).collect();
+    let levels: Vec<&str> = supported["levels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let level = if levels.contains(&requested) {
+        requested
+    } else if clamp && let Some(fitted) = fit_thinking_level(requested, &levels) {
+        fitted
+    } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -110,7 +180,7 @@ pub(super) async fn apply_thinking(handle: &Handle, reasoning: &str) -> io::Resu
                 levels.join(", ")
             ),
         ));
-    }
+    };
     handle
         .call("set_thinking_level", json!({"level":level}))
         .await?;
@@ -121,12 +191,22 @@ pub(super) async fn apply_thinking(handle: &Handle, reasoning: &str) -> io::Resu
             "Pi did not apply the selected thinking level",
         ));
     }
-    Ok(())
+    Ok((level != requested).then(|| if level == "off" { "none" } else { level }.to_owned()))
 }
 
 pub(super) async fn start(handle: &Handle) -> io::Result<String> {
-    if let Some(reasoning) = handle.reasoning.as_deref() {
-        apply_thinking(handle, reasoning).await?;
+    match start_inner(handle).await {
+        Ok(id) => Ok(id),
+        Err(error) => Err(explain_start_error(handle, error).await),
+    }
+}
+
+async fn start_inner(handle: &Handle) -> io::Result<String> {
+    if let Some(reasoning) = handle.reasoning.as_deref()
+        && let Some(clamped) = apply_thinking(handle, reasoning, true).await?
+        && super::pi_reasoning_accepted(&clamped)
+    {
+        handle.remember_baseline(&clamped);
     }
     let state = handle.call("get_state", json!({})).await?;
     if handle.reasoning.is_none()

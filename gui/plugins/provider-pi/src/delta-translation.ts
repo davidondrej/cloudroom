@@ -1032,6 +1032,8 @@ const PI_HTTP_STATUS_CATEGORY = {
   503: "overloaded",
   529: "overloaded",
 } as const;
+const PI_CONTEXT_WINDOW_ERROR =
+  /exceed_context_size_error|context_length_exceeded|exceeds the available context (?:size|budget)|context size has been exceeded|(?:longer|greater) than the context length|maximum context length/i;
 const PI_BILLING_ERROR =
   /purchase pre-paid credits|insufficient (?:balance|credits?|funds?)|credit balance is too low|payment required/i;
 const PI_RATE_LIMIT_ERROR =
@@ -1054,15 +1056,17 @@ function piErrorInfo(detail: string) {
     statusCategory ??
     (PI_NETWORK_ERROR.test(trimmed)
       ? ("connection-failed" as const)
-      : PI_BILLING_ERROR.test(trimmed)
-        ? ("billing" as const)
-        : PI_RATE_LIMIT_ERROR.test(trimmed)
-          ? ("rate-limit" as const)
-          : PI_OVERLOADED_ERROR.test(trimmed)
-            ? ("overloaded" as const)
-            : PI_UNAUTHORIZED_ERROR.test(trimmed)
-              ? ("unauthorized" as const)
-              : null);
+      : PI_CONTEXT_WINDOW_ERROR.test(trimmed)
+        ? ("context-window-exceeded" as const)
+        : PI_BILLING_ERROR.test(trimmed)
+          ? ("billing" as const)
+          : PI_RATE_LIMIT_ERROR.test(trimmed)
+            ? ("rate-limit" as const)
+            : PI_OVERLOADED_ERROR.test(trimmed)
+              ? ("overloaded" as const)
+              : PI_UNAUTHORIZED_ERROR.test(trimmed)
+                ? ("unauthorized" as const)
+                : null);
   return category
     ? {
         errorInfo: {

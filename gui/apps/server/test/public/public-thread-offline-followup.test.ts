@@ -35,6 +35,7 @@ import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
   seedHost,
+  seedEvent,
   seedProjectWithSource,
   seedSession,
   seedThread,
@@ -305,10 +306,38 @@ describe("offline host follow-ups", () => {
         projectId: project.id,
         environmentId: environment.id,
       });
+      const queued = createQueuedThreadMessage(harness.db, harness.hub, {
+        threadId: thread.id,
+        content: [{ type: "text", text: "Queued work", mentions: [] }],
+        model: "claude-opus-5-5",
+        reasoningLevel: "max",
+        permissionMode: "full",
+        serviceTier: "default",
+        waitingOn: { kind: "thread-busy" },
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: null,
+      });
+      // Queued on another agent, then the thread switched and ran here: it goes, and is held, on this agent's model (#4018).
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        sequence: 1,
+        type: "system/operation",
+        scope: { kind: "thread" },
+        createdAt: queued.createdAt + 1,
+        data: {
+          operation: "harness_switch",
+          operationId: "op-switch",
+          status: "completed",
+          message: "Switched",
+          metadata: { from: "claude-code", to: thread.providerId },
+        },
+      });
       seedThreadRuntimeState(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
         providerThreadId: "provider-unconfirmed",
+        sequenceStart: 2,
       });
       const connect = () => {
         const session = seedSession(harness.deps, host.id);
@@ -331,18 +360,6 @@ describe("offline host follow-ups", () => {
           queueMicrotask(() => onDaemonSocketClose(harness.deps, session.id));
         }
       };
-      const queued = createQueuedThreadMessage(harness.db, harness.hub, {
-        threadId: thread.id,
-        content: [{ type: "text", text: "Queued work", mentions: [] }],
-        model: "gpt-5",
-        reasoningLevel: "medium",
-        permissionMode: "full",
-        serviceTier: "default",
-        waitingOn: { kind: "thread-busy" },
-        sendAt: null,
-        payload: { kind: "inline" },
-        systemNotice: null,
-      });
       const sendNow = await harness.app.request(
         `/api/v1/threads/${thread.id}/queued-messages/${queued.id}/send`,
         {
@@ -364,6 +381,8 @@ describe("offline host follow-ups", () => {
         payloadKind: "retry",
         sortKey: queued.sortKey,
         failureReason: expect.stringContaining("It may still arrive"),
+        model: "gpt-5",
+        reasoningLevel: "medium",
       });
       connect();
       await runQueuedMessageDispatch(harness.deps, {

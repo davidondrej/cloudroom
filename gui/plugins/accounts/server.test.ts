@@ -215,6 +215,13 @@ it("Antigravity self-heals when a foreign token overwrites the shared file and r
       provider: "acp-antigravity",
       id: "b",
     });
+    // agy rewrites in place, so two refreshes at once can leave a longer login's tail after this one (#3996): still
+    // ours, so cut clean for agy and never backed up as another login (the restore below gets This Mac's).
+    await fs.appendFile(file(dataDir), 'ken_email":"b@example.com"}');
+    await turn("after-tail");
+    expect(await fs.readFile(file(dataDir), "utf8")).toBe(
+      login("grant-b", "b@example.com"),
+    );
     // Simulate agy falling back from Keychain and overwriting the shared file with This Mac's token.
     await fs.writeFile(file(dataDir), login("grant-mac", "mac@example.com"));
     const env = await turn("after-clobber");
@@ -290,10 +297,31 @@ it("Antigravity fails closed with ProviderLoginError when the selected account l
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).name).toBe("ProviderLoginError");
     expect((thrown as Error).message).toContain("b@example.com");
+    expect((thrown as Error).message).toContain("login can't be read");
     const listed = (await harness.callRpc("accounts.list", {
       provider: "acp-antigravity",
     })) as Array<{ id: string; error: string | null }>;
     expect(listed.find((entry) => entry.id === "b")?.error).toBeTruthy();
+    // A tail a longer login left after this one (agy rewrites in place) is cut off, in the account's own file too.
+    // A login that really is broken still says so plainly, never a JSON.parse position (#3996).
+    const turn = (threadId: string) =>
+      harness.resolveProviderEnv("acp-antigravity", {
+        threadId,
+        projectId: "p",
+        hostId: "h",
+      });
+    const token = ".gemini/antigravity-cli/antigravity-oauth-token";
+    const own = path.join(dataDir, "plugins/accounts/antigravity/b", token);
+    const login = JSON.stringify({
+      token: { access_token: "fake", refresh_token: "grant-b" },
+    });
+    await fs.mkdir(path.dirname(own), { recursive: true });
+    await fs.writeFile(own, `${login}ant-b"}}`);
+    await turn("t2");
+    expect(await fs.readFile(own, "utf8")).toBe(login);
+    expect(await fs.readFile(path.join(dataDir, token), "utf8")).toBe(login);
+    await fs.writeFile(own, login.slice(0, 30));
+    await expect(turn("t3")).rejects.toThrow("login can't be read");
   } finally {
     vi.unstubAllEnvs();
   }

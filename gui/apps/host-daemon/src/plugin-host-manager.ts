@@ -16,6 +16,7 @@ import { jsonValueSchema, type JsonValue } from "@cloudroom/domain";
 import {
   createPluginProcessTempDir,
   ensurePluginProcessDataDir,
+  nodeModeExecPath,
   sanitizeInheritedChildProcessEnv,
 } from "@cloudroom/process-utils";
 import type { HostDaemonLogger } from "./logger.js";
@@ -721,6 +722,7 @@ export class PluginHostManager {
         defaultWorkerEntryPath(),
         [artifactPath, command.pluginId, command.generation, dataDir, tempDir],
         {
+          execPath: nodeModeExecPath(),
           env: sanitizeInheritedChildProcessEnv({
             env: process.env,
             ...(shellPath !== undefined ? { shellPath } : {}),

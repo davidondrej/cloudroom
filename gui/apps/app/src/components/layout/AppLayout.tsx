@@ -135,8 +135,7 @@ import { wsManager } from "@/lib/ws";
 import { isPhoneRelay } from "@/cloud/cloud-mode";
 import { appToast } from "@/components/ui/app-toast";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { countPanes, findPaneByThread } from "@/lib/split-layout";
-import { applyThreadOpenToLayout } from "@/views/thread-detail/splitThreadNavigation";
+import { countPanes } from "@/lib/split-layout";
 import { useAppSettingsRouteMemory } from "@/hooks/useAppSettingsRouteMemory";
 import {
   useSetRootComposeIntent,
@@ -591,29 +590,6 @@ export function AppLayout({ children }: AppLayoutProps) {
   const { appRoutePath, settingsRoutePath } = useAppSettingsRouteMemory();
   const setRootComposeProjectId = useSetRootComposeProjectId();
   const setRootComposeIntent = useSetRootComposeIntent();
-  useEffect(
-    () =>
-      wsManager.onThreadOpen((signal) => {
-        const route = getThreadRoutePath({
-          projectId: signal.projectId,
-          threadId: signal.threadId,
-        });
-        const current = store.get(splitLayoutAtom);
-        const alreadyOpen =
-          current !== null &&
-          findPaneByThread(current.root, signal.threadId) !== null;
-        const next = applyThreadOpenToLayout(
-          current,
-          { projectId: signal.projectId, threadId: signal.threadId },
-          isCompactViewport ? "replace" : signal.split,
-        );
-        if (next !== current) {
-          store.set(splitLayoutAtom, next);
-        }
-        void navigate(route, alreadyOpen ? { replace: true } : undefined);
-      }),
-    [isCompactViewport, navigate, store],
-  );
   // Alert the local desktop when a new phone or other computer connects over Cloudroom Connect.
   useEffect(
     () =>

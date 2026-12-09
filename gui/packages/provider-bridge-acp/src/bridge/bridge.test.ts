@@ -30,7 +30,7 @@ import type {
   CapturedBridgeJsonRpcOutput,
 } from "@cloudroom/provider-bridge-protocol/testing";
 
-import { handleLine } from "./bridge.js";
+import { experimental_providerBridge, handleLine } from "./bridge.js";
 import { ACP_BRIDGE_NO_ACTIVE_TURN_ERROR_CODE } from "../bridge-protocol.js";
 import { ACP_BRIDGE_MCP_SERVER_NAME } from "./tool-proxy-mcp.js";
 
@@ -1329,6 +1329,78 @@ describe("acp bridge", () => {
       vi.useRealTimers();
     }
   });
+
+  // A list the stop cut short fails, so the server keeps its last good one rather than "Agent default".
+  it.each<{
+    stopAt: string | null;
+    envVars: Record<string, string>;
+    deleted: RegExp;
+  }>([
+    { stopAt: null, envVars: {}, deleted: /^fake-sess-\d+\n$/u },
+    // session/new has answered; the per-model reasoning probe hangs until the stop ends the agent.
+    {
+      stopAt: "session/set_config_option",
+      envVars: {
+        FAKE_ACP_THOUGHT_LEVEL_CONFIG: "1",
+        FAKE_ACP_HANG_SET_CONFIG: "1",
+      },
+      deleted: /^fake-sess-\d+\n$/u,
+    },
+    // No session id yet, so nothing to delete.
+    {
+      stopAt: "session/new",
+      envVars: { FAKE_ACP_SESSION_NEW_DELAY_MS: "10000" },
+      deleted: /^$/u,
+    },
+  ])(
+    "exits on SIGTERM only once discovery's probe session is deleted (stop at: $stopAt, #4037)",
+    async ({ stopAt, envVars, deleted }) => {
+      const deleteLog = join(workspaceDir, "deleted-sessions.txt");
+      const requestLog = join(workspaceDir, "discovery-requests.txt");
+      let deletedAtExit: string | null = null;
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+        deletedAtExit = existsSync(deleteLog)
+          ? readFileSync(deleteLog, "utf8")
+          : "";
+      }) as never);
+      try {
+        const modelListId = sendModelList({
+          dialectId: "opencode",
+          agent: { command: process.execPath, args: [FAKE_AGENT_PATH, "acp"] },
+          envVars: {
+            ...envVars,
+            FAKE_ACP_MODEL_CONFIG: "1",
+            FAKE_ACP_DELETE_LOG: deleteLog,
+            FAKE_ACP_REQUEST_LOG: requestLog,
+          },
+        });
+        await (stopAt === null
+          ? waitForResponse(modelListId)
+          : waitFor(
+              () =>
+                (existsSync(requestLog) &&
+                  readFileSync(requestLog, "utf8").includes(
+                    `"method":"${stopAt}"`,
+                  )) ||
+                undefined,
+              stopAt,
+            ));
+        experimental_providerBridge.onSigterm?.();
+        expect(
+          await waitFor(() => deletedAtExit ?? undefined, "the bridge to exit"),
+        ).toMatch(deleted);
+        expect((await waitForResponse(modelListId)).error).toEqual(
+          stopAt === null
+            ? undefined
+            : expect.objectContaining({
+                message: expect.stringContaining("shutting down"),
+              }),
+        );
+      } finally {
+        exit.mockRestore();
+      }
+    },
+  );
 
   it("falls back to the synthetic model when ACP-native session discovery has no model option", async () => {
     const modelListId = sendModelList();
@@ -3709,8 +3781,12 @@ describe("acp bridge", () => {
     expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
   });
 
-  it("fails an Antigravity turn whose reply is its quota notice, as a limit", async () => {
-    const { providerThreadId } = await startThread({ dialectId: "antigravity" });
+  it("fails an Antigravity turn whose reply is its quota notice, as a limit blocked until its reset (#3995)", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      providerId: "acp-antigravity",
+    });
+    const sentAt = Date.now();
     await waitForResponse(
       sendTurnRequest("turn/start", providerThreadId, {
         input: [{ type: "text", text: "quota-reply", mentions: [] }],
@@ -3723,6 +3799,21 @@ describe("acp bridge", () => {
       detail: "Individual quota reached. Resets in 24m24s.",
       errorInfo: { category: "rate-limit", httpStatusCode: 429 },
     });
+    const updates = threadEventsOfType("provider/rateLimits/updated") as {
+      rateLimits: {
+        providerId: string;
+        status: string;
+        windows: { resetsAtMs: number }[];
+      };
+    }[];
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.rateLimits).toMatchObject({
+      providerId: "acp-antigravity",
+      status: "blocked",
+    });
+    expect(
+      updates[0]?.rateLimits.windows[0]?.resetsAtMs,
+    ).toBeGreaterThanOrEqual(sentAt + 1_464_000);
   });
 
   it("fails an Antigravity turn whose reply is Google's account check, as a plain error", async () => {

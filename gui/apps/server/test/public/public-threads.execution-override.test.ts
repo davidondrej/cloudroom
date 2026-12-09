@@ -22,11 +22,14 @@ import {
   seedEnvironment,
   seedHostSession,
   seedProjectWithSource,
+  seedQueuedMessage,
   seedStoredEvent,
   seedThread,
   seedThreadRuntimeState,
 } from "../helpers/seed.js";
+import { textInput } from "../helpers/prompt-input.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import type { TestAppHarness } from "../helpers/test-app.js";
 
 function stubProviderCatalog(
@@ -232,6 +235,51 @@ describe("PATCH /threads/:id execution override", () => {
       },
     );
   }
+
+  it("sends a message scheduled before an unstarted side chat's switch on the new agent's model (#4018)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-4018-side-chat",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        providerId: "claude-code",
+        originKind: "fork",
+      });
+      registerSwitchHost(harness, { host, session });
+      seedQueuedMessage(harness.deps, {
+        threadId: thread.id,
+        content: textInput("Scheduled first message"),
+        model: "claude-opus-4-8",
+        reasoningLevel: "max",
+        waitingOn: { kind: "time" },
+        sendAt: Date.now() + 60_000,
+      });
+
+      const switched = await patchThread(harness, thread.id, {
+        providerId: "codex",
+        model: "gpt-5",
+      });
+      expect(switched.status).toBe(200);
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "time-reached",
+        now: Date.now() + 120_000,
+      });
+
+      const request = listEvents(harness.db, { threadId: thread.id }).find(
+        (event) => event.type === "client/turn/requested",
+      );
+      expect(JSON.parse(request?.data ?? "{}").execution?.model).toBe("gpt-5");
+    });
+  });
 
   it("answers before the relay's 30 s when the old agent is slow to stop, and never switches later", async () => {
     await withTestHarness(async (harness) => {

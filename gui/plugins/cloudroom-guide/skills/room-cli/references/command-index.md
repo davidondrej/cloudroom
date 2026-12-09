@@ -211,7 +211,6 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread show`
 - `room-cli thread log`
 - `room-cli thread output`
-- `room-cli thread open`
 - `room-cli thread pane`
 - `room-cli thread section`
 - `room-cli thread section list`

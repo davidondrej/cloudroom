@@ -699,7 +699,7 @@ export function ClaudeConnectionPanel({
 }
 
 /** The time, ticking every second while `since` is set. */
-function useTicking(since: number | null | undefined): number {
+export function useTicking(since: number | null | undefined): number {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!since) return;

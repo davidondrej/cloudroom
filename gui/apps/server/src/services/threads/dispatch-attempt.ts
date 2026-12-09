@@ -12,6 +12,7 @@ import {
   getEnvironment,
   getThread,
   isThreadQueueAutoSendPaused,
+  listQueuedThreadMessages,
   listRunningThreads,
   type ClaimedQueuedThreadMessageRow,
   type DbTransaction,
@@ -65,6 +66,7 @@ import {
   holdUnconfirmedQueuedMessage,
   recordQueuedMessageWait,
   settleQueueRowDispatched,
+  waitsForScheduledStart,
   type QueuedDispatchMessage,
 } from "./queue-waits.js";
 import { applyLoggedThreadLifecycleEventInTransaction } from "./lifecycle-outcome.js";
@@ -696,6 +698,21 @@ async function runDispatchAttempt(
       }
     }
 
+    // A scheduled first message starts the thread, even while a drain sends it (#4040).
+    if (
+      !sendNow &&
+      thread.status === "pending" &&
+      waitsForScheduledStart(
+        thread,
+        claimed?.id ?? null,
+        queuePayload.kind === "inline" && queuePayload.fromComposer === true,
+        listQueuedThreadMessages(deps.db, thread.id, { includeClaimed: true }),
+      )
+    ) {
+      continued.outcome = waitOn({ kind: "thread-busy" }, null);
+      return;
+    }
+
     if (firstDispatch) {
       admitted.value = await admitPendingThread(deps, {
         claimed,
@@ -838,6 +855,7 @@ async function runDispatchAttempt(
         ) {
           holdUnconfirmedQueuedMessage(deps, {
             claimed,
+            execution,
             requestId: savedRequestId,
             retryOf,
           });

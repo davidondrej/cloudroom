@@ -76,6 +76,10 @@ import { providerInputsControlRequired } from "@/components/pickers/environment-
 import { useMachineProviderInputs } from "@/components/pickers/machine-provider-inputs";
 import { formatModelLoadErrorText } from "@/components/pickers/model-load-error-message";
 import {
+  UncensoredGateDialog,
+  useUncensoredSubmitGate,
+} from "@/components/pickers/UncensoredGateDialog";
+import {
   NewThreadPromptBox,
   type NewThreadPromptBoxProps,
 } from "@/components/promptbox/NewThreadPromptBox";
@@ -117,7 +121,10 @@ const CLOUD_TARGET_KEY = "cloudroom.cloudTarget";
 import type { ExecutionPermissionConfig } from "@/components/promptbox/ExecutionControls";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { useComposerTextEffects } from "@/lib/composer-text-effects";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import {
+  getMutationErrorMessage,
+  getUploadErrorMessage,
+} from "@/lib/mutation-errors";
 import { promptHistoryEntriesToDrafts } from "@/lib/prompt-history";
 import { usePromptHistoryEnabled } from "@/hooks/usePromptHistoryEnabled";
 import {
@@ -586,6 +593,21 @@ export function selectCloudForNewThreads() {
   window.dispatchEvent(new Event(SELECT_CLOUD_EVENT));
 }
 
+async function runWithBusyFlag<T>(
+  busyRef: { current: boolean },
+  setBusy: (busy: boolean) => void,
+  run: () => Promise<T>,
+): Promise<T> {
+  busyRef.current = true;
+  setBusy(true);
+  try {
+    return await run();
+  } finally {
+    busyRef.current = false;
+    setBusy(false);
+  }
+}
+
 export function NewThreadComposer({
   projectId: requestedProjectId,
   onProjectChange,
@@ -696,9 +718,10 @@ export function NewThreadComposer({
   );
   const projectOptions = useMemo(
     () =>
-      sidebarNavigationQuery.data?.projects.map(({ id, name, updatedAt, threads }) => ({
+      sidebarNavigationQuery.data?.projects.map(({ id, name, updatedAt, threads, gitRemoteUrl }) => ({
         id,
         name,
+        gitRemoteUrl,
         // Its newest thread: the picker lists recently used projects first.
         updatedAt: Math.max(updatedAt, ...threads.map((thread) => thread.updatedAt)),
       })) ?? [],
@@ -821,12 +844,13 @@ export function NewThreadComposer({
     seed?.environment ?? null,
     seed?.executionTarget ?? null,
   ]);
+  const seedEnvironment = seed?.environment;
   const environmentSeed = useMemo(
     () =>
-      seed?.environment === undefined
+      seedEnvironment === undefined
         ? null
-        : newThreadEnvironmentArgsToSeed(seed.environment),
-    [seed?.environment],
+        : newThreadEnvironmentArgsToSeed(seedEnvironment),
+    [seedEnvironment],
   );
   const { value: storedMachineId, setValue: setStoredMachineId } =
     usePromptBoxMachinePreference(projectId);
@@ -1103,6 +1127,11 @@ export function NewThreadComposer({
     supportsUltraFast,
     clearReuseEnvironment,
   } = creationOptions;
+  const {
+    checkBeforeSubmit: checkUncensoredBeforeSubmit,
+    gate: uncensoredGate,
+    setGate: setUncensoredGate,
+  } = useUncensoredSubmitGate(selectedProviderId);
   const isLocalOnlyModel =
     activeModel?.localOnly === true ||
     /^(?:custom:)?(?:ollama|lmstudio|lm-studio|llamacpp|llama\.cpp|vllm|mlx|localai|local)(?:[:/]|$)/iu.test(
@@ -1654,9 +1683,7 @@ export function NewThreadComposer({
       if (!projectId || files.length === 0 || isUploadingRef.current) return;
       const capturedTarget = `${projectId}\0${promptDraft.storageKey}`;
       setComposerError(null);
-      isUploadingRef.current = true;
-      setIsUploading(true);
-      try {
+      await runWithBusyFlag(isUploadingRef, setIsUploading, async () => {
         for (const file of files) {
           try {
             const uploaded = await uploadPromptAttachment.mutateAsync({
@@ -1668,21 +1695,15 @@ export function NewThreadComposer({
           } catch (error) {
             if (currentUploadTargetRef.current === capturedTarget) {
               setComposerError(
-                getMutationErrorMessage({
-                  error,
-                  fallbackMessage: "Attachment upload failed",
-                }),
+                getUploadErrorMessage(error, "Attachment upload failed"),
               );
             }
             break;
           }
         }
-      } finally {
-        isUploadingRef.current = false;
-        setIsUploading(false);
-      }
+      });
     },
-    [projectId, promptDraft, uploadPromptAttachment],
+    [projectId, promptDraft, setComposerError, setIsUploading, uploadPromptAttachment],
   );
   const handleProjectChange = useCallback(
     async (nextProjectId: string | null) => {
@@ -1698,36 +1719,42 @@ export function NewThreadComposer({
       const attachmentPaths = getProjectStoredPromptAttachmentPaths(
         promptDraft.getCurrent().attachments,
       );
-      isCopyingAttachmentsRef.current = true;
-      setIsCopyingAttachments(true);
-      try {
-        if (attachmentPaths.length > 0) {
-          setComposerError(null);
-          try {
-            await sdk.projects.attachments.copy({
-              projectId: nextValue,
-              sourceProjectId: projectId,
-              paths: attachmentPaths,
-            });
-          } catch (error) {
-            setComposerError(
-              getMutationErrorMessage({
-                error,
-                fallbackMessage:
-                  "Attachments could not be moved to the selected project",
-              }),
-            );
-            return;
+      await runWithBusyFlag(
+        isCopyingAttachmentsRef,
+        setIsCopyingAttachments,
+        async () => {
+          if (attachmentPaths.length > 0) {
+            setComposerError(null);
+            try {
+              await sdk.projects.attachments.copy({
+                projectId: nextValue,
+                sourceProjectId: projectId,
+                paths: attachmentPaths,
+              });
+            } catch (error) {
+              setComposerError(
+                getMutationErrorMessage({
+                  error,
+                  fallbackMessage:
+                    "Attachments could not be moved to the selected project",
+                }),
+              );
+              return;
+            }
           }
-        }
-        snapshotDraftBeforeOptionChange();
-        await onProjectChange(nextValue);
-      } finally {
-        isCopyingAttachmentsRef.current = false;
-        setIsCopyingAttachments(false);
-      }
+          snapshotDraftBeforeOptionChange();
+          await onProjectChange(nextValue);
+        },
+      );
     },
-    [onProjectChange, projectId, promptDraft, snapshotDraftBeforeOptionChange],
+    [
+      onProjectChange,
+      projectId,
+      promptDraft,
+      setComposerError,
+      setIsCopyingAttachments,
+      snapshotDraftBeforeOptionChange,
+    ],
   );
 
   const reuseEnvironmentId =
@@ -1989,44 +2016,45 @@ export function NewThreadComposer({
           request,
         );
       const submittedPickRevision = pickRevisionRef.current;
-      isSubmittingRef.current = true;
-      setIsSubmitting(true);
+      const shouldPersistLocalProviderEnv =
+        pickedEnvironment?.target === "local" &&
+        parseEnvironmentValue(effectiveEnvironmentValue)?.type === "provider";
+      const nextStoredMachineId = providerHostId ?? "";
       setComposerError(null);
-      try {
-        await onSubmit(request);
-        promptDraft.clearIfCurrentMatches(submittedDraft);
-        if (executionTarget === "cloud")
-          clearCloudroomRequestId(promptDraft.storageKey);
-        clearReuseEnvironment();
-        if (selectionScope === "new-thread") {
-          saveNewThreadMachine(projectId, seededMachine, storedExecutionTarget, executionTarget, pickedLocal);
-        }
-        if (pickRevisionRef.current === submittedPickRevision) {
-          setUserPickedEnvironment(null);
-          if (selectionScope === "new-thread") {
-            if (
-              pickedEnvironment?.target === "local" &&
-              parseEnvironmentValue(effectiveEnvironmentValue)?.type === "provider"
-            ) {
-              setCreationEnvironmentSelectionValue(effectiveEnvironmentValue);
-              setStoredMachineId(providerHostId ?? "");
-            }
-            setExecutionTarget(startingExecutionTarget(true, projectId));
-            setCloudPicked(false);
+      await runWithBusyFlag(isSubmittingRef, setIsSubmitting, async () => {
+        try {
+          if (!(await checkUncensoredBeforeSubmit())) {
+            return;
           }
+          await onSubmit(request);
+          promptDraft.clearIfCurrentMatches(submittedDraft);
+          if (executionTarget === "cloud")
+            clearCloudroomRequestId(promptDraft.storageKey);
+          clearReuseEnvironment();
+          if (selectionScope === "new-thread") {
+            saveNewThreadMachine(projectId, seededMachine, storedExecutionTarget, executionTarget, pickedLocal);
+          }
+          if (pickRevisionRef.current === submittedPickRevision) {
+            setUserPickedEnvironment(null);
+            if (selectionScope === "new-thread") {
+              if (shouldPersistLocalProviderEnv) {
+                setCreationEnvironmentSelectionValue(effectiveEnvironmentValue);
+                setStoredMachineId(nextStoredMachineId);
+              }
+              setExecutionTarget(startingExecutionTarget(true, projectId));
+              setCloudPicked(false);
+            }
+          }
+        } catch (submitError) {
+          setComposerError(
+            getMutationErrorMessage({
+              error: submitError,
+              fallbackMessage: "Failed to create thread. Your prompt is saved.",
+            }),
+          );
+          throw submitError;
         }
-      } catch (submitError) {
-        setComposerError(
-          getMutationErrorMessage({
-            error: submitError,
-            fallbackMessage: "Failed to create thread. Your prompt is saved.",
-          }),
-        );
-        throw submitError;
-      } finally {
-        isSubmittingRef.current = false;
-        setIsSubmitting(false);
-      }
+      });
     },
     [
       clearReuseEnvironment,
@@ -2059,9 +2087,12 @@ export function NewThreadComposer({
       pickedEnvironment,
       effectiveEnvironmentValue,
       providerHostId,
+      setComposerError,
       setCreationEnvironmentSelectionValue,
+      setIsSubmitting,
       setStoredMachineId,
       setUserPickedEnvironment,
+      checkUncensoredBeforeSubmit,
     ],
   );
 
@@ -2419,6 +2450,7 @@ export function NewThreadComposer({
       isLocalOnlyModel,
       activeModel,
       composerError,
+      setComposerError,
       currentDraft,
       draftStorage,
       effectiveEnvironmentValue,
@@ -2503,45 +2535,54 @@ export function NewThreadComposer({
   );
 
   return (
-    <NewThreadComposerStateRenderer
-      render={children}
-      state={{
-        // The Claude strip in the prompt box already offers Connect.
-        connectionFooter: !claudeMissing && providerOptions.some((provider) => CONNECT_AGENT_IDS.includes(provider.value)) ? (
-          <ConnectAgentsButton
-            target={executionTarget}
-            hostId={executionOptionsRouting.hostId}
-            environmentId={executionOptionsRouting.environmentId}
-            primaryHostId={primaryHostId}
-            providerIds={providerOptions.map((provider) => provider.value)}
-            selectedProviderId={selectedProviderId}
-          />
-        ) : null,
-        projectId,
-        isProjectless,
-        projects,
-        sidebarNavigation: sidebarNavigationQuery.data,
-        sidebarNavigationError: sidebarNavigationQuery.isError,
-        currentProject,
-        projectSources,
-        connectedHostIds,
-        primaryHostId,
-        parsedEnvironment,
-        projectHostId,
-        panelThreadId,
-        selectedProviderId,
-        promptDraft,
-        focusPromptBox,
-        pluginComposerHost,
-        textEffects,
-        isSubmitting,
-        seedEnvironmentSelectionValue,
-        setEnvironmentSelectionValue: changeEnvironment,
-        setProviderModelReasoning,
-        setPermissionMode,
-        setServiceTier,
-        renderPromptBox,
-      }}
-    />
+    <>
+      <NewThreadComposerStateRenderer
+        render={children}
+        state={{
+          // The Claude strip in the prompt box already offers Connect.
+          connectionFooter: !claudeMissing && providerOptions.some((provider) => CONNECT_AGENT_IDS.includes(provider.value)) ? (
+            <ConnectAgentsButton
+              target={executionTarget}
+              hostId={executionOptionsRouting.hostId}
+              environmentId={executionOptionsRouting.environmentId}
+              primaryHostId={primaryHostId}
+              providerIds={providerOptions.map((provider) => provider.value)}
+              selectedProviderId={selectedProviderId}
+            />
+          ) : null,
+          projectId,
+          isProjectless,
+          projects,
+          sidebarNavigation: sidebarNavigationQuery.data,
+          sidebarNavigationError: sidebarNavigationQuery.isError,
+          currentProject,
+          projectSources,
+          connectedHostIds,
+          primaryHostId,
+          parsedEnvironment,
+          projectHostId,
+          panelThreadId,
+          selectedProviderId,
+          promptDraft,
+          focusPromptBox,
+          pluginComposerHost,
+          textEffects,
+          isSubmitting,
+          seedEnvironmentSelectionValue,
+          setEnvironmentSelectionValue: changeEnvironment,
+          setProviderModelReasoning,
+          setPermissionMode,
+          setServiceTier,
+          renderPromptBox,
+        }}
+      />
+      <UncensoredGateDialog
+        gate={uncensoredGate}
+        inRouter
+        onClose={() => setUncensoredGate(null)}
+        onGateChange={setUncensoredGate}
+        onConfirmed={() => setUncensoredGate(null)}
+      />
+    </>
   );
 }

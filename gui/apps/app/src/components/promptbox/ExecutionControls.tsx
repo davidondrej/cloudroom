@@ -69,6 +69,7 @@ export interface ExecutionControlsProps {
   disabled?: boolean;
   switching?: boolean;
   lockModelSelection?: boolean;
+  hideLocalOnly?: boolean;
 }
 
 export const ExecutionControls = memo(function ExecutionControls({
@@ -81,6 +82,7 @@ export const ExecutionControls = memo(function ExecutionControls({
   disabled,
   switching,
   lockModelSelection,
+  hideLocalOnly,
 }: ExecutionControlsProps) {
   const handleServiceTierChange = serviceTier?.onChange ?? (() => {});
   const selectedProviderId = provider.selectedId ?? "";
@@ -129,6 +131,7 @@ export const ExecutionControls = memo(function ExecutionControls({
           disabled={disabled}
           switching={switching}
           lockModelSelection={lockModelSelection}
+          hideLocalOnly={hideLocalOnly}
           onSelectModel={onSelectModel}
         />
       ) : null}

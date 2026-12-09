@@ -6,7 +6,8 @@ import type { PluginSdkApp } from "@cloudroom/plugin-sdk";
 import { experimental_THREAD_ACTION_GROUPS } from "@cloudroom/plugin-sdk/app";
 import { useMemo } from "react";
 import { usePluginId } from "@/components/plugin/plugin-context";
-import { useComposer } from "./plugin-sdk-hooks";
+import { useListedPluginComposers } from "@/components/plugin/plugin-composer-host";
+import { listedComposerHandle } from "./plugin-sdk-hooks";
 import { useSidebarThreads } from "./plugin-sidebar-hooks";
 
 type Compat = Pick<
@@ -46,8 +47,12 @@ const NO_QUESTION_FORM_HOST = {
 };
 
 function useComposers() {
-  const composer = useComposer();
-  return useMemo(() => [composer], [composer]);
+  const pluginId = usePluginId();
+  const composers = useListedPluginComposers();
+  return useMemo(
+    () => composers.map((entry) => listedComposerHandle(entry, pluginId)),
+    [composers, pluginId],
+  );
 }
 
 function unsupported(name: string): never {

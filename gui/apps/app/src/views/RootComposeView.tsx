@@ -1051,8 +1051,7 @@ function RootComposeSurface({
     hostId: rootProjectHostId,
     enabled: !isHidden && rootProjectHostId !== null,
   });
-  const { queuedJobKeys, runningJobKey, startInstall } =
-    useProviderCliInstallRunner();
+  const { busyJobKeys, startInstall } = useProviderCliInstallRunner();
   const selectedProviderCliStatus =
     providerCliStatus.data?.[selectedProviderId] ?? null;
   const isProviderCliVersionBlocked =
@@ -1974,11 +1973,9 @@ function RootComposeSurface({
         canUpdate={selectedProviderCliIssue !== null}
         updating={
           rootProjectHostId !== null &&
-          (runningJobKey ===
-            providerCliJobKey(rootProjectHostId, selectedProviderId) ||
-            queuedJobKeys.has(
-              providerCliJobKey(rootProjectHostId, selectedProviderId),
-            ))
+          busyJobKeys.has(
+            providerCliJobKey(rootProjectHostId, selectedProviderId),
+          )
         }
         onUpdate={handleUpdateProviderCli}
       />
@@ -1987,8 +1984,7 @@ function RootComposeSurface({
     rootProjectHostId,
     handleUpdateProviderCli,
     isProviderCliVersionBlocked,
-    queuedJobKeys,
-    runningJobKey,
+    busyJobKeys,
     selectedProviderCliIssue,
     selectedProviderCliStatus,
     selectedProviderId,

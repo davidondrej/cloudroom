@@ -230,7 +230,7 @@ it("skips npm's claude.cmd when it runs the unfinished Claude stub (#1148)", () 
   ).toBe(join(native, "claude.exe"));
 });
 
-it("finds Grok (#1256), Cursor (#1709), and Hermes (#2715) in their own folders off PATH", () => {
+it("finds Grok (#1256), Cursor (#1709), Hermes (#2715), and Antigravity (#3961) in their own folders off PATH", () => {
   const home = dir({});
   mkdirSync(join(home, ".grok", "bin"), { recursive: true });
   writeFileSync(join(home, ".grok", "bin", "grok.exe"), "", { mode: 0o755 });
@@ -247,6 +247,16 @@ it("finds Grok (#1256), Cursor (#1709), and Hermes (#2715) in their own folders 
       PATHEXT: ".exe;.cmd",
     }),
   ).toBe(join(cursor, "cursor-agent.cmd"));
+  const agyBin = join(home, "Local App", "agy", "bin");
+  mkdirSync(agyBin, { recursive: true });
+  writeFileSync(join(agyBin, "agy.exe"), "", { mode: 0o755 });
+  expect(
+    findCliExecutable("agy", {
+      PATH: "",
+      LOCALAPPDATA: join(home, "Local App"),
+      PATHEXT: ".exe;.cmd",
+    }),
+  ).toBe(join(agyBin, "agy.exe"));
   const hermesBin = join(home, "Local App", "hermes", "bin");
   mkdirSync(hermesBin, { recursive: true });
   writeFileSync(join(hermesBin, "hermes.exe"), "", { mode: 0o755 });

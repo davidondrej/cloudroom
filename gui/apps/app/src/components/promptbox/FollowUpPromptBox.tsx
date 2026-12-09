@@ -598,6 +598,7 @@ function FollowUpPromptBoxWithComposer({
     view: composerView,
     isFocused: isFocusedPane,
     isPrimary: isPrimaryComposer,
+    listed: suppressPluginComposerCustomizations !== true,
     collapseIfFocused,
     focusDefault,
     attachFiles: attachments.onAttachFiles ? attachFiles : undefined,

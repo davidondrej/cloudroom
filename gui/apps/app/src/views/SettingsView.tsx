@@ -61,6 +61,7 @@ import {
   useCloudIconStyle,
   type CloudIconStyle,
 } from "@/hooks/useCloudIconStyle";
+import { useProjectLogos } from "@/components/pickers/ProjectLogo";
 import { useCorners, type Corners } from "@/hooks/useCorners";
 import {
   ProviderTurnDisplaySection,
@@ -552,6 +553,22 @@ function BrandMarkSetting() {
   );
 }
 
+function ProjectLogosSetting() {
+  const [showProjectLogos, setShowProjectLogos] = useProjectLogos();
+  return (
+    <SettingsWithControl
+      label="Project logos"
+      description="Show each project's logo or favicon in the project menu. To pick your own, put an image at .cloudroom/logo.png in the project folder."
+    >
+      <Switch
+        checked={showProjectLogos}
+        onCheckedChange={setShowProjectLogos}
+        aria-label="Project logos"
+      />
+    </SettingsWithControl>
+  );
+}
+
 function SlowBackgroundAnimationsSetting() {
   const [slowBackgroundAnimations, setSlowBackgroundAnimations] =
     useSlowBackgroundAnimations();
@@ -937,6 +954,7 @@ export function AppearanceSettingsSection({
         </SettingsWithControl>
         <CornersSetting />
         <BrandMarkSetting />
+        <ProjectLogosSetting />
 
         <SettingsWithControl
           label="Palette"

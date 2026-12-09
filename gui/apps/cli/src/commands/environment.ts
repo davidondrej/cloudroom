@@ -392,6 +392,9 @@ export function registerEnvironmentCommands(
         if (item.lifecycle.restoreError !== undefined) {
           console.log(`  Restore error: ${item.lifecycle.restoreError}`);
         }
+        if (item.lifecycle.keepReason !== undefined) {
+          console.log(`  Kept: ${item.lifecycle.keepReason}`);
+        }
         if (item.lifecycle.retireAt !== null) {
           console.log(
             `  Retire at: ${new Date(item.lifecycle.retireAt).toISOString()}`,

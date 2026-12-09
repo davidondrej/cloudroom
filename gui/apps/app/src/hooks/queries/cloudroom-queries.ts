@@ -106,6 +106,15 @@ const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-he
 
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);
+  if (harness === "uncensored") {
+    const modelId = model?.includes("/") ? model.slice(model.indexOf("/") + 1) : (model ?? "");
+    const allowed = modelId === "glm-5-3-flash-uncensored"
+      ? ["low", "high", "max"]
+      : ["none", "low", "high", "max"];
+    return profile?.reasoning_levels?.length
+      ? allowed.filter((level) => profile.reasoning_levels!.includes(level))
+      : allowed;
+  }
   if (profile?.models === null) return harness === "acp-antigravity" ? (profile.reasoning_levels ?? []) : [];
   const remoteModel = harness === "pi" && model ? model.slice(model.indexOf("/") + 1) : model;
   if (!profile?.models || (harness === "acp-opencode" && remoteModel === "default")) return profile?.reasoning_levels ?? [];
@@ -520,7 +529,7 @@ export function useProjectSuggestions(enabled = true): ProjectSelectorSuggestion
     mutationFn: async ({ hostId, repo }: { hostId: string; repo: RepoSuggestion }) => repo.source === "mac"
       ? (await sdk.projects.create({ name: deriveProjectNameFromPath(repo.path), source: { type: "local_path", hostId, path: repo.path } })).id
       : repo.source === "gitlab" ? (await sdk.cloudroom.addGitlabRepo({ repo: repo.repo })).projectId
-      : (await sdk.cloudroom.addGithubRepo({ repo: repo.repo })).projectId,
+      : (await sdk.cloudroom.addGithubRepo({ repo: repo.repo, verify: true })).projectId,
     onSuccess: async (projectId, { repo }) => {
       // The new project replaces its suggestion as soon as the picker lists it, not after every query refreshes (#2126).
       await client.invalidateQueries({ queryKey: sidebarNavigationQueryKey() });

@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ROOM_PI_EXTENSION_SOURCE } from "./room-pi-extension.js";
-import { closeAllPiCatalogs, getPiCatalog } from "./catalog.js";
+import {
+  closeAllPiCatalogs,
+  getPiCatalog,
+  getSupportedThinkingLevels,
+} from "./catalog.js";
 import { PI_BRIDGE_ARGS_ENV, PI_BRIDGE_COMMAND_ENV } from "./rpc-child.js";
 import { fakePiPath } from "./test-support.js";
 
@@ -51,4 +55,50 @@ describe("pi catalog child generations", () => {
     expect(second.models[0]?.isDefault).toBe(true);
     expect(readFileSync(spawnCounterPath, "utf8")).toBe("2");
   }, 60_000);
+});
+
+describe("getSupportedThinkingLevels", () => {
+  it("hides thinking levels for local models when supportsReasoningEffort is false on openai format", () => {
+    expect(
+      getSupportedThinkingLevels({
+        provider: "ollama",
+        reasoning: true,
+        compat: { supportsReasoningEffort: false },
+      }),
+    ).toEqual(["off"]);
+    expect(
+      getSupportedThinkingLevels({
+        provider: "llamacpp",
+        reasoning: true,
+        compat: { supportsReasoningEffort: false, thinkingFormat: "openai" },
+      }),
+    ).toEqual(["off"]);
+  });
+
+  it("keeps thinking levels for hosted providers or non-openai thinking formats", () => {
+    expect(
+      getSupportedThinkingLevels({
+        provider: "together",
+        reasoning: true,
+        compat: { supportsReasoningEffort: false },
+      }),
+    ).toEqual(["off", "minimal", "low", "medium", "high"]);
+    expect(
+      getSupportedThinkingLevels({
+        provider: "ollama",
+        reasoning: true,
+        compat: { supportsReasoningEffort: false, thinkingFormat: "qwen" },
+      }),
+    ).toEqual(["off", "minimal", "low", "medium", "high"]);
+    expect(
+      getSupportedThinkingLevels({
+        provider: "ollama",
+        reasoning: true,
+        compat: {
+          supportsReasoningEffort: false,
+          supportsThinkingTokenBudget: true,
+        },
+      }),
+    ).toEqual(["off", "minimal", "low", "medium", "high"]);
+  });
 });

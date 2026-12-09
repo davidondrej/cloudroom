@@ -149,7 +149,8 @@ describe("useComposerAttachmentUploads", () => {
           status: 400,
         }),
       )
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new Error("Unexpected upload response"));
     const { result } = renderHook(() =>
       useDraftAttachmentUploads({
         projectId: "proj_1",
@@ -161,12 +162,14 @@ describe("useComposerAttachmentUploads", () => {
       await result.current.handleAttachFiles([
         new File(["heic"], "IMG_0001.heic", { type: "image/heic" }),
         new File(["png"], "shot.png", { type: "image/png" }),
+        new File(["txt"], "notes.txt", { type: "text/plain" }),
       ]);
     });
 
     expect(result.current.attachmentFailures).toEqual([
       { name: "IMG_0001.heic", reason: message },
-      { name: "shot.png", reason: "Upload failed" },
+      { name: "shot.png", reason: "Upload interrupted. Try again." },
+      { name: "notes.txt", reason: "Upload failed" },
     ]);
   });
 

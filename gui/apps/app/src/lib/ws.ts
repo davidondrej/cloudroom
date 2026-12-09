@@ -4,7 +4,6 @@ import {
   pluginSignalLenientSchema,
   pongMessageLenientSchema,
   realtimeSubscriptionTargetKey,
-  threadOpenSignalLenientSchema,
   threadPaneActionSignalLenientSchema,
 } from "@cloudroom/server-contract";
 import type {
@@ -12,8 +11,6 @@ import type {
   ChangedMessage,
   PluginSignal,
   RealtimeSubscriptionTarget,
-  ThreadOpenFile,
-  ThreadOpenSignal,
   ThreadPaneActionSignal,
 } from "@cloudroom/server-contract";
 import { buildBrowserWebSocketUrl } from "./dev-websocket-url";
@@ -24,7 +21,6 @@ import {
 import { notePerfWsMessage, recordSlowWork } from "./perf";
 
 type ChangeCallback = (message: ChangedMessage) => void;
-type ThreadOpenCallback = (signal: ThreadOpenSignal) => void;
 type ThreadPaneActionCallback = (signal: ThreadPaneActionSignal) => void;
 type PluginSignalCallback = (signal: PluginSignal) => void;
 export type WebSocketConnectedEvent =
@@ -74,10 +70,8 @@ export class WebSocketManager {
   private socket: ReconnectingWebSocket | null = null;
   private subscriptions = new Map<string, ActiveSubscription>();
   private callbacks = new Set<ChangeCallback>();
-  private threadOpenCallbacks = new Set<ThreadOpenCallback>();
   private threadPaneActionCallbacks = new Set<ThreadPaneActionCallback>();
   private pluginSignalCallbacks = new Set<PluginSignalCallback>();
-  private pendingOpenFileByThreadId = new Map<string, ThreadOpenFile>();
   private connectedCallbacks = new Set<ConnectedCallback>();
   private connectionStateCallbacks = new Set<ConnectionStateCallback>();
   private hasConnected = false;
@@ -290,21 +284,6 @@ export class WebSocketManager {
     notePerfWsMessage();
     const startedAt = performance.now();
 
-    const threadOpen = threadOpenSignalLenientSchema.safeParse(parsed);
-    if (threadOpen.success) {
-      if (threadOpen.data.file !== null) {
-        this.pendingOpenFileByThreadId.set(
-          threadOpen.data.threadId,
-          threadOpen.data.file,
-        );
-      }
-      for (const cb of this.threadOpenCallbacks) {
-        cb(threadOpen.data);
-      }
-      recordSlowWork("ws:thread_open", startedAt);
-      return;
-    }
-
     const threadPaneAction =
       threadPaneActionSignalLenientSchema.safeParse(parsed);
     if (threadPaneAction.success) {
@@ -392,13 +371,6 @@ export class WebSocketManager {
     };
   }
 
-  onThreadOpen(callback: ThreadOpenCallback): () => void {
-    this.threadOpenCallbacks.add(callback);
-    return () => {
-      this.threadOpenCallbacks.delete(callback);
-    };
-  }
-
   onThreadPaneAction(callback: ThreadPaneActionCallback): () => void {
     this.threadPaneActionCallbacks.add(callback);
     return () => {
@@ -411,15 +383,6 @@ export class WebSocketManager {
     return () => {
       this.pluginSignalCallbacks.delete(callback);
     };
-  }
-
-  consumePendingOpenFile(threadId: string): ThreadOpenFile | null {
-    const pending = this.pendingOpenFileByThreadId.get(threadId);
-    if (!pending) {
-      return null;
-    }
-    this.pendingOpenFileByThreadId.delete(threadId);
-    return pending;
   }
 
   onConnected(callback: ConnectedCallback): () => void {

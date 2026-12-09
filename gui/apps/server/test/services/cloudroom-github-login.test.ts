@@ -1,5 +1,8 @@
 // Connect GitHub's device flow for cloud sandboxes through the Cloudroom Agents GitHub App (#2084).
 // GitHub and the website are mocked.
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import { beforeEach, expect, test, vi } from "vitest";
 
@@ -12,9 +15,13 @@ let userStatus = 200;
 let userLogin = "davidondrej";
 let saveFails = false;
 let installStatus = 200;
+let macRepos: { name: string; path: string; updatedAt: number; remote: string | null }[] = [];
+const websiteAsks: unknown[] = [];
+let websiteRepo: () => Promise<unknown> = async () => ({ branches: ["main"] });
 vi.mock("node:timers/promises", () => ({ setTimeout: (_ms: number, _v: unknown, o?: { signal?: AbortSignal }) => new Promise<void>((resolve, reject) => { if (o?.signal?.aborted) return reject(o.signal.reason); o?.signal?.addEventListener("abort", () => reject(o.signal!.reason)); setImmediate(resolve); }) }));
 vi.mock("../../src/services/cloudroom/commands.js", () => ({ cloudroom: () => ({ sync: {}, sandboxes: {
   account: async () => ({ id: "a" }), logins: async () => ({ github: loggedIn }), githubAccount: async () => null, removeLogin: async () => {},
+  environment: async (request: unknown) => { websiteAsks.push(request); return websiteRepo(); },
   saveLogin: async (_name: string, entry: string, _only: unknown, _background: boolean, byHand: boolean) => { if (saveFails) throw new Error("website down"); saved.push(entry); chosen.push(byHand); loggedIn = true; },
 } }) }));
 vi.mock("../../src/services/cloudroom/sandboxes.js", async () => {
@@ -26,6 +33,8 @@ vi.mock("../../src/services/cloudroom/sandboxes.js", async () => {
     sandboxGithubLogin: async (token: string) => JSON.stringify({ token }),
   };
 });
+
+vi.mock("../../src/services/cloudroom/local-repos.js", async (original) => ({ ...await original<object>(), localRepos: async () => macRepos }));
 
 const { copyMacGithub, githubAuth } = await import("../../src/services/cloudroom/github-login.js");
 const { ghHostsPath, parseGhHostsUser } = await import("../../src/services/cloudroom/sandboxes.js");
@@ -202,4 +211,67 @@ test("route still accepts legacy repos flag and always uses the GitHub App", asy
     expect(calls[0]?.body).toEqual({ client_id: "Iv23lilRDA0DFyES7mNr" });
     await githubAuth(deps, "cancel", requestId);
   }
+});
+
+test("repo suggestions keep every GitHub repo the Mac's login lists, so the picker's search finds older ones, in one request", async () => {
+  const { repoSuggestions } = await import("../../src/services/cloudroom/repo-suggestions.js");
+  const { initDb } = await import("../../src/db.js");
+  localToken = "gho_mac";
+  // A repo cloned on this Mac shows once, as its folder, with its `owner/name` so a pasted link finds it.
+  macRepos = [{ name: "repo-0", path: "/home/me/code/repo-0", updatedAt: 1, remote: "git@github.com:me/repo-0.git" }];
+  const repos = Array.from({ length: 30 }, (_, index) => ({ id: index + 1, full_name: `me/repo-${index}`, pushed_at: new Date(Date.UTC(2026, 0, 30 - index)).toISOString() }));
+  vi.stubGlobal("fetch", async (url: string) => {
+    calls.push({ url, body: {}, auth: null });
+    return new Response(JSON.stringify(repos), { status: 200 });
+  });
+  try {
+    const { repos: suggested } = await repoSuggestions({ db: initDb(":memory:") } as never);
+    expect(calls.map((call) => call.url)).toEqual(["https://api.github.com/user/repos?sort=pushed&per_page=100"]);
+    expect(suggested[0]).toEqual({ source: "mac", name: "repo-0", path: "/home/me/code/repo-0", updatedAt: 1, repo: "me/repo-0" });
+    expect(suggested.slice(1).map((repo) => repo.source === "github" && repo.repo)).toEqual(repos.slice(1).map((repo) => repo.full_name));
+  } finally {
+    macRepos = [];
+  }
+});
+
+test("a typed GitHub repo is added only when a GitHub login can read it; a project already on it is reused, unhidden only when hidden", async () => {
+  const { addGithubRepo } = await import("../../src/services/cloudroom/repo-suggestions.js");
+  const { CloudroomError } = await import("../../src/services/cloudroom/client.js");
+  const { initDb } = await import("../../src/db.js");
+  const { NotificationHub } = await import("../../src/ws/hub.js");
+  const { getProject, listPublicProjects, setProjectHidden } = await import("@cloudroom/db");
+  const db = initDb(":memory:"), hub = new NotificationHub();
+  const appDeps = { db, hub, config: { dataDir: await mkdtemp(join(tmpdir(), "cloudroom-add-repo-")) } } as never;
+  localToken = "gho_mac";
+  vi.stubGlobal("fetch", async (url: string) => {
+    calls.push({ url, body: {}, auth: null });
+    return /\/(repos\/me\/real|repositories\/4242)$/.test(url) ? new Response(JSON.stringify({ id: 4242, full_name: "Me/Real" }), { status: 200 }) : new Response("{}", { status: 404 });
+  });
+  const count = () => listPublicProjects(db, "all").length;
+  const before = count();
+  websiteAsks.length = 0;
+  // Neither this Mac's GitHub login nor the website's finds it: a clear error, and no project.
+  websiteRepo = async () => { throw new CloudroomError("me/typo: not found, or your GitHub login can't read it.", 400); };
+  await expect(addGithubRepo(appDeps, "me/typo", true)).rejects.toMatchObject({ status: 409, message: "me/typo: not found, or your GitHub login can't read it." });
+  expect(websiteAsks).toEqual([{ action: "githubBranches", repo: "me/typo" }]);
+  websiteRepo = async () => { throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", 401); };
+  await expect(addGithubRepo(appDeps, "src/app", true)).rejects.toMatchObject({ status: 409, message: expect.stringContaining("Couldn't find src/app on GitHub") });
+  expect(count()).toBe(before);
+  // The website's login can read a repo this Mac's can't.
+  websiteRepo = async () => ({ branches: ["main"] });
+  await addGithubRepo(appDeps, "me/private", true);
+  expect(count()).toBe(before + 1);
+  // Found by this Mac's login: saved under GitHub's spelling and ID, with no website call.
+  websiteAsks.length = 0;
+  const { projectId } = await addGithubRepo(appDeps, "me/real", true);
+  expect(websiteAsks).toEqual([]);
+  expect(getProject(db, projectId)).toMatchObject({ name: "Real", gitRemoteUrl: "https://github.com/Me/Real.git", githubRepoId: 4242 });
+  // Again: the same project, and a visible one isn't touched (no re-sort).
+  db.$client.prepare("UPDATE projects SET updated_at = 1 WHERE id = ?").run(projectId);
+  expect(await addGithubRepo(appDeps, "me/real", true)).toEqual({ projectId });
+  expect(getProject(db, projectId)!.updatedAt).toBe(1);
+  setProjectHidden(db, hub, projectId, true);
+  expect(await addGithubRepo(appDeps, "me/real", true)).toEqual({ projectId });
+  expect(getProject(db, projectId)!.hiddenAt).toBeNull();
+  expect(count()).toBe(before + 2);
 });

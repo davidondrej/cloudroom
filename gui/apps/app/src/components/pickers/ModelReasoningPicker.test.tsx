@@ -1325,6 +1325,22 @@ describe("buildModelNavRows", () => {
     ).toEqual(["ollama/qwen", "ollama/gemma", "a", "b", "c"]);
   });
 
+  it("lists starred models first, then local ones, even from the extra models", () => {
+    const local = { value: "ollama/qwen", label: "Qwen", localOnly: true };
+    const starredLocal = { value: "ollama/gemma", label: "Gemma", localOnly: true };
+    const rows = buildModelNavRows({
+      modelOptions: [primary[0]!, local, primary[1]!, starredLocal],
+      moreModelOptions: more,
+      isSearching: false,
+      showMoreModels: false,
+      favorites: new Set(["b", "c", "ollama/gemma"]),
+    });
+
+    expect(
+      rows.map((row) => (row.kind === "model" ? row.option.value : row.kind)),
+    ).toEqual(["b", "ollama/gemma", "c", "ollama/qwen", "a"]);
+  });
+
   it("keeps the reasoning effort control visible for Codex, Claude Code, and Antigravity Cloud threads even when capabilities are degraded", () => {
     const local = [
       { value: "low" as const },

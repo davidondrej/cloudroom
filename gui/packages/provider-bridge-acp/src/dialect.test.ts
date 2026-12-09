@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ANTIGRAVITY_ACP_DIALECT,
   CURSOR_ACP_DIALECT,
   GENERIC_ACP_DIALECT,
   GROK_ACP_DIALECT,
@@ -351,6 +352,20 @@ describe("omp command results", () => {
       expect(result(fields)).toBeUndefined();
     },
   );
+});
+
+// #3995: agy's quota notice says when it resets, in its own duration format.
+it.each([
+  [
+    "Individual quota reached. Please upgrade your subscription to increase your limits.\nResets in 93h21m5s.",
+    336_065_000,
+  ],
+  ["Third-party quota reached. Resets in 1h 24m.", 5_040_000],
+  ["Individual quota reached. Resets in 5.", null],
+  ["Individual quota reached.", null],
+  ["Verification Required", null],
+])("reads when Antigravity's notice %j resets", (reply, resetsInMs) => {
+  expect(ANTIGRAVITY_ACP_DIALECT.limitError?.(reply)).toEqual({ resetsInMs });
 });
 
 describe("omp limit errors (#3217, F#7528)", () => {

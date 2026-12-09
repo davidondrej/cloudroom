@@ -34,6 +34,7 @@ import {
   parkQuietWorktree,
   requestEnvironmentRemoval,
   restoreParkedWorktree,
+  shortenWorktreeRetirement,
   sweepProviderEnvironment,
   sweepProviderLifecycles,
   worktreeRebuiltNote,
@@ -247,6 +248,14 @@ it("keeps an archived thread's worktree with over 200 MB of its own ignored file
       parkedAt: null,
       retireAt: expect.any(Number),
     });
+    // The environment says why, until a new removal time (#3991).
+    const lifecycle = async () =>
+      (
+        await (
+          await h.app.request(`/api/v1/environments/${environment.id}`)
+        ).json()
+      ).lifecycle;
+    expect((await lifecycle()).keepReason).toContain("over 200 MB");
 
     // Deleting the thread makes it due at once, and it goes for good.
     const now = Date.now();
@@ -258,6 +267,7 @@ it("keeps an archived thread's worktree with over 200 MB of its own ignored file
     finalizeStoppedThread(h.deps, { threadId: thread.id });
     const due = getEnvironment(h.db, environment.id)?.retireAt;
     expect(due).toBeLessThanOrEqual(Date.now());
+    expect((await lifecycle()).keepReason).toBeUndefined();
     await sweepProviderLifecycles(h.deps);
     expect(existsSync(tree)).toBe(false);
     expect(tooBig()).toHaveLength(1);
@@ -326,6 +336,12 @@ it("keeps a rebuild's error and a removal's message apart", () =>
       restoreParkedWorktree(h.deps, thread.id, environment.id),
     ).rejects.toThrow("disk is full");
     expect((await lifecycle()).restoreError).toContain("disk is full");
+    // A new removal time keeps it, and never shows it as why a folder is kept (#3991).
+    shortenWorktreeRetirement(h.deps, environment.id);
+    expect((await lifecycle()).keepReason).toBeUndefined();
+    expect(getEnvironment(h.db, environment.id)?.teardownMessage).toContain(
+      "disk is full",
+    );
     expect(requestEnvironmentRemoval(h.deps, environment.id)).toBe(true);
     expect((await lifecycle()).teardown).toEqual({
       status: "running",

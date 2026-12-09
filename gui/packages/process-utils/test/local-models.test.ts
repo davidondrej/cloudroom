@@ -711,6 +711,62 @@ describe("local-models", () => {
     expect(state.models.find((m) => m.id === "tiny:4k")?.contextWindow).toBe(4096);
   });
 
+  it("reports the context a local server runs with, not the model's trained size", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const urls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const route = `${url.port}${url.pathname}`;
+      urls.push(route);
+      // A current llama-server started with -c 32768.
+      if (route === "8080/v1/models") {
+        return Response.json({
+          data: [
+            { id: "new.gguf", meta: { n_ctx: 32768, n_ctx_train: 262144 } },
+          ],
+        });
+      }
+      // An older llama-server: no meta.n_ctx, its -c size only in /props.
+      if (route === "9931/v1/models") {
+        return Response.json({
+          data: [{ id: "old.gguf", meta: { n_ctx_train: 262144 } }],
+        });
+      }
+      if (route === "9931/props")
+        return Response.json({ default_generation_settings: { n_ctx: 8192 } });
+      if (route === "8000/v1/models") {
+        return Response.json({
+          data: [{ id: "vllm-model", max_model_len: 16384 }],
+        });
+      }
+      if (route === "1234/api/v1/models") {
+        return Response.json({
+          models: [
+            {
+              key: "lms-loaded",
+              max_context_length: 262144,
+              loaded_instances: [
+                { id: "lms-loaded", config: { context_length: 4096 } },
+              ],
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const state = await detectLocalInference();
+    const ctx = (id: string) =>
+      state.models.find((m) => m.id === id)?.contextWindow;
+    expect([
+      ctx("new.gguf"),
+      ctx("old.gguf"),
+      ctx("vllm-model"),
+      ctx("lms-loaded"),
+    ]).toEqual([32768, 8192, 16384, 4096]);
+    expect(urls).not.toContain("8080/props");
+  });
+
   it("identifies local provider IDs accurately", () => {
     expect(isLocalProviderId("ollama")).toBe(true);
     expect(isLocalProviderId("custom:llamacpp")).toBe(true);

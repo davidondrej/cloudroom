@@ -1000,7 +1000,7 @@ impl Handle {
         if self.kind == Kind::Pi
             && let Some(reasoning) = &self.reasoning
         {
-            return pi::apply_thinking(self, reasoning).await;
+            return pi::apply_thinking(self, reasoning, false).await.map(drop);
         }
         Ok(())
     }

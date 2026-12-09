@@ -1,9 +1,11 @@
 import {
+  claimQueuedThreadMessage,
   getThread,
   listEvents,
   listQueuedThreadMessages,
   listQueuedThreadMessagesForApi,
   listRunningThreads,
+  setQueuedThreadMessageFailureReason,
 } from "@cloudroom/db";
 import type { ThreadQueuedMessage } from "@cloudroom/domain";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
@@ -178,6 +180,49 @@ function seedRunnableThread(
     });
   }
   return { environment, project, thread };
+}
+
+/** A Local thread whose first message, "The task", is scheduled a minute out. */
+async function createScheduledThread(harness: TestAppHarness) {
+  const { host, project } = seedDispatchFixture(harness, "host-scheduled");
+  const sendAt = Date.now() + 60_000;
+  const created = await createThreadFromRequest(harness.deps, {
+    environment: {
+      type: "host",
+      hostId: host.id,
+      workspace: { type: "unmanaged", path: WORKSPACE_PATH },
+    },
+    input: textInput("The task"),
+    origin: "app",
+    projectId: project.id,
+    providerId: "codex",
+    sendAt,
+    startedOnBehalfOf: null,
+  });
+  return { created, sendAt };
+}
+
+/** Its thread.start carried only `text`; answered, so no host request outlives the test. */
+async function expectStartedWith(
+  harness: TestAppHarness,
+  threadId: string,
+  text: string,
+) {
+  const start = await waitForQueuedCommand(
+    harness,
+    (queued) =>
+      queued.command.type === "thread.start" &&
+      queued.command.threadId === threadId,
+  );
+  if (start.command.type !== "thread.start") throw new Error("no start");
+  expect(
+    start.command.input.flatMap((part) =>
+      part.type === "text" ? [part.text] : [],
+    ),
+  ).toEqual([text]);
+  await reportQueuedCommandSuccess(harness, start, {
+    providerThreadId: `provider-${threadId}`,
+  });
 }
 
 async function expectApiError(run: () => Promise<unknown>): Promise<ApiError> {
@@ -441,6 +486,101 @@ describe("pending admission races", () => {
       ).toEqual(["Loser"]);
     });
   });
+
+  it("holds a message sent before a scheduled first message, so that one starts the thread (#4040)", async () => {
+    await withTestHarness(async (harness) => {
+      const { created, sendAt } = await createScheduledThread(harness);
+      let asked = 0;
+      installHooks({
+        "message.dispatch": [
+          {
+            pluginId: "counter",
+            handler: () => {
+              asked += 1;
+              return { action: "proceed" };
+            },
+          },
+        ],
+      });
+      const tell = (text: string, at?: number) =>
+        acceptThreadSendRequest(harness.deps, {
+          payload: {
+            input: textInput(text),
+            mode: "steer-if-active",
+            ...(at === undefined ? {} : { sendAt: at }),
+          },
+          thread: getThread(harness.db, created.id)!,
+        });
+
+      // A `thread tell` waits behind it, as does one scheduled earlier once due, and no sweep sends either first.
+      expect((await tell("A note")).delivery).toBe("queued");
+      expect((await tell("An earlier note", sendAt - 30_000)).delivery).toBe(
+        "queued",
+      );
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "time-reached",
+        now: sendAt - 30_000,
+      });
+      const asking = asked;
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "idle-recovery",
+        now: Date.now(),
+      });
+      expect(asked).toBe(asking);
+      expect(getThread(harness.db, created.id)?.status).toBe("pending");
+
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "time-reached",
+        now: sendAt,
+      });
+      await expectStartedWith(harness, created.id, "The task");
+      expect(
+        queuedRows(harness, created.id).map((row) => row.waitingOn),
+      ).toEqual([{ kind: "thread-busy" }, { kind: "thread-busy" }]);
+    });
+  });
+
+  it("holds a tell while a drain sends the scheduled first message (#4040)", async () => {
+    await withTestHarness(async (harness) => {
+      const { created } = await createScheduledThread(harness);
+      claimQueuedThreadMessage(
+        harness.db,
+        harness.deps.hub,
+        onlyQueuedRow(harness, created.id).id,
+      );
+      const told = await acceptThreadSendRequest(harness.deps, {
+        payload: { input: textInput("A note"), mode: "steer-if-active" },
+        thread: getThread(harness.db, created.id)!,
+      });
+      expect(told.delivery).toBe("queued");
+    });
+  });
+
+  it.each(["from the app", "after a failed first message"] as const)(
+    "starts a scheduled thread with a message sent %s, as before (#4040)",
+    async (variant) => {
+      await withTestHarness(async (harness) => {
+        const { created } = await createScheduledThread(harness);
+        if (variant !== "from the app") {
+          setQueuedThreadMessageFailureReason(harness.db, harness.deps.hub, {
+            id: onlyQueuedRow(harness, created.id).id,
+            threadId: created.id,
+            failureReason: "Host refused it",
+          });
+        }
+        const sent = await acceptThreadSendRequest(harness.deps, {
+          payload: {
+            input: textInput("Now"),
+            mode: "steer-if-active",
+            ...(variant === "from the app" ? { fromComposer: true } : {}),
+          },
+          thread: getThread(harness.db, created.id)!,
+        });
+        expect(sent.delivery).toBe("sent");
+        await expectStartedWith(harness, created.id, "Now");
+      });
+    },
+  );
 });
 
 describe("message.dispatch hook composition", () => {

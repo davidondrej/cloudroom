@@ -43,11 +43,10 @@ export function MissingProviderCliRow({
   const cliStatus = useHostProviderCliStatus({ hostId });
   const status = cliStatus.data?.[provider];
   const issue = status ? buildProviderCliIssue({ provider, status }) : null;
-  const { runningJobKey, queuedJobKeys, failuresByJobKey, startInstall } =
+  const { busyJobKeys, failuresByJobKey, startInstall } =
     useProviderCliInstallRunner();
   const jobKey = hostId ? providerCliJobKey(hostId, provider) : null;
-  const installing =
-    jobKey !== null && (runningJobKey === jobKey || queuedJobKeys.has(jobKey));
+  const installing = jobKey !== null && busyJobKeys.has(jobKey);
   const installFailed = jobKey !== null && failuresByJobKey.has(jobKey);
   const failed = thread.data?.status === "error";
   const retry = useMutation({

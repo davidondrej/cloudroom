@@ -2001,4 +2001,32 @@ describe("pi delta translation equivalence", () => {
       }),
     ]);
   });
+
+  it.each([
+    '400: {"code":400,"message":"request (33235 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error"}',
+    '400: {"message":"the prompt is longer than the context length currently available to the model; shorten the prompt","type":"invalid_request_error"}',
+    "Context size has been exceeded.",
+    "The number of tokens to keep from the initial prompt is greater than the context length (n_keep: 6397>= n_ctx: 4096).",
+    '400 {"detail":"Protected conversation exceeds the available context budget."}',
+  ])("classifies local context-limit errors as context-window-exceeded: %s", (detail) => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const events = harness.translate({
+      jsonrpc: "2.0" as const,
+      method: "error",
+      params: { threadId: THREAD_ID, message: detail },
+    });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "provider/error",
+        detail,
+        errorInfo: {
+          category: "context-window-exceeded",
+          providerCode: null,
+          httpStatusCode: null,
+        },
+      }),
+    );
+  });
 });

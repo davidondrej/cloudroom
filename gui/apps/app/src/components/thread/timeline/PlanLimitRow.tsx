@@ -413,6 +413,7 @@ export function PlanLimitRow({
               primary={primary}
               agents={agents.filter((agent) => agent.resetsAt === null)}
               environmentId={environmentId}
+              hideLocalOnly={isCloud}
               onPick={switchTo}
             />
           ) : null}
@@ -969,12 +970,14 @@ export function ContinuePicker({
   primary,
   agents,
   environmentId,
+  hideLocalOnly,
   onPick,
   label,
 }: {
   primary: PlanLimitAgent;
   agents: PlanLimitAgent[];
   environmentId: string | null;
+  hideLocalOnly?: boolean;
   onPick: (agent: PlanLimitAgent) => void;
   /** A plain button with this text, instead of "Continue with <agent> ⌄". */
   label?: string;
@@ -1017,6 +1020,7 @@ export function ContinuePicker({
       serviceTier={undefined}
       onServiceTierChange={() => {}}
       showServiceTiers={false}
+      hideLocalOnly={hideLocalOnly}
       commandShortcutsEnabled={false}
       modal={false}
     />

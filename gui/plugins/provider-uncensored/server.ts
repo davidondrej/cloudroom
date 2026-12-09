@@ -1,4 +1,4 @@
-import type { RoomPluginApi, JsonValue } from "@cloudroom/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi, type JsonValue } from "@cloudroom/plugin-sdk";
 
 // Uncensored harness (docs/scopes/uncensored.md, ADR 20261205-173332): Pi routed through Cloudroom to Venice AI
 // Private zero-data-retention models, billed from Cloud Credits at 1,850 credits / $1. This side registers the harness
@@ -58,10 +58,30 @@ function parseGrant(value: unknown): { grant: Grant | null; problem: string; del
   };
 }
 
+const refreshRpcContract = defineRpcContract({
+  refresh: {
+    input: {
+      "~standard": {
+        version: 1 as const,
+        vendor: "provider-uncensored",
+        validate: (value: unknown) => ({ value: value === true }),
+      },
+    },
+    output: {
+      "~standard": {
+        version: 1 as const,
+        vendor: "provider-uncensored",
+        validate: (value: unknown) => ({ value: value as { ready: boolean } }),
+      },
+    },
+  },
+});
+
 export default function plugin(room: RoomPluginApi): void {
   let grant: Grant | null = null;
   let problem = "Uncensored is still starting. Try again in a moment.";
-  let checking = false;
+  let checking: Promise<void> | null = null;
+  let version = 0;
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const schedule = (delayMs: number) => {
@@ -73,26 +93,45 @@ export default function plugin(room: RoomPluginApi): void {
     }, delayMs);
     timer.unref?.();
   };
-  const check = async () => {
-    if (checking || disposed) return;
-    checking = true;
-    let delayMs = ERROR_POLL_MS;
-    try {
-      const next = parseGrant(await room.sdk.cloudroom.uncensored());
-      if (disposed) return;
-      grant = next.grant;
-      if (next.problem) problem = next.problem;
-      delayMs = next.delayMs;
-    } catch (error) {
-      if (disposed) return;
-      grant = null;
-      problem = `Uncensored isn't ready: ${error instanceof Error ? error.message : String(error)}`;
-    } finally {
-      checking = false;
-      schedule(delayMs);
+  const check = async (force = false): Promise<void> => {
+    if (disposed) return;
+    if (checking) {
+      await checking;
+      if (!force || disposed) return;
     }
+    const startVersion = ++version;
+    const run = (async () => {
+      let delayMs = ERROR_POLL_MS;
+      try {
+        const next = parseGrant(await room.sdk.cloudroom.uncensored());
+        if (disposed || version !== startVersion) return;
+        grant = next.grant;
+        if (next.problem) problem = next.problem;
+        delayMs = next.delayMs;
+      } catch (error) {
+        if (disposed || version !== startVersion) return;
+        grant = null;
+        problem = `Uncensored isn't ready: ${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        if (version === startVersion) {
+          checking = null;
+          if (!disposed) schedule(delayMs);
+        }
+      }
+    })();
+    checking = run;
+    return run;
   };
   void check();
+
+  room.rpc.register(refreshRpcContract, {
+    refresh: async (force) => {
+      if (force || !grant || grant.expiresAt <= Date.now()) {
+        await check(true);
+      }
+      return { ready: Boolean(grant) };
+    },
+  });
 
   const registered = room.providers.register({
     id: PROVIDER_ID,

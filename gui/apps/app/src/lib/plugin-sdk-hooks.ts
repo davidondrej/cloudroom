@@ -8,11 +8,15 @@ import {
 } from "react";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { matchPath, useLocation, useNavigate } from "react-router";
-import type { PromptTextMention } from "@cloudroom/domain";
+import type {
+  PromptMentionResource,
+  PromptTextMention,
+} from "@cloudroom/domain";
 import type { ThreadResponse } from "@cloudroom/server-contract";
 import type {
   RoomContext,
   RoomNavigate,
+  ComposerDraftReplacement,
   ComposerDraftSnapshot,
   ComposerMention,
   ComposerView,
@@ -31,6 +35,7 @@ import type {
   JsonValue,
 } from "@cloudroom/plugin-sdk";
 import { jsonValueSchema } from "@cloudroom/domain";
+import { createComposerDraftActions } from "@cloudroom/plugin-sdk/internal/composer-handle";
 import {
   PluginSlotOwnershipContext,
   usePluginId,
@@ -40,6 +45,8 @@ import {
   PluginComposerViewContext,
   usePluginComposerHost,
   usePluginComposerHostDraft,
+  type ListedPluginComposer,
+  type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import { sdk } from "@/lib/sdk";
 import { getPluginBoundSdk } from "@/lib/plugin-bound-sdk";
@@ -698,40 +705,16 @@ export function useComposer(): PluginComposerApi {
     requestComposerFocus(routeDraft.storageKey);
   }, [hostFocus, routeDraft.storageKey]);
 
-  const replaceText = useCallback(
-    (current: ReturnType<typeof getCurrent>, nextText: string) => {
-      if (nextText === current.text) return;
-      setDraft({
-        ...current,
-        text: nextText,
-        mentions: reconcileComposerMentions(
-          current.text,
-          nextText,
-          current.mentions,
-        ),
-      });
-    },
-    [setDraft],
-  );
-
-  const setText = useCallback(
-    (next: string) => {
-      replaceText(getCurrent(), next);
-    },
-    [getCurrent, replaceText],
-  );
-
-  const updateText = useCallback(
-    (updater: (current: string) => string) => {
-      const current = getCurrent();
-      replaceText(current, updater(current.text));
-    },
-    [getCurrent, replaceText],
-  );
-
-  const clear = useCallback(() => {
-    setText("");
-  }, [setText]);
+  const { setText, updateText, clear, replace, addQuote, insertMention } =
+    useMemo(
+      () =>
+        createComposerDraftWrites(pluginId, () => ({
+          getCurrent,
+          setDraft,
+          focus: focusActiveComposer,
+        })),
+      [focusActiveComposer, getCurrent, pluginId, setDraft],
+    );
 
   const composerScope = composerHost?.scope;
   const composerOwnershipScopeKey =
@@ -818,81 +801,13 @@ export function useComposer(): PluginComposerApi {
     visualStateOwner,
   ]);
 
-  const addQuote = useCallback(
-    (text: string) => {
-      const current = getCurrent();
-      const next = appendQuoteAndAttachmentsToDraft(current, text, []);
-      if (next !== current) {
-        setDraft(next);
-      }
-      focusActiveComposer();
-    },
-    [focusActiveComposer, getCurrent, setDraft],
-  );
-
-  const insertMention = useCallback(
-    (mention: PluginComposerMention) => {
-      const provider = mention.provider.trim();
-      const label = mention.label.trim() || mention.id;
-      if (provider.length === 0 || provider.includes(":")) {
-        console.warn(
-          `[plugin:${pluginId}] useComposer().insertMention: invalid provider id "${mention.provider}"`,
-        );
-        return;
-      }
-      const current = getCurrent();
-      const separator =
-        current.text.length === 0 || /\s$/u.test(current.text) ? "" : " ";
-      const start = current.text.length + separator.length;
-      const end = start + label.length;
-      setDraft({
-        ...current,
-        text: `${current.text}${separator}${label} `,
-        mentions: [
-          ...current.mentions,
-          {
-            start,
-            end,
-            resource: {
-              kind: "plugin",
-              pluginId,
-              icon: null,
-              itemId: `${provider}:${mention.id}`,
-              label,
-            },
-          },
-        ],
-      });
-      focusActiveComposer();
-    },
-    [focusActiveComposer, getCurrent, pluginId, setDraft],
-  );
-
   const focus = focusActiveComposer;
   const composerText = composerHostDraft?.text ?? routeDraft.text;
 
   const hostSubmit = composerHost?.submit;
   const experimental_submit = useCallback(
-    async (options: ExperimentalComposerSubmitOptions) => {
-      if (!scopeOwnership.isActive()) {
-        throw new Error("This composer is no longer active.");
-      }
-      if (hostSubmit === undefined) {
-        throw new Error("This composer cannot submit programmatically.");
-      }
-      if (
-        options.sendAt !== undefined &&
-        (!Number.isFinite(options.sendAt) || options.sendAt <= Date.now())
-      ) {
-        throw new Error("Pick a time in the future.");
-      }
-      await hostSubmit(
-        options,
-        options.experimental_data === undefined
-          ? undefined
-          : { pluginId, data: options.experimental_data },
-      );
-    },
+    (options: ExperimentalComposerSubmitOptions) =>
+      submitComposer(pluginId, scopeOwnership.isActive(), hostSubmit, options),
     [hostSubmit, pluginId, scopeOwnership],
   );
 
@@ -910,6 +825,7 @@ export function useComposer(): PluginComposerApi {
       setText,
       updateText,
       clear,
+      replace,
       setTextEffect,
       setInputLock,
       setThreadRowStatus: legacySetThreadRowStatus,
@@ -944,6 +860,7 @@ export function useComposer(): PluginComposerApi {
       getCurrent,
       insertMention,
       projectId,
+      replace,
       setText,
       setTextEffect,
       setInputLock,
@@ -953,6 +870,289 @@ export function useComposer(): PluginComposerApi {
       view,
     ],
   ) as PluginComposerApi;
+}
+
+type ComposerDraftTarget = Pick<
+  PluginComposerHost,
+  "getCurrent" | "setDraft" | "focus"
+>;
+
+/** The draft writes `useComposer()` and `useComposers()` handles share. */
+function createComposerDraftWrites(
+  pluginId: string,
+  target: () => ComposerDraftTarget,
+) {
+  const replaceText = (nextText: string) => {
+    const { getCurrent, setDraft } = target();
+    const current = getCurrent();
+    if (nextText === current.text) return;
+    setDraft({
+      ...current,
+      text: nextText,
+      mentions: reconcileComposerMentions(
+        current.text,
+        nextText,
+        current.mentions,
+      ),
+    });
+  };
+  const { replace } = createComposerDraftActions(() => {
+    const { getCurrent, setDraft, focus } = target();
+    return {
+      getDraft: () => composerDraftSnapshot(getCurrent()),
+      setDraft: (next) => setDraft(replacedPromptDraft(getCurrent(), next)),
+      isAvailable: () => true,
+      focus,
+    };
+  });
+  return {
+    setText: replaceText,
+    updateText: (updater: (current: string) => string) =>
+      replaceText(updater(target().getCurrent().text)),
+    clear: () => replaceText(""),
+    replace,
+    addQuote: (text: string) => {
+      const { getCurrent, setDraft, focus } = target();
+      const current = getCurrent();
+      const next = appendQuoteAndAttachmentsToDraft(current, text, []);
+      if (next !== current) setDraft(next);
+      focus();
+    },
+    insertMention: (mention: PluginComposerMention) => {
+      const provider = mention.provider.trim();
+      const label = mention.label.trim() || mention.id;
+      if (provider.length === 0 || provider.includes(":")) {
+        console.warn(
+          `[plugin:${pluginId}] useComposer().insertMention: invalid provider id "${mention.provider}"`,
+        );
+        return;
+      }
+      const { getCurrent, setDraft, focus } = target();
+      const current = getCurrent();
+      const separator =
+        current.text.length === 0 || /\s$/u.test(current.text) ? "" : " ";
+      const start = current.text.length + separator.length;
+      setDraft({
+        ...current,
+        text: `${current.text}${separator}${label} `,
+        mentions: [
+          ...current.mentions,
+          {
+            start,
+            end: start + label.length,
+            resource: {
+              kind: "plugin",
+              pluginId,
+              icon: null,
+              itemId: `${provider}:${mention.id}`,
+              label,
+            },
+          },
+        ],
+      });
+      focus();
+    },
+  };
+}
+
+async function submitComposer(
+  pluginId: string,
+  isActive: boolean,
+  hostSubmit: PluginComposerHost["submit"],
+  options: ExperimentalComposerSubmitOptions,
+): Promise<void> {
+  if (!isActive) throw new Error("This composer is no longer active.");
+  if (hostSubmit === undefined) {
+    throw new Error("This composer cannot submit programmatically.");
+  }
+  if (
+    options.sendAt !== undefined &&
+    (!Number.isFinite(options.sendAt) || options.sendAt <= Date.now())
+  ) {
+    throw new Error("Pick a time in the future.");
+  }
+  await hostSubmit(
+    options,
+    options.experimental_data === undefined
+      ? undefined
+      : { pluginId, data: options.experimental_data },
+  );
+}
+
+const listedComposerHandles = new WeakMap<
+  ListedPluginComposer,
+  Map<string, PluginComposerApi>
+>();
+
+/**
+ * One `useComposers()` handle: stable per listed composer and plugin, reading
+ * the composer's live host and view. Text writes land in the draft like
+ * `useComposer()`; submit needs the composer still on screen.
+ */
+export function listedComposerHandle(
+  entry: ListedPluginComposer,
+  pluginId: string,
+): PluginComposerApi {
+  let handles = listedComposerHandles.get(entry);
+  if (handles === undefined) {
+    handles = new Map();
+    listedComposerHandles.set(entry, handles);
+  }
+  const existing = handles.get(pluginId);
+  if (existing !== undefined) return existing;
+  const current = () => entry.host.getCurrent();
+  const submit = (options: ExperimentalComposerSubmitOptions) =>
+    submitComposer(pluginId, entry.mounted, entry.host.submit, options);
+  const handle: CloudroomComposerApi = {
+    get scope() {
+      return entry.host.scope;
+    },
+    get key() {
+      return entry.host.textEffectKey;
+    },
+    get text() {
+      return current().text;
+    },
+    get draft() {
+      return composerDraftSnapshot(current());
+    },
+    get layout() {
+      return entry.view.layout === "compact" ? "compact" : "expanded";
+    },
+    get isRunning() {
+      return entry.view.run.isRunning;
+    },
+    get isSubmitting() {
+      return entry.view.run.isSubmitting;
+    },
+    get isEmpty() {
+      return isPromptDraftEmpty(current());
+    },
+    get attachmentCount() {
+      return current().attachments.length;
+    },
+    isSubmittingBlocked: false,
+    submittingBlockedReason: null,
+    selection: null,
+    ...createComposerDraftWrites(pluginId, () => entry.host),
+    focus: () => entry.host.focus(),
+    setTextEffect: () => {},
+    setInputLock: () => {},
+    setThreadRowStatus: legacySetThreadRowStatus,
+    submit,
+    experimental_submit: submit,
+    experimental_openPopup: () => false,
+    experimental_closePopup: () => false,
+  };
+  handles.set(pluginId, handle as PluginComposerApi);
+  return handle as PluginComposerApi;
+}
+
+/**
+ * Applies a validated `replace()` result. Mentions and attachments the draft
+ * already has keep their full host records; new attachments are refused
+ * because `replace` does not upload or copy files.
+ */
+function replacedPromptDraft(
+  current: PromptDraftState,
+  next: ComposerDraftReplacement,
+): PromptDraftState {
+  const resources = new Map(
+    current.mentions.map((mention) => [
+      composerMentionIdentity(composerMention(mention)),
+      mention.resource,
+    ]),
+  );
+  return {
+    ...current,
+    text: next.text,
+    mentions: next.mentions.map((mention) => ({
+      start: mention.from,
+      end: mention.to,
+      resource:
+        resources.get(composerMentionIdentity(mention)) ??
+        promptMentionResource(mention),
+    })),
+    attachments:
+      next.attachments === undefined
+        ? current.attachments
+        : next.attachments.map((attachment) => {
+            const kept = current.attachments.find(
+              (item) => item.path === attachment.path,
+            );
+            if (
+              kept === undefined ||
+              attachment.hostId !== undefined ||
+              attachment.sourceProjectId !== undefined
+            ) {
+              throw new Error(
+                "Cloudroom can only keep or remove attachments already in this draft.",
+              );
+            }
+            return kept;
+          }),
+  };
+}
+
+function composerMentionIdentity(mention: ComposerMention): string {
+  return JSON.stringify(
+    Object.entries(mention)
+      .filter(
+        ([key, value]) => key !== "from" && key !== "to" && value !== undefined,
+      )
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+}
+
+function promptMentionResource(
+  mention: ComposerMention,
+): PromptMentionResource {
+  const { label } = mention;
+  switch (mention.kind) {
+    case "thread":
+      return {
+        kind: "thread",
+        threadId: mention.threadId,
+        ...(mention.projectId === undefined
+          ? {}
+          : { projectId: mention.projectId }),
+        label,
+      };
+    case "project":
+      return { kind: "project", projectId: mention.projectId, label };
+    case "section":
+      return { kind: "section", sectionId: mention.sectionId, label };
+    case "path":
+      return {
+        kind: "path",
+        source: mention.source,
+        entryKind: mention.entryKind,
+        path: mention.path,
+        label,
+      };
+    case "command":
+      if (mention.trigger !== "/") break;
+      return {
+        kind: "command",
+        trigger: mention.trigger,
+        name: mention.name,
+        source: mention.source,
+        origin: mention.origin,
+        label,
+        argumentHint: mention.argumentHint,
+      };
+    case "plugin":
+      return {
+        kind: "plugin",
+        pluginId: mention.pluginId,
+        icon: mention.icon ?? null,
+        itemId: `${mention.provider}:${mention.id}`,
+        label,
+      };
+  }
+  throw new Error(
+    "Attachment mentions and $ commands are not supported in Cloudroom yet.",
+  );
 }
 
 type LegacyComposerDraftSnapshot = ComposerDraftSnapshot & {
@@ -1049,7 +1249,6 @@ function composerMention({
 }
 
 type UnsupportedComposerMember =
-  | "replace"
   | "insert"
   | "removeMention"
   | "experimental_removeMention"

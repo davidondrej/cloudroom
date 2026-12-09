@@ -177,23 +177,11 @@ For review or fix pipelines, get the environment ID from
 `room-cli thread show <thread-id> --json`, then spawn the follow-up with
 `--environment <environment-id>` so it sees the same files.
 
-## Opening Threads And Files In The App
+## Opening Threads In The App
 
 - Reference a Cloudroom thread in chat as `@thread:thr_abc123`, substituting its
   actual ID. Cloudroom renders the mention with the correct project-aware link; do not
   construct `/threads/...` or `/projects/.../threads/...` URLs manually.
-- Use `room-cli thread open <path>` inside a Cloudroom thread to open a Markdown, HTML, or
-  other workspace file for the user in the Cloudroom IDE's thread panel.
-- Use `room-cli thread open <thread-id> --split right|down|left|top|replace` to open
-  or focus a thread in the current app split layout. `replace` is the default;
-  an already-open thread is focused. Edge splits create panes through the
-  eighth pane; at eight panes, they replace the focused pane.
-- A file path is optional when a thread ID is explicit:
-  `room-cli thread open <thread-id> [path] [--split <placement>]`.
-- Paths can be thread-relative workspace paths, or absolute paths inside the
-  target thread workspace.
-- Absolute paths under `ROOM_THREAD_STORAGE` open as thread-storage files for the
-  current thread.
 - Use `room-cli thread pane maximize|restore|toggle|spotlight|clear-spotlight
 [thread-id]` to change a matching open pane in every connected Cloudroom app window.
   Inside a Cloudroom thread, omit the ID to use `ROOM_THREAD_ID`. The command reports

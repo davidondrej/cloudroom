@@ -11,6 +11,7 @@ import {
   type ReasoningLevel,
   type Thread,
 } from "@cloudroom/domain";
+import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import type { SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
@@ -361,6 +362,14 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   return { text, content: input, attachments };
 }
 
+export function assertCloudPiModel(harness: CloudProvider, model: string): void {
+  if (!isPi(harness)) return;
+  const slash = model.indexOf("/");
+  if (slash > 0 && isLocalProviderId(model.slice(0, slash))) {
+    throw new ApiError(400, "cloudroom_model", "Local models run on your computer only. Start a Local thread or teleport this thread to Local.");
+  }
+}
+
 export function coreModel(harness: CloudProvider, model: string, capabilities: Capabilities): { model: string; provider?: string } {
   const profile = harnessProfile(capabilities, harness);
   if (!profile) throw new ApiError(400, "cloudroom_harness", `Configure ${harness} on the cloud VM first.`);
@@ -369,6 +378,7 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
   const separator = model.indexOf("/");
   const provider = model.slice(0, separator);
   if (separator <= 0 || separator === model.length - 1) throw new ApiError(400, "cloudroom_model", "Select a Pi provider and model.");
+  assertCloudPiModel(harness, model);
   if (!profile.provider_selection && provider !== profile.provider) throw new ApiError(400, "cloudroom_model", "Update the cloud core to use another Pi provider.");
   return { model: model.slice(separator + 1), ...(profile.provider_selection ? { provider } : {}) };
 }
@@ -646,7 +656,8 @@ export function resolveSwitchTarget(capabilities: Capabilities, providerId: Clou
   if (!harnessProfile(capabilities, providerId)) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[providerId]} isn't set up in Cloud yet.`);
   const resolved = coreModel(providerId, targetModel, capabilities);
   const levels = reasoningLevels(providerId, resolved.model, capabilities) as ReasoningLevel[] | undefined;
-  const reasoning = targetReasoning ?? (levels?.length ? reconcileReasoningLevel(currentReasoning as ReasoningLevel, levels) : currentReasoning);
+  const requested = (targetReasoning ?? currentReasoning) as ReasoningLevel;
+  const reasoning = levels?.length ? reconcileReasoningLevel(requested, levels) : requested;
   validateReasoning(providerId, resolved.model, reasoning, capabilities);
   return { ...resolved, reasoning };
 }

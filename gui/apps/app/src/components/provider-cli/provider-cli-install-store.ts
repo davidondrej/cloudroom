@@ -7,8 +7,8 @@ import type {
 import type { ProviderCliInstallLogDialogState } from "@/components/dialogs/ProviderCliInstallLogDialog";
 import type { ProviderCliInstallTarget } from "@/components/provider-cli/provider-cli-install";
 import { appToast } from "@/components/ui/app-toast";
-import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
 import { invalidateSystemExecutionOptions } from "@/hooks/cache-owners/system-cache-effects";
+import { hostProviderCliStatusQueryKey } from "@/hooks/queries/query-keys";
 import { sdk } from "@/lib/sdk";
 
 type ProviderCliInstallCompletedEvent = Extract<
@@ -21,6 +21,8 @@ type ProviderCliTitleTemplate = (displayName: string) => string;
 
 export const PROVIDER_CLI_FAILURE_LOG_MAX_BYTES = 128 * 1024;
 export const PROVIDER_CLI_FAILURE_MAX_ENTRIES = 32;
+/** Longest a row waits for its status after a successful install: query retries pause in a background tab. */
+export const PROVIDER_CLI_STATUS_REFRESH_TIMEOUT_MS = 15_000;
 const PROVIDER_CLI_FAILURE_LOG_TRUNCATION_MARKER =
   "\n\n… provider update output truncated …\n\n";
 
@@ -34,9 +36,18 @@ export interface ProviderCliInstallFailure {
   logDialogState: ProviderCliInstallLogDialogState;
 }
 
+/** What the running job does and since when: a slow download needs more than a bare spinner. */
+export interface ProviderCliRunningJob {
+  action: ProviderCliInstallActionKind;
+  startedAt: number;
+}
+
 interface ProviderCliInstallSnapshot {
   runningJobKey: string | null;
+  runningJob: ProviderCliRunningJob | null;
   queuedJobKeys: ReadonlySet<string>;
+  /** Rows that wait on a job: queued, running, or refreshing their status after success. */
+  busyJobKeys: ReadonlySet<string>;
   logDialogState: ProviderCliInstallLogDialogState | null;
   failuresByJobKey: ReadonlyMap<string, ProviderCliInstallFailure>;
 }
@@ -55,7 +66,7 @@ const PROVIDER_CLI_TITLE_TEMPLATES = {
   Record<ProviderCliInstallActionKind, ProviderCliTitleTemplate>
 >;
 
-const EMPTY_QUEUED_JOB_KEYS: ReadonlySet<string> = new Set();
+const EMPTY_JOB_KEYS: ReadonlySet<string> = new Set();
 const EMPTY_FAILURES_BY_JOB_KEY: ReadonlyMap<
   string,
   ProviderCliInstallFailure
@@ -63,7 +74,9 @@ const EMPTY_FAILURES_BY_JOB_KEY: ReadonlyMap<
 
 const INITIAL_SNAPSHOT: ProviderCliInstallSnapshot = {
   runningJobKey: null,
-  queuedJobKeys: EMPTY_QUEUED_JOB_KEYS,
+  runningJob: null,
+  queuedJobKeys: EMPTY_JOB_KEYS,
+  busyJobKeys: EMPTY_JOB_KEYS,
   logDialogState: null,
   failuresByJobKey: EMPTY_FAILURES_BY_JOB_KEY,
 };
@@ -115,17 +128,49 @@ export function closeProviderCliInstallLog(): void {
   setSnapshot({ logDialogState: null });
 }
 
-function setQueuedJobKey(jobKey: string, queued: boolean): void {
-  if (queued === snapshot.queuedJobKeys.has(jobKey)) {
+function setJobKey(
+  field: "busyJobKeys" | "queuedJobKeys",
+  jobKey: string,
+  present: boolean,
+): void {
+  if (present === snapshot[field].has(jobKey)) {
     return;
   }
-  const next = new Set(snapshot.queuedJobKeys);
-  if (queued) {
+  const next = new Set(snapshot[field]);
+  if (present) {
     next.add(jobKey);
   } else {
     next.delete(jobKey);
   }
-  setSnapshot({ queuedJobKeys: next });
+  setSnapshot({ [field]: next });
+}
+
+/**
+ * The row stays busy until its status refetch lands, so it never flashes "not installed". The refetch joins the one
+ * the realtime "provider-cli-status-changed" event started instead of a second read; the harness lists are left to
+ * that event. The queue never waits on this, and a refetch that hangs frees the row after the timeout.
+ */
+function settleInstalledJob(hostId: string, jobKey: string): void {
+  if (queryClient === null) {
+    setJobKey("busyJobKeys", jobKey, false);
+    return;
+  }
+  void invalidateSystemExecutionOptions({ queryClient, hostId });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  void Promise.race([
+    queryClient.invalidateQueries(
+      { queryKey: hostProviderCliStatusQueryKey(hostId) },
+      { cancelRefetch: false },
+    ),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, PROVIDER_CLI_STATUS_REFRESH_TIMEOUT_MS);
+    }),
+  ])
+    .catch(() => {})
+    .finally(() => {
+      clearTimeout(timer);
+      setJobKey("busyJobKeys", jobKey, false);
+    });
 }
 
 function exitDescription(event: ProviderCliInstallCompletedEvent): string {
@@ -222,16 +267,21 @@ function runInstall(job: ProviderCliInstallJob): void {
 
   const failuresByJobKey = new Map(snapshot.failuresByJobKey);
   failuresByJobKey.delete(jobKey);
-  setSnapshot({ failuresByJobKey, runningJobKey: jobKey });
+  setSnapshot({
+    failuresByJobKey,
+    runningJobKey: jobKey,
+    runningJob: { action: action.kind, startedAt: Date.now() },
+  });
   const failureToastId = `provider-cli-install-failure:${jobKey}`;
   let installLogChunks = [`$ ${action.command}\n`];
   let started = 0;
   let completedEvent: ProviderCliInstallCompletedEvent | null = null;
   let errorMessage: string | null = null;
+  let settling = false;
 
   void sdk.hosts
     .installProviderCli({ hostId, provider, actionKind: action.kind })
-    .then(async (events) => {
+    .then((events) => {
       for (const event of events) {
         if (event.provider !== provider) {
           continue;
@@ -264,11 +314,8 @@ function runInstall(job: ProviderCliInstallJob): void {
       }
 
       if (completedEvent?.success) {
-        if (queryClient !== null) {
-          void invalidateSystemExecutionOptions({ queryClient, hostId });
-          // Stay running until the status refetch lands, so the row never flashes "not installed".
-          await invalidateHostProviderCliStatus({ queryClient, hostId });
-        }
+        settling = true;
+        settleInstalledJob(hostId, jobKey);
         return;
       }
 
@@ -297,9 +344,11 @@ function runInstall(job: ProviderCliInstallJob): void {
       });
     })
     .finally(() => {
+      // The installer exited: free the queue now, whatever the row still waits on.
       if (snapshot.runningJobKey === jobKey) {
-        setSnapshot({ runningJobKey: null });
+        setSnapshot({ runningJobKey: null, runningJob: null });
       }
+      if (!settling) setJobKey("busyJobKeys", jobKey, false);
       processNextInstall();
     });
 }
@@ -312,7 +361,8 @@ function processNextInstall(): void {
   if (nextJob === undefined) {
     return;
   }
-  setQueuedJobKey(
+  setJobKey(
+    "queuedJobKeys",
     providerCliJobKey(nextJob.hostId, nextJob.issue.provider),
     false,
   );
@@ -321,20 +371,14 @@ function processNextInstall(): void {
 
 export function startProviderCliInstall(job: ProviderCliInstallJob): void {
   const jobKey = providerCliJobKey(job.hostId, job.issue.provider);
-  if (snapshot.runningJobKey === jobKey) {
+  // Queued, running, or still refreshing its status after success.
+  if (snapshot.busyJobKeys.has(jobKey)) {
     return;
   }
-  if (
-    queuedJobs.some(
-      (queued) =>
-        providerCliJobKey(queued.hostId, queued.issue.provider) === jobKey,
-    )
-  ) {
-    return;
-  }
+  setJobKey("busyJobKeys", jobKey, true);
   if (snapshot.runningJobKey !== null) {
     queuedJobs.push(job);
-    setQueuedJobKey(jobKey, true);
+    setJobKey("queuedJobKeys", jobKey, true);
     return;
   }
 

@@ -1,4 +1,7 @@
-import type { AvailableModel } from "@cloudroom/plugin-sdk/provider-bridge";
+import {
+  experimental_isLocalProviderId as isLocalProviderId,
+  type AvailableModel,
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,12 +36,30 @@ interface PiRpcModel {
   reasoning?: boolean;
   contextWindow?: number;
   thinkingLevelMap?: Record<string, string | null | undefined>;
+  compat?: unknown;
 }
 
 export function getSupportedThinkingLevels(
-  model: Pick<PiRpcModel, "reasoning" | "thinkingLevelMap">,
+  model: Pick<PiRpcModel, "provider" | "reasoning" | "thinkingLevelMap" | "compat">,
 ): string[] {
   if (!model.reasoning) {
+    return ["off"];
+  }
+  const compat =
+    typeof model.compat === "object" && model.compat !== null
+      ? (model.compat as {
+          supportsReasoningEffort?: unknown;
+          thinkingFormat?: unknown;
+          supportsThinkingTokenBudget?: unknown;
+        })
+      : undefined;
+  const thinkingFormat = compat?.thinkingFormat;
+  if (
+    isLocalProviderId(model.provider) &&
+    compat?.supportsReasoningEffort === false &&
+    (!thinkingFormat || thinkingFormat === "openai") &&
+    compat?.supportsThinkingTokenBudget !== true
+  ) {
     return ["off"];
   }
   return EXTENDED_THINKING_LEVELS.filter((level) => {

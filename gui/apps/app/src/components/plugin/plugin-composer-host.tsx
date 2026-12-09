@@ -222,6 +222,85 @@ export function usePublishPluginComposerHost(
   );
 }
 
+/**
+ * A composer on screen, listed for `useComposers()`, oldest first. The object
+ * stays the same while its composer stays mounted on one scope, so plugin
+ * handles built on it stay stable; `host` and `view` update in place.
+ */
+export interface ListedPluginComposer {
+  owner: symbol;
+  scopeKey: string;
+  host: PluginComposerHost;
+  view: ComposerView;
+  mounted: boolean;
+}
+
+let listedComposers: readonly ListedPluginComposer[] = [];
+const listedComposerListeners = new Set<() => void>();
+
+function notifyListedComposers(): void {
+  listedComposers = [...listedComposers];
+  for (const listener of [...listedComposerListeners]) listener();
+}
+
+function unlistComposer(owner: symbol): void {
+  const entry = listedComposers.find((item) => item.owner === owner);
+  if (entry === undefined) return;
+  entry.mounted = false;
+  listedComposers = listedComposers.filter((item) => item !== entry);
+  notifyListedComposers();
+}
+
+function listComposer(
+  owner: symbol,
+  host: PluginComposerHost,
+  view: ComposerView,
+): void {
+  const scopeKey = composerScopeIdentity(host.scope);
+  const entry = listedComposers.find((item) => item.owner === owner);
+  if (entry?.scopeKey === scopeKey) {
+    if (entry.host === host && entry.view === view) return;
+    entry.host = host;
+    entry.view = view;
+  } else {
+    if (entry !== undefined) unlistComposer(owner);
+    listedComposers = [
+      ...listedComposers,
+      { owner, scopeKey, host, view, mounted: true },
+    ];
+  }
+  notifyListedComposers();
+}
+
+function subscribeListedComposers(listener: () => void): () => void {
+  listedComposerListeners.add(listener);
+  return () => listedComposerListeners.delete(listener);
+}
+
+const getListedComposers = () => listedComposers;
+
+/** Lists this composer for `useComposers()` while it is mounted with a host. */
+export function useListPluginComposer(
+  host: PluginComposerHost | null,
+  view: ComposerView,
+): void {
+  const [owner] = useState(() => Symbol("listed-plugin-composer"));
+  useLayoutEffect(() => {
+    if (host === null) unlistComposer(owner);
+    else listComposer(owner, host, view);
+  }, [host, owner, view]);
+  useEffect(() => host?.subscribeDraft(notifyListedComposers), [host]);
+  useEffect(() => () => unlistComposer(owner), [owner]);
+}
+
+export function useListedPluginComposers(): readonly ListedPluginComposer[] {
+  return useSyncExternalStore(
+    subscribeListedComposers,
+    getListedComposers,
+    getListedComposers,
+  );
+}
+
 export function usePluginComposerHost(): PluginComposerHost | null {
   const directHost = useContext(PluginComposerHostContext);
   const store = useContext(PluginComposerHostStoreContext);

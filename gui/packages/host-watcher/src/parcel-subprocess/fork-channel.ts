@@ -2,6 +2,7 @@ import { type ChildProcess, fork } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nodeModeExecPath } from "@cloudroom/process-utils";
 import type { ChildToParentMessage, ParentToChildMessage } from "./messages.js";
 import type { ChildChannel } from "./parcel-watcher-proxy.js";
 
@@ -80,6 +81,7 @@ export function createChildChannel(child: ChildProcess): ChildChannel {
 export function createForkChannel(): ChildChannel {
   return createChildChannel(
     fork(resolveChildEntry(), [], {
+      execPath: nodeModeExecPath(),
       stdio: ["ignore", "inherit", "inherit", "ipc"],
     }),
   );

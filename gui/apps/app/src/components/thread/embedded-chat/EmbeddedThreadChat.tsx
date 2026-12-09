@@ -24,6 +24,10 @@ import type {
   UpdateThreadRequest,
 } from "@cloudroom/server-contract";
 import type { ModelReasoningPickerSelection } from "@/components/pickers/ModelReasoningPicker";
+import {
+  UncensoredGateDialog,
+  useUncensoredSubmitGate,
+} from "@/components/pickers/UncensoredGateDialog";
 import type {
   AttachmentsConfig,
   HistoryConfig,
@@ -760,6 +764,13 @@ function EmbeddedThreadChatWithComposer({
     threadId,
     promptDraft.clearIfCurrentMatches,
   );
+  const {
+    checkBeforeSubmit: checkUncensoredBeforeSubmit,
+    gate: uncensoredGate,
+    setGate: setUncensoredGate,
+  } = useUncensoredSubmitGate(
+    isCloud ? activeCloudProviderId : (pendingSwitch?.providerId ?? selectedProviderId),
+  );
   // Reads the stored draft, not this render's copy: a voice message can send after the chat closes.
   // Resolves true once the message is sent or queued.
   const handleSubmit = useCallback(async (): Promise<boolean> => {
@@ -769,6 +780,7 @@ function EmbeddedThreadChatWithComposer({
     if (submittedInput.length === 0) {
       return false;
     }
+    if (!(await checkUncensoredBeforeSubmit())) return false;
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     dismissBottomAttachmentFailures();
     setPendingTurnSubmitCount((count) => count + 1);
@@ -791,6 +803,7 @@ function EmbeddedThreadChatWithComposer({
       }
     }
   }, [
+    checkUncensoredBeforeSubmit,
     defaultSendOrQueueInput,
     displayStatus,
     promptDraft,
@@ -1189,6 +1202,7 @@ function EmbeddedThreadChatWithComposer({
       providerRouting: executionOptionsRouting,
       disabled: isHarnessSwitchPending,
       switching: isHarnessSwitchPending,
+      hideLocalOnly: isCloud,
       onSelectModel: handleSelectModel,
       selectModel: ({
         providerId: shortcutProviderId,
@@ -1234,6 +1248,7 @@ function EmbeddedThreadChatWithComposer({
       handleReasoningChange,
       handleSelectModel,
       hasMultipleProviders,
+      isCloud,
       isHarnessSwitchPending,
       isLoadingModels,
       modelLoadFailed,
@@ -1527,6 +1542,12 @@ function EmbeddedThreadChatWithComposer({
           isPrimaryComposer={false}
         />
         </PromptDraftContextsContext.Provider>
+        <UncensoredGateDialog
+          gate={uncensoredGate}
+          onClose={() => setUncensoredGate(null)}
+          onGateChange={setUncensoredGate}
+          onConfirmed={() => setUncensoredGate(null)}
+        />
       </div>
     </div>
   );

@@ -11,6 +11,7 @@ import {
 const HTTP_STATUS_PREFIX_PATTERN = /^HTTP \d{3}:\s*/u;
 const NETWORK_TRANSPORT_ERROR_MESSAGE =
   "Could not reach the server. Check that it is running and try again.";
+const UPLOAD_INTERRUPTED_MESSAGE = "Upload interrupted. Try again.";
 const GENERIC_REQUEST_FAILED_MESSAGE = "Request failed";
 const TRAILING_PERIOD_PATTERN = /\.$/u;
 
@@ -52,7 +53,7 @@ export function isDefiniteRejection(error: unknown): boolean {
   );
 }
 
-function isNetworkTransportError(error: unknown): boolean {
+export function isNetworkTransportError(error: unknown): boolean {
   if (
     error instanceof HttpError ||
     error instanceof RoomHttpError ||
@@ -172,6 +173,16 @@ export function getMutationErrorMessage({
     normalizeMessage(extractedMessage),
   );
   return normalizedMessage.length > 0 ? normalizedMessage : fallbackMessage;
+}
+
+/** An upload's own connection can drop while the server stays up, so it names the upload, not the server (#4015). */
+export function getUploadErrorMessage(
+  error: unknown,
+  fallbackMessage: string,
+): string {
+  return isNetworkTransportError(error)
+    ? UPLOAD_INTERRUPTED_MESSAGE
+    : getMutationErrorMessage({ error, fallbackMessage });
 }
 
 export function shouldShowMutationErrorToast(error: unknown): boolean {

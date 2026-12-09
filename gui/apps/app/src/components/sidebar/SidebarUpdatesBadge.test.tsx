@@ -35,6 +35,11 @@ vi.mock("@/components/provider-cli/provider-cli-install", () => ({
   hasProviderCliAction: (issue: ProviderCliIssue) => issue.action !== null,
   useProviderCliInstallRunner: () => ({
     failuresByJobKey: new Map(),
+    busyJobKeys: new Set(
+      providerCliInstallRunnerState.runningJobKey === null
+        ? []
+        : [providerCliInstallRunnerState.runningJobKey],
+    ),
     queuedJobKeys: new Set(),
     runningJobKey: providerCliInstallRunnerState.runningJobKey,
     startInstall: vi.fn(),

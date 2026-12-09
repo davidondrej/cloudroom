@@ -76,6 +76,8 @@ export const environmentLifecycleSchema = z.object({
   ]),
   // Why the last rebuild of a parked folder failed. The thread's next message retries it.
   restoreError: z.string().optional(),
+  // Why a retiring folder was kept instead of removed. It is checked again at `retireAt`.
+  keepReason: z.string().optional(),
   retireAt: z.number().nullable(),
   teardown: z
     .object({

@@ -100,7 +100,7 @@ function ContextWindowAction({
       onBlur={() => onPreviewChange(false)}
       className="group flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors duration-200 ease-out hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent motion-reduce:transition-none"
     >
-      <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background/60 text-foreground transition-colors duration-200 ease-out group-hover:border-foreground/25 group-hover:bg-background/80 group-focus-visible:border-foreground/25 group-disabled:border-border group-disabled:bg-background/60 motion-reduce:transition-none">
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06] text-foreground transition-colors duration-200 ease-out group-hover:bg-foreground/[0.11] group-focus-visible:bg-foreground/[0.11] group-disabled:bg-foreground/[0.06] motion-reduce:transition-none">
         <Icon
           name={pending ? "Spinner" : icon}
           className={cn("size-3.5", pending && "animate-spin")}
@@ -199,15 +199,15 @@ export function ThreadContextWindowCard({
   return (
     <div
       className={cn(
-        "@container/context-window w-85 rounded-xl border bg-popover p-4 text-popover-foreground shadow-lg",
+        "@container/context-window w-85 rounded-xl border border-foreground/[0.09] bg-popover p-4 text-popover-foreground shadow-menu",
         className,
       )}
     >
-      <div className="flex items-end justify-between gap-2">
+      <div className="flex items-baseline justify-between gap-2">
         <div className="flex items-baseline gap-2">
           <span
             className={cn(
-              "text-4xl font-semibold leading-none tracking-tight tabular-nums transition-colors duration-200 motion-reduce:transition-none",
+              "text-3xl font-semibold leading-none tracking-tight tabular-nums transition-colors duration-200 motion-reduce:transition-none",
               previewAction !== null
                 ? "text-muted-foreground/60"
                 : (toneClass ?? "text-foreground"),
@@ -259,7 +259,7 @@ export function ThreadContextWindowCard({
       <div
         aria-hidden="true"
         className={cn(
-          "mt-4 grid grid-flow-col grid-cols-20 grid-rows-5 gap-1.25",
+          "mt-3.5 grid grid-flow-col grid-cols-[repeat(20,12px)] grid-rows-5 justify-between gap-y-[calc((100cqw-240px)/19)]",
           toneClass,
         )}
       >
@@ -284,26 +284,31 @@ export function ThreadContextWindowCard({
                   ),
                 )
               : 0;
+          // Used space is a dot; free space, and what a preview frees, is a pip.
+          const isPip = isFilled
+            ? trimmedByPreview
+            : dot !== autoCompactDot || detailsOpen;
           return (
             <span
               key={dot}
               className={cn(
-                "aspect-square rounded-full transition-[opacity,transform,background-color] duration-200 ease-out motion-reduce:transition-none",
+                "aspect-square rounded-full transition-[scale,background-color] duration-200 ease-out motion-reduce:transition-none",
+                isPip ? "scale-25" : "scale-[0.6667]",
                 !isFilled
-                  ? dot === autoCompactDot && !detailsOpen
-                    ? "bg-transparent ring-1 ring-inset ring-foreground/45"
-                    : "bg-foreground/10"
+                  ? isPip
+                    ? "bg-foreground/30"
+                    : "bg-transparent ring-[1.5px] ring-inset ring-foreground/45"
                   : detailsOpen
                     ? null
                     : trimmedByPreview
-                      ? "scale-75 bg-foreground/15 opacity-45"
+                      ? "bg-foreground/30"
                       : keptByCompactPreview
-                        ? "bg-foreground/75"
+                        ? "bg-foreground/80"
                         : dot >= usedDots - lastTurnDots
                           ? "bg-foreground"
                           : toneClass
                             ? "bg-current"
-                            : "bg-foreground/45",
+                            : "bg-foreground/50",
               )}
               style={
                 detailsOpen && isFilled
@@ -333,7 +338,7 @@ export function ThreadContextWindowCard({
               <>
                 <span
                   aria-hidden="true"
-                  className="size-2 rounded-full bg-foreground"
+                  className="size-1.5 rounded-full bg-foreground"
                 />
                 last turn
               </>
@@ -384,7 +389,7 @@ export function ThreadContextWindowCard({
       {hasActions ? (
         <div
           onMouseLeave={() => setHoveredAction(null)}
-          className="-mx-4 -mb-2 mt-3.5 space-y-0.5 border-t border-border-hairline px-2 pt-2"
+          className="-mx-4 -mb-2 mt-3.5 space-y-0.5 border-t border-foreground/[0.08] px-2 pt-2"
         >
           {actions.onCompact ? (
             <ContextWindowAction

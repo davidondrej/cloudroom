@@ -615,8 +615,18 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
     onError: (error) => appToast.error(error.message),
     onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-codex-auth"] }),
   });
+  const cancelCodex = useMutation({
+    mutationFn: (loginId: string) => sdk.cloudroom.cancelCodexLogin(loginId),
+    meta: { showErrorToast: false },
+    onSuccess: (result) => client.setQueryData(["cloudroom-codex-auth", account.data?.account?.id], result),
+    onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-codex-auth"] }),
+  });
   const finish = useMutation({
-    mutationFn: saveChoices,
+    mutationFn: async () => {
+      // If the user picked another agent while Codex was still installing, cancel the pending sign-in so it never opens a stray tab later.
+      if (codex.data?.installing_since != null) void sdk.cloudroom.cancelCodexLogin(codex.data.login_id ?? "mac").catch(() => {});
+      return saveChoices();
+    },
     onSuccess: () => {
       onDone(agents.other ? agentDetail(agents.other) : agents.claude && agents.codex ? "both" : agents.claude ? "claude" : "codex");
     },
@@ -652,10 +662,23 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
           {action(agents.codex, codexBrowser && codexInstalling === null ? (
             <Note>
               Finish in your browser.{" "}
-              {codexBrowser.verification_url && <button type="button" className={LINK} onClick={() => openUrlInExternalBrowser(codexBrowser.verification_url!)}>Reopen</button>}
+              {codexBrowser.verification_url && (
+                <>
+                  <button type="button" className={LINK} onClick={() => openUrlInExternalBrowser(codexBrowser.verification_url!)}>Reopen</button>
+                  {" · "}
+                  <CopyLink key={codexBrowser.verification_url} url={codexBrowser.verification_url} />
+                  {" · "}
+                </>
+              )}
+              <button type="button" className={LINK} disabled={cancelCodex.isPending} onClick={() => cancelCodex.mutate(codexBrowser.login_id ?? "mac")}>Cancel</button>
             </Note>
+          ) : codexInstalling !== null ? (
+            <div className="flex items-center gap-3">
+              <Outline className={cn(CONNECT, "tabular-nums")} disabled>{`Installing ${codexInstalling}%`}</Outline>
+              <button type="button" className={cn(LINK, "text-[13px]")} disabled={cancelCodex.isPending} onClick={() => cancelCodex.mutate(codexBrowser?.login_id ?? "mac")}>Cancel</button>
+            </div>
           ) : (
-            <Outline className={cn(CONNECT, "tabular-nums")} disabled={connectCodex.isPending || codexInstalling !== null} onClick={() => { started("codex"); connectCodex.mutate(); }}>{codexInstalling !== null ? `Installing ${codexInstalling}%` : connectCodex.isPending ? "Connecting…" : "Connect"}</Outline>
+            <Outline className={cn(CONNECT, "tabular-nums")} disabled={connectCodex.isPending} onClick={() => { started("codex"); connectCodex.mutate(); }}>{connectCodex.isPending ? "Connecting…" : "Connect"}</Outline>
           ))}
         </Card>
       </div>

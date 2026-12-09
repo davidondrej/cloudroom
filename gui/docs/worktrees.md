@@ -175,15 +175,17 @@ worktree it made and removes the ones nothing is using:
   (a new `cloudroom/saved-*` branch if HEAD is detached), and the ignored
   `private/` folder is set aside. If that save fails, the folder stays and is
   checked again every hour. So does a worktree with more than 200 MB of its
-  own ignored files (below), rather than lose them; the server log says
-  "Worktree kept". Deleting the thread then removes it.
+  own ignored files (below), rather than lose them. `room-cli environment
+  show` and the thread's Environment row say why it was kept. Deleting the
+  thread then removes it.
 - Unarchiving the thread or sending it a message rebuilds the worktree at the
   same path from that branch. Saved changes come back uncommitted, `private/`
   comes back, and `.worktreeinclude` files are copied again. Other ignored
   files of the worktree's own, like a `.env` you made there, come back too, up
   to 200 MB. Dependencies and build output are not kept (`node_modules`,
-  `.venv`, `.next`, `.turbo`, and folders a tool tagged as a cache, like Rust's
-  `target`), so reinstall them. The setup script does not run again; the agent
+  `.venv`, `.next`, `.turbo`, Elixir's `_build` and `deps` beside a
+  `mix.exs`, and folders a tool tagged as a cache, like Rust's `target`), so
+  reinstall them. The setup script does not run again; the agent
   is told its folder was rebuilt.
   Unarchiving while the folder is still being removed waits for that
   (up to 20 s), then rebuilds it. If the removal failed, unarchive waits

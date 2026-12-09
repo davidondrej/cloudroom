@@ -19,14 +19,13 @@ export const MAX_AUTO_SCAN_LESSONS = 90;
 const LOOPS = "automations";
 /** Threads with the user's own messages one scan reads. */
 const SCAN_THREADS = 40;
-/** Newest threads one scan looks through to find them: Loop runs and relays have none, so they must not fill the 40. */
-const READ_LIMIT = 120;
-/** Thread rows one list page holds. */
-const PAGE_SIZE = 60;
-/** Rows each page repeats from the one before. */
-const PAGE_OVERLAP = 10;
-/** Most thread rows one list (open or archived, per project or all) pages through, Loop runs included. */
-const LIST_CAP = 1_200;
+/** Target user-started threads (80% = 32); Loop threads the user replied to can fill the rest or backfill. */
+const USER_THREAD_TARGET = 32;
+/** Rows fetched per open/archived list in one call — enough to look past busy Loops without custom paging. */
+const LIST_LIMIT = 500;
+/** Max thread histories inspected per bucket before stopping. */
+const USER_READ_LIMIT = 100;
+const LOOP_READ_LIMIT = 24;
 const DIGEST_CHAR_BUDGET = 11_000;
 const MESSAGE_CHAR_LIMIT = 240;
 const EVENT_BATCH_SIZE = 8;
@@ -100,6 +99,7 @@ export interface ScanThreadInput {
   title: string;
   updatedAt: number;
   messages: readonly string[];
+  loop?: boolean;
 }
 
 export interface PendingScan {
@@ -215,13 +215,17 @@ export const consumeUpskillBatch = (prev: UpskillState, count: number): UpskillS
 /** Deduplicate repeated canned prompts and pack recent threads into the compact digest budget. */
 export function formatScanDigest(collected: readonly ScanThreadInput[]): ScanDigest | null {
   if (collected.length < MIN_SCAN_THREADS) return null;
-  // Multi-turn threads carry the strongest signal (corrections, steering, answers to stopped agents).
+  // User-started threads first, then multi-turn threads (strongest steering signal), then newest.
   const ordered = [...collected].sort(
-    (a, b) => Number(b.messages.length >= 2) - Number(a.messages.length >= 2) || b.updatedAt - a.updatedAt,
+    (a, b) =>
+      Number(Boolean(a.loop)) - Number(Boolean(b.loop)) ||
+      Number(b.messages.length >= 2) - Number(a.messages.length >= 2) ||
+      b.updatedAt - a.updatedAt,
   );
   const trimmed = ordered.map((thread) => ({
     project: oneLine(thread.project) || "Personal",
     title: oneLine(thread.title) || "Untitled",
+    loop: Boolean(thread.loop),
     // Keep the opening request + the latest 6 follow-ups so steering stays intact.
     messages: thread.messages.length <= 7 ? [...thread.messages] : [thread.messages[0]!, ...thread.messages.slice(-6)],
   }));
@@ -258,7 +262,8 @@ export function formatScanDigest(collected: readonly ScanThreadInput[]): ScanDig
       count += 1;
       continue;
     }
-    const block = `[${thread.project}] "${thread.title}"\n${unique.map((m, idx) => `  ${idx + 1}. ${m}`).join("\n")}`;
+    const label = thread.loop ? `${thread.project} · Loop` : thread.project;
+    const block = `[${label}] "${thread.title}"\n${unique.map((m, idx) => `  ${idx + 1}. ${m}`).join("\n")}`;
     if (chars + block.length > DIGEST_CHAR_BUDGET && count >= MIN_SCAN_THREADS) break;
     blocks.push(block);
     projectSet.add(thread.project);
@@ -282,81 +287,72 @@ export async function buildScanDigest(
   options: { projectIds: readonly string[] | null; excludeThreadId: string | null },
 ): Promise<ScanDigest | null> {
   type Row = Awaited<ReturnType<RoomPluginApi["sdk"]["threads"]["list"]>>[number];
-  const keep = (row: Row) =>
-    row.id !== options.excludeThreadId &&
-    row.visibility === "visible" &&
-    row.parentThreadId === null &&
-    row.deletedAt === null &&
-    (options.projectIds === null || options.projectIds.includes(row.projectId)) &&
-    row.originPluginId !== LOOPS;
-  /** One newest-first list (open or archived, all projects or one), paged only when the merge reaches its end. Rows
-   *  are merged before `keep` drops Loop runs, so an older list never pages ahead; LIST_CAP bounds one list. */
-  const list = (archived: boolean, projectId: string | null) => {
-    const rows: Row[] = [];
-    let offset = 0, done = false;
-    const head = async () => {
-      if (rows.length === 0 && !done) {
-        const page = await room.sdk.threads
-          .list({ archived, hasParent: false, sort: "updated", limit: PAGE_SIZE, offset, ...(projectId === null ? {} : { projectId }) })
-          .catch(() => []);
-        // Pages overlap, so a thread archived or updated between reads can't shift one past the scan; repeats are dropped.
-        offset += PAGE_SIZE - PAGE_OVERLAP;
-        done = page.length < PAGE_SIZE || offset >= LIST_CAP;
-        rows.push(...page);
-      }
-      return rows[0] ?? null;
-    };
-    return { head, take: () => rows.shift()! };
-  };
-  // Open and archived lists apart, so a flood of archived Loop runs never hides open threads; each chosen project
-  // apart, so busy Loops elsewhere never use up its pages.
-  const lists = (options.projectIds === null ? [null] : [...new Set(options.projectIds)]).flatMap((projectId) => [
-    list(false, projectId),
-    list(true, projectId),
+  const scopes = options.projectIds === null ? [null] : [...new Set(options.projectIds)];
+  const [projects, ...pages] = await Promise.all([
+    room.sdk.projects.list({ includePersonal: true }).catch(() => []),
+    ...scopes.flatMap((projectId) =>
+      [false, true].map((archived) =>
+        room.sdk.threads
+          .list({ archived, hasParent: false, sort: "updated", limit: LIST_LIMIT, ...(projectId ? { projectId } : {}) })
+          .catch(() => []),
+      ),
+    ),
   ]);
-  /** The next `count` newest threads across every list. */
+  const projectById = new Map(projects.map(({ id, name }) => [id, name]));
   const seen = new Set<string>();
-  const next = async (count: number) => {
-    const out: Row[] = [];
-    while (out.length < count) {
-      const heads = await Promise.all(lists.map((item) => item.head()));
-      let best = -1;
-      for (let i = 0; i < heads.length; i += 1) if (heads[i] && (best < 0 || heads[i]!.updatedAt > heads[best]!.updatedAt)) best = i;
-      if (best < 0) break;
-      const row = lists[best]!.take();
-      // A thread archived or restored mid-scan can show in both lists.
-      if (keep(row) && !seen.has(row.id)) out.push(row);
+  const candidates = pages
+    .flat()
+    .filter((row) => {
+      if (seen.has(row.id)) return false;
       seen.add(row.id);
+      return (
+        row.id !== options.excludeThreadId &&
+        row.visibility === "visible" &&
+        row.parentThreadId === null &&
+        row.deletedAt === null &&
+        (options.projectIds === null || options.projectIds.includes(row.projectId))
+      );
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  if (candidates.length < MIN_SCAN_THREADS) return null;
+
+  const userRows = candidates.filter((row) => row.originPluginId !== LOOPS);
+  const loopRows = candidates.filter((row) => row.originPluginId === LOOPS);
+
+  const readBucket = async (rows: Row[], target: number, maxReads: number, loop: boolean) => {
+    const items: ScanThreadInput[] = [];
+    const limit = Math.min(rows.length, maxReads);
+    let checked = 0;
+    while (checked < limit && items.length < target) {
+      const batch = rows.slice(checked, checked + Math.min(EVENT_BATCH_SIZE, target - items.length, limit - checked));
+      checked += batch.length;
+      const results = await Promise.all(
+        batch.map(async (row) => {
+          const events = await room.sdk.threads.events
+            .list({ threadId: row.id, types: ["client/turn/requested"], order: "asc", limit: "20" })
+            .catch(() => []);
+          const messages = extractUserMessages(events as readonly { type: string; data: Record<string, unknown> }[]);
+          return messages.length === 0
+            ? null
+            : { project: projectById.get(row.projectId) ?? "Personal", title: titleOf(row), updatedAt: row.updatedAt, messages, ...(loop ? { loop: true } : {}) };
+        }),
+      );
+      for (const item of results) if (item !== null) items.push(item);
     }
-    return out;
+    return { items, checked };
   };
 
-  const projects = await room.sdk.projects.list({ includePersonal: true }).catch(() => []);
-  const projectById = new Map(projects.map(({ id, name }) => [id, name]));
-  const collected: ScanThreadInput[] = [];
-  // Reads histories newest first, never more than the slots still open, and looks at READ_LIMIT threads at most.
-  for (let checked = 0; checked < READ_LIMIT && collected.length < SCAN_THREADS; ) {
-    const want = Math.min(EVENT_BATCH_SIZE, SCAN_THREADS - collected.length, READ_LIMIT - checked);
-    const batch = await next(want);
-    if (batch.length === 0) break;
-    checked += batch.length;
-    // The last threads can't reach the minimum: return without reading them.
-    const last = batch.length < want || checked >= READ_LIMIT;
-    if (last && collected.length + batch.length < MIN_SCAN_THREADS) return null;
-    const results = await Promise.all(
-      batch.map(async (row) => {
-        const events = await room.sdk.threads.events
-          .list({ threadId: row.id, types: ["client/turn/requested"], order: "asc", limit: "20" })
-          .catch(() => []);
-        const messages = extractUserMessages(events as readonly { type: string; data: Record<string, unknown> }[]);
-        if (messages.length === 0) return null;
-        return { project: projectById.get(row.projectId) ?? "Personal", title: titleOf(row), updatedAt: row.updatedAt, messages };
-      }),
-    );
-    for (const item of results) if (item !== null) collected.push(item);
-  }
+  // Fill >=80% with user-started threads, allow <=20% Loop threads the user replied to (or backfill), then top up user threads.
+  const firstUser = await readBucket(userRows, USER_THREAD_TARGET, USER_READ_LIMIT, false);
+  const loops = await readBucket(loopRows, SCAN_THREADS - firstUser.items.length, LOOP_READ_LIMIT, true);
+  const needMore = SCAN_THREADS - firstUser.items.length - loops.items.length;
+  const extraUser =
+    needMore > 0 && firstUser.checked < USER_READ_LIMIT
+      ? await readBucket(userRows.slice(firstUser.checked), needMore, USER_READ_LIMIT - firstUser.checked, false)
+      : { items: [] };
 
-  return formatScanDigest(collected);
+  return formatScanDigest([...firstUser.items, ...extraUser.items, ...loops.items]);
 }
 
 /** One-sentence chat message that starts a scan; rules live in the `director-scan` skill and data in `scan-data`. */

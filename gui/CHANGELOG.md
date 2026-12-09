@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 197
+
+Star and reorder your models (2026-12-09)
+
+### Changes
+
+- Star favorite models to list them first, and drag agents in the model picker to reorder them.
+- Archived threads still show their agent and repo, faintly, at the bottom left.
+- The project picker finds older GitHub repos, and you can add any repo by owner/name.
+- Agent installs show a live timer in Settings, and Codex sign-in adds Copy link and Cancel.
+- Files over 100 MB are refused right away, and an interrupted upload says so.
+- Security fixes.
+
 ## 196
 
 Idle Local threads reply again (2026-12-09)

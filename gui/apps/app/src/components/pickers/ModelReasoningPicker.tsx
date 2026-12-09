@@ -26,6 +26,7 @@ import {
 } from "./model-brand-prefix";
 import { fastServiceTierLabel } from "@/lib/reasoning-labels";
 import { showUltraEffortsAtom, withoutHiddenUltraEfforts } from "@/lib/ultra-efforts";
+import { useFavoriteModels } from "@/lib/favorite-models";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
@@ -142,6 +143,7 @@ export interface ModelReasoningPickerSelection {
 
 const FAILED_TO_LOAD_MODELS_LABEL = "Failed to load models";
 const EMPTY_MODEL_OPTIONS: readonly ModelPickerOption[] = [];
+const EMPTY_FAVORITES: ReadonlySet<string> = new Set();
 const preserveModelLabel = (displayName: string): string => displayName;
 const MODEL_CYCLE_COMMANDS = [
   "modelPicker.cycleModel",
@@ -188,24 +190,33 @@ export function buildModelNavRows({
   moreModelOptions,
   isSearching,
   showMoreModels,
+  favorites = EMPTY_FAVORITES,
 }: {
   modelOptions: readonly ModelPickerOption[];
   moreModelOptions: readonly ModelPickerOption[];
   isSearching: boolean;
   showMoreModels: boolean;
+  /** Starred model ids: listed first, even from More models. */
+  favorites?: ReadonlySet<string>;
 }): ModelNavRow[] {
   const toRow = (option: ModelPickerOption): ModelNavRow => ({
     kind: "model",
     option,
   });
-  // Local models come first: among hundreds of models they are otherwise hard to find.
-  const isLocal = (option: ModelPickerOption) => option.localOnly === true;
+  const isFavorite = (option: ModelPickerOption) => favorites.has(option.value);
+  // Local models come next: among hundreds of models they are otherwise hard to find.
+  const isLocal = (option: ModelPickerOption) =>
+    option.localOnly === true && !isFavorite(option);
+  const isRest = (option: ModelPickerOption) =>
+    !isFavorite(option) && !isLocal(option);
   const rows = [
+    ...modelOptions.filter(isFavorite),
+    ...moreModelOptions.filter(isFavorite),
     ...modelOptions.filter(isLocal),
     ...moreModelOptions.filter(isLocal),
-    ...modelOptions.filter((option) => !isLocal(option)),
+    ...modelOptions.filter(isRest),
   ].map(toRow);
-  const more = moreModelOptions.filter((option) => !isLocal(option));
+  const more = moreModelOptions.filter(isRest);
   if (isSearching) return [...rows, ...more.map(toRow)];
   if (more.length === 0) return rows;
 
@@ -262,6 +273,8 @@ interface ModelReasoningPickerProps {
   onSelectModel?: (selection: ModelReasoningPickerSelection) => void;
   /** A caller's own choice after the harnesses (Loops: Jev, which runs no agent). Picking it closes the picker. */
   extraChoice?: ExtraChoice;
+  /** Hide local-only models and local downloads (used on Cloud threads). */
+  hideLocalOnly?: boolean;
   /** The caller's own button opens the picker, with no model and effort split (the plan-limit card). */
   customTrigger?: ReactElement;
 }
@@ -308,6 +321,7 @@ export function ModelReasoningPicker({
   lockModelSelection = false,
   onSelectModel,
   extraChoice,
+  hideLocalOnly = false,
   customTrigger,
 }: ModelReasoningPickerProps) {
   const showUltraEfforts = useAtomValue(showUltraEffortsAtom);
@@ -368,9 +382,19 @@ export function ModelReasoningPicker({
     (p) => p.value === selectedProviderId,
   );
   const ProviderIcon = selectedProvider?.icon;
+  const visibleModelOptions = useMemo(
+    () => (hideLocalOnly ? modelOptions.filter((option) => !option.localOnly) : modelOptions),
+    [hideLocalOnly, modelOptions],
+  );
+  const visibleMoreModelOptions = useMemo(
+    () => (hideLocalOnly ? moreModelOptions.filter((option) => !option.localOnly) : moreModelOptions),
+    [hideLocalOnly, moreModelOptions],
+  );
   const selectedOptions =
-    extendModelOptions?.(selectedProviderId, modelOptions, moreModelOptions) ?? modelOptions;
-  const selectedModelOption = selectedOptions.find((m) => m.value === modelValue);
+    extendModelOptions?.(selectedProviderId, visibleModelOptions, visibleMoreModelOptions) ?? visibleModelOptions;
+  const selectedModelOption =
+    selectedOptions.find((m) => m.value === modelValue) ??
+    modelOptions.find((m) => m.value === modelValue);
   const selectedModelLabel = selectedModelOption?.label ?? modelValue ?? "";
   const hasSelectedModel = selectedModelLabel.trim().length > 0;
   const selectedProviderLabel = selectedProvider?.label ?? selectedProviderId;
@@ -536,8 +560,12 @@ export function ModelReasoningPicker({
     () =>
       isPreviewing
         ? resolveModelCatalogSelection({
-            models: previewQuery.data?.models ?? [],
-            selectedOnlyModels: previewQuery.data?.selectedOnlyModels ?? [],
+            models: hideLocalOnly
+              ? (previewQuery.data?.models ?? []).filter((model) => !model.localOnly)
+              : (previewQuery.data?.models ?? []),
+            selectedOnlyModels: hideLocalOnly
+              ? (previewQuery.data?.selectedOnlyModels ?? []).filter((model) => !model.localOnly)
+              : (previewQuery.data?.selectedOnlyModels ?? []),
             selectedModel: "",
             preferredReasoningLevel: reasoningValue,
             provider: previewProvider,
@@ -547,6 +575,7 @@ export function ModelReasoningPicker({
         : null,
     [
       formatModelLabel,
+      hideLocalOnly,
       isPreviewing,
       previewCatalogIsVerified,
       previewProvider,
@@ -556,7 +585,7 @@ export function ModelReasoningPicker({
     ],
   );
   const previewMoreModelOptions =
-    previewSelection?.moreModelOptions ?? moreModelOptions;
+    previewSelection?.moreModelOptions ?? visibleMoreModelOptions;
   useEffect(() => {
     if (
       !previewCatalogIsVerified ||
@@ -597,7 +626,7 @@ export function ModelReasoningPicker({
     activeModelLoadErrorMatches && activeModelLoadError?.canRestart === true;
   const baseOptions = canRestartModelDiscovery
     ? EMPTY_MODEL_OPTIONS
-    : previewSelection?.modelOptions ?? modelOptions;
+    : previewSelection?.modelOptions ?? visibleModelOptions;
   const activeModelOptions = isPreviewing || canRestartModelDiscovery
     ? extendModelOptions?.(activeProviderId, baseOptions, previewMoreModelOptions) ?? baseOptions
     : selectedOptions;
@@ -641,6 +670,12 @@ export function ModelReasoningPicker({
     ? EMPTY_MODEL_OPTIONS
     : activeMoreModelOptions;
 
+  const { favorites: favoriteModelList, toggle: toggleFavoriteModel } =
+    useFavoriteModels(activeProviderId);
+  const favoriteModels = useMemo(
+    () => new Set(favoriteModelList),
+    [favoriteModelList],
+  );
   const navRows = useMemo(
     () =>
       buildModelNavRows({
@@ -648,8 +683,10 @@ export function ModelReasoningPicker({
         moreModelOptions: filteredMoreModelOptions,
         isSearching,
         showMoreModels,
+        favorites: favoriteModels,
       }),
     [
+      favoriteModels,
       filteredModelOptions,
       filteredMoreModelOptions,
       isSearching,
@@ -1387,10 +1424,19 @@ export function ModelReasoningPicker({
                           }
                           const option = row.option;
                           const next = navRows[index + 1];
-                          const endsLocalModels =
-                            option.localOnly === true &&
+                          const favorite = favoriteModels.has(option.value);
+                          const nextOption =
+                            next?.kind === "model" ? next.option : undefined;
+                          const nextFavorite =
+                            nextOption !== undefined &&
+                            favoriteModels.has(nextOption.value);
+                          // A line closes the starred group, then the local one.
+                          const endsGroup =
                             next !== undefined &&
-                            !(next.kind === "model" && next.option.localOnly);
+                            !nextFavorite &&
+                            (favorite ||
+                              (option.localOnly === true &&
+                                nextOption?.localOnly !== true));
                           return (
                             <Fragment key={option.value}>
                               <MenuRowButton
@@ -1409,8 +1455,15 @@ export function ModelReasoningPicker({
                                 }
                                 disabled={previewSelectionBlocked}
                                 onClick={() => handleModelSelect(option.value)}
+                                favorite={favorite}
+                                onToggleFavorite={
+                                  // Synthetic rows like "All models" have no id to star.
+                                  option.value && activeProviderId
+                                    ? () => toggleFavoriteModel(option.value)
+                                    : undefined
+                                }
                               />
-                              {endsLocalModels ? (
+                              {endsGroup ? (
                                 <div
                                   aria-hidden
                                   className="mx-2 my-1 h-px shrink-0 bg-foreground/[0.08]"
@@ -1464,13 +1517,15 @@ export function ModelReasoningPicker({
                         {...(activeProvider?.signInHint === undefined
                           ? {}
                           : { signInHint: activeProvider.signInHint })}
+                        hideLocalOnly={hideLocalOnly}
                         onDownloaded={(modelId) => handleModelSelect(modelId)}
                       />
                     )}
                   </div>
                 )}
 
-                {!lockModelSelection &&
+                {!hideLocalOnly &&
+                !lockModelSelection &&
                 !activeModelIsLoading &&
                 hasActiveModelOptions &&
                 !showLocalInstaller &&
@@ -1619,10 +1674,15 @@ function MenuRowButton({
   id,
   role,
   local = false,
+  favorite = false,
+  onToggleFavorite,
 }: {
   label: string;
   qualifier?: string;
   parameterCount?: string;
+  /** Starred: listed first, with a filled star. */
+  favorite?: boolean;
+  onToggleFavorite?: () => void;
   /** A model on this computer: marked green so it stands out. */
   local?: boolean;
   selected: boolean;
@@ -1645,6 +1705,32 @@ function MenuRowButton({
       )}
     />
   );
+  // Leads the row. A span, not a button: buttons can't nest. Shown on hover unless starred.
+  const starToggle = onToggleFavorite ? (
+    <span
+      role="button"
+      aria-label={favorite ? "Remove from favorites" : "Add to favorites"}
+      aria-pressed={favorite}
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggleFavorite();
+      }}
+      className={cn(
+        "-my-1 -ml-1 flex shrink-0 items-center rounded p-1 transition-opacity hover:bg-foreground/10",
+        favorite
+          ? "text-attention opacity-100"
+          : "text-subtle-foreground opacity-0 group-hover/model-row:opacity-100 [@media(hover:none)]:opacity-60",
+      )}
+    >
+      <Icon
+        name="Star"
+        className={cn(
+          COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+          favorite && "fill-attention",
+        )}
+      />
+    </span>
+  ) : null;
   return (
     <button
       type="button"
@@ -1654,7 +1740,7 @@ function MenuRowButton({
       aria-selected={role === "option" ? Boolean(isActive) : undefined}
       onClick={onClick}
       className={cn(
-        "relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
+        "group/model-row relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
         isActive && "bg-state-active text-foreground",
@@ -1665,25 +1751,28 @@ function MenuRowButton({
       )}
       {...hoverProps}
     >
-      <span
-        className="min-w-0 truncate"
-        title={[label, qualifier, parameterCount].filter(Boolean).join(" · ")}
-      >
-        {local ? (
-          <span
-            aria-hidden
-            className="mr-2 inline-block size-1.5 rounded-full bg-success align-middle"
-          />
-        ) : null}
-        {base}
-        {tag ? (
-          <span className="ml-1.5 text-subtle-foreground">{tag}</span>
-        ) : null}
-        {local ? (
-          <span className="ml-1.5 text-diff-added">Local</span>
-        ) : qualifier ? (
-          <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
-        ) : null}
+      <span className="flex min-w-0 items-center gap-1">
+        {starToggle}
+        <span
+          className="min-w-0 truncate"
+          title={[label, qualifier, parameterCount].filter(Boolean).join(" · ")}
+        >
+          {local ? (
+            <span
+              aria-hidden
+              className="mr-2 inline-block size-1.5 rounded-full bg-success align-middle"
+            />
+          ) : null}
+          {base}
+          {tag ? (
+            <span className="ml-1.5 text-subtle-foreground">{tag}</span>
+          ) : null}
+          {local ? (
+            <span className="ml-1.5 text-diff-added">Local</span>
+          ) : qualifier ? (
+            <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
+          ) : null}
+        </span>
       </span>
       {parameterCount ? (
         <span className="flex shrink-0 items-center gap-2">

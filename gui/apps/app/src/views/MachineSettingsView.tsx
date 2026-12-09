@@ -223,8 +223,7 @@ function InstalledProviderClis({
   isLocalDaemon: boolean;
   providerRoster: readonly ProviderInfo[] | undefined;
 }) {
-  const { runningJobKey, queuedJobKeys, startInstall } =
-    useProviderCliInstallRunner();
+  const { busyJobKeys, startInstall } = useProviderCliInstallRunner();
 
   if (host.status !== "connected")
     return <span>Unavailable while offline</span>;
@@ -238,8 +237,7 @@ function InstalledProviderClis({
   const updateIssues = (machine?.issues ?? []).filter(isProviderCliUpdateIssue);
   const actionableUpdateIssues = updateIssues.filter(hasProviderCliAction);
   const updatingRemoteClis = actionableUpdateIssues.some((issue) => {
-    const key = providerCliJobKey(host.id, issue.provider);
-    return runningJobKey === key || queuedJobKeys.has(key);
+    return busyJobKeys.has(providerCliJobKey(host.id, issue.provider));
   });
 
   return (

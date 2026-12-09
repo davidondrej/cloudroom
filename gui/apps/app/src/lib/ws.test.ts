@@ -184,7 +184,7 @@ describe("WebSocketManager subscriptions", () => {
   });
 });
 
-describe("WebSocketManager thread-open signals", () => {
+describe("WebSocketManager realtime signals", () => {
   const originalWebSocket = globalThis.WebSocket;
 
   beforeEach(() => {
@@ -207,38 +207,10 @@ describe("WebSocketManager thread-open signals", () => {
     instance.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
   }
 
-  it("notifies layout listeners and buffers an included file once", () => {
-    const { manager } = createConnectedManager();
-    const threadOpen = vi.fn();
-    const changed = vi.fn();
-    manager.onThreadOpen(threadOpen);
-    manager.onChanged(changed);
-
-    const signal = {
-      type: "thread-open",
-      projectId: "proj_1",
-      threadId: "thr_1",
-      split: "right",
-      file: {
-        source: "workspace",
-        path: "src/index.ts",
-        lineNumber: 7,
-      },
-    };
-    dispatchRaw(signal);
-
-    expect(threadOpen).toHaveBeenCalledWith(signal);
-    expect(changed).not.toHaveBeenCalled();
-    expect(manager.consumePendingOpenFile("thr_1")).toEqual(signal.file);
-    expect(manager.consumePendingOpenFile("thr_1")).toBeNull();
-  });
-
   it("still routes changed messages to onChanged", () => {
     const { manager } = createConnectedManager();
     const changed = vi.fn();
-    const threadOpen = vi.fn();
     manager.onChanged(changed);
-    manager.onThreadOpen(threadOpen);
 
     dispatchRaw({
       type: "changed",
@@ -248,15 +220,14 @@ describe("WebSocketManager thread-open signals", () => {
     });
 
     expect(changed).toHaveBeenCalledTimes(1);
-    expect(threadOpen).not.toHaveBeenCalled();
   });
 
   it("routes typed thread-pane actions separately", () => {
     const { manager } = createConnectedManager();
     const paneAction = vi.fn();
-    const threadOpen = vi.fn();
+    const changed = vi.fn();
     manager.onThreadPaneAction(paneAction);
-    manager.onThreadOpen(threadOpen);
+    manager.onChanged(changed);
 
     const signal = {
       type: "thread-pane-action",
@@ -267,7 +238,7 @@ describe("WebSocketManager thread-open signals", () => {
     dispatchRaw(signal);
 
     expect(paneAction).toHaveBeenCalledWith(signal);
-    expect(threadOpen).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
   });
 });
 

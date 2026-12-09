@@ -2101,16 +2101,20 @@ function getLoadingLogoSrc(): string {
   return loadingLogoSrc;
 }
 
+function createLoadingViewUrl(): string {
+  return createLocalViewUrl({
+    viewModel: {
+      kind: "loading",
+      logoSrc: getLoadingLogoSrc(),
+      title: "Opening Cloudroom",
+    },
+  });
+}
+
 async function loadLoadingView(): Promise<void> {
   roomAppLoaded = false;
   await loadWindowUrl({
-    url: createLocalViewUrl({
-      viewModel: {
-        kind: "loading",
-        logoSrc: getLoadingLogoSrc(),
-        title: "Opening Cloudroom",
-      },
-    }),
+    url: createLoadingViewUrl(),
   });
 }
 
@@ -3036,7 +3040,22 @@ async function runDesktopApp(): Promise<void> {
 
   app.on("second-instance", (_event, argv) => {
     deliverArgvShareLink(argv);
-    if (desktopWindowFactory?.focusFirstWindow() === true) {
+    if (
+      desktopWindowFactory === null ||
+      updateInstallStarted ||
+      quitting ||
+      stoppingForQuit
+    ) {
+      return;
+    }
+    if (desktopWindowFactory.focusFirstWindow()) {
+      if (process.platform === "darwin" && !hideWindowsForTests) {
+        app.focus({ steal: true });
+      }
+      return;
+    }
+    // A window is already restoring or being created; avoid opening a duplicate.
+    if (desktopWindowFactory.hasOpenWindows()) {
       return;
     }
     void createApplicationWindow({
@@ -3048,7 +3067,16 @@ async function runDesktopApp(): Promise<void> {
   app.on("open-url", (event, url) => {
     event.preventDefault();
     if (url.startsWith("cloudroom://share/")) deliverOpenLink(url);
-    desktopWindowFactory?.focusFirstWindow();
+    if (updateInstallStarted || quitting || stoppingForQuit) {
+      return;
+    }
+    if (
+      desktopWindowFactory?.focusFirstWindow() === true &&
+      process.platform === "darwin" &&
+      !hideWindowsForTests
+    ) {
+      app.focus({ steal: true });
+    }
   });
   if (
     app.isPackaged &&
@@ -3097,7 +3125,12 @@ async function runDesktopApp(): Promise<void> {
     }
   });
   app.on("activate", () => {
-    if (desktopWindowFactory?.hasOpenWindows() === false) {
+    if (
+      !updateInstallStarted &&
+      !quitting &&
+      !stoppingForQuit &&
+      desktopWindowFactory?.hasOpenWindows() === false
+    ) {
       void createApplicationWindow({
         initialUrl: currentWindowUrl,
         stateKey: null,
@@ -3705,7 +3738,9 @@ async function runDesktopApp(): Promise<void> {
   installLogViewerIpcHandlers();
 
   refreshApplicationMenu();
-  await loadLoadingView();
+  roomAppLoaded = false;
+  startupRetryUrl = null;
+  currentWindowUrl = createLoadingViewUrl();
   const windowsReady = desktopWindowFactory.restoreSavedWindows({
     initialUrl: currentWindowUrl,
   });

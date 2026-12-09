@@ -13,6 +13,7 @@ import {
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
   type PromptInput,
   type ReasoningLevel,
@@ -207,8 +208,24 @@ async function switchThenResend(
             thread.projectId,
             history,
           );
+      // An unstarted side chat gets no "Switched from" divider, only the hidden note a model pick writes, which tells
+      // its queue that rows saved before it hold the old agent's model (#4018).
       if (unstartedLocalFork && seed.length === 0) {
-        return () => {};
+        return (tx: DbTransaction) => {
+          appendThreadEventInTransaction(tx, {
+            threadId,
+            environmentId: thread.environmentId,
+            type: "system/operation",
+            scope: threadScope(),
+            data: {
+              operation: THREAD_MODEL_SELECTION_OPERATION,
+              operationId: createEventId(),
+              status: "completed",
+              message: `Selected ${target.model} for the next turn.`,
+              metadata: { from: thread.providerId, to: target.providerId },
+            },
+          });
+        };
       }
       return (tx: DbTransaction) => {
         appendThreadEventInTransaction(tx, {

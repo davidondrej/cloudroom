@@ -988,6 +988,45 @@ describe("retrying a failed turn", () => {
     },
   );
 
+  it("drops a retry queued before a switch to another agent (#4018)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedFailableThread(harness, "host-4018");
+      failThread(harness, thread.id);
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, thread.id),
+        request: {
+          turnRequestId: null,
+          sendAt: Date.now() + 60_000,
+          reason: "Rate limited",
+        },
+      });
+      const [retry] = listQueuedThreadMessages(harness.db, thread.id);
+      // A switch whose own cancel never ran, as when the app quit right after it saved.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: thread.environmentId,
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "system/operation",
+        scope: { kind: "thread" },
+        createdAt: retry!.createdAt + 1,
+        data: {
+          operation: "harness_switch",
+          operationId: "op-switch",
+          status: "completed",
+          message: "Switched",
+          metadata: { from: "claude-code", to: thread.providerId },
+        },
+      });
+
+      await sweepPastResume(harness);
+
+      // Before, it re-ran the old agent's turn with that agent's model.
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
+      expect(turnRequests(harness, thread.id)).toHaveLength(1);
+    });
+  });
+
   it.each([
     { providerId: "claude-code", providerCode: "model_not_found" },
     { providerId: "codex", providerCode: "modelNotFound" },

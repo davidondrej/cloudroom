@@ -2039,6 +2039,16 @@ mod tests {
         assert_eq!(send(&mut local), ["auto_2"]);
         turn(&mut local, "p_last", json!({}), "Build failed");
         assert!(send(&mut local).is_empty());
+        // Antigravity's quota failure again, with only its countdown moved, reports once (#3995).
+        for (id, reset, reported) in [("q1", "93h21m5s", true), ("q2", "93h 16m2s", false)] {
+            let error = format!(
+                "{} Antigravity said: Individual quota reached. Resets in {reset}.",
+                crate::runtime::antigravity::QUOTA_USED_UP
+            );
+            let receipt = json!({"request_id":id,"command":"prompt","state":"failed","input":{},"error":error});
+            local.append("kid", "receipt", receipt, None).unwrap();
+            assert_eq!(send(&mut local).len(), usize::from(reported), "{id}");
+        }
         local.append("kid", "archive", json!({}), None).unwrap();
         assert!(
             unreported(&local.sessions["kid"]).is_empty(),

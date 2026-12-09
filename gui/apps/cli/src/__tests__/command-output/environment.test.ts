@@ -344,6 +344,34 @@ describe("room-cli environment command output", () => {
     ]);
   });
 
+  it("room-cli environment show says why a retiring folder is kept (#3991)", async () => {
+    stubServerApi({
+      "v1.environments.:id.$get": vi.fn(async () =>
+        fixtures.makeEnvironment({
+          id: "env-kept",
+          projectId: "proj-1",
+          hostId: "host-1",
+          lifecycle: {
+            phase: "retiring",
+            keepReason: "Its own ignored files are over 200 MB",
+            retireAt: Date.UTC(2026, 11, 9, 12),
+            teardown: null,
+          },
+        }),
+      ),
+    });
+
+    await runCommand(["environment", "show", "env-kept"], register);
+
+    expect(collectLogLines(vi.mocked(console.log))).toEqual(
+      expect.arrayContaining([
+        "  Lifecycle: retiring",
+        "  Kept: Its own ignored files are over 200 MB",
+        "  Retire at: 2026-12-09T12:00:00.000Z",
+      ]),
+    );
+  });
+
   it("room-cli environment status inspects an arbitrary environment id", async () => {
     const get = vi.fn(async () => ({
       outcome: "available",

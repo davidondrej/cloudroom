@@ -30,7 +30,6 @@ import {
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { randomUUID } from "node:crypto";
 import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { join as joinPath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   forkSession,
@@ -343,7 +342,7 @@ function nextInteractiveRequestId(): string {
 }
 let configuredSkillRoots: ClaudeCodeSkillRoot[] | null = null;
 let skillPluginsRoot: string | null = null;
-let bridgeTempDir: string | null = null;
+let bridgeDataDir: string | null = null;
 
 function assembleSkillPlugins(
   roots: readonly { id: string; path: string }[],
@@ -371,9 +370,7 @@ function assembleSkillPlugins(
 
 function requireSkillPluginsRoot(): string {
   if (skillPluginsRoot === null) {
-    skillPluginsRoot = createClaudeSkillPluginsRoot(
-      bridgeTempDir === null ? undefined : joinPath(bridgeTempDir, "skills"),
-    );
+    skillPluginsRoot = createClaudeSkillPluginsRoot(bridgeDataDir ?? undefined);
   }
   return skillPluginsRoot;
 }
@@ -3289,7 +3286,7 @@ function shutdownGracefully(message: string): void {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   start: (context) => {
-    bridgeTempDir = context.tempDir;
+    bridgeDataDir = context.dataDir;
   },
   onSigterm: () => {
     shutdownGracefully(

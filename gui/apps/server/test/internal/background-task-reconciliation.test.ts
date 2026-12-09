@@ -366,6 +366,40 @@ describe("background-task lifecycle reconciliation triggers", () => {
     });
   });
 
+  it("settles a thread's open tasks when its provider process exits, not when a turn fails to start (#3972)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session, thread } = seedOpenBackgroundTaskThread(harness);
+      const postSystemError = (code: string) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness, { hostId: host.id }),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents([
+              createTestDaemonEventEnvelope({
+                event: {
+                  type: "system/error",
+                  threadId: thread.id,
+                  scope: threadScope(),
+                  code,
+                  message: "Provider failed",
+                },
+              }),
+            ]),
+          }),
+        });
+
+      // The provider still runs: its tasks may too.
+      await postSystemError("provider_turn_start_failed");
+      expect(listSettledBackgroundTaskItems(harness, thread.id)).toEqual([]);
+
+      await postSystemError("provider_process_exited");
+      expect(listSettledBackgroundTaskItems(harness, thread.id)).toEqual([
+        { status: "interrupted", taskStatus: "stopped" },
+      ]);
+    });
+  });
+
   it("does not settle tasks when the same daemon instance reconnects", async () => {
     await withTestHarness(async (harness) => {
       const { host, session, thread } = seedOpenBackgroundTaskThread(harness);

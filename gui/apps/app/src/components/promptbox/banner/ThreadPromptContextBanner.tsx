@@ -104,6 +104,8 @@ interface ThreadPromptContextBannerProps {
   onToggleSection: (section: ThreadPromptContextBannerExpandedSection) => void;
   /** Row content shown left of the minimal diff toggle, or above the banner otherwise. */
   leading?: ReactNode;
+  /** The archived thread's harness and repo, shown faintly where the composer's footer was. */
+  archivedContext?: ReactNode;
 }
 
 const KIND_PREFIX: Record<WorkspaceChangedFilesSection["kind"], string> = {
@@ -576,34 +578,49 @@ export function ThreadPromptContextBanner({
   expandedSection,
   onToggleSection,
   leading,
+  archivedContext,
 }: ThreadPromptContextBannerProps) {
   if (archivedSection || environmentGoneSection) {
     const environmentGone = environmentGoneSection !== null;
     const environmentGoneCopy = environmentGoneSection
       ? ENVIRONMENT_GONE_STATUS_COPY[environmentGoneSection.status]
       : null;
+    const banner = (
+      <ReadOnlyContextBanner
+        iconName={environmentGone ? "CircleX" : "Archive"}
+        statusAriaLabel={
+          environmentGoneCopy?.ariaLabel ?? ARCHIVED_THREAD_STATUS_LABEL
+        }
+        statusLabel={environmentGoneCopy?.label ?? ARCHIVED_THREAD_STATUS_LABEL}
+        statusAction={
+          archivedSection?.onUnarchive && !environmentGone ? (
+            <PendingBannerActionButton
+              pending={Boolean(archivedSection.unarchivePending)}
+              label="Unarchive"
+              pendingLabel="Unarchiving..."
+              onClick={archivedSection.onUnarchive}
+            />
+          ) : null
+        }
+      />
+    );
     return (
       <>
         {leading}
-        <ReadOnlyContextBanner
-          iconName={environmentGone ? "CircleX" : "Archive"}
-          statusAriaLabel={
-            environmentGoneCopy?.ariaLabel ?? ARCHIVED_THREAD_STATUS_LABEL
-          }
-          statusLabel={
-            environmentGoneCopy?.label ?? ARCHIVED_THREAD_STATUS_LABEL
-          }
-          statusAction={
-            archivedSection?.onUnarchive && !environmentGone ? (
-              <PendingBannerActionButton
-                pending={Boolean(archivedSection.unarchivePending)}
-                label="Unarchive"
-                pendingLabel="Unarchiving..."
-                onClick={archivedSection.onUnarchive}
-              />
-            ) : null
-          }
-        />
+        {archivedSection && !environmentGone && archivedContext ? (
+          <div className="flex min-w-0 items-center">
+            <div
+              // Same left edge as the composer's footer. Opacity only: hover must not change layout.
+              className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden pl-[15px] opacity-55 transition-opacity duration-200 focus-within:opacity-100 hover:opacity-100 motion-reduce:transition-none [&_[data-promptbox-hide-branch-compact]]:hidden"
+              data-promptbox-hide-compact=""
+            >
+              {archivedContext}
+            </div>
+            {banner}
+          </div>
+        ) : (
+          banner
+        )}
       </>
     );
   }

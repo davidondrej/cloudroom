@@ -53,6 +53,7 @@ import {
   placeAgyLogin,
   readAgyLogin,
   readFreshAgyOAuth,
+  readOwnAgyLogin,
 } from "./src/antigravity.js";
 import { afterUsage, limitMark, limitMarkSchema } from "./src/limit-mark.js";
 import { limitedThreads } from "./src/limited-threads.js";
@@ -738,8 +739,9 @@ export default async function plugin(room: RoomPluginApi) {
   const syncAgyFile = async (clear = false) => {
     const id = current("acp-antigravity");
     const grants = await agyGrants();
+    // Runs in agyQueue: removing an account waits for it before deleting the account's HOME.
     await placeAgyLogin(
-      clear || id === LOCAL ? null : await readAgy(id),
+      clear || id === LOCAL ? null : await readOwnAgyLogin(agyHome(id)),
       grants,
       undefined,
       agyBackup,

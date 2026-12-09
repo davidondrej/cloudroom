@@ -558,7 +558,8 @@ per-thread/null; nullable retirement and create timeout disable those policies.
 EnvironmentStatus remains provisioning/ready/error/destroyed;
 retiring and teardown are lifecycle phases, not restored statuses. A ready
 worktree whose folder was removed after archiving reports the parked phase,
-restoring while it is rebuilt, and restoreError when that rebuild failed.
+restoring while it is rebuilt, and restoreError when that rebuild failed. A
+retiring folder that an automatic removal kept reports why in keepReason.
 Audit availability message ownership, create-time error presentation, the
 interaction between the `requires` floor and provider decisions, and whether
 the current decision timeout is appropriate before stabilizing it.
@@ -2873,8 +2874,7 @@ Columns are not part of the existing preview range contract.
 
 The range uses the existing tab owner and persistence policy. This adds no
 RPC fields, server-daemon messages, file permissions, or new CLI syntax.
-Existing `bb thread open <thread> <path> --line <line>` / SDK thread-open requests
-and plugin file navigation feed the same opener boundary.
+Markdown file links, the file picker, and plugin file navigation feed the same opener boundary.
 
 **Audit before stabilizing.**
 

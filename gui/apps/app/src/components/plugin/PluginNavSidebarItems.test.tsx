@@ -845,6 +845,8 @@ describe("PluginNavSidebarItems", () => {
         builtInEntry("new-thread", "New thread"),
         builtInEntry("search-threads", "Search threads"),
       ],
+      storedOrder: ["__room__/new-thread", "__room__/search-threads"],
+      storedVisibleKeys: ["__room__/new-thread"],
       onCompactCustomizeModeChange,
     });
 
@@ -938,6 +940,8 @@ describe("PluginNavSidebarItems", () => {
         builtInEntry("new-thread", "New thread"),
         builtInEntry("search-threads", "Search threads"),
       ],
+      storedOrder: ["__room__/new-thread", "__room__/search-threads"],
+      storedVisibleKeys: ["__room__/new-thread"],
     });
 
     await openCustomizeFromContextMenu(
@@ -1044,7 +1048,7 @@ describe("PluginNavSidebarItems", () => {
     expect(screen.queryByTestId("sidebar-navigation-more-row")).toBeNull();
   });
 
-  it("hides only Search by default and offers it under More", async () => {
+  it("offers a hidden Search row under More", async () => {
     const labels = ["One", "Two", "Three", "Four"];
     labels.forEach((label, index) => registerPanel(`plugin-${index}`, label));
     const onSearch = vi.fn();
@@ -1058,6 +1062,13 @@ describe("PluginNavSidebarItems", () => {
         "__room__/new-thread",
         "plugin-1/main",
         "__room__/search-threads",
+        "plugin-2/main",
+        "plugin-3/main",
+      ],
+      storedVisibleKeys: [
+        "plugin-0/main",
+        "__room__/new-thread",
+        "plugin-1/main",
         "plugin-2/main",
         "plugin-3/main",
       ],
@@ -1234,6 +1245,7 @@ describe("PluginNavSidebarItems", () => {
       const initialVisibleKeys = visibleRowKeys();
       expect(initialVisibleKeys).toEqual([
         "__room__/new-thread",
+        "__room__/search-threads",
         "__room__/extensions",
         "__room__/skills",
         "docs/main",
@@ -1258,6 +1270,7 @@ describe("PluginNavSidebarItems", () => {
       renderSidebarItems({ builtInEntries, storedOrder, storedVisibleKeys });
       expect(visibleRowKeys()).toEqual([
         "__room__/new-thread",
+        "__room__/search-threads",
         "__room__/extensions",
         "__room__/skills",
         "tasks/main",
@@ -1306,7 +1319,11 @@ describe("PluginNavSidebarItems", () => {
       storedVisibleKeys: ["docs/main"],
     });
 
-    expect(visibleRowKeys()).toEqual(["__room__/new-thread", "docs/main"]);
+    expect(visibleRowKeys()).toEqual([
+      "__room__/new-thread",
+      "__room__/search-threads",
+      "docs/main",
+    ]);
     expect(store.get(pluginNavVisiblePanelKeysAtom)).toEqual(["docs/main"]);
     expect(store.get(pluginNavPanelOrderAtom)).toEqual([
       "tasks/main",
@@ -1333,14 +1350,12 @@ describe("PluginNavSidebarItems", () => {
     ]);
   });
 
-  it("respects a stored choice to keep Search visible", () => {
+  it("shows Search by default with no More row", () => {
     renderSidebarItems({
       builtInEntries: [
         builtInEntry("new-thread", "New thread"),
         builtInEntry("search-threads", "Search threads"),
       ],
-      storedOrder: ["__room__/new-thread", "__room__/search-threads"],
-      storedVisibleKeys: ["__room__/new-thread", "__room__/search-threads"],
     });
 
     expect(visibleRowKeys()).toEqual([

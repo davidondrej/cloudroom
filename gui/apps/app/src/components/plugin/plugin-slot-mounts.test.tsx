@@ -1327,6 +1327,77 @@ describe("useComposer", () => {
     expect(submit).toHaveBeenCalledTimes(2);
   });
 
+  it("replace keeps host mention fields, skips an unchanged snapshot and refuses new attachments", () => {
+    let captured: PluginComposerApi | null = null;
+    registerComposerProbe("replace-v2", (composer) => {
+      captured = composer;
+    });
+    const attachment = {
+      type: "localFile" as const,
+      path: "uploads/a.txt",
+      name: "a.txt",
+      sizeBytes: 3,
+    };
+    let draft: PromptDraftState = {
+      text: "/swarm go",
+      mentions: [
+        {
+          start: 0,
+          end: 6,
+          resource: {
+            kind: "command",
+            trigger: "/",
+            name: "swarm",
+            source: "command",
+            origin: "builtin",
+            label: "/swarm",
+            argumentHint: null,
+            harness: "antigravity",
+          },
+        },
+      ],
+      attachments: [attachment],
+    };
+    const setDraft = vi.fn((next: PromptDraftState) => {
+      draft = next;
+    });
+    const host: PluginComposerHost = {
+      scope: { kind: "thread", threadId: "thr_replace" },
+      textEffectKey: "thread:thr_replace",
+      getCurrent: () => draft,
+      subscribeDraft: () => () => {},
+      setDraft,
+      focus: () => {},
+    };
+    render(
+      <MemoryRouter initialEntries={["/threads/thr_replace"]}>
+        <PluginComposerHostProvider value={host}>
+          <ComposerCustomizationMount />
+        </PluginComposerHostProvider>
+      </MemoryRouter>,
+    );
+
+    captured!.replace((current) => current);
+    expect(setDraft).not.toHaveBeenCalled();
+
+    const original = draft;
+    captured!.replace((current) => ({
+      text: `${current.text} now`,
+      mentions: current.mentions,
+    }));
+    expect(draft).toEqual({ ...original, text: "/swarm go now" });
+
+    const before = draft;
+    expect(() =>
+      captured!.replace({
+        text: "x",
+        mentions: [],
+        attachments: [{ ...attachment, path: "/etc/hosts" }],
+      }),
+    ).toThrow(/already in this draft/);
+    expect(draft).toBe(before);
+  });
+
   it("leaves unsupported composer members undefined so plugins can feature-detect them", () => {
     let captured: Record<string, unknown> | null = null;
     registerComposerProbe("unsupported", (composer) => {
@@ -1338,7 +1409,6 @@ describe("useComposer", () => {
       </MemoryRouter>,
     );
     for (const member of [
-      "replace",
       "insert",
       "removeMention",
       "experimental_removeMention",

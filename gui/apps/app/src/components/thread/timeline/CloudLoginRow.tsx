@@ -24,7 +24,7 @@ import {
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { ClaudeInlineSignIn, useClaudeConnection } from "@/components/ClaudeConnection";
-import { connectCursorKey, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
+import { cancelCloudReconnect, connectCursorKey, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
 import { withLocalStorage } from "@/lib/browser-storage";
 import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
@@ -190,6 +190,16 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
             <Button type="button" size="sm" variant="ghost" onClick={() => openUrlInExternalBrowser(state.url!)}>
               <Icon name="ExternalLink" className="size-3.5" aria-hidden />
               Open again
+            </Button>
+          ) : null}
+          {state.waiting && state.url && !state.code ? (
+            <Button type="button" size="sm" variant="ghost" onClick={() => void copyToClipboardWithToast(state.url!, { successMessage: "Sign-in link copied", errorMessage: "Copy failed." })}>
+              Copy link
+            </Button>
+          ) : null}
+          {state.waiting ? (
+            <Button type="button" size="sm" variant="ghost" onClick={() => cancelCloudReconnect(provider)}>
+              Cancel
             </Button>
           ) : null}
         </div>

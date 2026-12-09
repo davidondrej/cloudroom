@@ -166,8 +166,10 @@ export function useProviderCliInstallRunner() {
   );
 
   return {
+    busyJobKeys: snapshot.busyJobKeys,
     failuresByJobKey: snapshot.failuresByJobKey,
     queuedJobKeys: snapshot.queuedJobKeys,
+    runningJob: snapshot.runningJob,
     runningJobKey: snapshot.runningJobKey,
     startInstall: startProviderCliInstall,
   };

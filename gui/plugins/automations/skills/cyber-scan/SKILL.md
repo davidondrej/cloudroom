@@ -43,6 +43,14 @@ Cheap readers review GitHub repos in the cloud.
      "$py" "$s/../workflow-scan/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    On Codex, use `codex gpt-6.1-terra`.
+   On another agent (Antigravity, Cursor, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
+   Else use Codex's.
+   A Codex reader uses only a model that `room-cli provider models codex` lists.
+   Cloud refuses other Codex models.
+   A refused reader still uses one of the plan's new Cloud threads.
+   No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
+   Neither agent has a reader model: start no readers, as with no slice files below.
+   Name each GitHub repo in `scope` as not checked: no Claude Code or Codex reader model.
    If it fails partway, run the same command again.
    No slice files: run `room-cli loop scan-progress --data '{"stage":"patterns"}'` and skip to step 4.
    While readers work, check the computer findings yourself (step 4).
@@ -59,7 +67,11 @@ Cheap readers review GitHub repos in the cloud.
 5. **Report:** write `$d/report.json` (format in `report.py`), then run `"$py" "$s/report.py" "$d"`.
    Put the line it prints on its own line in your reply.
    Under it, write 2-3 short plain-English sentences: the biggest risk and the first fix.
-   On `Free plan`, if "Not fully checked" lists GitHub repos with no code review, add one line: Pro reviews the code of up to 8 repos. With 0 readers, say why: if `room-cli loop scan-progress --data '{}' --json` shows `"readersReason": "region"`, Cloud code review isn't available in your region; else this month's Free Cloud threads are used up.
+   On `Free plan`, if "Not fully checked" lists GitHub repos with no code review, add one line: Pro reviews the code of up to 8 repos.
+   With 0 readers, say why:
+   - You skipped them in step 2 for no reader model: code review needs Claude Code or Codex.
+   - `room-cli loop scan-progress --data '{}' --json` shows `"readersReason": "region"`: Cloud code review isn't available in your region.
+   - It shows `"readersReason": "quota"`: this month's Free Cloud threads are used up.
 6. **Loops:** find the 2 biggest gaps. Pick the 2 loops that would prevent that class of problem from coming back.
    - Base each on the closest security template (`room-cli loop templates`). Tune its prompt to what you found.
    - Each runs on one repo's Cloudroom project. Give its schedule and what it checks.

@@ -1,6 +1,9 @@
 import { useCallback, useRef, useState } from "react";
 import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import {
+  getUploadErrorMessage,
+  isNetworkTransportError,
+} from "@/lib/mutation-errors";
 import { RoomHttpError } from "@/lib/sdk";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import {
@@ -53,8 +56,8 @@ interface DraftAttachmentOperationState {
 }
 
 function uploadRejectionReason(error: unknown): string {
-  return error instanceof RoomHttpError
-    ? getMutationErrorMessage({ error, fallbackMessage: "Upload failed" })
+  return error instanceof RoomHttpError || isNetworkTransportError(error)
+    ? getUploadErrorMessage(error, "Upload failed")
     : "Upload failed";
 }
 

@@ -187,7 +187,7 @@ export interface CloudEnvironment {
 /** A repo that is not a Cloudroom project yet: a Git folder on this Mac, or a GitHub repo. */
 export type GitlabConnection = { available: boolean; login: string | null; expired: boolean; waiting: boolean; url?: string };
 export type RepoSuggestion =
-  | { source: "mac"; name: string; path: string; updatedAt: number }
+  | { source: "mac"; name: string; path: string; updatedAt: number; repo?: string }
   | { source: "github" | "gitlab"; name: string; repo: string; updatedAt: number | null };
 export type CloudRepoSync = { repo: string; branch: string; every: number; on: boolean };
 export type CloudEnvironmentChange =
@@ -521,7 +521,7 @@ export interface CloudroomArea {
   gitlabConnection(action: "status" | "start" | "cancel" | "disconnect", signal?: AbortSignal): Promise<GitlabConnection>;
   gitlabCheck(repo: string, signal?: AbortSignal): Promise<{accessible:boolean}>;
   addGitlabRepo(input: {repo:string}): Promise<{projectId:string}>;
-  addGithubRepo(input: { repo: string }): Promise<{ projectId: string }>;
+  addGithubRepo(input: { repo: string; verify?: boolean }): Promise<{ projectId: string }>;
   /** Another project a new thread's prompt looks like it belongs in, or null. */
   projectSuggestion(input: { prompt: string; projectId: string }, signal?: AbortSignal): Promise<{ projectId: string | null }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;

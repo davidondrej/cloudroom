@@ -4,14 +4,16 @@ import { ApiError } from "../../errors.js";
 import { z } from "zod";
 import { createRemoteProject, getProject, listProjectSourcesByProjectIds, listPublicProjects, setProjectGithubRepo, setProjectHidden, type ProjectRow } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
+import { CloudroomError } from "./client.js";
 import { cloudroom } from "./commands.js";
 import { localRepos, type LocalRepo } from "./local-repos.js";
 import { githubRepository, ownFolders } from "./project-copy.js";
 import { macGithubToken } from "./sandboxes.js";
 
-/** A repo the user works on that is not a Cloudroom project yet: a Git folder on this Mac, or an `owner/name` GitHub repo. */
+/** A repo the user works on that is not a Cloudroom project yet: a Git folder on this Mac, or an `owner/name` GitHub repo.
+ *  A Mac folder cloned from GitHub carries its `owner/name` too, so a pasted link to it picks the folder. */
 export type RepoSuggestion =
-  | { source: "mac"; name: string; path: string; updatedAt: number }
+  | { source: "mac"; name: string; path: string; updatedAt: number; repo?: string }
   | { source: "github"; name: string; repo: string; updatedAt: number | null };
 
 /** A GitHub repo by its ID, which survives renames and transfers, and its `owner/name`. The ID is null when GitHub can't tell. */
@@ -40,10 +42,11 @@ function lookup(key: string, token: string | null): Promise<GithubRepo | null> {
   return found;
 }
 
-/** The account's repos, newest push first. This Mac's `gh` login answers with push times; otherwise the website's GitHub login does. */
+/** The account's repos, newest push first. This Mac's `gh` login answers with push times; otherwise the website's GitHub login does.
+ *  One page of 100, like the website's list. Older repos are added by pasting `owner/name` in the picker. */
 async function githubRepos(deps: AppDeps, token: string | null): Promise<{ connected: boolean; repos: (GithubRepo & { updatedAt: number | null })[] }> {
   if (token) {
-    const response = await fetch("https://api.github.com/user/repos?sort=pushed&per_page=50", {
+    const response = await fetch("https://api.github.com/user/repos?sort=pushed&per_page=100", {
       headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000),
     }).catch(() => null);
     const list = response?.ok ? listSchema.safeParse(await response.json().catch(() => null)) : null;
@@ -77,7 +80,10 @@ function matcher(repos: (GithubRepo | null)[]) {
   return (repo: GithubRepo | null) => Boolean(repo && ((repo.id && ids.has(repo.id)) || names.has(repo.repo.toLowerCase())));
 }
 
-const macSuggestion = ({ name, path, updatedAt }: LocalRepo): RepoSuggestion => ({ source: "mac", name, path, updatedAt });
+const macSuggestion = ({ name, path, updatedAt, remote }: LocalRepo): RepoSuggestion => {
+  const repo = repoName(remote);
+  return { source: "mac", name, path, updatedAt, ...(repo ? { repo } : {}) };
+};
 /** Lower-cased folders that projects already use. */
 const projectPaths = (deps: AppDeps, projects: ProjectRow[]) =>
   new Set(listProjectSourcesByProjectIds(deps.db, projects.map((project) => project.id)).map((source) => source.path.toLowerCase()));
@@ -93,7 +99,8 @@ export async function macRepoSuggestions(deps: AppDeps): Promise<{ repos: RepoSu
   return { repos: mac.filter((repo) => !paths.has(repo.path.toLowerCase()) && !names.has(remoteKey(repo.remote))).slice(0, LIMIT).map(macSuggestion) };
 }
 
-/** Recently updated repos on this Mac and GitHub that no project uses yet. A repo on both shows once, as the Mac folder, since it needs no clone. */
+/** Recently updated repos on this Mac and GitHub that no project uses yet. A repo on both shows once, as the Mac folder, since it needs no clone.
+ *  Every listed GitHub repo comes back, so the picker's search finds older ones; the picker itself shows only the newest few. */
 export async function repoSuggestions(deps: AppDeps): Promise<{ githubConnected: boolean; repos: RepoSuggestion[] }> {
   const token = await macGithubToken() || null;
   const [mac, github] = await Promise.all([localRepos(LIMIT * 2), githubRepos(deps, token)]);
@@ -116,23 +123,29 @@ export async function repoSuggestions(deps: AppDeps): Promise<{ githubConnected:
     githubConnected: github.connected,
     repos: [
       ...macRepos.slice(0, LIMIT).map(macSuggestion),
-      ...githubOnly.slice(0, LIMIT).map(({ repo, updatedAt }) => ({ source: "github" as const, name: repo.split("/")[1] ?? repo, repo, updatedAt })),
+      ...githubOnly.map(({ repo, updatedAt }) => ({ source: "github" as const, name: repo.split("/")[1] ?? repo, repo, updatedAt })),
     ],
   };
 }
 
 /** Makes a GitHub repo a project right away, with no clone. Each machine or sandbox clones it when a thread there first needs it.
- *  Returns the existing project if one already uses the repo, and shows it again if it was hidden. */
-export async function addGithubRepo(deps: AppDeps, repo: string): Promise<{ projectId: string }> {
+ *  Returns the existing project if one already uses the repo, and shows it again if it was hidden.
+ *  `verify` (a repo typed in the picker) first checks that this Mac's GitHub login, or else the website's, can read it. */
+export async function addGithubRepo(deps: AppDeps, repo: string, verify = false): Promise<{ projectId: string }> {
   const token = await macGithubToken() || null;
   const found = await lookup(repo.toLowerCase(), token);
   const isRepo = matcher([found ?? { id: null, repo }]);
   const projects = listPublicProjects(deps.db, "all");
   const existing = projects[(await Promise.all(projects.map((project) => projectRepo(deps, project, token)))).findIndex(isRepo)];
   if (existing) {
-    setProjectHidden(deps.db, deps.hub, existing.id, false);
+    if (existing.hiddenAt !== null) setProjectHidden(deps.db, deps.hub, existing.id, false);
     return { projectId: existing.id };
   }
+  // The website answers 400 when its GitHub login can't find the repo; any other failure means nobody could check it.
+  if (verify && !found) await cloudroom(deps).sandboxes.environment({ action: "githubBranches", repo }).catch((error: unknown) => {
+    throw new ApiError(409, "no_repo_access", error instanceof CloudroomError && error.status === 400 ? error.message
+      : `Couldn't find ${repo} on GitHub. Check the name, or connect GitHub in Cloud settings to add a private repo.`);
+  });
   const name = found?.repo ?? repo;
   return { projectId: createRemoteProject(deps.db, deps.hub, { name: name.split("/")[1] ?? name, gitRemoteUrl: `https://github.com/${name}.git`, ...(found?.id ? { githubRepoId: found.id } : {}) }).id };
 }

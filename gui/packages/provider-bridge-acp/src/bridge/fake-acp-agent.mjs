@@ -31,6 +31,8 @@
  *                              Hermes' own command for its default model
  * - FAKE_ACP_HANG_DEFAULT_MODEL=1
  *                            → never finish `<args> config get model`
+ * - FAKE_ACP_DELETE_LOG       → append the id from `<args> session delete <id>`,
+ *                              OpenCode's command for model discovery's probe session
  * - FAKE_ACP_THOUGHT_LEVEL_CONFIG=1
  *                            → advertise per-model effort configOptions
  * - FAKE_ACP_GLOBAL_EFFORT=<level>
@@ -166,6 +168,12 @@ if (process.argv.slice(-3).join(" ") === "config get model") {
     await new Promise(() => {});
   }
   process.stdout.write(`${process.env.FAKE_ACP_DEFAULT_MODEL ?? ""}\n`);
+  process.exit(0);
+}
+if (process.argv.slice(-3, -1).join(" ") === "session delete") {
+  if (process.env.FAKE_ACP_DELETE_LOG) {
+    appendFileSync(process.env.FAKE_ACP_DELETE_LOG, `${process.argv.at(-1)}\n`);
+  }
   process.exit(0);
 }
 if (process.argv.includes("--list-models")) {

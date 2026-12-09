@@ -53,6 +53,14 @@ describe("repeated child reports", () => {
       expect(turn(null, { turnStatus: "failed", failure: "Login expired." })).toBe(true);
       expect(turn(null, { turnStatus: "failed", failure: " Login  expired." })).toBe(false); // the same cause (#700)
       expect(turn(null, { turnStatus: "failed", failure: "Rate limited." })).toBe(true);
+      const quota = (reset: string) =>
+        `Individual quota reached. Resets in ${reset}.`;
+      expect(
+        turn(null, { turnStatus: "failed", failure: quota("93h21m5s") }),
+      ).toBe(true);
+      expect(
+        turn(null, { turnStatus: "failed", failure: quota("93h 16m2s") }),
+      ).toBe(false); // only its countdown moved (#3995)
       expect(turn("Shipped.")).toBe(true);
       expect(turn("Shipped.", { turnId: undefined })).toBe(true); // no turn: never judged
       expect(turn("Shipped.", { parentThreadId: "thr_new_parent" })).toBe(true);

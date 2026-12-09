@@ -254,7 +254,7 @@ Give spawned threads clear prompts: objective, constraints, expected deliverable
 validation to perform, and what to report back. Ask for outcome, changed files
 or artifacts, validation performed, and blockers.
 
-`room-cli environment show <id>` includes the core-owned lifecycle phase, retirement deadline, and teardown status/attempt/message. Archive or delete the last live thread to begin its provider's retirement grace; unarchive cancels pending retirement. Teardown failures retry automatically. Checkout policy keeps its directory indefinitely.
+`room-cli environment show <id>` includes the core-owned lifecycle phase, retirement deadline, why a retiring folder was kept, and teardown status/attempt/message. Archive or delete the last live thread to begin its provider's retirement grace; unarchive cancels pending retirement. Teardown failures retry automatically. Checkout policy keeps its directory indefinitely.
 
 ### Standalone machine creation
 

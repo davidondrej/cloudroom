@@ -37,7 +37,7 @@ import { importConductorExport, importNativeSessions, listConductorExport, listN
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
-import { cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
+import { cancelMacCodexLogin, cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
 import { CloudroomError } from "./client.js";
 import { projectLoopSettings } from "./project-loops.js";
 import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "./loop-usage.js";
@@ -644,13 +644,27 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>);
   });
   // Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token.
+  let uncensoredRefreshDepth = 0;
   app.post("/api/v1/cloudroom/account/uncensored", async (context) => {
     const parsed = z.object({ action: z.enum(["status", "accept", "refresh"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
     const action = parsed.success ? (parsed.data.action ?? "status") : "status";
-    return context.json(await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
+    const result = await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
-    }) as Record<string, unknown>);
+    }) as Record<string, unknown>;
+    if (action !== "status" || (uncensoredRefreshDepth === 0 && typeof result?.token === "string")) {
+      const plugin = plugins.list().find((entry) => entry.source === "builtin:provider-uncensored");
+      const handler = plugin ? plugins.getRpcHandler(plugin.id, "refresh") : null;
+      if (plugin && handler?.outcome === "found") {
+        uncensoredRefreshDepth += 1;
+        try {
+          await plugins.invokeRpcHandler(plugin.id, "refresh", handler.value, action !== "status", { kind: "client" });
+        } catch { /* best-effort: background poll still catches up */ } finally {
+          uncensoredRefreshDepth -= 1;
+        }
+      }
+    }
+    return context.json(result);
   });
   // Import from this Mac: the list shows names only, and values go straight to the website.
   app.get("/api/v1/cloudroom/account/environment/mac", async (context) => context.json({ names: Object.keys(await macVariables()).sort() }));
@@ -911,12 +925,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     });
   }
   const macCodexStatus = (run: ReturnType<typeof macCodexLogin>) =>
-    !run ? { state: "idle" as const } : !run.done ? { state: "waiting" as const, installing_since: run.installingSince } : run.error ? { state: "error" as const, message: run.error } : { state: "done" as const };
+    !run ? { state: "idle" as const } : !run.done ? { state: "waiting" as const, installing_since: run.installingSince, verification_url: run.url } : run.error ? { state: "error" as const, message: run.error } : { state: "done" as const };
   app.post("/api/v1/cloudroom/mac/codex-login", async context => {
     await markLogin(deps, "codex", null);
     return context.json(macCodexStatus(startMacCodexLogin(deps)));
   });
   app.get("/api/v1/cloudroom/mac/codex-login", context => context.json(macCodexStatus(macCodexLogin())));
+  app.delete("/api/v1/cloudroom/mac/codex-login", context => {
+    cancelMacCodexLogin();
+    return context.json({ state: "idle" as const });
+  });
   app.get("/api/v1/cloudroom/mac/agents", async context => {
     const [agents, warnings] = await Promise.all([macSignedInAgents(), macAgentWarnings()]);
     return context.json({ agents, installed: macInstalledAgents(), warnings });
@@ -1029,8 +1047,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(await addGitlabRepo(deps, repo).catch(gitlabRouteError));
   });
   app.post("/api/v1/cloudroom/account/repo-suggestions/github", async context => {
-    const input = z.object({ repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/) }).strict().parse(await context.req.json());
-    return context.json(await addGithubRepo(deps, input.repo));
+    const input = z.object({ repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/), verify: z.boolean().optional() }).strict().parse(await context.req.json());
+    return context.json(await addGithubRepo(deps, input.repo, input.verify));
   });
   for (const action of ["login", "cancel"] as const) {
     app.post(`/api/v1/cloudroom/account/github/${action}`, async context => {

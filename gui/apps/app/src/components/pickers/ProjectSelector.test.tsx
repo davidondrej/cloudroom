@@ -74,6 +74,55 @@ describe("ProjectSelector", () => {
     await waitFor(() => expect(add).toHaveBeenCalledTimes(1));
   });
 
+  it("finds older GitHub repos, picks what a typed or pasted GitHub repo already is, and offers to add the rest", async () => {
+    const repos = [
+      { source: "mac" as const, name: "local-app", path: "/home/me/code/local-app", updatedAt: 99, repo: "me/local-app" },
+      ...Array.from({ length: 30 }, (_, index) => ({ source: "github" as const, name: `repo-${index}`, repo: `Me/repo-${index}`, updatedAt: 30 - index })),
+    ];
+    // A failed add (say, a repo GitHub can't find) keeps the picker open.
+    const onAdd = vi.fn(async (): Promise<string> => { throw new Error("not found"); });
+    const onChange = vi.fn();
+    render(<ProjectSelector projects={[...PROJECTS, { id: "proj_shipped", name: "Shipped", gitRemoteUrl: "https://github.com/me/shipped.git" }]}
+      value={null} onChange={onChange} defaultOpen modal={false}
+      createProject={{ onCreate: vi.fn(), suggestions: { hostId: "host_dev", repos, githubConnected: true, isLoading: false, addingKey: null, onAdd } }} />);
+    const search = screen.getByRole("combobox", { name: "Search projects" });
+    const type = (value: string) => fireEvent.change(search, { target: { value } });
+    const rows = () => screen.getAllByRole("option").map((row) => row.textContent ?? "").filter((text) => text !== "New project");
+    const enter = () => act(async () => { fireEvent.keyDown(search, { key: "Enter" }); });
+
+    expect(screen.queryByRole("option", { name: /repo-29/ })).toBeNull();
+    type("repo-29");
+    expect(screen.getByRole("option", { name: /repo-29/ })).toBeTruthy();
+    // `owner/name` keeps the listed repos it matches, then offers the typed one from GitHub.
+    type("me/rep");
+    expect(rows().at(-1)).toMatch(/^repgithub\.com\/me/);
+    expect(rows().slice(0, -1).length).toBeGreaterThan(0);
+    expect(rows().slice(0, -1).every((text) => text.startsWith("repo-"))).toBe(true);
+    type("me/repo-2");
+    expect(rows()[0]).toMatch(/^repo-2GitHub/);
+    expect(rows().some((text) => text.includes("github.com/"))).toBe(false);
+    type("https://github.com/acme#pinned");
+    expect(rows().some((text) => text.includes("github.com/"))).toBe(false);
+
+    // A link to a repo already on this computer picks its folder, not a new clone.
+    type("https://github.com/me/local-app?tab=readme");
+    expect(rows()).toEqual([expect.stringMatching(/^local-app/)]);
+    await enter();
+    expect(onAdd).toHaveBeenLastCalledWith(repos[0]);
+    // Any other repo is added from GitHub, and says so while highlighted.
+    type("ssh://git@github.com/acme/old-tool.git");
+    expect(screen.getByRole("option", { selected: true }).textContent).toMatch(/^old-toolgithub\.com\/acme/);
+    await enter();
+    expect(onAdd).toHaveBeenLastCalledWith({ source: "github", name: "old-tool", repo: "acme/old-tool", updatedAt: null });
+    expect(screen.getByRole("dialog", { name: "Project" })).toBeTruthy();
+    // A project already on the repo is selected, with nothing to add.
+    type("git@github.com:Me/shipped.git");
+    expect(rows()).toEqual(["Shipped"]);
+    await enter();
+    expect(onChange).toHaveBeenCalledWith("proj_shipped");
+    expect(onAdd).toHaveBeenCalledTimes(2);
+  });
+
   it("exposes the current project separately from keyboard highlight", () => {
     render(
       <ProjectSelector

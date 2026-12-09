@@ -9,6 +9,7 @@ import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import {
   PluginComposerHostProvider,
   PluginComposerViewProvider,
+  useListPluginComposer,
   type PluginComposerHost,
 } from "./plugin-composer-host";
 
@@ -23,6 +24,8 @@ interface UseComposerExtensionControllerOptions {
   view: ComposerView;
   isFocused: boolean;
   isPrimary: boolean;
+  /** False keeps this composer out of `useComposers()` (the sent-message editor). */
+  listed?: boolean;
   collapseIfFocused?(): boolean;
   focusDefault(): boolean;
   attachFiles?(files: File[]): void;
@@ -50,10 +53,12 @@ export function useComposerExtensionController({
   view,
   isFocused,
   isPrimary,
+  listed = true,
   collapseIfFocused,
   focusDefault,
   attachFiles,
 }: UseComposerExtensionControllerOptions): ComposerExtensionController {
+  useListPluginComposer(listed ? host : null, view);
   const focus = useCallback(() => {
     if (!isFocused || !isPrimary) return false;
     if (collapseIfFocused?.()) return true;

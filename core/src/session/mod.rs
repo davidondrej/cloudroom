@@ -3161,13 +3161,19 @@ impl Manager {
         id: &str,
         handle: &runtime::Handle,
     ) -> io::Result<()> {
-        if local.sessions[id].reasoning.is_some() {
-            return Ok(());
-        }
         let Some(level) = handle.launch_baseline() else {
             return Ok(());
         };
-        local.append(id, "launch_reasoning", json!({"reasoning": level}), None)?;
+        let current = local.sessions[id].reasoning.as_deref();
+        if current == Some(level.as_str()) {
+            return Ok(());
+        }
+        let data = if current.is_some() {
+            json!({"reasoning": level, "clamped": true})
+        } else {
+            json!({"reasoning": level})
+        };
+        local.append(id, "launch_reasoning", data, None)?;
         Ok(())
     }
 

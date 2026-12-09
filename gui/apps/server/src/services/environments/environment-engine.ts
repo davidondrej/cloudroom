@@ -748,6 +748,18 @@ export async function cancelProviderEnvironmentCreation(
 }
 
 const WORK_RECHECK_MS = 60 * 60_000;
+
+/**
+ * A new removal time, which drops why an earlier removal kept the folder
+ * (#3991). A parked row's message is its rebuild's error and stays, and so
+ * does a removal's own.
+ */
+function retireAtChange(row: EnvironmentRow, retireAt: number | null) {
+  return row.teardownStatus === null && row.parkedAt === null
+    ? { retireAt, teardownMessage: null }
+    : { retireAt };
+}
+
 const explicitRemovals = new Set<string>();
 // A removal refused because another environment uses the folder waits for
 // its recheck, even when asked again (#1284). Project deletion asks every 10 s.
@@ -847,12 +859,13 @@ async function runRemove(
   // a cut-off removal doesn't commit the files it already deleted (#1068).
   const removing = `${notesDir}.removing`;
   const clearRemoving = () => rm(removing, { force: true }).catch(() => {});
-  const keep = (retireAt: number | null) => {
+  // A kept folder that waits for its recheck says why (#3991).
+  const keep = (retireAt: number | null, reason: string) => {
     void clearRemoving();
     writeEnvironment(deps, environmentId, {
       status: "ready",
       teardownStatus: null,
-      teardownMessage: null,
+      teardownMessage: retireAt === null ? null : reason,
       retireAt,
     });
   };
@@ -891,7 +904,7 @@ async function runRemove(
     if (recheckAt !== null) deferredRemovals.set(environmentId, recheckAt);
     // Before `keep` hands the folder back, so nothing runs in it meanwhile.
     await beforeKeep?.().catch(() => undefined);
-    keep(recheckAt);
+    keep(recheckAt, reason);
     return true;
   };
   await withHostCleanup(deps, row.hostId, async () => {
@@ -935,28 +948,34 @@ async function runRemove(
         ));
       if (resumed) writeEnvironment(deps, environmentId, { branchName: resumed });
       else if (automatic && existsSync(row.path!) && !empty) {
+        let kept = "Its work could not be saved automatically";
         const branchName = await saveWorktreeWork(
           row.path!,
           notesDir,
           `cloudroom/saved-${environmentId}`,
-          (deletedFiles) =>
+          (deletedFiles) => {
+            kept = `Its changes delete ${deletedFiles} tracked files, too many to save automatically`;
             deps.logger.warn(
               { environmentId, deletedFiles },
               "Worktree kept: its changes delete too many tracked files to save automatically",
-            ),
+            );
+          },
           // A thread that can come back keeps its folder rather than lose its
           // own ignored files; a deleted thread's go with it (#3706).
           park
-            ? () =>
+            ? () => {
+                kept =
+                  "Its own ignored files are over 200 MB, too big to save automatically. Deleting the thread removes them";
                 deps.logger.warn(
                   { environmentId },
                   "Worktree kept: its own ignored files are over 200 MB, too big to save automatically",
-                )
+                );
+              }
             : undefined,
         );
         if (branchName === null) {
           // Open threads clear a recheck time, so a quiet park sets none.
-          keep(quiet === undefined ? Date.now() + WORK_RECHECK_MS : null);
+          keep(quiet === undefined ? Date.now() + WORK_RECHECK_MS : null, kept);
           return;
         }
         saved = branchName;
@@ -1204,7 +1223,7 @@ async function sweepProviderEnvironmentInSlot(
     if (!cancelled && grace === null && row.status !== "destroyed") return;
     const retireAt =
       row.status === "destroyed" || cancelled ? now : now + (grace ?? 0);
-    writeEnvironment(deps, environmentId, { retireAt });
+    writeEnvironment(deps, environmentId, retireAtChange(row, retireAt));
     row = { ...row, retireAt };
   }
   const deleted = row.teardownStatus === null && threadsGone(deps, row);
@@ -1353,7 +1372,7 @@ export function refreshProviderRetirement(
   if (row.retireAt === retireAt) return;
   deps.db
     .update(environments)
-    .set({ retireAt })
+    .set(retireAtChange(row, retireAt))
     .where(eq(environments.id, environmentId))
     .run();
   deps.hub.notifyEnvironment(environmentId, ["metadata-changed"]);
@@ -1380,7 +1399,7 @@ export function shortenWorktreeRetirement(
   if (row.retireAt !== null && row.retireAt <= retireAt) return;
   deps.db
     .update(environments)
-    .set({ retireAt })
+    .set(retireAtChange(row, retireAt))
     .where(eq(environments.id, environmentId))
     .run();
   deps.hub.notifyEnvironment(environmentId, ["metadata-changed"]);

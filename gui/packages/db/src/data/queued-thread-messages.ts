@@ -243,6 +243,8 @@ function requireClaimedQueuedThreadMessage(
 export function listQueuedThreadMessages(
   db: DbQueryConnection,
   threadId: string,
+  /** Also rows a drain is sending right now, in their queue place. */
+  options: { includeClaimed?: true } = {},
 ): QueuedThreadMessageRow[] {
   return db
     .select()
@@ -250,8 +252,12 @@ export function listQueuedThreadMessages(
     .where(
       and(
         eq(queuedThreadMessages.threadId, threadId),
-        isNull(queuedThreadMessages.claimedAt),
-        isNull(queuedThreadMessages.claimToken),
+        ...(options.includeClaimed
+          ? []
+          : [
+              isNull(queuedThreadMessages.claimedAt),
+              isNull(queuedThreadMessages.claimToken),
+            ]),
       ),
     )
     .orderBy(asc(queuedThreadMessages.sortKey), asc(queuedThreadMessages.id))
@@ -662,6 +668,8 @@ function claimQueuedThreadMessageInTransaction(
 
 export type QueuedThreadMessageEligibility = (
   row: QueuedThreadMessageRow,
+  /** The thread's unclaimed rows in queue order, when the claim listed them. */
+  queue?: readonly QueuedThreadMessageRow[],
 ) => boolean;
 
 export type QueuedThreadMessageClaimPolicy =
@@ -723,10 +731,11 @@ export function claimNextQueuedThreadMessage(
   const claimedQueuedMessage = db.transaction(
     (tx) => {
       const pauseOrdinaryMessages = isThreadQueueAutoSendPaused(tx, threadId);
-      const next = listQueuedThreadMessages(tx, threadId).find(
+      const rows = listQueuedThreadMessages(tx, threadId);
+      const next = rows.find(
         (row) =>
           isIdleDrainableQueuedMessage(row) &&
-          (isEligible?.(row) ?? true) &&
+          (isEligible?.(row, rows) ?? true) &&
           isAutomaticQueuedThreadMessageClaimAllowed(row, pauseOrdinaryMessages),
       );
       return next ? claimQueuedThreadMessageInTransaction(tx, next.id) : null;

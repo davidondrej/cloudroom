@@ -36,9 +36,34 @@ import {
   parseStoredTurnRequestEvent,
   type TurnRequestRetryMarker,
 } from "./thread-events.js";
-import { toThreadQueuedMessage } from "./thread-queued-messages.js";
+import {
+  parseStoredQueuedThreadMessageWaitingOn,
+  toThreadQueuedMessage,
+} from "./thread-queued-messages.js";
 
 type QueueWaitDeps = { db: DbQueryConnection; hub: DbNotifier };
+
+/**
+ * A pending thread whose first queued row is a live scheduled one (`--send-at`,
+ * Send later) starts with it: a later message waits behind it (#4040). A draft,
+ * plugin-held or failed first row holds nothing, and neither does a message the
+ * user sent from the app. `queue` is the thread's rows in queue order.
+ */
+export function waitsForScheduledStart(
+  thread: Pick<Thread, "status">,
+  rowId: string | null,
+  fromComposer: boolean,
+  queue: readonly QueuedThreadMessageRow[],
+): boolean {
+  if (thread.status !== "pending" || fromComposer) return false;
+  const first = queue[0];
+  return (
+    first !== undefined &&
+    first.id !== rowId &&
+    first.failureReason === null &&
+    parseStoredQueuedThreadMessageWaitingOn(first)?.kind === "time"
+  );
+}
 
 export const QUEUED_MESSAGE_CLAIM_LOST_CODE = "queued_message_claim_lost";
 export const QUEUED_MESSAGE_AUTO_SEND_PAUSED_CODE =
@@ -216,6 +241,8 @@ export function holdUnconfirmedQueuedMessage(
   deps: { db: DbConnection; hub: DbNotifier },
   args: {
     claimed: ClaimedQueuedThreadMessageRow;
+    /** What the turn ran with, which a row queued before a switch to another agent doesn't hold (#4018). */
+    execution: ResolvedThreadExecutionOptions;
     requestId: ClientTurnRequestId;
     retryOf: TurnRequestRetryMarker | undefined;
   },
@@ -258,10 +285,10 @@ export function holdUnconfirmedQueuedMessage(
           visibility: "agent-only" as const,
         })),
         senderThreadId: claimed.senderThreadId,
-        model: claimed.model,
-        reasoningLevel: claimed.reasoningLevel,
+        model: args.execution.model,
+        reasoningLevel: args.execution.reasoningLevel,
         permissionMode: claimed.permissionMode,
-        serviceTier: claimed.serviceTier,
+        serviceTier: args.execution.serviceTier,
         waitingOn: null,
         sendAt: null,
         payload: {

@@ -12,10 +12,13 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -40,10 +43,16 @@ pub(super) const HERMES: cursor::Flavor = cursor::Flavor {
 };
 const DATABASE: &str = "state.db";
 const LIST_PAGES: usize = 40;
+const GATEWAY_START_TIMEOUT: Duration = Duration::from_secs(120);
+const GATEWAY_LOG_TAIL_BYTES: u64 = 8 * 1024;
+const GATEWAY_STDERR_BYTES: usize = 4 * 1024;
 /// The efforts Local threads offer for Hermes (provider-acp).
 pub const REASONING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 struct Gateway {
+    generation: u64,
+    ready: bool,
+    keep_alive: bool,
     child: Option<Child>,
     workload: Option<Arc<linux::Workload>>,
     /// The Cloud environment it started with; Core reads it at every start.
@@ -52,6 +61,7 @@ struct Gateway {
     storage: Arc<Guard>,
 }
 static GATEWAY: Mutex<Option<Gateway>> = Mutex::new(None);
+static GATEWAY_GEN: AtomicU64 = AtomicU64::new(0);
 static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Every Hermes session's progress, to tell whether a gateway restart would cut a running turn.
 static SESSIONS: Mutex<Vec<watch::Receiver<Progress>>> = Mutex::new(Vec::new());
@@ -136,10 +146,8 @@ fn control_socket_path(home: &Path) -> Option<PathBuf> {
     target.is_absolute().then_some(target)
 }
 
-async fn gateway_ready(home: &Path) -> bool {
-    let Some(path) = control_socket_path(home) else {
-        return false;
-    };
+async fn gateway_state(home: &Path) -> Option<String> {
+    let path = control_socket_path(home)?;
     let check = async {
         let mut stream = UnixStream::connect(&path).await.ok()?;
         stream
@@ -150,45 +158,182 @@ async fn gateway_ready(home: &Path) -> bool {
         let mut line = String::new();
         reader.read_line(&mut line).await.ok()?;
         let response: Value = serde_json::from_str(line.trim()).ok()?;
-        Some(response["ok"] == true && response["result"]["state"] == "ready")
+        (response["ok"] == true)
+            .then(|| response["result"]["state"].as_str().map(str::to_owned))
+            .flatten()
     };
     tokio::time::timeout(Duration::from_secs(2), check)
         .await
         .ok()
         .flatten()
-        .unwrap_or(false)
 }
 
-/// Stops a temporary Hermes gateway if its caller is cancelled before cleanup runs.
-struct IdleGatewayGuard(bool);
+/// Opens `~/.hermes/logs/gateway.log` as the agent, never following links or blocking on a FIFO: the agent owns it.
+fn open_gateway_log(home: &Path, identity: super::files::Identity) -> Option<std::fs::File> {
+    super::files::open(home, Path::new("logs/gateway.log"), identity).ok()
+}
+
+fn read_log_tail_since(home: &Path, identity: super::files::Identity, offset: u64) -> String {
+    let Some(mut file) = open_gateway_log(home, identity) else {
+        return String::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    let start = if len < offset {
+        len.saturating_sub(GATEWAY_LOG_TAIL_BYTES)
+    } else {
+        offset.max(len.saturating_sub(GATEWAY_LOG_TAIL_BYTES))
+    };
+    if len == start || file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(GATEWAY_LOG_TAIL_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn redact_log_token(word: &str) -> &str {
+    let trimmed = word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+    });
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("sk-")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("xoxb-")
+        || lower.starts_with("xoxp-")
+        || lower.starts_with("eyj")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("password=")
+        || (trimmed.len() >= 30
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    {
+        "***"
+    } else {
+        word
+    }
+}
+
+fn format_log_tail(raw: &str, max_chars: usize) -> Option<String> {
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|l| {
+            let cleaned: String = l
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let mut redact_next = false;
+            cleaned
+                .split_whitespace()
+                .map(|w| {
+                    if redact_next {
+                        redact_next = false;
+                        return "***";
+                    }
+                    if w.eq_ignore_ascii_case("bearer") {
+                        redact_next = true;
+                        return w;
+                    }
+                    redact_log_token(w)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let joined = lines.join(" | ");
+    let count = joined.chars().count();
+    if count <= max_chars {
+        Some(joined)
+    } else {
+        Some(joined.chars().skip(count - max_chars).collect())
+    }
+}
+
+fn gateway_failure_detail(
+    home: &Path,
+    identity: super::files::Identity,
+    log_offset: u64,
+    stderr_buf: &Arc<Mutex<Vec<u8>>>,
+    last_state: Option<&str>,
+) -> String {
+    let log_text = read_log_tail_since(home, identity, log_offset);
+    let stderr_text = {
+        let bytes = stderr_buf.lock().unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    if let Some(hint) = stderr_hint(&log_text).or_else(|| stderr_hint(&stderr_text)) {
+        return hint.into();
+    }
+    if let Some(tail) = format_log_tail(&log_text, 200) {
+        return format!("gateway.log: {tail}");
+    }
+    if let Some(tail) = format_log_tail(&stderr_text, 200) {
+        return format!("stderr: {tail}");
+    }
+    match last_state {
+        Some(state) => format!("socket state: {state}; its log is in ~/.hermes/logs/gateway.log"),
+        None => "no gateway.sock yet; its log is in ~/.hermes/logs/gateway.log".into(),
+    }
+}
+
+/// Stops `generation` when it never became ready or is still a temporary gateway with no sessions.
+async fn stop_if_unused(generation: u64) {
+    let _starting = STARTING.lock().await;
+    let old = {
+        let mut slot = GATEWAY.lock().unwrap();
+        let stop_it = slot.as_ref().is_some_and(|g| {
+            g.generation == generation && (!g.ready || (!g.keep_alive && !has_sessions()))
+        });
+        stop_it.then(|| slot.take()).flatten()
+    };
+    if let Some(gateway) = old {
+        end(gateway.child, gateway.workload).await;
+    }
+}
+
+/// Stops a temporary or abandoned Hermes gateway if its caller is cancelled before cleanup runs.
+struct IdleGatewayGuard(Option<u64>);
 
 impl Drop for IdleGatewayGuard {
     fn drop(&mut self) {
-        if self.0
+        if let Some(generation) = self.0.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
-            rt.spawn(async {
-                let _starting = STARTING.lock().await;
-                if !has_sessions() {
-                    stop().await;
-                }
-            });
+            rt.spawn(stop_if_unused(generation));
         }
     }
 }
 
 /// Starts Hermes's shared v0.23+ gateway in its own cgroup when needed (no-op on v0.21 sandboxes).
 /// Restarts it when the Cloud environment changed, unless another Hermes turn is running.
+/// Returns `Some(generation)` when `temporary` started a new gateway that the caller may stop when idle.
 async fn ensure(
     config: &Config,
     storage: &Arc<Guard>,
     own: Option<&watch::Receiver<Progress>>,
-) -> io::Result<bool> {
+    temporary: bool,
+) -> io::Result<Option<u64>> {
     let Some(profile) = config.harnesses.get(&super::Kind::Hermes) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !uses_gateway(profile) {
-        return Ok(false);
+        return Ok(None);
     }
     if profile.home.canonicalize()? != config.account_home.join(".hermes").canonicalize()? {
         return Err(invalid(
@@ -200,8 +345,12 @@ async fn ensure(
         let mut gateway = GATEWAY.lock().unwrap();
         match gateway.as_mut() {
             Some(g) => {
-                if alive(g) && (g.environment == environment(config) || others_busy(own)) {
-                    return Ok(false);
+                if alive(g) && g.ready && (g.environment == environment(config) || others_busy(own))
+                {
+                    if !temporary {
+                        g.keep_alive = true;
+                    }
+                    return Ok(None);
                 }
                 Some((g.child.take(), g.workload.take()))
             }
@@ -211,6 +360,10 @@ async fn ensure(
     if let Some((child, workload)) = old {
         end(child, workload).await;
     }
+    let identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
+    let log_offset = open_gateway_log(&profile.home, identity)
+        .and_then(|file| file.metadata().ok())
+        .map_or(0, |metadata| metadata.len());
     let mut command = child_command(&profile.binary, config);
     // One gateway serves every Hermes session, so it has no single repository to scope the hook to.
     super::strip_ai_co_authors_env(&mut command, None);
@@ -218,34 +371,83 @@ async fn ensure(
         .env("HERMES_YOLO_MODE", "1")
         .env("TERMINAL_ENV", "local")
         .env("HERMES_ACP_SKIP_CONFIGURED_MCP", "1")
+        // Core supervises gateway restarts; Hermes's own storm breaker would sleep up to 80s before binding its socket.
+        .env("HERMES_GATEWAY_MAX_STARTS", "0")
         .current_dir(&config.account_home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .args(["--profile", "default", "gateway", "run", "--quiet"]);
-    let (child, workload) = storage.spawn_writer(&mut command)?;
+    let (mut child, workload) = storage.spawn_writer(&mut command)?;
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let capture = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut buf = capture.lock().unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > GATEWAY_STDERR_BYTES {
+                    let drop_n = buf.len() - GATEWAY_STDERR_BYTES;
+                    buf.drain(..drop_n);
+                }
+            }
+        });
+    }
+    let generation = GATEWAY_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     *GATEWAY.lock().unwrap() = Some(Gateway {
+        generation,
+        ready: false,
+        keep_alive: !temporary,
         child: Some(child),
         workload,
         environment: environment(config),
         config: config.clone(),
         storage: storage.clone(),
     });
-    let mut cancel_guard = IdleGatewayGuard(true);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut cancel_guard = IdleGatewayGuard(Some(generation));
+    let mut last_state: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + GATEWAY_START_TIMEOUT;
     loop {
         if gateway_pid().is_none() {
-            cancel_guard.0 = false;
-            return Err(io::Error::other(
-                "Hermes's gateway stopped while starting; its log is in ~/.hermes/logs/gateway.log",
-            ));
+            cancel_guard.0 = None;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let detail = gateway_failure_detail(
+                &profile.home,
+                identity,
+                log_offset,
+                &stderr_buf,
+                last_state.as_deref(),
+            );
+            return Err(io::Error::other(format!(
+                "Hermes's gateway stopped while starting ({detail})"
+            )));
         }
-        if gateway_ready(&profile.home).await {
-            cancel_guard.0 = false;
-            return Ok(true);
+        if let Some(state) = gateway_state(&profile.home).await {
+            if state == "ready" {
+                if let Some(g) = GATEWAY.lock().unwrap().as_mut()
+                    && g.generation == generation
+                {
+                    g.ready = true;
+                }
+                cancel_guard.0 = None;
+                return Ok(temporary.then_some(generation));
+            }
+            last_state = Some(state);
         }
         if tokio::time::Instant::now() > deadline {
-            cancel_guard.0 = false;
+            cancel_guard.0 = None;
+            // Snapshot gateway.log BEFORE SIGTERM so shutdown boilerplate does not bury where startup stalled.
+            let detail = gateway_failure_detail(
+                &profile.home,
+                identity,
+                log_offset,
+                &stderr_buf,
+                last_state.as_deref(),
+            );
             let old = GATEWAY
                 .lock()
                 .unwrap()
@@ -254,9 +456,10 @@ async fn ensure(
             if let Some((child, workload)) = old {
                 end(child, workload).await;
             }
-            return Err(io::Error::other(
-                "Hermes's gateway did not become ready within 60 seconds; its log is in ~/.hermes/logs/gateway.log",
-            ));
+            return Err(io::Error::other(format!(
+                "Hermes's gateway did not become ready within {} seconds ({detail})",
+                GATEWAY_START_TIMEOUT.as_secs()
+            )));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -267,7 +470,7 @@ pub async fn prepare(config: &Config, storage: &Arc<Guard>) -> io::Result<()> {
     if let Some(profile) = config.harnesses.get(&Kind::Hermes) {
         preflight(config, profile)?;
     }
-    ensure(config, storage, None).await.map(drop)
+    ensure(config, storage, None, false).await.map(drop)
 }
 
 /// Before each turn: restarts a stopped or outdated Hermes gateway unless another turn is busy.
@@ -280,7 +483,7 @@ pub(super) async fn refresh(handle: &Handle) -> io::Result<()> {
     let Some((config, storage)) = shared else {
         return Ok(());
     };
-    ensure(&config, &storage, Some(&handle.process.progress))
+    ensure(&config, &storage, Some(&handle.process.progress), false)
         .await
         .map(drop)
 }
@@ -615,7 +818,7 @@ pub(crate) async fn list_models(
     if let Err(error) = preflight(config, profile) {
         return (Err(error), None);
     }
-    let started_gateway = match ensure(config, storage, None).await {
+    let started_gateway = match ensure(config, storage, None, true).await {
         Ok(started) => started,
         Err(error) => return (Err(error), None),
     };
@@ -631,12 +834,8 @@ pub(crate) async fn list_models(
     ) {
         Ok(spawned) => spawned,
         Err(error) => {
-            if gateway_guard.0 {
-                let _starting = STARTING.lock().await;
-                if !has_sessions() {
-                    stop().await;
-                }
-                gateway_guard.0 = false;
+            if let Some(generation) = gateway_guard.0.take() {
+                stop_if_unused(generation).await;
             }
             return (Err(error), None);
         }
@@ -676,12 +875,8 @@ pub(crate) async fn list_models(
         .and_then(|result| result)
     };
     let exit = drain.await.ok().flatten();
-    if gateway_guard.0 {
-        let _starting = STARTING.lock().await;
-        if !has_sessions() {
-            stop().await;
-        }
-        gateway_guard.0 = false;
+    if let Some(generation) = gateway_guard.0.take() {
+        stop_if_unused(generation).await;
     }
     (result, exit)
 }
@@ -1041,7 +1236,7 @@ pub(super) fn validate(
 
 #[cfg(test)]
 mod tests {
-    use super::{gateway_pid, prepare, stderr_hint, stop};
+    use super::{gateway_pid, prepare, read_log_tail_since, stderr_hint, stop};
     use crate::{
         config::{Config, HarnessConfig},
         runtime::Kind,
@@ -1092,6 +1287,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gateway_log_tail_reads_only_a_real_log_file() {
+        let home =
+            std::env::temp_dir().join(format!("cloudroom-hermes-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        let log = home.join("logs/gateway.log");
+        std::fs::write(&log, "old line\nnew failure\n").unwrap();
+        assert_eq!(read_log_tail_since(&home, None, 9), "new failure\n");
+
+        // The agent owns the log, so a link to another file or a FIFO is never read.
+        let secret = home.join("secret");
+        std::fs::write(&secret, "not a gateway log\n").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&secret, &log).unwrap();
+        assert_eq!(read_log_tail_since(&home, None, 0), "");
+        std::fs::remove_file(&log).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&log)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(read_log_tail_since(&home, None, 0), "");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[tokio::test]
     async fn prepare_skips_v21_and_supervises_v23_gateway_lifecycle() {
         let dir =
@@ -1108,6 +1331,7 @@ mod tests {
             r#"#!/usr/bin/env python3
 import json, os, signal, socket, sys
 assert sys.argv[1:] == ["--profile", "default", "gateway", "run", "--quiet"], sys.argv
+assert os.environ.get("HERMES_GATEWAY_MAX_STARTS") == "0", os.environ.get("HERMES_GATEWAY_MAX_STARTS")
 sock_path = os.path.join(os.environ["HOME"], ".hermes", "gateway.sock")
 if os.path.exists(sock_path):
     os.unlink(sock_path)

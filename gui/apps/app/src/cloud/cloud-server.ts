@@ -1344,11 +1344,12 @@ class CloudServer {
     const providers =
       (await this.savedArray("/api/v1/system/providers")) ??
       FALLBACK_CLOUD_PROVIDERS;
+    const defaultProvider = object(
+      providers.find((p) => object(p).id !== "uncensored") ?? providers[0],
+    ).id;
     const activeProvider =
       providerId ||
-      (typeof object(providers[0]).id === "string"
-        ? (object(providers[0]).id as string)
-        : "claude-code");
+      (typeof defaultProvider === "string" ? defaultProvider : "claude-code");
     return {
       providers,
       permissionCeiling: "full",

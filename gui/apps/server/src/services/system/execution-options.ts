@@ -573,7 +573,8 @@ async function resolveExecutionOptions(
   const modelsProvider =
     earlyModelResultPromise !== null
       ? configuredRequestedProvider
-      : (requestedProvider ?? providers[0]);
+      : // Match the composer's default: Uncensored is never picked without its gate.
+        (requestedProvider ?? defaultModelsProvider(providers));
 
   const permissionCeiling = getHostPermissionCeiling(deps, hostId);
 
@@ -777,4 +778,8 @@ function buildModelLoadError({
     code: toProviderModelCatalogFailureCode(error),
     ...(hostUnavailable === null ? {} : { hostUnavailable }),
   };
+}
+
+function defaultModelsProvider<T extends { id: string }>(providers: T[]): T | undefined {
+  return providers.find((provider) => provider.id !== "uncensored") ?? providers[0];
 }

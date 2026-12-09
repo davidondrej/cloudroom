@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -459,20 +460,31 @@ function UsageNote({ children }: { children: string }) {
   );
 }
 
-/** Signs in on this Mac; a missing Codex installs first, and `onInstall` gets when that began (ADR 20261111-123959). */
-async function signInMacCodex(onInstall: (since: number | null) => void): Promise<void> {
+/** Signs in on this Mac; a missing Codex installs first, and `onUpdate` gets install start and sign-in URL (ADR 20261111-123959). */
+async function signInMacCodex(
+  onUpdate: (update: { installingSince: number | null; url: string | null }) => void,
+  signal: AbortSignal,
+): Promise<boolean> {
   const call = async (method: "GET" | "POST") => {
-    const response = await fetch("/api/v1/cloudroom/mac/codex-login", method === "POST" ? { method, headers: { "content-type": "application/json" }, body: "{}" } : {});
+    const response = await fetch(
+      "/api/v1/cloudroom/mac/codex-login",
+      method === "POST" ? { method, headers: { "content-type": "application/json" }, body: "{}", signal } : { signal },
+    );
     if (!response.ok) throw new Error("Codex sign-in could not start.");
-    return (await response.json()) as { state: string; message?: string; installing_since?: number | null };
+    return (await response.json()) as { state: string; message?: string; installing_since?: number | null; verification_url?: string | null };
   };
   let status = await call("POST");
   while (status.state === "waiting") {
-    onInstall(status.installing_since ?? null);
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    onUpdate({ installingSince: status.installing_since ?? null, url: status.verification_url ?? null });
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2000);
+      signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    if (signal.aborted) return false;
     status = await call("GET");
   }
   if (status.state === "error") throw new Error(status.message ?? "Codex sign-in failed.");
+  return status.state === "done";
 }
 
 /** "sign in" next to the note, styled like "+ buy more" in grey (David, 2026-11-16). */
@@ -484,21 +496,60 @@ function CodexSignIn({ label, onSignedIn }: { label: string; onSignedIn: () => v
   const [state, setState] = useState<"idle" | "waiting" | "error">("idle");
   // Each 2 s poll refreshes the percent.
   const [installing, setInstalling] = useState<number | null>(null);
+  const [url, setUrl] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
   const signIn = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setState("waiting");
-    signInMacCodex((since) => setInstalling(since === null ? null : installPercent(since))).then(
-      () => { setState("idle"); setInstalling(null); onSignedIn(); },
-      (cause: unknown) => { setState("error"); setInstalling(null); setError(cause instanceof Error ? cause.message : String(cause)); },
+    setUrl(null);
+    setCopied(false);
+    setError("");
+    signInMacCodex((update) => {
+      setInstalling(update.installingSince === null ? null : installPercent(update.installingSince));
+      if (update.url) setUrl(update.url);
+    }, controller.signal).then(
+      (done) => {
+        if (abortRef.current !== controller) return;
+        setState("idle"); setInstalling(null); setUrl(null);
+        if (done) onSignedIn();
+      },
+      (cause: unknown) => {
+        if (controller.signal.aborted) return;
+        setState("error"); setInstalling(null); setUrl(null);
+        setError(cause instanceof Error ? cause.message : String(cause));
+      },
     );
+  };
+  const cancel = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setState("idle");
+    setInstalling(null);
+    setUrl(null);
+    void fetch("/api/v1/cloudroom/mac/codex-login", { method: "DELETE", headers: { "content-type": "application/json" } }).catch(() => {});
+  };
+  const copyLink = () => {
+    if (!url) return;
+    void navigator.clipboard?.writeText(url).then(() => setCopied(true), () => {});
   };
   return (
     <div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <UsageNote>{installing !== null ? "installing codex" : state === "waiting" ? "finish in your browser" : label}</UsageNote>
         <button type="button" className={SIGN_IN_CLASS} disabled={state === "waiting"} onClick={signIn}>
           {installing !== null ? `installing ${installing}%` : state === "waiting" ? "waiting…" : "sign in"}
         </button>
+        {state === "waiting" && url ? (
+          <button type="button" className={SIGN_IN_CLASS} onClick={copyLink}>{copied ? "copied" : "copy link"}</button>
+        ) : null}
+        {state === "waiting" ? (
+          <button type="button" className={SIGN_IN_CLASS} onClick={cancel}>cancel</button>
+        ) : null}
       </div>
       {state === "error" ? <p role="alert" className="text-destructive">{error}</p> : null}
     </div>

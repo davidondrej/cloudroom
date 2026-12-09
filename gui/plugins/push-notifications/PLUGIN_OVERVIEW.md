@@ -4,7 +4,7 @@ Get a system notification when an agent asks a question, stops on an error, or f
 
 The desktop app and open browser tabs show notifications over Cloudroom’s live connection. Quitting the app or closing every tab stops delivery. Browsers need HTTPS (or localhost) and notification permission.
 
-Click a notification to open its thread. Events for one thread within 2 seconds become one notification; a question wins over an error, and an error wins over a finished turn. Read, archived, deleted, and hidden threads stay quiet, and so do chats that settle without a new turn. Several tabs or windows show each notification once.
+Click a notification to open its thread. Events for one thread within 2 seconds become one notification; a question wins over an error, and an error wins over a finished turn. Read, archived, deleted, and hidden threads stay quiet, and so do chats that settle without a new turn. Several tabs or windows show each notification once. In the desktop app on Linux and macOS, reloading or closing a window clears the notifications it showed.
 
 ## Settings
 

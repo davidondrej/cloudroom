@@ -164,10 +164,16 @@ export function usePlanLimitAgents(threadId: string) {
       ) {
         return [];
       }
+      const models = isCloud
+        ? catalog.models.filter((entry) => !entry.localOnly)
+        : catalog.models;
+      const selectedOnlyModels = isCloud
+        ? catalog.selectedOnlyModels.filter((entry) => !entry.localOnly)
+        : catalog.selectedOnlyModels;
       const option = (selectedModel: string): PlanLimitModel | null => {
         const pick = resolveModelCatalogSelection({
-          models: catalog.models,
-          selectedOnlyModels: catalog.selectedOnlyModels,
+          models,
+          selectedOnlyModels,
           selectedModel,
           preferredReasoningLevel: currentReasoning,
           provider,
@@ -184,12 +190,12 @@ export function usePlanLimitAgents(threadId: string) {
         };
       };
       // The same model when this agent has it (Opus 5.5 in Cursor or Antigravity), else the Claude ↔ Codex pair.
-      const same = catalog.models.find(
+      const same = models.find(
         (entry) => baseModel(entry.model) === baseModel(currentModel),
       )?.model;
       const pick = option(
         same ??
-          sameLevelModel(currentModel, providerId, provider.id, catalog.models) ??
+          sameLevelModel(currentModel, providerId, provider.id, models) ??
           "",
       );
       if (!pick) return [];
@@ -201,7 +207,7 @@ export function usePlanLimitAgents(threadId: string) {
           tint: getProviderIconTintStyle(provider),
           ...pick,
           resetsAt: resetOf(provider.id, pick.model),
-          models: catalog.models.flatMap((entry) => option(entry.model) ?? []),
+          models: models.flatMap((entry) => option(entry.model) ?? []),
         },
       ];
     })

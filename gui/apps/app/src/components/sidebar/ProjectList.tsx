@@ -68,7 +68,6 @@ import {
 } from "@/lib/root-compose-selection";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
-import { AppCommandShortcutPill } from "@/components/commands/AppCommandShortcutHint";
 import {
   ThreadSectionRenameDialog,
   type ThreadSectionRenameDialogTarget,
@@ -592,10 +591,7 @@ export function ProjectListSearchThreadsAction({
       type="button"
       size="sm"
       variant="ghost"
-      className={cn(
-        PROJECT_LIST_ACTION_BUTTON_CLASS,
-        "group/search-threads w-full pr-1",
-      )}
+      className={cn(PROJECT_LIST_ACTION_BUTTON_CLASS, "w-full pr-1.5")}
       onClick={(event) => {
         onSearchThreads?.();
         commandRunner.dispatch("thread.search", event.currentTarget);
@@ -613,9 +609,12 @@ export function ProjectListSearchThreadsAction({
           Search threads
         </span>
         {threadSearchShortcut ? (
-          <span className="inline-flex shrink-0 opacity-0 transition-opacity group-hover/search-threads:opacity-100 group-focus-visible/search-threads:opacity-100 max-md:pointer-coarse:hidden">
-            <AppCommandShortcutPill shortcut={threadSearchShortcut} />
-          </span>
+          <kbd
+            aria-hidden="true"
+            className="shrink-0 whitespace-nowrap pr-1 font-sans text-xs font-normal tabular-nums text-sidebar-foreground/45 max-md:pointer-coarse:hidden"
+          >
+            {threadSearchShortcut.label.replaceAll(" ", "")}
+          </kbd>
         ) : null}
       </span>
     </Button>

@@ -789,60 +789,6 @@ export interface MoveThreadToWorktreeResponse {
   deferred: boolean;
 }
 
-export const panelFileSourceSchema = z.enum(["workspace", "thread-storage"]);
-export type PanelFileSource = z.infer<typeof panelFileSourceSchema>;
-
-export const threadOpenSplitSchema = z.enum([
-  "right",
-  "down",
-  "left",
-  "top",
-  "replace",
-]);
-export type ThreadOpenSplit = z.infer<typeof threadOpenSplitSchema>;
-
-export const threadOpenFileSchema = z
-  .object({
-    source: panelFileSourceSchema,
-    path: z.string().min(1),
-    lineNumber: z.number().int().positive().nullable(),
-  })
-  .strict();
-export type ThreadOpenFile = z.infer<typeof threadOpenFileSchema>;
-
-const threadOpenFileLenientSchema = z.object({
-  source: panelFileSourceSchema,
-  path: z.string().min(1),
-  lineNumber: z.number().int().positive().nullable(),
-});
-
-export const threadOpenSignalSchema = z
-  .object({
-    type: z.literal("thread-open"),
-    projectId: z.string().min(1),
-    threadId: z.string().min(1),
-    split: threadOpenSplitSchema,
-    file: threadOpenFileSchema.nullable(),
-  })
-  .strict();
-export type ThreadOpenSignal = z.infer<typeof threadOpenSignalSchema>;
-
-export const threadOpenSignalLenientSchema = z.object({
-  type: z.literal("thread-open"),
-  projectId: z.string(),
-  threadId: z.string(),
-  split: threadOpenSplitSchema,
-  file: threadOpenFileLenientSchema.nullable(),
-});
-
-export const threadOpenRequestSchema = z
-  .object({
-    split: threadOpenSplitSchema.optional(),
-    file: threadOpenFileSchema.nullable(),
-  })
-  .strict();
-export type ThreadOpenRequest = z.infer<typeof threadOpenRequestSchema>;
-
 /** Pause or resume the durable Goal, or replace its objective (Codex `/goal`). */
 export const threadGoalSetRequestSchema = z
   .object({
@@ -854,11 +800,6 @@ export const threadGoalSetRequestSchema = z
     message: "Set a status or an objective",
   });
 export type ThreadGoalSetRequest = z.infer<typeof threadGoalSetRequestSchema>;
-
-export const threadOpenResponseSchema = z.object({
-  delivered: z.number().int().nonnegative(),
-});
-export type ThreadOpenResponse = z.infer<typeof threadOpenResponseSchema>;
 
 export const threadPaneActionSchema = z.enum([
   "maximize",

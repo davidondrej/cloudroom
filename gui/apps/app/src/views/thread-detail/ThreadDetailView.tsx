@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { randomId } from "@/lib/random-id";
+import { useCommittedRef } from "@/hooks/useLatestRef";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
@@ -280,7 +281,6 @@ import {
   type FileSearchSelection,
 } from "@/components/right-panel/store/use-panel-tabs";
 import { isSecondaryFileTab } from "@/components/right-panel/store/tab-ops";
-import { useThreadOpenFileSignal } from "@/components/right-panel/tabs/thread-storage";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { SecondaryPanelFixedTab } from "@/components/right-panel/shell/panel-shell";
 import { useThreadGitActions } from "./useThreadGitActions";
@@ -580,13 +580,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     paneId,
   } = usePaneContext();
   const isPaneVisible = !isHidden;
-  const [postPaintSettled, setPostPaintSettled] = useState(false);
+  const [postPaintSettled, setPostPaintSettled] = useState(
+    () =>
+      typeof window === "undefined" ||
+      typeof window.requestAnimationFrame !== "function",
+  );
   useEffect(() => {
     if (!isPaneVisible || postPaintSettled) return;
-    if (typeof window.requestAnimationFrame !== "function") {
-      setPostPaintSettled(true);
-      return;
-    }
     const frame = window.requestAnimationFrame(() => setPostPaintSettled(true));
     return () => window.cancelAnimationFrame(frame);
   }, [isPaneVisible, postPaintSettled]);
@@ -752,8 +752,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     routeThreadId: threadId,
     thread,
   });
-  const [hasRequestedMergeBaseOptions, setHasRequestedMergeBaseOptions] =
-    useState(false);
+  const [requestedMergeBaseEnvId, setRequestedMergeBaseEnvId] = useState<
+    string | null | undefined
+  >(undefined);
+  const currentMergeBaseEnvId = thread?.environmentId ?? null;
+  const hasRequestedMergeBaseOptions =
+    requestedMergeBaseEnvId !== undefined &&
+    requestedMergeBaseEnvId === currentMergeBaseEnvId;
   const [shouldAutoFocusNewTab, setShouldAutoFocusNewTab] = useState(false);
   const handleNewTabAutoFocusHandled = useCallback(
     () => setShouldAutoFocusNewTab(false),
@@ -811,11 +816,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     fileOpeners: pluginFileOpeners,
     threadPanelActions: pluginThreadPanelActions,
   } = usePluginSlots();
-  useThreadOpenFileSignal({
-    threadId,
-    environmentId: thread?.environmentId,
-    openTab,
-  });
   const browserDeckThreadId = thread?.id ?? null;
   const browserDeckEnvironmentId = thread?.environmentId ?? null;
   const handleBrowserAddressFocusRequestConsumed = useCallback(
@@ -829,12 +829,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     },
     [],
   );
+  const activeBrowserTabIdDefault = activeBrowserTab?.id ?? null;
   const renderBrowserDeck = useCallback(
     ({
       canHandleBrowserCommands,
       canShowNativeBrowserView,
       onNativeFocus,
-      activeBrowserTabId = activeBrowserTab?.id ?? null,
+      activeBrowserTabId,
     }: {
       canHandleBrowserCommands?: boolean;
       canShowNativeBrowserView: boolean;
@@ -844,10 +845,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       if (browserDeckThreadId === null) {
         return null;
       }
+      const resolvedActiveBrowserTabId =
+        activeBrowserTabId === undefined
+          ? activeBrowserTabIdDefault
+          : activeBrowserTabId;
       return (
         <LazyBrowserTabDeck
           browserTabs={browserTabs}
-          activeBrowserTabId={activeBrowserTabId}
+          activeBrowserTabId={resolvedActiveBrowserTabId}
           addressFocusRequest={browserAddressFocusRequest}
           onAddressFocusRequestConsumed={
             handleBrowserAddressFocusRequestConsumed
@@ -862,7 +867,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       );
     },
     [
-      activeBrowserTab?.id,
+      activeBrowserTabIdDefault,
       browserAddressFocusRequest,
       browserTabs,
       browserDeckEnvironmentId,
@@ -941,13 +946,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         : EMPTY_PARENT_THREADS,
     [parentThreadSubsetQuery.data, shouldLoadParentThreads],
   );
+  const parentSelectorThreadId = thread?.id;
   const handleParentSelectorOpenChange = useCallback(
     (open: boolean) => {
-      if (open && thread?.id) {
-        setParentThreadsRequestedForThreadId(thread.id);
+      if (open && parentSelectorThreadId) {
+        setParentThreadsRequestedForThreadId(parentSelectorThreadId);
       }
     },
-    [thread?.id],
+    [parentSelectorThreadId],
   );
   const handleRetryParentThreads = parentThreadSubsetQuery.retry;
   const {
@@ -1137,16 +1143,25 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     useState<SentMessageEditSession | null>(null);
   const [sentMessageEditHostElement, setSentMessageEditHostElement] =
     useState<HTMLDivElement | null>(null);
+  const activeThreadIdForEdit = thread?.id;
   const activeSentMessageEditSession =
-    sentMessageEditSession?.threadId === thread?.id
+    sentMessageEditSession !== null &&
+    sentMessageEditSession.threadId === activeThreadIdForEdit
       ? sentMessageEditSession
       : null;
   const [pendingSentMessageEdit, setPendingSentMessageEdit] =
     useState<PendingSentMessageEdit | null>(null);
-  const activePendingSentMessageEdit =
-    pendingSentMessageEdit?.threadId === thread?.id
+  const activePendingSentMessageEditRaw =
+    pendingSentMessageEdit !== null &&
+    pendingSentMessageEdit.threadId === activeThreadIdForEdit
       ? pendingSentMessageEdit
       : null;
+  const pendingSentMessageEditLanded =
+    activePendingSentMessageEditRaw?.settled === true &&
+    hasLandedSentMessageEdit(timelineRows, activePendingSentMessageEditRaw);
+  const activePendingSentMessageEdit = pendingSentMessageEditLanded
+    ? null
+    : activePendingSentMessageEditRaw;
   const displayedTimelineRows = useMemo(
     () =>
       activePendingSentMessageEdit
@@ -1154,14 +1169,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         : timelineRows,
     [activePendingSentMessageEdit, timelineRows],
   );
-  const pendingSentMessageEditLanded =
-    activePendingSentMessageEdit?.settled === true &&
-    hasLandedSentMessageEdit(timelineRows, activePendingSentMessageEdit);
-  useEffect(() => {
-    if (pendingSentMessageEditLanded) {
-      setPendingSentMessageEdit(null);
-    }
-  }, [pendingSentMessageEditLanded]);
   const settledPendingSentMessageEditId = pendingSentMessageEdit?.settled
     ? pendingSentMessageEdit.operationId
     : null;
@@ -1169,15 +1176,18 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     if (settledPendingSentMessageEditId === null) {
       return;
     }
-    const timer = setTimeout(() => {
-      setPendingSentMessageEdit((current) =>
-        current?.operationId === settledPendingSentMessageEditId
-          ? null
-          : current,
-      );
-    }, 15_000);
+    const timer = setTimeout(
+      () => {
+        setPendingSentMessageEdit((current) =>
+          current?.operationId === settledPendingSentMessageEditId
+            ? null
+            : current,
+        );
+      },
+      pendingSentMessageEditLanded ? 0 : 15_000,
+    );
     return () => clearTimeout(timer);
-  }, [settledPendingSentMessageEditId]);
+  }, [pendingSentMessageEditLanded, settledPendingSentMessageEditId]);
   const canOfferSentMessageEdit =
     thread !== undefined &&
     (thread.executionTarget !== "cloud" ||
@@ -1186,7 +1196,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     thread.deletedAt === null &&
     !hasPendingInteraction &&
     sentMessageEditSession === null &&
-    pendingSentMessageEdit === null &&
+    activePendingSentMessageEdit === null &&
     !sendMessage.isPending &&
     !createQueuedMessage.isPending &&
     !editMessage.isPending &&
@@ -1208,8 +1218,10 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     (activeBackgroundCommands.length > 0 && !sentMessageEditStopsCommands);
   const canEditSentMessages =
     canOfferSentMessageEdit && !sentMessageEditWaitsForBackgroundWork;
-  const sentMessageEditEntryRef = useRef({ canEditSentMessages, thread });
-  sentMessageEditEntryRef.current = { canEditSentMessages, thread };
+  const sentMessageEditEntryRef = useCommittedRef({
+    canEditSentMessages,
+    thread,
+  });
   const handleEditSentMessage = useCallback<ThreadTimelineEditMessageHandler>(
     (target: ThreadTimelineEditMessageTarget) => {
       const current = sentMessageEditEntryRef.current;
@@ -1225,7 +1237,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         threadId: current.thread.id,
       });
     },
-    [],
+    [sentMessageEditEntryRef],
   );
   const sentMessageEditThreadId = sentMessageEditSession?.threadId ?? null;
   const sentMessageEditTargetMessageId =
@@ -1748,15 +1760,15 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const toggleConversationCollapse = useCallback(() => {
     setStoredConversationCollapsed((collapsed) => !collapsed);
   }, [setStoredConversationCollapsed]);
-  useEffect(() => {
-    setHasRequestedMergeBaseOptions(false);
-  }, [thread?.environmentId]);
   const handleMergeBasePickerOpenChange =
-    useCallback<MergeBasePickerOpenChangeHandler>((open) => {
-      if (open) {
-        setHasRequestedMergeBaseOptions(true);
-      }
-    }, []);
+    useCallback<MergeBasePickerOpenChangeHandler>(
+      (open) => {
+        if (open) {
+          setRequestedMergeBaseEnvId(currentMergeBaseEnvId);
+        }
+      },
+      [currentMergeBaseEnvId],
+    );
   const handleSecondaryPanelChange = useCallback<SecondaryPanelChangeHandler>(
     (panel) => {
       clearActiveFileTabs();
@@ -2078,19 +2090,23 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const pullRequest = getEnvironmentPullRequestFromResponse(
     pullRequestQuery.data,
   );
+  const threadEnvironmentId = thread?.environmentId;
   const handlePullRequestReady = useCallback(async () => {
-    const environmentId = thread?.environmentId;
-    if (!environmentId) {
+    if (!threadEnvironmentId) {
       return;
     }
     const toastId = appToast.loading("Marking pull request ready");
     try {
       const response = await requestEnvironmentAction.mutateAsync({
-        id: environmentId,
+        id: threadEnvironmentId,
         action: "pull_request_ready",
       });
       if (response.action !== "pull_request_ready") {
-        throw new Error("Expected pull request ready action response.");
+        appToast.error("Failed to update pull request", {
+          id: toastId,
+          description: "Expected pull request ready action response.",
+        });
+        return;
       }
       appToast.success(response.message, { id: toastId });
     } catch (error) {
@@ -2102,20 +2118,23 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         }),
       });
     }
-  }, [requestEnvironmentAction, thread?.environmentId]);
+  }, [requestEnvironmentAction, threadEnvironmentId]);
   const handlePullRequestDraft = useCallback(async () => {
-    const environmentId = thread?.environmentId;
-    if (!environmentId) {
+    if (!threadEnvironmentId) {
       return;
     }
     const toastId = appToast.loading("Converting pull request to draft");
     try {
       const response = await requestEnvironmentAction.mutateAsync({
-        id: environmentId,
+        id: threadEnvironmentId,
         action: "pull_request_draft",
       });
       if (response.action !== "pull_request_draft") {
-        throw new Error("Expected pull request draft action response.");
+        appToast.error("Failed to update pull request", {
+          id: toastId,
+          description: "Expected pull request draft action response.",
+        });
+        return;
       }
       appToast.success(response.message, { id: toastId });
     } catch (error) {
@@ -2127,23 +2146,26 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         }),
       });
     }
-  }, [requestEnvironmentAction, thread?.environmentId]);
+  }, [requestEnvironmentAction, threadEnvironmentId]);
   const handlePullRequestMerge = useCallback(
     async (method: PullRequestMergeMethod) => {
-      const environmentId = thread?.environmentId;
-      if (!environmentId) {
+      if (!threadEnvironmentId) {
         return;
       }
       setPullRequestMergeMethod(method);
       const toastId = appToast.loading(getPullRequestMergeLoadingTitle(method));
       try {
         const response = await requestEnvironmentAction.mutateAsync({
-          id: environmentId,
+          id: threadEnvironmentId,
           action: "pull_request_merge",
           options: { method },
         });
         if (response.action !== "pull_request_merge") {
-          throw new Error("Expected pull request merge action response.");
+          appToast.error("Failed to merge pull request", {
+            id: toastId,
+            description: "Expected pull request merge action response.",
+          });
+          return;
         }
         appToast.success(response.message, { id: toastId });
       } catch (error) {
@@ -2159,7 +2181,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     [
       requestEnvironmentAction,
       setPullRequestMergeMethod,
-      thread?.environmentId,
+      threadEnvironmentId,
     ],
   );
   const workspaceBranch = workspaceStatus?.branch;
@@ -2753,22 +2775,19 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   }, [movedProjectId, paneId, setSplitLayout, threadId]);
   const handleOpenFilePreview = useCallback<OpenFilePreviewHandler>(
     (relativePath) => {
-      if (
-        thread?.environmentId === null ||
-        thread?.environmentId === undefined
-      ) {
+      if (threadEnvironmentId === null || threadEnvironmentId === undefined) {
         return;
       }
       handleOpenLiveFilePreview({
         target: {
           kind: "workspace",
-          environmentId: thread.environmentId,
+          environmentId: threadEnvironmentId,
           path: relativePath,
         },
         location: null,
       });
     },
-    [handleOpenLiveFilePreview, thread?.environmentId],
+    [handleOpenLiveFilePreview, threadEnvironmentId],
   );
 
   if (threadQueryState.status === "loading") {

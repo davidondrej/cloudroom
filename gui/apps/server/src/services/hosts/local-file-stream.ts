@@ -84,7 +84,7 @@ function assertValidLocalPath(filePath: string, label: string): void {
   }
 }
 
-function isColocatedPrimaryHost(
+export function isColocatedPrimaryHost(
   deps: Pick<LoggedWorkSessionDeps, "config" | "db" | "hub">,
   hostId: string,
 ): boolean {

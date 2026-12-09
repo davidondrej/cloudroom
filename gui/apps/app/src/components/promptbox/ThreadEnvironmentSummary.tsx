@@ -17,6 +17,9 @@ import {
   type MachineLabelHost,
 } from "@/components/machines/MachineLabel";
 import type { MachineProviderPresentation } from "@/components/plugin/MachineProviderIcon";
+import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
+import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { getProviderIconInfo } from "@/lib/provider-icon";
 
 const CHECKOUT_CHIP_BASE_CLASS_NAME =
   "flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground";
@@ -209,3 +212,32 @@ export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
     </div>
   );
 });
+
+/** A thread's harness as plain text, for threads with no composer to show it. */
+export function ThreadHarnessSummary({ providerId }: { providerId: string }) {
+  const provider =
+    useSystemProviders().data?.find((entry) => entry.id === providerId) ?? null;
+  const { icon: Mark, ariaLabel } = getProviderIconInfo(
+    "agent",
+    providerId,
+    provider,
+  );
+  return (
+    <OptionDisplay
+      label="Agent"
+      value={provider?.displayName ?? ariaLabel}
+      leading={
+        provider === null ? (
+          <Mark className="size-4 shrink-0" />
+        ) : (
+          <ProviderIconMark
+            provider={provider}
+            icon={Mark}
+            className="size-4 shrink-0"
+          />
+        )
+      }
+      className="h-6 shrink-0"
+    />
+  );
+}

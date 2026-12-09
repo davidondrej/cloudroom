@@ -54,6 +54,7 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
   const [parent, setParent] = useState<{ parent: string; label: string } | null>(null);
   const [autoContinue, setAutoContinue] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
   const requestId = useRef<string | null>(null);
   const accountId = account.data?.account?.id;
@@ -75,6 +76,7 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
       setAutoContinue(target !== null);
       setOpen(true);
       setCopied(false);
+      setLinkCopied(false);
       setSignedIn(false);
     };
     window.addEventListener(events, show);
@@ -146,6 +148,9 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
           <Button variant="outline" size="sm" onClick={() => void copyToClipboardWithToast(auth.data?.user_code ?? "", { successMessage: null, errorMessage: "Copy failed. Select the code and copy it manually." }).then(setCopied)}>{copied ? "Copied" : "Copy code"}</Button>
         </div>}
         <Button className="w-full tabular-nums" disabled={!auth.data?.verification_url} onClick={() => { if (auth.data?.verification_url) openUrlInExternalBrowser(auth.data.verification_url); }}>{installing !== null ? `Installing Codex ${installing}%` : "Open sign-in page"}</Button>
+        {!cursor && !auth.data?.user_code && auth.data?.verification_url && (
+          <Button variant="outline" className="w-full" onClick={() => void copyToClipboardWithToast(auth.data?.verification_url ?? "", { successMessage: null, errorMessage: "Copy failed." }).then(setLinkCopied)}>{linkCopied ? "Link copied" : "Copy sign-in link"}</Button>
+        )}
         <p className="text-sm text-muted-foreground">Waiting for sign-in. This panel updates automatically.</p>
         <Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button>
       </> : <>

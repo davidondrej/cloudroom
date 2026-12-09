@@ -527,7 +527,8 @@ export class CloudLifecycle {
       const remote = known ? coreModel(target.providerId, target.model, known) : null;
       const current = this.hooks.currentReasoning(thread.id, saved);
       const levels = known && remote ? reasoningLevels(target.providerId, remote.model, known) as ReasoningLevel[] | undefined : undefined;
-      const reasoning = target.reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current);
+      const requested = (target.reasoningLevel ?? current) as ReasoningLevel;
+      const reasoning = levels?.length ? reconcileReasoningLevel(requested, levels) : requested;
       if (known && remote && !(sandboxThread(saved.coreUrl) && (profile?.models === null || target.providerId === "acp-opencode"))) validateReasoning(target.providerId, remote.model, reasoning, known);
       this.rt.host.db.transaction((tx) => {
         if (binding(tx, thread.id)?.sessionId) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");

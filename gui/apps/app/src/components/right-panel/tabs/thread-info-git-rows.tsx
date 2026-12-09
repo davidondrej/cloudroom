@@ -230,9 +230,14 @@ export function EnvironmentRow({
 
   const identity = environmentDisplayHost.identity;
   const reusable = environment.status === "ready" && environment.path !== null;
+  const { keepReason } = environment.lifecycle;
 
   return (
-    <DetailRow label={labelNode} valueClassName="min-w-0">
+    <DetailRow
+      label={labelNode}
+      valueClassName="min-w-0"
+      align={keepReason === undefined ? "center" : "start"}
+    >
       <span className="flex min-w-0 items-center gap-1">
         <span className="min-w-0 truncate" title={workspaceInfo.label}>
           {workspaceInfo.label}
@@ -263,6 +268,11 @@ export function EnvironmentRow({
           </Tooltip>
         ) : null}
       </span>
+      {keepReason !== undefined ? (
+        <span className="block text-muted-foreground">
+          Kept on disk: {keepReason}. Checked again every hour.
+        </span>
+      ) : null}
     </DetailRow>
   );
 }

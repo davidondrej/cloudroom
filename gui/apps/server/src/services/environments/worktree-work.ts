@@ -73,6 +73,19 @@ const REBUILT = new Set([
   ".turbo",
   ".pnpm-store",
   "__pycache__",
+  ".svelte-kit",
+  ".nuxt",
+  ".parcel-cache",
+  ".dart_tool",
+  ".gradle",
+  ".elixir_ls",
+]);
+// Names other projects may use for real work, so they go only beside their
+// tool's project file: Mix and rebar3 build into `_build`, Mix fetches into
+// `deps` (#3991).
+const REBUILT_BESIDE = new Map([
+  ["_build", ["mix.exs", "rebar.config"]],
+  ["deps", ["mix.exs"]],
 ]);
 const CACHE_TAG = "CACHEDIR.TAG";
 // The most a worktree's own ignored files may hold and still be kept.
@@ -126,6 +139,9 @@ async function ownIgnoredFiles(folder: string): Promise<string[] | null> {
       (entry) =>
         entry !== NOTES &&
         !REBUILT.has(path.basename(entry)) &&
+        !REBUILT_BESIDE.get(path.basename(entry))?.some((file) =>
+          existsSync(path.join(folder, path.dirname(entry), file)),
+        ) &&
         !existsSync(path.join(folder, entry, CACHE_TAG)),
     );
   let bytes = 0;

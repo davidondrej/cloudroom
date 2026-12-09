@@ -229,18 +229,47 @@ function claudeVariables(value: string): Record<string, string> | null {
   return { CLAUDE_CODE_OAUTH_TOKEN: token, ...(typeof plan === "string" && plan ? { CLAUDE_CODE_SUBSCRIPTION_TYPE: plan } : {}) };
 }
 
-/** Why `codex login` failed: Codex's own last line, with a fix for `forced_login_method = "api"`, which blocks the ChatGPT sign-in Cloudroom needs. */
-export function codexLoginFailure(output: string): string {
-  if (!output.includes("ChatGPT login is disabled")) {
-    const last = output.replace(/\x1b\[[0-9;]*m/g, "").trim().split("\n").at(-1)?.trim().slice(0, 300);
-    return last ? `Codex sign-in failed: ${last}` : "Codex sign-in did not finish. Click Connect to try again.";
+type CodexLoginStopReason = "timed_out" | "cancelled";
+export type CodexLoginErrorCode = "timed_out" | "cancelled" | "login_failed";
+
+/** Why `codex login` failed: timeout, browser cancel, `forced_login_method = "api"`, or Codex's own last line. */
+export function codexLoginFailure(output: string, stopReason: CodexLoginStopReason | null = null): string {
+  if (stopReason === "timed_out") {
+    return "Codex sign-in timed out waiting for your browser. Click Connect to try again, or copy the link into another browser.";
   }
-  const config = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
-  return `Codex on this ${COMPUTER} only allows API-key login, but Cloudroom needs ChatGPT sign-in. Remove \`forced_login_method = "api"\` from ${config}, then click Connect again. If the file is locked, run \`chflags nouchg ${config}\` first.`;
+  const clean = output.replace(/\x1b\[[0-9;]*m/g, "");
+  if (clean.includes("ChatGPT login is disabled")) {
+    const config = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
+    return `Codex on this ${COMPUTER} only allows API-key login, but Cloudroom needs ChatGPT sign-in. Remove \`forced_login_method = "api"\` from ${config}, then click Connect again. If the file is locked, run \`chflags nouchg ${config}\` first.`;
+  }
+  if (clean.includes("Login cancelled")) {
+    return "Codex sign-in was cancelled in your browser. Click Connect to try again.";
+  }
+  const last = clean.trim().split("\n").at(-1)?.trim().slice(0, 300);
+  return last ? `Codex sign-in failed: ${last}` : "Codex sign-in did not finish. Click Connect to try again.";
 }
 
+const MAC_CODEX_LOGIN_TIMEOUT_MS = 10 * 60_000;
+const MAC_CODEX_INSTALL_STALE_MS = 20_000;
+const MAC_CODEX_FINISHED_TTL_MS = 2 * 60_000;
+
 /** `installingSince` is set while a missing Codex installs before sign-in, in ms since 1970. */
-type MacCodexLogin = { child: ChildProcess | null; url: string | null; error: string | null; done: boolean; installingSince: number | null };
+type MacCodexLogin = {
+  child: ChildProcess | null;
+  url: string | null;
+  error: string | null;
+  errorCode: CodexLoginErrorCode | null;
+  done: boolean;
+  installingSince: number | null;
+  startedAt: number;
+  lastSeenAt: number;
+  finishedAt: number | null;
+  stopReason: CodexLoginStopReason | null;
+  cloudCopied: boolean;
+  /** The upload of this login to Cloud while it runs, so other status checks wait for it. */
+  cloudCopy: Promise<void> | null;
+  reported: boolean;
+};
 let macCodexLoginRun: MacCodexLogin | null = null;
 // Most Windows PCs have no Node, so npm would fail there (#475).
 const codexInstallHint = () => process.platform === "win32" ? "Install it in PowerShell with `irm https://chatgpt.com/codex/install.ps1 | iex`" : "Install it with `npm i -g @openai/codex`";
@@ -281,52 +310,103 @@ function installFailure(events: InstallEvents): string {
  *  No Codex found means not installed: a bare `codex` could reach the one inside Codex.app through PATH (#96). A missing Codex is
  *  installed first, and the run reports the install while it lasts, never a silent wait (ADR 20261111-123959). */
 export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
-  if (macCodexLoginRun && !macCodexLoginRun.done) return macCodexLoginRun;
-  const run: MacCodexLogin = { child: null, url: null, error: null, done: false, installingSince: null };
+  if (macCodexLoginRun && !macCodexLoginRun.done) {
+    macCodexLoginRun.lastSeenAt = Date.now();
+    return macCodexLoginRun;
+  }
+  const now = Date.now();
+  const run: MacCodexLogin = {
+    child: null, url: null, error: null, errorCode: null, done: false, installingSince: null,
+    startedAt: now, lastSeenAt: now, finishedAt: null, stopReason: null, cloudCopied: false, cloudCopy: null, reported: false,
+  };
   macCodexLoginRun = run;
   const codex = findCliExecutable("codex");
   if (codex) {
     runCodexLogin(run, codex);
     return run;
   }
-  run.installingSince = Date.now();
+  run.installingSince = now;
   installMacCodex(deps).then(() => {
     run.installingSince = null;
     // Cancelled while installing: the install stays, the sign-in doesn't start.
-    if (macCodexLoginRun !== run) return;
+    if (macCodexLoginRun !== run || run.stopReason !== null) return;
+    // No screen is still watching after a slow install: skip opening a stray browser tab.
+    if (Date.now() - run.lastSeenAt > MAC_CODEX_INSTALL_STALE_MS) {
+      Object.assign(run, { stopReason: "cancelled" as const, done: true, finishedAt: Date.now() });
+      return;
+    }
     const installed = findCliExecutable("codex");
     if (installed) runCodexLogin(run, installed);
-    else Object.assign(run, { done: true, error: codexMissing() });
+    else Object.assign(run, { done: true, finishedAt: Date.now(), errorCode: "login_failed" as const, error: codexMissing() });
   }, (error: unknown) => {
+    if (macCodexLoginRun !== run || run.stopReason !== null) return;
     const reason = (error instanceof Error ? error.message : String(error)).trim().replace(/[^.!?]$/, "$&.");
-    Object.assign(run, { installingSince: null, done: true, error: `Codex could not be installed on this ${COMPUTER}: ${reason} Try again.` });
+    Object.assign(run, { installingSince: null, done: true, finishedAt: Date.now(), errorCode: "login_failed" as const, error: `Codex could not be installed on this ${COMPUTER}: ${reason} Try again.` });
   });
   return run;
 }
 
 function runCodexLogin(run: MacCodexLogin, codex: string): void {
-  const child = spawnPortableProcess({ command: codex, args: ["login"], stdio: ["ignore", "pipe", "pipe"], timeout: 10 * 60_000, windowsHide: true });
+  // Own the timeout so Windows `taskkill` (exit code 1) records a timeout instead of dumping Codex's last stdout line.
+  const child = spawnPortableProcess({ command: codex, args: ["login"], stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   run.child = child;
+  const timer = setTimeout(() => {
+    if (run.done || run.stopReason !== null) return;
+    run.stopReason = "timed_out";
+    void killPortableProcess(child, "SIGTERM");
+  }, MAC_CODEX_LOGIN_TIMEOUT_MS);
+  timer.unref?.();
   let output = "";
-  const read = (chunk: Buffer) => { output += chunk.toString(); run.url ??= output.match(/https:\/\/auth\.openai\.com\/\S+/)?.[0] ?? null; };
+  const read = (chunk: Buffer) => {
+    if (run.done || run.stopReason !== null) return;
+    output += chunk.toString();
+    const match = output.replace(/\x1b\[[0-9;]*m/g, "").match(/https:\/\/auth\.openai\.com\/\S+(?=\s)/);
+    if (match) run.url = match[0];
+  };
   child.stdout?.on("data", read);
   child.stderr?.on("data", read);
   child.on("error", (error: NodeJS.ErrnoException) => {
+    clearTimeout(timer);
+    if (run.stopReason === "cancelled") { run.done = true; run.finishedAt = Date.now(); return; }
     run.done = true;
+    run.finishedAt = Date.now();
+    run.errorCode = "login_failed";
     run.error = error.code === "ENOENT" ? codexMissing() : `Codex sign-in could not start: ${error.message}`;
   });
-  // A cancel or the 10-minute timeout kills Codex (code null); only a real exit has an error worth showing.
-  child.on("exit", code => { run.done = true; if (code !== 0) run.error ??= codexLoginFailure(code === null ? "" : output); });
+  child.on("exit", code => {
+    clearTimeout(timer);
+    run.done = true;
+    run.finishedAt = Date.now();
+    if (run.stopReason === "cancelled") return;
+    if (run.stopReason === "timed_out" || code !== 0) {
+      const timedOut = run.stopReason === "timed_out";
+      run.errorCode ??= timedOut ? "timed_out" : output.includes("Login cancelled") ? "cancelled" : "login_failed";
+      run.error ??= codexLoginFailure(code === null && !timedOut ? "" : output, run.stopReason);
+    }
+  });
 }
-/** The current `codex login` run; a finished run is returned once, then forgotten. */
+/** The current `codex login` run; finished runs stay readable briefly so concurrent pollers don't miss the result. */
 export function macCodexLogin(): MacCodexLogin | null {
   const run = macCodexLoginRun;
-  if (run?.done) macCodexLoginRun = null;
+  if (!run) return null;
+  if (!run.done) {
+    run.lastSeenAt = Date.now();
+    return run;
+  }
+  if (run.stopReason === "cancelled" || (run.finishedAt !== null && Date.now() - run.finishedAt > MAC_CODEX_FINISHED_TTL_MS)) {
+    macCodexLoginRun = null;
+    return null;
+  }
   return run;
 }
 export function cancelMacCodexLogin(): void {
-  if (macCodexLoginRun?.child) killPortableProcess(macCodexLoginRun.child, "SIGTERM");
+  const run = macCodexLoginRun;
+  if (!run) return;
+  run.stopReason = "cancelled";
+  run.done = true;
+  run.finishedAt = Date.now();
   macCodexLoginRun = null;
+  if (run.child) void killPortableProcess(run.child, "SIGTERM");
 }
 
 /** When the saved Codex access token stops working, in milliseconds, or null when the login has none. */

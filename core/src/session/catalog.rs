@@ -263,11 +263,11 @@ impl Manager {
     }
 
     pub(super) async fn model_catalog(&self, kind: runtime::Kind) -> Result<Vec<runtime::Model>> {
-        self.catalog(kind, CachePolicy::Standard).await
+        self.catalog(kind, CachePolicy::Standard, false).await
     }
 
     pub(super) async fn saved_catalog(&self, kind: runtime::Kind) -> Result<Vec<runtime::Model>> {
-        self.catalog(kind, CachePolicy::SavedOk).await
+        self.catalog(kind, CachePolicy::SavedOk, false).await
     }
 
     /// Whether `model` accepts `reasoning`. The saved list answers first, so a start never waits for a refresh
@@ -284,8 +284,12 @@ impl Manager {
         if check(&self.saved_catalog(kind).await?) == Some(true) {
             return Ok(true);
         }
-        check(&self.catalog(kind, CachePolicy::RefreshIfStale).await?)
-            .ok_or(Error::Conflict("invalid model"))
+        check(
+            &self
+                .catalog(kind, CachePolicy::RefreshIfStale, false)
+                .await?,
+        )
+        .ok_or(Error::Conflict("invalid model"))
     }
 
     /// Why the catalog refuses `reasoning` for `model`, naming the levels it takes (ADR 0123).
@@ -357,21 +361,34 @@ impl Manager {
         &self,
         kind: runtime::Kind,
         policy: CachePolicy,
+        acquire_permit: bool,
     ) -> Result<Vec<runtime::Model>> {
         let Some(slot) = self.catalog_slot(kind) else {
             return Err(Error::Conflict("model catalog unavailable"));
         };
-        let mut cached = slot.entry.lock().await;
-        let generation = slot.generation.load(Ordering::Acquire);
-        let fingerprint = catalog_fingerprint(&self.config, kind);
-        if let Some(entry) = &*cached {
-            if let Some(hit) = entry.cached(Instant::now(), generation, fingerprint, policy) {
-                return hit;
+        // A cache hit needs no startup permit. A miss waits for one without the cache lock, so saved-list readers never
+        // queue behind busy startups, then checks the cache again: another caller may have filled it meanwhile.
+        let mut startup = None;
+        let (mut cached, generation, fingerprint) = loop {
+            let cached = slot.entry.lock().await;
+            let generation = slot.generation.load(Ordering::Acquire);
+            let fingerprint = catalog_fingerprint(&self.config, kind);
+            if let Some(entry) = &*cached {
+                if let Some(hit) = entry.cached(Instant::now(), generation, fingerprint, policy) {
+                    return hit;
+                }
+                if kind == runtime::Kind::Claude && entry.fingerprint != fingerprint {
+                    self.claude_probes.lock().unwrap().clear();
+                }
             }
-            if kind == runtime::Kind::Claude && entry.fingerprint != fingerprint {
-                self.claude_probes.lock().unwrap().clear();
+            if !acquire_permit || startup.is_some() {
+                break (cached, generation, fingerprint);
             }
-        }
+            drop(cached);
+            let permit = self.startups.acquire().await;
+            startup = Some(permit.map_err(|_| Error::Conflict("model catalog unavailable"))?);
+        };
+        let _startup = startup;
         let probe_started = Instant::now();
         struct ProbeGuard<'a> {
             observability: &'a Observability,
@@ -537,7 +554,15 @@ impl Manager {
         };
         let mut catalogs = std::collections::BTreeMap::new();
         if include_models && !matches!(only_harness, Some(None)) && !self.storage.blocks() {
-            let mut probes = tokio::task::JoinSet::new();
+            // Detach in-flight probes on timeout OR client disconnect (HTTP 499) so slow probes
+            // (e.g. Hermes) finish warming the cache and clean up instead of thrashing on retries.
+            struct DetachOnDrop<T: 'static>(tokio::task::JoinSet<T>);
+            impl<T: 'static> Drop for DetachOnDrop<T> {
+                fn drop(&mut self) {
+                    self.0.detach_all();
+                }
+            }
+            let mut probes = DetachOnDrop(tokio::task::JoinSet::new());
             for &kind in self.config.harnesses.keys() {
                 if wants_models(kind)
                     && matches!(
@@ -551,42 +576,31 @@ impl Manager {
                     )
                 {
                     let manager = Arc::clone(self);
-                    probes.spawn(async move {
+                    probes.0.spawn(async move {
                         // A saved Antigravity list needs no permit: its CLI check has its own 4s limit, so
                         // capabilities never waits on the permit for it (#3350).
-                        if kind == runtime::Kind::Antigravity
+                        let needs_permit = !(kind == runtime::Kind::Antigravity
                             && runtime::antigravity::saved_models(&manager.config)
-                                .is_ok_and(|saved| !saved.is_empty())
+                                .is_ok_and(|saved| !saved.is_empty()));
+                        let models = match manager
+                            .catalog(kind, CachePolicy::Capabilities, needs_permit)
+                            .await
                         {
-                            let models = manager.catalog(kind, CachePolicy::Capabilities).await;
-                            return (kind, models.map_or(Value::Null, |models| json!(models)));
-                        }
-                        let models = match manager.startups.acquire().await {
-                            Ok(_startup) => {
-                                match manager.catalog(kind, CachePolicy::Capabilities).await {
-                                    Ok(models) => json!(models),
-                                    Err(_) => Value::Null,
-                                }
-                            }
+                            Ok(models) => json!(models),
                             Err(_) => Value::Null,
                         };
                         (kind, models)
                     });
                 }
             }
-            if tokio::time::timeout(CAPABILITIES_PROBE_TIMEOUT, async {
-                while let Some(result) = probes.join_next().await {
+            let _ = tokio::time::timeout(CAPABILITIES_PROBE_TIMEOUT, async {
+                while let Some(result) = probes.0.join_next().await {
                     if let Ok((kind, models)) = result {
                         catalogs.insert(kind, models);
                     }
                 }
             })
-            .await
-            .is_err()
-            {
-                // Let slow probes finish in the background to warm the cache and clean up cleanly.
-                probes.detach_all();
-            }
+            .await;
         }
         let mut harnesses = Vec::new();
         for (kind, profile) in &self.config.harnesses {
@@ -739,7 +753,9 @@ impl Manager {
         if let Some(level) = runtime::fit_reasoning(kind, &models, model, &current) {
             return Ok(level);
         }
-        let models = self.catalog(kind, CachePolicy::RefreshIfStale).await?;
+        let models = self
+            .catalog(kind, CachePolicy::RefreshIfStale, false)
+            .await?;
         runtime::fit_reasoning(kind, &models, model, &current)
             .ok_or(Error::Conflict("invalid model"))
     }

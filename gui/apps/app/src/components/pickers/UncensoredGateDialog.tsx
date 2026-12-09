@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useInRouterContext, useNavigate } from "react-router";
 import type { CloudroomUncensoredStatus } from "@cloudroom/sdk";
 import { getSettingsRoutePath } from "@/lib/route-paths";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -42,6 +42,33 @@ export async function checkUncensoredGate(
   }
 }
 
+export function useUncensoredSubmitGate(selectedProviderId: string) {
+  const [gate, setGate] = useState<UncensoredGateState | null>(null);
+  const [lastProviderId, setLastProviderId] = useState(selectedProviderId);
+  if (selectedProviderId !== lastProviderId) {
+    setLastProviderId(selectedProviderId);
+    if (gate !== null) setGate(null);
+  }
+  const genRef = useRef(0);
+  useEffect(() => {
+    genRef.current += 1;
+    return () => {
+      genRef.current += 1;
+    };
+  }, [selectedProviderId]);
+  const checkBeforeSubmit = useCallback(async (): Promise<boolean> => {
+    if (selectedProviderId !== "uncensored") return true;
+    const gen = genRef.current;
+    const result = await checkUncensoredGate();
+    if (genRef.current !== gen) return false;
+    // The check needs the Mac; if it fails (say, Mac off), let the server enforce the gate.
+    if (result === "ready" || result.kind === "error") return true;
+    setGate(result);
+    return false;
+  }, [selectedProviderId]);
+  return { gate, setGate, checkBeforeSubmit };
+}
+
 export function UncensoredGateDialog({
   gate,
   inRouter,
@@ -55,6 +82,8 @@ export function UncensoredGateDialog({
   onGateChange: (next: UncensoredGateState) => void;
   onConfirmed: () => void;
 }) {
+  const routerPresent = useInRouterContext();
+  const canNavigate = inRouter ?? routerPresent;
   const [over18, setOver18] = useState(false);
   const [lawful, setLawful] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -251,7 +280,7 @@ export function UncensoredGateDialog({
               <Button type="button" variant="ghost" onClick={handleDismiss}>
                 Cancel
               </Button>
-              {inRouter ? <OpenAccountSettingsButton onClose={onClose} /> : null}
+              {canNavigate ? <OpenAccountSettingsButton onClose={onClose} /> : null}
             </DialogFooter>
           </>
         ) : gate?.kind === "error" ? (

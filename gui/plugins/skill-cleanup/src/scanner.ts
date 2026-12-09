@@ -1,0 +1,285 @@
+import { createHash } from "node:crypto";
+import { cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import type { CleanupConfig, HistoryEntry, Proposal, ScanSummary, SymlinkRecord } from "./types.js";
+
+const DAY_MS = 86_400_000;
+const BLOAT_MIN_LINES = 200;
+const BLOAT_MIN_BYTES = 8_192;
+
+interface GlobalRootSpec {
+  rel: string;
+  label: string;
+  thirdParty: boolean;
+  nestedCategories?: boolean;
+}
+
+const GLOBAL_ROOTS: readonly GlobalRootSpec[] = [
+  { rel: ".agents/skills", label: "~/.agents/skills", thirdParty: false },
+  { rel: ".cloudroom/skills", label: "~/.cloudroom/skills", thirdParty: false },
+  { rel: ".claude/skills", label: "~/.claude/skills", thirdParty: true },
+  { rel: ".codex/skills", label: "~/.codex/skills", thirdParty: true },
+  { rel: ".cursor/skills", label: "~/.cursor/skills", thirdParty: true },
+  { rel: ".pi/agent/skills", label: "~/.pi/agent/skills", thirdParty: true },
+  { rel: ".hermes/skills", label: "~/.hermes/skills", thirdParty: true, nestedCategories: true },
+  { rel: ".bb/skills", label: "~/.bb/skills", thirdParty: true },
+];
+
+export interface BloatedCandidate {
+  skillName: string;
+  sourceRoot: string;
+  skillMdPath: string;
+  content: string;
+  lines: number;
+  bytes: number;
+  runs: number;
+}
+
+export interface ScanResult {
+  summary: ScanSummary;
+  archiveProposals: Proposal[];
+  bloatedCandidates: BloatedCandidate[];
+}
+
+interface DiscoveredSkill {
+  name: string;
+  dirPath: string;
+  realDir: string;
+  skillMdPath: string;
+  sourceRoot: string;
+  mtimeMs: number;
+  bytes: number;
+}
+
+const safeId = (prefix: string, key: string): string =>
+  `${prefix}_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
+
+const exists = (p: string): Promise<boolean> => stat(p).then(() => true, () => false);
+
+const isInsideRoot = (candidate: string, root: string): boolean => {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel.length > 0 && !rel.startsWith("..") && !rel.includes(`..${sep}`);
+};
+
+async function assertGlobalPath(candidate: string, homeDir: string, action: string): Promise<void> {
+  const realCandidate = await realpath(candidate).catch(() => resolve(candidate));
+  for (const r of GLOBAL_ROOTS) {
+    const rawRoot = resolve(homeDir, r.rel);
+    const realRoot = await realpath(rawRoot).catch(() => rawRoot);
+    if (isInsideRoot(candidate, rawRoot) || isInsideRoot(realCandidate, realRoot)) return;
+  }
+  throw new Error(`Refused to ${action} path outside global skill roots: ${candidate}`);
+}
+
+async function moveDir(from: string, to: string): Promise<void> {
+  await mkdir(dirname(to), { recursive: true });
+  try {
+    await rename(from, to);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EXDEV") throw err;
+    await cp(from, to, { recursive: true, verbatimSymlinks: true });
+    await rm(from, { recursive: true, force: true });
+  }
+}
+
+async function countNestedSkillFiles(dir: string, depth = 0): Promise<number> {
+  if (depth > 3) return 0;
+  let count = 0;
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (entry.name.startsWith(".")) continue;
+    const full = join(dir, entry.name);
+    if (entry.isFile() && entry.name === "SKILL.md") count += 1;
+    else if (entry.isDirectory()) count += await countNestedSkillFiles(full, depth + 1);
+  }
+  return count;
+}
+
+export async function scanGlobalSkills(args: {
+  homeDir: string;
+  config: CleanupConfig;
+  usageByName: ReadonlyMap<string, number>;
+  now: number;
+}): Promise<ScanResult> {
+  const { homeDir, config, usageByName, now } = args;
+  const canonicalRoots = new Map<string, { spec: GlobalRootSpec; dir: string }>();
+  const symlinkIndex = new Map<string, SymlinkRecord[]>();
+  const duplicates: Proposal[] = [];
+  const byRealDir = new Map<string, DiscoveredSkill>();
+
+  for (const spec of GLOBAL_ROOTS) {
+    if (spec.thirdParty && !config.includeThirdParty) continue;
+    const real = await realpath(resolve(homeDir, spec.rel)).catch(() => null);
+    if (real && (await stat(real).catch(() => null))?.isDirectory() && !canonicalRoots.has(real)) {
+      canonicalRoots.set(real, { spec, dir: real });
+    }
+  }
+
+  async function inspectEntry(parentDir: string, name: string, spec: GlobalRootSpec, allowNest: boolean): Promise<void> {
+    if (name.startsWith(".")) return;
+    const full = join(parentDir, name);
+    const lst = await lstat(full).catch(() => null);
+    if (!lst) return;
+
+    if (lst.isSymbolicLink()) {
+      const [target, resolved] = await Promise.all([readlink(full).catch(() => null), realpath(full).catch(() => null)]);
+      if (target && resolved) symlinkIndex.set(resolved, [...(symlinkIndex.get(resolved) ?? []), { linkPath: full, target }]);
+      return;
+    }
+    if (!lst.isDirectory()) return;
+
+    if (name === "synced") {
+      const nested = await countNestedSkillFiles(full);
+      if (nested > 0) {
+        duplicates.push({
+          id: safeId("dup", full),
+          kind: "archive-duplicate",
+          skillName: "synced/",
+          sourceRoot: spec.label,
+          path: full,
+          symlinks: [],
+          reason: `${nested} nested duplicate SKILL.md copies in synced/`,
+          createdAt: now,
+        });
+      }
+      return;
+    }
+
+    const skillMd = join(full, "SKILL.md");
+    const mdStat = await stat(skillMd).catch(() => null);
+    if (mdStat?.isFile()) {
+      const realDir = await realpath(full).catch(() => full);
+      if (!byRealDir.has(realDir)) {
+        byRealDir.set(realDir, { name, dirPath: full, realDir, skillMdPath: skillMd, sourceRoot: spec.label, mtimeMs: mdStat.mtimeMs, bytes: mdStat.size });
+      }
+      return;
+    }
+    if (allowNest) {
+      for (const child of await readdir(full).catch(() => [])) await inspectEntry(full, child, spec, false);
+    }
+  }
+
+  for (const { spec, dir } of canonicalRoots.values()) {
+    for (const name of await readdir(dir).catch(() => [])) await inspectEntry(dir, name, spec, Boolean(spec.nestedCategories));
+  }
+
+  const unusedCutoffMs = config.unusedDays * DAY_MS;
+  const unusedProposals: Proposal[] = [];
+  const bloatedCandidates: BloatedCandidate[] = [];
+  let usedCount = 0;
+
+  for (const skill of byRealDir.values()) {
+    const runs = usageByName.get(skill.name) ?? 0;
+    if (runs > 0) {
+      usedCount += 1;
+      if (!config.rewriteBloated) continue;
+      const content = await readFile(skill.skillMdPath, "utf8").catch(() => null);
+      if (!content) continue;
+      const lines = content.split(/\r?\n/).length;
+      if (lines > BLOAT_MIN_LINES || skill.bytes > BLOAT_MIN_BYTES) {
+        bloatedCandidates.push({ skillName: skill.name, sourceRoot: skill.sourceRoot, skillMdPath: skill.skillMdPath, content, lines, bytes: skill.bytes, runs });
+      }
+      continue;
+    }
+
+    const ageMs = now - skill.mtimeMs;
+    if (ageMs < unusedCutoffMs) continue; // Protect newly installed or edited skills.
+    unusedProposals.push({
+      id: safeId("unused", skill.dirPath),
+      kind: "archive-unused",
+      skillName: skill.name,
+      sourceRoot: skill.sourceRoot,
+      path: skill.dirPath,
+      symlinks: symlinkIndex.get(skill.realDir) ?? [],
+      reason: `0 runs in ${config.unusedDays}d (untouched ${Math.floor(ageMs / DAY_MS)}d)`,
+      createdAt: now,
+    });
+  }
+
+  unusedProposals.sort((a, b) => a.sourceRoot.localeCompare(b.sourceRoot) || a.skillName.localeCompare(b.skillName));
+  bloatedCandidates.sort((a, b) => b.lines - a.lines || b.bytes - a.bytes);
+
+  return {
+    summary: { scanned: byRealDir.size, used: usedCount, unused: unusedProposals.length, duplicates: duplicates.length, bloated: bloatedCandidates.length },
+    archiveProposals: [...duplicates, ...unusedProposals],
+    bloatedCandidates,
+  };
+}
+
+export async function archiveProposal(args: { proposal: Proposal; homeDir: string; archiveRoot: string; now: number }): Promise<HistoryEntry> {
+  const { proposal, homeDir, archiveRoot, now } = args;
+  await assertGlobalPath(proposal.path, homeDir, "archive");
+  if (!(await exists(proposal.path))) throw new Error(`Skill folder no longer exists: ${proposal.path}`);
+
+  const slug = proposal.skillName.replace(/[^a-zA-Z0-9._-]+/g, "_") || "skill";
+  const destDir = join(archiveRoot, `${now}-${slug}-${proposal.id.slice(-6)}`);
+  const savedSkillDir = join(destDir, "skill");
+  await moveDir(proposal.path, savedSkillDir);
+
+  const symlinks: SymlinkRecord[] = [];
+  for (const link of proposal.symlinks) {
+    if ((await lstat(link.linkPath).catch(() => null))?.isSymbolicLink()) {
+      await unlink(link.linkPath).catch(() => {});
+      symlinks.push(link);
+    }
+  }
+
+  const entry: HistoryEntry = {
+    id: safeId("hist", `${now}:${proposal.path}`),
+    kind: "archived",
+    skillName: proposal.skillName,
+    originalPath: proposal.path,
+    archivePath: savedSkillDir,
+    symlinks,
+    reason: proposal.reason,
+    appliedAt: now,
+    restoredAt: null,
+  };
+  await writeFile(join(destDir, "manifest.json"), JSON.stringify(entry, null, 2), "utf8");
+  return entry;
+}
+
+export async function applyRewriteProposal(args: { proposal: Proposal; homeDir: string; now: number }): Promise<HistoryEntry> {
+  const { proposal, homeDir, now } = args;
+  if (proposal.originalContent === undefined || proposal.rewrittenContent === undefined) {
+    throw new Error("Rewrite proposal is missing file content.");
+  }
+  await assertGlobalPath(proposal.path, homeDir, "edit");
+  if ((await readFile(proposal.path, "utf8")) !== proposal.originalContent) {
+    throw new Error(`${proposal.skillName} changed on disk since the scan; run a fresh scan first.`);
+  }
+  await writeFile(proposal.path, proposal.rewrittenContent, "utf8");
+  return {
+    id: safeId("hist", `${now}:${proposal.path}`),
+    kind: "rewritten",
+    skillName: proposal.skillName,
+    originalPath: proposal.path,
+    symlinks: [],
+    originalContent: proposal.originalContent,
+    reason: proposal.reason,
+    appliedAt: now,
+    restoredAt: null,
+  };
+}
+
+export async function restoreHistoryEntry(args: { entry: HistoryEntry; homeDir: string }): Promise<void> {
+  const { entry, homeDir } = args;
+  await assertGlobalPath(entry.originalPath, homeDir, "restore");
+
+  if (entry.kind === "rewritten") {
+    if (entry.originalContent === undefined) throw new Error("Missing original content to restore.");
+    await mkdir(dirname(entry.originalPath), { recursive: true });
+    await writeFile(entry.originalPath, entry.originalContent, "utf8");
+    return;
+  }
+
+  if (!entry.archivePath || !(await exists(entry.archivePath))) throw new Error("Archived backup folder is missing.");
+  if (await exists(entry.originalPath)) throw new Error(`Cannot restore: ${entry.originalPath} already exists.`);
+  await moveDir(entry.archivePath, entry.originalPath);
+  for (const link of entry.symlinks) {
+    if (!(await lstat(link.linkPath).catch(() => null))) {
+      await mkdir(dirname(link.linkPath), { recursive: true });
+      await symlink(link.target, link.linkPath).catch(() => {});
+    }
+  }
+  await rm(dirname(entry.archivePath), { recursive: true, force: true }).catch(() => {});
+}

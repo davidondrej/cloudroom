@@ -114,3 +114,10 @@ export function buildFilePreviewLeaseContentUrl(
 ): string {
   return `${baseUrl.replace(/\/+$/u, "")}/${encodePathSegments(path)}`;
 }
+
+/** A logo file found in the project's folder on this machine, or 404. */
+export function buildProjectLogoUrl(projectId: string): string {
+  return toRelativeUrl(
+    apiClient.projects[":id"].logo.$url({ param: { id: projectId } }),
+  );
+}

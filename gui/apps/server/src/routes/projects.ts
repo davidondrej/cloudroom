@@ -1,7 +1,9 @@
 import path from "node:path";
+import { toRecord } from "@cloudroom/core-ui";
 import {
   DIRECTOR_PLUGIN_ID,
   isMentionableHiddenThread,
+  PROMPT_FILE_ATTACHMENT_LIMIT_BYTES,
 } from "@cloudroom/domain";
 import {
   countProjectSources,
@@ -135,9 +137,12 @@ import {
   resolveProjectCommandWorkspace,
   resolveProjectWorkspaceTarget,
 } from "../services/projects/project-workspace.js";
+import { findProjectLogo } from "../services/projects/project-logo.js";
 
 type ProjectResponseProjectFields = Omit<ProjectResponse, "sources">;
 const ATTACHMENT_CONTENT_CACHE_CONTROL = "private, immutable, max-age=31536000";
+/** Room for the multipart boundary and part headers around an upload's file. */
+const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
 
 /** The old folder is gone and the new one exists: a rename, not another checkout. */
 async function hostFolderMoved(
@@ -743,6 +748,24 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     );
   });
 
+  get(routes.logo, async (context) => {
+    const projectId = context.req.param("id");
+    requirePublicProject(deps.db, projectId);
+    const logo = await findProjectLogo(deps, projectId);
+    if (logo === null) {
+      throw new ApiError(404, "not_found", "Project has no logo", false);
+    }
+    return serveDaemonFileContent(
+      deps,
+      { ...logo, ifNoneMatch: context.req.header("if-none-match") },
+      (result) =>
+        createDaemonFileContentResponse(result, {
+          ifNoneMatch: context.req.header("if-none-match"),
+        }),
+      { directLocal: { headers: { "cache-control": "private, max-age=300" } } },
+    );
+  });
+
   get(routes.paths, async (context, query) => {
     const projectId = context.req.param("id");
     requirePublicProject(deps.db, projectId);
@@ -1059,7 +1082,29 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.uploadAttachment, async (context) => {
     requirePublicProject(deps.db, context.req.param("id"));
-    const formData = await context.req.formData();
+    // Refused before reading: reading first held a whole video in memory, only to refuse it (#4015).
+    const length = Number(context.req.header("content-length") ?? 0);
+    if (
+      length >
+      PROMPT_FILE_ATTACHMENT_LIMIT_BYTES + MULTIPART_OVERHEAD_BYTES
+    ) {
+      throw new ApiError(
+        413,
+        "invalid_request",
+        `Attachment exceeds ${PROMPT_FILE_ATTACHMENT_LIMIT_BYTES / (1024 * 1024)}MB limit`,
+      );
+    }
+    const formData = await context.req.formData().catch((error: unknown) => {
+      // The sender dropped the connection mid-upload: not a server fault.
+      if (toRecord(error)?.code === "ECONNRESET") {
+        throw new ApiError(
+          400,
+          "invalid_request",
+          "Attachment upload was interrupted",
+        );
+      }
+      throw error;
+    });
     const fields = [...formData.keys()];
     if (fields.length === 0) {
       throw new ApiError(400, "invalid_request", "Attachment file is required");

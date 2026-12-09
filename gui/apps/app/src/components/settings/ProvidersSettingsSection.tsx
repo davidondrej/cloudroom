@@ -7,6 +7,7 @@ import { useAntigravityCloud } from "@/lib/antigravity-cloud";
 import {
   ClaudeConnectionButton,
   useClaudeConnection,
+  useTicking,
 } from "@/components/ClaudeConnection";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
@@ -442,16 +443,59 @@ function AutoUpdateSwitch({
 }
 
 function useCliJob(hostId: string | null, providerId: string) {
-  const { failuresByJobKey, queuedJobKeys, runningJobKey, startInstall } =
-    useProviderCliInstallRunner();
+  const {
+    busyJobKeys,
+    failuresByJobKey,
+    queuedJobKeys,
+    runningJob,
+    runningJobKey,
+    startInstall,
+  } = useProviderCliInstallRunner();
   const jobKey = hostId === null ? null : providerCliJobKey(hostId, providerId);
   return {
-    busy:
-      jobKey !== null &&
-      (runningJobKey === jobKey || queuedJobKeys.has(jobKey)),
+    // Also while the status refetches after a successful install.
+    busy: jobKey !== null && busyJobKeys.has(jobKey),
+    queued: jobKey !== null && queuedJobKeys.has(jobKey),
+    runningJob: jobKey !== null && runningJobKey === jobKey ? runningJob : null,
     failure: jobKey === null ? null : (failuresByJobKey.get(jobKey) ?? null),
     startInstall,
   };
+}
+
+const JOB_VERB = { install: "Installing", update: "Updating" } as const;
+
+function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** A slow download behind a bare spinner looks frozen: say what runs and for how long. */
+function CliJobNote({
+  hostId,
+  provider,
+}: {
+  hostId: string | null;
+  provider: ProviderInfo;
+}) {
+  const { queued, runningJob } = useCliJob(hostId, provider.id);
+  const now = useTicking(runningJob?.startedAt);
+  if (runningJob === null && !queued) return null;
+  const name = provider.displayName;
+  const verb = runningJob && JOB_VERB[runningJob.action];
+  return (
+    <span
+      title={
+        verb
+          ? `${verb} ${name}. On a slow connection this can take several minutes. Keep Cloudroom open until it finishes.`
+          : `${name} starts when the install before it finishes.`
+      }
+      className="shrink-0 text-xs tabular-nums text-muted-foreground"
+    >
+      {runningJob
+        ? `${verb}… ${formatElapsed(now - runningJob.startedAt)}`
+        : "Queued"}
+    </span>
+  );
 }
 
 function shortVersion(version: string): string {
@@ -882,6 +926,7 @@ function ProviderRow({
           latest={status?.latestVersion ?? null}
         />
         <FailedNote hostId={hostId} provider={provider} status={status} />
+        <CliJobNote hostId={hostId} provider={provider} />
         {!provider.available ? <SettingsBadge>Unavailable</SettingsBadge> : null}
         {isDefault ? <SettingsBadge>Default</SettingsBadge> : null}
       </span>
@@ -1017,8 +1062,11 @@ function NotInstalledRow({
       <span className="opacity-50">
         <ProviderRowIcon provider={provider} />
       </span>
-      <span className="min-w-0 flex-1 truncate font-medium text-muted-foreground">
-        {provider.displayName}
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="min-w-0 truncate font-medium text-muted-foreground">
+          {provider.displayName}
+        </span>
+        <CliJobNote hostId={hostId} provider={provider} />
       </span>
       <Cells
         showCloud={showCloud}
@@ -1406,6 +1454,7 @@ export function ProvidersSettingsSection({
                 {removed.map((provider) => (
                   <RemovedRow
                     key={provider.id}
+                    hostId={hostId}
                     onDone={refreshStates}
                     provider={provider}
                   />
@@ -1426,9 +1475,11 @@ export function ProvidersSettingsSection({
 }
 
 function RemovedRow({
+  hostId,
   onDone,
   provider,
 }: {
+  hostId: string | null;
   onDone: () => void;
   provider: ProviderInfo;
 }) {
@@ -1439,8 +1490,12 @@ function RemovedRow({
       <span className="opacity-50">
         <ProviderRowIcon provider={provider} />
       </span>
-      <span className="min-w-0 flex-1 truncate font-medium text-muted-foreground">
-        {provider.displayName}
+      {/* Removing hides a harness but never stops its install: keep showing it. */}
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="min-w-0 truncate font-medium text-muted-foreground">
+          {provider.displayName}
+        </span>
+        <CliJobNote hostId={hostId} provider={provider} />
       </span>
       <span className="text-xs text-muted-foreground max-sm:hidden">
         Hidden from new threads

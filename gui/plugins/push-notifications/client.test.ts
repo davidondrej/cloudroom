@@ -7,6 +7,7 @@ class TestNotification {
   static instances: TestNotification[] = [];
   onclick: (() => void) | null = null;
   onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
   close = vi.fn();
   constructor(
     readonly title: string,
@@ -73,11 +74,55 @@ describe("client system notifications", () => {
     expect(window.focus).toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith("thread-1");
     await first.deliver({ ...message, id: "event-2" }, true);
+    window.dispatchEvent(new PageTransitionEvent("pagehide"));
+    expect(TestNotification.instances[1]?.close).not.toHaveBeenCalled();
     first.dispose();
     expect(TestNotification.instances[1]?.close).toHaveBeenCalled();
     await first.deliver({ ...message, id: "event-3" }, true);
     expect(TestNotification.instances).toHaveLength(2);
     second.dispose();
+  });
+
+  it.each([
+    { platform: "linux", tag: undefined, replaced: 1 },
+    { platform: "windows", tag: "room-thread-1", replaced: 0 },
+  ])(
+    "replaces a thread's desktop notification itself only off Windows ($platform, #4036)",
+    async ({ platform, tag, replaced }) => {
+      vi.stubGlobal("roomDesktop", { platform });
+      const delivery = createClientDelivery(vi.fn());
+      const desktop = { ...message, channels: ["desktop"] };
+      await delivery.deliver(desktop, true);
+      await delivery.deliver({ ...desktop, id: "event-2" }, true);
+      const [first, second] = TestNotification.instances;
+      expect(first?.close).toHaveBeenCalledTimes(replaced);
+      expect(second?.options.tag).toBe(tag);
+      delivery.dispose();
+    },
+  );
+
+  it("keeps the newest desktop notification tracked and closes the rest only on a real pagehide (#4036)", async () => {
+    vi.stubGlobal("roomDesktop", { platform: "linux" });
+    const delivery = createClientDelivery(vi.fn());
+    const desktop = { ...message, channels: ["desktop"] };
+    await delivery.deliver(desktop, true);
+    await delivery.deliver({ ...desktop, id: "event-2" }, true);
+    await delivery.deliver(
+      { ...desktop, id: "event-3", threadId: "t-2" },
+      true,
+    );
+    const [first, second, failed] = TestNotification.instances;
+    first?.onclose?.(); // The replaced one's late close keeps the new one tracked.
+    failed?.onerror?.();
+    const pagehide = (persisted: boolean) =>
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted }));
+    pagehide(true);
+    expect(second?.close).not.toHaveBeenCalled();
+    pagehide(false);
+    expect(second?.close).toHaveBeenCalledTimes(1);
+    expect(failed?.close).not.toHaveBeenCalled();
+    delivery.dispose();
+    expect(second?.close).toHaveBeenCalledTimes(1);
   });
 
   it("respects channel, permission, disabled state, and malformed input", async () => {

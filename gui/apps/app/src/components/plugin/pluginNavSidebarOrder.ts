@@ -22,9 +22,7 @@ export function normalizeBuiltInSidebarNavigationKey(key: string): string {
     : key;
 }
 
-export const DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS = [
-  BUILT_IN_SIDEBAR_NAVIGATION_KEYS.searchThreads,
-] as const;
+export const DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS: readonly string[] = [];
 
 export const DEFAULT_BUILT_IN_SIDEBAR_NAVIGATION_ORDER = [
   BUILT_IN_SIDEBAR_NAVIGATION_KEYS.newThread,

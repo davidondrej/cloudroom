@@ -21,6 +21,7 @@
   ],
   "scripts": {
     "typecheck": "bun check",
+    "test": "vitest run --config vitest.config.ts",
     "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
@@ -35,6 +36,7 @@
     "@types/react-dom": "^19.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2"
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^4.1.1"
   }
 }

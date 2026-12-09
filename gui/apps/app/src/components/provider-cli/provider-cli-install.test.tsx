@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 
 import type { ReactNode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ProviderCliInstallEvent } from "@cloudroom/host-daemon-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +13,10 @@ import { sdk } from "@/lib/sdk";
 import { appToast } from "@/components/ui/app-toast";
 import {
   allSystemExecutionOptionsQueryKeyPrefix,
+  allSystemInstallableProvidersQueryKeyPrefix,
+  allSystemProvidersQueryKeyPrefix,
   hostProviderCliStatusQueryKey,
+  systemInstallableProvidersQueryKey,
 } from "@/hooks/queries/query-keys";
 import type { ProviderCliActionableIssue } from "./provider-cli-install";
 import {
@@ -19,6 +26,7 @@ import {
 import {
   PROVIDER_CLI_FAILURE_LOG_MAX_BYTES,
   PROVIDER_CLI_FAILURE_MAX_ENTRIES,
+  PROVIDER_CLI_STATUS_REFRESH_TIMEOUT_MS,
   registerProviderCliInstallQueryClient,
   resetProviderCliInstallStoreForTests,
 } from "./provider-cli-install-store";
@@ -239,9 +247,10 @@ describe("useProviderCliInstallRunner", () => {
       });
     });
 
-    expect(invalidateQueries).toHaveBeenCalledWith({
-      queryKey: hostProviderCliStatusQueryKey("host_1"),
-    });
+    expect(invalidateQueries).toHaveBeenCalledWith(
+      { queryKey: hostProviderCliStatusQueryKey("host_1") },
+      { cancelRefetch: false },
+    );
     expect(invalidateQueries).toHaveBeenCalledWith({
       queryKey: allSystemExecutionOptionsQueryKeyPrefix(),
       predicate: expect.any(Function),
@@ -283,22 +292,22 @@ describe("useProviderCliInstallRunner", () => {
     expect(installHostProviderCliMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ provider: "claude-code" }),
     );
-    expect(invalidateQueries).toHaveBeenCalledWith({
-      queryKey: hostProviderCliStatusQueryKey("host_1"),
-    });
+    expect(invalidateQueries).toHaveBeenCalledWith(
+      { queryKey: hostProviderCliStatusQueryKey("host_1") },
+      { cancelRefetch: false },
+    );
 
     const remounted = renderRunner();
     expect(remounted.result.current.runningJobKey).toBe("host_1:claude-code");
   });
 
-  it("stays running until the CLI status refetch lands", async () => {
+  it("keeps the row busy until the CLI status refetch lands", async () => {
     let refetched = () => {};
-    vi.spyOn(queryClient, "invalidateQueries").mockImplementation(
-      (filters) =>
-        JSON.stringify(filters?.queryKey) ===
-        JSON.stringify(hostProviderCliStatusQueryKey("host_1"))
-          ? new Promise<void>((resolve) => (refetched = resolve))
-          : Promise.resolve(),
+    vi.spyOn(queryClient, "invalidateQueries").mockImplementation((filters) =>
+      JSON.stringify(filters?.queryKey) ===
+      JSON.stringify(hostProviderCliStatusQueryKey("host_1"))
+        ? new Promise<void>((resolve) => (refetched = resolve))
+        : Promise.resolve(),
     );
     const { result } = renderRunner();
     act(() => {
@@ -317,10 +326,133 @@ describe("useProviderCliInstallRunner", () => {
         signal: null,
       });
     });
-    expect(result.current.runningJobKey).toBe("host_1:codex");
+    expect(result.current.runningJobKey).toBeNull();
+    expect(result.current.busyJobKeys.has("host_1:codex")).toBe(true);
 
     await act(async () => refetched());
-    expect(result.current.runningJobKey).toBeNull();
+    expect(result.current.busyJobKeys.has("host_1:codex")).toBe(false);
+  });
+
+  it("starts the next install when the installer exits, and frees a row whose status refetch hangs", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // A failed refetch in a background tab pauses its retries until focus.
+      vi.spyOn(queryClient, "invalidateQueries").mockReturnValue(
+        new Promise<void>(() => {}),
+      );
+      const { result } = renderRunner();
+      const before = Date.now();
+      act(() => {
+        result.current.startInstall({
+          hostId: "host_1",
+          issue: {
+            ...issueForProvider("codex"),
+            action: {
+              kind: "install",
+              label: "Install",
+              command: "install Codex",
+            },
+          },
+        });
+        result.current.startInstall({
+          hostId: "host_1",
+          issue: issueForProvider("claude-code"),
+        });
+      });
+      expect(result.current.runningJob).toEqual({
+        action: "install",
+        startedAt: expect.any(Number),
+      });
+      expect(result.current.runningJob?.startedAt).toBeGreaterThanOrEqual(
+        before,
+      );
+
+      await act(async () => {
+        completeInstall(installAt(0), {
+          type: "completed",
+          provider: "codex",
+          success: true,
+          exitCode: 0,
+          signal: null,
+        });
+      });
+      expect(installHostProviderCliMock).toHaveBeenCalledTimes(2);
+      expect(result.current.runningJobKey).toBe("host_1:claude-code");
+      expect(result.current.runningJob?.action).toBe("update");
+      expect(result.current.queuedJobKeys.size).toBe(0);
+      expect([...result.current.busyJobKeys]).toEqual([
+        "host_1:codex",
+        "host_1:claude-code",
+      ]);
+
+      await act(async () => {
+        vi.advanceTimersByTime(PROVIDER_CLI_STATUS_REFRESH_TIMEOUT_MS);
+      });
+      expect([...result.current.busyJobKeys]).toEqual(["host_1:claude-code"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads the CLI status and harness lists once per install, sharing the realtime refetch", async () => {
+    const reads = new Map<string, number>();
+    const finishReads: Array<() => void> = [];
+    const unsubscribers = [
+      hostProviderCliStatusQueryKey("host_1"),
+      allSystemProvidersQueryKeyPrefix(),
+      systemInstallableProvidersQueryKey("host_1"),
+    ].map((queryKey) =>
+      new QueryObserver(queryClient, {
+        queryKey,
+        queryFn: () => {
+          const key = JSON.stringify(queryKey);
+          reads.set(key, (reads.get(key) ?? 0) + 1);
+          return new Promise<null>((resolve) =>
+            finishReads.push(() => resolve(null)),
+          );
+        },
+        staleTime: Infinity,
+      }).subscribe(() => {}),
+    );
+    await act(async () => finishReads.splice(0).forEach((finish) => finish()));
+    reads.clear();
+    const { result } = renderRunner();
+    act(() => {
+      result.current.startInstall({
+        hostId: "host_1",
+        issue: issueForProvider("codex"),
+      });
+    });
+
+    // The server sends "provider-cli-status-changed" just before the install answers.
+    act(() => {
+      for (const queryKey of [
+        hostProviderCliStatusQueryKey("host_1"),
+        allSystemProvidersQueryKeyPrefix(),
+        allSystemInstallableProvidersQueryKeyPrefix(),
+      ]) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
+    });
+    await act(async () => {
+      completeInstall(installAt(0), {
+        type: "completed",
+        provider: "codex",
+        success: true,
+        exitCode: 0,
+        signal: null,
+      });
+    });
+    expect(Object.fromEntries(reads)).toEqual({
+      [JSON.stringify(hostProviderCliStatusQueryKey("host_1"))]: 1,
+      [JSON.stringify(allSystemProvidersQueryKeyPrefix())]: 1,
+      [JSON.stringify(systemInstallableProvidersQueryKey("host_1"))]: 1,
+    });
+    expect(result.current.busyJobKeys.has("host_1:codex")).toBe(true);
+
+    await act(async () => finishReads.splice(0).forEach((finish) => finish()));
+    expect(result.current.busyJobKeys.has("host_1:codex")).toBe(false);
+    for (const unsubscribe of unsubscribers) unsubscribe();
   });
 
   it("keeps a failed install and its stderr available for a retry", async () => {

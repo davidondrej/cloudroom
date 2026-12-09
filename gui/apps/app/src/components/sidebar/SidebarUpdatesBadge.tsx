@@ -105,7 +105,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
   const queryClient = useQueryClient();
   const inventory = useUpdateInventory();
   const providers = useSystemProviders().data;
-  const { failuresByJobKey, queuedJobKeys, runningJobKey, startInstall } =
+  const { busyJobKeys, failuresByJobKey, startInstall } =
     useProviderCliInstallRunner();
   const retryHostUpdate = useRetryHostUpdate();
   const navigate = useNavigate();
@@ -155,14 +155,10 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
         .map(({ issue }) => issue.status.displayName),
     ),
   ];
-  const isBusy = (entry: ProviderUpdateEntry) => {
-    const jobKey = providerCliJobKey(entry.hostId, entry.issue.provider);
-    return runningJobKey === jobKey || queuedJobKeys.has(jobKey);
-  };
-  const providerUpdateRunning = entries.some(
-    (entry) =>
-      runningJobKey === providerCliJobKey(entry.hostId, entry.issue.provider),
-  );
+  const isBusy = (entry: ProviderUpdateEntry) =>
+    busyJobKeys.has(providerCliJobKey(entry.hostId, entry.issue.provider));
+  // Spins until the status refetch after an update lands, not just while the command runs.
+  const providerUpdateRunning = entries.some(isBusy);
   const idleActionable = entries.filter(
     (entry) => hasProviderCliAction(entry.issue) && !isBusy(entry),
   );

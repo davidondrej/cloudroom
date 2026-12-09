@@ -447,9 +447,8 @@ function canAutoContinueAfterMove(deps: AppDeps, threadId: string): Thread | nul
     now: Date.now(),
     thread,
   });
-  return listQueuedThreadMessages(deps.db, threadId).some(isEligible)
-    ? null
-    : thread;
+  const rows = listQueuedThreadMessages(deps.db, threadId);
+  return rows.some((row) => isEligible(row, rows)) ? null : thread;
 }
 
 /** Wakes a thread that moved itself mid-turn so it finishes the user's request without waiting for "go". */

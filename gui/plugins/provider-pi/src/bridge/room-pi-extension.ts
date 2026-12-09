@@ -17,6 +17,51 @@ export function fitUncensoredRequest(payload: unknown): void {
   }
 }
 
+/** Pi's extension registerProvider() ignores top-level compat; each model must carry it. */
+export function registerLocalProviders(
+  pi: { registerProvider?: (name: string, config: Record<string, unknown>) => void },
+  rawLocalProviders: string | undefined,
+): void {
+  if (!rawLocalProviders || typeof pi.registerProvider !== "function") return;
+  try {
+    const providers = JSON.parse(rawLocalProviders);
+    if (!Array.isArray(providers)) return;
+    const defaultCompat = {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: false,
+      supportsStrictMode: false,
+      maxTokensField: "max_tokens",
+    };
+    for (const provider of providers) {
+      if (
+        provider &&
+        typeof provider.id === "string" &&
+        typeof provider.baseUrl === "string" &&
+        Array.isArray(provider.models) &&
+        provider.models.length > 0
+      ) {
+        pi.registerProvider(provider.id, {
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey || "local",
+          api: "openai-completions",
+          compat: defaultCompat,
+          models: provider.models.map((model: unknown) => {
+            if (!model || typeof model !== "object") return model;
+            const own = (model as { compat?: unknown }).compat;
+            return {
+              ...model,
+              compat: { ...defaultCompat, ...(own && typeof own === "object" ? own : {}) },
+            };
+          }),
+        });
+      }
+    }
+  } catch {
+    // Malformed local provider env: ignore rather than failing Pi startup.
+  }
+}
+
 /** Local GGUF/Ollama Jinja templates disagree on valid reasoning_effort strings (e.g. rejecting "medium").
  *  Omitting reasoning_effort lets each local model use its template's own default without HTTP 400s. */
 export function isLocalPiModel(model: unknown): boolean {
@@ -44,11 +89,36 @@ export function stripLocalReasoningEffort(payload: unknown): void {
   delete (payload as Record<string, unknown>).reasoning_effort;
 }
 
+/** Pi keeps 4,096 tokens free for the reply, so a local server with an 8k context got max_tokens 1 (#3978).
+ *  llama.cpp, LM Studio and Ollama stop or shift at their own context, so they get the model's cap back.
+ *  vLLM fills exactly what is left when max_tokens is unset. MLX and custom servers keep Pi's value. */
+export function fitLocalMaxTokens(payload: unknown, model: unknown): void {
+  const body = payload as { max_tokens?: unknown } | null;
+  const { provider, maxTokens } = (model ?? {}) as {
+    provider?: unknown;
+    maxTokens?: unknown;
+  };
+  if (
+    typeof body?.max_tokens !== "number" ||
+    typeof maxTokens !== "number" ||
+    body.max_tokens >= maxTokens
+  ) {
+    return;
+  }
+  if (provider === "vllm") {
+    delete body.max_tokens;
+  } else if (["llamacpp", "lmstudio", "ollama"].includes(String(provider))) {
+    body.max_tokens = maxTokens;
+  }
+}
+
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
 const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
+const registerLocalProviders = (${registerLocalProviders.toString()});
 const isLocalPiModel = (${isLocalPiModel.toString()});
 const stripLocalReasoningEffort = (${stripLocalReasoningEffort.toString()});
+const fitLocalMaxTokens = (${fitLocalMaxTokens.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
@@ -216,38 +286,7 @@ function buildParameters(inputSchema) {
 // ---- the extension ----
 
 export default function bbExtension(pi) {
-  const rawLocalProviders = process.env.ROOM_PI_LOCAL_PROVIDERS;
-  if (rawLocalProviders && typeof pi.registerProvider === "function") {
-    try {
-      const providers = JSON.parse(rawLocalProviders);
-      if (Array.isArray(providers)) {
-        const localCompat = {
-          supportsStore: false,
-          supportsDeveloperRole: false,
-          supportsReasoningEffort: false,
-          supportsStrictMode: false,
-          maxTokensField: "max_tokens",
-        };
-        for (const provider of providers) {
-          if (provider && typeof provider.id === "string" && typeof provider.baseUrl === "string" && Array.isArray(provider.models) && provider.models.length > 0) {
-            pi.registerProvider(provider.id, {
-              baseUrl: provider.baseUrl,
-              apiKey: provider.apiKey || "local",
-              api: "openai-completions",
-              compat: localCompat,
-              models: provider.models.map((model) =>
-                model && typeof model === "object"
-                  ? { ...model, compat: { ...localCompat, ...(model.compat && typeof model.compat === "object" ? model.compat : {}) } }
-                  : model,
-              ),
-            });
-          }
-        }
-      }
-    } catch {
-      // Malformed local provider env: ignore rather than failing Pi startup.
-    }
-  }
+  registerLocalProviders(pi, process.env.ROOM_PI_LOCAL_PROVIDERS);
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
   const tools = config.tools;
@@ -259,7 +298,10 @@ export default function bbExtension(pi) {
   });
   pi.on("before_provider_request", (event, ctx) => {
     if (ctx?.model?.provider === "uncensored") fitUncensoredRequest(event.payload);
-    if (isLocalPiModel(ctx?.model)) stripLocalReasoningEffort(event.payload);
+    if (isLocalPiModel(ctx?.model)) {
+      stripLocalReasoningEffort(event.payload);
+      fitLocalMaxTokens(event.payload, ctx.model);
+    }
   });
   const pendingToolCalls = new Map();
   let nextId = 0;

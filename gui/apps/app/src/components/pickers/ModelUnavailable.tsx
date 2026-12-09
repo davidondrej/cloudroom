@@ -86,8 +86,7 @@ export function useProviderCliFix(
     enabled && status && status.installed === outdated
       ? buildProviderCliIssue({ provider: providerId, status })
       : null;
-  const { runningJobKey, queuedJobKeys, startInstall } =
-    useProviderCliInstallRunner();
+  const { busyJobKeys, startInstall } = useProviderCliInstallRunner();
   if (hostId === null || issue === null || !hasProviderCliAction(issue)) {
     return null;
   }
@@ -96,9 +95,7 @@ export function useProviderCliFix(
     // A CLI found on disk that can't run is broken, not missing.
     broken: issue.status.executablePath !== null,
     installing:
-      runningJobKey === jobKey ||
-      queuedJobKeys.has(jobKey) ||
-      issue.status.autoUpdateState === "updating",
+      busyJobKeys.has(jobKey) || issue.status.autoUpdateState === "updating",
     install: () => startInstall({ hostId, issue }),
   };
 }
@@ -145,6 +142,7 @@ export function ModelUnavailable({
   signInHint,
   onSignIn,
   onDownloaded,
+  hideLocalOnly = false,
 }: {
   providerId: string;
   providerLabel: string;
@@ -159,6 +157,8 @@ export function ModelUnavailable({
   onSignIn?: () => void;
   /** Called with the new model ID right after a local starter model finishes downloading. */
   onDownloaded?: (modelId: string) => void;
+  /** Hides local starter model downloads (e.g. on Cloud threads). */
+  hideLocalOnly?: boolean;
 }) {
   const queryClient = useQueryClient();
   const identity = {
@@ -250,6 +250,7 @@ export function ModelUnavailable({
   };
 
   if (
+    !hideLocalOnly &&
     isLocalCapableProvider(providerId) &&
     !signInOpened &&
     error?.code !== "missing_executable" &&

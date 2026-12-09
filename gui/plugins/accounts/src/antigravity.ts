@@ -36,25 +36,50 @@ const loginSchema = z.looseObject({
   id_token_email: z.string().optional(),
 });
 
-/** An account's login file. The refresh token names the grant: agy renews the access token beside it. */
+const LOGIN_UNREADABLE =
+  "This account's saved Antigravity login can't be read, so it needs a new sign-in.";
+const parseLogin = (json: string) => {
+  try {
+    return loginSchema.parse(JSON.parse(json));
+  } catch {
+    return null;
+  }
+};
+
+/** An account's login file. The refresh token names the grant: agy renews the access token beside it. agy rewrites
+ *  the file in place, so two refreshes at once can leave the end of a longer login after a shorter one (#3996): the
+ *  first complete login counts, and `text` is only that login, the file agy can read. */
 export function readAgyLogin(text: string): {
   email: string | null;
   grant: string;
   expiryMs: number | null;
   raw: Record<string, unknown>;
+  text: string;
 } {
-  const login = loginSchema.parse(JSON.parse(text));
+  let json = text;
+  let login = parseLogin(json);
+  // Else the shortest start of the file that ends at a "}" and is a whole login.
+  for (
+    let end = text.indexOf("}");
+    !login && end !== -1;
+    end = text.indexOf("}", end + 1)
+  ) {
+    json = text.slice(0, end + 1);
+    login = parseLogin(json);
+  }
+  if (!login) throw new Error(LOGIN_UNREADABLE);
   const parsedExpiry = login.token.expiry ? Date.parse(login.token.expiry) : NaN;
   return {
     email: login.id_token_email ?? null,
     grant: login.token.refresh_token,
     expiryMs: Number.isFinite(parsedExpiry) ? parsedExpiry : null,
     raw: login,
+    text: json,
   };
 }
-const grantOf = (text: string) => {
+const loginOf = (text: string) => {
   try {
-    return readAgyLogin(text).grant;
+    return readAgyLogin(text);
   } catch {
     return null;
   }
@@ -63,8 +88,28 @@ const grantOf = (text: string) => {
 async function writeAtomic(file: string, text: string): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(temp, text, { mode: 0o600 });
-  await fs.rename(temp, file);
+  try {
+    await fs.writeFile(temp, text, { mode: 0o600 });
+    await fs.rename(temp, file);
+  } catch (error) {
+    await fs.rm(temp, { force: true });
+    throw error;
+  }
+}
+
+/** Reads the login in an added account's own HOME, cutting a tail agy left (above) off the file too, so agy there can
+ *  read it again. Only for a HOME no other code removes meanwhile: a missing file is a broken login. */
+export async function readOwnAgyLogin(home: string): Promise<string> {
+  const file = path.join(home, AGY_TOKEN);
+  const text = await fs
+    .readFile(file, "utf8")
+    .catch((error: NodeJS.ErrnoException) => {
+      throw error.code === "ENOENT" ? new Error(LOGIN_UNREADABLE) : error;
+    });
+  const login = readAgyLogin(text);
+  // Best effort: the login read is what counts.
+  if (login.text !== text) await writeAtomic(file, login.text).catch(() => {});
+  return login.text;
 }
 
 /** Puts the account in use's login where agy reads it in an SSH session, or restores/clears it (null) for this
@@ -83,8 +128,8 @@ export async function placeAgyLogin(
       throw error;
     });
   const before = await readOptional(file);
-  const beforeGrant = before === null ? null : grantOf(before);
-  const ours = before === null || (beforeGrant !== null && added.has(beforeGrant));
+  const placed = before === null ? null : loginOf(before);
+  const ours = before === null || (placed !== null && added.has(placed.grant));
   if (text === null) {
     const backup = backupPath ? await readOptional(backupPath) : null;
     if (backup !== null) {
@@ -97,16 +142,19 @@ export async function placeAgyLogin(
     }
     return;
   }
-  const desiredGrant = readAgyLogin(text).grant;
-  // Already this account: keep the access token agy renewed there.
-  if (before !== null && beforeGrant === desiredGrant) return;
+  const desired = readAgyLogin(text);
+  // Already this account: keep the access token agy renewed there, minus a tail agy left.
+  if (placed?.grant === desired.grant) {
+    if (placed.text !== before) await writeAtomic(file, placed.text);
+    return;
+  }
   if (!ours) {
     if (!backupPath)
       throw new Error(`${file} holds another Antigravity login. Move it away, then try again.`);
     // Never overwrite the original backup with a later unrecognized file.
     if ((await readOptional(backupPath)) === null) await writeAtomic(backupPath, before!);
   }
-  await writeAtomic(file, text);
+  await writeAtomic(file, desired.text);
 }
 
 /** Reads an account's OAuth login JSON, letting unmodified `agy` refresh the access token first if it is expiring. */
@@ -294,8 +342,7 @@ export class AntigravityLogin {
         }
         fs.readFile(path.join(home, AGY_TOKEN), "utf8")
           .then((text) => {
-            readAgyLogin(text);
-            resolve(text);
+            resolve(readAgyLogin(text).text);
           })
           .catch(() =>
             reject(

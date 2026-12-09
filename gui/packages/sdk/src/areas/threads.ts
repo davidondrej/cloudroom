@@ -58,9 +58,6 @@ import {
   type ThreadGetQuery,
   type ThreadListQuery,
   type ThreadListResponse,
-  type ThreadOpenFile,
-  type ThreadOpenResponse,
-  type ThreadOpenSplit,
   type ThreadPaneAction,
   type ThreadPaneActionResponse,
   type ThreadPendingInteractionsResponse,
@@ -228,7 +225,6 @@ export type ThreadEventWaitResult = ThreadEventRow | null;
 export type ThreadContextResult = ThreadContextResponse;
 export type ThreadTimelineResult = ThreadTimelineResponse;
 export type ThreadArchiveResult = ThreadArchiveAllResponse;
-export type ThreadOpenResult = ThreadOpenResponse;
 export type ThreadPaneActionResult = ThreadPaneActionResponse;
 export type ThreadDeleteResult = { ok: true };
 export type ThreadSendResult = SendMessageResponse;
@@ -379,11 +375,6 @@ export interface ThreadTimelineTurnSummaryDetailsArgs extends TimelineTurnSummar
 }
 export interface ThreadTabsUpdateArgs extends UpdateThreadTabsRequest {
   threadId: string;
-}
-export interface ThreadOpenArgs {
-  threadId: string;
-  split?: ThreadOpenSplit;
-  file: ThreadOpenFile | null;
 }
 export interface ThreadPaneActionArgs {
   action: ThreadPaneAction;
@@ -544,7 +535,6 @@ export interface ThreadsArea {
   listRunning(args?: { signal?: AbortSignal }): Promise<ThreadRunningResult>;
   markRead(args: ThreadActionArgs): Promise<ThreadReadStateResult>;
   markUnread(args: ThreadActionArgs): Promise<ThreadReadStateResult>;
-  open(args: ThreadOpenArgs): Promise<ThreadOpenResult>;
   paneAction(args: ThreadPaneActionArgs): Promise<ThreadPaneActionResult>;
   output(args: ThreadOutputArgs): Promise<ThreadOutputResponse>;
   move(args: ThreadMoveArgs): Promise<MoveThreadResponse>;
@@ -881,10 +871,6 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
       transport.readJson(th()[":id"].unread.$post({ param: { id: threadId } }, ...withSignal(signal))),
     output: async ({ threadId, signal }) =>
       transport.readJson(th()[":id"].output.$get({ param: { id: threadId } }, ...withSignal(signal))),
-    open: async ({ threadId, split, file }) =>
-      transport.readJson(
-        th()[":id"].open.$post({ param: { id: threadId }, json: { ...(split === undefined ? {} : { split }), file } }),
-      ),
     paneAction: async ({ threadId, action }) =>
       transport.readJson(th()[":id"]["pane-action"].$post({ param: { id: threadId }, json: { action } })),
     move: async ({ threadId, projectId }) =>

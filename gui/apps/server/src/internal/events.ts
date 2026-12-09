@@ -66,6 +66,7 @@ import {
   runtimeErrorLogFields,
 } from "../services/lib/error-log-fields.js";
 import { applyLoggedThreadLifecycleEvent } from "../services/threads/lifecycle-outcome.js";
+import { settleDanglingBackgroundTasks } from "../services/threads/background-task-reconciliation.js";
 import { loadFailedTurn } from "../services/threads/turn-failed.js";
 import { clearAcceptedUnconfirmedQueuedRetry } from "../services/threads/queue-waits.js";
 import { applyTurnCompletedEvent } from "./turn-completed-events.js";
@@ -562,6 +563,11 @@ async function applyEventEffects(
         const thread = getThread(deps.db, entry.threadId);
         if (!thread) {
           continue;
+        }
+        // Its agents and commands died with it, and the next session can't
+        // close their rows: it starts with a fresh item map (#3972).
+        if (event.code === "provider_process_exited") {
+          settleDanglingBackgroundTasks(deps, { threadId: entry.threadId });
         }
         deps.pendingInteractions.interruptPendingInteractionsForThreadIds({
           threadIds: [entry.threadId],

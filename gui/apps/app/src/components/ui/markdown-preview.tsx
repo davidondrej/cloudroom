@@ -571,11 +571,12 @@ function MarkdownAnchor({
       onClick={handleClick}
     >
       {children}
+      {/* inline-block, not inline: a plugin's icon wrapper span ignores size-3 when inline and fills the line (#4022). */}
       {localFileLink ? (
         <Icon
           name="ExternalLink"
           aria-hidden
-          className="ml-1 inline size-3 align-[-0.125em] text-subtle-foreground"
+          className="ml-1 inline-block size-3 align-[-0.125em] text-subtle-foreground"
         />
       ) : null}
     </RouteAnchor>

@@ -77,12 +77,15 @@ import {
   isQueuedMessageNotDeliveredError,
   QUEUED_MESSAGE_CLAIM_LOST_CODE,
   settleQueueRowDispatched,
+  waitsForScheduledStart,
 } from "./queue-waits.js";
 import {
   recordQueuedMessageDrainFailure,
   tellSendersOfArchivedThreadQueue,
 } from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
+import { switchedProviderSince } from "./turn-retry.js";
+import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import {
   captureUserMessageSentTelemetry,
   ensureThreadQueueIsWritable,
@@ -158,8 +161,15 @@ export function createAutomaticQueuedMessageEligibility(
     return !retryQueued;
   };
   let hardQueueHeld: boolean | undefined;
-  return (row) => {
+  return (row, queue) => {
     if (row.failureReason !== null) return false;
+    // A claim by ID lists no queue: its dispatch checks this instead.
+    if (
+      queue !== undefined &&
+      waitsForScheduledStart(args.thread, row.id, row.fromComposer, queue)
+    ) {
+      return false;
+    }
     const failedAndReleasable = isFailedAndReleasable(row);
     if (row.hardQueue) {
       hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread);
@@ -362,14 +372,21 @@ function sendQueuedMessagePayload(
   queuedMessage: ThreadQueuedMessage,
   mode: SendMessageRequest["mode"],
   senderThreadId: string | null,
+  switchedSince: boolean,
 ): SendMessageRequest {
   return {
     input: queuedMessage.content,
     mode,
-    model: queuedMessage.model,
+    // Queued before a switch to another agent, its model and effort are the old agent's: the thread's current ones
+    // resolve instead, as for a new message (#4018).
+    ...(switchedSince
+      ? {}
+      : {
+          model: queuedMessage.model,
+          reasoningLevel: queuedMessage.reasoningLevel,
+          serviceTier: queuedMessage.serviceTier,
+        }),
     permissionMode: queuedMessage.permissionMode,
-    reasoningLevel: queuedMessage.reasoningLevel,
-    serviceTier: queuedMessage.serviceTier,
     ...(senderThreadId !== null ? { senderThreadId } : {}),
   };
 }
@@ -566,6 +583,31 @@ async function sendClaimedQueuedMessageForThread(
     return notice;
   }
   const queuedMessage = toThreadQueuedMessage(args.queuedMessage);
+  const claimed = args.queuedMessage;
+  const switchedSince = switchedProviderSince(deps, claimed.threadId, {
+    at: claimed.createdAt,
+  });
+  // A retry queued before the switch only re-runs the old agent's turn, so it drops, as the switch's own cancel does
+  // (#4018). Send now keeps it, on the thread's current settings.
+  if (
+    switchedSince &&
+    queuedMessage.payload.kind === "retry" &&
+    !args.sendNow
+  ) {
+    const dropped = deps.db.transaction(
+      (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
+      { behavior: "immediate" },
+    );
+    if (dropped) {
+      deps.hub.notifyThread(claimed.threadId, ["queue-changed"]);
+      emitPluginMessageCancelled(queuedMessage);
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: claimed.threadId,
+      });
+    }
+    return queuedMessage;
+  }
   // A concurrent send must not turn an automatic new turn into a steer.
   // An explicit Send now on an active thread steers immediately.
   const mode =
@@ -579,7 +621,8 @@ async function sendClaimedQueuedMessageForThread(
     payload: sendQueuedMessagePayload(
       queuedMessage,
       mode,
-      args.queuedMessage.senderThreadId,
+      claimed.senderThreadId,
+      switchedSince,
     ),
     source: {
       kind: "drain",

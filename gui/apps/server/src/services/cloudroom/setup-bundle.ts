@@ -45,7 +45,7 @@ const PORTABLE_UI_PREFS: readonly UiPreferenceKey[] = [
   "threadNaming.renameSensitivity", "threadPurpose.enabled", "threadPurpose.showInSidebar", "threadPurpose.model",
   "threadPurpose.reasoningEffort", "promptSuggestions.enabled", "promptSuggestions.prompt", "skillSuggestions.enabled",
   "projectNudge.enabled", "projectNudge.confidence", "search.smart", "appearance.showSubagentBar",
-  "defaults.startingMachine", "defaults.showUltraEfforts",
+  "defaults.startingMachine", "defaults.showUltraEfforts", "defaults.favoriteModels",
 ];
 const PORTABLE_UI_PREF_SET = new Set<string>(PORTABLE_UI_PREFS);
 const PORTABLE_SOURCE = /^(?:https:\/\/|git:|npm:)\S+$/u;

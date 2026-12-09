@@ -57,7 +57,6 @@ import {
   requireConnectedHostSession,
   requirePublicThread,
 } from "../../services/lib/entity-lookup.js";
-import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
 import {
   adoptMovedThreadAttachments,
   validatePromptAttachmentReferences,
@@ -642,18 +641,6 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     await requireGoalSupport(deps, thread);
     await setThreadGoal(deps, thread, payload);
     return context.json({ ok: true });
-  });
-
-  post(routes.open, (context, payload) => {
-    const publicThread = requirePublicThread(deps.db, context.req.param("id"));
-    if (payload.file !== null) {
-      parseSafeRelativeRoutePath(payload.file.path);
-    }
-    const delivered = deps.hub.notifyThreadOpen(
-      { projectId: publicThread.projectId, threadId: publicThread.id },
-      { split: payload.split ?? "replace", file: payload.file },
-    );
-    return context.json({ delivered });
   });
 
   post(routes.paneAction, (context, payload) => {

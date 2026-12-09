@@ -373,10 +373,13 @@ export function useThreadCreationOptions(
     ...executionOptionsRouting,
     poll: false,
   });
+  // Uncensored writes a placeholder token so its Pi bridge boots before sign-in;
+  // never auto-select it without passing UncensoredGateDialog.
   const queriedReadyProviderId = shouldResolveReadyProvider
     ? providerStatesQuery.data?.providers.find(
         (provider) =>
           provider.status === "ready" &&
+          provider.providerId !== "uncensored" &&
           visibleProvider(provider.providerId) !== "",
       )?.providerId
     : undefined;
@@ -500,7 +503,11 @@ export function useThreadCreationOptions(
     ) {
       return rawSelectedProviderId;
     }
-    return providers[0]?.id ?? "";
+    return (
+      providers.find((provider) => provider.id !== "uncensored")?.id ??
+      providers[0]?.id ??
+      ""
+    );
   }, [providers, rawSelectedProviderId]);
 
   // A self-hosted Core runs its configured Pi provider and model, so it comes first. The PC's Pi models stay listed:

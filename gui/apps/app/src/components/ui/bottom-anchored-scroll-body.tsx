@@ -508,7 +508,16 @@ export function BottomAnchoredScrollBody({
   const isPointerCoarse = usePointerCoarse();
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
-  const shouldStickToBottomRef = useRef(true);
+  const initialScrollRestoreRowId = useMemo(() => {
+    if (scrollAnchorThreadId === undefined) return null;
+    const anchor = store.get(
+      threadTimelineScrollAnchorAtomFamily(scrollAnchorThreadId),
+    );
+    return anchor !== null && anchor !== undefined && !anchor.atBottom
+      ? anchor.rowId
+      : null;
+  }, [scrollAnchorThreadId, store]);
+  const shouldStickToBottomRef = useRef(initialScrollRestoreRowId === null);
   const userScrollIntentUntilRef = useRef(0);
   const userScrollInputPendingRef = useRef(false);
   const pointerScrollIntentRef = useRef(false);
@@ -529,6 +538,7 @@ export function BottomAnchoredScrollBody({
     lastWriteAt: number;
     trailingTimeout: number | null;
   }>({ lastWriteAt: 0, trailingTimeout: null });
+  const lastCapturedAnchorScrollTopRef = useRef<number | null>(null);
   const userDetachedFromBottomRef = useRef(false);
   const maxScrollOffsetRef = useRef(0);
   const resizeObserverHasDeliveredRef = useRef(false);
@@ -539,20 +549,21 @@ export function BottomAnchoredScrollBody({
   const scrollAnchorRowsRef = useRef<NodeListOf<HTMLElement> | null>(null);
   const preservedHiddenScrollRef = useRef<{
     atBottom: boolean;
+    maxScrollOffset: number | null;
     scrollTop: number;
   } | null>(null);
+  const restoredFromHiddenRef = useRef(false);
   const lastObservedScrollTopRef = useRef<number | null>(null);
   const lastWheelRef = useRef<{ at: number; deltaY: number } | null>(null);
-  const [isAtBottom, setIsAtBottom] = useState(true);
-  const initialScrollRestoreRowId = useMemo(() => {
-    if (scrollAnchorThreadId === undefined) return null;
-    const anchor = store.get(
-      threadTimelineScrollAnchorAtomFamily(scrollAnchorThreadId),
-    );
-    return anchor !== null && anchor !== undefined && !anchor.atBottom
-      ? anchor.rowId
-      : null;
-  }, [scrollAnchorThreadId, store]);
+  const [isAtBottom, setIsAtBottom] = useState(
+    () => initialScrollRestoreRowId === null,
+  );
+  const [trackedAnchorThreadId, setTrackedAnchorThreadId] =
+    useState(scrollAnchorThreadId);
+  if (trackedAnchorThreadId !== scrollAnchorThreadId) {
+    setTrackedAnchorThreadId(scrollAnchorThreadId);
+    setIsAtBottom(initialScrollRestoreRowId === null);
+  }
 
   const getScrollElement = useCallback(() => scrollAreaRef.current, []);
 
@@ -608,7 +619,7 @@ export function BottomAnchoredScrollBody({
 
   const queueBottomRestore = useCallback(() => {
     if (!shouldStickToBottomRef.current) return;
-    restoreBottomOnce();
+    restoreBottomFromCacheOnce();
     restoreFramesRemainingRef.current = BOTTOM_RESTORE_SETTLE_FRAME_COUNT;
     restoreTailLiveReadRef.current = false;
     if (restoreFrameRef.current !== null) return;
@@ -775,6 +786,7 @@ export function BottomAnchoredScrollBody({
           offsetWithinRow: 0,
           atBottom: true,
         });
+        lastCapturedAnchorScrollTopRef.current = scrollArea.scrollTop;
         return;
       }
       if (recentUserIntent) {
@@ -789,6 +801,7 @@ export function BottomAnchoredScrollBody({
           offsetWithinRow: 0,
           atBottom: true,
         });
+        lastCapturedAnchorScrollTopRef.current = scrollArea.scrollTop;
         return;
       }
       const topMostRow = getTopMostVisibleRow(
@@ -801,6 +814,7 @@ export function BottomAnchoredScrollBody({
         offsetWithinRow: topMostRow.offsetWithinRow,
         atBottom: false,
       });
+      lastCapturedAnchorScrollTopRef.current = scrollArea.scrollTop;
     },
     [
       getScrollAnchorRowsCached,
@@ -1122,13 +1136,13 @@ export function BottomAnchoredScrollBody({
   );
 
   useLayoutEffect(() => {
+    lastCapturedAnchorScrollTopRef.current = null;
     if (scrollAnchorThreadId === undefined) return;
     const anchor = store.get(
       threadTimelineScrollAnchorAtomFamily(scrollAnchorThreadId),
     );
     if (!anchor || anchor.atBottom) return;
     shouldStickToBottomRef.current = false;
-    setIsAtBottom(false);
     pendingScrollRestoreRef.current = {
       anchor,
       attemptsRemaining: SCROLL_ANCHOR_RESTORE_MAX_ATTEMPTS,
@@ -1159,23 +1173,57 @@ export function BottomAnchoredScrollBody({
   const flushScrollAnchorCapture = useCallback(
     (scrollArea: HTMLElement) => {
       const captureThrottle = scrollAnchorCaptureThrottleRef.current;
+      const hadPendingTrailing = captureThrottle.trailingTimeout !== null;
       if (captureThrottle.trailingTimeout !== null) {
         window.clearTimeout(captureThrottle.trailingTimeout);
         captureThrottle.trailingTimeout = null;
       }
-      refreshMaxScrollOffset(scrollArea);
+      if (scrollAnchorThreadId === undefined) return;
+      if (
+        shouldStickToBottomRef.current &&
+        !userDetachedFromBottomRef.current &&
+        !hasRecentUserScrollIntent()
+      ) {
+        store.set(threadTimelineScrollAnchorAtomFamily(scrollAnchorThreadId), {
+          rowId: "",
+          offsetWithinRow: 0,
+          atBottom: true,
+        });
+        lastCapturedAnchorScrollTopRef.current = scrollArea.scrollTop;
+        return;
+      }
+      if (
+        !hadPendingTrailing &&
+        !hasRecentUserScrollIntent() &&
+        lastCapturedAnchorScrollTopRef.current !== null &&
+        lastCapturedAnchorScrollTopRef.current === scrollArea.scrollTop
+      ) {
+        return;
+      }
       writeScrollAnchor(scrollArea);
     },
-    [refreshMaxScrollOffset, writeScrollAnchor],
+    [hasRecentUserScrollIntent, scrollAnchorThreadId, store, writeScrollAnchor],
   );
+
+  const handleScrollAreaResizeRef = useRef(handleScrollAreaResize);
+  useLayoutEffect(() => {
+    handleScrollAreaResizeRef.current = handleScrollAreaResize;
+  });
 
   useLayoutEffect(() => {
     const scrollArea = scrollAreaRef.current;
     if (!scrollArea) return;
+    const scrollContent = scrollContentRef.current;
     const preserved = preservedHiddenScrollRef.current;
     preservedHiddenScrollRef.current = null;
+    let revealObserver: ResizeObserver | undefined;
     if (preserved !== null) {
-      const maxScrollOffset = refreshMaxScrollOffset(scrollArea);
+      const maxScrollOffset =
+        preserved.maxScrollOffset !== null
+          ? preserved.maxScrollOffset
+          : readMaxScrollOffset(scrollArea);
+      maxScrollOffsetRef.current = maxScrollOffset;
+      restoredFromHiddenRef.current = preserved.maxScrollOffset !== null;
       if (preserved.atBottom) {
         noteScrollWrite(scrollArea, "hiddenRestoreBottom", maxScrollOffset);
         scrollArea.scrollTop = maxScrollOffset;
@@ -1186,10 +1234,25 @@ export function BottomAnchoredScrollBody({
         noteScrollWrite(scrollArea, "hiddenRestoreTop", nextTop);
         scrollArea.scrollTop = nextTop;
       }
+      // Observe before first paint so size changes while hidden correct before a frame paints, with no forced layout.
+      if (
+        preserved.maxScrollOffset !== null &&
+        scrollContent !== null &&
+        typeof ResizeObserver !== "undefined"
+      ) {
+        revealObserver = new ResizeObserver((entries) => {
+          revealObserver?.disconnect();
+          revealObserver = undefined;
+          handleScrollAreaResizeRef.current(entries);
+        });
+        revealObserver.observe(scrollArea);
+        revealObserver.observe(scrollContent);
+      }
     }
     lastObservedScrollTopRef.current = scrollArea.scrollTop;
 
     return () => {
+      revealObserver?.disconnect();
       flushScrollAnchorCapture(scrollArea);
       lastObservedScrollTopRef.current = null;
       preservedHiddenScrollRef.current = {
@@ -1199,10 +1262,13 @@ export function BottomAnchoredScrollBody({
             maxScrollOffsetRef.current,
             scrollArea.scrollTop,
           ),
+        maxScrollOffset: resizeObserverHasDeliveredRef.current
+          ? maxScrollOffsetRef.current
+          : null,
         scrollTop: scrollArea.scrollTop,
       };
     };
-  }, [flushScrollAnchorCapture, refreshMaxScrollOffset]);
+  }, [flushScrollAnchorCapture, readMaxScrollOffset]);
 
   useEffect(() => {
     const scrollArea = scrollAreaRef.current;
@@ -1251,7 +1317,11 @@ export function BottomAnchoredScrollBody({
     window.addEventListener("pointercancel", endPointerScrollIntent);
     window.addEventListener("keydown", markKeyboardScrollIntent);
 
-    queueBottomRestore();
+    const restoredFromHidden = restoredFromHiddenRef.current;
+    restoredFromHiddenRef.current = false;
+    if (!restoredFromHidden || resizeObserver === undefined) {
+      queueBottomRestore();
+    }
 
     return () => {
       resizeObserver?.disconnect();

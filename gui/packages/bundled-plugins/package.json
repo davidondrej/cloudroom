@@ -47,6 +47,7 @@
     "room-plugin-time-in-cloudroom": "workspace:*",
     "room-plugin-wallpaper": "workspace:*",
     "room-plugin-side-chat": "workspace:*",
+    "room-plugin-skill-cleanup": "workspace:*",
     "room-plugin-tasks": "workspace:*",
     "room-plugin-theme-preview": "workspace:*",
     "room-plugin-workflows": "workspace:*"

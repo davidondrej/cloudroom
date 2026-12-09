@@ -520,20 +520,47 @@ export class CloudAccountAuth {
         else startMacCodexLogin(this.rt.host.deps as LoggedWorkSessionDeps);
       }
       const run = macCodexLogin();
-      if (run?.done && !run.error) {
-        await this.rt.sandboxes.copyMacLogins(true);
-        copied = true;
+      let reread = false;
+      // A finished sign-in reaches Cloud once, and only when the user lets Cloudroom copy logins there.
+      const canCopy = !!run?.done && !run.error && !run.cloudCopied && await copyLogins(this.rt.host.deps) === true && !await this.devProdSyncBlocked();
+      // Checked again after the awaits: another status check may have started the upload meanwhile.
+      if (run && canCopy && !run.cloudCopy && !run.cloudCopied) {
+        run.cloudCopy = this.rt.sandboxes.copyMacLogins(true);
+        try {
+          await run.cloudCopy;
+          run.cloudCopied = true;
+          copied = true;
+        } finally {
+          run.cloudCopy = null;
+        }
+      } else if (run?.cloudCopy) {
+        // Another status check is uploading this login: wait for it, so this one doesn't report Codex as missing.
+        await run.cloudCopy.catch(() => {});
+        reread = true;
+      } else if (run?.cloudCopied && sandbox.state !== "connected") {
+        // Another status check finished the upload after this one read Cloud's status.
+        reread = true;
       }
-      const status = copied ? (await this.sandboxLogin("codex"))! : sandbox;
+      const status = copied || reread ? (await this.sandboxLogin("codex"))! : sandbox;
       if (run?.installingSince) return { ...status, state: "waiting" as const, login_id: "mac", verification_url: null, message: null, installing_since: run.installingSince };
       if (run && !run.done) return { ...status, state: "waiting" as const, login_id: "mac", verification_url: run.url, message: "Finish signing in to ChatGPT in your browser." };
-      if (run?.error) {
-        reportAgentConnect("codex", "failed", { code: "login_failed", message: run.error, cliPlace: cliPlace(findCliExecutable("codex")) });
+      // A failed sign-in wins over "connected": Cloud can still hold the old login it refuses.
+      if (run?.error && !copied) {
+        if (!run.reported) {
+          run.reported = true;
+          reportAgentConnect("codex", "failed", { code: run.errorCode ?? "login_failed", message: run.error, ms: Date.now() - run.startedAt, cliPlace: cliPlace(findCliExecutable("codex")) });
+        }
         return { ...status, state: "error" as const, message: run.error };
       }
-      if (status.state === "connected" && (action === "login" || run?.done)) reportAgentConnect("codex", "ok", { cliPlace: cliPlace(findCliExecutable("codex")) });
-      // A new login reached Cloud: the starts that waited for it continue by themselves, with no "Continue to task".
-      if (copied && status.state === "connected") this.codexFixed();
+      if (status.state === "connected") {
+        if (action === "login" || (run?.done && !run.error && !run.reported)) {
+          if (run) run.reported = true;
+          reportAgentConnect("codex", "ok", { ms: run ? Date.now() - run.startedAt : null, cliPlace: cliPlace(findCliExecutable("codex")) });
+        }
+        // A new login reached Cloud: the starts that waited for it continue by themselves, with no "Continue to task".
+        if (copied) this.codexFixed();
+        return status;
+      }
       return status;
     }
     try {

@@ -781,7 +781,7 @@ impl Local {
                 session.owe("reasoning", &record.data, record.sequence);
             }
             "launch_reasoning" => {
-                if session.reasoning.is_none() {
+                if session.reasoning.is_none() || record.data["clamped"].as_bool() == Some(true) {
                     session.reasoning = record.data["reasoning"].as_str().map(str::to_owned);
                 }
             }

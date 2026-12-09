@@ -1,14 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   findPaneByContent,
-  findPaneByThread,
   listPanes,
-  MAX_PANES,
   splitPane,
 } from "@/lib/split-layout";
 import type { SplitLayout } from "@/lib/split-layout";
 import {
-  applyThreadOpenToLayout,
   applyThreadPaneActionToLayout,
   createSinglePaneLayout,
   focusedPaneRoute,
@@ -26,18 +23,6 @@ function twoPaneLayout(): SplitLayout {
       threadId: "thread-2",
     },
   );
-}
-
-function eightPaneLayout(): SplitLayout {
-  let layout = twoPaneLayout();
-  for (let index = 3; index <= MAX_PANES; index += 1) {
-    layout = applyThreadOpenToLayout(
-      layout,
-      { projectId: "p1", threadId: `thread-${index}` },
-      "right",
-    );
-  }
-  return layout;
 }
 
 describe("mixed page navigation", () => {
@@ -77,62 +62,6 @@ describe("mixed page navigation", () => {
       subPath: "work/today.md",
     });
     expect(focusedPaneRoute(after)).toBe("/plugins/notes/notes/work/today.md");
-  });
-});
-
-describe("applyThreadOpenToLayout", () => {
-  it("splits from the focused pane and focuses the opened thread", () => {
-    const before = twoPaneLayout();
-    const after = applyThreadOpenToLayout(
-      before,
-      { projectId: "p2", threadId: "thread-3" },
-      "down",
-    );
-
-    expect(listPanes(after.root)).toHaveLength(3);
-    expect(findPaneByThread(after.root, "thread-3")?.paneId).toBe(
-      after.focusedPaneId,
-    );
-  });
-
-  it("focuses an already-open thread instead of duplicating it", () => {
-    const before = twoPaneLayout();
-    const after = applyThreadOpenToLayout(
-      before,
-      { projectId: "p1", threadId: "thread-1" },
-      "right",
-    );
-
-    expect(listPanes(after.root)).toHaveLength(2);
-    expect(after.focusedPaneId).toBe("pane-1");
-  });
-
-  it("creates panes five through eight, then replaces the focused pane for a ninth open", () => {
-    const eight = eightPaneLayout();
-    const focusedPaneId = eight.focusedPaneId;
-
-    expect(listPanes(eight.root)).toHaveLength(MAX_PANES);
-    expect(eight.root).toMatchObject({
-      type: "split",
-      dir: "row",
-      sizes: Array.from({ length: MAX_PANES }, () => 1 / MAX_PANES),
-    });
-    for (let index = 5; index <= MAX_PANES; index += 1) {
-      expect(findPaneByThread(eight.root, `thread-${index}`)).not.toBeNull();
-    }
-
-    const after = applyThreadOpenToLayout(
-      eight,
-      { projectId: "p2", threadId: "thread-9" },
-      "left",
-    );
-
-    expect(listPanes(after.root)).toHaveLength(MAX_PANES);
-    expect(after.focusedPaneId).toBe(focusedPaneId);
-    expect(findPaneByThread(after.root, "thread-9")?.paneId).toBe(
-      focusedPaneId,
-    );
-    expect(findPaneByThread(after.root, "thread-8")).toBeNull();
   });
 });
 

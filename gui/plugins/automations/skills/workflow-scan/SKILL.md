@@ -29,6 +29,13 @@ You are the lead of a Workflow scan the user started on their own computer. It r
    No working Python: stop. Tell the user the scan needs Python 3.8 or newer from python.org.
    If it prints `0 slices`, tell the user no chats were found and stop. Read `$d/stats.json` (counts and `already_automated`). Also run `room-cli loop list --project "$ROOM_PROJECT_ID"` to see existing loops.
 2. **Readers:** one per slice, each in its own cloud sandbox, on the user's own login. Use your own agent: on Claude Code, `claude-code claude-haiku-5-5`; on Codex, `codex gpt-6.1-terra`.
+   On another agent (Antigravity, Cursor, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
+   Else use Codex's.
+   A Codex reader uses only a model that `room-cli provider models codex` lists.
+   Cloud refuses other Codex models.
+   A refused reader still uses one of the plan's new Cloud threads.
+   No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
+   Neither agent has a reader model: stop. Tell the user the readers need Claude Code or Codex.
    ```
    "$py" "$s/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```

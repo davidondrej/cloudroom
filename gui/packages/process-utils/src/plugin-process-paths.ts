@@ -103,8 +103,8 @@ function ownPrivateDir(realDataDir: string, name: string, create = true): string
 }
 
 // Plugin processes can run for days, and keep running or loading the files in
-// their temp folder: the Codex Command Guard, Pi's extension, Claude's skill
-// plugins. Nothing less trusted than Cloudroom may write that folder, so it is
+// their temp folder: the Codex Command Guard, Pi's extension. Nothing less
+// trusted than Cloudroom may write that folder, so it is
 // never the OS temp folder. Other accounts can write Linux's /tmp. Code that
 // runs as this account in a sandbox can write the account's own temp folder:
 // macOS Read-only Mac commands may write /tmp/cloudroom.* (all of

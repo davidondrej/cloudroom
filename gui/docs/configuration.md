@@ -707,6 +707,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `appearance.showSubagentBar`     | `false` hides the subagent bar under thread titles  |
 | `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours) or `cloud` |
 | `defaults.showUltraEfforts`       | `true` adds Claude Ultracode and Codex Ultra to the effort menu (default `false`) |
+| `defaults.favoriteModels`         | Starred model ids per harness, listed first in the model picker (default `{}`) |
 
 By project (`project`) is the default for `sidebar.organizationMode` when no
 value is saved. Existing server and legacy browser choices are preserved.
@@ -805,10 +806,8 @@ newly opened panes, closing the maximized pane restores the surviving layout,
 and both the split tree and maximized pane restore after reload. Compact
 viewports show the ordinary single-page surface while preserving that desktop
 layout state.
-It also enables explicit split placement through
-`bb thread open <thread-id> --split right|down|left|top|replace` and the matching
-SDK request, plus pane presentation controls through
-`bb thread pane maximize|restore|toggle|spotlight|clear-spotlight [thread-id]` and
+It also enables pane presentation controls through
+`room-cli thread pane maximize|restore|toggle|spotlight|clear-spotlight [thread-id]` and
 `sdk.threads.paneAction({ threadId, action })`. Pane actions apply only when the
 target thread is already open in a multi-pane app window; the response reports
 how many connected clients received the broadcast. `spotlight` focuses the

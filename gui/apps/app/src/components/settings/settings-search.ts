@@ -151,6 +151,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Theme", "dark mode light mode system color scheme"],
     ["Corners", "rounded sharp radius"],
     ["Show Cloudroom name", "logo brand wordmark title top bar video"],
+    ["Project logos", "project icon favicon logo picker menu image"],
     ["Palette", "colors custom theme"],
     ["Favicon color", "icon dock tab"],
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],

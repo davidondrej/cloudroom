@@ -169,6 +169,35 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       expect(existsSync(path.join(base, "notes.ignored"))).toBe(false);
     }));
 
+  it("drops `_build` and `deps` only beside a mix.exs (#3991)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      writeFileSync(path.join(tree, ".gitignore"), "_build/\ndeps/\n");
+      writeFileSync(path.join(tree, "mix.exs"), "");
+      for (const dir of ["_build", "deps", "docs/deps"]) {
+        mkdirSync(path.join(tree, dir), { recursive: true });
+        writeFileSync(path.join(tree, dir, "file"), dir);
+      }
+
+      expect(
+        await saveWorktreeWork(
+          tree,
+          notes,
+          "cloudroom/saved-env",
+          undefined,
+          () => undefined,
+        ),
+      ).toBe("room/task");
+      const kept = `${notes}.ignored`;
+      expect(existsSync(path.join(kept, "_build"))).toBe(false);
+      expect(existsSync(path.join(kept, "deps"))).toBe(false);
+      expect(
+        readFileSync(path.join(kept, "docs", "deps", "file"), "utf8"),
+      ).toBe("docs/deps");
+    }));
+
   it("lets saved notes win over older notes in the rebuilt folder", () =>
     withRepo(async (base, repo) => {
       const tree = path.join(base, "tree");
