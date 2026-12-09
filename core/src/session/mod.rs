@@ -836,9 +836,7 @@ impl Manager {
         } else {
             None
         };
-        let Some(gateway_kind) = gateway_kind else {
-            return None;
-        };
+        let gateway_kind = gateway_kind?;
         let busy: Vec<_> = local
             .sessions
             .values()

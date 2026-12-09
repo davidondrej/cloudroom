@@ -268,7 +268,7 @@ Terminals opened in a session run in that session's container. Terminals without
 ### What does not work, or is unverified
 
 - **Previews:** a dev server must listen on `0.0.0.0`; `127.0.0.1` or `::1` gets a clear error, because Core dials the container's IP. Only [tunnel mode](previews.md#machines-without-inbound-ssh) (`previews.py --tunnel`) works. SSH-mode previews refuse container servers. Two threads may both serve the same port; the first one's preview stays, and the second is asked to use another port. Previews from a container have not been run against a real engine yet.
-- **OpenClaw** refuses to start, because its gateway runs on the host.
+- **OpenClaw** and **Hermes v0.23+** refuse to start, because their shared gateway runs every session's tools on the host.
 - **Chromium** runs with `--no-sandbox` (set in the image): without capabilities it can make neither of its own sandboxes, and the container is the boundary. A headless Chromium starts in the image; computer use driving it has not been tested.
 - **Upgrades** (`update.py upgrade`) install the new image files and build `cloudroom-sandbox:<new version>` as `cloudroom` before Core stops, then point `storage.json` at it after the swap (and back on a rollback). A failed build is reported in the upgrade's notes and keeps the old image. This needs the release folder to include `install/sandbox/`.
 - Tested on Docker 29 with the image above (`tests/sandbox_e2e.rs` and an ignored `Workload` test, run with `--ignored`). Podman has not been run.

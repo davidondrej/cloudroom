@@ -803,6 +803,16 @@ async fn explain_error(
 }
 
 pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
+    // As OpenClaw's: the shared gateway runs every session's tools on the server, so a session container would only
+    // look contained.
+    if uses_gateway(profile)
+        && (config.storage.as_ref()).is_some_and(|p| p.sandbox.is_some() && p.scope.is_some())
+    {
+        return Err(invalid(
+            "Hermes v0.23+ can't run in a session container yet: its shared gateway runs every session's tools on the server"
+                .into(),
+        ));
+    }
     if profile.home.canonicalize()? != config.account_home.join(".hermes").canonicalize()? {
         return Err(invalid(
             "Hermes home must belong to the configured agent account".into(),
