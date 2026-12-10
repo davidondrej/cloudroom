@@ -4,6 +4,7 @@ import { createStore } from "jotai";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   closePanesForThreadsAtom,
+  focusedPaneThreadIdAtom,
   maximizedPaneIdAtom,
   MAXIMIZED_PANE_STORAGE_KEY,
   splitLayoutAtom,
@@ -188,5 +189,27 @@ describe("closePanesForThreadsAtom", () => {
       focusedRoute: null,
     });
     expect(countPanes(store.get(splitLayoutAtom)!.root)).toBe(2);
+  });
+});
+
+describe("focusedPaneThreadIdAtom", () => {
+  it("names the thread in the focused pane only", () => {
+    const store = createStore();
+    expect(store.get(focusedPaneThreadIdAtom)).toBeNull();
+
+    store.set(splitLayoutAtom, singlePane("thread-1"));
+    expect(store.get(focusedPaneThreadIdAtom)).toBe("thread-1");
+
+    store.set(splitLayoutAtom, twoPanes());
+    expect(store.get(focusedPaneThreadIdAtom)).toBe("thread-2");
+  });
+
+  it("is null when the focused pane holds no thread", () => {
+    const store = createStore();
+    store.set(splitLayoutAtom, {
+      root: { type: "pane", paneId: "pane-1", content: { kind: "new-thread" } },
+      focusedPaneId: "pane-1",
+    });
+    expect(store.get(focusedPaneThreadIdAtom)).toBeNull();
   });
 });
