@@ -91,6 +91,7 @@ impl Config {
             "antigravity" => Kind::Antigravity,
             "openclaw" => Kind::OpenClaw,
             "agent-zero" => Kind::AgentZero,
+            "qwen-code" => Kind::QwenCode,
             _ => return Err(io::Error::other("unsupported CLOUDROOM_HARNESS")),
         };
         let account_home: PathBuf = required("CLOUDROOM_ACCOUNT_HOME")?.into();
@@ -164,6 +165,7 @@ impl Config {
             (Kind::Antigravity, "agy", ".gemini/antigravity-cli"),
             // Agent Zero's bridge; the agent itself is the user's own server (ADR 20261116-153548).
             (Kind::AgentZero, "a0", ".agent-zero"),
+            (Kind::QwenCode, "qwen", ".qwen"),
         ] {
             let home = account_home.join(home);
             let binary = [
