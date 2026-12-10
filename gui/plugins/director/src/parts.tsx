@@ -2,8 +2,6 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import { experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as AgentPicker, experimental_useProviders as useProviders, useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
-import { Button } from "@cloudroom/shared-ui/button";
-import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
 import { MAX_FALLBACKS, agentKey, sameAgentCore, type AgentSpec } from "./failover.js";
 import { DEFAULT_GOAL, directorState, isAutonomous, patchForState, type DirectorState, type Lesson } from "./learn.js";
@@ -124,52 +122,6 @@ export function Tile({ icon, color, size = 20 }: { icon: string; color: string; 
     >
       <Glyph icon={icon} size={size * 0.65} />
     </span>
-  );
-}
-
-/** A text box that saves when the user leaves it. Its `key` is the saved text, so a save or reset redraws it. */
-export function Prompt({ value, fallback, rows, max, className = "", reset = "outline", onSave }: { value: string; fallback: string; rows: number; max: number; className?: string; reset?: "outline" | "secondary"; onSave(next: string): void }) {
-  const [draft, setDraft] = useState(value);
-  const commit = (next: string) => {
-    const text = next.trim() || fallback;
-    setDraft(text);
-    if (text !== value) onSave(text);
-  };
-  return (
-    <div className="space-y-1.5">
-      <Textarea rows={rows} maxLength={max} value={draft} onChange={(event) => setDraft(event.target.value)} onBlur={() => commit(draft)} className={`font-mono text-xs ${className}`} />
-      {value !== fallback ? (
-        <Button variant={reset} size="sm" onMouseDown={(event) => event.preventDefault()} onClick={() => commit(fallback)}>
-          Reset to default
-        </Button>
-      ) : null}
-    </div>
-  );
-}
-
-/** Minutes between pings. Typed freely, saved on leaving the box or on Enter. Its `key` is the saved number. */
-export function Minutes({ value, className = "", onSave }: { value: number; className?: string; onSave(next: number): void }) {
-  const [draft, setDraft] = useState(String(value));
-  const commit = () => {
-    const typed = Math.round(Number(draft));
-    const minutes = draft.trim() === "" || Number.isNaN(typed) ? value : Math.min(1440, Math.max(1, typed));
-    setDraft(String(minutes));
-    if (minutes !== value) onSave(minutes);
-  };
-  return (
-    <Input
-      type="number"
-      min={1}
-      max={1440}
-      aria-label="Minutes between pings"
-      className={`h-8 w-20 ${className}`}
-      value={draft}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") commit();
-      }}
-    />
   );
 }
 

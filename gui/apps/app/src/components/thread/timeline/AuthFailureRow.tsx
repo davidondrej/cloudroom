@@ -315,9 +315,16 @@ function AddedClaudeInlineSignIn({
             </Button>
           </div>
           <p className="text-muted-foreground">
-            {step.second
-              ? "Approve once more in your browser for Cloud (2 of 2)."
-              : "Approve in your browser (1 of 2). This updates automatically."}
+            {(() => {
+              const target = account.email ? maskEmails(account.email, privacy) : null;
+              return step.second
+                ? target
+                  ? `Approve ${target} once more in your browser for Cloud (2 of 2).`
+                  : "Approve once more in your browser for Cloud (2 of 2)."
+                : target
+                  ? `Approve ${target} in your browser (1 of 2). This updates automatically.`
+                  : "Approve in your browser (1 of 2). This updates automatically.";
+            })()}
           </p>
           <div className="max-w-sm rounded-md border border-input px-2 py-1">
             <CopyableInlineLabel text={step.url} label="Copy sign-in link" successMessage="Sign-in link copied." />
@@ -364,8 +371,19 @@ function AddedClaudeInlineSignIn({
         </div>
       )}
       {error ? (
-        <p role="alert" className="text-xs text-destructive">
-          {maskEmails(error, privacy)}
+        <p role="alert" className="text-xs leading-relaxed text-destructive">
+          {error.split(/([\w.+-]+@[\w-]+(?:\.[\w-]+)+)/g).map((part, index) =>
+            index % 2 === 1 ? (
+              <span
+                key={index}
+                className="mx-0.5 inline-block rounded bg-foreground/[0.10] px-1.5 py-px font-medium text-foreground"
+              >
+                {maskEmails(part, privacy)}
+              </span>
+            ) : (
+              part
+            ),
+          )}
         </p>
       ) : null}
     </div>

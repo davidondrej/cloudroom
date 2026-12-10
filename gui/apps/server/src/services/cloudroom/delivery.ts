@@ -375,9 +375,10 @@ export class CloudDelivery {
                 return { sessionId: accepted.session_id, transfer, code: codeFrom ? threadCode(this.rt.host.deps, codeFrom, transfer) : null };
               }),
       ]);
-      // A side chat switched agent or model while this start ran: drop the old session; the next tick starts the new one.
-      const now = binding(this.rt.host.db, threadId);
-      if (sideChat && (this.rt.host.getThread(threadId)?.providerId !== harness || now?.model !== saved.model || now?.startRequestId !== saved.startRequestId)) {
+      // The thread switched agent or model while this start ran (lifecycle.ts `switchUnstarted`): drop the old session;
+      // the next tick starts the new one.
+      const now = binding(this.rt.host.db, threadId), switched = this.rt.host.getThread(threadId)?.providerId !== harness || now?.startRequestId !== saved.startRequestId;
+      if (!fork && (switched || (sideChat && now?.model !== saved.model))) {
         void client.close(started.sessionId, randomUUID()).catch(() => {});
         return null;
       }

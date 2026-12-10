@@ -1,4 +1,6 @@
+import { eq } from "drizzle-orm";
 import {
+  cloudroomThreads,
   getEnvironment,
   getProjectExecutionDefaults,
   getStoredProviderModelCatalog,
@@ -385,9 +387,15 @@ export async function resolveExistingThreadExecutionPlan(
     parentThread !== null
       ? getLastExecutionOptions(deps, parentThread.id)
       : null;
+  // A Cloud thread runs the model its Core binding names; the last turn's can be an earlier agent's (a switch before
+  // the first start, say).
+  const cloudModel = thread.executionTarget === "cloud"
+    ? deps.db.select({ model: cloudroomThreads.model }).from(cloudroomThreads).where(eq(cloudroomThreads.threadId, thread.id)).get()?.model
+    : undefined;
   const model = resolveRequiredField<string>([
     args.input.model?.value,
     thread.modelOverride ?? undefined,
+    cloudModel,
     lastExecution?.model,
     projectExecution?.model,
   ]);

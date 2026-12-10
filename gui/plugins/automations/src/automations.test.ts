@@ -19,6 +19,8 @@ import type { PluginCliRegistration } from "@cloudroom/plugin-sdk";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   claimAutomationScheduledRun,
+  claimAutomationScriptTick,
+  finishAutomationScriptTick,
   closeAutomationRun,
   closeRunForSignIn,
   createAutomation,
@@ -40,6 +42,7 @@ import {
   setAutomationRunThread,
   updateAutomation,
   retryPausedAutomations,
+  recoverFailedRun,
   AUTOMATION_RETRY_DELAYS_MS,
   getAutomationScriptSource,
   type Db,
@@ -692,6 +695,14 @@ describe("automation data access", () => {
     expect(restored?.runCount).toBe(1);
     expect(restored?.consecutiveFailures).toBe(1);
     expect(restored?.lastRunStatus).toBe("failed");
+  });
+
+  it("a quiet script tick that works clears the loop's failed status (#4042)", () => {
+    const db = createTestDb();
+    const at = failTwice(db, Date.UTC(2026, 0, 1, 9));
+    const tick = claimAutomationScriptTick(db, { automationId: "auto_test", expectedNextRunAt: at, newNextRunAt: at + 1, now: at })!;
+    expect(finishAutomationScriptTick(db, { runId: tick.runId, status: "skipped", now: at }).notify).toBe(true);
+    expect(getAutomation(db, "auto_test")?.lastRunStatus).toBe("skipped");
   });
 
   it("a run that ends the failure streak cancels the waiting retry, back to the schedule (#3793)", () => {
@@ -2288,6 +2299,110 @@ describe("automation service", () => {
       closeAutomationRun(db, { runId: next.id, status: "succeeded", now: 3 });
       await expect(report()).rejects.toThrow("Nothing to report");
     }
+  });
+
+  it("a Run now whose thread start failed, but whose thread ran and reported done, shows as succeeded (#4020)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, Date.now() + 3_600_000, "auto_test", "0 9 * * *");
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations: async () => ({ reports: [] }), status: async () => ({ signedOut: false }) };
+    // Core links the thread it made, then its start fails, like a Claude Code CLI the first check didn't find.
+    const spawn = async (input: { requestId: string }) => {
+      service.linkThread({ runId: input.requestId, threadId: "thr_run" });
+      throw new Error("Command thread.start failed: could not find the Claude Code CLI");
+    };
+    const bb = { ...base, sdk: { ...base.sdk, cloudroom, threads: { ...base.sdk.threads, spawn } } } as never;
+    const service = createAutomationService({ bb, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const { run } = await service.run({ projectId: "proj_test", automationId: automation.id });
+    await vi.waitFor(() => expect(getAutomationRun(db, run.id)?.status).toBe("failed"));
+    await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [] });
+    expect(getAutomationRun(db, run.id)).toMatchObject({ status: "succeeded", error: null, failureKind: null });
+    expect(getAutomation(db, automation.id)).toMatchObject({ lastRunStatus: "succeeded", lastError: null, consecutiveFailures: 0, nextRunAt: automation.nextRunAt });
+  });
+
+  it("a Run now that recovers cancels an older scheduled run's waiting retry (#4020)", () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000, "auto_test", "0 9 * * *");
+    const claim = claimAutomationScheduledRun(db, { automationId: automation.id, expectedNextRunAt: 1000, newNextRunAt: 9 * 3_600_000, now: 1000 });
+    closeAutomationRun(db, { runId: (claim as { run: { id: string } }).run.id, status: "failed", error: "x", now: 2000 });
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 3000 });
+    closeAutomationRun(db, { runId: run.id, status: "failed", error: "Command thread.start failed", now: 4000 });
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(62_000);
+    expect(recoverFailedRun(db, run.id, 5000)).toBe(true);
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(9 * 3_600_000);
+  });
+
+  it("a run that fails while its done report uploads still recovers (#4020)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, Date.now() + 3_600_000, "auto_test", "0 9 * * *");
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 1 });
+    setAutomationRunThread(db, { runId: run.id, threadId: "thr_run" });
+    const automations = async (input: { action: string }) => {
+      if (input.action === "report") closeAutomationRun(db, { runId: run.id, status: "failed", error: "Command thread.start failed", now: 2 });
+      return { reports: [] };
+    };
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations, status: async () => ({ signedOut: false }) };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, cloudroom } } as never, db, pluginDataDir: "/tmp", serverUrl: "" });
+    await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [] });
+    expect(getAutomationRun(db, run.id)?.status).toBe("succeeded");
+  });
+
+  it("a scheduled run that fails while its report with --next uploads keeps that --next time (#4020)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.UTC(2026, 0, 1, 10));
+    onTestFinished(() => void vi.useRealTimers());
+    const db = createTestDb();
+    const now = Date.now();
+    const automation = createScheduledAutomation(db, now, "auto_test", "0 9 * * *");
+    const claim = claimAutomationScheduledRun(db, { automationId: automation.id, expectedNextRunAt: now, newNextRunAt: now + 23 * 3_600_000, now });
+    const runId = (claim as { run: { id: string } }).run.id;
+    setAutomationRunThread(db, { runId, threadId: "thr_run" });
+    const automations = async (input: { action: string }) => {
+      if (input.action === "report") closeAutomationRun(db, { runId, status: "failed", error: "Command thread.start failed", now });
+      return { reports: [] };
+    };
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations, status: async () => ({ signedOut: false }) };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, cloudroom } } as never, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const result = await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [], nextMs: 2 * 3_600_000 });
+    expect(result.nextRunAt).toBe(now + 2 * 3_600_000);
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(now + 2 * 3_600_000);
+    expect(getAutomationRun(db, runId)?.status).toBe("succeeded");
+  });
+
+  it("a done report that overlaps a failed one for the same run leaves the run failed (#4020)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, Date.now() + 3_600_000, "auto_test", "0 9 * * *");
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 1 });
+    setAutomationRunThread(db, { runId: run.id, threadId: "thr_run" });
+    const saves: (() => void)[] = [];
+    const automations = (input: { action: string }) =>
+      input.action === "report" ? new Promise((resolve) => saves.push(() => resolve({ reported: true }))) : Promise.resolve({ reports: [] });
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations, status: async () => ({ signedOut: false }) };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, cloudroom } } as never, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const report = (outcome: "done" | "failed") => service.report({ threadId: "thr_run", outcome, confidence: "high", reason: "ok", actions: [] });
+    const done = report("done");
+    const failed = report("failed");
+    await vi.waitFor(() => expect(saves).toHaveLength(2));
+    closeAutomationRun(db, { runId: run.id, status: "failed", error: "Command thread.start failed", now: 2 });
+    saves[0]!();
+    await done;
+    saves[1]!();
+    await failed;
+    expect(getAutomationRun(db, run.id)?.status).toBe("failed");
+  });
+
+  it("the scheduler's recovery leaves a failed run alone once its loop paused (#4020)", () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000, "auto_test", "0 9 * * *");
+    const claim = claimAutomationScheduledRun(db, { automationId: automation.id, expectedNextRunAt: 1000, newNextRunAt: 9 * 3_600_000, now: 1000 });
+    const runId = (claim as { run: { id: string } }).run.id;
+    closeAutomationRun(db, { runId, status: "failed", error: "x", now: 2000 });
+    setAutomationEnabled(db, { projectId: "proj_test", automationId: automation.id, enabled: false, nextRunAt: null });
+    expect(recoverFailedRun(db, runId, 3000, { onlyRetry: true })).toBe(false);
+    expect(getAutomationRun(db, runId)?.status).toBe("failed");
   });
 
   it("a Cloud loop run's thread that Teleport to Local moved here reports through the website, with --next or --cloud (#3566)", async () => {

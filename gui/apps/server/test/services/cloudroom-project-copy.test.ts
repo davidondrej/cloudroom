@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
@@ -256,6 +256,23 @@ it("removes GitHub tokens from a failed clone's Git output before it is shown (#
   expect(safe).toContain("Authentication failed for 'https://github.com/o/r.git/'");
   // A whole login, apostrophes included, but never an `@` past the host, like a query's email.
   expect(safe).toContain("see https://[secret removed]@example.org/x or https://example.org?email=a@b.org");
+});
+
+it("a clone whose checkout fails names the cause Git gave, not the footer after it, without URL secrets (#3784)", () => {
+  const footer = ["warning: Clone succeeded, but checkout failed.", "You can inspect what was checked out with 'git status'", "and retry with 'git restore --source=HEAD :/'"];
+  // Fake secrets only.
+  const id = "4".repeat(64), signed = `https://lfs.example/o/r/${id}?X-Amz-Signature=FAKEsig&token=FAKEtok#FAKEfrag`;
+  const lfs = gitSaid([`Error downloading object: big.bin (4444444): Smudge error: Error downloading big.bin (${id}): Get ${signed} [404] Object does not exist on the server`,
+    `Errors logged to '/code/${"p".repeat(120)}.cloudroom-clone/.git/lfs/logs/1.log'.`, "Use `git lfs logs last` to view the log.", "error: external filter 'git-lfs filter-process' failed", `fatal: big.bin: smudge filter lfs failed for http:///user:FAKE@host/repo/ '/objects/sample?sig=FAKE two' (${signed}).`, ...footer].join("\n"));
+  expect(lfs).toMatch(/^Error downloading object: .* \[link hidden\] \[404\] Object does not exist on the server\n[\s\S]*fatal: big\.bin: smudge filter lfs failed for \[link hidden\] '\[link hidden\] two' \[link hidden\]$/);
+  expect(lfs).not.toMatch(/FAKE/);
+  // Punctuation after a link is hidden too; only a quote stays, so cloneHint's /repository .*not found/ still finds Git's line.
+  expect(gitSaid("fatal: repository 'https://x:ghp_FAKE@github.com/o/r/'' not found")).toBe("fatal: repository '[link hidden]' not found");
+  expect(gitSaid("redirected to http://h/r?proof=FAKE..:;) and https://gitlab.com/o/r?private_token=glpat-FAKEFAKEFAKEFAKE...\nfatal: repository 'https://x:ghp_FAKE@github.com/o/r/' not found"))
+    .toBe("redirected to [link hidden] and [link hidden]\nfatal: repository '[link hidden]' not found");
+  expect(gitSaid([`error: unable to create file ${"a".repeat(300)}.txt: File name too long`, "fatal: unable to checkout working tree", ...footer].join("\n"))).toMatch(/File name too long\nfatal: unable to checkout working tree$/);
+  // All Git said stays, as before.
+  expect(gitSaid(footer.join("\n"))).toBe(footer.join("\n"));
 });
 
 it("a project folder on this computer decides its repo: its own checkout's origin is saved, not the repo it was added inside (#1850) or an old one (#2548)", async () => {

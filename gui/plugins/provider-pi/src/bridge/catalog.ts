@@ -74,9 +74,14 @@ export function getSupportedThinkingLevels(
   });
 }
 
+type PiModelMeta = {
+  parameterCounts?: Readonly<Record<string, string>>;
+  modelInfo?: Readonly<Record<string, NonNullable<AvailableModel["modelInfo"]>>>;
+};
+
 function toCatalogModel(
   model: PiRpcModel,
-  parameterCounts?: Readonly<Record<string, string>>,
+  meta?: PiModelMeta,
 ): PiCatalogModel | undefined {
   if (
     typeof model.id !== "string" ||
@@ -86,7 +91,8 @@ function toCatalogModel(
   ) {
     return undefined;
   }
-  const parameterCount = parameterCounts?.[model.id];
+  const parameterCount = meta?.parameterCounts?.[model.id];
+  const modelInfo = meta?.modelInfo?.[model.id];
   return {
     id: model.id,
     input: Array.isArray(model.input)
@@ -99,6 +105,7 @@ function toCatalogModel(
     reasoning: model.reasoning === true,
     supportedThinkingLevels: getSupportedThinkingLevels(model),
     ...(parameterCount ? { parameterCount } : {}),
+    ...(modelInfo ? { modelInfo } : {}),
   };
 }
 
@@ -157,19 +164,55 @@ function piModelsFilePath(cwd: string, env: NodeJS.ProcessEnv): string {
 }
 
 /** Optional sibling metadata file (`model-meta.json`) written by wrappers like provider-uncensored. */
-function readModelParameterCounts(modelsPath: string): Record<string, string> | undefined {
+function readModelMeta(modelsPath: string): PiModelMeta | undefined {
   try {
     const raw = JSON.parse(readFileSync(join(modelsPath, "..", "model-meta.json"), "utf8")) as {
       parameterCounts?: unknown;
+      modelInfo?: unknown;
     };
-    if (!raw?.parameterCounts || typeof raw.parameterCounts !== "object" || Array.isArray(raw.parameterCounts)) {
-      return undefined;
+    let parameterCounts: Record<string, string> | undefined;
+    if (raw?.parameterCounts && typeof raw.parameterCounts === "object" && !Array.isArray(raw.parameterCounts)) {
+      const counts: Record<string, string> = {};
+      for (const [id, value] of Object.entries(raw.parameterCounts as Record<string, unknown>)) {
+        if (typeof value === "string" && value.trim().length > 0) counts[id] = value.trim();
+      }
+      if (Object.keys(counts).length > 0) parameterCounts = counts;
     }
-    const counts: Record<string, string> = {};
-    for (const [id, value] of Object.entries(raw.parameterCounts as Record<string, unknown>)) {
-      if (typeof value === "string" && value.trim().length > 0) counts[id] = value.trim();
+    let modelInfo: Record<string, NonNullable<AvailableModel["modelInfo"]>> | undefined;
+    if (raw?.modelInfo && typeof raw.modelInfo === "object" && !Array.isArray(raw.modelInfo)) {
+      const map: Record<string, NonNullable<AvailableModel["modelInfo"]>> = {};
+      for (const [id, entry] of Object.entries(raw.modelInfo as Record<string, unknown>)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const item = entry as Record<string, unknown>;
+        const info: NonNullable<AvailableModel["modelInfo"]> = {};
+        if (typeof item.creator === "string" && item.creator.trim()) info.creator = item.creator.trim();
+        if (typeof item.parameters === "string" && item.parameters.trim()) info.parameters = item.parameters.trim();
+        if (typeof item.contextWindow === "number" && Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
+          info.contextWindow = item.contextWindow;
+        }
+        if (typeof item.vision === "boolean") info.vision = item.vision;
+        if (typeof item.zeroDataRetention === "boolean") info.zeroDataRetention = item.zeroDataRetention;
+        if (item.creditsPer1M && typeof item.creditsPer1M === "object" && !Array.isArray(item.creditsPer1M)) {
+          const c = item.creditsPer1M as Record<string, unknown>;
+          if (typeof c.input === "number" && Number.isFinite(c.input) && c.input >= 0 && typeof c.output === "number" && Number.isFinite(c.output) && c.output >= 0) {
+            info.creditsPer1M = {
+              input: c.input,
+              output: c.output,
+              ...(typeof c.cachedInput === "number" && Number.isFinite(c.cachedInput) && c.cachedInput >= 0
+                ? { cachedInput: c.cachedInput }
+                : {}),
+            };
+          }
+        }
+        if (Object.keys(info).length > 0) map[id] = info;
+      }
+      if (Object.keys(map).length > 0) modelInfo = map;
     }
-    return Object.keys(counts).length > 0 ? counts : undefined;
+    if (!parameterCounts && !modelInfo) return undefined;
+    return {
+      ...(parameterCounts ? { parameterCounts } : {}),
+      ...(modelInfo ? { modelInfo } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -385,10 +428,10 @@ async function spawnCatalog(
   return {
     async listModels() {
       const { active, raw } = await fetchGeneration();
-      const parameterCounts = readModelParameterCounts(active.modelsPath);
+      const meta = readModelMeta(active.modelsPath);
       const models: PiCatalogModel[] = [];
       for (const model of raw) {
-        const catalogModel = toCatalogModel(model, parameterCounts);
+        const catalogModel = toCatalogModel(model, meta);
         if (catalogModel) {
           models.push(catalogModel);
         } else {

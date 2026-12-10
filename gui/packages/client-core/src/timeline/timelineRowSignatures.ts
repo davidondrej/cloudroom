@@ -373,6 +373,16 @@ function computeTimelineRowRenderSignature(row: ThreadTimelineViewRow): string {
         row.systemKind,
         row.title,
         row.detail,
+        row.planLimit,
+        row.refusal,
+        row.outage,
+        row.planLimitSwitch?.from,
+        row.planLimitSwitch?.to,
+        row.planLimitSwitch?.resend,
+        row.planLimitSwitch?.at,
+        row.planLimitAccountSwitch?.provider,
+        row.planLimitAccountSwitch?.from,
+        row.planLimitAccountSwitch?.to,
       ]);
     case "bundle-summary":
     case "step-summary":

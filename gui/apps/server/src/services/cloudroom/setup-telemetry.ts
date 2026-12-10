@@ -4,7 +4,7 @@ import { cpus, homedir, release, totalmem } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { getAppSettings } from "@cloudroom/db";
 import { stripTextGitUrlCredentials } from "@cloudroom/domain";
-import { execPortableFile, findCliExecutable, type KnownCli } from "@cloudroom/process-utils";
+import { execPortableFile, findCliExecutable } from "@cloudroom/process-utils";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppDeps } from "../../types.js";
 import { TELEMETRY_ID_FILE_NAME, type TelemetryExecution, type TelemetryValue } from "../system/telemetry.js";
@@ -73,8 +73,34 @@ export function reportCloudFailure(): void {
   void sendSnapshot("cloud_failed").catch(() => {});
 }
 
-export function reportCliInstall(cli: KnownCli, trigger: "claude_connect" | "codex_connect" | "local_thread" | "repair", outcome: "ok" | "failed", ms: number, message?: string | null): void {
-  capture("cli_install", () => ({ cli, trigger, outcome, ms, message: scrub(message) }));
+export type CliInstallTrigger = "claude_connect" | "codex_connect" | "local_thread" | "manual" | "auto_update" | "auto_install" | "repair";
+export interface CliInstallDetails {
+  action?: "install" | "update";
+  repair?: boolean;
+  code?: string | null;
+  exitCode?: number | null;
+  attempt?: number | null;
+  fromVersion?: string | null;
+  targetVersion?: string | null;
+  actualVersion?: string | null;
+  installed?: boolean | null;
+  saveToDb?: boolean;
+}
+
+export function reportCliInstall(cli: string, trigger: CliInstallTrigger, outcome: "ok" | "failed", ms: number, message?: string | null, details: CliInstallDetails = {}): void {
+  capture("cli_install", () => ({
+    cli: cli === "claude-code" ? "claude" : cli,
+    trigger, outcome, ms, message: scrub(message),
+    ...(details.action ? { action: details.action } : {}),
+    ...(details.repair !== undefined ? { repair: details.repair } : {}),
+    ...(details.code ? { code: details.code } : {}),
+    ...(details.exitCode != null ? { exit_code: details.exitCode } : {}),
+    ...(details.attempt != null ? { attempt: details.attempt } : {}),
+    ...(details.fromVersion ? { from_version: details.fromVersion } : {}),
+    ...(details.targetVersion ? { target_version: details.targetVersion } : {}),
+    ...(details.actualVersion ? { actual_version: details.actualVersion } : {}),
+    ...(details.installed != null ? { installed: details.installed } : {}),
+  }), {}, details.saveToDb !== false);
 }
 
 export function reportSignInFailed(message: string): void {
@@ -283,12 +309,12 @@ export function reportMacHelperDown(): void {
 }
 
 /** Telemetry must never break setup, so building or sending an event can't throw. `eventOnly` never reaches our database. */
-function capture(name: "setup_snapshot" | "agent_connect" | "cli_install" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install", properties: () => Record<string, TelemetryValue>, eventOnly: Record<string, TelemetryValue> = {}): void {
+function capture(name: "setup_snapshot" | "agent_connect" | "cli_install" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install", properties: () => Record<string, TelemetryValue>, eventOnly: Record<string, TelemetryValue> = {}, saveToDb = true): void {
   if (!sharingEnabled(deps)) return;
   try {
     const event: Record<string, TelemetryValue> = { ...properties(), seconds_since_first_launch: secondsSinceFirstLaunch() };
     deps.telemetry.capture({ name, properties: { ...event, ...eventOnly } });
-    if (event.outcome === "failed" || event.reason === "connect_failed" || event.reason === "cloud_failed") void save(name, event);
+    if (saveToDb && (event.outcome === "failed" || event.reason === "connect_failed" || event.reason === "cloud_failed")) void save(name, event);
   } catch (error) { deps?.logger.debug({ err: error, event: name }, "Setup telemetry failed"); }
 }
 

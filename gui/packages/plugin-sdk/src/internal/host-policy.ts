@@ -1134,6 +1134,107 @@ function validateProviderFallbackModels(
           value: rawParameterCount,
         });
       }
+      const rawModelInfo = record.modelInfo;
+      let modelInfo: PluginProviderFallbackModel["modelInfo"];
+      if (rawModelInfo !== undefined) {
+        if (
+          typeof rawModelInfo !== "object" ||
+          rawModelInfo === null ||
+          Array.isArray(rawModelInfo)
+        ) {
+          throw new Error(
+            `provider "${providerId}" ${field}.modelInfo must be an object`,
+          );
+        }
+        const raw = rawModelInfo as Record<string, unknown>;
+        const info: NonNullable<PluginProviderFallbackModel["modelInfo"]> = {};
+        if (raw.creator !== undefined) {
+          info.creator = requireNonBlankString({
+            providerId,
+            field: `${field}.modelInfo.creator`,
+            value: raw.creator,
+          });
+        }
+        if (raw.parameters !== undefined) {
+          info.parameters = requireNonBlankString({
+            providerId,
+            field: `${field}.modelInfo.parameters`,
+            value: raw.parameters,
+          });
+        }
+        if (raw.contextWindow !== undefined) {
+          if (
+            typeof raw.contextWindow !== "number" ||
+            !Number.isInteger(raw.contextWindow) ||
+            raw.contextWindow <= 0
+          ) {
+            throw new Error(
+              `provider "${providerId}" ${field}.modelInfo.contextWindow must be a positive integer`,
+            );
+          }
+          info.contextWindow = raw.contextWindow;
+        }
+        if (raw.vision !== undefined) {
+          if (typeof raw.vision !== "boolean") {
+            throw new Error(
+              `provider "${providerId}" ${field}.modelInfo.vision must be a boolean`,
+            );
+          }
+          info.vision = raw.vision;
+        }
+        if (raw.zeroDataRetention !== undefined) {
+          if (typeof raw.zeroDataRetention !== "boolean") {
+            throw new Error(
+              `provider "${providerId}" ${field}.modelInfo.zeroDataRetention must be a boolean`,
+            );
+          }
+          info.zeroDataRetention = raw.zeroDataRetention;
+        }
+        if (raw.creditsPer1M !== undefined) {
+          if (
+            typeof raw.creditsPer1M !== "object" ||
+            raw.creditsPer1M === null ||
+            Array.isArray(raw.creditsPer1M)
+          ) {
+            throw new Error(
+              `provider "${providerId}" ${field}.modelInfo.creditsPer1M must be an object`,
+            );
+          }
+          const c = raw.creditsPer1M as Record<string, unknown>;
+          if (
+            typeof c.input !== "number" ||
+            !Number.isFinite(c.input) ||
+            c.input < 0 ||
+            typeof c.output !== "number" ||
+            !Number.isFinite(c.output) ||
+            c.output < 0
+          ) {
+            throw new Error(
+              `provider "${providerId}" ${field}.modelInfo.creditsPer1M requires non-negative input and output`,
+            );
+          }
+          if (
+            c.cachedInput !== undefined &&
+            (typeof c.cachedInput !== "number" ||
+              !Number.isFinite(c.cachedInput) ||
+              c.cachedInput < 0)
+          ) {
+            throw new Error(
+              `provider "${providerId}" ${field}.modelInfo.creditsPer1M.cachedInput must be non-negative`,
+            );
+          }
+          info.creditsPer1M = Object.freeze({
+            input: c.input,
+            output: c.output,
+            ...(c.cachedInput === undefined
+              ? {}
+              : { cachedInput: c.cachedInput }),
+          });
+        }
+        if (Object.keys(info).length > 0) {
+          modelInfo = Object.freeze(info);
+        }
+      }
       return Object.freeze({
         id,
         displayName,
@@ -1142,6 +1243,7 @@ function validateProviderFallbackModels(
         defaultReasoningEffort,
         isDefault: record.isDefault,
         ...(parameterCount === undefined ? {} : { parameterCount }),
+        ...(modelInfo === undefined ? {} : { modelInfo }),
       });
     },
   );

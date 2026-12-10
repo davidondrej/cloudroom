@@ -1404,3 +1404,106 @@ it("This Mac's Codex bars read this computer's own login, never the saved accoun
     vi.unstubAllEnvs();
   }
 });
+
+// Sign in again passes --email (falling back if the CLI rejects it), catches a wrong account right after Step 1
+// before opening Tab 2 (setup-token), and blocks overwriting a revoked legacy account that lacks a saved org.
+it("Claude Sign in again stops after Step 1 on wrong account, guards revoked legacy rows, and falls back if --email fails", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const bin = path.join(dataDir, "bin");
+  await fs.mkdir(bin, { recursive: true });
+  const argsLog = path.join(dataDir, "claude-args.log");
+  const rejectEmailFlag = path.join(dataDir, "reject-email");
+  const fakeClaude = path.join(bin, "claude");
+  await fs.writeFile(
+    fakeClaude,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${argsLog}"
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  if [ -f "${rejectEmailFlag}" ] && printf '%s' "$*" | grep -q -- '--email'; then
+    echo "error: unknown option '--email'" >&2
+    exit 1
+  fi
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&state=test"
+  sleep 0.4
+  echo "Login successful"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '{"loggedIn":true,"email":"wrong@example.com","orgId":"org_wrong","subscriptionType":"max","planTier":"max_20x"}\\n'
+  exit 0
+fi
+if [ "$1" = "setup-token" ]; then
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&step=2"
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+  vi.stubEnv("HOME", dataDir);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(dataDir, "native"));
+  const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
+  await fs.mkdir(secrets, { recursive: true });
+  await fs.writeFile(
+    path.join(secrets, "legacy.json"),
+    JSON.stringify({ accessToken: "revoked", refreshToken: "", expiresAt: null }),
+  );
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 401 }));
+  const { bb, harness } = createFakePluginHost({ pluginId: "accounts", dataDir });
+  await bb.storage.kv.set("accounts:v1", [
+    { ...account("modern"), email: "right@example.com", org: "org_right", profile: "p1" },
+    { ...account("legacy"), email: "legacy@example.com", org: null, profile: null },
+  ]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["modern", "legacy"] });
+  try {
+    await plugin(bb);
+    // 1. Modern account: --email passed, wrong account caught immediately after Step 1, setup-token never runs.
+    const modern = (await harness.callRpc("claude.start", { id: "modern" })) as {
+      sessionId: string;
+    };
+    let polled: { status: string; message: string | null; authorizeUrl?: string | null } = {
+      status: "pending",
+      message: null,
+    };
+    await vi.waitFor(async () => {
+      polled = (await harness.callRpc("claude.poll", {
+        sessionId: modern.sessionId,
+      })) as typeof polled;
+      expect(polled.status).toBe("error");
+    });
+    expect(polled.message).toContain("Signed in as wrong@example.com, expected right@example.com.");
+    expect(polled.authorizeUrl).toBeNull();
+    const firstLog = await fs.readFile(argsLog, "utf8");
+    expect(firstLog).toContain("auth login --claudeai --email right@example.com");
+    expect(firstLog).not.toContain("setup-token");
+
+    // 2. Legacy account with no saved org + revoked token + CLI rejecting --email: falls back cleanly AND blocks wrong email.
+    await fs.writeFile(rejectEmailFlag, "1");
+    const legacy = (await harness.callRpc("claude.start", { id: "legacy" })) as {
+      sessionId: string;
+    };
+    await vi.waitFor(async () => {
+      polled = (await harness.callRpc("claude.poll", {
+        sessionId: legacy.sessionId,
+      })) as typeof polled;
+      expect(polled.status).toBe("error");
+    });
+    expect(polled.message).toContain("Signed in as wrong@example.com, expected legacy@example.com.");
+    const fullLog = await fs.readFile(argsLog, "utf8");
+    expect(fullLog).toContain("auth login --claudeai --email legacy@example.com");
+    expect(fullLog).toContain("auth login --claudeai\n");
+    expect(fullLog).not.toContain("setup-token");
+    // Neither account was overwritten.
+    const saved = (await bb.storage.kv.get("accounts:v1")) as { id: string; email: string }[];
+    expect(saved.map((entry) => [entry.id, entry.email])).toEqual([
+      ["modern", "right@example.com"],
+      ["legacy", "legacy@example.com"],
+    ]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});

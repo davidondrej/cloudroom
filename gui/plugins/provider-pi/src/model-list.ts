@@ -22,6 +22,7 @@ export interface PiCatalogModel {
   reasoning: boolean;
   supportedThinkingLevels: readonly string[];
   parameterCount?: string;
+  modelInfo?: AvailableModel["modelInfo"];
 }
 
 interface BuildPiAvailableModelsArgs {
@@ -67,6 +68,7 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
     isDefault: false,
     ...(isLocalProviderId(model.provider) ? { localOnly: true } : {}),
     ...(model.parameterCount ? { parameterCount: model.parameterCount } : {}),
+    ...(model.modelInfo ? { modelInfo: model.modelInfo } : {}),
   };
 }
 

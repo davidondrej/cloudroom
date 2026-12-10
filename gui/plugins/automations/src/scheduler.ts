@@ -205,7 +205,7 @@ async function recovered(
     recoverableRun(db, runId) === null ||
     (await savedReports(room, [runId], [])).runs.get(runId)?.status ===
       "failed" ||
-    !recoverFailedRun(db, runId, now)
+    !recoverFailedRun(db, runId, now, { onlyRetry: true })
   )
     return false;
   publishAutomationChange(room, automation.projectId, [

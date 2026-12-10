@@ -30,6 +30,10 @@ import {
 } from "@/lib/model-catalog-cache";
 import { sdk } from "@/lib/sdk";
 import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
+import {
+  AntigravityLoginPlace,
+  type AntigravityCloudDialogMode,
+} from "@/components/AntigravityCloudLogin";
 import { formatModelLoadErrorText } from "./model-load-error-message";
 import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 
@@ -141,6 +145,7 @@ export function ModelUnavailable({
   signInCommand,
   signInHint,
   onSignIn,
+  onAntigravityCloudSignIn,
   onDownloaded,
   hideLocalOnly = false,
 }: {
@@ -155,6 +160,8 @@ export function ModelUnavailable({
   signInHint?: string;
   /** Runs `signInCommand` on the machine this route checks models on. */
   onSignIn?: () => void;
+  /** Opens Cloud Antigravity sign-in directly from the picker. */
+  onAntigravityCloudSignIn?: (mode: AntigravityCloudDialogMode) => void;
   /** Called with the new model ID right after a local starter model finishes downloading. */
   onDownloaded?: (modelId: string) => void;
   /** Hides local starter model downloads (e.g. on Cloud threads). */
@@ -283,6 +290,35 @@ export function ModelUnavailable({
         onSignIn={startSignIn}
         onReload={() => retry.mutate(true)}
       />
+    );
+  }
+
+  if (onAntigravityCloudSignIn && !error && !failed) {
+    return (
+      <div className="flex min-h-40 flex-1 flex-col items-center justify-center gap-2.5 px-4 py-5 text-xs text-muted-foreground">
+        <AntigravityLoginPlace cloud />
+        <span className="flex items-center gap-1.5 text-center text-sm font-medium text-foreground">
+          {ProviderIcon ? <ProviderIcon className="size-4 shrink-0" /> : null}
+          Connect {providerLabel}
+        </span>
+        <span className="max-w-64 text-center">
+          Cloud needs its own Google login.
+        </span>
+        <Button
+          size="sm"
+          className="mt-1 h-8 px-4"
+          onClick={() => onAntigravityCloudSignIn("google")}
+        >
+          Sign in with Google
+        </Button>
+        <button
+          type="button"
+          className="font-medium text-muted-foreground hover:text-foreground hover:underline"
+          onClick={() => onAntigravityCloudSignIn("key")}
+        >
+          Use API key
+        </button>
+      </div>
     );
   }
 

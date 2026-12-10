@@ -253,6 +253,10 @@ const providerCliInstallErrorEventSchema = z.object({
   type: z.literal("error"),
   provider: providerCliKeySchema,
   message: z.string().min(1),
+  code: z.string().min(1).optional(),
+  targetVersion: z.string().min(1).nullable().optional(),
+  actualVersion: z.string().min(1).nullable().optional(),
+  installed: z.boolean().optional(),
 });
 
 export const providerCliInstallEventSchema = z.discriminatedUnion("type", [

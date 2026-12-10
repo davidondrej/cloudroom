@@ -1073,4 +1073,95 @@ describe("local-models", () => {
     expect(localEngineForModel("uncensored/kimi-k3-1-pro-abliterated")).toBeNull();
     expect(localEngineForModel(null)).toBeNull();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "strips Cloudroom thread attribution env vars when invoking lms, ollama, and llama-server (#4059)",
+    async () => {
+      const root = makeTmpDir();
+      const bin = join(root, "bin");
+      mkdirSync(bin);
+      mkdirSync(join(root, "models"));
+      writeFileSync(join(root, "models", "m.gguf"), "");
+      const envLog = join(root, "env.log");
+      const makeFake = (name: string, extra = "") => {
+        writeFileSync(
+          join(bin, name),
+          [
+            "#!/bin/sh",
+            `printf '%s:%s:%s:%s:%s\\n' "${name} $*" "\${ROOM_THREAD_ID:-}" "\${ROOM_SERVER_URL:-}" "\${ROOM_PROJECT_ID:-}" "\${BB_THREAD_ID:-}" >> "${envLog}"`,
+            `touch "${join(root, `${name}.started`)}"`,
+            extra,
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+      };
+      makeFake(
+        "lms",
+        'if [ "$1" = runtime ]; then echo "llama.cpp-linux-x86_64 1.0.0"; fi',
+      );
+      makeFake("ollama");
+      makeFake("llama-server", "exec sleep 30");
+
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", root);
+      vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH ?? ""}`);
+      vi.stubEnv("ROOM_THREAD_ID", "thr_h8avjfwqgf");
+      vi.stubEnv("ROOM_SERVER_URL", "http://127.0.0.1:39886");
+      vi.stubEnv("ROOM_PROJECT_ID", "proj_zwsw4fhxys");
+      vi.stubEnv("BB_THREAD_ID", "thr_legacy");
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes(":1234/") && existsSync(join(root, "lms.started"))) {
+          return url.includes("/api/v1/models")
+            ? Response.json({ models: [] })
+            : Response.json({ data: [] });
+        }
+        if (
+          url.includes(":11434/") &&
+          existsSync(join(root, "ollama.started"))
+        ) {
+          return Response.json({ models: [] });
+        }
+        if (
+          url.includes(":9931/") &&
+          existsSync(join(root, "llama-server.started"))
+        ) {
+          return Response.json({ data: [] });
+        }
+        throw new Error("ECONNREFUSED");
+      });
+
+      try {
+        await expect(
+          startLocalEngine("lmstudio", new AbortController().signal),
+        ).resolves.toBe(true);
+        await expect(
+          startLocalEngine("ollama", new AbortController().signal),
+        ).resolves.toBe(true);
+        await expect(
+          startLocalEngine("llamacpp", new AbortController().signal),
+        ).resolves.toBe(true);
+        await detectLocalInference();
+
+        const lines = readFileSync(envLog, "utf8").trim().split("\n");
+        expect(lines.some((line) => line.startsWith("lms server start:"))).toBe(
+          true,
+        );
+        expect(lines.some((line) => line.startsWith("lms runtime ls:"))).toBe(
+          true,
+        );
+        expect(lines.some((line) => line.startsWith("ollama serve:"))).toBe(
+          true,
+        );
+        expect(lines.some((line) => line.startsWith("llama-server "))).toBe(
+          true,
+        );
+        for (const line of lines) {
+          expect(line).toMatch(/:{4}$/u);
+        }
+      } finally {
+        await stopManagedLlamaServer().catch(() => {});
+      }
+    },
+  );
 });

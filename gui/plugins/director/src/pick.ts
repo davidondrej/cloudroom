@@ -39,8 +39,10 @@ export interface FocusOptions {
 
 /** A thread must be stopped this long first: the user may still be typing to it. */
 export const QUIET_MS = 3 * 60_000;
-/** Recent tier window: threads stopped within 48h are prioritized first; older open threads backfill remaining slots. */
+/** Recent tier window: threads stopped within 48h are prioritized first; older open threads (pinned, or unpinned within 7d) backfill remaining slots. */
 export const RECENT_MS = 48 * 60 * 60_000;
+/** Hard age cap for unpinned threads so idle accounts never wake weeks- or months-old threads. Pinned threads stay exempt. */
+export const MAX_UNPINNED_AGE_MS = 7 * 24 * 60 * 60_000;
 /** Keep seen timestamps for 30 days so older checked threads stay quiet until they get a new turn. */
 export const SEEN_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Cap how many focus threads are handed to the Director in one ping so prompts stay compact. */
@@ -106,7 +108,7 @@ function pickFocus(
   const picked = fillFrom(recent, MAX_FOCUS_THREADS);
   if (picked.length >= MAX_FOCUS_THREADS || older.length === 0) return picked;
 
-  // Tier 2 backfill: prefer unseen-in-last-sweep, then pinned, then newest-stopped so 3-day-old threads beat 3-month-old ones.
+  // Tier 2 backfill: prefer unseen-in-last-sweep, then pinned, then newest-stopped.
   const backfill = [...older].sort((a, b) => {
     const depDiff = Number(isDeprioritized(a)) - Number(isDeprioritized(b));
     if (depDiff !== 0) return depDiff;
@@ -120,7 +122,7 @@ function pickFocus(
 /**
  * Cheap gate + focus list: gathers stopped threads in the user's focus without slicing to a single pick.
  * Returns `all` eligible stopped threads in focus and `unseen` (those stopped since the Director last
- * checked or reviewed them), prioritizing recent threads (<=48h) and automatically backfilling older ones.
+ * checked or reviewed them), prioritizing recent threads (<=48h) and backfilling older pinned or <=7d unpinned threads.
  */
 export function focusThreads(
   rows: readonly Row[],
@@ -141,7 +143,8 @@ export function focusThreads(
       (!pinnedOnly || row.pinnedAt != null) &&
       (projectIds === null || projectIds.includes(row.projectId)) &&
       row.latestAttentionAt > 0 &&
-      now - row.latestAttentionAt >= QUIET_MS,
+      now - row.latestAttentionAt >= QUIET_MS &&
+      (row.pinnedAt != null || now - row.latestAttentionAt <= MAX_UNPINNED_AGE_MS),
   );
   const all = pickFocus(eligible, now, pinnedOnly, deprioritizeIds);
   const unseen = pickFocus(

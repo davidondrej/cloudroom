@@ -22,12 +22,18 @@ const tags = (threadId: string, url = URL) => [
   `ROOM_THREAD_ID=${threadId}`,
   `ROOM_SERVER_URL=${url}`,
 ];
-const row = (pid: number, env: string[], exe?: string) => ({
+const row = (
+  pid: number,
+  env: string[],
+  exe?: string,
+  extra?: { ppid?: number; command?: string },
+) => ({
   pid,
-  ppid: 1,
+  ppid: extra?.ppid ?? 1,
   env,
   started: "1",
   ...(exe ? { exe } : {}),
+  ...(extra?.command ? { command: extra.command } : {}),
 });
 
 describe("memory guard", () => {
@@ -109,6 +115,114 @@ describe("memory guard", () => {
         limitBytes,
       }),
     ).toBeNull();
+  });
+
+  it("excludes external local inference workers from thread memory without weakening runaway protection (#4059)", () => {
+    const t = tags("thr_h8avjfwqgf");
+    const limitBytes = 64 * GIB;
+    const baseRows = [
+      row(100, [], "/Applications/LM Studio.app/Contents/MacOS/LM Studio"),
+      row(200, t, "/Users/alice/.lmstudio/.internal/utils/node", { ppid: 100 }),
+      row(201, t, "/Users/alice/.cache/lm-studio/.internal/utils/node"),
+      row(202, t, "/Volumes/SSD/lmstudio-custom/.internal/utils/node", {
+        ppid: 100,
+      }),
+      row(203, t, "/opt/homebrew/Cellar/ollama/0.40.21/bin/ollama", {
+        command: "/opt/homebrew/Cellar/ollama/0.40.21/bin/ollama serve",
+      }),
+      row(204, t, "/opt/homebrew/Cellar/ollama/0.40.21/bin/ollama", {
+        ppid: 203,
+        command:
+          "/opt/homebrew/Cellar/ollama/0.40.21/bin/ollama runner --model qwen",
+      }),
+      row(
+        205,
+        t,
+        "/Users/alice/.cloudroom/local-models/bin/llama-b13019/llama-server",
+        { command: "llama-server --port 9931" },
+      ),
+      row(
+        207,
+        t,
+        "/Users/alice/.cloudroom/local-models/bin/llama-b13019/llama-server",
+        { ppid: 205, command: "llama-server --port 54322" },
+      ),
+      row(206, t, "/opt/homebrew/bin/llama-server"),
+      row(300, t, "/opt/homebrew/bin/node"),
+    ];
+    const baseFootprints = new Map([
+      [100, 0.5 * GIB],
+      [200, 40 * GIB],
+      [201, 31 * GIB],
+      [202, 20 * GIB],
+      [203, 0.2 * GIB],
+      [204, 35 * GIB],
+      [205, 0.5 * GIB],
+      [207, 25 * GIB],
+      [206, 25 * GIB],
+      [300, 0.2 * GIB],
+    ]);
+    expect(
+      threadOverLimit({
+        rows: baseRows,
+        footprints: baseFootprints,
+        serverUrl: URL,
+        limitBytes,
+      }),
+    ).toBeNull();
+
+    // Real runaway agent commands, repo-local builds, CLI clients (lms/ollama run),
+    // thread-owned test servers, and .. traversal paths still trigger.
+    const testOllamaEnv = [...t, "OLLAMA_HOST=127.0.0.1:19999"];
+    const runawayCases = [
+      row(301, t, "/usr/bin/git", { ppid: 300, command: "git grep foo" }),
+      row(302, t, "/Users/alice/code/llama.cpp/build/bin/llama-server", {
+        ppid: 300,
+      }),
+      row(303, t, "/opt/homebrew/bin/ollama", {
+        ppid: 300,
+        command: "ollama run qwen3:8b",
+      }),
+      row(304, t, "/Users/alice/.lmstudio/../code/runaway", { ppid: 300 }),
+      row(305, t, "/Users/alice/.lmstudio/bin/lms", {
+        ppid: 300,
+        command: "lms log stream",
+      }),
+      row(306, t, "/Users/alice/.cache/lm-studio/bin/lms", {
+        ppid: 300,
+        command: "lms log stream",
+      }),
+      row(307, testOllamaEnv, "/opt/homebrew/bin/ollama", {
+        ppid: 300,
+        command: "/opt/homebrew/bin/ollama serve",
+      }),
+      row(308, testOllamaEnv, "/opt/homebrew/bin/ollama", {
+        ppid: 1,
+        command: "/opt/homebrew/bin/ollama serve",
+      }),
+      row(309, t, "/opt/homebrew/bin/ollama", {
+        ppid: 300,
+        command: "/opt/homebrew/bin/ollama serve",
+      }),
+      row(310, t, "/opt/homebrew/bin/llama-server", {
+        ppid: 300,
+        command: "llama-server --port 8080",
+      }),
+      row(311, t, "/opt/homebrew/bin/llama-server", {
+        ppid: 1,
+        command: "llama-server --port 18080",
+      }),
+    ];
+    for (const offender of runawayCases) {
+      const hit = threadOverLimit({
+        rows: [...baseRows, offender],
+        footprints: new Map([...baseFootprints, [offender.pid, 70 * GIB]]),
+        serverUrl: URL,
+        limitBytes,
+      });
+      expect(hit?.threadId).toBe("thr_h8avjfwqgf");
+      expect(hit?.usedBytes).toBeCloseTo(70.2 * GIB);
+    }
   });
 
   it("skips the system-wide top sample when no thread process could be stopped (#2946)", async () => {

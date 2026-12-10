@@ -1152,7 +1152,7 @@ async fn local_status(
     } else {
         json!({"connected":false,"reason":naming(&m, mac.unavailable()),"mac":name})
     };
-    // Windows runs commands in Git Bash, with only Off and Full access (#958).
+    // Windows runs commands in Git Bash with all four access levels.
     if let Some(os) = paired_os(&m) {
         status["os"] = json!(os);
     }

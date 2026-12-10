@@ -10,7 +10,6 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@cloudroom/shared-ui/select";
-import { Switch } from "@cloudroom/shared-ui/switch";
 import type { autoCompactRpcContract } from "./server.js";
 import {
   PERCENT_MAX,
@@ -33,6 +32,76 @@ type ModelOption = StandardSchemaV1InferOutput<(typeof autoCompactRpcContract)["
 
 const ALL_MODELS = "__all__";
 const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** The limit a thread's context meter showed before its "Change" link opened these settings. */
+interface ThreadLimit {
+  percent: number;
+  tokens: number;
+}
+
+/** The app's "Change" link passes the thread's limit in the router state (`history.state.usr`). */
+function readThreadLimit(): ThreadLimit | null {
+  const routerState: unknown = (globalThis.history?.state as { usr?: unknown } | null)?.usr;
+  const value = typeof routerState === "object" && routerState !== null ? (routerState as { autoCompactAt?: unknown }).autoCompactAt : null;
+  if (typeof value !== "object" || value === null) return null;
+  const { percent, tokens } = value as { percent?: unknown; tokens?: unknown };
+  return typeof percent === "number" && typeof tokens === "number" ? { percent, tokens } : null;
+}
+
+function RadioMark({ active }: { active: boolean }) {
+  return (
+    <span aria-hidden className={`flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors duration-200 ${active ? "border-foreground/70" : "border-foreground/25"}`}>
+      <span className={`size-2 rounded-full bg-foreground transition-transform duration-200 ${active ? "scale-100" : "scale-0"}`} />
+    </span>
+  );
+}
+
+/** Preset percentages plus a custom one. Picking any of them also turns the user's own limit on. */
+function PercentChips({ config, onSave }: { config: AutoCompactConfig; onSave: (next: AutoCompactConfig) => void }) {
+  const isPreset = config.percent !== null && (PERCENT_PRESETS as readonly number[]).includes(config.percent);
+  const custom = config.percent !== null && !isPreset ? `${config.percent}%` : "";
+  const [invalid, setInvalid] = useState(false);
+
+  function commit(input: HTMLInputElement): void {
+    const raw = input.value.trim();
+    if (raw === "" && custom === "") return;
+    const parsed = parsePercentInput(raw);
+    // A blank percent only makes sense when a token cap still sets the limit.
+    if (parsed === undefined || (parsed === null && config.maxTokens === null)) {
+      setInvalid(parsed === undefined);
+      if (parsed === null) input.value = custom;
+      return;
+    }
+    setInvalid(false);
+    if (parsed !== config.percent) onSave({ ...config, enabled: true, percent: parsed });
+  }
+
+  return (
+    <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-foreground/[0.05] p-0.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+      {PERCENT_PRESETS.map((preset) => {
+        const active = config.percent === preset;
+        return (
+          <button key={preset} type="button" aria-pressed={active} onClick={() => onSave({ ...config, enabled: true, percent: preset })} className={`h-7 cursor-pointer rounded-md px-2.5 text-xs tabular-nums transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? "bg-foreground/[0.14] font-medium text-foreground" : "text-muted-foreground hover:text-foreground"}`}>
+            {preset}%
+          </button>
+        );
+      })}
+      <input
+        key={custom}
+        type="text"
+        inputMode="numeric"
+        aria-label="Custom context percentage"
+        aria-invalid={invalid || undefined}
+        placeholder="Custom"
+        defaultValue={custom}
+        onChange={() => invalid && setInvalid(false)}
+        onBlur={(e) => commit(e.currentTarget)}
+        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+        className={`h-7 w-16 rounded-md px-2 text-center text-xs tabular-nums text-foreground placeholder:text-muted-foreground/70 focus:bg-foreground/[0.08] focus:outline-none aria-invalid:text-destructive ${custom ? "bg-foreground/[0.14] font-medium" : "bg-transparent"}`}
+      />
+    </div>
+  );
+}
 
 function LimitInput(props: {
   value: number | null;
@@ -128,7 +197,7 @@ function AddOverrideForm({
   }
 
   return (
-    <div className="space-y-3 border-t border-border/60 bg-muted/20 px-4 py-3">
+    <div className="space-y-3 border-t border-foreground/[0.07] bg-muted/20 px-4 py-3">
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <div className="space-y-1">
           <label className="text-xs font-medium text-muted-foreground">Harness</label>
@@ -193,6 +262,8 @@ function AutoCompactSettings() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [addingOverride, setAddingOverride] = useState(false);
+  const [moreToggled, setMoreToggled] = useState<boolean | null>(null);
+  const [harnessLimit, setHarnessLimit] = useState<ThreadLimit | null>(null);
 
   const reqId = useRef(0);
   const confirmed = useRef<AutoCompactConfig | null>(null);
@@ -205,6 +276,8 @@ function AutoCompactSettings() {
         if (!live) return;
         confirmed.current = loaded.config;
         setView(loaded);
+        // With the user's own limit on, the thread's number is that limit, not the harness's.
+        setHarnessLimit(loaded.config.enabled ? null : readThreadLimit());
       },
       (err: unknown) => live && setError(errorMessage(err)),
     );
@@ -269,118 +342,135 @@ function AutoCompactSettings() {
     );
   }
 
+  const own = config.enabled;
+  const moreOpen = moreToggled ?? (config.maxTokens !== null || config.overrides.length > 0);
+  const choose = (enabled: boolean) => () => {
+    if (enabled !== config.enabled) save({ ...config, enabled });
+  };
+  const chooseByKey = (enabled: boolean) => (e: { key: string; preventDefault: () => void }) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    choose(enabled)();
+  };
+  const rowClass = (active: boolean) =>
+    `flex min-h-[62px] cursor-pointer items-center gap-3.5 px-4 py-3 transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${active ? "bg-foreground/[0.05]" : "hover:bg-foreground/[0.025]"}`;
+
   return (
     <div className="w-full space-y-4">
-      <div className="overflow-hidden rounded-md border border-border/60">
-        <div className="flex items-start justify-between gap-6 px-4 py-3.5">
-          <div className="min-w-0">
-            <h3 className="text-sm font-medium text-foreground">Auto-compact between turns</h3>
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              Automatically compacts idle Local and Cloud threads when context reaches your limit, so replies stay sharp without babysitting the meter.
-            </p>
+      <div className="overflow-hidden rounded-xl border border-foreground/[0.09]">
+        <div role="radiogroup" aria-label="Who compacts your threads" className="divide-y divide-foreground/[0.07]">
+          <div role="radio" aria-checked={!own} tabIndex={0} onClick={choose(false)} onKeyDown={chooseByKey(false)} className={rowClass(!own)}>
+            <RadioMark active={!own} />
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-medium text-foreground">Harness default</h3>
+              <p className="mt-0.5 text-xs text-muted-foreground">Each harness, like Claude Code, compacts on its own.</p>
+            </div>
+            {harnessLimit && (
+              <span className={`shrink-0 text-sm tabular-nums transition-colors duration-200 ${own ? "text-muted-foreground" : "text-foreground"}`}>
+                {harnessLimit.percent}% <span className="text-muted-foreground">· {formatTokens(harnessLimit.tokens)}</span>
+              </span>
+            )}
           </div>
-          <Switch checked={config.enabled} size="default" aria-label="Auto-compact between turns" onCheckedChange={(enabled) => save({ ...config, enabled })} />
+          <div role="radio" aria-checked={own} tabIndex={0} onClick={choose(true)} onKeyDown={chooseByKey(true)} className={rowClass(own)}>
+            <RadioMark active={own} />
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-medium text-foreground">My own limit</h3>
+              <p className="mt-0.5 text-xs text-muted-foreground">Cloudroom compacts idle threads at your limit.</p>
+            </div>
+            {own ? (
+              <PercentChips config={config} onSave={save} />
+            ) : (
+              <span className="shrink-0 text-sm tabular-nums text-muted-foreground">{formatRuleSummary(config)}</span>
+            )}
+          </div>
         </div>
 
-        <div className={`space-y-4 border-t border-border/60 px-4 py-3.5 transition-opacity ${config.enabled ? "" : "opacity-55"}`}>
-          <div>
-            <div className="flex items-baseline justify-between gap-2">
-              <h4 className="text-sm font-medium text-foreground">Default limit</h4>
-              <span className="text-xs text-muted-foreground tabular-nums">{formatRuleSummary(config)}</span>
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              Compacts after a turn ends if either the percentage or token cap is reached.
-            </p>
-          </div>
+        <div className="flex items-center justify-between border-t border-foreground/[0.07] px-4 py-2.5 text-xs text-muted-foreground">
+          <button type="button" aria-expanded={moreOpen} className="flex cursor-pointer items-center gap-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setMoreToggled(!moreOpen)}>
+            <Icon name="ChevronRight" className={`size-3.5 transition-transform duration-200 ${moreOpen ? "rotate-90" : ""}`} aria-hidden />
+            More options
+          </button>
+          <span className={error ? "text-destructive" : ""} role={error ? "alert" : "status"} aria-live="polite">
+            {error ?? (saving ? "Saving…" : "Saved")}
+          </span>
+        </div>
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-xs font-medium text-foreground">Context percentage</span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {PERCENT_PRESETS.map((preset) => (
-                <Button key={preset} type="button" size="sm" variant={config.percent === preset ? "secondary" : "outline"} className="h-8 px-2.5 text-xs tabular-nums" onClick={() => save({ ...config, percent: preset })}>
-                  {preset}%
-                </Button>
-              ))}
-              <LimitInput key={`pct-${config.percent ?? "none"}`} value={config.percent} format={String} parse={parsePercentInput} placeholder="Off" ariaLabel="Default context percentage" className="w-16 px-2 text-center" suffix="%" onSave={(percent) => save({ ...config, percent })} />
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        {moreOpen && (
+          <div className={`flex flex-col gap-2 border-t border-foreground/[0.07] px-4 py-3.5 transition-opacity sm:flex-row sm:items-center sm:justify-between ${own ? "" : "opacity-55"}`}>
             <div>
               <span className="text-xs font-medium text-foreground">
                 Token cap <span className="font-normal text-muted-foreground">(optional)</span>
               </span>
-              <p className="text-xs text-muted-foreground">Useful for 1M models where quality drops before 75%.</p>
+              <p className="text-xs text-muted-foreground">Compacts at this many tokens, if that comes before your percentage. Useful for 1M models.</p>
             </div>
             <LimitInput key={`tok-${config.maxTokens ?? "none"}`} value={config.maxTokens} format={formatTokens} parse={parseTokenInput} placeholder="None (e.g. 200k)" ariaLabel="Default token cap" className="w-36 px-2.5" clearable onSave={(maxTokens) => save({ ...config, maxTokens })} />
           </div>
-        </div>
-      </div>
-
-      <div className={`overflow-hidden rounded-md border border-border/60 transition-opacity ${config.enabled ? "" : "opacity-55"}`}>
-        <div className="flex items-center justify-between gap-4 px-4 py-3">
-          <div className="min-w-0">
-            <h3 className="text-sm font-medium text-foreground">Harness & model overrides</h3>
-            <p className="mt-0.5 text-xs text-muted-foreground">Set tighter limits or turn off auto-compact for a specific harness or model.</p>
-          </div>
-          {!addingOverride && (
-            <Button type="button" size="sm" variant="outline" className="h-8 shrink-0 gap-1.5 text-xs" disabled={!providers.some((p) => p.supportsCompact)} onClick={() => setAddingOverride(true)}>
-              <Icon name="Plus" className="size-3.5" aria-hidden />
-              Add override
-            </Button>
-          )}
-        </div>
-
-        {config.overrides.length > 0 ? (
-          <div className="divide-y divide-border/60 border-t border-border/60">
-            {config.overrides.map((entry) => {
-              const label = providerById.get(entry.providerId)?.displayName ?? entry.providerId;
-              return (
-                <div key={overrideKey(entry.providerId, entry.model)} className="flex items-center justify-between gap-3 px-4 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <ProviderIcon providerKind="agent" provider={{ id: entry.providerId }} fallback="Bot" className="size-3.5 shrink-0" aria-hidden />
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-medium text-foreground">{label}</div>
-                      <div className="truncate text-xs text-muted-foreground">{entry.model ?? "All models"}</div>
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-foreground tabular-nums">{formatRuleSummary(entry)}</span>
-                    <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive" aria-label={`Remove override for ${label}${entry.model ? ` ${entry.model}` : ""}`} onClick={() => save({ ...config, overrides: replaceOverride(config.overrides, entry.providerId, entry.model, null) })}>
-                      <Icon name="Trash2" className="size-3.5" aria-hidden />
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : !addingOverride ? (
-          <p className="border-t border-border/60 px-4 py-3 text-xs text-muted-foreground">No overrides yet. Every supported harness uses the default limit.</p>
-        ) : null}
-
-        {addingOverride && (
-          <AddOverrideForm
-            providers={providers}
-            defaultPercent={config.percent}
-            loadModels={loadModels}
-            onAdd={(entry) => {
-              save({ ...config, overrides: replaceOverride(config.overrides, entry.providerId, entry.model, entry) });
-              setAddingOverride(false);
-            }}
-            onCancel={() => setAddingOverride(false)}
-          />
         )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>
-          Cloud threads auto-compact while the Cloudroom desktop app is open. When on, overrides Claude Code's 400k auto-compact limit. Subagents and Director threads are skipped (Director has its own setting).
+      {moreOpen && (
+        <div className={`overflow-hidden rounded-xl border border-foreground/[0.09] transition-opacity ${own ? "" : "opacity-55"}`}>
+          <div className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-foreground">Harness & model overrides</h3>
+              <p className="mt-0.5 text-xs text-muted-foreground">Set tighter limits or turn off auto-compact for a specific harness or model.</p>
+            </div>
+            {!addingOverride && (
+              <Button type="button" size="sm" variant="outline" className="h-8 shrink-0 gap-1.5 text-xs" disabled={!providers.some((p) => p.supportsCompact)} onClick={() => setAddingOverride(true)}>
+                <Icon name="Plus" className="size-3.5" aria-hidden />
+                Add override
+              </Button>
+            )}
+          </div>
+
+          {config.overrides.length > 0 ? (
+            <div className="divide-y divide-foreground/[0.07] border-t border-foreground/[0.07]">
+              {config.overrides.map((entry) => {
+                const label = providerById.get(entry.providerId)?.displayName ?? entry.providerId;
+                return (
+                  <div key={overrideKey(entry.providerId, entry.model)} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <ProviderIcon providerKind="agent" provider={{ id: entry.providerId }} fallback="Bot" className="size-3.5 shrink-0" aria-hidden />
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-foreground">{label}</div>
+                        <div className="truncate text-xs text-muted-foreground">{entry.model ?? "All models"}</div>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-foreground tabular-nums">{formatRuleSummary(entry)}</span>
+                      <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive" aria-label={`Remove override for ${label}${entry.model ? ` ${entry.model}` : ""}`} onClick={() => save({ ...config, overrides: replaceOverride(config.overrides, entry.providerId, entry.model, null) })}>
+                        <Icon name="Trash2" className="size-3.5" aria-hidden />
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : !addingOverride ? (
+            <p className="border-t border-foreground/[0.07] px-4 py-3 text-xs text-muted-foreground">No overrides yet. Every supported harness uses your limit.</p>
+          ) : null}
+
+          {addingOverride && (
+            <AddOverrideForm
+              providers={providers}
+              defaultPercent={config.percent}
+              loadModels={loadModels}
+              onAdd={(entry) => {
+                save({ ...config, overrides: replaceOverride(config.overrides, entry.providerId, entry.model, entry) });
+                setAddingOverride(false);
+              }}
+              onCancel={() => setAddingOverride(false)}
+            />
+          )}
+        </div>
+      )}
+
+      {moreOpen && (
+        <p className="text-xs text-muted-foreground">
+          Cloud threads auto-compact while the Cloudroom desktop app is open. Your own limit replaces Claude Code's 400k auto-compact limit. Subagents and Director threads are skipped (Director has its own setting).
           {unsupportedNames.length > 0 ? ` No manual compaction: ${unsupportedNames.join(", ")}.` : ""}
-        </span>
-        <span className={error ? "text-destructive" : "text-muted-foreground"} role={error ? "alert" : "status"} aria-live="polite">
-          {error ?? (saving ? "Saving…" : "Saved")}
-        </span>
-      </div>
+        </p>
+      )}
     </div>
   );
 }

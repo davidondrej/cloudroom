@@ -12,7 +12,12 @@ const root = fileURLToPath(new URL("../.bundled-runtimes/", import.meta.url));
 const PI_VERSION = "1.8.0";
 const PI_TARBALL_URL = `https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-${PI_VERSION}.tgz`;
 const PI_TARBALL_SHA512 = "0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==";
-const PI_RUNTIME_DEPS = ["jiti", "typebox", "undici", "@silvia-odwyer/photon-node"];
+export const PI_RUNTIME_DEPS = [
+  "jiti",
+  "typebox",
+  "undici",
+  "@silvia-odwyer/photon-node",
+];
 const gitCommit = "03b41523c576f26ad34085378717a0c1b287470f";
 const pythonRelease = "https://github.com/astral-sh/python-build-standalone/releases/download/20260510/";
 const archives = [
@@ -106,7 +111,13 @@ export async function preparePi() {
   const target = join(root, "pi");
   const targetPkg = join(target, "package.json");
   const cli = join(target, "dist/bundle/cli.js");
-  if (existsSync(targetPkg) && existsSync(cli)) {
+  if (
+    existsSync(targetPkg) &&
+    existsSync(cli) &&
+    PI_RUNTIME_DEPS.every((dep) =>
+      existsSync(join(target, "node_modules", dep, "package.json")),
+    )
+  ) {
     try {
       if (JSON.parse(readFileSync(targetPkg, "utf8")).version === PI_VERSION) return;
     } catch {}
@@ -144,7 +155,9 @@ export async function preparePi() {
     const from = existsSync(join(pkgRoot, "node_modules", dep))
       ? join(pkgRoot, "node_modules", dep)
       : join(staging, "node_modules", dep);
-    if (!existsSync(from)) continue;
+    if (!existsSync(from)) {
+      throw new Error(`Missing Pi runtime dependency: ${dep}`);
+    }
     await mkdir(join(target, "node_modules", dep, ".."), { recursive: true });
     await cp(from, join(target, "node_modules", dep), { recursive: true });
   }

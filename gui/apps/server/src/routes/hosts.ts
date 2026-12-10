@@ -16,13 +16,14 @@ import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import type { AppDeps } from "../types.js";
 import {
   getProviderInstallations,
+  lastProviderInstallationStatus,
+  reportProviderCliInstallResult,
   runProviderCliInstall,
 } from "../services/system/provider-installations.js";
 import type { PluginService } from "../services/plugins/plugin-service.js";
 import { observeProviderUpdates } from "../services/system/provider-auto-update.js";
 import { COMMAND_TIMEOUT_MS } from "../constants.js";
 import { ApiError } from "../errors.js";
-import { reportCliInstall } from "../services/cloudroom/setup-telemetry.js";
 import {
   getGateAuthKind,
   type GateAuthHeaderReader,
@@ -372,25 +373,23 @@ export function registerHostRoutes(
     const hostId = context.req.param("id");
     assertUsableHostId(deps, { hostId });
     const started = Date.now();
+    const prior = lastProviderInstallationStatus(deps, hostId, payload.provider);
     const events = await runProviderCliInstall(deps, {
       hostId,
       provider: payload.provider,
       actionKind: payload.actionKind,
     });
-    // A second "started" means the normal command failed and the provider's fallback installer ran.
-    const done = events.filter((event) => event.type === "completed").at(-1);
-    const failure = events.filter((event) => event.type === "error").at(-1);
-    const repair =
-      events.filter((event) => event.type === "started").length > 1;
-    if (payload.provider === "claude-code" || payload.provider === "codex") {
-      reportCliInstall(
-        payload.provider === "codex" ? "codex" : "claude",
-        repair ? "repair" : "local_thread",
-        done && "success" in done && done.success ? "ok" : "failed",
-        Date.now() - started,
-        failure && "message" in failure ? failure.message : null,
-      );
-    }
+    reportProviderCliInstallResult({
+      provider: payload.provider,
+      trigger: "manual",
+      action: payload.actionKind,
+      startedAt: started,
+      events,
+      fromVersion: prior?.currentVersion ?? null,
+      targetVersion: prior?.latestVersion ?? null,
+      saveToDb:
+        payload.provider === "claude-code" || payload.provider === "codex",
+    });
     return new Response(providerCliInstallEventsToNdjson(events), {
       headers: {
         "content-type": "application/x-ndjson; charset=utf-8",

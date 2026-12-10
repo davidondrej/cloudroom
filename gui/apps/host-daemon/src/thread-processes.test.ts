@@ -14,12 +14,19 @@ const tags = (id: string, url = URL) => [
   `ROOM_THREAD_ID=${id}`,
   `ROOM_SERVER_URL=${url}`,
 ];
-const row = (pid: number, ppid: number, env: string[], exe?: string) => ({
+const row = (
+  pid: number,
+  ppid: number,
+  env: string[],
+  exe?: string,
+  command?: string,
+) => ({
   pid,
   ppid,
   env,
   started: "1",
   ...(exe ? { exe } : {}),
+  ...(command ? { command } : {}),
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -104,6 +111,7 @@ describe("pickThreadProcesses", () => {
         env: ["PATH=/bin", "ROOM_THREAD_ID=thr_other"],
         started: "Mon Nov  2 04:27:48 2026",
         exe: "/usr/bin/grep",
+        command,
       },
     ]);
     expect(
@@ -113,6 +121,147 @@ describe("pickThreadProcesses", () => {
         selfPid: 99,
       }),
     ).toEqual([]);
+  });
+
+  it("never picks shared local inference workers, but still stops CLI clients, thread-owned test servers, and non-inference app children (#4059)", () => {
+    const t = tags("thr_abc");
+    const testOllamaEnv = [...t, "OLLAMA_HOST=127.0.0.1:19999"];
+    const rows = [
+      row(1, 0, []),
+      row(10, 1, [], "/Applications/Cloudroom.app/Contents/MacOS/Cloudroom"),
+      row(20, 10, []), // host-daemon (selfPid)
+      row(30, 20, []), // provider bridge
+      row(40, 30, t, "/opt/homebrew/bin/node"), // thread agent
+      row(41, 40, t, "/bin/zsh"), // thread shell
+      row(100, 1, [], "/Applications/LM Studio.app/Contents/MacOS/LM Studio"),
+      row(101, 100, t, "/Users/alice/.lmstudio/.internal/utils/node"),
+      row(102, 1, t, "/Users/alice/.cache/lm-studio/.internal/utils/node"),
+      row(103, 100, t, "/Volumes/SSD/custom-lmstudio/worker"),
+      row(
+        104,
+        1,
+        t,
+        "/opt/homebrew/bin/ollama",
+        "/opt/homebrew/bin/ollama serve",
+      ),
+      row(105, 104, t, "/opt/homebrew/bin/ollama", "ollama runner --model x"),
+      row(
+        106,
+        1,
+        t,
+        "/Users/alice/.cloudroom/local-models/bin/llama-b13019/llama-server",
+        "llama-server --port 9931",
+      ),
+      row(
+        107,
+        106,
+        t,
+        "/Users/alice/.cloudroom/local-models/bin/llama-b13019/llama-server",
+        "llama-server --port 54322",
+      ),
+      row(
+        108,
+        1,
+        t,
+        "/opt/homebrew/bin/llama-server",
+        "llama-server --port 8080",
+      ),
+      // Thread-owned CLI commands and temporary servers under the thread shell: must stop on Stop/archive.
+      row(
+        204,
+        41,
+        t,
+        "/Users/alice/.lmstudio/bin/lms",
+        "/Users/alice/.lmstudio/bin/lms log stream",
+      ),
+      row(
+        205,
+        41,
+        testOllamaEnv,
+        "/opt/homebrew/bin/ollama",
+        "/opt/homebrew/bin/ollama serve",
+      ),
+      row(
+        206,
+        205,
+        testOllamaEnv,
+        "/opt/homebrew/bin/ollama",
+        "ollama runner --model test",
+      ),
+      row(
+        207,
+        41,
+        t,
+        "/opt/homebrew/bin/llama-server",
+        "/opt/homebrew/bin/llama-server --port 8080",
+      ),
+      // Escaped CLI clients, detached custom-port test servers, repo builds, and non-inference app children.
+      row(200, 1, t, "/Applications/Xcode.app/Contents/Developer/usr/bin/make"),
+      row(201, 200, t, "/usr/bin/python3", "python3 runaway.py"),
+      row(
+        202,
+        1,
+        t,
+        "/opt/homebrew/bin/ollama",
+        "/opt/homebrew/bin/ollama run qwen3:8b",
+      ),
+      row(203, 1, t, "/Users/alice/code/llama.cpp/build/bin/llama-server"),
+      row(
+        208,
+        1,
+        t,
+        "/Users/alice/.lmstudio/bin/lms",
+        "/Users/alice/.lmstudio/bin/lms log stream",
+      ),
+      row(
+        209,
+        1,
+        testOllamaEnv,
+        "/opt/homebrew/bin/ollama",
+        "/opt/homebrew/bin/ollama serve",
+      ),
+      row(
+        210,
+        209,
+        testOllamaEnv,
+        "/opt/homebrew/bin/ollama",
+        "ollama runner --model test",
+      ),
+      row(
+        211,
+        1,
+        t,
+        "/opt/homebrew/bin/llama-server",
+        "/opt/homebrew/bin/llama-server --port 18080",
+      ),
+    ];
+    // Thread stop (agent scope) stops lms log stream and thread-owned temporary servers under the thread shell.
+    expect(
+      pickThreadProcesses(rows, {
+        threadId: "thr_abc",
+        serverUrl: URL,
+        selfPid: 20,
+        scope: "agent",
+      }).map((p) => p.pid),
+    ).toEqual([40, 41, 204, 205, 206, 207]);
+    // Thread archive (default escaped scope) stops escaped CLI clients and detached custom-port test servers,
+    // never shared LM Studio / launchd Ollama / managed llama-server workers.
+    expect(
+      pickThreadProcesses(rows, {
+        threadId: "thr_abc",
+        serverUrl: URL,
+        selfPid: 20,
+      }).map((p) => p.pid),
+    ).toEqual([201, 202, 203, 208, 209, 210, 211]);
+    // Memory guard kill (includeLive) picks both, still never touching shared inference workers.
+    expect(
+      pickThreadProcesses(rows, {
+        threadId: "thr_abc",
+        serverUrl: URL,
+        selfPid: 20,
+        includeLive: true,
+      }).map((p) => p.pid),
+    ).toEqual([40, 41, 204, 205, 206, 207, 201, 202, 203, 208, 209, 210, 211]);
   });
 });
 

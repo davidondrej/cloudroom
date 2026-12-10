@@ -54,7 +54,21 @@ function readToken(dir: string): string {
 }
 
 type Model = { id: string } & Record<string, unknown>;
-type Grant = { token: string; baseUrl: string; models: Model[]; parameterCounts?: Record<string, string> };
+type ModelInfo = {
+  creator?: string;
+  parameters?: string;
+  contextWindow?: number;
+  vision?: boolean;
+  zeroDataRetention?: boolean;
+  creditsPer1M?: { input: number; output: number; cachedInput?: number };
+};
+type Grant = {
+  token: string;
+  baseUrl: string;
+  models: Model[];
+  parameterCounts?: Record<string, string>;
+  modelInfo?: Record<string, ModelInfo>;
+};
 
 function parseParameterCounts(value: unknown): Record<string, string> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -63,6 +77,37 @@ function parseParameterCounts(value: unknown): Record<string, string> | undefine
     if (typeof count === "string" && count.trim().length > 0) counts[id] = count.trim();
   }
   return Object.keys(counts).length > 0 ? counts : undefined;
+}
+
+function parseModelInfo(value: unknown): Record<string, ModelInfo> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, ModelInfo> = {};
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const info: ModelInfo = {};
+    if (typeof item.creator === "string" && item.creator.trim()) info.creator = item.creator.trim();
+    if (typeof item.parameters === "string" && item.parameters.trim()) info.parameters = item.parameters.trim();
+    if (typeof item.contextWindow === "number" && Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
+      info.contextWindow = item.contextWindow;
+    }
+    if (typeof item.vision === "boolean") info.vision = item.vision;
+    if (typeof item.zeroDataRetention === "boolean") info.zeroDataRetention = item.zeroDataRetention;
+    if (item.creditsPer1M && typeof item.creditsPer1M === "object" && !Array.isArray(item.creditsPer1M)) {
+      const c = item.creditsPer1M as Record<string, unknown>;
+      if (typeof c.input === "number" && Number.isFinite(c.input) && c.input >= 0 && typeof c.output === "number" && Number.isFinite(c.output) && c.output >= 0) {
+        info.creditsPer1M = {
+          input: c.input,
+          output: c.output,
+          ...(typeof c.cachedInput === "number" && Number.isFinite(c.cachedInput) && c.cachedInput >= 0
+            ? { cachedInput: c.cachedInput }
+            : {}),
+        };
+      }
+    }
+    if (Object.keys(info).length > 0) out[id] = info;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const COMPAT_BASE = {
@@ -83,6 +128,64 @@ const FIRST: Omit<Grant, "token"> = {
     "deepseek-v4-1-flash-1017-uncensored": "552B",
     "glm-5-3-flash-uncensored": "320B",
     "qwen4-35b-a3b-abliterated": "35B",
+  },
+  modelInfo: {
+    "kimi-k3-1-pro-abliterated": {
+      creator: "Moonshot AI",
+      parameters: "2.8T",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 5_550, output: 14_800, cachedInput: 555 },
+    },
+    "amazon-ergo-abliterated": {
+      creator: "Amazon",
+      parameters: "1.1T",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 2_220, output: 6_660, cachedInput: 67 },
+    },
+    "hy4-abliterated": {
+      creator: "Tencent",
+      parameters: "770B",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 2_960, output: 5_920, cachedInput: 555 },
+    },
+    "glm-5-3-abliterated": {
+      creator: "Z.ai (Zhipu)",
+      parameters: "744B",
+      contextWindow: 256_000,
+      vision: false,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 2_775, output: 5_550, cachedInput: 555 },
+    },
+    "deepseek-v4-1-flash-1017-uncensored": {
+      creator: "DeepSeek",
+      parameters: "552B",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 222, output: 833, cachedInput: 35 },
+    },
+    "glm-5-3-flash-uncensored": {
+      creator: "Z.ai (Zhipu)",
+      parameters: "320B",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 305, output: 1_018, cachedInput: 61 },
+    },
+    "qwen4-35b-a3b-abliterated": {
+      creator: "Alibaba (Qwen)",
+      parameters: "35B",
+      contextWindow: 256_000,
+      vision: true,
+      zeroDataRetention: true,
+      creditsPer1M: { input: 185, output: 555, cachedInput: 19 },
+    },
   },
   models: [
     {
@@ -172,20 +275,32 @@ function grantOf(line: string): Grant | null {
     if (typeof grant?.token !== "string" || typeof grant.baseUrl !== "string" || !Array.isArray(grant.models) || !grant.models.length) return null;
     if (!grant.models.every((m) => typeof m?.id === "string")) return null;
     const parameterCounts = parseParameterCounts(grant.parameterCounts);
+    const modelInfo = parseModelInfo(grant.modelInfo);
     return {
       token: grant.token,
       baseUrl: grant.baseUrl,
       models: grant.models,
       ...(parameterCounts ? { parameterCounts } : {}),
+      ...(modelInfo ? { modelInfo } : {}),
     };
   } catch {
     return null;
   }
 }
 
-function describe(dir: string, { baseUrl, models, parameterCounts }: Omit<Grant, "token">): void {
-  if (parameterCounts) {
-    writePrivate(join(dir, "model-meta.json"), JSON.stringify({ parameterCounts }, null, 2));
+function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: Omit<Grant, "token">): void {
+  if (parameterCounts || modelInfo) {
+    writePrivate(
+      join(dir, "model-meta.json"),
+      JSON.stringify(
+        {
+          ...(parameterCounts ? { parameterCounts } : {}),
+          ...(modelInfo ? { modelInfo } : {}),
+        },
+        null,
+        2,
+      ),
+    );
   }
   const payload = JSON.stringify({
     providers: {
@@ -236,15 +351,22 @@ function refreshCatalog(dir: string): Promise<void> {
     try {
       const res = await fetch(`${baseUrl.replace(/\/$/, "")}/models`, { signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS) });
       if (!res.ok) return;
-      const body = (await res.json()) as { baseUrl?: unknown; models?: unknown; parameterCounts?: unknown };
+      const body = (await res.json()) as {
+        baseUrl?: unknown;
+        models?: unknown;
+        parameterCounts?: unknown;
+        modelInfo?: unknown;
+      };
       if (!Array.isArray(body.models) || !body.models.length || !body.models.every((m) => typeof (m as Model)?.id === "string")) return;
       if (gen !== catalogGen) return;
       const nextBaseUrl = typeof body.baseUrl === "string" && /^https?:\/\//.test(body.baseUrl) ? body.baseUrl : baseUrl;
       const parameterCounts = parseParameterCounts(body.parameterCounts);
+      const modelInfo = parseModelInfo(body.modelInfo);
       describe(dir, {
         baseUrl: nextBaseUrl,
         models: body.models as Model[],
         ...(parameterCounts ? { parameterCounts } : {}),
+        ...(modelInfo ? { modelInfo } : {}),
       });
       catalogFetchedAt = Date.now();
     } catch {
@@ -272,7 +394,14 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-    if (written === "") describe(dir, FIRST);
+    if (written === "") {
+      describe(dir, FIRST);
+    } else if (!(readText(join(dir, "model-meta.json")) ?? "").includes('"modelInfo"')) {
+      writePrivate(
+        join(dir, "model-meta.json"),
+        JSON.stringify({ parameterCounts: FIRST.parameterCounts, modelInfo: FIRST.modelInfo }, null, 2),
+      );
+    }
     piProviderBridgeDefinition.start?.(context);
   },
   handleLine: (line) => {

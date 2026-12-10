@@ -21,10 +21,19 @@ import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { sanitizeInheritedChildProcessEnv } from "./index.js";
 import { readProcessIdentity } from "./process-info.js";
 import { hermesHome } from "./windows.js";
 
 const execFileAsync = promisify(execFile);
+
+/** Strips Cloudroom thread/server tags so local inference engines never inherit a thread's identity. */
+function localEngineEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...sanitizeInheritedChildProcessEnv({ env: process.env }),
+    ...extra,
+  };
+}
 
 export type LocalEngineId = "ollama" | "lmstudio" | "llamacpp" | "vllm" | "mlx";
 export type DownloadableLocalEngineId = "ollama" | "lmstudio" | "llamacpp";
@@ -453,6 +462,7 @@ async function probeLmStudioRuntimes(
     let support: LmStudioRuntimeSupport | null = null;
     try {
       const { stdout, stderr } = await execFileAsync(lmsPath, ["runtime", "ls"], {
+        env: localEngineEnv(),
         timeout: Math.max(timeoutMs, 1_500),
         windowsHide: true,
       });
@@ -1872,18 +1882,21 @@ async function startLocalEngineUncached(
         detached: true,
         stdio: "ignore",
         windowsHide: true,
-        env: {
-          ...process.env,
-          ...(process.env.OLLAMA_CONTEXT_LENGTH
-            ? {}
+        env: localEngineEnv(
+          process.env.OLLAMA_CONTEXT_LENGTH
+            ? undefined
             : ramGb < 48
               ? { OLLAMA_CONTEXT_LENGTH: String(defaultOllamaContextWindow()) }
-              : {}),
-        },
+              : undefined,
+        ),
       });
       child.unref();
     } else if (process.platform === "darwin" && existsSync("/Applications/Ollama.app")) {
-      const child = spawn("open", ["-a", "Ollama"], { detached: true, stdio: "ignore" });
+      const child = spawn("open", ["-a", "Ollama"], {
+        detached: true,
+        stdio: "ignore",
+        env: localEngineEnv(),
+      });
       child.unref();
     } else {
       throw new Error("Ollama is not installed.");
@@ -1895,7 +1908,11 @@ async function startLocalEngineUncached(
     await clearLmStudioUnusable();
     const lms = findLmsBinary();
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
-    await execFileAsync(lms, ["server", "start"], { timeout: 15_000, windowsHide: true });
+    await execFileAsync(lms, ["server", "start"], {
+      env: localEngineEnv(),
+      timeout: 15_000,
+      windowsHide: true,
+    });
     return waitForUrlOk("http://127.0.0.1:1234/v1/models", 8_000, signal);
   }
   if (await waitForUrlOk(`http://127.0.0.1:${LLAMACPP_PORT}/v1/models`, 500, signal)) return true;
@@ -2058,6 +2075,7 @@ async function startManagedLlamaServerNow(
       detached: true,
       stdio: "ignore",
       windowsHide: true,
+      env: localEngineEnv(),
     });
     child.on("error", () => {});
     child.unref();
@@ -2511,6 +2529,7 @@ async function deleteOllamaModel(origin: string, tag: string): Promise<boolean> 
 async function lmStudioKeyForFile(lms: string, path: string): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync(lms, ["ls", "--json"], {
+      env: localEngineEnv(),
       timeout: 15_000,
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024,

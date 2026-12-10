@@ -1,5 +1,6 @@
 import type {
   ProviderCliInstallActionKind,
+  ProviderCliInstallEvent,
   ProviderCliStatus,
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
@@ -14,6 +15,10 @@ import {
   callHostRetryableOnlineRpc,
   isHostUnavailableApiError,
 } from "../hosts/online-rpc.js";
+import {
+  reportCliInstall,
+  type CliInstallTrigger,
+} from "../cloudroom/setup-telemetry.js";
 import { listSystemProviderInfos } from "./execution-options.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
@@ -91,6 +96,112 @@ function lastInstallationsFor(deps: WorkSessionDeps) {
     if (answer.at < oldest) answers.delete(key);
   }
   return answers;
+}
+
+export function lastProviderInstallationStatus(
+  deps: WorkSessionDeps,
+  hostId: string,
+  provider: string,
+): ProviderInstallationStatus | null {
+  return lastInstallationsFor(deps).get(`${hostId}\0${provider}`)?.status ?? null;
+}
+
+export interface ProviderCliInstallSummary {
+  ok: boolean;
+  repair: boolean;
+  code: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  message: string | null;
+  fromVersion: string | null;
+  targetVersion: string | null;
+  actualVersion: string | null;
+  installed: boolean | null;
+}
+
+/** Summarizes a CLI install/update stream for both local logs and `cli_install` telemetry. */
+export function summarizeProviderCliInstall(
+  events: readonly ProviderCliInstallEvent[],
+  context: { fromVersion?: string | null; targetVersion?: string | null } = {},
+): ProviderCliInstallSummary {
+  const ok = events.some((event) => event.type === "completed" && event.success);
+  const repair = events.filter((event) => event.type === "started").length > 1;
+  const done = events.filter((event) => event.type === "completed").at(-1);
+  const error = events.filter((event) => event.type === "error").at(-1);
+  const exitCode = done?.type === "completed" ? done.exitCode : null;
+  const signal = done?.type === "completed" ? done.signal : null;
+  const fromVersion = context.fromVersion ?? null;
+  const targetVersion =
+    (error?.type === "error" ? error.targetVersion : undefined) ??
+    context.targetVersion ??
+    null;
+  const actualVersion =
+    (error?.type === "error" ? error.actualVersion : undefined) ?? null;
+  const installed =
+    (error?.type === "error" ? error.installed : undefined) ?? null;
+  if (ok) {
+    return { ok: true, repair, code: null, exitCode, signal, message: null, fromVersion, targetVersion, actualVersion, installed };
+  }
+  const lastStart = events.map((event) => event.type).lastIndexOf("started");
+  const tail = events
+    .slice(lastStart + 1)
+    .map((event) => (event.type === "output" ? event.text : ""))
+    .join("")
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]|[⠀-⣿]/gu, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-3)
+    .join(" ")
+    .slice(-300);
+  const exit =
+    done?.type !== "completed"
+      ? "it stopped early"
+      : exitCode !== null
+        ? `exit code ${exitCode}`
+        : `signal ${signal ?? "unknown"}`;
+  const code =
+    (error?.type === "error" ? error.code : undefined) ??
+    (done?.type === "completed" ? "non_zero_exit" : error?.type === "error" ? "spawn_error" : "no_completed_event");
+  const message =
+    error?.type === "error"
+      ? error.code === "verification_failed" && tail
+        ? `${tail} — ${error.message}`
+        : error.message
+      : tail
+        ? `${tail} (${exit})`
+        : `The installer failed (${exit})`;
+  return { ok: false, repair, code, exitCode, signal, message, fromVersion, targetVersion, actualVersion, installed };
+}
+
+export function reportProviderCliInstallResult(args: {
+  provider: string;
+  trigger: CliInstallTrigger;
+  action: ProviderCliInstallActionKind;
+  startedAt: number;
+  events: readonly ProviderCliInstallEvent[];
+  fromVersion?: string | null;
+  targetVersion?: string | null;
+  attempt?: number | null;
+  saveToDb?: boolean;
+}): ProviderCliInstallSummary {
+  const summary = summarizeProviderCliInstall(args.events, {
+    fromVersion: args.fromVersion ?? null,
+    targetVersion: args.targetVersion ?? null,
+  });
+  reportCliInstall(args.provider, args.trigger, summary.ok ? "ok" : "failed", Date.now() - args.startedAt, summary.message, {
+    action: args.action,
+    repair: summary.repair,
+    code: summary.code,
+    exitCode: summary.exitCode,
+    attempt: args.attempt ?? null,
+    fromVersion: summary.fromVersion,
+    targetVersion: summary.targetVersion,
+    actualVersion: summary.actualVersion,
+    installed: summary.installed,
+    saveToDb: args.saveToDb ?? true,
+  });
+  return summary;
 }
 
 export async function getProviderInstallations(

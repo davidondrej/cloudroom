@@ -6,6 +6,7 @@ export interface ProviderPickerOption extends PickerOption<string> {
   installUrl?: string;
   signInCommand?: string;
   signInHint?: string;
+  cloudSignIn?: boolean;
 }
 
 export function stripModelBrandPrefix(

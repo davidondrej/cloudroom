@@ -2,15 +2,16 @@
 // One quiet surface like the chat input, all visible at once: a status rail on the left (on/off, mode, progress, actions),
 // then the settings and the two prompts in two columns.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useRoomNavigate } from "@cloudroom/plugin-sdk/app";
+import { experimental_ProviderIcon as ProviderIcon, experimental_useProviders as useProviders, useRoomNavigate, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
+import type { directorRpc } from "../server.js";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
 import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, ModePill, Tile, USAGE_GUARDS, timeLeft, usageGuardHint, useSettings, useTrack, type Config } from "./parts.js";
-import { RECENT_MS } from "./pick.js";
+import { MAX_UNPINNED_AGE_MS } from "./pick.js";
 
 type Settings = ReturnType<typeof useSettings>;
 type Ready = Settings & { view: NonNullable<Settings["view"]>; config: Config; onClose(): void };
@@ -123,9 +124,10 @@ function Where({ view, config, save }: Ready) {
   // A list with none of this computer's projects in it watches nothing, so say it in red.
   const nowhere = watched !== null && names.length === 0;
   const where = watched === null ? "in every project" : names.length > 3 ? `in ${names.length} projects` : `in ${listed(names)}`;
+  const maxDays = MAX_UNPINNED_AGE_MS / (24 * 60 * 60_000);
   const summary = nowhere
     ? "No project is selected, so the Director works nowhere."
-    : `${config.pinnedOnly ? "Pinned threads" : `Stopped threads from the last ${RECENT_MS / 3_600_000} hours`} ${where}.`;
+    : `${config.pinnedOnly ? "Pinned threads" : `Stopped threads from the last ${maxDays} days (plus pinned)`} ${where}.`;
   return (
     <div className="rounded-xl bg-state-hover p-4">
       <p className="text-[13px] font-medium text-foreground">Where the Director can work</p>
@@ -366,6 +368,316 @@ function UsageGuard({ config, save }: Ready) {
   );
 }
 
+function OpenThreadDiscovery({ config, save }: Ready) {
+  return (
+    <div className={`space-y-1.5 ${config.learning ? "" : "opacity-40"}`}>
+      <div className="flex items-center justify-between gap-3">
+        <span className={LABEL}>Offer to handle the thread I have open</span>
+        <Switch
+          checked={config.discovery}
+          disabled={!config.learning}
+          onCheckedChange={(discovery) => save({ discovery })}
+          aria-label="Offer to handle the thread I have open"
+        />
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Shows a quiet delegate offer when a learning covers what an agent asks. Paid plans (~1 credit or less).
+      </p>
+    </div>
+  );
+}
+
+type TokenUsageData = StandardSchemaV1InferOutput<(typeof directorRpc)["tokenUsage"]["output"]>;
+
+const WEEKDAY_SHORT = ["S", "M", "T", "W", "T", "F", "S"];
+const formatTokens = (n: number): string =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}K` : String(Math.round(n));
+const formatPercent = (pct: number, hasTokens: boolean): string =>
+  pct < 1 ? (hasTokens ? "<1%" : "0%") : `~${Math.round(pct)}%`;
+const formatDayPercent = (pct: number, hasTokens: boolean): string =>
+  pct <= 0 ? (hasTokens ? "<0.1%" : "0%") : pct < 10 ? `~${pct.toFixed(1)}%` : `~${Math.round(pct)}%`;
+const formatDayLabel = (dateKey: string, isToday: boolean): string => {
+  if (isToday) return "Today";
+  const [y, m, d] = dateKey.split("-").map(Number);
+  if (!y || !m || !d) return dateKey;
+  return new Date(y, m - 1, d).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+};
+const weekdayLetter = (dateKey: string): string => {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  return y && m && d ? (WEEKDAY_SHORT[new Date(y, m - 1, d).getDay()] ?? "") : "";
+};
+
+/** Quiet left-rail row under Manage learnings that opens a compact token usage popover (David, 2026-12-10, Variation 1). */
+function TokenUsage({ color, className }: { color: string; className: string }) {
+  const rpc = useRpc<typeof directorRpc>();
+  const { providers: knownProviders } = useProviders();
+  const [open, setOpen] = useState(false);
+  const [range, setRange] = useState<"7d" | "30d">("7d");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [data, setData] = useState<TokenUsageData | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void rpc
+      .call("tokenUsage", null)
+      .then((next) => {
+        if (active) setData(next);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [rpc, open]);
+
+  const providers = data?.providers ?? [];
+  const primary = providers[0] ?? null;
+  const selected = providers.find((p) => p.providerId === selectedId) ?? primary;
+  const tint = color || "var(--primary)";
+
+  const badge = (() => {
+    if (!primary) return null;
+    if (primary.weeklyPercent !== null) return `${formatPercent(primary.weeklyPercent, primary.tokens7d > 0)}/wk`;
+    const tokens = primary.tokens7d > 0 ? primary.tokens7d : primary.tokens30d;
+    return tokens > 0 ? formatTokens(tokens) : null;
+  })();
+
+  const series = selected ? (range === "7d" ? selected.days.slice(-7) : selected.days) : [];
+  const usePercent = range === "7d" && selected?.weeklyPercent !== null;
+  const barValue = (day: (typeof series)[number]) => (usePercent ? (day.limitPercent ?? 0) : day.tokens);
+  const maxBar = Math.max(...series.map(barValue), 0);
+  const hoveredDay = hoveredIdx !== null ? (series[hoveredIdx] ?? null) : null;
+
+  const headline = (() => {
+    if (!selected) return null;
+    if (hoveredDay) {
+      const isToday = hoveredIdx === series.length - 1;
+      const value =
+        usePercent && hoveredDay.limitPercent !== null
+          ? formatDayPercent(hoveredDay.limitPercent, hoveredDay.tokens > 0)
+          : formatTokens(hoveredDay.tokens);
+      return { value, sub: formatDayLabel(hoveredDay.date, isToday), turns: hoveredDay.turns };
+    }
+    if (range === "7d" && selected.weeklyPercent !== null) {
+      return {
+        value: formatPercent(selected.weeklyPercent, selected.tokens7d > 0),
+        sub: `weekly ${selected.label}`,
+        turns: selected.turns7d,
+      };
+    }
+    const tokens = range === "7d" ? selected.tokens7d : selected.tokens30d;
+    const turns = range === "7d" ? selected.turns7d : selected.turns30d;
+    return {
+      value: formatTokens(tokens),
+      sub: `${range} · ${selected.label}`,
+      turns,
+    };
+  })();
+
+  const footnote = (() => {
+    if (!selected) return null;
+    if (hoveredDay) {
+      return hoveredDay.tokens > 0 ? `${formatTokens(hoveredDay.tokens)} tokens · Director turns only` : "No Director turns this day";
+    }
+    const tokens = range === "7d" ? selected.tokens7d : selected.tokens30d;
+    const turns = range === "7d" ? selected.turns7d : selected.turns30d;
+    if (range === "7d" && selected.weeklyPercent !== null && turns > 0) {
+      const perTurn = selected.weeklyPercent / turns;
+      const perTurnText = perTurn < 0.1 ? "<0.1%" : `~${perTurn.toFixed(1)}%`;
+      return `${perTurnText}/turn · ${formatTokens(tokens)} tokens · Director turns only`;
+    }
+    if (turns > 0) return `~${formatTokens(Math.round(tokens / turns))}/turn · Director turns only`;
+    return "Director turns only";
+  })();
+
+  const allHaveWeekly = range === "7d" && providers.length > 0 && providers.every((p) => p.weeklyPercent !== null);
+  const providerScale = (() => {
+    if (providers.length === 0) return 1;
+    if (allHaveWeekly) {
+      const maxPct = Math.max(...providers.map((p) => p.weeklyPercent ?? 0), 0);
+      return providers.length === 1 ? Math.max(maxPct, 25) : Math.max(maxPct, 1);
+    }
+    return Math.max(...providers.map((p) => (range === "7d" ? p.tokens7d : p.tokens30d)), 1);
+  })();
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setHoveredIdx(null);
+      }}
+    >
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className={`${className} flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-[12.5px] transition-colors ${
+            open ? "bg-state-active/75 font-medium text-foreground" : "text-muted-foreground hover:bg-state-hover hover:text-foreground"
+          }`}
+        >
+          <span>Token usage</span>
+          <span className="flex items-center gap-1 text-[11.5px] tabular-nums text-muted-foreground">
+            {badge ? <span>{badge}</span> : null}
+            <Icon name="ChevronRight" className="size-3.5 opacity-70" />
+          </span>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="right"
+        align="start"
+        sideOffset={14}
+        aria-label="Token usage"
+        mobileTitle="Token usage"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        className="w-[272px] rounded-xl border border-border/70 bg-popover p-3.5 text-popover-foreground shadow-xl"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-semibold text-foreground">Token usage</span>
+          <div className="inline-flex items-center rounded-md bg-state-hover p-0.5 text-[11px]">
+            {(["7d", "30d"] as const).map((next) => (
+              <button
+                key={next}
+                type="button"
+                onClick={() => {
+                  setRange(next);
+                  setHoveredIdx(null);
+                }}
+                className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors ${
+                  range === next ? "bg-foreground font-medium text-background" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {next}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {data === null ? (
+          <p className="py-5 text-center text-[11.5px] text-muted-foreground">Loading usage…</p>
+        ) : !selected || !headline ? (
+          <p className="mt-3 text-[11.5px] leading-relaxed text-muted-foreground">No Director turns recorded in the last 30 days.</p>
+        ) : (
+          <>
+            <div className="mt-2.5 flex items-baseline justify-between gap-2">
+              <div className="flex min-w-0 items-baseline gap-1.5">
+                <span className="text-[20px] font-semibold leading-none tracking-[-0.02em] tabular-nums text-foreground">
+                  {headline.value}
+                </span>
+                <span className="truncate text-[11.5px] text-muted-foreground">{headline.sub}</span>
+              </div>
+              <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                {headline.turns} {headline.turns === 1 ? "turn" : "turns"}
+              </span>
+            </div>
+
+            <div className="mt-3">
+              <div className={`flex h-10 items-end ${range === "7d" ? "gap-1.5" : "gap-[2px]"}`}>
+                {series.map((day, idx) => {
+                  const val = barValue(day);
+                  const active = hoveredIdx === idx || (hoveredIdx === null && idx === series.length - 1);
+                  const pct = maxBar > 0 && val > 0 ? Math.max(12, Math.round((val / maxBar) * 100)) : 0;
+                  return (
+                    <button
+                      key={day.date}
+                      type="button"
+                      aria-label={`${formatDayLabel(day.date, idx === series.length - 1)}: ${formatTokens(day.tokens)} tokens`}
+                      onMouseEnter={() => setHoveredIdx(idx)}
+                      onMouseLeave={() => setHoveredIdx(null)}
+                      onFocus={() => setHoveredIdx(idx)}
+                      onBlur={() => setHoveredIdx(null)}
+                      className="flex h-full flex-1 cursor-default items-end outline-none"
+                    >
+                      <span
+                        className="block w-full rounded-[2px] transition-opacity"
+                        style={{
+                          height: pct > 0 ? `${pct}%` : "2px",
+                          background: pct > 0 ? tint : "var(--muted-foreground)",
+                          opacity: pct > 0 ? (active ? 1 : 0.48) : active ? 0.35 : 0.16,
+                        }}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+              {range === "7d" ? (
+                <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-subtle-foreground">
+                  {series.map((day, idx) => (
+                    <span key={day.date} className={`flex-1 text-center ${idx === series.length - 1 ? "font-medium text-muted-foreground" : ""}`}>
+                      {idx === series.length - 1 ? "Now" : weekdayLetter(day.date)}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div className="mt-1.5 flex items-center justify-between text-[10px] text-subtle-foreground">
+                  <span>30d ago</span>
+                  <span>15d</span>
+                  <span className="font-medium text-muted-foreground">Now</span>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-3 space-y-1 border-t border-border/50 pt-2.5">
+              {providers.map((item) => {
+                const provider = knownProviders.find((p) => p.id === item.providerId);
+                const isSelected = item.providerId === selected.providerId;
+                const valueText =
+                  range === "7d" && item.weeklyPercent !== null
+                    ? formatPercent(item.weeklyPercent, item.tokens7d > 0)
+                    : formatTokens(range === "7d" ? item.tokens7d : item.tokens30d);
+                const rawMetric = allHaveWeekly ? (item.weeklyPercent ?? 0) : range === "7d" ? item.tokens7d : item.tokens30d;
+                const fillPct = rawMetric > 0 ? Math.max(4, Math.min(100, Math.round((rawMetric / providerScale) * 100))) : 0;
+                const clickable = providers.length > 1;
+                return (
+                  <button
+                    key={item.providerId}
+                    type="button"
+                    disabled={!clickable}
+                    onClick={() => {
+                      setSelectedId(item.providerId);
+                      setHoveredIdx(null);
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors ${
+                      clickable
+                        ? isSelected
+                          ? "cursor-pointer bg-state-hover/80"
+                          : "cursor-pointer hover:bg-state-hover/50"
+                        : "cursor-default"
+                    }`}
+                  >
+                    {provider ? (
+                      <ProviderIcon providerKind="agent" provider={provider} className="size-3.5 shrink-0" aria-hidden />
+                    ) : (
+                      <Icon name="Cpu" className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <span className={`w-[68px] shrink-0 truncate text-[12px] ${isSelected ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                      {item.label}
+                    </span>
+                    <span className="h-[3px] flex-1 overflow-hidden rounded-full bg-state-hover">
+                      <span
+                        className="block h-full rounded-full"
+                        style={{
+                          width: `${fillPct}%`,
+                          background: tint,
+                          opacity: isSelected ? 0.9 : 0.45,
+                        }}
+                      />
+                    </span>
+                    <span className="w-[38px] shrink-0 text-right text-[11.5px] tabular-nums text-muted-foreground">{valueText}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {footnote ? (
+              <p className="mt-2.5 border-t border-border/50 pt-2 text-[10.5px] leading-snug text-subtle-foreground">{footnote}</p>
+            ) : null}
+          </>
+        )}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function Actions({ view, run, scan, reset, busy, resetting, config, onClose }: Ready) {
   const navigate = useRoomNavigate();
   const openThread = (threadId: string | null) => {
@@ -563,6 +875,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                     </span>
                   </button>
                 ) : null}
+                <TokenUsage color={config.color} className={config.learning && view.learned !== null ? "mt-1.5" : "mt-4"} />
               </div>
               <div className="mt-auto shrink-0 space-y-3 pt-6">
                 {note ? <p className={`line-clamp-4 text-xs leading-relaxed ${error ? "text-destructive" : "text-subtle-foreground"}`}>{note}</p> : null}
@@ -587,6 +900,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                     {section("Wakes up every", <Interval {...props} />)}
                     {section(config.fallbacks.length > 0 ? "Agents" : "Agent", <Agent {...props} />)}
                     <Where {...props} />
+                    <OpenThreadDiscovery {...props} />
                   </div>
                   <div className="space-y-5">
                     <CompactPrompt key={config.role} field="role" value={config.role} fallback={view.defaults.role} onSave={(role) => props.save({ role })} onExpand={() => setExpandedPrompt("role")} />

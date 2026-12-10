@@ -432,11 +432,30 @@ function AccountRow({
   );
 }
 
+const EMAIL_PART = /([\w.+-]+@[\w-]+(?:\.[\w-]+)+)/g;
+const EMAIL_PILL =
+  "mx-0.5 inline-block rounded bg-foreground/[0.10] px-1.5 py-px font-medium text-foreground";
+
+// Splits an error message on email addresses so each email stands out in a subtle pill and still respects Privacy mode.
+function EmailPills({ text, privacy }: { text: string; privacy: boolean }) {
+  return text.split(EMAIL_PART).map((part, index) =>
+    index % 2 === 1 ? (
+      <span key={index} className={EMAIL_PILL}>
+        {hideEmail(part, privacy)}
+      </span>
+    ) : (
+      part
+    ),
+  );
+}
+
 function SignInRow({
   provider,
   mac,
   computer,
   id,
+  email,
+  onRetry,
   rpc,
   close,
 }: {
@@ -444,6 +463,8 @@ function SignInRow({
   mac: boolean;
   computer: Computer;
   id: string | null;
+  email?: string | null;
+  onRetry?: () => void;
   rpc: Rpc;
   close: () => void;
 }) {
@@ -457,10 +478,6 @@ function SignInRow({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [privacy] = usePrivacyMode();
-  // Privacy mode hides any email in the message ("<email> is already added"), not the whole message.
-  const shown = error?.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, (email) =>
-    hideEmail(email, privacy),
-  );
 
   useEffect(() => {
     let cancelled = false;
@@ -521,11 +538,11 @@ function SignInRow({
   };
 
   return (
-    <div className="flex items-center gap-3 py-2.5 text-sm">
+    <div className={cn("flex gap-3 py-2.5 text-sm", error && onRetry ? "items-start" : "items-center")}>
       {error ? (
         <Icon
           name="AlertCircle"
-          className="size-4 shrink-0 text-destructive-text"
+          className={cn("size-4 shrink-0 text-destructive-text", onRetry && "mt-0.5")}
         />
       ) : (
         <Icon
@@ -541,9 +558,25 @@ function SignInRow({
         )}
       >
         {error ? (
-          <span className="text-destructive-text">
-            {shown}
-          </span>
+          <div className="space-y-2">
+            <span className="leading-relaxed text-destructive-text">
+              <EmailPills text={error} privacy={privacy} />
+            </span>
+            {onRetry ? (
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3"
+                  onClick={onRetry}
+                >
+                  <Icon name="RotateCcw" />
+                  Try again
+                </Button>
+              </div>
+            ) : null}
+          </div>
         ) : step === null ? (
           "Starting sign-in…"
         ) : (
@@ -558,6 +591,24 @@ function SignInRow({
             ) : provider === "claude-code" ? (
               mac ? (
                 `Approve this ${computer.name}'s account for Cloud`
+              ) : email ? (
+                step.second ? (
+                  <>
+                    Approve{" "}
+                    <span className="font-medium text-foreground">
+                      {hideEmail(email, privacy)}
+                    </span>{" "}
+                    for Cloud · 2 of 2
+                  </>
+                ) : (
+                  <>
+                    Sign in as{" "}
+                    <span className="font-medium text-foreground">
+                      {hideEmail(email, privacy)}
+                    </span>{" "}
+                    · 1 of 2
+                  </>
+                )
               ) : step.second ? (
                 "Approve once more, for Cloud · 2 of 2"
               ) : (
@@ -670,6 +721,7 @@ function CodeRow({
   close: () => void;
 }) {
   const navigate = useRoomNavigate();
+  const [privacy] = usePrivacyMode();
   const [session, setSession] = useState<{ id: string; url: string } | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -752,7 +804,9 @@ function CodeRow({
       </div>
       <p className="text-xs text-muted-foreground">
         {error ? (
-          <span className="text-destructive-text">{error}</span>
+          <span className="leading-relaxed text-destructive-text">
+            <EmailPills text={error} privacy={privacy} />
+          </span>
         ) : session ? (
           <>
             {mac
@@ -802,6 +856,7 @@ function AccountsSection({
   const [adding, setAdding] = useState<{
     mac: boolean;
     id: string | null;
+    attempt?: number;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The account being switched to, and the one a finished switch names for a few seconds.
@@ -1068,10 +1123,17 @@ function AccountsSection({
             />
           ) : (
             <SignInRow
+              key={`${adding.id ?? "new"}-${adding.attempt ?? 0}`}
               provider={provider}
               mac={adding.mac}
               computer={computer}
               id={adding.id}
+              email={accounts?.find((entry) => entry.id === adding.id)?.email ?? null}
+              onRetry={() =>
+                setAdding((prev) =>
+                  prev ? { ...prev, attempt: (prev.attempt ?? 0) + 1 } : null,
+                )
+              }
               rpc={rpc}
               close={() => {
                 setAdding(null);

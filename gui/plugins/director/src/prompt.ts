@@ -36,7 +36,7 @@ export function lessonHashesOf(lessons: readonly LessonLike[]): Record<string, s
 
 /**
  * Cache-friendly lessons block (ADRs 20261205-092719, 20261205-123329):
- * - On turn 1 / post-compaction / periodic baseline (`prev === null`): sends all active lessons once, newest first.
+ * - On turn 1 / post-compaction (`prev === null`): sends all active lessons once, newest first.
  * - On later turns: sends only added (+), edited (~), or removed/paused (-) lessons by ID (empty string when unchanged).
  */
 export function lessonsDelta(lessons: readonly LessonLike[], prev: Readonly<Record<string, string>> | null): string {
@@ -74,7 +74,7 @@ export const DEFAULT_ROLE = `You are the Director.
 You keep the user's other coding agents moving on work the user already asked for.
 
 Pings come in two forms:
-- Fresh sweep (first ping, every 5th ping, or after compaction): lists stopped threads in your focus. Pick what matters most, preferring stuck, failed, or older threads, and skip repeats unless changed.
+- Fresh sweep (first ping, every 5th ping, or after compaction): lists stopped threads in your focus. Pick what matters most, preferring stuck or failed threads, and skip repeats unless changed.
 - Light ping (most pings): reuse your recent check from this conversation and unblock the next obvious thread (plus any newly stopped thread listed).
 - If no listed thread needs action, check earlier threads from this chat or run \`room-cli director threads\` first.
 - Reply "No action" only when none of them need anything.
@@ -156,12 +156,29 @@ export interface PingCandidate {
 }
 
 export const LIGHT_PINGS_PER_SWEEP = 4;
-/** Refresh the full baseline every 4th sweep (~every 20 pings) as a safety net against silent harness compaction. */
+/** Every 4th sweep, re-send mode, focus, and criteria, and point at the lessons, as a safety net against silent harness compaction. */
 const SWEEPS_PER_BASELINE = 4;
 
+/** Compact age tag for a candidate line (e.g. `15m ago`, `3h ago`, `2d ago`), or null for invalid or sub-minute timestamps. */
+function stoppedAge(stoppedAt: number, now: number): string | null {
+  if (!Number.isFinite(stoppedAt) || !Number.isFinite(now) || stoppedAt <= 0) return null;
+  const ms = now - stoppedAt;
+  if (ms < 60_000) return null;
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
+  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
+  return `${Math.floor(ms / 86_400_000)}d ago`;
+}
+
 // The title is JSON-quoted, so its own quote or a last backslash never ends it early.
-export const candidateLine = (c: PingCandidate) => {
-  const tags = [oneLine(c.project) || "a project", c.target, ...(c.pinned ? ["pinned"] : []), ...(c.failed ? ["failed"] : [])].join(", ");
+export const candidateLine = (c: PingCandidate, now: number) => {
+  const age = stoppedAge(c.stoppedAt, now);
+  const tags = [
+    oneLine(c.project) || "a project",
+    c.target,
+    ...(c.pinned ? ["pinned"] : []),
+    ...(c.failed ? ["failed"] : []),
+    ...(age ? [age] : []),
+  ].join(", ");
   return `- @thread:${c.id} ${JSON.stringify(oneLine(c.title) || "Untitled")} (${tags})`;
 };
 
@@ -170,8 +187,8 @@ const capSweepThreads = (entries: readonly [string, number][]): Record<string, n
 
 /**
  * Build a cache-friendly ping message:
- * - Sends mode, focus criteria, custom prompt, and lessons on turn 1 / post-compaction / periodic baseline,
- *   and only 1-line deltas on change (plus a 1-line mode reminder on every fresh sweep).
+ * - Sends mode, focus criteria, custom prompt, and lessons on turn 1 / post-compaction, and only 1-line deltas on
+ *   change (plus a 1-line mode reminder on every fresh sweep). Every 4th sweep repeats all but the lessons.
  * - Sends a compact thread list on 1 of 5 pings (fresh sweep) and a 1-sentence ping (+ newly stopped only) on 4 of 5.
  * - Never bulk-marks untouched candidates seen; threads are marked seen only once actually checked or acted on.
  */
@@ -220,8 +237,14 @@ export function buildPing(input: {
     updates.push("Criteria: default (earlier custom criteria cleared).");
   }
   if (mode !== "off") {
-    const delta = lessonsDelta(input.lessons, isFresh ? null : prev.lessons);
+    // The full list goes out once per thread (and after a compaction). The periodic refresh only points at it:
+    // re-sending ~70 lessons every 4th sweep was half of everything the Director was sent (2026-12-10).
+    const delta = lessonsDelta(input.lessons, prev?.lessons ?? null);
+    const count = Object.keys(lessons).length;
     if (delta) updates.push(delta);
+    if (periodicBaseline && count > 0) {
+      updates.push(`Lessons: ${count} saved${delta ? "" : ", none changed"}. Can't see them in this chat? Run \`room-cli director lessons --json\`.`);
+    }
   }
 
   let body: string;
@@ -234,7 +257,7 @@ export function buildPing(input: {
       mode === "learning"
         ? `[Director ping] Fresh sweep${turnTag}: pick 1 new stopped thread to propose.`
         : "[Director ping] Fresh sweep: pick 1 stopped thread below and unblock it if the next move is obvious.";
-    body = `${lead}\n${candidates.map(candidateLine).join("\n")}`;
+    body = `${lead}\n${candidates.map((c) => candidateLine(c, now)).join("\n")}`;
     pingsSinceSweep = 0;
     sweepsSinceBaseline = isFresh ? 0 : prev.sweepsSinceBaseline + 1;
     sweepThreads = capSweepThreads(candidates.map((c) => [c.id, c.stoppedAt]));
@@ -245,7 +268,7 @@ export function buildPing(input: {
         ? `[Director ping] Learning${turnTag}: continue from your last check and pick 1 new thread to propose.`
         : `[Director ping] ${DEFAULT_PING}`;
     const newlyStopped = candidates.filter((c) => prev.sweepThreads[c.id] !== c.stoppedAt);
-    body = newlyStopped.length > 0 ? `${lead}\nNewly stopped:\n${newlyStopped.map(candidateLine).join("\n")}` : lead;
+    body = newlyStopped.length > 0 ? `${lead}\nNewly stopped:\n${newlyStopped.map((c) => candidateLine(c, now)).join("\n")}` : lead;
     pingsSinceSweep = prev.pingsSinceSweep + 1;
     sweepsSinceBaseline = prev.sweepsSinceBaseline;
     sweepThreads = capSweepThreads(Object.entries({ ...prev.sweepThreads, ...Object.fromEntries(newlyStopped.map((c) => [c.id, c.stoppedAt])) }));

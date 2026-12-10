@@ -438,7 +438,9 @@ async function clone(client: CloudroomClient, target: string, repository: string
       `echo $$ > "$p"; trap 'rm -f -- "$p"' EXIT`,
       "export GIT_TERMINAL_PROMPT=0",
       `rm -rf -- ${temporary}`,
-      `git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
+      // Git's words in English, so the reason finds them in any language (#3784). LANGUAGE beats LC_ALL and LC_MESSAGES
+      // for messages only, and leaves every other locale setting as the user has it.
+      `LANGUAGE=en git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
       branch && branch !== "HEAD" ? (gitlab && requireBranch
         ? `git -C ${temporary} checkout --quiet -B ${quote(branch)} ${quote("refs/remotes/origin/" + branch)} -- || { rm -rf -- ${temporary}; exit 1; }`
         : `git -C ${temporary} checkout --quiet ${quote(branch)} 2>/dev/null || true`) : "",
@@ -468,14 +470,26 @@ async function clone(client: CloudroomClient, target: string, repository: string
     }
   }
   if (result.code === 0) return null;
-  // Redacted before the cut, since the message reaches the failure note, the copy status, and `room-cli files wait` (#1847).
-  const error = redactSecrets(Buffer.from(result.stderr, "hex").toString(), []).trim().slice(-300) || `git clone exited with code ${result.code}`;
+  const error = gitSaid(Buffer.from(result.stderr, "hex").toString()) || `git clone exited with code ${result.code}`;
   if (gitlab && !Buffer.from(result.stdout, "hex").includes(0x1d)) return `Git said: ${error}`;
   if (gitlab) return `Check access to this project in Settings → Cloud environment → GitLab. Git said: ${error}`;
   const stdout = Buffer.from(result.stdout, "hex");
   const mark = stdout.indexOf(0x1d);
   const login = mark < 0 ? "" : stdout.subarray(mark + 1).toString().trim();
   return `${cloneHint(error, /^[A-Za-z0-9-]{1,39}$/.test(login) ? login : "")} Git said: ${error}`;
+}
+
+/** Git's last 300 characters without the footer a failed checkout ends with, and before them the last line that names
+ * the cause if they miss it, like an LFS download's 404 (#3784). A long line keeps its end, where Git puts why. Redacted
+ * before the cut, since it reaches the failure note, the copy status, and `room-cli files wait` (#1847); any word with "@",
+ * "?" or "//" is hidden whole too, like an LFS download's signed URL. Only one quote on each side stays, for cloneHint. */
+export function gitSaid(stderr: string): string {
+  const lines = redactSecrets(stderr.replace(/(^|\s)(['"]?)\S*(@|\?|\/\/)(\S*[^'"\s]|\S*(['"]))?(?!\S)/g, "$1$2[link hidden]$5"), []).split("\n");
+  const footer = lines.findIndex((line, index) => index > 0 && line.startsWith("warning: Clone succeeded, but checkout failed"));
+  if (footer > 0) lines.length = footer;
+  const said = lines.join("\n").trim().slice(-300);
+  const cause = [...lines].reverse().find((line) => /Error downloading|[Ss]mudge error|^(error|fatal):/.test(line) && !said.includes(line));
+  return cause ? `${cause.length > 200 ? `${cause.slice(0, 60)}...${cause.slice(-137)}` : cause}\n${said}` : said;
 }
 
 function cloneHint(error: string, login: string): string {

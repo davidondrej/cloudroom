@@ -112,6 +112,7 @@ export function projectFallbackModels(
       "medium",
     isDefault: model.isDefault,
     ...(model.parameterCount ? { parameterCount: model.parameterCount } : {}),
+    ...(model.modelInfo ? { modelInfo: model.modelInfo } : {}),
   }));
 }
 

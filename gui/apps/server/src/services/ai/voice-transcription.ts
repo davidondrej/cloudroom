@@ -321,11 +321,11 @@ function isPrimaryUnconfigured(error: unknown): boolean {
 }
 
 /** The backup's real failure instead of a Codex login error (ADR 20261201-000830, #3604): the website's own 4xx
- *  message (limits, plan, no speech, sign-in), and a retryable error for its 5xx, network failures and timeouts. */
+ *  message (limits, plan, no speech), and a retryable error for its 5xx, network failures and timeouts. */
 function userFacingBackupError(error: unknown): ApiError | null {
   if (error instanceof CloudroomError) {
     // A 401 here means this computer's Cloudroom login is broken, and a 401 answer over the relay would ask the
-    // viewer to sign in to the remote Mac instead: keep the main model's error (#3604).
+    // viewer to sign in to the remote Mac instead (#3604). Handled as a 502 guidance error below when Codex isn't set up.
     if (error.status === 401) return null;
     if (
       error.status !== null &&
@@ -356,6 +356,44 @@ function userFacingBackupError(error: unknown): ApiError | null {
   return null;
 }
 
+/** Guidance when default Codex voice auth isn't set up and Cloudroom backup couldn't run because the user is signed
+ *  out or their Cloudroom login was rejected (401 or 403 desktop_signed_out) (#4092). Keeps HTTP 502 so the relay
+ *  never treats it as a remote-host 401. */
+function buildVoiceAuthGuidanceError(
+  primaryError: unknown,
+  backupAttempted: boolean,
+  backupError: unknown,
+): ApiError | null {
+  if (
+    !(primaryError instanceof AiServiceCallError) ||
+    primaryError.serviceId !== "codex" ||
+    primaryError.code !== "auth_required"
+  ) {
+    return null;
+  }
+  if (
+    backupError instanceof CloudroomError &&
+    backupError.code !== "r2_upload_failed" &&
+    (backupError.status === 401 || backupError.code === "desktop_signed_out")
+  ) {
+    return new ApiError(
+      502,
+      AI_SERVICE_ERROR_CODES.auth_required,
+      "Sign in to Cloudroom again for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+      false,
+    );
+  }
+  if (backupAttempted && backupError === null) {
+    return new ApiError(
+      502,
+      AI_SERVICE_ERROR_CODES.auth_required,
+      "Sign in to Cloudroom for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+      false,
+    );
+  }
+  return null;
+}
+
 export async function transcribeVoiceInput(
   deps: LoggedWorkSessionDeps,
   args: TranscribeVoiceInputArgs,
@@ -371,23 +409,25 @@ export async function transcribeVoiceInput(
       "Voice transcription returned an empty result.",
     );
   } catch (error) {
+    const backupAttempted = args.file.size <= BACKUP_VOICE_MAX_BYTES;
     let backupError: unknown = null;
-    const backup =
-      args.file.size <= BACKUP_VOICE_MAX_BYTES
-        ? await cloudroom(deps)
-            .sandboxes.transcribe(args.file)
-            .catch((err: unknown) => {
-              backupError = err;
-              deps.logger.warn(
-                runtimeErrorLogFields(deps.config, err),
-                "Backup voice transcription failed",
-              );
-              return null;
-            })
-        : null;
+    const backup = backupAttempted
+      ? await cloudroom(deps)
+          .sandboxes.transcribe(args.file)
+          .catch((err: unknown) => {
+            backupError = err;
+            deps.logger.warn(
+              runtimeErrorLogFields(deps.config, err),
+              "Backup voice transcription failed",
+            );
+            return null;
+          })
+      : null;
     if (backup === null) {
       if (isPrimaryUnconfigured(error)) {
-        const surfaced = userFacingBackupError(backupError);
+        const surfaced =
+          buildVoiceAuthGuidanceError(error, backupAttempted, backupError) ??
+          userFacingBackupError(backupError);
         if (surfaced) throw surfaced;
       }
       throw error;

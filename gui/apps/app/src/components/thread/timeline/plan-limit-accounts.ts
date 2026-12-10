@@ -35,6 +35,7 @@ type AccountView = z.infer<typeof accountsSchema>[number];
 export interface PlanLimitAccount {
   id: string;
   label: string;
+  email?: string | null;
   limitedUntil: number | null;
   windows: AccountView["windows"];
   limitedLogin?: boolean;
@@ -125,6 +126,7 @@ export function usePlanLimitAccounts(
     .map((account) => ({
       id: account.id,
       label: account.name ?? account.email ?? `This ${COMPUTER_TITLE}`,
+      email: account.email ?? null,
       inUse: account.inUse,
       limitedUntil: account.limitedUntil ?? null,
       windows: account.windows,

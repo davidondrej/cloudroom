@@ -1,5 +1,9 @@
 import { cloudHarness, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
-import { antigravityCloudModels, useAntigravityCloud } from "@/lib/antigravity-cloud";
+import {
+  antigravityCloudModels,
+  antigravityCloudState,
+  useAntigravityCloud,
+} from "@/lib/antigravity-cloud";
 import {
   useCallback,
   useEffect,
@@ -473,6 +477,12 @@ export function useThreadCreationOptions(
     [cloudProfile, cloudStatus.data?.selfHosted, hermesSelfHosted],
   );
   const agyAuth = useAntigravityCloud(agySelected && !selfHostedModels);
+  const agyCloudState =
+    agySelected &&
+    cloudCatalogProviderId === "acp-antigravity" &&
+    !selfHostedModels
+      ? antigravityCloudState(cloudStatus, agyAuth)
+      : null;
   const agyModels = useMemo(
     () =>
       antigravityCloudModels(
@@ -492,19 +502,22 @@ export function useThreadCreationOptions(
       ),
     [agyAuth.data?.catalog, hermesSelfHosted, selfHostedModels],
   );
-  const isLoadingModels = agySelected ? agyAuth.isLoading :
-    (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
-    (executionOptionsQueryEnabled &&
-    (executionOptionsQuery.isLoading ||
-      (executionOptionsQuery.isPlaceholderData &&
-        (executionOptionsQuery.data?.models.length ?? 0) === 0)));
+  const isLoadingModels = agySelected
+    ? agyAuth.isLoading || agyCloudState === "checking"
+    : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
+      (executionOptionsQueryEnabled &&
+        (executionOptionsQuery.isLoading ||
+          (executionOptionsQuery.isPlaceholderData &&
+            (executionOptionsQuery.data?.models.length ?? 0) === 0)));
+  const agyCloudFailed = agyAuth.isError || agyCloudState === "unavailable";
   const modelLoadError = agySelected
-    ? agyAuth.isError && cloudCatalogProviderId
+    ? agyCloudFailed && cloudCatalogProviderId
       ? { providerId: cloudCatalogProviderId, code: "failed" as const }
       : null
     : executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
-  const modelLoadFailed = agySelected ? agyAuth.isError :
-    executionOptionsQuery.isError || modelLoadError !== null;
+  const modelLoadFailed = agySelected
+    ? agyCloudFailed
+    : executionOptionsQuery.isError || modelLoadError !== null;
   const modelCatalogIsVerified = agySelected ? (selfHostedModels !== undefined || agyAuth.data !== undefined) :
     executionOptionsQuery.data !== undefined &&
     !executionOptionsQuery.isPlaceholderData &&
@@ -604,10 +617,11 @@ export function useThreadCreationOptions(
   );
 
   const cloudTarget = options?.cloud === true;
+  const agyCloudSignedOut = agyCloudState === "signed_out";
   const providerOptions = useMemo(
     (): ProviderPickerOption[] =>
       providers.map((p) => {
-        // Cloud Antigravity signs in via the Cloud bar, never the Mac CLI (`agy acp --login`).
+        // Cloud Antigravity signs in via Cloud Google/API-key flow, never the local CLI (`agy acp --login`).
         const cloudAgy = cloudTarget && p.id === "acp-antigravity";
         return {
           value: p.id,
@@ -628,9 +642,10 @@ export function useThreadCreationOptions(
           ...(cloudAgy || p.strings?.signInHint === undefined
             ? {}
             : { signInHint: p.strings.signInHint }),
+          ...(cloudAgy && agyCloudSignedOut ? { cloudSignIn: true } : {}),
         };
       }),
-    [cloudTarget, providers],
+    [agyCloudSignedOut, cloudTarget, providers],
   );
 
   const activeProviderCapabilities = selectedProviderInfo?.capabilities;

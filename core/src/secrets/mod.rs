@@ -154,7 +154,12 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
 }
 
 /// The caller and its parents, so a command run by a harness maps to that harness's session.
-pub(crate) fn ancestors(mut pid: i32) -> Vec<u32> {
+pub(crate) fn ancestors(pid: i32) -> Vec<u32> {
+    ancestry(pid).0
+}
+
+/// `ancestors`, and whether the walk reached init with every read succeeding: not cut short at 64 or a failed read.
+pub(crate) fn ancestry(mut pid: i32) -> (Vec<u32>, bool) {
     let mut found = Vec::new();
     while pid > 1 && found.len() < 64 {
         found.push(pid as u32);
@@ -167,7 +172,7 @@ pub(crate) fn ancestors(mut pid: i32) -> Vec<u32> {
             .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok())
             .unwrap_or(0);
     }
-    found
+    (found, pid == 1)
 }
 
 /// Closes the form when the request ends, including when the waiting command disappears.

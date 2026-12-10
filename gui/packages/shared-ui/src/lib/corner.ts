@@ -15,6 +15,7 @@ export const CORNER_CARDS = [
   { id: "call", wait: true },
   { id: "checklist" },
   { id: "wrapped", wait: true },
+  { id: "loop", wait: true },
   { id: "partner", wait: true },
   { id: "scan", wait: true },
 ] as const satisfies readonly { id: string; wait?: true; phone?: true }[];

@@ -9,6 +9,7 @@ import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js
 import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
 import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
+import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
@@ -26,6 +27,20 @@ export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" =
 /** The app's agent for one of Core's harnesses. */
 export const appProvider = (harness: unknown, model?: string | null): CloudProvider | undefined =>
   harness === "pi" && model?.startsWith("uncensored/") ? "uncensored" : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
+/** Accept a GUI provider ID or Core's harness ID. Pi models can identify Uncensored. */
+export const normalizeCloudProvider = (
+  id: string,
+  model?: string | null,
+): CloudProvider | undefined =>
+  id !== "pi" && isCloudProvider(id) ? id : appProvider(id, model);
+export function unsupportedCloudProvider(providerId: string): ApiError {
+  const valid = Object.keys(CLOUD_HARNESSES).join(", ");
+  return new ApiError(
+    400,
+    "cloudroom_unsupported",
+    `Cloud provider ${JSON.stringify(providerId)} is unsupported. Valid Cloud provider IDs are ${valid}.`,
+  );
+}
 export const isAcpProvider = (id: string | undefined): id is Extract<CloudProvider, `acp-${string}`> => isCloudProvider(id) && id.startsWith("acp-");
 const FINISHED = ["completed", "failed", "interrupted", "unknown", "unknown_after_restart"];
 /** A message that failed or was cancelled may never have reached the agent. If it carried the custom instructions, the next one must. */

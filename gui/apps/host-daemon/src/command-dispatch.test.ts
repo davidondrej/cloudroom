@@ -2367,6 +2367,7 @@ describe("dispatchCommand", () => {
       {
         type: "error",
         provider: "claude-code",
+        code: "unavailable",
         message: "Claude Code update is no longer available on this host.",
       },
     ]);

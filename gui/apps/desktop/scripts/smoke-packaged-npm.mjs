@@ -21,8 +21,15 @@ import {
   resolveDesktopReleaseChannel,
 } from "./desktop-release-channel.mjs";
 import { resolvePackagedAppBinary } from "./packaged-app-paths.mjs";
+import { PI_RUNTIME_DEPS } from "./prepare-runtimes.mjs";
 
 const run = promisify(execFile);
+
+function resolvePackagedResources(appBinary) {
+  return process.platform === "darwin"
+    ? resolve(dirname(appBinary), "..", "Resources")
+    : join(dirname(appBinary), "resources");
+}
 
 async function hashPackagedResources(resources) {
   const hash = createHash("sha256");
@@ -156,12 +163,200 @@ async function auditDependencies(modulesRoot) {
   );
 }
 
+async function auditBundledPi(piRoot, runtimeDeps) {
+  const { realpath } = await import("node:fs/promises");
+  const { join, sep } = await import("node:path");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  const { Worker } = await import("node:worker_threads");
+  const assert = (await import("node:assert/strict")).default;
+
+  assert.ok(
+    process.versions.electron,
+    "Bundled Pi check must run through packaged Electron",
+  );
+  const canonicalPiRoot = await realpath(piRoot);
+  const piNodeModulesRoot = await realpath(
+    join(canonicalPiRoot, "node_modules"),
+  );
+  const cliPath = await realpath(
+    join(canonicalPiRoot, "dist", "bundle", "cli.js"),
+  );
+  const cliUrl = pathToFileURL(cliPath).href;
+
+  async function resolveInsidePiNodeModules(specifier, parentUrl) {
+    const resolved = await realpath(
+      fileURLToPath(import.meta.resolve(specifier, parentUrl)),
+    );
+    assert.ok(
+      resolved.startsWith(piNodeModulesRoot + sep),
+      `Bundled Pi dependency ${specifier} escaped packaged Pi node_modules: ${resolved}`,
+    );
+    return resolved;
+  }
+
+  const resolvedDeps = {};
+  for (const dep of runtimeDeps) {
+    resolvedDeps[dep] = await resolveInsidePiNodeModules(dep, cliUrl);
+  }
+
+  const photonEntry = resolvedDeps["@silvia-odwyer/photon-node"];
+  assert.ok(
+    photonEntry,
+    "Expected @silvia-odwyer/photon-node in bundled Pi runtime dependencies",
+  );
+  const photon = await import(pathToFileURL(photonEntry).href);
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const image = photon.PhotonImage.new_from_byteslice(new Uint8Array(tinyPng));
+  let dimensions;
+  try {
+    dimensions = [image.get_width(), image.get_height()];
+  } finally {
+    image.free();
+  }
+  assert.deepEqual(
+    dimensions,
+    [1, 1],
+    "Expected @silvia-odwyer/photon-node to decode 1x1 PNG",
+  );
+
+  const workerPath = await realpath(
+    join(canonicalPiRoot, "dist", "bundle", "chunks", "image-resize-worker.js"),
+  );
+  await resolveInsidePiNodeModules(
+    "@silvia-odwyer/photon-node",
+    pathToFileURL(workerPath).href,
+  );
+  const worker = new Worker(pathToFileURL(workerPath), { execArgv: [] });
+  let timer;
+  try {
+    const response = await new Promise((resolvePromise, rejectPromise) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        worker.off("message", onMessage);
+        worker.off("error", onError);
+        worker.off("exit", onExit);
+      };
+      const onMessage = (message) => {
+        cleanup();
+        resolvePromise(message);
+      };
+      const onError = (error) => {
+        cleanup();
+        rejectPromise(error);
+      };
+      const onExit = (code) => {
+        cleanup();
+        rejectPromise(
+          new Error(
+            `Bundled Pi image-resize-worker exited early with code ${code}`,
+          ),
+        );
+      };
+      timer = setTimeout(() => {
+        cleanup();
+        rejectPromise(
+          new Error(
+            "Timed out waiting for bundled Pi image-resize-worker response",
+          ),
+        );
+      }, 15_000);
+      worker.once("message", onMessage);
+      worker.once("error", onError);
+      worker.once("exit", onExit);
+      try {
+        worker.postMessage({
+          inputBytes: new Uint8Array(tinyPng),
+          mimeType: "image/png",
+        });
+      } catch (error) {
+        cleanup();
+        rejectPromise(error);
+      }
+    });
+    assert.equal(response?.type, "pi:image-resize-response");
+    assert.equal(
+      response?.error,
+      undefined,
+      `Bundled Pi image-resize-worker failed: ${response?.error}`,
+    );
+    assert.equal(response?.result?.width, 1);
+    assert.equal(response?.result?.height, 1);
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+  }
+
+  console.log(
+    JSON.stringify({
+      piRoot: canonicalPiRoot,
+      deps: Object.keys(resolvedDeps),
+      photonEntry,
+    }),
+  );
+}
+
+export async function smokePackagedPi(
+  appBinary,
+  { fixture, options, resources } = {},
+) {
+  appBinary = resolve(appBinary);
+  const packagedResources = resources ?? resolvePackagedResources(appBinary);
+  const piRoot = join(
+    packagedResources,
+    "app.asar.unpacked",
+    "node_modules",
+    "room-runtime",
+    "server",
+    "dist",
+    "assets",
+    "pi",
+  );
+  const ownFixture = fixture === undefined;
+  const workDir = ownFixture
+    ? await realpath(await mkdtemp(join(tmpdir(), "bb-packaged-pi-smoke-")))
+    : fixture;
+  try {
+    const runOptions = options ?? {
+      cwd: workDir,
+      timeout: 60_000,
+      maxBuffer: 1024 * 1024,
+      env: {
+        ELECTRON_RUN_AS_NODE: "1",
+        PATH: "",
+        HOME: workDir,
+        TMPDIR: workDir,
+      },
+    };
+    const piAuditScript = join(workDir, "audit-bundled-pi.mjs");
+    await writeFile(
+      piAuditScript,
+      `await (${auditBundledPi.toString()})(${JSON.stringify(piRoot)}, ${JSON.stringify(PI_RUNTIME_DEPS)});\n`,
+    );
+    const audit = await run(
+      appBinary,
+      ["--experimental-import-meta-resolve", piAuditScript],
+      runOptions,
+    );
+    const result = JSON.parse(audit.stdout);
+    assert.equal(typeof result.photonEntry, "string");
+    assert.deepEqual(result.deps, PI_RUNTIME_DEPS);
+    console.log(
+      `Packaged bundled Pi: ${result.deps.length} runtime deps verified (${result.deps.join(", ")}); @silvia-odwyer/photon-node WASM and image-resize-worker loaded cleanly.`,
+    );
+    return result;
+  } finally {
+    if (ownFixture) {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+}
+
 export async function smokePackagedNpm(appBinary) {
   appBinary = resolve(appBinary);
-  const resources =
-    process.platform === "darwin"
-      ? resolve(dirname(appBinary), "..", "Resources")
-      : join(dirname(appBinary), "resources");
+  const resources = resolvePackagedResources(appBinary);
   const fixture = await realpath(
     await mkdtemp(join(tmpdir(), "bb-packaged-npm-smoke-")),
   );
@@ -279,6 +474,7 @@ export async function smokePackagedNpm(appBinary) {
         version,
       );
     }
+    await smokePackagedPi(appBinary, { fixture, options, resources });
     assert.equal(
       await hashPackagedResources(resources),
       resourcesBefore,

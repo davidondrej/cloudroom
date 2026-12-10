@@ -1418,6 +1418,44 @@ export default async function plugin(room: RoomPluginApi) {
       throw new Error("This machine's own login can't be changed here.");
     return id;
   };
+  const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
+    a != null && b != null && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+  const claudeMismatch = (expected: string | null, got: string | null) =>
+    new Error(
+      got && expected && !sameEmail(got, expected)
+        ? `Signed in as ${got}, expected ${expected}. Click Switch account at the bottom of Claude's page or open the link in a private window.`
+        : `That is a different Claude account. Click Switch account at the bottom of Claude's page or open the link in a private window, then sign in with ${expected ?? "this account's email"}.`,
+    );
+
+  // Checks that a full login matches the row being re-signed in: runs after Step 1 (before Tab 2) and re-checks on save.
+  const assertTargetMatch = async (
+    existing: Stored,
+    signedIn: { email: string | null; orgId: string | null },
+    resolveLegacyOrg: boolean,
+  ) => {
+    if (!signedIn.orgId)
+      throw new Error("Couldn't confirm this account. Try again.");
+    if (existing.email && signedIn.email && !sameEmail(existing.email, signedIn.email))
+      throw claudeMismatch(existing.email, signedIn.email);
+    if (existing.email && !signedIn.email)
+      throw new Error("Couldn't confirm this account. Try again.");
+    // A revoked legacy token can't name its org; email above still guards against signing into the wrong account.
+    const before =
+      existing.org ??
+      (resolveLegacyOrg
+        ? await readSecret(existing.id)
+            .then((saved) => tokenOrganization(saved.accessToken))
+            .catch((error: unknown) =>
+              error instanceof SignInAgainError ? signedIn.orgId : null,
+            )
+        : signedIn.orgId);
+    if (!before)
+      throw new Error("Couldn't confirm this account. Try again.");
+    if (before !== signedIn.orgId)
+      throw claudeMismatch(existing.email, signedIn.email);
+  };
+
   // Both sign-ins must be the same account: the full login runs Local threads, the one-year token runs Cloud.
   const save = async (state: Adding, token: string) => {
     const account = state.account!;
@@ -1426,36 +1464,24 @@ export default async function plugin(room: RoomPluginApi) {
         "Both sign-ins must use the same Claude account. Start again.",
       );
     const secret = { ...claudeSecret(token), issuedAt: Date.now() };
-    const existing =
-      accounts.find((entry) => entry.id === state.replace) ??
-      accounts.find(
-        (entry) =>
-          entry.provider === "claude-code" &&
-          entry.org === account.orgId &&
-          entry.email === account.email,
-      );
+    const existing = state.replace
+      ? accounts.find(
+          (entry) => entry.provider === "claude-code" && entry.id === state.replace,
+        )
+      : accounts.find(
+          (entry) =>
+            entry.provider === "claude-code" &&
+            entry.org === account.orgId &&
+            sameEmail(entry.email, account.email),
+        );
+    if (state.replace && !existing)
+      throw new Error("This account is no longer connected.");
     if (!existing)
       return add(
         { email: account.email, plan: account.plan, accountKey: null, secret },
         { profile: state.profile, org: account.orgId, tier: account.tier },
       );
-    // A revoked token can't name its account; anything else unconfirmed keeps the saved login.
-    const before =
-      existing.org ??
-      (await readSecret(existing.id)
-        .then((saved) => tokenOrganization(saved.accessToken))
-        .catch((error: unknown) =>
-          error instanceof SignInAgainError ? account.orgId : null,
-        ));
-    if (!before)
-      throw new Error("Couldn't confirm this account. Try again.");
-    if (
-      before !== account.orgId ||
-      (existing.org && existing.email !== account.email)
-    )
-      throw new Error(
-        `That is a different Claude account. Sign out of claude.ai or open the link in a private window, then sign in with ${existing.email ?? "this account's email"}.`,
-      );
+    await assertTargetMatch(existing, account, !state.replace);
     const old = existing.profile;
     await writeSecret(existing.id, secret);
     existing.email = account.email;
@@ -1694,12 +1720,19 @@ export default async function plugin(room: RoomPluginApi) {
       return started;
     }
     const replace = input?.id ? stored(input.id) : null;
+    const target = replace
+      ? accounts.find(
+          (entry) => entry.provider === "claude-code" && entry.id === replace,
+        )
+      : null;
+    if (replace && !target)
+      throw new Error("This account is no longer connected.");
     const profile = await newProfile(profilesDir, (name) =>
       stillNamed("profile", name),
     );
     try {
       await prepareProfile(profilePath(profile));
-      const started = await claudeLogin.start(profilePath(profile));
+      const started = await claudeLogin.start(profilePath(profile), target?.email);
       adding.set(started.sessionId, {
         login: started.sessionId,
         profile,
@@ -2020,15 +2053,22 @@ export default async function plugin(room: RoomPluginApi) {
           }
           if (!state.account) {
             const signedIn = await profileAccount(profilePath(state.profile!));
-            // A plain add of an account already here would only refresh it, and no row appears (#2547).
-            if (
-              !state.replace &&
+            if (state.replace) {
+              const target = accounts.find(
+                (entry) =>
+                  entry.provider === "claude-code" && entry.id === state.replace,
+              );
+              if (!target)
+                throw new Error("This account is no longer connected.");
+              await assertTargetMatch(target, signedIn, true);
+            } else if (
+              // A plain add of an account already here would only refresh it, and no row appears (#2547).
               accounts.some(
                 (entry) =>
                   entry.provider === "claude-code" &&
                   signedIn.orgId !== null &&
                   entry.org === signedIn.orgId &&
-                  entry.email === signedIn.email,
+                  sameEmail(entry.email, signedIn.email),
               )
             )
               throw new Error(

@@ -186,18 +186,20 @@ export async function readCodexAuthFile(): Promise<CodexAuthFile> {
   return { ...classifyAuthJson(value), authPath };
 }
 
+const CODEX_SIGN_IN_HINT = "Connect Codex in Settings → Agents → Harness.";
+
 const UNUSABLE_AUTH_MESSAGES: Record<
   CodexAuthUnusableReason,
   (authPath: string) => string
 > = {
   not_object: (authPath) =>
-    `Codex auth file at ${authPath} is not valid JSON. Run codex login on this host.`,
+    `Codex auth file at ${authPath} is not valid JSON. ${CODEX_SIGN_IN_HINT}`,
   api_key: (authPath) =>
-    `Codex auth file at ${authPath} does not contain a usable API key. Run codex login on this host.`,
+    `Codex auth file at ${authPath} does not contain a usable API key. ${CODEX_SIGN_IN_HINT}`,
   access_token: (authPath) =>
-    `Codex auth file at ${authPath} does not contain a usable access token. Run codex login on this host.`,
+    `Codex auth file at ${authPath} does not contain a usable access token. ${CODEX_SIGN_IN_HINT}`,
   account_id: () =>
-    "Codex auth tokens do not include a ChatGPT account id. Run codex login on this host.",
+    `Codex auth tokens do not include a ChatGPT account id. ${CODEX_SIGN_IN_HINT}`,
 };
 
 export async function readCodexAuthCredentials(): Promise<CodexAuthCredentials> {
@@ -210,7 +212,7 @@ export async function readCodexAuthCredentials(): Promise<CodexAuthCredentials> 
       throw new AiServiceFailure(
         "auth_required",
         "codex_auth_missing",
-        `Codex auth file not found at ${auth.authPath}. Run codex login on this host.`,
+        `Codex auth file not found at ${auth.authPath}. ${CODEX_SIGN_IN_HINT}`,
       );
     case "malformed":
       throw new AiServiceFailure(

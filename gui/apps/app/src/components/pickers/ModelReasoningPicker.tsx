@@ -15,7 +15,7 @@ import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsQuery,
 } from "@cloudroom/server-contract";
-import type { ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import type { ModelInfo, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
@@ -82,6 +82,7 @@ import {
   checkUncensoredGate,
   type UncensoredGateState,
 } from "./UncensoredGateDialog";
+import { ModelInfoHoverTrigger } from "./ModelInfoHoverCard";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
   MissingModelsNote,
@@ -90,6 +91,10 @@ import {
   useRoutedHostId,
 } from "./ModelUnavailable";
 import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
+import {
+  AntigravityCloudDialog,
+  type AntigravityCloudDialogMode,
+} from "@/components/AntigravityCloudLogin";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { appToast } from "@/components/ui/app-toast";
 import { sdk } from "@/lib/sdk";
@@ -516,7 +521,7 @@ export function ModelReasoningPicker({
         : selectedOptions.length === 0
           ? canSwitchProviders
             ? "Select model"
-            : selectedProvider?.signInCommand
+            : selectedProvider?.signInCommand || selectedProvider?.cloudSignIn
               ? `Sign in to ${selectedProviderLabel}`
               : "No models available"
           : "Select model";
@@ -749,6 +754,7 @@ export function ModelReasoningPicker({
   );
 
   const [uncensoredGate, setUncensoredGate] = useState<UncensoredGateState | null>(null);
+  const [agyCloudMode, setAgyCloudMode] = useState<AntigravityCloudDialogMode | null>(null);
   const uncensoredReqRef = useRef(0);
   const uncensoredReadyRef = useRef(false);
   const pendingUncensoredModelRef = useRef<
@@ -1287,6 +1293,15 @@ export function ModelReasoningPicker({
     />
   );
 
+  const antigravityCloudDialog =
+    agyCloudMode === null ? null : (
+      <AntigravityCloudDialog
+        mode={agyCloudMode}
+        onClose={() => setAgyCloudMode(null)}
+        onConnected={() => setOpen(true)}
+      />
+    );
+
   const renderSplit = (modelPart: ReactNode) => (
     <div
       className={cn(
@@ -1297,6 +1312,7 @@ export function ModelReasoningPicker({
       {modelPart}
       {providerLogin.drawer}
       {uncensoredDialog}
+      {antigravityCloudDialog}
       {showEffortControl ? (
         <>
           <span aria-hidden className="h-4 w-px shrink-0 bg-foreground/10" />
@@ -1524,6 +1540,7 @@ export function ModelReasoningPicker({
                                 )}
                                 qualifier={option.routeProviderId}
                                 parameterCount={option.parameterCount}
+                                modelInfo={option.modelInfo}
                                 local={option.localOnly === true}
                                 selected={
                                   !isPreviewing && option.value === modelValue
@@ -1585,6 +1602,14 @@ export function ModelReasoningPicker({
                         {...(activeProvider?.signInHint === undefined
                           ? {}
                           : { signInHint: activeProvider.signInHint })}
+                        {...(activeProvider?.cloudSignIn
+                          ? {
+                              onAntigravityCloudSignIn: (mode) => {
+                                setOpen(false);
+                                setAgyCloudMode(mode);
+                              },
+                            }
+                          : {})}
                         hideLocalOnly={hideLocalOnly}
                         onDownloaded={(modelId) => handleModelSelect(modelId)}
                       />
@@ -1669,6 +1694,7 @@ export function ModelReasoningPicker({
       {popover}
       {providerLogin.drawer}
       {uncensoredDialog}
+      {antigravityCloudDialog}
     </>
   ) : (
     renderSplit(popover)
@@ -1743,6 +1769,7 @@ function MenuRowButton({
   label,
   qualifier,
   parameterCount,
+  modelInfo,
   selected,
   disabled = false,
   onClick,
@@ -1754,6 +1781,7 @@ function MenuRowButton({
   label: string;
   qualifier?: string;
   parameterCount?: string;
+  modelInfo?: ModelInfo;
   /** A model on this computer: marked green so it stands out. */
   local?: boolean;
   selected: boolean;
@@ -1785,7 +1813,7 @@ function MenuRowButton({
       aria-selected={role === "option" ? Boolean(isActive) : undefined}
       onClick={onClick}
       className={cn(
-        "relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
+        "group/row relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
         isActive && "bg-state-active text-foreground",
@@ -1816,11 +1844,20 @@ function MenuRowButton({
           <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}
       </span>
-      {parameterCount ? (
-        <span className="flex shrink-0 items-center gap-2">
-          <span className="tabular-nums text-[11px] text-subtle-foreground/80">
-            {parameterCount}
-          </span>
+      {parameterCount || modelInfo ? (
+        <span className="flex shrink-0 items-center gap-1.5">
+          {parameterCount ? (
+            <span className="tabular-nums text-[11px] text-subtle-foreground/80">
+              {parameterCount}
+            </span>
+          ) : null}
+          {modelInfo ? (
+            <ModelInfoHoverTrigger
+              title={base}
+              info={modelInfo}
+              compact={isCompactViewport}
+            />
+          ) : null}
           {checkIcon}
         </span>
       ) : (

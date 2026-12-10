@@ -58,6 +58,7 @@ function toModelPickerOption(
       : {}),
     ...(model.localOnly ? { localOnly: true } : {}),
     ...(model.parameterCount ? { parameterCount: model.parameterCount } : {}),
+    ...(model.modelInfo ? { modelInfo: model.modelInfo } : {}),
   };
 }
 

@@ -15,8 +15,13 @@ import {
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { appRequestId, installTag, readInstallTag } from "../../src/services/cloudroom/cloud-threads.js";
 import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
-import { appendStartProgress, projectRecords } from "../../src/services/cloudroom/events.js";
-import type { SessionRecord } from "../../src/services/cloudroom/client.js";
+import {
+  appendStartProgress,
+  normalizeCloudProvider,
+  projectRecords,
+} from "../../src/services/cloudroom/events.js";
+import { CloudroomClient, type SessionRecord } from "../../src/services/cloudroom/client.js";
+import { CloudRuntime } from "../../src/services/cloudroom/runtime.js";
 import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/threads/thread-data.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
 import { readWrapped } from "../../src/services/system/wrapped.js";
@@ -139,6 +144,52 @@ it("reports storage before models and preserves transiently blocked messages thr
     service.stop(); core.closeAllConnections(); await new Promise<void>(resolve => core.close(() => resolve())); await harness.cleanup();
   }
 }, 15000);
+
+const caps4021 = (models: unknown) => ({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", models }] });
+const listen4021 = async (handler: Parameters<typeof createServer>[1]) => {
+  const core = createServer(handler); core.listen(0, "127.0.0.1"); await once(core, "listening");
+  return { core, url: `http://127.0.0.1:${(core.address() as { port: number }).port}`, close: () => { core.closeAllConnections(); return new Promise<void>(resolve => core.close(() => resolve())); } };
+};
+
+// #4021: a busy Core answers /health after 5 s, in its headers or its body. A start goes on; storage reads still fail.
+it("starts past a /health slower than the storage check", async () => {
+  let stallBody = false;
+  const { url, close } = await listen4021((req, res) => {
+    if (req.url === "/v1/capabilities") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(caps4021([]))); }
+    else if (stallBody) { res.writeHead(200, { "Content-Type": "application/json" }); res.write("{"); }
+  });
+  const client = new CloudroomClient({ url, token: "x".repeat(40) }), rt = Object.create(CloudRuntime.prototype) as CloudRuntime;
+  try {
+    await expect(rt.capabilities(client)).resolves.toMatchObject({ version: 1 });
+    stallBody = true;
+    await Promise.all([expect(rt.capabilities(client)).resolves.toMatchObject({ version: 1 }), expect(rt.storage(client)).rejects.toThrow("health check timed out")]);
+  } finally { await close(); }
+}, 20_000);
+
+// #4021: Core skips model probes on a full disk. With /health too slow to say so, Core's start refusal does.
+it("lets Core refuse a start on a full disk when /health is slow and the catalog is missing", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let slow = false;
+  const { url, close } = await listen4021((req, res) => {
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url === "/v1/health") return slow ? undefined : json({});
+    if (req.url?.startsWith("/v1/capabilities")) return json(caps4021(slow ? null : []));
+    if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.url === "/v1/sessions") return json({ code: "storage_blocked" }, 409);
+    json({}, 404);
+  });
+  try {
+    await service.configure({ url, token: "x".repeat(40) });
+    slow = true;
+    const response = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ executionTarget: "cloud", requestId: "full-disk", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "high", environment: { type: "project-default" }, input: [{ type: "text", text: "Hi", mentions: [] }] }) });
+    expect(response.status).toBe(201);
+    const { id } = await response.json();
+    await expect.poll(() => service.threadStatus(id)?.error, { timeout: 15_000 }).toContain("Cloud storage is temporarily blocking new work");
+  } finally { service.stop(); await close(); await harness.cleanup(); }
+}, 30_000);
 
 it.each(["pi", "codex"])("recovers an idle %s stream without sending messages or hiding real errors", async (providerId) => {
   const harness = await createTestAppHarness();
@@ -358,6 +409,68 @@ it.each(["invalid_reasoning_effort", "codex_auth_required"])("holds rejected clo
     expect(attempts.legacy).toBe(1);
     expect(prompts).toContainEqual(expect.objectContaining({ text: "Saved old prompt" }));
     expect(firstMessages(legacy.id)).toHaveLength(1);
+  } finally {
+    service.stop(); core.closeAllConnections(); await new Promise<void>(resolve => core.close(() => resolve())); await harness.cleanup();
+  }
+}, 15000);
+
+it("switches a Cloud thread whose start failed (a missing login) to another agent, which starts with the saved prompt", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const starts: { harness: string; model: string; reasoning?: string; provider?: string }[] = [];
+  const prompts: { text: string; reasoning?: string }[] = [];
+  let promptSent!: () => void;
+  const prompted = new Promise<void>((resolve) => { promptSent = resolve; });
+  const core = createServer(async (req, res) => {
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url === "/v1/health") return json({});
+    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, harnesses: [
+      { id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["high", "max"] }] },
+      { id: "claude-code", model: "claude-opus-5-5", models: [{ model: "claude-opus-5-5", reasoning_levels: ["medium", "high"] }] },
+    ] });
+    if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text);
+    if (req.url === "/v1/sessions") {
+      starts.push({ harness: body.harness, model: body.model, reasoning: body.reasoning, provider: body.provider });
+      if (body.harness === "codex") return json({ code: "codex_auth_required", error: "Sign in" }, 409);
+      return json({ session_id: `cr_${body.request_id}`, receipt: { request_id: body.request_id, command: "start", state: "accepted", input: {} }, saving: {} }, 202);
+    }
+    prompts.push(body);
+    promptSent();
+    json({ session_id: req.url!.split("/")[3], receipt: { request_id: body.request_id, command: "prompt", state: "accepted", input: { text: body.text } }, saving: {} }, 202);
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  const request = (path: string, body?: unknown, method = "POST") => harness.app.request(`/api/v1${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40), projectId: project.id });
+    const created = await request("/threads", { executionTarget: "cloud", requestId: "failed-start", title: "Director", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "max", environment: { type: "project-default" }, input: [{ type: "text", text: "Introduce yourself", mentions: [] }] });
+    expect(created.status).toBe(201);
+    const saved = harness.deps.db.select().from(cloudroomThreads).get()!;
+    await expect.poll(() => service.threadStatus(saved.threadId)).toMatchObject({ failedStart: true, sessionId: null });
+    expect(getThread(harness.deps.db, saved.threadId)?.status).toBe("error");
+
+    const switched = await request(`/threads/${saved.threadId}`, { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high", resend: true }, "PATCH");
+    expect(switched.status, await switched.clone().text()).toBe(200);
+    // The failed first message goes again; the Director's failover resend adds no hidden "continue" after it.
+    expect(await switched.json()).toMatchObject({ resend: "starting" });
+    expect(getThread(harness.deps.db, saved.threadId)?.providerId).toBe("claude-code");
+    await prompted;
+    expect(starts.map(start => start.harness)).toEqual(["codex", "claude-code"]);
+    expect(starts[1]).toMatchObject({ model: "claude-opus-5-5", reasoning: "high" });
+    expect(prompts[0]).toMatchObject({ text: expect.stringContaining("Introduce yourself") });
+    expect(prompts[0]?.reasoning).not.toBe("max");
+    expect(binding(harness.deps.db, saved.threadId)).toMatchObject({ sessionId: expect.stringMatching(/^cr_/), model: "claude-opus-5-5", error: null });
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(prompts).toHaveLength(1);
+    // The thread's settings name the new agent's model, not the one its first message was saved with.
+    expect(await (await harness.app.request(`/api/v1/threads/${saved.threadId}/default-execution-options`)).json()).toMatchObject({ model: "claude-opus-5-5" });
   } finally {
     service.stop(); core.closeAllConnections(); await new Promise<void>(resolve => core.close(() => resolve())); await harness.cleanup();
   }
@@ -1415,10 +1528,48 @@ it("switches an older Cloud thread to the folder Core saved on its session, and 
     let text = ""; for await (const chunk of req) text += chunk;
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); return; }
-    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, cloud_threads: true, harnesses: [{ id: "claude-code", model: "opus" }, { id: "codex", model: "gpt-5.4" }] });
+    if (req.url?.startsWith("/v1/capabilities")) {
+      return json({
+        version: 1,
+        repository: "/code/test",
+        stop: true,
+        resume: true,
+        launch_settings: true,
+        direct_workspaces: true,
+        cloud_threads: true,
+        harnesses: [
+          { id: "claude-code", model: "opus" },
+          { id: "codex", model: "gpt-5.4" },
+          {
+            id: "antigravity",
+            model: "gemini-4-hydrogen",
+            reasoning_levels: ["high", "xhigh"],
+          },
+          { id: "cursor", model: "default" },
+        ],
+      });
+    }
     if (req.method === "POST" && req.url === "/v1/sessions") {
-      const body = JSON.parse(text); continued.push(body);
-      return json({ session_id: "cr_new", receipt: { request_id: body.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false }, 202);
+      const body = JSON.parse(text);
+      continued.push(body);
+      const sessionId =
+        body.continue_from === "cr_legacy"
+          ? "cr_new"
+          : `${body.continue_from}new`;
+      return json(
+        {
+          session_id: sessionId,
+          receipt: {
+            request_id: body.request_id,
+            command: "start",
+            state: "accepted",
+            input: {},
+          },
+          saving: {},
+          pending: false,
+        },
+        202,
+      );
     }
     const id = req.url?.match(/^\/v1\/sessions\/(cr_[a-z]+)$/)?.[1];
     // An older thread's start receipt has no folder; Core's startup repair saves its legacy folder on the session.
@@ -1430,10 +1581,41 @@ it("switches an older Cloud thread to the folder Core saved on its session, and 
   if (!address || typeof address === "string") throw new Error("fixture did not listen");
   try {
     await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40), projectId: project.id });
-    const switchTo = async (sessionId: string) => {
-      const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "idle" });
-      harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `http://127.0.0.1:${address.port}`, sessionId, startRequestId: "start", model: "opus", reasoning: "medium" }).run();
-      const res = await harness.app.request(`/api/v1/threads/${thread.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }) });
+    const patch = (threadId: string, payload: object) =>
+      harness.app.request(`/api/v1/threads/${threadId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    const switchTo = async (
+      sessionId: string,
+      payload: {
+        providerId: string;
+        model: string;
+        reasoningLevel?: string;
+      } = {
+        providerId: "codex",
+        model: "gpt-5.4",
+      },
+    ) => {
+      const thread = createThread(harness.db, harness.hub, {
+        projectId: project.id,
+        providerId: "claude-code",
+        executionTarget: "cloud",
+        status: "idle",
+      });
+      harness.db
+        .insert(cloudroomThreads)
+        .values({
+          threadId: thread.id,
+          coreUrl: `http://127.0.0.1:${address.port}`,
+          sessionId,
+          startRequestId: sessionId,
+          model: "opus",
+          reasoning: "medium",
+        })
+        .run();
+      const res = await patch(thread.id, payload);
       return { thread, res };
     };
     const legacy = await switchTo("cr_legacy");
@@ -1447,6 +1629,63 @@ it("switches an older Cloud thread to the folder Core saved on its session, and 
     expect(await unknown.res.text()).toContain("cloud folder is unknown");
     expect(continued).toHaveLength(1);
     expect(service.threadStatus(unknown.thread.id)).toMatchObject({ sessionId: "cr_none" });
+
+    for (const [providerId, model, reasoningLevel] of [
+      ["antigravity", "gemini-4-hydrogen", "xhigh"],
+      ["cursor", "default", "high"],
+    ] as const) {
+      const payload = { providerId, model, reasoningLevel };
+      const { thread, res } = await switchTo(`cr_${providerId}`, payload);
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await res.json()).toMatchObject({
+        id: thread.id,
+        providerId: `acp-${providerId}`,
+      });
+      expect(continued.at(-1)).toMatchObject({
+        harness: providerId,
+        model,
+        reasoning: reasoningLevel,
+      });
+      const starts = continued.length;
+      expect((await patch(thread.id, payload)).status).toBe(200);
+      expect(continued).toHaveLength(starts);
+    }
+    const refused = await switchTo("cr_refused", {
+      providerId: "local-only",
+      model: "test-model",
+      reasoningLevel: "high",
+    });
+    expect(refused.res.status).toBe(400);
+    const error = await refused.res.json();
+    expect(error.code).toBe("cloudroom_unsupported");
+    expect(error.message).toMatch(
+      /"local-only".*Valid Cloud provider IDs.*acp-cursor.*acp-antigravity/,
+    );
+    expect(continued).toHaveLength(3);
+    expect(getThread(harness.db, refused.thread.id)?.providerId).toBe(
+      "claude-code",
+    );
+
+    const sideChat = await harness.app.request("/api/v1/threads/fork", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sourceThreadId: refused.thread.id,
+        fresh: true,
+        providerId: "antigravity",
+        model: "gemini-4-hydrogen",
+      }),
+    });
+    expect(sideChat.status, await sideChat.clone().text()).toBe(201);
+    const side = await sideChat.json();
+    expect(side.providerId).toBe("acp-antigravity");
+    const switched = await patch(side.id, {
+      providerId: "cursor",
+      model: "default",
+    });
+    expect(switched.status, await switched.clone().text()).toBe(200);
+    expect(await switched.json()).toMatchObject({ providerId: "acp-cursor" });
+    expect(continued).toHaveLength(3);
   } finally {
     service.stop();
     core.closeAllConnections();
@@ -1454,6 +1693,17 @@ it("switches an older Cloud thread to the folder Core saved on its session, and 
     await harness.cleanup();
   }
 });
+
+it.each([
+  ["pi", "openrouter/test-model", "pi"],
+  ["pi", "uncensored/test-model", "uncensored"],
+  ["uncensored", undefined, "uncensored"],
+])(
+  "normalizes Cloud provider %s with model %s to %s",
+  (providerId, model, expected) => {
+    expect(normalizeCloudProvider(providerId, model)).toBe(expected);
+  },
+);
 
 it("credits Claude usage that arrives after a follow-up was sent to the turn that used it", async () => {
   const harness = await createTestAppHarness();

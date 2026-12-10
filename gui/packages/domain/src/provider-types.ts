@@ -22,6 +22,22 @@ export const modelServiceTierSchema = z.object({
 });
 export type ModelServiceTier = z.infer<typeof modelServiceTierSchema>;
 
+export const modelInfoSchema = z.object({
+  creator: z.string().min(1).optional(),
+  parameters: z.string().min(1).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  vision: z.boolean().optional(),
+  zeroDataRetention: z.boolean().optional(),
+  creditsPer1M: z
+    .object({
+      input: z.number().nonnegative(),
+      output: z.number().nonnegative(),
+      cachedInput: z.number().nonnegative().optional(),
+    })
+    .optional(),
+});
+export type ModelInfo = z.infer<typeof modelInfoSchema>;
+
 export const availableModelSchema = z.object({
   id: z.string(),
   model: z.string(),
@@ -37,6 +53,8 @@ export const availableModelSchema = z.object({
   localOnly: z.boolean().optional(),
   /** Optional total parameter count label shown right-aligned in faint neutral gray (e.g. `2.8T`, `552B`). */
   parameterCount: z.string().min(1).optional(),
+  /** Optional hover-card specs & Cloud Credits pricing shown in the model picker. */
+  modelInfo: modelInfoSchema.optional(),
 });
 export type AvailableModel = z.infer<typeof availableModelSchema>;
 

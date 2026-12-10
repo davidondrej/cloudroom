@@ -60,7 +60,7 @@ export function MacAccessMenu({ open, onOpenChange }: { open?: boolean; onOpenCh
 }
 
 export function MacAccessMenuItems({ current, select }: Pick<ReturnType<typeof useMacAccessLevel>, "current" | "select">) {
-  // The computer says which levels it supports: Read and Ask need macOS, so other systems list only Off and Full (#958).
+  // The computer says which levels it supports: Read and Ask need macOS or Windows, so Linux lists only Off and Full.
   const supported = useCloudroomAccount().data?.macAccessLevels;
   return MAC_ACCESS_LEVELS.filter((level) => !supported || supported.includes(level.id)).map((level) => {
     const selected = level === current;

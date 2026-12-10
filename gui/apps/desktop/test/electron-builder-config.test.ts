@@ -13,6 +13,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { describe, expect, it } from "vitest";
@@ -833,4 +834,212 @@ describe("electron-builder signing config", () => {
     expect(completeAppleCredentials.config.afterSign).toBe("scripts/notarize.cjs");
     expect(completeAppleCredentials.config.dmg.sign).toBe(true);
   });
+
+  it("packages bundled Pi runtime dependencies across macOS, Linux, and Windows", async () => {
+    const config = JSON.parse(
+      await readFile(
+        resolve(desktopPackageRoot, "electron-builder.config.json"),
+        "utf8",
+      ),
+    );
+    const builderRequire = createRequire(
+      require.resolve("electron-builder/package.json"),
+    );
+    const { copyFiles, getFileMatchers } = builderRequire(
+      "app-builder-lib/out/fileMatcher.js",
+    );
+    const { PI_RUNTIME_DEPS } = (await import(
+      pathToFileURL(
+        resolve(desktopPackageRoot, "scripts", "prepare-runtimes.mjs"),
+      ).href
+    )) as { PI_RUNTIME_DEPS: string[] };
+
+    const stageRoot = await mkdtemp(resolve(tmpdir(), "desktop-pi-resources-"));
+    try {
+      const piSource = resolve(stageRoot, ".bundled-runtimes", "pi");
+      await mkdir(resolve(piSource, "dist", "bundle"), { recursive: true });
+      await writeFile(resolve(piSource, "package.json"), '{"name":"pi"}\n');
+      await writeFile(
+        resolve(piSource, "dist", "bundle", "cli.js"),
+        "export {};\n",
+      );
+      for (const dep of PI_RUNTIME_DEPS) {
+        const depDir = resolve(piSource, "node_modules", dep);
+        await mkdir(depDir, { recursive: true });
+        await writeFile(
+          resolve(depDir, "package.json"),
+          JSON.stringify({ name: dep, version: "1.0.0", main: "index.js" }),
+        );
+        await writeFile(resolve(depDir, "index.js"), "module.exports = {};\n");
+      }
+      await writeFile(
+        resolve(
+          piSource,
+          "node_modules",
+          "@silvia-odwyer",
+          "photon-node",
+          "photon_rs_bg.wasm",
+        ),
+        "wasm-bytes",
+      );
+
+      for (const platform of ["mac", "linux", "win"] as const) {
+        const outDir = resolve(stageRoot, `out-${platform}`);
+        const piResources = (
+          config[platform].extraResources as Array<{ from?: string }>
+        ).filter((entry) => entry.from?.startsWith(".bundled-runtimes/pi"));
+        const matchers = getFileMatchers(
+          { extraResources: piResources },
+          "extraResources",
+          outDir,
+          {
+            customBuildOptions: {},
+            defaultSrc: stageRoot,
+            globalOutDir: resolve(stageRoot, "release.noindex"),
+            macroExpander: (value: string) => value,
+          },
+        );
+        await copyFiles(matchers, null, false);
+
+        const packagedPi = resolve(
+          outDir,
+          "app.asar.unpacked",
+          "node_modules",
+          "room-runtime",
+          "server",
+          "dist",
+          "assets",
+          "pi",
+        );
+        await expect(
+          access(resolve(packagedPi, "dist", "bundle", "cli.js")),
+        ).resolves.toBeUndefined();
+        for (const dep of PI_RUNTIME_DEPS) {
+          await expect(
+            access(resolve(packagedPi, "node_modules", dep, "package.json")),
+          ).resolves.toBeUndefined();
+        }
+        await expect(
+          access(
+            resolve(
+              packagedPi,
+              "node_modules",
+              "@silvia-odwyer",
+              "photon-node",
+              "photon_rs_bg.wasm",
+            ),
+          ),
+        ).resolves.toBeUndefined();
+      }
+    } finally {
+      await rm(stageRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("verifies packaged bundled Pi runtime deps and rejects missing or escaped photon-node", async () => {
+    const electron = require("electron") as string;
+    const { PI_RUNTIME_DEPS } = (await import(
+      pathToFileURL(
+        resolve(desktopPackageRoot, "scripts", "prepare-runtimes.mjs"),
+      ).href
+    )) as { PI_RUNTIME_DEPS: string[] };
+    const smokeModuleUrl = pathToFileURL(
+      resolve(desktopPackageRoot, "scripts", "smoke-packaged-npm.mjs"),
+    ).href;
+    const run = promisify(execFile);
+    const runPiSmoke = (resources: string) =>
+      run(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { smokePackagedPi } from ${JSON.stringify(smokeModuleUrl)};
+const result = await smokePackagedPi(${JSON.stringify(electron)}, { resources: ${JSON.stringify(resources)} });
+process.stdout.write(JSON.stringify(result));`,
+        ],
+        { cwd: desktopPackageRoot, timeout: 60_000 },
+      );
+
+    const stageRoot = await mkdtemp(resolve(tmpdir(), "desktop-pi-smoke-"));
+    try {
+      const resources = resolve(stageRoot, "resources");
+      const piRoot = resolve(
+        resources,
+        "app.asar.unpacked",
+        "node_modules",
+        "room-runtime",
+        "server",
+        "dist",
+        "assets",
+        "pi",
+      );
+      await mkdir(resolve(piRoot, "dist", "bundle", "chunks"), {
+        recursive: true,
+      });
+      await writeFile(resolve(piRoot, "package.json"), '{"type":"module"}\n');
+      await writeFile(
+        resolve(piRoot, "dist", "bundle", "cli.js"),
+        "export {};\n",
+      );
+      await writeFile(
+        resolve(piRoot, "dist", "bundle", "chunks", "image-resize-worker.js"),
+        `import { parentPort } from "node:worker_threads";
+parentPort.once("message", async ({ inputBytes }) => {
+  const photon = await import("@silvia-odwyer/photon-node");
+  const img = photon.PhotonImage.new_from_byteslice(inputBytes);
+  try {
+    parentPort.postMessage({
+      type: "pi:image-resize-response",
+      result: { width: img.get_width(), height: img.get_height() },
+    });
+  } finally {
+    img.free();
+  }
+});
+`,
+      );
+      for (const dep of PI_RUNTIME_DEPS) {
+        const depDir = resolve(piRoot, "node_modules", dep);
+        await mkdir(depDir, { recursive: true });
+        await writeFile(
+          resolve(depDir, "package.json"),
+          JSON.stringify({ name: dep, version: "1.0.0", main: "index.cjs" }),
+        );
+        await writeFile(
+          resolve(depDir, "index.cjs"),
+          dep === "@silvia-odwyer/photon-node"
+            ? `exports.PhotonImage = { new_from_byteslice: () => ({ get_width: () => 1, get_height: () => 1, free: () => {} }) };\n`
+            : "module.exports = {};\n",
+        );
+      }
+
+      const pass = await runPiSmoke(resources);
+      const parsed = JSON.parse(pass.stdout.trim().split("\n").at(-1) ?? "{}");
+      expect(parsed.deps).toEqual(PI_RUNTIME_DEPS);
+
+      // Moving photon-node out of pi/node_modules into a parent resources/node_modules
+      // must fail the packaged smoke check even though Node could walk up to find it.
+      const piPhoton = resolve(
+        piRoot,
+        "node_modules",
+        "@silvia-odwyer",
+        "photon-node",
+      );
+      const escapedPhoton = resolve(
+        resources,
+        "node_modules",
+        "@silvia-odwyer",
+        "photon-node",
+      );
+      await mkdir(dirname(escapedPhoton), { recursive: true });
+      await cp(piPhoton, escapedPhoton, { recursive: true });
+      await rm(piPhoton, { force: true, recursive: true });
+
+      await expect(runPiSmoke(resources)).rejects.toThrow(
+        /escaped packaged Pi node_modules|ERR_MODULE_NOT_FOUND/,
+      );
+    } finally {
+      await rm(stageRoot, { force: true, recursive: true });
+    }
+  }, 60_000);
 });

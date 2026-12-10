@@ -181,11 +181,26 @@ interface Run {
   stop: () => void;
 }
 
-function windowsLogin(binary: string, profile: string, dataDir: string): Run {
+const SIGN_IN_DID_NOT_FINISH = "Claude sign-in did not finish. Try again.";
+
+// Safe single-token email for `claude auth login --email`: skips whitespace, control chars, and leading dashes.
+const loginEmail = (email?: string | null) => {
+  const trimmed = email?.trim();
+  return trimmed && /^[^\s\x00-\x1f-][^\s\x00-\x1f]*@[^\s\x00-\x1f]+$/.test(trimmed)
+    ? trimmed
+    : undefined;
+};
+
+function windowsLogin(
+  binary: string,
+  profile: string,
+  dataDir: string,
+  email?: string,
+): Run {
   const { dir, browser } = createBrowserOpener(dataDir);
   const child = spawnPortableProcess({
     command: binary,
-    args: ["auth", "login", "--claudeai"],
+    args: ["auth", "login", "--claudeai", ...(email ? ["--email", email] : [])],
     env: { ...profileEnv(profile), BROWSER: browser },
     stdio: ["pipe", "pipe", "ignore"],
     windowsHide: true,
@@ -218,7 +233,7 @@ function windowsLogin(binary: string, profile: string, dataDir: string): Run {
   child.on("close", (code) => {
     if (code === 0 || output.includes("Login successful"))
       run.result ??= profile;
-    finish("Claude sign-in did not finish. Try again.");
+    finish(SIGN_IN_DID_NOT_FINISH);
   });
   return run;
 }
@@ -254,9 +269,10 @@ export class ClaudeLogin {
   private async startWindows(
     binary: string,
     profile?: string,
+    email?: string,
   ): Promise<{ sessionId: string; authorizeUrl: string }> {
     const run = profile
-      ? windowsLogin(binary, profile, this.dataDir)
+      ? windowsLogin(binary, profile, this.dataDir, email)
       : this.windowsToken();
     const sessionId = randomUUID();
     this.runs.set(sessionId, run);
@@ -273,17 +289,21 @@ export class ClaudeLogin {
     throw new Error(error);
   }
 
-  async start(
+  private async launch(
+    binary: string,
     profile?: string,
+    email?: string,
   ): Promise<{ sessionId: string; authorizeUrl: string }> {
-    const binary = claudeBinary();
-    if (!binary)
-      throw new Error("Install Claude Code on this computer, then try again.");
-    if (windows) return this.startWindows(binary, profile);
+    if (windows) return this.startWindows(binary, profile, email);
     const { dir, browser } = createBrowserOpener(this.dataDir);
-    const command = `stty cols 1000; exec "$CLAUDE_BIN" ${profile ? "auth login --claudeai" : "setup-token"}`;
+    const command = profile
+      ? email
+        ? 'stty cols 1000; exec "$CLAUDE_BIN" auth login --claudeai --email "$CLAUDE_LOGIN_EMAIL"'
+        : 'stty cols 1000; exec "$CLAUDE_BIN" auth login --claudeai'
+      : 'stty cols 1000; exec "$CLAUDE_BIN" setup-token';
     const child = spawnInTerminal(command, {
       ...(profile ? profileEnv(profile) : process.env),
+      ...(email ? { CLAUDE_LOGIN_EMAIL: email } : {}),
       CLAUDE_BIN: binary,
       BROWSER: browser,
     });
@@ -323,7 +343,7 @@ export class ClaudeLogin {
     child.on("error", () => finish("Could not start Claude Code."));
     child.on("close", () => {
       if (profile && signedIn) run.result ??= profile;
-      finish("Claude sign-in did not finish. Try again.");
+      finish(SIGN_IN_DID_NOT_FINISH);
     });
     this.runs.set(sessionId, run);
     for (
@@ -337,10 +357,31 @@ export class ClaudeLogin {
       } catch {}
     }
     if (!run.url) {
+      const error = run.error ?? "Claude did not open its sign-in page.";
       run.stop();
-      throw new Error(run.error ?? "Claude did not open its sign-in page.");
+      this.runs.delete(sessionId);
+      throw new Error(error);
     }
     return { sessionId, authorizeUrl: run.url };
+  }
+
+  async start(
+    profile?: string,
+    email?: string | null,
+  ): Promise<{ sessionId: string; authorizeUrl: string }> {
+    const binary = claudeBinary();
+    if (!binary)
+      throw new Error("Install Claude Code on this computer, then try again.");
+    const hint = profile ? loginEmail(email) : undefined;
+    if (!hint) return this.launch(binary, profile);
+    try {
+      return await this.launch(binary, profile, hint);
+    } catch (error) {
+      // Older or changed Claude CLIs that reject `--email` exit before printing a URL: fall back cleanly.
+      if (error instanceof Error && error.message === SIGN_IN_DID_NOT_FINISH)
+        return this.launch(binary, profile);
+      throw error;
+    }
   }
 
   poll(sessionId: string): string | null {

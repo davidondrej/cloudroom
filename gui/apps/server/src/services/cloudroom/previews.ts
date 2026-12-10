@@ -13,8 +13,9 @@ import { CLOUDROOM_CORE_PATH, CLOUDROOM_PYTHON_PATH, CLOUDROOM_PREVIEW_SCRIPT_PA
 
 export const macAccessLevels = ["off", "read-only", "ask", "full"] as const;
 export type MacAccessLevel = typeof macAccessLevels[number];
-/** Read-only and Ask run commands in a macOS sandbox, so other systems offer only Off and Full. */
-export const supportedMacAccessLevels: readonly MacAccessLevel[] = process.platform === "darwin" ? macAccessLevels : ["off", "full"];
+/** Read-only and Ask run in a macOS sandbox or Windows restricted token, so Linux offers only Off and Full. */
+export const supportedMacAccessLevels: readonly MacAccessLevel[] =
+  process.platform === "darwin" || process.platform === "win32" ? macAccessLevels : ["off", "full"];
 
 type Deps = Pick<AppDeps, "config">;
 const folder = (deps: Deps) => join(deps.config.dataDir, "cloudroom-preview");
@@ -81,7 +82,7 @@ export async function macAccess(deps: Deps): Promise<MacAccessLevel | null> {
   } catch { return "off"; }
 }
 export async function setMacAccess(deps: Deps, level: MacAccessLevel): Promise<void> {
-  if (!supportedMacAccessLevels.includes(level)) throw new ApiError(400, "mac_access_unsupported", "Read and Ask need macOS. Pick Off or Full.");
+  if (!supportedMacAccessLevels.includes(level)) throw new ApiError(400, "mac_access_unsupported", "Read and Ask need macOS or Windows. Pick Off or Full.");
   // Written whole, so the helper, which rereads it before each Mac job, never sees half a file.
   const file = macAccessFile(deps), temp = `${file}.${randomUUID()}.tmp`;
   await writeFile(temp, JSON.stringify({ level }), { mode: 0o600 });

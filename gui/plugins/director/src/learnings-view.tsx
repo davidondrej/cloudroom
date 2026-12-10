@@ -1,6 +1,6 @@
 // Fullscreen learnings viewer & editor inside the Director modal (Option 1 — Fullscreen Rule Stream).
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
+import { DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
@@ -303,7 +303,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
         <div className="mx-auto w-full max-w-[840px]">
           {!canManage ? (
             <p className="py-16 text-center text-sm text-muted-foreground">
-              {view.config.learning ? "Sign in to Cloudroom to view and edit learnings." : "Turn Learning back on in Settings to manage rules."}
+              {view.config.learning ? "Sign in to Cloudroom to view and edit learnings." : "Learning is off. Run `room-cli director set learning on` to manage rules."}
             </p>
           ) : (
             <>
@@ -407,22 +407,5 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
         </div>
       ) : null}
     </div>
-  );
-}
-
-/** Standalone fullscreen dialog hosting `DirectorLearningsView` (used from Settings → Plugins → Director). */
-export function LearningsDialog({ onClose, ...props }: Omit<DirectorLearningsViewProps, "onBack" | "backLabel" | "cancelInlineRef"> & { onClose(): void }) {
-  const cancelInlineRef = useRef<(() => void) | null>(null);
-  return (
-    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent
-        hideCloseButton
-        onPointerDownOutside={(e) => { if (cancelInlineRef.current) e.preventDefault(); }}
-        onEscapeKeyDown={(e) => { if (cancelInlineRef.current) { e.preventDefault(); cancelInlineRef.current(); } }}
-        className={`flex gap-0 border-0 bg-composer p-0 shadow-message sm:rounded-2xl ${FULLSCREEN_DIALOG}`}
-      >
-        <DirectorLearningsView {...props} backLabel="Close" onBack={onClose} cancelInlineRef={cancelInlineRef} />
-      </DialogContent>
-    </Dialog>
   );
 }

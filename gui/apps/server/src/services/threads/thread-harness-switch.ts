@@ -30,6 +30,7 @@ import {
   cloudroom,
   isCloudThread,
 } from "../cloudroom/commands.js";
+import { normalizeCloudProvider } from "../cloudroom/events.js";
 import { telemetryErrorCode } from "../cloudroom/protocol.js";
 import { scrub } from "../cloudroom/setup-telemetry.js";
 import { teleportBlocked } from "../cloudroom/store.js";
@@ -186,10 +187,19 @@ async function switchThenResend(
   replyBy: number,
   run: SwitchRun,
 ): Promise<HarnessSwitchResend | null> {
+  // A Cloud thread whose start failed resends its own first message on the new agent; a nudge would come after it.
+  let restarted = false;
   const from = await withThreadContextClearGuard(threadId, async () => {
     if (run.late) throw switchTimeout();
     const thread = requireSwitchableThread(deps, threadId);
     run.cloud = isCloudThread(thread);
+    if (run.cloud) {
+      const providerId = normalizeCloudProvider(
+        target.providerId,
+        target.model,
+      );
+      if (providerId) target = { ...target, providerId };
+    }
     const unstartedLocalFork =
       !run.cloud &&
       thread.originKind === "fork" &&
@@ -251,7 +261,7 @@ async function switchThenResend(
       };
     };
     if (run.cloud) {
-      await cloudroom(deps).switchHarness(
+      restarted = await cloudroom(deps).switchHarness(
         thread,
         { ...target, reasoningLevel: target.reasoningLevel ?? null },
         prepare,
@@ -306,6 +316,7 @@ async function switchThenResend(
     projectId: from.projectId,
   });
   if (!options.resend) return null;
+  if (restarted) return { delivery: "starting" };
   run.step = "resend";
   return resendAfterSwitch(deps, threadId, replyBy, () => run.late);
 }

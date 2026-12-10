@@ -17,14 +17,11 @@ type Glyph =
   | "snippets"
   | "team"
   | "target"
-  | "mask"
-  | "merge"
-  | "terminal"
-  | "picture";
+  | "swap"
+  | "archive"
+  | "github"
+  | "merge";
 
-/* The cards look like two-ink prints on cream paper (David's pick, 2026-11-26, docs/scopes/plugins.md). The paper
- * and inks are fixed colors on purpose: a print keeps its colors in every app theme. Text, toggles and the Install
- * button are black ink (#1b1a17) on every card. */
 const PAPER = "#eee6d4";
 const BLUE = "#2f4bff";
 const PINK = "#ff4f9a";
@@ -100,9 +97,21 @@ const OURS: {
     label: "TEAM PLAN",
   },
   {
-    id: "provider-uncensored",
-    text: "Private models, no\u00a0refusals.",
-    glyph: "mask",
+    id: "backup-login",
+    text: "Switch accounts at a\u00a0plan\u00a0limit.",
+    glyph: "swap",
+    inks: [ORANGE, PINK],
+  },
+  {
+    id: "skill-cleanup",
+    text: "Archives skills you never\u00a0use.",
+    glyph: "archive",
+    inks: [TEAL, BLUE],
+  },
+  {
+    id: "github",
+    text: "Send issues and PRs\u00a0to\u00a0agents.",
+    glyph: "github",
     inks: [PINK, YELLOW],
   },
   {
@@ -110,18 +119,6 @@ const OURS: {
     text: "Cloud work lands\u00a0on\u00a0main.",
     glyph: "merge",
     inks: [RED, TEAL],
-  },
-  {
-    id: "machine-ssh",
-    text: "Run agents on your\u00a0servers.",
-    glyph: "terminal",
-    inks: [TEAL, BLUE],
-  },
-  {
-    id: "wallpaper",
-    text: "Your image behind your\u00a0chats.",
-    glyph: "picture",
-    inks: [ORANGE, PINK],
   },
 ];
 
@@ -209,16 +206,41 @@ function Drawing({
           />
         </>
       );
-    case "mask":
-      // Uncensored's own icon (plugins/provider-uncensored/icons/uncensored.svg), scaled to this canvas.
+    case "swap":
+      // Backup Login's DataTransfer icon.
       return (
-        <g transform="translate(4 4) scale(4.6) translate(-2 -1.7)" fill={ink}>
-          <path
-            fillRule="evenodd"
-            d="M12 6.2a7.4 7.4 0 1 0 0 14.8a7.4 7.4 0 1 0 0-14.8ZM7.3 11.2L11 13C10.9 14.6 9.9 15.3 8.9 15.1C7.6 14.9 7 13.3 7.3 11.2ZM16.7 11.2L13 13C13.1 14.6 14.1 15.3 15.1 15.1C16.4 14.9 17 13.3 16.7 11.2ZM7.5 16.2C9 20 15 20 16.5 16.2C13.6 17.5 10.4 17.5 7.5 16.2Z"
+        <path
+          d="M16 36H84M66 18L84 36L66 54M84 68H16M34 50L16 68L34 86"
+          {...line}
+          strokeWidth={10}
+        />
+      );
+    case "archive":
+      // Skill Cleanup's ArchiveRestore icon.
+      return (
+        <>
+          <rect
+            x={10}
+            y={16}
+            width={80}
+            height={20}
+            rx={6}
+            {...line}
+            strokeWidth={9}
           />
-          <path d="M3.6 2.4C3.5 5.6 4.3 8.2 6 10.2L9.8 6.9C7.3 6.4 5 5 3.6 2.4Z" />
-          <path d="M20.4 2.4C20.5 5.6 19.7 8.2 18 10.2L14.2 6.9C16.7 6.4 19 5 20.4 2.4Z" />
+          <path
+            d="M18 38V76A8 8 0 0 0 26 84H74A8 8 0 0 0 82 76V38"
+            {...line}
+            strokeWidth={9}
+          />
+          <path d="M50 74V52M39 61L50 50L61 61" {...line} strokeWidth={8} />
+        </>
+      );
+    case "github":
+      // GitHub's mark, the plugin's Github icon.
+      return (
+        <g transform="translate(8 8) scale(3.5)" fill={ink}>
+          <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
         </g>
       );
     case "merge":
@@ -233,39 +255,6 @@ function Drawing({
           <circle cx={30} cy={18} r={8} {...shape} />
           <circle cx={30} cy={82} r={8} {...shape} />
           <circle cx={70} cy={24} r={8} {...shape} />
-        </>
-      );
-    case "terminal":
-      // SSH Machines' Terminal icon.
-      return (
-        <>
-          <rect
-            x={10}
-            y={18}
-            width={80}
-            height={64}
-            rx={11}
-            {...line}
-            strokeWidth={9}
-          />
-          <path d="M29 40L43 50L29 60M52 62H70" {...line} strokeWidth={8} />
-        </>
-      );
-    case "picture":
-      // Wallpaper's Image icon.
-      return (
-        <>
-          <rect
-            x={10}
-            y={16}
-            width={80}
-            height={68}
-            rx={11}
-            {...line}
-            strokeWidth={9}
-          />
-          <circle cx={35} cy={39} r={7.5} fill={ink} />
-          <path d="M14 78L42 54L58 68L68 60L86 76" {...line} strokeWidth={8} />
         </>
       );
     case "target":

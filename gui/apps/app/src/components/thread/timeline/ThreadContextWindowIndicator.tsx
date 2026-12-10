@@ -360,7 +360,14 @@ export function ThreadContextWindowCard({
       autoCompactAtTokens === null ? null : (
         <Link
           to={getSettingsRoutePath("limits")}
-          state={{ settingsTarget: "Auto-compact" }}
+          state={{
+            settingsTarget: "Auto-compact",
+            // The Auto-compact settings show this number next to "Harness default".
+            autoCompactAt: {
+              percent: autoCompactPercent,
+              tokens: autoCompactAtTokens,
+            },
+          }}
           className="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-foreground/[0.06] px-2.5 py-2 text-xs transition-colors duration-200 ease-out hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
         >
           <span className="flex items-center gap-1.5 text-foreground">

@@ -16,12 +16,11 @@ import type { WorkSessionDeps } from "../../types.js";
 import { requirePrimaryHostId } from "../hosts/primary-host.js";
 import { resolveBuiltinSkillsRootPath, resolveSharedBuiltinSkillsRootPath } from "../skills/builtin-skills-copy.js";
 import { hasSupportedFrontmatterDelimiter, parseFrontmatter } from "../skills/injected-skills.js";
-import { runProviderCliInstall } from "../system/provider-installations.js";
+import { reportProviderCliInstallResult, runProviderCliInstall } from "../system/provider-installations.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { CloudroomConnectionError, CloudroomError, type SessionRecord } from "./client.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { cancelMcpSignIns, isRemoteMcp, mcpSignInKey, needsMcpSignIn, type McpSignIn, type RemoteMcpServer } from "./mcp-login.js";
-import { reportCliInstall } from "./setup-telemetry.js";
 
 export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
@@ -275,7 +274,6 @@ let macCodexLoginRun: MacCodexLogin | null = null;
 const codexInstallHint = () => process.platform === "win32" ? "Install it in PowerShell with `irm https://chatgpt.com/codex/install.ps1 | iex`" : "Install it with `npm i -g @openai/codex`";
 const codexMissing = () => `Codex is not installed on this ${COMPUTER}.${process.platform === "darwin" ? " Cloudroom never runs the copy inside Codex.app or ChatGPT.app." : ""} ${codexInstallHint()}, then click Connect again.`;
 
-type InstallEvents = Awaited<ReturnType<typeof runProviderCliInstall>>;
 let codexInstall: Promise<void> | null = null;
 /** Installs Codex on this Mac with the provider's own installer, the one Local threads use. A sign-in started after a
  *  cancel joins the install still running, instead of queueing a second one that fails once Codex is there. */
@@ -287,23 +285,14 @@ function installMacCodex(deps: WorkSessionDeps): Promise<void> {
 async function runMacCodexInstall(deps: WorkSessionDeps): Promise<void> {
   const started = Date.now();
   const events = await runProviderCliInstall(deps, { hostId: requirePrimaryHostId(deps), provider: "codex", actionKind: "install" });
-  const ok = events.some(event => event.type === "completed" && event.success);
-  const message = ok ? null : installFailure(events);
-  // A second "started" means the normal command failed and the official installer ran.
-  reportCliInstall("codex", events.filter(event => event.type === "started").length > 1 ? "repair" : "codex_connect", ok ? "ok" : "failed", Date.now() - started, message);
-  if (message) throw new Error(message);
-}
-
-/** Why an install failed: its error, else the last command's final output lines and exit, without colors or npm's spinner. */
-function installFailure(events: InstallEvents): string {
-  const error = events.filter(event => event.type === "error").at(-1);
-  if (error?.type === "error") return error.message;
-  const lastStart = events.map(event => event.type).lastIndexOf("started");
-  const tail = events.slice(lastStart + 1).map(event => event.type === "output" ? event.text : "").join("")
-    .replace(/\x1b\[[0-9;?]*[A-Za-z]|[⠀-⣿]/gu, "").split("\n").map(line => line.trim()).filter(Boolean).slice(-3).join(" ").slice(-300);
-  const done = events.filter(event => event.type === "completed").at(-1);
-  const exit = done?.type !== "completed" ? "it stopped early" : done.exitCode !== null ? `exit code ${done.exitCode}` : `signal ${done.signal ?? "unknown"}`;
-  return tail ? `${tail} (${exit})` : `The installer failed (${exit})`;
+  const summary = reportProviderCliInstallResult({
+    provider: "codex",
+    trigger: events.filter(event => event.type === "started").length > 1 ? "repair" : "codex_connect",
+    action: "install",
+    startedAt: started,
+    events,
+  });
+  if (!summary.ok) throw new Error(summary.message ?? "The installer failed");
 }
 
 /** Runs `codex login` on this Mac. Codex opens the default browser and saves the login itself; one run at a time, 10 minutes at most.

@@ -161,6 +161,47 @@ async fn browser_path_streaming_upload_readiness_and_privacy() {
 }
 
 #[test]
+fn review_never_reads_hidden_files_through_links() {
+    // Security fix (#4098): a Read-only command could link /tmp/cloudroom.x.sh to a hidden key file, and the
+    // unsandboxed review read it and sent it to the website.
+    let base = folder("review-links");
+    let (data, temp) = (base.join(".gui-cloudroom"), base.join("tmp"));
+    std::fs::create_dir_all(data.join("history")).unwrap();
+    std::fs::create_dir(&temp).unwrap();
+    std::fs::write(data.join("env.json"), r#"{"KEY": "fake-secret"}"#).unwrap();
+    std::fs::write(data.join("history/chat.js"), "fake private chat").unwrap();
+    std::os::unix::fs::symlink(data.join("env.json"), temp.join("cloudroom.x.sh")).unwrap();
+    std::os::unix::fs::symlink(&data, temp.join("cloudroom.d")).unwrap();
+    std::fs::hard_link(data.join("env.json"), temp.join("cloudroom.h.sh")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(temp.join("cloudroom.f.sh"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(temp.join("run.sh"), "echo hi").unwrap();
+    let read = |name: &str| {
+        let job = json!({"command": format!("cat a; true {}", temp.join(name).display())});
+        jobs::script_of(&job, &data)
+    };
+    for name in [
+        "cloudroom.x.sh",
+        "cloudroom.d/history/chat.js",
+        "cloudroom.h.sh",
+        "cloudroom.f.sh",
+    ] {
+        assert_eq!(read(name), None, "{name}");
+    }
+    assert_eq!(read("run.sh").as_deref(), Some("echo hi"));
+    // A folder named like a script is skipped, as before.
+    std::fs::create_dir(temp.join("lib.js")).unwrap();
+    let both = format!("lib.js {}", temp.join("run.sh").display());
+    assert_eq!(read(&both).as_deref(), Some("echo hi"));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn only_a_sandbox_with_every_key_in_default_uses_the_mac() {
     // Security fix: a thread in a named Cloud environment (ADR 20261201-163000) could use the Mac, which holds Default's
     // GitHub login and every project's `.env` files. As client.py's test of the same rule.

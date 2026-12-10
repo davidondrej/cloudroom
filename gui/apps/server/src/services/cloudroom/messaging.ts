@@ -111,9 +111,9 @@ export class CloudMessaging {
     if (request.permissionMode && request.permissionMode !== "full") throw new ApiError(400, "cloudroom_unsupported", "Cloud uses the full permission mode; restricted modes are not supported.");
     if (request.startedOnBehalfOf || request.sourceSeqEnd !== undefined) throw new ApiError(400, "cloudroom_unsupported", "Cloud continuation and delegated starts are not enabled.");
     // A new sandbox starts on first delivery, so check against the last known capabilities.
-    let capabilities = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+    let capabilities = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities, slowHealth = false;
     if (!sandbox) {
-      try { capabilities = await this.rt.capabilities(await this.rt.client()); this.rt.lastCapabilities = capabilities; }
+      try { capabilities = await this.rt.capabilities(await this.rt.client(), undefined, { slowHealth: () => { slowHealth = true; } }); this.rt.lastCapabilities = capabilities; }
       catch (error) {
         if (error instanceof ApiError) throw error;
         if (!connectionFailure(error) || (error instanceof CloudroomError && error.code === "storage_blocked")) throw new ApiError(503, "cloudroom_unavailable", publicError(error));
@@ -155,7 +155,8 @@ export class CloudMessaging {
     }
     const remoteModel = capabilities ? coreModel(request.providerId, model, capabilities) : null;
     // A sleeping sandbox's saved catalog may predate a login or OpenCode config edit; its Core checks the model at start.
-    if (capabilities && remoteModel && !piDefault && !(sandbox && (profile?.models === null || request.providerId === "acp-opencode"))) validateReasoning(request.providerId, remoteModel.model, reasoning, capabilities);
+    // Core skips its model probes on a full disk, so with no disk reading (a slow /health) a missing catalog is Core's call too (#4021).
+    if (capabilities && remoteModel && !piDefault && !((sandbox || slowHealth) && profile?.models === null) && !(sandbox && request.providerId === "acp-opencode")) validateReasoning(request.providerId, remoteModel.model, reasoning, capabilities);
     const workspace = project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) };
     const providerId = request.providerId;
     const projectNote = project.id === PERSONAL_PROJECT_ID ? undefined : await localProjectNote(this.rt.host.deps, project.id);

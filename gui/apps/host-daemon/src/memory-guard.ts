@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import type { HostDaemonLogger } from "./logger.js";
 import {
   currentProcessTable,
-  isInstalledApp,
+  isProtectedProcess,
   pickThreadProcesses,
   stopThreadProcesses,
   type ProcessRow,
@@ -54,8 +54,9 @@ export function parseTopFootprints(top: string): Map<number, number> {
 
 /**
  * The thread whose killable processes use the most memory over the limit.
- * Installed apps are never killed, so they never count, and threads in
- * `skipThreadIds` (just killed) never hide another offender.
+ * Installed apps and external local inference workers are never killed, so
+ * they never count, and threads in `skipThreadIds` (just killed) never hide
+ * another offender.
  */
 export function threadOverLimit(args: {
   rows: readonly ProcessRow[];
@@ -85,9 +86,11 @@ function killableThreadPids(args: {
   skipThreadIds?: ReadonlySet<string> | undefined;
 }): Map<number, string> {
   const serverTag = `ROOM_SERVER_URL=${args.serverUrl}`;
+  const byPid = new Map(args.rows.map((row) => [row.pid, row]));
   const threads = new Map<number, string>();
   for (const row of args.rows) {
-    if (!row.env.includes(serverTag) || isInstalledApp(row)) continue;
+    if (!row.env.includes(serverTag) || isProtectedProcess(row, byPid))
+      continue;
     const threadId = row.env
       .map((entry) => THREAD_ID_TAG.exec(entry)?.[1])
       .find((id) => id !== undefined);

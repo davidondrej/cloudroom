@@ -42,7 +42,7 @@ export interface CloudroomStatus {
   macAccessLevel?: MacAccessLevel | null;
   /** Only older Windows servers send it, as false: hide Mac access for them. Newer servers support every system (#958). */
   macAccessSupported?: boolean;
-  /** The levels this computer supports: macOS has all four, Linux and Windows only Off and Full. Missing from older servers. */
+  /** The levels this computer supports: macOS and Windows have all four, Linux only Off and Full. Missing from older servers. */
   macAccessLevels?: readonly MacAccessLevel[];
   /** The system of the computer whose access this is: the server's, not the viewer's. Missing from older servers. */
   computerOs?: "macos" | "linux" | "windows";
@@ -226,6 +226,8 @@ export type CloudroomUncensoredStatus = {
   expiresAt?: number;
   baseUrl?: string;
   models?: ({ id: string; name?: string } & Record<string, unknown>)[];
+  parameterCounts?: Record<string, string>;
+  modelInfo?: Record<string, Record<string, unknown>>;
 };
 
 export type LocalEngineId = "ollama" | "lmstudio" | "llamacpp" | "vllm" | "mlx";

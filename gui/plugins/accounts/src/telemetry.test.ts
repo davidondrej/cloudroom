@@ -18,6 +18,10 @@ describe("errorCode", () => {
       "That is a different Claude account. Sign out of claude.ai or open the link in a private window, then sign in with a@b.co.",
       "different_account",
     ],
+    [
+      "Signed in as a@b.co, expected c@d.co. Click Switch account at the bottom of Claude's page or open the link in a private window.",
+      "different_account",
+    ],
   ])("%s", (message, code) => {
     expect(errorCode(new Error(message))).toBe(code);
   });

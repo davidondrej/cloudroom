@@ -13,6 +13,7 @@ export interface UsageGuardEntry {
 }
 export type UsageGuardMap = Record<string, UsageGuardEntry>;
 export interface GuardWindow {
+  label?: string | null;
   usedPercent: number;
   resetsAt: number | null;
   model?: string | null;
@@ -44,7 +45,7 @@ const accountsListSchema = z.array(
     signedOut: z.boolean().optional(),
     localSignedOut: z.boolean().optional(),
     windows: z
-      .array(z.object({ usedPercent: z.number(), resetsAt: z.number().nullable(), model: z.string().nullable().optional() }))
+      .array(z.object({ label: z.string().nullable().optional(), usedPercent: z.number(), resetsAt: z.number().nullable(), model: z.string().nullable().optional() }))
       .optional(),
   }),
 );
@@ -61,7 +62,7 @@ const usageSnapshotSchema = z.object({
               status: z.string(),
               planLabel: z.string().nullable().optional(),
               windows: z
-                .array(z.object({ usedPercent: z.number(), resetsAt: z.string().nullable(), model: z.string().nullable().optional() }))
+                .array(z.object({ label: z.string().nullable().optional(), usedPercent: z.number(), resetsAt: z.string().nullable(), model: z.string().nullable().optional() }))
                 .optional(),
             })
             .nullable()
@@ -201,6 +202,7 @@ async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
         out.set(providerId, {
           plan: hit.usage.planLabel ?? null,
           windows: (hit.usage.windows ?? []).map((w) => ({
+            label: w.label ?? null,
             usedPercent: w.usedPercent,
             resetsAt: parseIsoMs(w.resetsAt),
             model: w.model ?? null,
@@ -227,6 +229,7 @@ async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
           ? {
               plan: usage.planLabel ?? null,
               windows: usage.windows.map((w) => ({
+                label: typeof (w as { label?: unknown }).label === "string" ? (w as { label: string }).label : null,
                 usedPercent: w.usedPercent,
                 resetsAt: parseIsoMs(w.resetsAt),
                 model: typeof (w as { model?: unknown }).model === "string" ? (w as { model?: string }).model : null,
@@ -275,6 +278,7 @@ export async function readProviderAccounts(
             authenticated: !r.signedOut && !r.localSignedOut && !r.needsSignIn,
             limitedUntil: r.limitedUntil ?? null,
             windows: (r.windows ?? []).map((w) => ({
+              label: w.label ?? null,
               usedPercent: w.usedPercent,
               resetsAt: w.resetsAt,
               model: w.model ?? null,

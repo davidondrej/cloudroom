@@ -14,7 +14,7 @@ const SNAPSHOT_DAY = "telemetry-snapshot-day:v1";
 const CODES: [RegExp, string][] = [
   // First: its text says "terminal", which would read as login_not_started.
   [/Couldn't read this computer's Claude login/i, "mac_login_unreadable"],
-  [/same Claude account|different Claude account/i, "different_account"],
+  [/same Claude account|different Claude account|Signed in as .+, expected /i, "different_account"],
   [/expired/i, "expired"],
   [/up to \d+ accounts/i, "max_accounts"],
   [/API key/i, "bad_key"],

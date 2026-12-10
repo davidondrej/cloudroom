@@ -7,8 +7,9 @@ import type { CreateThreadRequest, ForkThreadRequest } from "@cloudroom/server-c
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
-import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectInitialPrompt, type CloudProvider } from "./events.js";
-import { cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
+// oxfmt-ignore
+import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, normalizeCloudProvider, projectInitialPrompt, unsupportedCloudProvider, type CloudProvider } from "./events.js";
+import { cloudForkOf, cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
 import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
 import {
   assertThreadOwner,
@@ -393,8 +394,9 @@ export class CloudLifecycle {
     const saved = binding(this.rt.host.db, source.id);
     if (!saved?.sessionId || source.archivedAt || source.deletedAt) throw new ApiError(409, "fork_source_unavailable", "Only a started, unarchived Cloud thread can have a side chat.");
     if (!request.fresh) return this.copiedSideChat(source, request);
-    const providerId = request.providerId ?? source.providerId;
-    if (!isCloudProvider(providerId)) throw new ApiError(400, "cloudroom_unsupported", "This agent can't run in Cloud.");
+    const requestedProvider = request.providerId ?? source.providerId;
+    const providerId = normalizeCloudProvider(requestedProvider, request.model);
+    if (!providerId) throw unsupportedCloudProvider(requestedProvider);
     await this.rt.requireOwnThread(saved);
     const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
     const sameProvider = providerId === source.providerId;
@@ -494,14 +496,16 @@ export class CloudLifecycle {
     return { sessionId: accepted.session_id, transfer: `child_${saved.startRequestId}`, code: null };
   }
 
-  /** ADR 0211: a new Core session in the old session's folder. Unstarted side chats switch right in SQLite. */
-  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<void> {
+  /** ADR 0211: a new Core session in the old session's folder. A thread whose agent never started (a side chat, or a
+   *  failed first start, say on a missing login) switches right in SQLite; there is no session to move yet.
+   *  Returns true when the switch already restarted the thread's failed first prompt on the new agent. */
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
     const saved = binding(this.rt.host.db, thread.id);
     const initial = command(this.rt.host.db, `first_${thread.id}`);
-    if (saved && !saved.sessionId && initial?.command === "side_chat") {
+    // A fork's start copies its source's session, so it keeps that agent.
+    if (saved && !saved.sessionId && (initial?.command === "side_chat" || (initial?.command === "prompt" && initial.state === "failed" && !cloudForkOf(initial.input)))) {
       onStep?.("validate");
-      await this.switchUnstartedSideChat(thread, saved, initial, target);
-      return;
+      return this.switchUnstarted(thread, saved, initial, target);
     }
     await this.restartSession(thread, { ...target, refusal: "Agents started by another agent keep their agent." }, prepare, (tx, started) => {
       this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
@@ -509,9 +513,10 @@ export class CloudLifecycle {
       if (thread.status === "error") saveStatus(tx, thread.id, "idle");
       this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoningLevelSchema.safeParse(started.reasoning).data ?? null }, tx);
     }, onStep);
+    return false;
   }
 
-  private async switchUnstartedSideChat(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }): Promise<void> {
+  private async switchUnstarted(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }): Promise<boolean> {
     const entry = this.rt.state(thread.id);
     if (entry.switching || entry.activeSends > 0) throw new ApiError(409, "thread_busy", "Wait until the message is sent, then switch.");
     // A sent first message is starting the agent; switching now could bind the old agent's session to the new one.
@@ -520,7 +525,8 @@ export class CloudLifecycle {
     try {
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
-      if (!isCloudProvider(target.providerId)) throw new ApiError(400, "cloudroom_unsupported", "This agent can't run in Cloud.");
+      if (!isCloudProvider(target.providerId))
+        throw unsupportedCloudProvider(target.providerId);
       const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
       const profile = known ? harnessProfile(known, target.providerId) : null;
       if (known && !profile) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[target.providerId]} isn't set up in Cloud yet.`);
@@ -531,20 +537,28 @@ export class CloudLifecycle {
       const reasoning = levels?.length ? reconcileReasoningLevel(requested, levels) : requested;
       if (known && remote && !(sandboxThread(saved.coreUrl) && (profile?.models === null || target.providerId === "acp-opencode"))) validateReasoning(target.providerId, remote.model, reasoning, known);
       this.rt.host.db.transaction((tx) => {
-        if (binding(tx, thread.id)?.sessionId) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");
+        // A retry (say, after a sign-in) may have sent the first message again while this switch waited.
+        if (binding(tx, thread.id)?.sessionId || command(tx, initial.id)?.state !== initial.state) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");
         this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
         // A new start ID, so a start already sent for the old agent can't be mistaken for this one.
         saveBinding(tx, thread.id, { model: target.model, reasoning, error: null, startRequestId: randomUUID() });
-        if (initial.state === "failed") { saveCommandState(tx, thread.id, initial.id, "completed"); saveStatus(tx, thread.id, "idle"); }
         // Waiting messages (a failed start's prompt) take the new agent's effort and tier, not the old one's.
-        for (const item of commands(tx, thread.id, "sending").filter((c) => c.command === "prompt")) {
-          const { reasoning: _reasoning, service_tier: _tier, ...rest } = JSON.parse(item.input);
-          tx.update(cloudroomCommands).set({ input: JSON.stringify(rest) }).where(eq(cloudroomCommands.id, item.id)).run();
+        const waiting = commands(tx, thread.id, "sending").filter((c) => c.command === "prompt" && c.id !== initial.id);
+        for (const item of initial.command === "prompt" ? [initial, ...waiting] : waiting) {
+          const { reasoning: _reasoning, service_tier: _tier, default_reasoning: _default, provider: _provider, ...rest } = JSON.parse(item.input);
+          // The first prompt carries the start's model provider (OpenRouter, say), which is the old agent's.
+          const input = item.id === initial.id && remote?.provider ? { ...rest, provider: remote.provider } : rest;
+          tx.update(cloudroomCommands).set({ input: JSON.stringify(input) }).where(eq(cloudroomCommands.id, item.id)).run();
         }
+        if (initial.state === "failed" && initial.command === "side_chat") { saveCommandState(tx, thread.id, initial.id, "completed"); saveStatus(tx, thread.id, "idle"); }
+        // A failed first prompt starts again on the new agent, like a retry (messaging.ts `retryStart`).
+        if (initial.state === "failed" && initial.command === "prompt") { saveCommandState(tx, thread.id, initial.id, "sending"); saveStatus(tx, thread.id, "pending"); appendStartProgress(tx, thread.id, [cloudStep(Boolean(sandboxThread(saved.coreUrl)))], "active", true); }
         this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoningLevelSchema.safeParse(reasoning).data ?? null }, tx);
       });
-      this.rt.notify(thread.id);
+      if (initial.state === "failed" && initial.command === "prompt") { this.rt.resetStartClocks(thread.id); this.rt.notify(thread.id, ["system/thread-provisioning"]); this.hooks.start(); }
+      else this.rt.notify(thread.id);
       if (initial.state === "failed") void this.hooks.deliver(thread.id).catch(() => {});
+      return initial.state === "failed" && initial.command === "prompt";
     } finally { entry.switching = false; }
   }
 
@@ -595,7 +609,8 @@ export class CloudLifecycle {
       if (!saved?.sessionId) throw new ApiError(409, "cloudroom_not_started", "Wait for the cloud agent to start, then switch.");
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
-      if (!isCloudProvider(target.providerId)) throw new ApiError(400, "cloudroom_unsupported", "This agent can't run in Cloud.");
+      if (!isCloudProvider(target.providerId))
+        throw unsupportedCloudProvider(target.providerId);
       const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl);
       if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
       onStep?.("dependents");

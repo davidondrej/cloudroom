@@ -1481,6 +1481,19 @@ export interface PluginProviderFallbackModel {
   isDefault: boolean;
   /** Optional total parameter count label shown in faint gray on the right (e.g. "2.8T", "552B"). */
   parameterCount?: string;
+  /** Optional specs & Cloud Credits pricing shown on hover in the model picker. */
+  modelInfo?: {
+    creator?: string;
+    parameters?: string;
+    contextWindow?: number;
+    vision?: boolean;
+    zeroDataRetention?: boolean;
+    creditsPer1M?: {
+      input: number;
+      output: number;
+      cachedInput?: number;
+    };
+  };
 }
 
 /**

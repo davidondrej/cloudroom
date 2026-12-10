@@ -8,10 +8,13 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import type { WorkSessionDeps } from "../../types.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
+import { reportCliInstall, scrub } from "../cloudroom/setup-telemetry.js";
 import { listPublicHostsWithStatus } from "../lib/entity-lookup.js";
 import {
   getProviderInstallations,
+  reportProviderCliInstallResult,
   runProviderCliInstall,
+  type ProviderCliInstallSummary,
 } from "./provider-installations.js";
 
 const HERMES_PROVIDER_ID = "acp-hermes-agent";
@@ -27,6 +30,7 @@ export const PROVIDER_AUTO_UPDATE_RECHECK_MS = 30 * 60_000;
 const REPEATED_FAILURE_RETRY_MS = 60 * 60_000;
 
 interface Attempt {
+  fromVersion: string | null;
   target: string | null;
   state: NonNullable<ProviderCliStatus["autoUpdateState"]> | "verified";
   failures: number;
@@ -58,6 +62,33 @@ function workerFor(deps: WorkSessionDeps) {
   return worker;
 }
 
+function logAutoResult(
+  deps: WorkSessionDeps,
+  hostId: string,
+  providerId: string,
+  attempt: number,
+  summary: ProviderCliInstallSummary,
+  label: string,
+) {
+  deps.logger[summary.ok ? "info" : "warn"](
+    {
+      hostId,
+      providerId,
+      success: summary.ok,
+      attempt,
+      code: summary.code,
+      exitCode: summary.exitCode,
+      signal: summary.signal,
+      fromVersion: summary.fromVersion,
+      targetVersion: summary.targetVersion,
+      actualVersion: summary.actualVersion,
+      installed: summary.installed,
+      message: scrub(summary.message),
+    },
+    label,
+  );
+}
+
 async function install(
   deps: WorkSessionDeps,
   hostId: string,
@@ -65,6 +96,8 @@ async function install(
   attempt: Attempt,
 ) {
   let success = false;
+  const started = Date.now();
+  const attemptNumber = attempt.failures + 1;
   try {
     const events = await runProviderCliInstall(deps, {
       hostId,
@@ -72,25 +105,34 @@ async function install(
       actionKind: "update",
       automatic: true,
     });
-    success = events.some(
-      (event) => event.type === "completed" && event.success,
-    );
-    deps.logger.info(
-      {
-        hostId,
-        providerId: provider,
-        success,
-        errors: events.flatMap((event) =>
-          event.type === "error" ? [event.message] : [],
-        ),
-      },
-      "Provider auto-update finished",
-    );
+    if (events.length === 0) return;
+    const summary = reportProviderCliInstallResult({
+      provider,
+      trigger: "auto_update",
+      action: "update",
+      startedAt: started,
+      events,
+      fromVersion: attempt.fromVersion,
+      targetVersion: attempt.target,
+      attempt: attemptNumber,
+      saveToDb: false,
+    });
+    success = summary.ok;
+    logAutoResult(deps, hostId, provider, attemptNumber, summary, "Provider auto-update finished");
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     deps.logger.warn(
-      { err, hostId, providerId: provider },
+      { err, hostId, providerId: provider, attempt: attemptNumber, fromVersion: attempt.fromVersion, targetVersion: attempt.target },
       "Provider auto-update failed",
     );
+    reportCliInstall(provider, "auto_update", "failed", Date.now() - started, message, {
+      action: "update",
+      code: "rpc_error",
+      attempt: attemptNumber,
+      fromVersion: attempt.fromVersion,
+      targetVersion: attempt.target,
+      saveToDb: false,
+    });
   } finally {
     attempt.failures = success ? 0 : attempt.failures + 1;
     attempt.state = success
@@ -158,6 +200,7 @@ export function observeProviderUpdates(
     }
     const failures = previous?.target === target ? previous.failures : 0;
     const attempt: Attempt = {
+      fromVersion: status.currentVersion,
       target,
       failures,
       state: "updating",
@@ -231,6 +274,7 @@ async function ensureHermesAutoInstall(
   if (!host) return;
   worker.hermesInstallChecked = true;
   const key = `${primaryHostId}:${HERMES_PROVIDER_ID}`;
+  let started = 0;
   try {
     const statuses = await getProviderInstallations(deps, {
       hostId: primaryHostId,
@@ -246,23 +290,47 @@ async function ensureHermesAutoInstall(
     // a marker we can't write stops the install (#3823).
     await writeFile(markerPath, `${attempts + 1}\n`);
     worker.attempts.set(key, {
+      fromVersion: null,
       target: null,
       failures: 0,
       state: "updating",
       retryAt: 0,
     });
     deps.hub.notifyHost(primaryHostId, ["provider-cli-status-changed"]);
+    started = Date.now();
     const events = await runProviderCliInstall(deps, {
       hostId: primaryHostId,
       provider: HERMES_PROVIDER_ID,
       actionKind: "install",
       automatic: true,
     });
-    if (events.some((event) => event.type === "completed" && event.success)) {
-      await writeFile(markerPath, "installed\n").catch(() => {});
+    if (events.length > 0) {
+      const summary = reportProviderCliInstallResult({
+        provider: HERMES_PROVIDER_ID,
+        trigger: "auto_install",
+        action: "install",
+        startedAt: started,
+        events,
+        attempt: attempts + 1,
+        saveToDb: false,
+      });
+      if (summary.ok) {
+        await writeFile(markerPath, "installed\n").catch(() => {});
+      }
+      logAutoResult(deps, primaryHostId, HERMES_PROVIDER_ID, attempts + 1, summary, "Hermes background install finished");
     }
   } catch (err) {
     deps.logger.warn({ err, hostId: primaryHostId }, "Hermes background install failed");
+    if (started > 0) {
+      reportCliInstall(
+        HERMES_PROVIDER_ID,
+        "auto_install",
+        "failed",
+        Date.now() - started,
+        err instanceof Error ? err.message : String(err),
+        { action: "install", code: "rpc_error", attempt: attempts + 1, saveToDb: false },
+      );
+    }
   } finally {
     worker.attempts.delete(key);
     deps.hub.notifyHost(primaryHostId, ["provider-cli-status-changed"]);

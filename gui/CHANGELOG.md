@@ -2,9 +2,22 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 199
+
+Full Computer Access on Windows (2026-12-10)
+
+### Changes
+
+- Windows gets the same Computer Access as macOS, with Read and Ask modes and guided setup.
+- "Sign in again" on a Claude account shows which email to approve and catches the wrong account right away.
+- Hover an Uncensored model to see who made it, its size, and its context window.
+- A new top-right card suggests Loops built from your recent prompts.
+- Auto-compact is now one simple choice: the agent's default or your own limit.
+- Security fixes.
+
 ## 198
 
-claude.ai skills in the / menu (2026-12-10)
+Cloud threads reconnect right away (2026-12-10)
 
 ### Changes
 
@@ -16,7 +29,7 @@ claude.ai skills in the / menu (2026-12-10)
 
 ## 197
 
-Star and reorder your models (2026-12-09)
+Add any GitHub repo by name (2026-12-09)
 
 ### Changes
 

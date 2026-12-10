@@ -1729,6 +1729,7 @@ function TimelineRowView({
         threadId={row.threadId}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
+        title={errorRow?.title}
         detail={errorRow?.detail ?? (errorRow?.refusal ? null : errorRow?.title)}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
@@ -1750,6 +1751,7 @@ function TimelineRowView({
         threadId={row.threadId}
         rowAt={row.createdAt}
         refusal={errorRow.refusal}
+        title={errorRow.title}
         detail={errorRow.detail ?? (errorRow.refusal ? null : errorRow.title)}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />

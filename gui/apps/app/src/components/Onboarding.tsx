@@ -145,8 +145,8 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
   const os = account.data?.computerOs;
   const saveShownChoices = async () => {
     const saves = Boolean(account.data?.account) || progress.ownCore;
-    // Windows (#958): setup never turns access on, nor when the computer's system is unknown.
-    const canSaveMac = saves && os !== undefined && os !== "windows" && account.data?.macAccessSupported !== false;
+    // Wait until the server reports the computer's OS before saving computer access.
+    const canSaveMac = saves && os !== undefined && account.data?.macAccessSupported !== false;
     await Promise.all([
       shownChoices.current.mac && canSaveMac && account.data?.macAccess !== choices.macAccess && saveMacAccess.mutateAsync(choices.macAccess),
       shownChoices.current.logins && saves && account.data?.copyLogins !== choices.copyLogins && saveCopyLogins.mutateAsync(choices.copyLogins),
@@ -584,10 +584,9 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   const saveMacAccess = useSetMacAccess(undefined, { showErrorToast: false });
   const saveCopyLogins = useSetCopyLogins();
   const [askedAccess] = useState(() => ({ mac: account.data?.macAccessSupported !== false && account.data?.macAccess == null, logins: account.data?.copyLogins == null }));
-  // Windows (#958): setup never asks or saves computer access, so Connect can't save the ticked default. The sidebar
-  // chip asks once instead (MacAccessChip). Until the server says its system, nothing is saved either.
+  // Wait until the server reports the computer's OS before showing or saving computer access.
   const os = account.data?.computerOs;
-  const ask = { ...askedAccess, mac: askedAccess.mac && os !== undefined && os !== "windows" };
+  const ask = { ...askedAccess, mac: askedAccess.mac && os !== undefined };
   const { macAccess, copyLogins } = choices;
   const showingChoices = Boolean(agents.claude || agents.codex || agents.other);
   useEffect(() => {

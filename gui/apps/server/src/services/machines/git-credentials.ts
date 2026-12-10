@@ -36,32 +36,102 @@ const identitySchema = z.object({
 
 type GhRunner = (args: string[], token?: string) => Promise<string>;
 type Identity = z.infer<typeof identitySchema>;
+type IdentityCacheEntry = {
+  token: string;
+  at: number;
+  user: Promise<Identity | null>;
+  resolved?: Identity;
+};
 const identityTtlMs = 10 * 60_000;
+const transientErrorCodes = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EPIPE",
+]);
+const transientMessagePattern =
+  /\b(?:rate[- ]limit|abuse detection|too many requests|bad gateway|service unavailable|internal server error|error connecting to|check your internet connection|timed?\s*out|timeout|context deadline exceeded|no such host|temporary failure in name resolution|connection\s+(?:refused|reset|aborted|closed|lost)|forcibly closed|actively refused|(?:network|host)\s+is\s+(?:unreachable|down)|unreachable network|no route to host|broken pipe|socket hang up|server sent goaway|eof|etimedout|econnreset|econnrefused|econnaborted|enotfound|eai_again|ehostunreach|enetunreach|enetdown|epipe)\b|\b(?:dial|proxyconnect|read|write)\s+tcp[46]?\b|\b(?:http2|stream error):/iu;
+
+function isTransientGithubError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as {
+    code?: unknown;
+    killed?: unknown;
+    stderr?: unknown;
+    message?: unknown;
+  };
+  const stderr =
+    typeof err.stderr === "string" || Buffer.isBuffer(err.stderr)
+      ? String(err.stderr)
+      : "";
+  const message = typeof err.message === "string" ? err.message : "";
+  const detail = `${stderr}\n${message}`;
+  const httpStatus = /\bHTTP(?:\/[\d.]+)?\s+(\d{3})\b/iu.exec(detail)?.[1];
+  if (httpStatus !== undefined) {
+    const status = Number(httpStatus);
+    if (status === 408 || status === 429 || (status >= 500 && status <= 599))
+      return true;
+    if (status === 403)
+      return /\b(?:rate[- ]limit|abuse detection)\b/iu.test(detail);
+    return false;
+  }
+  if (err.killed === true && err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+    return true;
+  if (typeof err.code === "string" && transientErrorCodes.has(err.code))
+    return true;
+  return transientMessagePattern.test(detail);
+}
+
 // One /user read per gh token per 10 minutes, shared by concurrent callers: every turn, terminal and live command on
 // a machine host resolves credentials, and each read spent the account's REST quota (#1976). Keyed by runner so
-// tests stay isolated. Only a rate-limited refresh keeps the token's last identity; any other failure (401, 403,
-// malformed reply) evicts it, as on main. A failed first read is not cached. The read runs as that token
-// (GH_TOKEN), so a gh account switch mid-call can't pair one account's token with another's name.
-const identities = new WeakMap<
-  GhRunner,
-  { token: string; at: number; user: Promise<Identity> }
->();
+// tests stay isolated. A transient /user failure (network, timeout, 5xx, rate limit) keeps the token's last verified
+// identity or degrades to token-only without caching the failure (#4070); auth rejections (401, non-rate-limit 403)
+// and malformed replies still evict and drop credentials. The read runs as that token (GH_TOKEN), so a gh account
+// switch mid-call can't pair one account's token with another's name.
+const identities = new WeakMap<GhRunner, IdentityCacheEntry>();
 
-function githubIdentity(run: GhRunner, token: string): Promise<Identity> {
+function githubIdentity(
+  run: GhRunner,
+  token: string,
+): Promise<Identity | null> {
   const cached = identities.get(run);
   if (cached?.token === token && Date.now() - cached.at < identityTtlMs)
     return cached.user;
+  const previous = cached?.token === token ? cached.resolved : undefined;
+  const entry: IdentityCacheEntry = {
+    token,
+    at: Date.now(),
+    user: Promise.resolve(null),
+    ...(previous !== undefined ? { resolved: previous } : {}),
+  };
   const user = run(["api", "--hostname", "github.com", "user"], token)
-    .then((stdout) => identitySchema.parse(JSON.parse(stdout)))
+    .then(
+      (stdout) => {
+        const identity = identitySchema.parse(JSON.parse(stdout));
+        entry.resolved = identity;
+        return identity;
+      },
+      (error: unknown) => {
+        if (!isTransientGithubError(error)) throw error;
+        const current = identities.get(run);
+        if (current?.token !== token) throw error;
+        if (previous !== undefined) return previous;
+        if (current.user === user) identities.delete(run);
+        return null;
+      },
+    )
     .catch((error: unknown) => {
-      const rateLimited = /rate limit|\(HTTP 429\)/iu.test(
-        String((error as { stderr?: unknown }).stderr),
-      );
-      if (cached?.token === token && rateLimited) return cached.user;
       if (identities.get(run)?.user === user) identities.delete(run);
       throw error;
     });
-  identities.set(run, { token, at: Date.now(), user });
+  entry.user = user;
+  identities.set(run, entry);
   return user;
 }
 
@@ -128,16 +198,21 @@ export async function resolveGitCredentials(
       .regex(/^[^\s\x00]+$/u)
       .parse(await run(["auth", "token", "--hostname", "github.com"]));
     const user = await githubIdentity(run, token);
-    const email =
-      user.email ?? `${user.id}+${user.login}@users.noreply.github.com`;
+    const identityEntries = user
+      ? {
+          GIT_AUTHOR_NAME: user.login,
+          GIT_AUTHOR_EMAIL:
+            user.email ?? `${user.id}+${user.login}@users.noreply.github.com`,
+          GIT_COMMITTER_NAME: user.login,
+          GIT_COMMITTER_EMAIL:
+            user.email ?? `${user.id}+${user.login}@users.noreply.github.com`,
+        }
+      : {};
     return [
       ...githubGitConfiguration(),
       ...Object.entries({
         GH_TOKEN: token,
-        GIT_AUTHOR_NAME: user.login,
-        GIT_AUTHOR_EMAIL: email,
-        GIT_COMMITTER_NAME: user.login,
-        GIT_COMMITTER_EMAIL: email,
+        ...identityEntries,
       }).map<HostDaemonContributedEnvEntry>(([name, value]) => ({
         name,
         value,

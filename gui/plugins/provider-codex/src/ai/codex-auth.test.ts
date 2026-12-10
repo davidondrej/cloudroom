@@ -54,6 +54,7 @@ it("reports a missing auth.json as codex_auth_missing and an unparsable one as c
   await expect(readCodexAuthCredentials()).rejects.toMatchObject({
     code: "auth_required",
     detailCode: "codex_auth_missing",
+    message: expect.stringContaining("Settings → Agents → Harness"),
   });
 
   const codexHome = path.join(homeDir, ".codex");
@@ -62,6 +63,7 @@ it("reports a missing auth.json as codex_auth_missing and an unparsable one as c
   await expect(readCodexAuthCredentials()).rejects.toMatchObject({
     code: "auth_required",
     detailCode: "codex_auth_invalid",
+    message: expect.stringContaining("Settings → Agents → Harness"),
   });
 });
 

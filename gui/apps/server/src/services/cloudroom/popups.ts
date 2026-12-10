@@ -30,8 +30,19 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // (even if that second showing is closed). Only this server checks it, against the account's last 12 showings: the
 // website and the database don't know the rule (ADR 20261126-170245, docs/scopes/corner-cards.md).
 // The call ticket comes back 3 days after it was closed or clicked, while the website still says the account is owed one.
+// `afterOpenWaitDays`: after an `opened` answer, wait that many days before showing again.
+// `maxCloses`: stop showing once the user has closed this card that many times (distinct days).
 // `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md).
-const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number }> = { invite: {}, call: { everyDays: 3 }, checklist: {}, wrapped: {}, scan: { quiet: true, everyDays: 45 }, partner: { everyDays: 14, afterOpenDays: 30 }, build: {} };
+const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number }> = {
+  invite: {},
+  call: { everyDays: 3 },
+  checklist: {},
+  wrapped: {},
+  loop: { everyDays: 10, afterOpenWaitDays: 14, maxCloses: 4 },
+  scan: { quiet: true, everyDays: 45 },
+  partner: { everyDays: 14, afterOpenDays: 30 },
+  build: {},
+};
 const QUIET_DAYS = 3;
 const CORNER_KEPT = 12;
 const RECHECK_MS = 10 * 60_000;
@@ -94,10 +105,23 @@ export function nextStarAsk(state: PopupState, due: { card: boolean; popup: bool
  *  A showing that is still open may show. An `afterOpenDays` card shows once more that many days after its first
  *  `opened` answer, then stops once that showing is answered. Otherwise a new showing must pass `everyDays` (or once per key). */
 export function cornerMay(log: CornerEntry[], card: CornerCard, key: string, now = Date.now()): boolean {
-  const { quiet, everyDays, afterOpenDays } = CORNER_RULES[card];
+  const { quiet, everyDays, afterOpenDays, afterOpenWaitDays, maxCloses } = CORNER_RULES[card];
   if (quiet && log.some((entry) => entry.answeredAt !== null && now - entry.answeredAt < QUIET_DAYS * DAY)) return false;
   const mine = log.filter((entry) => entry.card === card), same = mine.filter((entry) => entry.key === key);
   if (same.some((entry) => entry.answer === null)) return true;
+  if (maxCloses !== undefined) {
+    // Count distinct closes (ignoring same-day duplicate closes from another device that had the same showing open).
+    let closes = 0, lastCloseAt = -Infinity;
+    for (const entry of mine) {
+      if (entry.answer !== "closed") continue;
+      const at = entry.answeredAt ?? entry.at;
+      if (at - lastCloseAt >= DAY) { closes += 1; lastCloseAt = at; }
+    }
+    if (closes >= maxCloses) return false;
+  }
+  if (afterOpenWaitDays !== undefined && mine.some((entry) => entry.answer === "opened" && now - (entry.answeredAt ?? entry.at) < afterOpenWaitDays * DAY)) {
+    return false;
+  }
   if (afterOpenDays !== undefined) {
     const firstOpen = mine.findIndex((entry) => entry.answer === "opened");
     if (firstOpen >= 0) {

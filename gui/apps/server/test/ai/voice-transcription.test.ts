@@ -394,7 +394,40 @@ describe("voice transcription", () => {
       ],
       [
         new CloudroomError("Desktop authentication required.", 401, null),
-        { status: 502, code: "ai_service_auth_required", retryable: false },
+        {
+          status: 502,
+          code: "ai_service_auth_required",
+          message:
+            "Sign in to Cloudroom again for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError(
+          "You were signed out. Sign in to Cloudroom again.",
+          403,
+          "desktop_signed_out",
+        ),
+        {
+          status: 502,
+          code: "ai_service_auth_required",
+          message:
+            "Sign in to Cloudroom again for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError(
+          "Recordings over 4 MB need a paid plan.",
+          403,
+          "plan_required",
+        ),
+        {
+          status: 403,
+          code: "plan_required",
+          message: "Recordings over 4 MB need a paid plan.",
+          retryable: false,
+        },
       ],
       [
         new CloudroomError(
@@ -403,6 +436,21 @@ describe("voice transcription", () => {
           null,
         ),
         { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        // A storage 401 is not a Cloudroom sign-in problem: keep the main model's error.
+        new CloudroomError(
+          "Backup audio upload failed (HTTP 401).",
+          401,
+          "r2_upload_failed",
+        ),
+        {
+          status: 502,
+          code: "ai_service_auth_required",
+          message:
+            "Codex auth file not found at ~/.codex/auth.json. Run codex login on this host.",
+          retryable: false,
+        },
       ],
       [
         new CloudroomError(
@@ -431,6 +479,34 @@ describe("voice transcription", () => {
           transcribeVoiceInput(harness.deps, { file: voiceFile() }),
         ).rejects.toMatchObject({ status, body });
       }
+    } finally {
+      backup.mockRestore();
+      await harness.cleanup();
+    }
+  });
+
+  it("guides signed-out users without Codex to Cloudroom or Settings instead of codex login (#4092)", async () => {
+    const harness = await createServiceTranscriptionHarness(() => ({
+      ok: false,
+      code: "auth_required",
+      message:
+        "Codex auth file not found at ~/.codex/auth.json. Connect Codex in Settings → Agents → Harness.",
+    }));
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockResolvedValue(null);
+    try {
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).rejects.toMatchObject({
+        status: 502,
+        body: {
+          code: "ai_service_auth_required",
+          message:
+            "Sign in to Cloudroom for built-in voice transcription, or connect Codex in Settings → Agents → Harness.",
+          retryable: false,
+        },
+      });
     } finally {
       backup.mockRestore();
       await harness.cleanup();

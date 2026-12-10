@@ -258,7 +258,8 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("limits", "Auto-compact", [
     ["Auto-compact", "compact context window tokens threshold limit percentage"],
-    ["Auto-compact between turns", "compact context window tokens threshold limit percentage"],
+    ["Harness default", "compact claude code own default off"],
+    ["My own limit", "compact context window tokens threshold limit percentage on"],
   ]),
   ...entries("system-prompt", undefined, [
     ["Cloudroom system prompt", "instructions agents"],

@@ -66,11 +66,7 @@ pub(super) fn real_folder(path: &Path) -> std::result::Result<(String, [u64; 2])
 /// keeps the typed case, such as ~/CODE for ~/code. None if it can't tell.
 #[cfg(target_os = "macos")]
 pub(super) fn disk_path(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
-    unsafe extern "C" {
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
-    }
-    const F_GETPATH: i32 = 50;
+    use std::os::unix::fs::OpenOptionsExt;
     // Only a folder: a FIFO swapped in at this path would block the open forever.
     const O_DIRECTORY: i32 = 0x100000;
     let folder = std::fs::OpenOptions::new()
@@ -78,17 +74,33 @@ pub(super) fn disk_path(path: &Path) -> Option<PathBuf> {
         .custom_flags(O_DIRECTORY)
         .open(path)
         .ok()?;
-    let mut buffer = [0u8; 1024]; // MAXPATHLEN
-    if unsafe { fcntl(folder.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) } == -1 {
-        return None;
-    }
-    let end = buffer.iter().position(|&byte| byte == 0)?;
-    (end > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..end])))
+    fd_path(&folder)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn disk_path(_: &Path) -> Option<PathBuf> {
     None
+}
+
+/// An open file's real path: macOS's F_GETPATH, or Linux's /proc. None if it can't tell.
+fn fd_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, command: i32, ...) -> i32;
+        }
+        const F_GETPATH: i32 = 50;
+        let mut buffer = [0u8; 1024]; // MAXPATHLEN
+        if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) } == -1 {
+            return None;
+        }
+        let end = buffer.iter().position(|&byte| byte == 0)?;
+        (end > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..end])))
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
 }
 
 /// Whether a path, or a folder above it, is `tmp` (PRIVATE_TMP). Folders compare by identity, never by name, so /tmp,
@@ -1783,17 +1795,30 @@ impl Jobs {
             format!("Basic {}", base64(format!("{account}:{token}").as_bytes())),
         )];
         let (jobs, website) = (self.clone(), core.website());
+        let data = Path::new(text(&core.config, "connectionFile").unwrap_or("/"))
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .to_owned();
         tokio::spawn(async move {
             if script {
                 // Never on the command's path or the async workers: an iCloud or network file can block for long.
-                let read = tokio::task::spawn_blocking(move || script_of(&job));
-                body["script"] = json!(
-                    tokio::time::timeout(Duration::from_secs(5), read)
-                        .await
-                        .ok()
-                        .and_then(|read| read.ok())
-                        .flatten()
-                );
+                // One read at a time: while one still runs, even past its 5 seconds, other reports attach no script.
+                static READING: AtomicBool = AtomicBool::new(false);
+                body["script"] = Value::Null;
+                if !READING.swap(true, Ordering::SeqCst) {
+                    let read = tokio::task::spawn_blocking(move || {
+                        let found = script_of(&job, &data);
+                        READING.store(false, Ordering::SeqCst);
+                        found
+                    });
+                    body["script"] = json!(
+                        tokio::time::timeout(Duration::from_secs(5), read)
+                            .await
+                            .ok()
+                            .and_then(|read| read.ok())
+                            .flatten()
+                    );
+                }
             }
             if let Ok(website) = website {
                 let _ = jobs
@@ -2263,8 +2288,51 @@ impl Jobs {
     }
 }
 
+/// macOS: whether an open file is on a local disk (fstatfs's MNT_LOCAL), not a network one that can block for long.
+/// f_flags sits at byte 64 of struct statfs; Intel Macs name the 64-bit call fstatfs$INODE64. As in client.py.
+#[cfg(target_os = "macos")]
+fn local_disk(file: &std::fs::File, _: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
+        fn fstatfs(fd: i32, found: *mut u64) -> i32;
+    }
+    let mut found = [0u64; 512];
+    let done = unsafe { fstatfs(file.as_raw_fd(), found.as_mut_ptr()) } == 0;
+    // Bytes 64 to 67, f_flags: the low half of the ninth u64 on these little-endian Macs.
+    done && found[8] as u32 & 0x1000 != 0
+}
+
+/// Elsewhere: whether the open file's real path is outside /Volumes and /Network.
+#[cfg(not(target_os = "macos"))]
+fn local_disk(_: &std::fs::File, real: &Path) -> bool {
+    !real.starts_with("/Volumes") && !real.starts_with("/Network")
+}
+
 /// A script file the command runs, often one the agent just pushed to /tmp, so the check judges what really runs.
-fn script_of(job: &Value) -> Option<String> {
+/// It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
+/// regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
+/// real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
+/// as in in_temp). Anything it can't tell attaches nothing. As in client.py.
+pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0o4000;
+    let script = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| SCRIPT_TYPES.contains(&extension))
+    };
+    let usable = |info: &std::fs::Metadata| {
+        #[cfg(target_os = "macos")]
+        let dataless = std::os::macos::fs::MetadataExt::st_flags(info) & 0x4000_0000 != 0;
+        #[cfg(not(target_os = "macos"))]
+        let dataless = false;
+        info.file_type().is_file() && info.nlink() == 1 && !dataless
+    };
+    let id = |info: &std::fs::Metadata| (info.dev(), info.ino());
     let home = home();
     let folder = home.join(expanduser(
         job["cwd"]
@@ -2278,20 +2346,48 @@ fn script_of(job: &Value) -> Option<String> {
             word.trim_matches(|c| "'\"();&|".contains(c)),
             &home,
         ));
-        let script = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| SCRIPT_TYPES.contains(&extension));
         let remote = path.starts_with("/Volumes") || path.starts_with("/Network");
-        if script && !remote && path.is_file() {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(
-                &mut std::io::Read::take(std::fs::File::open(&path).ok()?, 32_000),
-                &mut bytes,
-            )
-            .ok()?;
-            return Some(String::from_utf8_lossy(&bytes).chars().take(8000).collect());
+        if !script(&path) || (!cfg!(target_os = "macos") && remote) {
+            continue;
         }
+        let Ok(before) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !before.file_type().is_file() {
+            continue;
+        }
+        if !usable(&before) {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::O_NOFOLLOW | O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let info = file.metadata().ok()?;
+        let real = fd_path(&file)?;
+        if !usable(&info)
+            || id(&info) != id(&before)
+            || !local_disk(&file, &real)
+            || !script(&real)
+            || id(&std::fs::symlink_metadata(&real).ok()?) != id(&info)
+        {
+            return None;
+        }
+        let (folders, machines) = hidden_folders(data, &home);
+        let hidden: Vec<_> = folders
+            .iter()
+            .chain(&machines)
+            .filter_map(|root| std::fs::metadata(root).ok().map(|info| id(&info)))
+            .collect();
+        for above in real.ancestors() {
+            if hidden.contains(&id(&std::fs::metadata(above).ok()?)) {
+                return None;
+            }
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 32_000), &mut bytes).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).chars().take(8000).collect());
     }
     None
 }

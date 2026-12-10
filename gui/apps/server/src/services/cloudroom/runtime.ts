@@ -542,14 +542,19 @@ export class CloudRuntime implements SyncHost {
     return { url, token, ...(gateToken ? { gateToken } : {}), session: saved.sessionId ?? null };
   }
 
-  async storage(client: CloudroomClient): Promise<Storage | null> {
-    let health: Record<string, unknown>;
-    try { health = await client.health(AbortSignal.timeout(5000)); }
+  /** `onSlow`: a busy Core can answer /health after 5 s. Core refuses new work on a full disk itself (`storage_blocked`),
+   *  so a start hears of a slow check and goes on with storage unknown; its capabilities call decides whether Core answers (#4021). */
+  async storage(client: CloudroomClient, onSlow?: () => void): Promise<Storage | null> {
+    // Our own timer races the read: Node 22's fetch can lose its abort wiring to GC mid-body, so a stalled body never ends.
+    let health: Record<string, unknown>, timer: ReturnType<typeof setTimeout> | undefined; const deadline = new AbortController();
+    const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => { deadline.abort(); reject(new DOMException("health check timed out", "TimeoutError")); }, 5000); });
+    try { health = await Promise.race([client.health(deadline.signal), expired]); }
     catch (error) {
       if (error instanceof CloudroomError && error.status === 404) return null;
-      if (error instanceof DOMException && error.name === "AbortError") throw new CloudroomConnectionError("Could not reach the cloud sandbox (health check timed out).", error);
+      // The probe's own deadline, not the error's type: a body that stalls after its headers fails as a disconnect.
+      if (deadline.signal.aborted) { if (onSlow) { onSlow(); return null; } throw new CloudroomConnectionError("Could not reach the cloud sandbox (health check timed out).", error); }
       throw error;
-    }
+    } finally { clearTimeout(timer); }
     if (health.storage === undefined) return null;
     const parsed = storageSchema.safeParse(health.storage);
     if (!parsed.success) throw new ApiError(503, "cloudroom_storage_unknown", "Cloud storage status is invalid. Available disk space is unknown.");
@@ -562,8 +567,8 @@ export class CloudRuntime implements SyncHost {
     return storage;
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string; signal?: AbortSignal }): Promise<Capabilities> {
-    const message = storageMessage(storage === undefined ? await this.storage(client) : storage);
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string; signal?: AbortSignal; slowHealth?: () => void }): Promise<Capabilities> {
+    const message = storageMessage(storage === undefined ? await this.storage(client, options?.slowHealth ?? (() => {})) : storage);
     if (message) throw new ApiError(503, "storage_blocked", message, { retryable: true });
     return capabilitiesSchema.parse(await client.capabilities(options?.signal, options));
   }

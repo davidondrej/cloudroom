@@ -655,6 +655,46 @@ class MacJobTests(unittest.TestCase):
         # The marks that let the helper end everything the command starts (end).
         self.assertIn('(deny mach-lookup (global-name "helper.read-only") (global-name "helper.read-only.job"))', profile)
 
+    @unittest.skipIf(os.name == 'nt', 'Links and FIFOs')
+    def test_review_never_reads_hidden_files_through_links(self):
+        # Security fix (#4098): a Read-only command could link /tmp/cloudroom.x.sh to a hidden key file, and the
+        # unsandboxed review read it and sent it to the website.
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, temp = home / '.gui-cloudroom', home / 'tmp'
+            (data / 'history').mkdir(parents=True)
+            temp.mkdir()
+            (data / 'env.json').write_text('{"KEY": "fake-secret"}')
+            (data / 'history' / 'chat.js').write_text('fake private chat')
+            (temp / 'cloudroom.x.sh').symlink_to(data / 'env.json')
+            (temp / 'cloudroom.d').symlink_to(data)
+            os.link(data / 'env.json', temp / 'cloudroom.h.sh')
+            os.mkfifo(temp / 'cloudroom.f.sh')
+            (temp / 'run.sh').write_text('echo hi')
+            with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                read = lambda name: preview.script_of({'command': f'cat a; true {temp / name}'}, data)
+                for name in ('cloudroom.x.sh', 'cloudroom.d/history/chat.js', 'cloudroom.h.sh', 'cloudroom.f.sh'):
+                    self.assertIsNone(read(name), name)
+                self.assertEqual(read('run.sh'), 'echo hi')
+                (temp / 'lib.js').mkdir()  # A folder named like a script is skipped, as before.
+                self.assertEqual(read(f'lib.js {temp / "run.sh"}'), 'echo hi')
+                if sys.platform != 'darwin':
+                    self.assertFalse(preview.local_disk(-1, '/Network/share/run.sh'))
+            # A read thread that can't start frees the one-read lock, so later reviews still attach scripts.
+            class Thread(threading.Thread):
+                def start(self):
+                    if self._target.__name__ != 'send':
+                        raise RuntimeError("can't start new thread")
+                    self.run()
+            core = SimpleNamespace(url='http://core', config={'connectionFile': str(home / 'gone' / 'cloudroom.json')}, thread=None,
+                                   connection={'account': {'id': 'a'}, 'sandboxToken': 't', 'websiteUrl': 'http://127.0.0.1:9'})
+            sent = []
+            with (mock.patch.dict(preview.REVIEWS, sent={}), mock.patch.object(preview.threading, 'Thread', Thread),
+                  mock.patch.object(preview, 'control', lambda _, body, *__: sent.append(body))):
+                preview.review(core, {'command': f'true {temp / "run.sh"}'}, 'read-only', True)
+            self.assertEqual([body['script'] for body in sent], [None])
+            self.assertFalse(preview.REVIEWS['read'].locked())
+
     @unittest.skipIf(os.name == 'nt', 'Mac access runs on macOS and Linux')
     def test_read_only_command_leaves_nothing_running(self):
         # Security fix: a process a Read-only command started kept running after the command, its thread and sandbox, and

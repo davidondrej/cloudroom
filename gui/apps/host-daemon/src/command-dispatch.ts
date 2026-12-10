@@ -241,6 +241,10 @@ function failProviderInstallationVerification(args: {
   providerId: string;
   events: ProviderCliInstallEvent[];
   message: string;
+  code: "verification_failed" | "verification_status_error";
+  targetVersion?: string | null;
+  actualVersion?: string | null;
+  installed?: boolean;
 }): ProviderCliInstallEvent[] {
   const verifiedEvents = [...args.events];
   const completedIndex = verifiedEvents.findIndex(
@@ -255,6 +259,14 @@ function failProviderInstallationVerification(args: {
     type: "error",
     provider: args.providerId,
     message: args.message,
+    code: args.code,
+    ...(args.targetVersion !== undefined
+      ? { targetVersion: args.targetVersion }
+      : {}),
+    ...(args.actualVersion !== undefined
+      ? { actualVersion: args.actualVersion }
+      : {}),
+    ...(args.installed !== undefined ? { installed: args.installed } : {}),
   });
   return verifiedEvents;
 }
@@ -356,6 +368,7 @@ async function runProviderInstallationOnHost(
           {
             type: "error",
             provider: command.providerId,
+            code: "unavailable",
             message: run.message,
           },
         ],
@@ -392,12 +405,24 @@ async function runProviderInstallationOnHost(
         return failProviderInstallationVerification({
           providerId: command.providerId,
           events,
+          code: "verification_failed",
+          targetVersion:
+            run.verification.kind === "version_at_least"
+              ? run.verification.version
+              : status.latestVersion,
+          actualVersion: status.currentVersion,
+          installed: status.installed,
           message: `${command.providerId} ${command.action} exited successfully, but the provider could not verify the installed result.`,
         });
       } catch {
         return failProviderInstallationVerification({
           providerId: command.providerId,
           events,
+          code: "verification_status_error",
+          targetVersion:
+            run.verification.kind === "version_at_least"
+              ? run.verification.version
+              : null,
           message: `${command.providerId} ${command.action} exited successfully, but its installation status could not be verified.`,
         });
       }
@@ -432,6 +457,7 @@ async function runProviderInstallationOnHost(
           {
             type: "error",
             provider: command.providerId,
+            code: "already_running",
             message: error.message,
           },
         ],

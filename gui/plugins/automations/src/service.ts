@@ -601,6 +601,8 @@ export function createAutomationService(args: {
 }): AutomationService {
   const { bb, db, pluginDataDir, serverUrl, scriptRuns, onScheduleChange } =
     args;
+  /** Loop reports uploading now, by run ID. */
+  const uploads = new Map<string, Set<{ overlapped: boolean }>>();
 
   async function dispatchRun(
     automation: AutomationRow,
@@ -1241,6 +1243,11 @@ export function createAutomationService(args: {
           throw new Error("Use --next between 1m and 30d (for example 15m or 24h).");
         }
       }
+      // Reports for one run that overlap can save in either order, so neither recovers its run (#4020).
+      const upload = { overlapped: false };
+      const flying = uploads.get(run.id) ?? new Set<{ overlapped: boolean }>();
+      for (const other of flying) other.overlapped = upload.overlapped = true;
+      uploads.set(run.id, flying.add(upload));
       await bb.sdk.cloudroom.automations({
         action: "report",
         local: automation.id,
@@ -1252,6 +1259,9 @@ export function createAutomationService(args: {
         confidence: input.confidence,
         reason: input.reason,
         actions: input.actions,
+      }).finally(() => {
+        flying.delete(upload);
+        if (!flying.size) uploads.delete(run.id);
       });
       // Self-pacing (ADR 20261203-111112): one-shot --next override and/or opt-in --backoff streak update.
       // Ignore stale reports from older runs so they never move the current schedule or streak.
@@ -1316,9 +1326,12 @@ export function createAutomationService(args: {
       // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
       // report's outcome, so Review shows it (#2763).
       if (
-        (run.status === "failed" &&
-          input.outcome !== "failed" &&
-          recoverFailedRun(db, run.id, Date.now())) ||
+        // Its current status: the run can fail, as on thread.start, while the report uploads.
+        (input.outcome !== "failed" &&
+          !upload.overlapped &&
+          recoverFailedRun(db, run.id, Date.now(), {
+            keepNext: pacedNextRunAt !== undefined,
+          })) ||
         (run.status === "skipped" &&
           settleSkippedRun(
             db,

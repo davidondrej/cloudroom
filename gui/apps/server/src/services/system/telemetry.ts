@@ -241,7 +241,7 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
 /** The cards at the top right, as the app's corner module lists them (packages/shared-ui/src/lib/corner.ts).
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
  *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "scan", "partner", "build"] as const;
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
@@ -373,20 +373,28 @@ function sanitizeTelemetryProperties(
   filter: TelemetryPrivacyFilter | null,
 ): Record<string, unknown> {
   let patched: Record<string, unknown> | null = null;
-  const set = (key: string, value: string): void => {
+  const set = (key: string, value: string | null): void => {
     patched ??= { ...eventProperties };
     patched[key] = value;
   };
   let privateProvider = false;
   if (filter) {
-    const providerKeys = name === "harness_switched" ? ["from", "to"] : ["provider", "default_agent"];
+    const providerKeys =
+      name === "harness_switched"
+        ? ["from", "to"]
+        : name === "cli_install"
+          ? ["cli"]
+          : ["provider", "default_agent"];
     for (const key of providerKeys) {
       const value = eventProperties[key];
       if (typeof value === "string" && filter.isPrivateProvider(value)) {
         set(key, "custom");
-        if (key === "provider") privateProvider = true;
+        if (key === "provider" || key === "cli") privateProvider = true;
       }
     }
+  }
+  if (privateProvider && name === "cli_install" && typeof eventProperties.message === "string") {
+    set("message", null);
   }
   const model = eventProperties.model;
   if (typeof model === "string" && model.trim().length > 0 && (privateProvider || (filter ? filter.isPrivateModel(model) : !isPublicModel(model)))) {
