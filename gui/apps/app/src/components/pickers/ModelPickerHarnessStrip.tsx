@@ -212,7 +212,7 @@ function HarnessButton({
             event.preventDefault();
           }}
           onClick={() => {
-            if (!active) onSelect(value);
+            onSelect(value);
           }}
           className={cn(
             "flex h-7 shrink-0 items-center rounded-lg px-1.5 text-xs outline-none pointer-coarse:h-10 pointer-coarse:px-2.5",

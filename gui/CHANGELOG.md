@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 198
+
+claude.ai skills in the / menu (2026-12-10)
+
+### Changes
+
+- Skills from your claude.ai synced plugins show in the / menu and run when you pick them.
+- Sleeping Cloud threads no longer get stuck on "Reconnecting", and Retry reconnects right away.
+- The model picker lists your most-used models first.
+- On Linux, one agent running out of memory no longer closes Cloudroom, and quitting on Windows stops local model servers.
+- Security fixes.
+
 ## 197
 
 Star and reorder your models (2026-12-09)

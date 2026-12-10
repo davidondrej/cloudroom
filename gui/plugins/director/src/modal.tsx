@@ -9,7 +9,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/po
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
-import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, ModePill, Tile, USAGE_GUARDS, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
+import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, ModePill, Tile, USAGE_GUARDS, timeLeft, usageGuardHint, useSettings, useTrack, type Config } from "./parts.js";
 import { RECENT_MS } from "./pick.js";
 
 type Settings = ReturnType<typeof useSettings>;
@@ -465,6 +465,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
   const settings = useSettings();
   const navigate = useRoomNavigate();
   const [viewMode, setViewMode] = useState<"settings" | "learnings">("settings");
+  const track = useTrack();
   const [expandedPrompt, setExpandedPrompt] = useState<PromptField | null>(null);
   const cancelInlineRef = useRef<(() => void) | null>(null);
   const [, tick] = useState(0);
@@ -551,6 +552,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
                       setExpandedPrompt(null);
                       setViewMode("learnings");
+                      track("learnings");
                     }}
                     className="mt-4 flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg bg-state-hover px-3 py-2 text-[13px] font-medium text-foreground transition-colors hover:bg-state-active"
                   >

@@ -33,11 +33,19 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     match args {
         [command] if command == "wait" => {
             let cwd = std::env::current_dir()?;
+            // Picked once, so a copy marked later never changes what this waits for or guards.
+            let Some(target) = target(&cwd, Path::new(ROOT)) else {
+                println!(
+                    "{} is not a project folder, so there is no project copy to wait for here. A thread's project is in /code/<folder>: run this there. The Cloud environment's setup script runs before the thread's project exists (in a ready spare, before any thread), so it can't wait for project files: leave installing project dependencies to the agent.",
+                    cwd.display()
+                );
+                return Ok(0);
+            };
             tokio::select! {
-                code = wait(&cwd) => code,
+                code = wait_from(&cwd, &target) => code,
                 // A harness's timeout that stops the wait lets the agent go ahead too.
                 () = stopped() => {
-                    go_ahead(&cwd);
+                    go_ahead(&target);
                     Ok(143)
                 }
             }
@@ -94,6 +102,21 @@ pub async fn settle(cwd: &Path, limit: Duration) {
     let start = Instant::now();
     while check(cwd, start.elapsed()).is_none() && start.elapsed() < limit {
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// `wait` for `target`. Followed from outside it (a setup script in the agent home), a copy that didn't land is told but
+/// never fails the caller, which exited 0 there before (#3918).
+async fn wait_from(cwd: &Path, target: &Path) -> io::Result<i32> {
+    match wait(target).await {
+        Ok(1) if cwd != target => {
+            println!(
+                "This ran outside the project folder, so it does not fail: whatever ran it, like a setup script, goes on without {}.",
+                target.display()
+            );
+            Ok(0)
+        }
+        code => code,
     }
 }
 
@@ -443,6 +466,30 @@ fn status_file(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
         .find(|(_, file)| file.is_file())
 }
 
+/// Where `wait` looks: `cwd`, or outside `root` (the agent home, where the setup script runs) the folder of the only
+/// project copy marked right under it. None outside it with no copy marked or several, where nothing can be waited
+/// for (#3918).
+fn target(cwd: &Path, root: &Path) -> Option<PathBuf> {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Some(cwd.into());
+    };
+    if cwd.starts_with(&root) || status_file(cwd).is_some() {
+        return Some(cwd.into());
+    }
+    let mut marked = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let folder = name
+                .strip_suffix(".cloudroom-files")
+                .filter(|f| !f.is_empty())?;
+            entry.path().is_file().then(|| root.join(folder))
+        });
+    let one = marked.next()?;
+    marked.next().is_none().then_some(one)
+}
+
 /// Empty apart from Cloudroom's own `.cloudroom` folder (attachments, notes).
 fn looks_empty(folder: &Path) -> bool {
     std::fs::read_dir(folder).is_ok_and(|entries| {
@@ -494,6 +541,51 @@ mod tests {
         ] {
             assert_eq!(shown_origin(origin), shown, "{origin}");
         }
+    }
+
+    fn scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cloudroom-{name}-{}", std::process::id()));
+        let (root, home) = (dir.join("code"), dir.join("home"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        (dir, root.canonicalize().unwrap(), home)
+    }
+
+    #[test]
+    fn a_copy_marked_later_never_ends_the_wait_outside_the_root() {
+        let (dir, root, home) = scratch("pinned");
+        std::fs::write(root.join("app.cloudroom-files-alive"), "").unwrap();
+        std::fs::write(root.join("app.cloudroom-files"), "copying").unwrap();
+        let picked = target(&home, &root).unwrap();
+        assert_eq!(picked, root.join("app"));
+        std::fs::write(root.join("api.cloudroom-files"), "copying").unwrap();
+        assert!(check(&picked, LIMIT).is_none());
+        go_ahead(&picked);
+        assert!(root.join("app.cloudroom-files-gave-up").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_followed_from_outside_never_fails() {
+        let (dir, root, home) = scratch("failed");
+        std::fs::write(root.join("app.cloudroom-files"), "failed: no network").unwrap();
+        let picked = target(&home, &root).unwrap();
+        assert_eq!(wait(&picked).await.unwrap(), 1);
+        assert_eq!(wait_from(&home, &picked).await.unwrap(), 0);
+        assert_eq!(wait_from(&picked, &picked).await.unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_folder_outside_the_root_is_no_project() {
+        let (dir, root, home) = scratch("outside");
+        assert_eq!(target(&home, &root), None);
+        for name in ["app", "api"] {
+            std::fs::write(root.join(format!("{name}.cloudroom-files")), "copying").unwrap();
+        }
+        assert_eq!(target(&home, &root), None);
+        assert_eq!(target(&root.join("app"), &root), Some(root.join("app")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

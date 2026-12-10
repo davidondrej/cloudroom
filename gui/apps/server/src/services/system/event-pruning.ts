@@ -18,6 +18,7 @@ import { runEventLoopWorkSync } from "./event-loop-work.js";
 type ThreadEventPruningMode = "active" | "archived" | "idle";
 
 interface PruneThreadEventHistoryArgs {
+  deferResolvedItemDeltas?: boolean;
   mode: ThreadEventPruningMode;
   threadId: string;
 }
@@ -180,16 +181,22 @@ export function pruneThreadEventHistory(
         types: GENERIC_AGE_PRUNABLE_THREAD_EVENT_TYPES,
       }),
     );
-  const removedResolvedItemDeltas = runThreadEventPruningStep(
-    "prune_resolved_item_deltas",
-    () =>
-      pruneResolvedItemDeltas(deps.db, {
-        threadId: args.threadId,
-      }),
-  );
-  // A batch that deleted pieces may have left more: the sweep below deletes the rest.
-  if (removedResolvedItemDeltas > 0) {
+  let removedResolvedItemDeltas = 0;
+  if (args.deferResolvedItemDeltas) {
+    // Queue cold-disk delta deletes onto the budgeted background sweep instead of stalling turns/archives inline.
     leftoverStreamPieceQueue(deps.db).threadIds.add(args.threadId);
+  } else {
+    removedResolvedItemDeltas = runThreadEventPruningStep(
+      "prune_resolved_item_deltas",
+      () =>
+        pruneResolvedItemDeltas(deps.db, {
+          threadId: args.threadId,
+        }),
+    );
+    // A batch that deleted pieces may have left more: the sweep below deletes the rest.
+    if (removedResolvedItemDeltas > 0) {
+      leftoverStreamPieceQueue(deps.db).threadIds.add(args.threadId);
+    }
   }
   const removedBackgroundTaskProgressEvents = runThreadEventPruningStep(
     "prune_background_task_progress",
@@ -218,7 +225,10 @@ export function pruneThreadEventHistoryBestEffort(
 ): ThreadEventPruningResult | null {
   const startedAt = performance.now();
   try {
-    const result = pruneThreadEventHistory(deps, args);
+    const result = pruneThreadEventHistory(deps, {
+      deferResolvedItemDeltas: true,
+      ...args,
+    });
     const durationMs = performance.now() - startedAt;
     if (durationMs >= SLOW_THREAD_EVENT_PRUNE_LOG_THRESHOLD_MS) {
       deps.logger.debug(
@@ -335,6 +345,10 @@ export async function runLeftoverStreamPiecePruneSweep(
     }
     if (removed < LEFTOVER_STREAM_PIECE_SWEEP_BATCH_SIZE) {
       queue.threadIds.delete(threadId);
+    } else {
+      // Rotate to the back so one large thread cannot starve smaller threads behind it.
+      queue.threadIds.delete(threadId);
+      queue.threadIds.add(threadId);
     }
     if (
       performance.now() - startedAt >=

@@ -51,7 +51,11 @@ import {
   type RoomDesktopVitals,
   type RoomDesktopWindowState,
 } from "@cloudroom/desktop-contract";
-import { installSocketTypeOfServiceGuard } from "@cloudroom/process-utils/socket-type-of-service";
+import { stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
+import {
+  installSocketTypeOfServiceGuard,
+  raiseAutoSelectFamilyAttemptTimeout,
+} from "@cloudroom/process-utils/socket-type-of-service";
 import {
   pluginSignalSchema,
   serverMessageLenientSchema,
@@ -310,6 +314,7 @@ import {
 } from "./types.js";
 
 installSocketTypeOfServiceGuard();
+raiseAutoSelectFamilyAttemptTimeout();
 
 const OWNED_RUNTIME_STOP_TIMEOUT_MS = 6_000;
 const OWNED_RUNTIME_KILL_TIMEOUT_MS = 1_000;
@@ -2186,6 +2191,8 @@ async function stopOwnedRuntime(): Promise<void> {
     if (runtime.userDataPath !== null) {
       await clearOwnedRuntimePidFile({ userDataPath: runtime.userDataPath });
     }
+    // On Windows SIGTERM is TerminateProcess, so the server never stops the llama-server it started.
+    await stopManagedLlamaServer().catch(() => undefined);
   }
 }
 

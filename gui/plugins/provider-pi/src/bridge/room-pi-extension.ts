@@ -112,6 +112,87 @@ export function fitLocalMaxTokens(payload: unknown, model: unknown): void {
   }
 }
 
+/** Small-context local models (e.g. 32k llama.cpp/Ollama) can overflow on turn 1 when a user has
+ *  many skills or symlink-duplicated AGENTS.md files. Deduplicates identical context files and
+ *  trims the skill list to keep the system prompt under ~45% of the model's context window. */
+export function fitLocalSystemPrompt(systemPromptOptions: unknown, model: unknown): void {
+  if (!systemPromptOptions || typeof systemPromptOptions !== "object") return;
+  const opts = systemPromptOptions as {
+    cwd?: unknown;
+    appendSystemPrompt?: unknown;
+    contextFiles?: unknown;
+    skills?: unknown;
+  };
+  const contextWindow = (model as { contextWindow?: unknown } | null)?.contextWindow;
+  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return;
+  }
+  if (Array.isArray(opts.contextFiles) && opts.contextFiles.length > 1) {
+    const seen = new Set<string>();
+    opts.contextFiles = opts.contextFiles.filter((file) => {
+      const content =
+        typeof (file as { content?: unknown } | null)?.content === "string"
+          ? (file as { content: string }).content.trim()
+          : "";
+      if (!content) return true;
+      if (seen.has(content)) return false;
+      seen.add(content);
+      return true;
+    });
+  }
+  if (!Array.isArray(opts.skills) || opts.skills.length === 0) return;
+
+  const skillChars = (skill: unknown): number => {
+    const s = skill as { name?: unknown; description?: unknown; filePath?: unknown } | null;
+    const nameLen = typeof s?.name === "string" ? s.name.length : 0;
+    const descLen = typeof s?.description === "string" ? s.description.length : 0;
+    const pathLen = typeof s?.filePath === "string" ? s.filePath.length : 0;
+    return nameLen + descLen + pathLen + 100;
+  };
+  const maxSystemChars = Math.floor(contextWindow * 1.8);
+  let nonSkillChars = 3_000 + (typeof opts.appendSystemPrompt === "string" ? opts.appendSystemPrompt.length : 0);
+  if (Array.isArray(opts.contextFiles)) {
+    for (const file of opts.contextFiles) {
+      const f = file as { path?: unknown; content?: unknown } | null;
+      nonSkillChars +=
+        (typeof f?.path === "string" ? f.path.length : 0) +
+        (typeof f?.content === "string" ? f.content.length : 0) +
+        60;
+    }
+  }
+  const skillBudgetChars = Math.max(0, maxSystemChars - nonSkillChars);
+  let totalSkillChars = 0;
+  for (const skill of opts.skills) totalSkillChars += skillChars(skill);
+  if (totalSkillChars <= skillBudgetChars) return;
+
+  const cwdPrefix =
+    typeof opts.cwd === "string" && opts.cwd.length > 0
+      ? opts.cwd.replace(/[\\/]+$/u, "").replace(/\\/gu, "/") + "/"
+      : "";
+  const priority = (skill: unknown): number => {
+    const raw = (skill as { filePath?: unknown } | null)?.filePath;
+    if (typeof raw !== "string") return 2;
+    const norm = raw.replace(/\\/gu, "/");
+    if (norm.includes("/global-skills/") || norm.includes("/shared-skills/")) return 0;
+    if (cwdPrefix && norm.startsWith(cwdPrefix)) return 1;
+    return 2;
+  };
+  const ordered = [
+    ...opts.skills.filter((s) => priority(s) === 0),
+    ...opts.skills.filter((s) => priority(s) === 1),
+    ...opts.skills.filter((s) => priority(s) === 2),
+  ];
+  const kept: unknown[] = [];
+  let used = 0;
+  for (const skill of ordered) {
+    const size = skillChars(skill);
+    if (used + size > skillBudgetChars) continue;
+    kept.push(skill);
+    used += size;
+  }
+  opts.skills = kept;
+}
+
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
 const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
@@ -119,6 +200,7 @@ const registerLocalProviders = (${registerLocalProviders.toString()});
 const isLocalPiModel = (${isLocalPiModel.toString()});
 const stripLocalReasoningEffort = (${stripLocalReasoningEffort.toString()});
 const fitLocalMaxTokens = (${fitLocalMaxTokens.toString()});
+const fitLocalSystemPrompt = (${fitLocalSystemPrompt.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
@@ -295,6 +377,11 @@ export default function bbExtension(pi) {
     if (event.toolName !== "bash") return;
     const reason = inspectCloudroomCommand(event.input.command);
     if (reason) return { block: true, reason };
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    if (isLocalPiModel(ctx?.model)) {
+      fitLocalSystemPrompt(event?.systemPromptOptions, ctx.model);
+    }
   });
   pi.on("before_provider_request", (event, ctx) => {
     if (ctx?.model?.provider === "uncensored") fitUncensoredRequest(event.payload);

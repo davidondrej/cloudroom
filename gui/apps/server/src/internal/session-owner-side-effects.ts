@@ -105,7 +105,11 @@ interface HandleHostSessionOpenedArgs {
 
 interface HandleDaemonSocketClosedArgs {
   sessionId: string;
+  code?: number;
 }
+
+/** The WebSocket close code of a daemon session this server saw close, kept until the host's next session reads it. */
+const socketCloseCodes = new Map<string, number>();
 
 interface HandleHostRemovedArgs {
   hostId: string;
@@ -141,6 +145,8 @@ export async function handleHostSessionOpened(
     args.previousSession.id !== args.openedSession.id
   ) {
     deps.hub.cancelPendingDaemonDisconnect(args.previousSession.id);
+    const closeCode = socketCloseCodes.get(args.previousSession.id);
+    socketCloseCodes.delete(args.previousSession.id);
 
     if (args.previousSession.status === "active") {
       if (sameDaemonInstance) {
@@ -167,6 +173,8 @@ export async function handleHostSessionOpened(
           dataDir: deps.config.dataDir,
           hostId: args.hostId,
           since: args.previousSession.createdAt,
+          lastSeenAt: args.previousSession.updatedAt,
+          closeCode,
         },
         () =>
           interruptActiveThreadsForHost(deps, {
@@ -228,6 +236,7 @@ export function handleDaemonSocketClosed(
     sessionId: args.sessionId,
   });
 
+  if (args.code !== undefined) socketCloseCodes.set(args.sessionId, args.code);
   closeSession(deps.db, deps.hub, args.sessionId, "daemon-disconnect");
 
   notifyHostThreadRuntimeStatusChanged(deps, session.hostId);

@@ -742,6 +742,119 @@ async function resolveSkillsDirectoryClaudePlugins(
   return plugins;
 }
 
+const claudeUuidSchema = z
+  .string()
+  .regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+
+const claudeAccountConfigSchema = z.object({
+  oauthAccount: z
+    .object({
+      organizationUuid: claudeUuidSchema,
+      accountUuid: claudeUuidSchema,
+    })
+    .nullish()
+    .catch(null),
+});
+
+const claudeSyncedManifestSchema = z.object({
+  plugins: z.array(
+    z
+      .object({
+        name: z.string(),
+        generation: z.number().int().min(2).optional().catch(undefined),
+      })
+      .nullable()
+      .catch(null),
+  ),
+});
+
+/**
+ * Plugins synced from the signed-in claude.ai account. Claude Code keeps one
+ * folder per account, `<claudeDir>/plugins/synced/<org>_<account>/` (from
+ * `oauthAccount` in its global config), and loads the plugins its
+ * `manifest.json` lists, each in `<name>` (`<name>~g<N>` from generation 2).
+ * It switches one by `<plugin.json name, else folder>@synced`, skips one
+ * whose name an earlier plugin took, and hides them all when user or local
+ * settings set `syncClaudeAiPlugins: false`.
+ */
+async function resolveSyncedClaudePlugins(
+  dirs: ResolvedClaudeDirs,
+  env: ExperimentalClaudePluginRootsArgs["env"],
+  enabledPlugins: EnabledPlugins,
+  earlier: readonly ExperimentalVendorPlugin[],
+): Promise<ExperimentalVendorPlugin[]> {
+  const syncedRootPath = path.join(dirs.claudeDir, "plugins", "synced");
+  // Most hosts have none: skip reading the global config, which can be large.
+  if ((await readDirectoryEntries(syncedRootPath)).length === 0) {
+    return [];
+  }
+  const settingsFiles = [path.join(dirs.claudeDir, "settings.json")];
+  if (dirs.cwd !== null) {
+    settingsFiles.push(
+      path.join(dirs.cwd, CLAUDE_DIR_NAME, "settings.local.json"),
+    );
+  }
+  for (const file of settingsFiles) {
+    if (
+      (await readJsonFile(file, claudeSettingsSchema))?.syncClaudeAiPlugins ===
+      false
+    ) {
+      return [];
+    }
+  }
+  // Claude reads a legacy `.config.json` instead of `.claude.json` when one exists.
+  const config =
+    (await readJsonFile(
+      path.join(dirs.claudeDir, ".config.json"),
+      claudeAccountConfigSchema,
+    )) ??
+    (await readJsonFile(
+      path.join(
+        env.CLAUDE_CONFIG_DIR?.trim() ? dirs.claudeDir : dirs.homeDir,
+        ".claude.json",
+      ),
+      claudeAccountConfigSchema,
+    ));
+  const account = config?.oauthAccount;
+  if (!account) {
+    return [];
+  }
+  const bucketPath = path.join(
+    syncedRootPath,
+    `${account.organizationUuid}_${account.accountUuid}`.toLowerCase(),
+  );
+  const manifest = await readJsonFile(
+    path.join(bucketPath, "manifest.json"),
+    claudeSyncedManifestSchema,
+  );
+  const names = new Set(earlier.map((plugin) => plugin.name.toLowerCase()));
+  const plugins: ExperimentalVendorPlugin[] = [];
+  for (const row of manifest?.plugins ?? []) {
+    // Claude's folder name: path characters become `_`; trailing dots and spaces go.
+    const folder = row?.name
+      .replace(/[<>:"|?*\\/]/g, "_")
+      .replace(/[. ]+$/, "");
+    if (!row || !folder) {
+      continue;
+    }
+    const rootPath = path.join(
+      bucketPath,
+      row.generation ? `${folder}~g${row.generation}` : folder,
+    );
+    const pluginManifest = (await readClaudePluginManifest(rootPath)) ?? {};
+    const name = pluginManifest.name ?? folder;
+    if (names.has(name.toLowerCase())) {
+      continue;
+    }
+    names.add(name.toLowerCase());
+    if (!isPluginEnabled(enabledPlugins, `${name}@synced`, pluginManifest)) {
+      continue;
+    }
+    plugins.push(vendorPlugin(rootPath, name, "user", pluginManifest));
+  }
+  return plugins;
+}
+
 /**
  * The roots of every enabled Claude plugin on this host, for one workspace.
  * Claude Code records installs in `<claudeDir>/plugins/installed_plugins.json`
@@ -751,7 +864,8 @@ async function resolveSkillsDirectoryClaudePlugins(
  * is a user root; a `project` or `local` install counts only when the
  * workspace contains it, and is then a project root. An install whose
  * directory is gone is read from the plugin's cache directory. Plugins
- * dropped into the project and user `skills` directories follow. Each
+ * dropped into the project and user `skills` directories follow, then the
+ * signed-in claude.ai account's synced plugins (`plugins/synced/`). Each
  * plugin's roots come from `experimental_resolveVendorPluginRoots`
  * (`claude` layout), prefixed `<plugin>:`.
  */
@@ -781,6 +895,14 @@ export async function experimental_resolveClaudePluginRoots(
       path.join(dirs.claudeDir, "skills"),
       "user",
       enabledPlugins,
+    )),
+  );
+  plugins.push(
+    ...(await resolveSyncedClaudePlugins(
+      dirs,
+      args.env,
+      enabledPlugins,
+      plugins,
     )),
   );
   const roots = await experimental_resolveVendorPluginRoots({

@@ -544,20 +544,27 @@ fn runs(words: &[&str]) -> Result<Value, &'static str> {
 }
 
 /// `--in 30m` as `30 minutes`.
+/// `30m`, or a compound like `9h45m` (#3990), as the website's delay in the largest unit that fits it exactly.
 fn delay(value: &str) -> Option<String> {
-    let split = value.find(|c: char| !c.is_ascii_digit())?;
-    let (count, unit) = value.split_at(split);
-    let unit = match unit {
-        "s" => "seconds",
-        "m" => "minutes",
-        "h" => "hours",
-        "d" => "days",
-        _ => return None,
-    };
-    (count.parse::<u32>().ok()? > 0).then(|| format!("{count} {unit}"))
+    const UNITS: [(char, &str, u64); 4] = [
+        ('d', "days", 86_400),
+        ('h', "hours", 3_600),
+        ('m', "minutes", 60),
+        ('s', "seconds", 1),
+    ];
+    let (mut total, mut rest) = (0u64, value);
+    while !rest.is_empty() {
+        let split = rest.find(|c: char| !c.is_ascii_digit())?;
+        let (count, tail) = rest.split_at(split);
+        let &(_, _, seconds) = UNITS.iter().find(|u| tail.starts_with(u.0))?;
+        total = total.checked_add(u64::from(count.parse::<u32>().ok()?) * seconds)?;
+        rest = &tail[1..];
+    }
+    let &(_, unit, seconds) = UNITS.iter().find(|u| total % u.2 == 0)?;
+    (total > 0).then(|| format!("{} {unit}", total / seconds))
 }
 
-const WAKE_USAGE: &str = "room-cli wake WHEN \"PROMPT\"   Wake this thread once with a prompt: a timer or a reminder. WHEN is a delay like 5m, 2h, 1d, or an ISO time. Cloudroom checks once a minute, so it fires within about a minute of then. A wake is a one-time loop: `room-cli loop list` shows it, with the thread_id it wakes, and `room-cli loop delete ID` cancels it.";
+const WAKE_USAGE: &str = "room-cli wake WHEN \"PROMPT\"   Wake this thread once with a prompt: a timer or a reminder. WHEN is a delay like 5m, 2h, 1d, 9h45m, or an ISO time. Cloudroom checks once a minute, so it fires within about a minute of then. A wake is a one-time loop: `room-cli loop list` shows it, with the thread_id it wakes, and `room-cli loop delete ID` cancels it.";
 const WAIT_USAGE: &str = "room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Watch GitHub CI from Cloudroom while this sandbox sleeps. Auto-detects repo and HEAD commit from Git when omitted, then wakes this thread once CI passes, fails, times out, moves, or never starts.";
 
 fn git_stdout(args: &[&str]) -> Option<String> {
@@ -924,7 +931,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             }
             if let Some(value) = flag(&words, "--in") {
                 let Some(interval) = delay(value) else {
-                    eprintln!("Use --in with a number and s, m, h or d, like 30m.");
+                    eprintln!("Use --in with a number and s, m, h or d, like 30m or 1h30m.");
                     return Ok(2);
                 };
                 body["delay"] = json!(interval);
@@ -1123,6 +1130,20 @@ mod tests {
         assert!(runs(&["runs", id, "--limit", "0"]).is_err());
         assert!(runs(&["runs", id, "--limit"]).is_err());
         assert!(runs(&["runs", "--limit", "5"]).is_err());
+    }
+
+    #[test]
+    fn wake_takes_a_compound_delay() {
+        // #3990: `wake 9h45m` went out as `--at 9h45m`, which the website called "not a future time".
+        use super::{delay, wake};
+        let args = |when: &str| vec![when.to_owned(), "hi".to_owned()];
+        assert_eq!(wake(&args("9h45m")).unwrap()[3], "--in");
+        assert_eq!(delay("9h45m").as_deref(), Some("585 minutes"));
+        assert_eq!(delay("2d12h").as_deref(), Some("60 hours"));
+        assert_eq!(delay("30m").as_deref(), Some("30 minutes"));
+        for bad in ["", "0m", "0h0m", "h", "9h45", "9hm", "9h-5m", "5x"] {
+            assert_eq!(delay(bad), None, "{bad}");
+        }
     }
 
     #[test]

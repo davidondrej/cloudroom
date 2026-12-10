@@ -10,10 +10,11 @@
     "build": "node scripts/generate-pwa-icons.mjs && vite build --logLevel warn && node ../../scripts/precompress-app-dist.mjs dist",
     "preview": "vite preview",
     "check:bundle": "node scripts/check-bundle-budget.mjs",
+    "check:react-compiler": "node scripts/check-react-compiler.mjs",
     "clean": "node ../../scripts/rm.mjs dist bundle-stats.json",
     "storybook": "vite --config .ladle/vite.config.ts",
     "storybook:build": "vite build --config .ladle/vite.config.ts",
-    "lint": "oxlint src vite.config.ts vite.dev.config.ts vite-app-files.ts vite-bundle-stats.ts vite-font-preload.ts vite-shared-ui-seam.ts vite-react-compiler.ts vite-tailwind.ts",
+    "lint": "oxlint src vite.config.ts vite.dev.config.ts vite-app-files.ts vite-bundle-stats.ts vite-font-preload.ts vite-shared-ui-seam.ts vite-react-compiler.ts vite-tailwind.ts && node scripts/check-react-compiler.mjs",
     "typecheck": "bun check && bun check -p tsconfig.node.json",
     "test": "node scripts/generate-pwa-icons.mjs --check && vitest run --config vitest.config.ts"
   },

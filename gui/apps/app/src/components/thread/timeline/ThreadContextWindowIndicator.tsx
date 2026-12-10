@@ -448,7 +448,7 @@ export function ThreadContextWindowIndicator({
     triggerHoverProps,
     contentHoverProps,
     handleOpenChange,
-  } = useHoverPopover({ closeDelayMs: 200 });
+  } = useHoverPopover({ openDelayMs: 150, closeDelayMs: 200 });
   const [pinned, setPinned] = useState(false);
   const open = defaultOpen || hoverOpen || pinned;
 

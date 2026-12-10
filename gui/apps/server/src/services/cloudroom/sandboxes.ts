@@ -1438,14 +1438,17 @@ export class SandboxDirectory {
   private awakeEvery = 60_000;
   private awakeIssue: CloudroomError | null = null;
   private awakeCheck: Promise<void> | null = null;
+  private awakeForced = false;
   /** The account's awake sandboxes: one website call per app, at most every `recheck_ms`, however many threads it has.
    *  A failed check is retried within 10 s and keeps `awakeIssue`, so threads it can't place aren't taken for asleep. */
   private async awakeList(fresh = false): Promise<Map<string, { origin: string; token: string }>> {
     if (!fresh && Date.now() < this.awakeNext) return this.awake;
+    if (fresh && this.awakeCheck) this.awakeForced = true;
     if (!this.awakeCheck) {
       const checkedSeq = this.forgetSeq;
       const checked = [...this.forgotten.keys()];
       const startedAt = Date.now();
+      this.awakeForced = fresh;
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
         const prev = this.awake;
@@ -1457,7 +1460,8 @@ export class SandboxDirectory {
         for (const [thread, view] of this.views) {
           if (view.state === "awake" && !this.awake.has(thread) && !this.wakes.has(thread) && !this.preloads.has(thread) && (view.at ?? 0) < startedAt) this.views.delete(thread);
         }
-        this.recheckedAt = new Map(listed.sandboxes.map(({ thread }) => [thread, now]));
+        if (this.awakeForced) this.recheckedAt = new Map(listed.sandboxes.map(({ thread }) => [thread, now]));
+        else for (const thread of this.recheckedAt.keys()) if (!this.awake.has(thread)) this.recheckedAt.delete(thread);
         for (const [thread, seq] of this.forgotten) if (seq <= checkedSeq) this.forgotten.delete(thread);
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
         if (this.awake.size < before) for (const [thread, waiting] of this.backoff) if (waiting.refusal?.code === CONCURRENT_LIMIT) this.backoff.delete(thread);
@@ -1475,7 +1479,7 @@ export class SandboxDirectory {
         for (const thread of this.forgotten.keys()) this.recheckedAt.set(thread, now);
         this.awakeIssue = error instanceof CloudroomError ? error : new CloudroomError("The website's list of awake cloud sandboxes was unreadable.");
         this.awakeNext = now + Math.min(this.awakeEvery, 10_000);
-      }).finally(() => { if (this.awakeCheck === check) this.awakeCheck = null; });
+      }).finally(() => { if (this.awakeCheck === check) { this.awakeCheck = null; this.awakeForced = false; } });
       this.awakeCheck = check;
     }
     await this.awakeCheck;
@@ -1849,6 +1853,7 @@ export class SandboxDirectory {
     this.awakeNext = 0;
     this.awakeIssue = null;
     this.awakeCheck = null;
+    this.awakeForced = false;
     this.backoff.clear();
     this.restoreProgress.clear();
     this.stopTimers();
@@ -1883,6 +1888,12 @@ export class SandboxDirectory {
     this.views.delete(thread);
     this.awake.delete(thread);
     this.forgotten.set(thread, ++this.forgetSeq);
+  }
+  /** Clears retry cooldowns on user Retry without bypassing website refusals (limits, queue, restore). */
+  retryNow(thread: string): void {
+    this.recheckedAt.delete(thread);
+    if (this.awakeIssue) this.awakeNext = 0;
+    if (this.backoff.get(thread)?.refusal === null) this.backoff.delete(thread);
   }
   private drop(thread: string): void {
     this.views.delete(thread);

@@ -10,6 +10,7 @@ import {
   createRoomAppProcessLaunch,
   createRoomAppProcessEnv,
   resolveRoomAppProcessRuntime,
+  runInOwnOomScopeOnLinux,
   startRoomAppProcess,
   type RoomAppProcess,
 } from "../src/app-process.js";
@@ -376,6 +377,63 @@ process.stdout.write(\`grandchild=\${grandchild.pid}\\n\`);
       });
       await new Promise((resolveExit) => child.once("exit", resolveExit));
       expect(output).toBe(`${String(leaked)} undefined`);
+    },
+  );
+
+  it.runIf(process.platform === "linux").each([
+    { calls: 2, probe: 0, unit: "app-gnome-cloudroom-7.scope" },
+    { calls: 1, probe: 1, unit: "app-cloudroom@autostart.service" },
+    { calls: 0, probe: 0, unit: "session-3.scope" },
+  ])(
+    "runs room-runtime in its own OOM scope from $unit, probe exit $probe",
+    async ({ calls: expectedCalls, probe, unit }) => {
+      const { root } = await createTempScript({ contents: "" });
+      // Stands in for systemd-run --scope: logs its args, then execs the command
+      // with the env it got (sh adds PWD; the real one doesn't).
+      await writeFile(
+        join(root, "systemd-run"),
+        `#!/bin/sh\nunset PWD; echo "$*" >> "${root}/calls"\n[ ${String(probe)} = 0 ] || exit 1\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n`,
+        { mode: 0o755 },
+      );
+      const direct = {
+        args: [
+          "-e",
+          "process.stdout.write(`${process.pid} ${process.env.PWD} ${process.argv[1]}`)",
+          "${HOME} $$",
+        ],
+        env: { PATH: `${root}:${process.env.PATH ?? ""}` },
+        executablePath: process.execPath,
+      };
+      const launch = runInOwnOomScopeOnLinux({
+        cgroup: `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`,
+        launch: direct,
+        platform: "linux",
+      });
+      const result = await new Promise<{ output: string; pid: number }>(
+        (resolveRun) => {
+          const child = spawn(launch.executablePath, launch.args, {
+            env: launch.env,
+          });
+          let output = "";
+          child.stdout.on(
+            "data",
+            (chunk: Buffer) => (output += chunk.toString("utf8")),
+          );
+          child.once("close", () =>
+            resolveRun({ output, pid: child.pid ?? 0 }),
+          );
+        },
+      );
+      const calls = await readFile(join(root, "calls"), "utf8").catch(() => "");
+
+      expect(launch === direct).toBe(expectedCalls === 0);
+      expect(result.output).toBe(`${String(result.pid)} undefined \${HOME} $$`);
+      expect(calls.split("\n").filter(Boolean)).toHaveLength(expectedCalls);
+      if (expectedCalls === 2) {
+        expect(calls).toContain(
+          `-p OOMPolicy=continue -p PartOf=${unit} -- ${process.execPath} -e`,
+        );
+      }
     },
   );
 

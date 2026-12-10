@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1036,6 +1037,27 @@ describe("local-models", () => {
             process.kill(Number(pid), "SIGKILL");
           } catch {}
         }
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "never stops a program that took over a stale llama-server pid",
+    async () => {
+      const root = makeTmpDir();
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", root);
+      const other = spawn("sleep", ["30"], { stdio: "ignore" });
+      const pidFile = join(root, "llama-server.pid");
+      writeFileSync(pidFile, `${other.pid}\n`);
+      // Written before a crash or reboot, long before this program started.
+      const writtenAt = new Date(Date.now() - 60_000);
+      utimesSync(pidFile, writtenAt, writtenAt);
+      try {
+        await stopManagedLlamaServer();
+        expect(other.exitCode === null && other.signalCode === null).toBe(true);
+        expect(existsSync(pidFile)).toBe(false);
+      } finally {
+        other.kill("SIGKILL");
       }
     },
   );

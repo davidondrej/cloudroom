@@ -67,7 +67,8 @@ export const creditsWaveQuery = (accountId: string) => queryOptions({
   initialData: () => (accountId ? waveCache.read(waveCache.key(accountId)) ?? undefined : undefined),
   // Saved data counts as stale, so every first visit refetches.
   initialDataUpdatedAt: 0,
-  staleTime: 60_000,
+  staleTime: 300_000,
+  refetchOnWindowFocus: false,
 });
 
 type Range = "24h" | "7d" | "30d";

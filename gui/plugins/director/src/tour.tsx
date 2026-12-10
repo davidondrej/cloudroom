@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@cloudroom/shared-ui/button";
-import { Glyph, Tile, message, taught, type View } from "./parts.js";
+import { Glyph, Tile, message, taught, useTrack, type View } from "./parts.js";
 
 const WIDTH = 352;
 const every = (minutes: number) => (minutes === 60 ? "Every hour" : minutes % 60 === 0 ? `Every ${minutes / 60} hours` : `Every ${minutes} minutes`);
@@ -26,6 +26,8 @@ function shown(row: HTMLElement): boolean {
 
 export function DirectorTour({ view, row, onTurnOn, onEnd }: { view: View; row: HTMLElement; onTurnOn(): Promise<void>; onEnd(): void }) {
   const [step, setStep] = useState(0);
+  const track = useTrack();
+  useEffect(() => track((["tour_1", "tour_2", "tour_3"] as const)[step]!), [step, track]);
   const [box, setBox] = useState<DOMRect | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

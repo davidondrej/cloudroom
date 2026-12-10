@@ -28,7 +28,7 @@ export function lessonsCount(lessons: readonly Lesson[] | undefined): string {
   return active === total ? String(total) : `${active}/${total}`;
 }
 
-type Filter = "all" | "active" | "off" | "general" | "project" | "thread";
+type Filter = "all" | "active" | "off" | "auto" | "general" | "project" | "thread";
 
 export interface DirectorLearningsViewProps {
   view: View;
@@ -197,6 +197,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
       all: lessons.length,
       active: lessons.filter((l) => !l.disabled).length,
       off: lessons.filter((l) => l.disabled).length,
+      auto: lessons.filter((l) => l.auto).length,
       general: lessons.filter((l) => l.scope === "general").length,
       project: lessons.filter((l) => l.scope === "project").length,
       thread: lessons.filter((l) => l.scope === "thread").length,
@@ -208,6 +209,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
     return lessons.filter((l) => {
       if (filter === "active" && l.disabled) return false;
       if (filter === "off" && !l.disabled) return false;
+      if (filter === "auto" && !l.auto) return false;
       if ((filter === "general" || filter === "project" || filter === "thread") && l.scope !== filter) return false;
       return !q || l.meaning.toLowerCase().includes(q) || l.words.toLowerCase().includes(q) || (l.target?.toLowerCase().includes(q) ?? false);
     });
@@ -223,6 +225,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
     ["all", "All", counts.all],
     ["active", "Active", counts.active],
     ["off", "Off", counts.off],
+    ...(counts.auto > 0 || filter === "auto" ? ([["auto", "Auto", counts.auto]] as Array<[Filter, string, number]>) : []),
     ["general", "Always", counts.general],
     ["project", "Projects", counts.project],
     ...(counts.thread > 0 || filter === "thread" ? ([["thread", "Threads", counts.thread]] as Array<[Filter, string, number]>) : []),
@@ -369,6 +372,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
                         </p>
                         <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
                           {lesson.disabled ? <span className="rounded-full bg-state-active px-2 py-0.5 text-[11px] text-muted-foreground">Off</span> : null}
+                          {lesson.auto ? <span className="rounded-full bg-state-active px-2 py-0.5 text-[11px] text-muted-foreground" title="The Director saved this from your messages">Auto</span> : null}
                           {lesson.scope === "general" ? (
                             <span className="px-1 text-[11.5px] text-subtle-foreground">always</span>
                           ) : lesson.scope === "project" ? (

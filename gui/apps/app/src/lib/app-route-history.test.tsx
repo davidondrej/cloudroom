@@ -10,7 +10,12 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryRouter, useLocation, useNavigate } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createStore, Provider as JotaiProvider } from "jotai";
 import { PluginContext } from "@/components/plugin/plugin-context";
+import { threadQueryKey } from "@/hooks/queries/query-keys";
+import { countPanes, findPaneByThread } from "@/lib/split-layout";
+import { splitLayoutAtom } from "@/lib/split-layout/atoms";
 import { SidebarHistoryNavigationControls } from "@/components/sidebar/SidebarHistoryNavigationControls";
 import { useRoomNavigate } from "./plugin-sdk-hooks";
 import {
@@ -303,6 +308,69 @@ describe("useRouteStateHistoryNavigation", () => {
     await clickAndExpectPath("Remount plugin", editPath);
     await clickAndExpectPath("Redirect edit to compose", "/");
     await clickAndExpectPath("Native back", getAutomationsRoutePath());
+  });
+
+  it("opens toThread({ split: true }) in a split pane and honors replace", async () => {
+    const store = createStore();
+    store.set(splitLayoutAtom, {
+      root: {
+        type: "pane",
+        paneId: "pane-1",
+        content: { kind: "thread", projectId: "p1", threadId: "t1" },
+      },
+      focusedPaneId: "pane-1",
+    });
+    const queryClient = new QueryClient();
+    for (const id of ["t2", "t3"]) {
+      queryClient.setQueryData(threadQueryKey(id), { id, projectId: "p1" });
+    }
+    function SplitHarness() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      const pluginNavigate = useRoomNavigate();
+      return (
+        <div>
+          <div data-testid="path">{location.pathname}</div>
+          <button
+            type="button"
+            onClick={() => pluginNavigate.toThread("t2", { split: true })}
+          >
+            Split t2
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              pluginNavigate.toThread("t3", { split: true, replace: true })
+            }
+          >
+            Split t3 in place
+          </button>
+          <button type="button" onClick={() => navigate(-1)}>
+            Native back
+          </button>
+        </div>
+      );
+    }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <JotaiProvider store={store}>
+          <MemoryRouter initialEntries={["/projects/p1/threads/t1"]}>
+            <PluginContext.Provider value="demo">
+              <SplitHarness />
+            </PluginContext.Provider>
+          </MemoryRouter>
+        </JotaiProvider>
+      </QueryClientProvider>,
+    );
+
+    await clickAndExpectPath("Split t2", "/projects/p1/threads/t2");
+    await clickAndExpectPath("Split t3 in place", "/projects/p1/threads/t3");
+    const layout = store.get(splitLayoutAtom);
+    expect(countPanes(layout!.root)).toBe(3);
+    expect(layout!.focusedPaneId).toBe(
+      findPaneByThread(layout!.root, "t3")?.paneId,
+    );
+    await clickAndExpectPath("Native back", "/projects/p1/threads/t1");
   });
 
   it("keeps Automations on its plugin panel route", async () => {

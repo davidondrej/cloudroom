@@ -6,7 +6,7 @@ import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Switch } from "@cloudroom/shared-ui/switch";
-import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, ModePill, Prompt, SLOT, Tile, USAGE_GUARDS, message, observeSlots, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
+import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, ModePill, Prompt, SLOT, Tile, USAGE_GUARDS, message, observeSlots, taught, timeLeft, usageGuardHint, useDirector, useSettings, useTrack } from "./src/parts.js";
 import { Discovery } from "./src/discovery.js";
 import { LearningsDialog, lessonsCount } from "./src/learnings-view.js";
 import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
@@ -93,6 +93,7 @@ function digestHeader(acted: number, needsYou: number): string {
 /** The sidebar row above Pinned. It opens the Director's thread. */
 function Row() {
   const { rpc, view, setView, refresh } = useDirector();
+  const track = useTrack();
   const navigate = useRoomNavigate();
   const { threadId: activeThreadId } = useRoomContext();
   const splitLayout = useSidebarSplitLayout();
@@ -180,8 +181,12 @@ function Row() {
     };
   }, [digestRect]);
 
+  const changeMode = (next: DirectorMode) => {
+    if (next === "logs") track("logs");
+    setMode(next);
+  };
   const byline = view ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
-  const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} active={visible} color={view.config.color} mode={mode} onModeChange={setMode} /> : null;
+  const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} active={visible} color={view.config.color} mode={mode} onModeChange={changeMode} /> : null;
   if (slot === null || view === null || learning === null) return <>{byline}{logsHost}</>;
   const { config } = view;
   const open = () => {
@@ -228,7 +233,12 @@ function Row() {
     setView((prev) => prev && { ...prev, tour: false });
     void rpc.call("endTour", null).then(setView, () => {});
   };
+  const skipTour = () => {
+    track("tour_skip");
+    endTour();
+  };
   const turnOn = async () => {
+    track("tour_on");
     setTurningOn(true);
     const was = view?.config.ping ?? false;
     await rpc.call("save", { ping: true });
@@ -275,7 +285,9 @@ function Row() {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = window.setTimeout(() => {
       hoverTimerRef.current = null;
-      if (rowRef.current) setDigestRect(rowRef.current.getBoundingClientRect());
+      if (!rowRef.current) return;
+      setDigestRect(rowRef.current.getBoundingClientRect());
+      track("digest");
     }, HOVER_OPEN_MS);
   };
 
@@ -357,6 +369,7 @@ function Row() {
                 onClick={() => {
                   closeDigest();
                   setSettings(true);
+                  track("modal");
                 }}
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-subtle-foreground outline-none hover:bg-state-hover hover:text-muted-foreground active:bg-state-active max-md:pointer-coarse:h-9 max-md:pointer-coarse:w-9"
               >
@@ -415,7 +428,7 @@ function Row() {
           )
         : null}
       {settings ? <DirectorModal onClose={() => setSettings(false)} /> : null}
-      {(view.tour || turningOn) && rowEl && !settings ? <DirectorTour view={view} row={rowEl} onTurnOn={turnOn} onEnd={endTour} /> : null}
+      {(view.tour || turningOn) && rowEl && !settings ? <DirectorTour view={view} row={rowEl} onTurnOn={turnOn} onEnd={skipTour} /> : null}
       {byline}
       {logsHost}
       <style>{NUDGE_CSS}</style>

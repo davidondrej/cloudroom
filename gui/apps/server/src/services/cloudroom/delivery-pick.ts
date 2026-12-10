@@ -57,8 +57,16 @@ export function needsDelivery(rt: CloudRuntime, readHistory: ReadHistory, row: O
   // A Cloud thread streams here only while it's open on a screen here, a turn this computer sent runs, or this
   // computer acts for it (home). A computer is home for every thread only it prompts (docs/scopes/cloud-threads.md App 4).
   if (!watching && !rt.isHome(row.threadId)) {
-    if (live) rt.detach(row.threadId);
+    const hadIssue = Boolean(entry?.connectionIssues?.stream);
+    if (live || hadIssue) {
+      rt.detach(row.threadId);
+      if (hadIssue) rt.notify(row.threadId);
+    }
     return false;
+  }
+  if (!live && entry?.connectionIssues?.stream) {
+    if (!watching && sandbox && rt.sandboxes.hasAwakeIssue()) return false;
+    return true;
   }
   if (!live && sandbox) {
     const awake = rt.sandboxes.isAwake(sandbox);

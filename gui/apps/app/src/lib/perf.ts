@@ -42,6 +42,7 @@ interface PendingThreadOpen {
   reported: boolean;
   startedAt: number;
   threadId: string;
+  warm: boolean;
 }
 
 interface SlowSpan {
@@ -79,6 +80,7 @@ let hasOpenedThread = false;
 let lastOpenedThreadId: string | null = null;
 let threadNavigation: { startedAt: number; threadId: string } | null = null;
 let newThreadNavigationStartedAt: number | null = null;
+let lastEditorCreate: { at: number; ms: number } | null = null;
 let healthWsMsgs = 0;
 let healthFreezeCount = 0;
 let healthFreezeMsSum = 0;
@@ -119,6 +121,12 @@ export function recordSlowWork(name: string, startedAt: number): void {
   if (ms < SLOW_SPAN_MS || ms > 60_000) return;
   if (slowSpans.length >= MAX_SLOW_SPANS) slowSpans.shift();
   slowSpans.push({ name, startedAt, endedAt, ms });
+}
+
+export function recordEditorCreate(startedAt: number): void {
+  const endedAt = performance.now();
+  lastEditorCreate = { at: endedAt, ms: endedAt - startedAt };
+  recordSlowWork("prompt_editor", startedAt);
 }
 
 // Intentional render-to-commit timing for freeze attribution.
@@ -252,7 +260,7 @@ function savedNavigationStart(threadId: string, now: number): number | null {
     : null;
 }
 
-function startThreadOpen(threadId: string): PendingThreadOpen {
+function startThreadOpen(threadId: string, warm: boolean): PendingThreadOpen {
   const now = performance.now();
   const isFirstOpen = !hasOpenedThread;
   hasOpenedThread = true;
@@ -264,6 +272,7 @@ function startThreadOpen(threadId: string): PendingThreadOpen {
       reported: false,
       startedAt: navigationStart,
       threadId,
+      warm,
     };
   }
   if (lastInputAt !== null && now - lastInputAt <= INPUT_TO_OPEN_WINDOW_MS) {
@@ -272,12 +281,13 @@ function startThreadOpen(threadId: string): PendingThreadOpen {
       reported: false,
       startedAt: lastInputAt,
       threadId,
+      warm,
     };
   }
   if (isFirstOpen && lastInputAt === null) {
-    return { metric: "app_ready", reported: false, startedAt: 0, threadId };
+    return { metric: "app_ready", reported: false, startedAt: 0, threadId, warm };
   }
-  return { metric: "thread_open", reported: false, startedAt: now, threadId };
+  return { metric: "thread_open", reported: false, startedAt: now, threadId, warm };
 }
 
 function afterNextPaint(callback: () => void): void {
@@ -432,6 +442,7 @@ export function useThreadOpenTiming(
 ): void {
   const pending = useRef<PendingThreadOpen | null>(null);
   const wasActiveRef = useRef(false);
+  const warmThreadIdRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (!active) {
       wasActiveRef.current = false;
@@ -440,7 +451,10 @@ export function useThreadOpenTiming(
     const becameActive = !wasActiveRef.current;
     wasActiveRef.current = true;
     if (becameActive || pending.current?.threadId !== threadId) {
-      pending.current = startThreadOpen(threadId);
+      pending.current = startThreadOpen(
+        threadId,
+        warmThreadIdRef.current === threadId,
+      );
     }
     return () => {
       wasActiveRef.current = false;
@@ -458,17 +472,24 @@ export function useThreadOpenTiming(
       return;
     }
     open.reported = true;
+    warmThreadIdRef.current = threadId;
     const fromThreadId =
       lastOpenedThreadId !== null && lastOpenedThreadId !== threadId
         ? lastOpenedThreadId
         : undefined;
     lastOpenedThreadId = threadId;
     afterNextPaint(() => {
+      const editorMs =
+        lastEditorCreate !== null && lastEditorCreate.at >= open.startedAt
+          ? Math.round(lastEditorCreate.ms)
+          : null;
+      const mode = open.warm ? "warm" : "cold";
       recordPerf({
         metric: open.metric,
         ms: performance.now() - open.startedAt,
         threadId,
         ...(fromThreadId ? { fromThreadId } : {}),
+        detail: editorMs !== null ? `${mode} editor=${editorMs}ms` : mode,
         ...readPerfSnapshot(),
       });
       if (open.metric === "app_ready") flushPerf();

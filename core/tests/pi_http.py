@@ -352,6 +352,13 @@ class MixedHarnessTests(unittest.TestCase):
         self.assertEqual(self.service.session(reply['session_id'])['parent_session'], 'cr_pi')
         self.assertEqual([r['data'] for r in self.service.records('cr_pi') if r['kind'] == 'child'], links)
 
+    def test_codex_child_with_an_unlisted_model_names_the_offered_ones(self):
+        # #3922: a Codex child of a Pi parent, with a model the Codex catalog lacks, says which models it offers.
+        body = {'request_id': 'unlisted', 'parent_session': 'cr_pi', 'harness': 'codex', 'model': 'missing', 'reasoning': 'medium', 'prompt': 'hi'}
+        error = self.service.request('POST', '/v1/sessions', body, 409)
+        self.assertEqual(error['code'], 'invalid_model')
+        self.assertEqual(error['error'], 'invalid model: model missing is not offered on this VM; offered models: fixture, basic')
+
     def test_pi_rewind_uses_user_checkpoint_and_restores_usage(self):
         self.send('pi', 'original', 'hello'); self.settled('pi', 'original')
         until(lambda: any(r['kind'] == 'checkpoint' for r in self.service.records('cr_pi')), 'user checkpoint', 5)

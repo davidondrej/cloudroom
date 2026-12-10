@@ -97,7 +97,7 @@ it("lists granted threads in Settings and revokes one on click", async () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.73.3",
+    version: "0.73.4",
     installed: true,
     running: false,
     permissions: { accessibility: true, screenRecording: true },
@@ -235,7 +235,7 @@ it("shows Windows driver status and allowed threads without macOS permission row
             platform: "win32",
             supported: true,
             reason: null,
-            version: "0.73.3",
+            version: "0.73.4",
             installed: false,
             running: false,
             permissions: { accessibility: null, screenRecording: null },
@@ -247,7 +247,7 @@ it("shows Windows driver status and allowed threads without macOS permission row
     },
   );
   await waitFor(() =>
-    expect(slot.getByText(/Cua Driver 0\.73\.3 · downloads on first use/)).toBeTruthy(),
+    expect(slot.getByText(/Cua Driver 0\.73\.4 · downloads on first use/)).toBeTruthy(),
   );
   expect(slot.getByText("Windows QA")).toBeTruthy();
   expect(slot.queryByRole("button", { name: "Grant" })).toBeNull();

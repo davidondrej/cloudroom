@@ -12,7 +12,15 @@ type Actions = {
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
 };
-type Glyph = "cloud" | "snippets" | "team" | "target";
+type Glyph =
+  | "cloud"
+  | "snippets"
+  | "team"
+  | "target"
+  | "mask"
+  | "merge"
+  | "terminal"
+  | "picture";
 
 /* The cards look like two-ink prints on cream paper (David's pick, 2026-11-26, docs/scopes/plugins.md). The paper
  * and inks are fixed colors on purpose: a print keeps its colors in every app theme. Text, toggles and the Install
@@ -23,6 +31,7 @@ const PINK = "#ff4f9a";
 const TEAL = "#00957f";
 const YELLOW = "#ffc21a";
 const RED = "#ef3b2d";
+const ORANGE = "#ff5a1f";
 
 /** Director card's periodic purple border comet (David, 2026-12-03): fires 5s after opening Plugins, then every 60s. */
 const DIRECTOR_ORBIT_CSS = `@property --director-orbit-angle {
@@ -54,8 +63,9 @@ const DIRECTOR_ORBIT_CSS = `@property --director-orbit-angle {
 const DIRECTOR_ORBIT_GRADIENT =
   "conic-gradient(from var(--director-orbit-angle), transparent 0deg, transparent 240deg, rgba(167,139,250,0.4) 295deg, #8b5cf6 324deg, #a78bfa 342deg, #f5f3ff 356deg, transparent 360deg)";
 
-/** The optional plugins we build ourselves, shown as cards on top of the Plugins page. `inks` are the first and second
- *  ink of the card's picture; `label` replaces its N° number. */
+/** The optional plugins we build ourselves, shown as cards on top of the Plugins page: two rows of four (David,
+ *  2026-12-10). `inks` are the first and second ink of the card's picture; `label` replaces its N° number. A
+ *  non-breaking space keeps a first line short, clear of the darker dots. */
 const OURS: {
   id: string;
   text: string;
@@ -88,6 +98,30 @@ const OURS: {
     glyph: "team",
     inks: [BLUE, YELLOW],
     label: "TEAM PLAN",
+  },
+  {
+    id: "provider-uncensored",
+    text: "Private models, no\u00a0refusals.",
+    glyph: "mask",
+    inks: [PINK, YELLOW],
+  },
+  {
+    id: "repo-sync",
+    text: "Cloud work lands\u00a0on\u00a0main.",
+    glyph: "merge",
+    inks: [RED, TEAL],
+  },
+  {
+    id: "machine-ssh",
+    text: "Run agents on your\u00a0servers.",
+    glyph: "terminal",
+    inks: [TEAL, BLUE],
+  },
+  {
+    id: "wallpaper",
+    text: "Your image behind your\u00a0chats.",
+    glyph: "picture",
+    inks: [ORANGE, PINK],
   },
 ];
 
@@ -142,7 +176,14 @@ function Drawing({
         <>
           {[18, 44].map((cx) => (
             <g key={cx}>
-              <circle cx={cx} cy={60} r={17} fill={ink} stroke={knockout} strokeWidth={5} />
+              <circle
+                cx={cx}
+                cy={60}
+                r={17}
+                fill={ink}
+                stroke={knockout}
+                strokeWidth={5}
+              />
               <circle cx={cx} cy={55} r={5.5} fill={knockout} />
               <path
                 d={`M${cx - 10} 71Q${cx} 60 ${cx + 10} 71`}
@@ -152,8 +193,79 @@ function Drawing({
               />
             </g>
           ))}
-          <circle cx={70} cy={60} r={17} fill={ink} stroke={knockout} strokeWidth={5} />
-          <path d="M70 51V69M61 60H79" {...line} stroke={knockout} strokeWidth={5.5} />
+          <circle
+            cx={70}
+            cy={60}
+            r={17}
+            fill={ink}
+            stroke={knockout}
+            strokeWidth={5}
+          />
+          <path
+            d="M70 51V69M61 60H79"
+            {...line}
+            stroke={knockout}
+            strokeWidth={5.5}
+          />
+        </>
+      );
+    case "mask":
+      // Uncensored's own icon (plugins/provider-uncensored/icons/uncensored.svg), scaled to this canvas.
+      return (
+        <g transform="translate(4 4) scale(4.6) translate(-2 -1.7)" fill={ink}>
+          <path
+            fillRule="evenodd"
+            d="M12 6.2a7.4 7.4 0 1 0 0 14.8a7.4 7.4 0 1 0 0-14.8ZM7.3 11.2L11 13C10.9 14.6 9.9 15.3 8.9 15.1C7.6 14.9 7 13.3 7.3 11.2ZM16.7 11.2L13 13C13.1 14.6 14.1 15.3 15.1 15.1C16.4 14.9 17 13.3 16.7 11.2ZM7.5 16.2C9 20 15 20 16.5 16.2C13.6 17.5 10.4 17.5 7.5 16.2Z"
+          />
+          <path d="M3.6 2.4C3.5 5.6 4.3 8.2 6 10.2L9.8 6.9C7.3 6.4 5 5 3.6 2.4Z" />
+          <path d="M20.4 2.4C20.5 5.6 19.7 8.2 18 10.2L14.2 6.9C16.7 6.4 19 5 20.4 2.4Z" />
+        </g>
+      );
+    case "merge":
+      // RepoSync's GitMerge icon.
+      return (
+        <>
+          <path
+            d="M30 26V74M70 32C70 56 30 46 30 66"
+            {...line}
+            strokeWidth={10}
+          />
+          <circle cx={30} cy={18} r={8} {...shape} />
+          <circle cx={30} cy={82} r={8} {...shape} />
+          <circle cx={70} cy={24} r={8} {...shape} />
+        </>
+      );
+    case "terminal":
+      // SSH Machines' Terminal icon.
+      return (
+        <>
+          <rect
+            x={10}
+            y={18}
+            width={80}
+            height={64}
+            rx={11}
+            {...line}
+            strokeWidth={9}
+          />
+          <path d="M29 40L43 50L29 60M52 62H70" {...line} strokeWidth={8} />
+        </>
+      );
+    case "picture":
+      // Wallpaper's Image icon.
+      return (
+        <>
+          <rect
+            x={10}
+            y={16}
+            width={80}
+            height={68}
+            rx={11}
+            {...line}
+            strokeWidth={9}
+          />
+          <circle cx={35} cy={39} r={7.5} fill={ink} />
+          <path d="M14 78L42 54L58 68L68 60L86 76" {...line} strokeWidth={8} />
         </>
       );
     case "target":

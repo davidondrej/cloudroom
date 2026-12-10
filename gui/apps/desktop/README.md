@@ -137,9 +137,11 @@ or removes files, `build/installer.nsh` asks the helper to `pause`, then
 force-stops any `python*.exe` still running from the install folder.
 electron-builder's own check misses a single process on Windows PowerShell 5.1.
 
-Without `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` the installer is unsigned,
-and SmartScreen warns before it runs. The release workflow passes them from
-the `WINDOWS_CERTIFICATE_PFX` and `WINDOWS_CERTIFICATE_PASSWORD` secrets.
+Without Azure Artifact Signing settings the installer is unsigned, and
+SmartScreen warns before it runs. The release workflow signs as "Cloudroom Inc."
+when the `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` secrets
+and the `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, and
+`AZURE_SIGNING_PROFILE` repository variables exist.
 
 `afterPack` copies `@parcel/watcher-win32-x64` into the package, because
 electron-builder leaves it out, and loads it with the packaged Electron.

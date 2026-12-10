@@ -25,6 +25,7 @@ type PiAssistantEventType =
 type PiMessageBoundaryRole =
   | "assistant"
   | "custom"
+  | "system"
   | "toolResult"
   | "user"
   | "unknown";
@@ -36,9 +37,13 @@ type PiSdkEventType =
   | "auto_retry_start"
   | "compaction_end"
   | "compaction_start"
+  | "entry_appended"
   | "message_end"
   | "message_start"
   | "message_update"
+  | "queue_update"
+  | "session_info_changed"
+  | "thinking_level_changed"
   | "tool_execution_end"
   | "tool_execution_start"
   | "tool_execution_update"
@@ -120,9 +125,13 @@ function toPiSdkEventType(type: string | undefined): PiSdkEventType {
     case "auto_retry_start":
     case "compaction_end":
     case "compaction_start":
+    case "entry_appended":
     case "message_end":
     case "message_start":
     case "message_update":
+    case "queue_update":
+    case "session_info_changed":
+    case "thinking_level_changed":
     case "tool_execution_end":
     case "tool_execution_start":
     case "tool_execution_update":
@@ -140,6 +149,7 @@ function toPiMessageBoundaryRole(
   switch (role) {
     case "assistant":
     case "custom":
+    case "system":
     case "toolResult":
     case "user":
       return role;
@@ -259,6 +269,10 @@ function parsePiRawEvent(event: JsonRpcMessage): PiRawEvent {
     case "auto_retry_start":
     case "compaction_end":
     case "compaction_start":
+    case "entry_appended":
+    case "queue_update":
+    case "session_info_changed":
+    case "thinking_level_changed":
     case "tool_execution_end":
     case "tool_execution_update":
     case "turn_end":
@@ -309,6 +323,10 @@ function describeParsedPiRawEvent(
           return { kind: `sdk/${event.sdkType}`, coverage: "normalized" };
         case "auto_retry_end":
         case "auto_retry_start":
+        case "entry_appended":
+        case "queue_update":
+        case "session_info_changed":
+        case "thinking_level_changed":
         case "turn_end":
         case "turn_start":
           return { kind: `sdk/${event.sdkType}`, coverage: "noise" };

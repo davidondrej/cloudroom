@@ -7,6 +7,7 @@ import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
 import { MAX_FALLBACKS, agentKey, sameAgentCore, type AgentSpec } from "./failover.js";
 import { DEFAULT_GOAL, directorState, isAutonomous, patchForState, type DirectorState, type Lesson } from "./learn.js";
+import type { UI_KEYS } from "./telemetry.js";
 
 export type View = StandardSchemaV1InferOutput<(typeof directorRpc)["get"]["output"]>;
 export type Config = View["config"];
@@ -20,7 +21,7 @@ export const SLOT = "[data-sidebar-top-slot]";
 export const ICONS = ["Rank", "Target", "Zap", "Star", "Brain", "Eye", "Explore", "Workflow", "Terminal", "Globe", "Puzzle", "Coffee", "Play"];
 /** The first is the default; "" is the app's own color. */
 export const COLORS = ["#a78bfa", "", "#7dd3fc", "#fdba74", "#f9a8d4", "#fca5a5", "#ffffff"];
-export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["15 min", 15], ["30 min", 30], ["1 hour", 60], ["2 hours", 120], ["6 hours", 360]];
+export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["10 min", 10], ["15 min", 15], ["30 min", 30], ["1 hour", 60], ["2 hours", 120], ["6 hours", 360]];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
@@ -68,6 +69,12 @@ export function useDirector(guard?: RefObject<{ version: number; busy: number }>
   useEffect(refresh, [refresh]);
   useRealtime(CHANGED, refresh);
   return { rpc, view, setView, refresh };
+}
+
+/** Usage tracking: counts one click by name. It never blocks or fails the click. */
+export function useTrack() {
+  const rpc = useRpc<typeof directorRpc>();
+  return useCallback((key: (typeof UI_KEYS)[number]) => void rpc.call("track", { key }).catch(() => {}), [rpc]);
 }
 
 /** "42m", "2h", or "now". */

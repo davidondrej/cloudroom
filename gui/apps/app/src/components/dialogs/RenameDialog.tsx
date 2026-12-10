@@ -182,7 +182,7 @@ export function RenameDialogContent({
           <Input
             ref={inputRef}
             aria-label={`${capitalizedLabel} name`}
-            className="h-auto rounded-none border-0 border-b-2 px-0 pb-2 text-lg font-medium tracking-tight [border-image:linear-gradient(90deg,var(--primary)_60%,transparent)_1] focus-visible:ring-0"
+            className="h-auto rounded-none border-0 border-b-2 px-0 pb-2 text-lg font-medium tracking-tight [border-image:linear-gradient(90deg,color-mix(in_oklab,var(--ink)_55%,transparent)_60%,transparent)_1] focus-visible:ring-0"
             value={nextName}
             autoCapitalize={autoCapitalize}
             autoCorrect="off"
@@ -199,7 +199,7 @@ export function RenameDialogContent({
         </div>
         <div className="flex items-center gap-2">
           <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
-            <kbd className="rounded border border-border px-1.5 py-0.5 font-sans">
+            <kbd className="rounded border border-foreground/25 px-1.5 py-0.5 font-sans">
               ↵
             </kbd>
             to save

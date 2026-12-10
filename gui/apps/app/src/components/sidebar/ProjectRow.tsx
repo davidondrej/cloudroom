@@ -27,7 +27,7 @@ import {
 } from "@/hooks/usePromptDraftStorage";
 import { reuseSameItems, useStableValue } from "@/hooks/useStableValue";
 import { EmptyState } from "@cloudroom/shared-ui/empty-state";
-import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   SidebarMenuSkeleton,
   SidebarStickyGroup,
@@ -75,7 +75,6 @@ import {
   SELECTED_NEIGHBORHOOD_RADIUS,
   SidebarWindowedItems,
 } from "./SidebarWindowedItems";
-import { SidebarSectionRow } from "./SidebarSectionRow";
 import { TopLevelSidebarSection } from "./TopLevelSidebarSection";
 import {
   sidebarCollapsedThreadSectionsAtom,
@@ -83,7 +82,6 @@ import {
   type SidebarSectionId,
 } from "./sidebarCollapsedAtoms";
 import {
-  SIDEBAR_PROJECT_GROUP_LINE_CLASS,
   getSidebarThreadGroupLineLeft,
   getSidebarThreadRowPaddingLeft,
 } from "./sidebarRowClasses";
@@ -141,7 +139,6 @@ export interface ProjectRowProps {
   rootItems?: readonly ProjectThreadItem[];
   progressiveDisclosureEnabled: boolean;
   selectedThreadId?: string;
-  isActive: boolean;
   isCollapsed: boolean;
   compareThreads: ThreadComparator;
   collapsedThreadIds: Set<string>;
@@ -165,7 +162,6 @@ interface ProjectThreadTreeProps {
   compareThreads: ThreadComparator;
   selectedThreadId?: string;
   collapsedThreadIds: Set<string>;
-  variant: ProjectThreadTreeVariant;
   onProjectSelect?: () => void;
   onToggleThreadCollapsed: (threadId: string) => void;
 }
@@ -203,8 +199,6 @@ interface ChronologicalSectionThreadSectionsProps extends SectionThreadTreeProps
   ) => void;
 }
 
-type ProjectThreadTreeVariant = "project" | "section";
-
 type ProjectThreadListClickCaptureHandler = MouseEventHandler<HTMLDivElement>;
 type ProjectThreadListPointerDownCaptureHandler =
   PointerEventHandler<HTMLDivElement>;
@@ -212,10 +206,11 @@ type ProjectThreadListPointerDownCaptureHandler =
 const EMPTY_PROJECT_THREADS: ThreadListEntry[] = [];
 const EMPTY_PINNED_ROOT_NODES: readonly ProjectThreadNode[] = [];
 const EMPTY_THREAD_SECTIONS: readonly SidebarSectionDefinition[] = [];
+const SIDEBAR_EMPTY_STATE_MESSAGE_CLASS =
+  "text-xs leading-4 text-subtle-foreground/60";
 
 interface ProjectThreadTreeGroupProps {
   children: ReactNode;
-  variant: ProjectThreadTreeVariant;
   onClickCapture?: ProjectThreadListClickCaptureHandler;
   onPointerDownCapture?: ProjectThreadListPointerDownCaptureHandler;
 }
@@ -223,10 +218,8 @@ interface ProjectThreadTreeGroupProps {
 interface ThreadTreeNodeRowProps {
   projectId: string;
   node: ProjectThreadNode;
-  depthOffset: number;
   selectedThreadId?: string;
   collapsedThreadIds: Set<string>;
-  variant: ProjectThreadTreeVariant;
   onProjectSelect?: () => void;
   onToggleThreadCollapsed: (threadId: string) => void;
   consumeClickSuppression?: ConsumeDragClickSuppression;
@@ -239,10 +232,8 @@ interface ThreadTreeNodeRowProps {
 interface ThreadTreeItemRowProps {
   projectId: string;
   item: ProjectThreadItem;
-  depthOffset: number;
   selectedThreadId?: string;
   collapsedThreadIds: Set<string>;
-  variant: ProjectThreadTreeVariant;
   onProjectSelect?: () => void;
   onCreateThreadInSection?: (sectionId: string) => void;
   onRenameSection?: (section: SidebarSectionDefinition) => void;
@@ -258,10 +249,8 @@ interface ThreadTreeItemRowProps {
 
 interface SectionTreeItemRowProps {
   section: SidebarSectionGroup;
-  depthOffset: number;
   selectedThreadId?: string;
   collapsedThreadIds: Set<string>;
-  variant: ProjectThreadTreeVariant;
   onProjectSelect?: () => void;
   onCreateThreadInSection?: (sectionId: string) => void;
   onRenameSection?: (section: SidebarSectionDefinition) => void;
@@ -291,72 +280,20 @@ interface ThreadTreeGroupLineProps {
   parentRowDepth: number;
 }
 
-interface GetThreadNodeStickyLevelArgs {
-  depthOffset: number;
-  node: ProjectThreadNode;
-}
-
-function getProjectThreadTreeEmptyStateIcon(
-  variant: ProjectThreadTreeVariant,
-): IconName | undefined {
-  if (variant === "section") {
-    return "MessageSquare";
-  }
-
-  return undefined;
-}
-
-function getProjectThreadTreeEmptyStateClassName(
-  variant: ProjectThreadTreeVariant,
-): string {
-  return cn("py-0.5", variant === "section" ? "px-2" : "pl-8 pr-2");
-}
-
-function getProjectThreadTreeEmptyStateMessageClassName(): string {
-  return "text-xs leading-4 text-subtle-foreground/60";
-}
-
-function getProjectThreadTreeGroupLineClassName(
-  variant: ProjectThreadTreeVariant,
-): string | undefined {
-  if (variant === "project") {
-    return SIDEBAR_PROJECT_GROUP_LINE_CLASS;
-  }
-
-  return undefined;
-}
-
-function getProjectThreadTreeRootDepthOffset(
-  variant: ProjectThreadTreeVariant,
-): number {
-  return variant === "section" ? 0 : 1;
-}
-
-function getThreadRowDepth({
-  depthOffset,
-  nodeDepth,
-  variant,
-}: GetThreadRowDepthArgs): number {
-  return getProjectThreadTreeRootDepthOffset(variant) + nodeDepth + depthOffset;
-}
-
 function getThreadRowOptions({
   childActivity,
   childCount,
   consumeClickSuppression,
   dragBindings,
-  depthOffset,
   isCollapsed,
   isParent,
   nestDrop,
   nodeDepth,
   onToggleThreadCollapsed,
   stickyLevel,
-  variant,
 }: GetThreadRowOptionsArgs): ThreadRowOptions {
-  const depth = getThreadRowDepth({ depthOffset, nodeDepth, variant });
   const baseOptions = {
-    depth,
+    depth: nodeDepth,
     isCompact: nodeDepth > 0,
     ...(consumeClickSuppression ? { consumeClickSuppression } : {}),
     ...(dragBindings ? { dragBindings } : {}),
@@ -388,26 +325,14 @@ interface GetThreadRowOptionsArgs {
   dragBindings?: SidebarSortableDragBindings;
   isCollapsed: boolean;
   isParent: boolean;
-  depthOffset: number;
   nestDrop?: ThreadRowNestDrop;
   nodeDepth: number;
   onToggleThreadCollapsed: (threadId: string) => void;
   stickyLevel?: number;
-  variant: ProjectThreadTreeVariant;
 }
 
-interface GetThreadRowDepthArgs {
-  depthOffset: number;
-  nodeDepth: number;
-  variant: ProjectThreadTreeVariant;
-}
-
-function getThreadNodeStickyLevel({
-  depthOffset,
-  node,
-}: GetThreadNodeStickyLevelArgs): number | undefined {
-  const level = node.depth + depthOffset;
-  return level < SIDEBAR_STICKY_PARENT_DEPTH_CAP ? level : undefined;
+function getThreadNodeStickyLevel(node: ProjectThreadNode): number | undefined {
+  return node.depth < SIDEBAR_STICKY_PARENT_DEPTH_CAP ? node.depth : undefined;
 }
 
 function ThreadTreeGroupLine({ parentRowDepth }: ThreadTreeGroupLineProps) {
@@ -422,17 +347,13 @@ function ThreadTreeGroupLine({ parentRowDepth }: ThreadTreeGroupLineProps) {
 
 function ProjectThreadTreeGroup({
   children,
-  variant,
   onClickCapture,
   onPointerDownCapture,
 }: ProjectThreadTreeGroupProps) {
   return (
     <div
-      data-sidebar-sticky-section={variant === "section" ? "" : undefined}
-      className={cn(
-        "relative space-y-0.5",
-        getProjectThreadTreeGroupLineClassName(variant),
-      )}
+      data-sidebar-sticky-section=""
+      className="relative space-y-0.5"
       onClickCapture={onClickCapture}
       onPointerDownCapture={onPointerDownCapture}
     >
@@ -526,32 +447,24 @@ const DroppableSectionItemRow = memo(function DroppableSectionItemRow({
   sectionDnd,
   ...props
 }: ThreadTreeItemRowProps & { sectionDnd: SectionThreadDndState }) {
-  const itemId = getSidebarDndItemId(props.item);
-  const isTopLevelSection =
-    props.variant === "section" && props.depthOffset === 0;
   const topLevelSectionId =
     props.item.kind === "section"
       ? buildSidebarEntitySectionId("section", props.item.group.id)
-      : itemId;
+      : getSidebarDndItemId(props.item);
   const sortable = useSidebarSortable({
     id: topLevelSectionId,
-    disabled: !isTopLevelSection,
+    disabled: false,
   });
-  const droppable = useDroppable({ id: itemId, disabled: isTopLevelSection });
 
   return (
     <ThreadTreeItemRow
       {...props}
       consumeClickSuppression={sectionDnd.consumeClickSuppression}
-      dragBindings={isTopLevelSection ? sortable.dragBindings : undefined}
-      isDropTargetActive={
-        isTopLevelSection ? sortable.isOver : droppable.isOver
-      }
+      dragBindings={sortable.dragBindings}
+      isDropTargetActive={sortable.isOver}
       sectionDnd={sectionDnd}
-      sortableRef={
-        isTopLevelSection ? sortable.setNodeRef : droppable.setNodeRef
-      }
-      sortableStyle={isTopLevelSection ? sortable.style : undefined}
+      sortableRef={sortable.setNodeRef}
+      sortableStyle={sortable.style}
     />
   );
 });
@@ -559,10 +472,8 @@ const DroppableSectionItemRow = memo(function DroppableSectionItemRow({
 const ThreadTreeItemRow = memo(function ThreadTreeItemRow({
   projectId,
   item,
-  depthOffset,
   selectedThreadId,
   collapsedThreadIds,
-  variant,
   onProjectSelect,
   onCreateThreadInSection,
   onRenameSection,
@@ -579,10 +490,8 @@ const ThreadTreeItemRow = memo(function ThreadTreeItemRow({
     return (
       <SectionTreeItemRow
         section={item.group}
-        depthOffset={depthOffset}
         selectedThreadId={selectedThreadId}
         collapsedThreadIds={collapsedThreadIds}
-        variant={variant}
         onProjectSelect={onProjectSelect}
         onCreateThreadInSection={onCreateThreadInSection}
         onRenameSection={onRenameSection}
@@ -602,10 +511,8 @@ const ThreadTreeItemRow = memo(function ThreadTreeItemRow({
     <ThreadTreeNodeRow
       projectId={projectId}
       node={item.node}
-      depthOffset={depthOffset}
       selectedThreadId={selectedThreadId}
       collapsedThreadIds={collapsedThreadIds}
-      variant={variant}
       onProjectSelect={onProjectSelect}
       onToggleThreadCollapsed={onToggleThreadCollapsed}
       consumeClickSuppression={consumeClickSuppression}
@@ -691,10 +598,8 @@ export function SectionThreadDragOverlay({
 
 const SectionTreeItemRow = memo(function SectionTreeItemRow({
   section,
-  depthOffset,
   selectedThreadId,
   collapsedThreadIds,
-  variant,
   onProjectSelect,
   onCreateThreadInSection,
   onRenameSection,
@@ -720,9 +625,6 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
     );
   }, [sectionKey, setCollapsedSections]);
 
-  const headerDepth = getThreadRowDepth({ depthOffset, nodeDepth: 0, variant });
-  const stickyLevel =
-    depthOffset < SIDEBAR_STICKY_PARENT_DEPTH_CAP ? depthOffset : undefined;
   const inlinePreviewBeforeKey =
     sectionDnd?.dropPreview?.parentKey === sectionKey
       ? sectionDnd.dropPreview.beforeItemKey
@@ -737,12 +639,6 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
     sectionDnd.dragOverParentKey !== sectionKey &&
     sourceItemIds?.length === 1 &&
     sourceItemIds[0] === sectionDnd.activeThread.id;
-  const previewDepth = getThreadRowDepth({
-    depthOffset:
-      variant === "section" && depthOffset === 0 ? 0 : depthOffset + 1,
-    nodeDepth: 0,
-    variant,
-  });
   const showChildren = !isCollapsed && section.items.length > 0;
   const showChildrenArea = showChildren || (!isCollapsed && showDropPreview);
   const sectionThreads = useMemo(
@@ -763,9 +659,6 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
         isProjectedSourceEmpty ? "space-y-0" : "space-y-px",
       )}
     >
-      {variant === "project" || depthOffset > 0 ? (
-        <ThreadTreeGroupLine parentRowDepth={headerDepth} />
-      ) : null}
       {showChildren ? (
         <SectionDndSortableList sectionDnd={sectionDnd} parentKey={section.key}>
           <SidebarWindowedItems
@@ -782,16 +675,11 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
               return (
                 <Fragment key={itemKey}>
                   {inlinePreviewBeforeKey === itemKey ? (
-                    <DropPreviewRow depth={previewDepth} />
+                    <DropPreviewRow depth={0} />
                   ) : null}
                   <SectionDndItemRow
                     projectId={getItemProjectId(item)}
                     item={item}
-                    depthOffset={
-                      variant === "section" && depthOffset === 0
-                        ? 0
-                        : depthOffset + 1
-                    }
                     selectedThreadId={
                       selectedThreadId &&
                       projectThreadItemContainsThread(item, selectedThreadId)
@@ -799,7 +687,6 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
                         : undefined
                     }
                     collapsedThreadIds={collapsedThreadIds}
-                    variant={variant}
                     onProjectSelect={onProjectSelect}
                     onCreateThreadInSection={onCreateThreadInSection}
                     onRenameSection={onRenameSection}
@@ -814,104 +701,59 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
         </SectionDndSortableList>
       ) : null}
       {sectionDnd ? (
-        <DropPreviewRow visible={showDropPreview} depth={previewDepth} />
+        <DropPreviewRow visible={showDropPreview} depth={0} />
       ) : null}
     </div>
   ) : null;
 
-  if (variant === "section" && depthOffset === 0) {
-    const topLevelActions = (
-      <SidebarHeaderControls
-        label={`${section.name} section`}
-        sectionId={buildSidebarEntitySectionId("section", section.id)}
-        onNewThread={
-          onCreateThreadInSection
-            ? () => onCreateThreadInSection(section.id)
-            : undefined
-        }
-        onOpenChange={setIsTopLevelActionsOpen}
-      >
-        <SidebarSectionMenuItems
-          onRename={
-            onRenameSection ? () => onRenameSection(section) : undefined
-          }
-          onRemove={
-            onRemoveSection ? () => onRemoveSection(section) : undefined
-          }
-        />
-      </SidebarHeaderControls>
-    );
-    return (
-      <TopLevelSidebarSection
-        label={section.name}
-        sectionId={section.id}
-        actions={topLevelActions}
-        actionsOpen={isTopLevelActionsOpen}
-        actionsMobileAlways
-        collapseControl={{
-          isCollapsed,
-          onToggleCollapsed: handleToggleCollapsed,
-        }}
-        collapsedActivity={section.activity}
-        collapsedThreads={sectionThreads}
-        consumeClickSuppression={consumeClickSuppression}
-        dragBindings={dragBindings}
-        isDropTargetActive={isDropTargetActive}
-        sectionRef={sortableRef}
-        sectionStyle={sortableStyle}
-        childrenInset={!isProjectedSourceEmpty}
-        showChildrenWhenCollapsed={showDropPreview}
-      >
-        {childrenArea}
-      </TopLevelSidebarSection>
-    );
-  }
-
-  return (
-    <SidebarStickyGroup
-      ref={sortableRef}
-      style={sortableStyle}
-      data-sidebar-section-id={section.id}
-      className={cn(
-        "rounded-md transition-colors",
-        isProjectedSourceEmpty ? "space-y-0" : "space-y-0.5",
-        isDropTargetActive &&
-          "[&_.room-sidebar-hover-actions-row]:!bg-sidebar-accent [&_.room-sidebar-hover-actions-row]:!text-sidebar-accent-foreground",
-      )}
+  const topLevelActions = (
+    <SidebarHeaderControls
+      label={`${section.name} section`}
+      sectionId={buildSidebarEntitySectionId("section", section.id)}
+      onNewThread={
+        onCreateThreadInSection
+          ? () => onCreateThreadInSection(section.id)
+          : undefined
+      }
+      onOpenChange={setIsTopLevelActionsOpen}
     >
-      <SidebarSectionRow
-        sectionId={buildSidebarEntitySectionId("section", section.id)}
-        name={section.name}
-        label={section.name}
-        depth={headerDepth}
-        activity={section.activity}
-        collapsedThreads={sectionThreads}
-        consumeClickSuppression={consumeClickSuppression}
-        dragBindings={dragBindings}
-        isDropTargetActive={isDropTargetActive}
-        isCollapsed={isCollapsed}
-        onCreateThread={
-          onCreateThreadInSection
-            ? () => onCreateThreadInSection(section.id)
-            : undefined
-        }
+      <SidebarSectionMenuItems
         onRename={onRenameSection ? () => onRenameSection(section) : undefined}
         onRemove={onRemoveSection ? () => onRemoveSection(section) : undefined}
-        onToggleCollapsed={handleToggleCollapsed}
-        stickyLevel={stickyLevel}
       />
+    </SidebarHeaderControls>
+  );
+  return (
+    <TopLevelSidebarSection
+      label={section.name}
+      sectionId={section.id}
+      actions={topLevelActions}
+      actionsOpen={isTopLevelActionsOpen}
+      actionsMobileAlways
+      collapseControl={{
+        isCollapsed,
+        onToggleCollapsed: handleToggleCollapsed,
+      }}
+      collapsedActivity={section.activity}
+      collapsedThreads={sectionThreads}
+      consumeClickSuppression={consumeClickSuppression}
+      dragBindings={dragBindings}
+      isDropTargetActive={isDropTargetActive}
+      sectionRef={sortableRef}
+      sectionStyle={sortableStyle}
+      childrenInset={!isProjectedSourceEmpty}
+      showChildrenWhenCollapsed={showDropPreview}
+    >
       {childrenArea}
-    </SidebarStickyGroup>
+    </TopLevelSidebarSection>
   );
 });
 
 export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
   projectId,
   node,
-  depthOffset,
   selectedThreadId,
   collapsedThreadIds,
-  variant,
   onProjectSelect,
   onToggleThreadCollapsed,
   consumeClickSuppression,
@@ -952,11 +794,6 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
         : undefined,
     [nestDropEnabled, nestTargetState, reorderPlacement, rowNodeRef],
   );
-  const parentRowDepth = getThreadRowDepth({
-    depthOffset,
-    nodeDepth: node.depth,
-    variant,
-  });
   const options = useMemo<ThreadRowOptions>(
     () =>
       getThreadRowOptions({
@@ -964,20 +801,15 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
         childCount: node.stats.childCount,
         consumeClickSuppression,
         dragBindings,
-        depthOffset,
         isCollapsed,
         isParent,
         nestDrop,
         nodeDepth: node.depth,
         onToggleThreadCollapsed,
-        stickyLevel: hasChildren
-          ? getThreadNodeStickyLevel({ depthOffset, node })
-          : undefined,
-        variant,
+        stickyLevel: hasChildren ? getThreadNodeStickyLevel(node) : undefined,
       }),
     [
       consumeClickSuppression,
-      depthOffset,
       dragBindings,
       isCollapsed,
       isParent,
@@ -985,7 +817,6 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
       nestDrop,
       node,
       onToggleThreadCollapsed,
-      variant,
     ],
   );
   const showChildren = !isCollapsed && hasChildren;
@@ -1023,7 +854,7 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
       {row}
       {showChildren ? (
         <div className="relative space-y-px">
-          <ThreadTreeGroupLine parentRowDepth={parentRowDepth} />
+          <ThreadTreeGroupLine parentRowDepth={node.depth} />
           <SidebarWindowedItems
             itemKeys={itemKeys}
             estimateRows={estimateRows}
@@ -1040,7 +871,6 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
                   key={itemKey}
                   projectId={rowProjectId}
                   item={item}
-                  depthOffset={depthOffset}
                   selectedThreadId={
                     selectedThreadId &&
                     projectThreadItemContainsThread(item, selectedThreadId)
@@ -1048,7 +878,6 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
                       : undefined
                   }
                   collapsedThreadIds={collapsedThreadIds}
-                  variant={variant}
                   onProjectSelect={onProjectSelect}
                   onToggleThreadCollapsed={onToggleThreadCollapsed}
                   sectionDnd={sectionDnd ?? undefined}
@@ -1075,9 +904,7 @@ interface SectionThreadTreeItemsProps {
   sectionDnd: SectionThreadDndState | null;
   previewBeforeKey?: string | null;
   focusItemKey?: string;
-  variant: ProjectThreadTreeVariant;
   projectId?: string;
-  depthOffset?: number;
   sortableParentKey?: string;
   selectedThreadId?: string;
   collapsedThreadIds: Set<string>;
@@ -1151,9 +978,7 @@ function SectionThreadTreeItems({
   focusItemKey,
   sectionDnd,
   previewBeforeKey = null,
-  variant,
   projectId,
-  depthOffset = 0,
   sortableParentKey,
   selectedThreadId,
   collapsedThreadIds,
@@ -1184,19 +1009,10 @@ function SectionThreadTreeItems({
         const itemKey = getSidebarItemKey(item);
         return (
           <Fragment key={itemKey}>
-            {previewBeforeKey === itemKey ? (
-              <DropPreviewRow
-                depth={getThreadRowDepth({
-                  depthOffset,
-                  nodeDepth: 0,
-                  variant,
-                })}
-              />
-            ) : null}
+            {previewBeforeKey === itemKey ? <DropPreviewRow depth={0} /> : null}
             <SectionDndItemRow
               projectId={projectId ?? getItemProjectId(item)}
               item={item}
-              depthOffset={depthOffset}
               selectedThreadId={
                 selectedThreadId &&
                 projectThreadItemContainsThread(item, selectedThreadId)
@@ -1204,7 +1020,6 @@ function SectionThreadTreeItems({
                   : undefined
               }
               collapsedThreadIds={collapsedThreadIds}
-              variant={variant}
               onProjectSelect={onProjectSelect}
               onToggleThreadCollapsed={onToggleThreadCollapsed}
               onCreateThreadInSection={onCreateThreadInSection}
@@ -1220,7 +1035,6 @@ function SectionThreadTreeItems({
 
   return (
     <ProjectThreadTreeGroup
-      variant={variant}
       onClickCapture={sectionDnd?.onClickCapture}
       onPointerDownCapture={sectionDnd?.onPointerDownCapture}
     >
@@ -1267,7 +1081,6 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
   compareThreads,
   selectedThreadId,
   collapsedThreadIds,
-  variant,
   onProjectSelect,
   onToggleThreadCollapsed,
 }: ProjectThreadTreeProps) {
@@ -1338,7 +1151,7 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
   }
 
   if (rootItems.length === 0) {
-    const emptyState = (
+    return (
       <EmptyState
         message={
           threadListState.status === "unavailable"
@@ -1348,21 +1161,11 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
               ? "All threads pinned"
               : "No threads"
         }
-        icon={getProjectThreadTreeEmptyStateIcon(variant)}
-        className={getProjectThreadTreeEmptyStateClassName(variant)}
+        icon="MessageSquare"
+        className="py-0.5 px-2"
         iconClassName="size-3.5 text-subtle-foreground/50"
-        messageClassName={getProjectThreadTreeEmptyStateMessageClassName()}
+        messageClassName={SIDEBAR_EMPTY_STATE_MESSAGE_CLASS}
       />
-    );
-
-    if (variant === "section") {
-      return emptyState;
-    }
-
-    return (
-      <ProjectThreadTreeGroup variant={variant}>
-        {emptyState}
-      </ProjectThreadTreeGroup>
     );
   }
 
@@ -1373,7 +1176,6 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
         focusItemKey={focusItemKey}
         sectionDnd={dndParentKey !== undefined ? sectionDnd : null}
         previewBeforeKey={treePreviewBeforeKey}
-        variant={variant}
         projectId={projectId}
         sortableParentKey={projectId}
         selectedThreadId={selectedThreadId}
@@ -1382,14 +1184,7 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
         onToggleThreadCollapsed={onToggleThreadCollapsed}
       />
       {dndParentKey !== undefined && sectionDnd ? (
-        <DropPreviewRow
-          visible={showTreeEndPreview}
-          depth={getThreadRowDepth({
-            depthOffset: getProjectThreadTreeRootDepthOffset(variant),
-            nodeDepth: 0,
-            variant,
-          })}
-        />
+        <DropPreviewRow visible={showTreeEndPreview} depth={0} />
       ) : null}
       {hasMoreItems ? (
         <button
@@ -1397,9 +1192,7 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
           onClick={handleShowMore}
           className={THREAD_DISCLOSURE_CONTROL_CLASS}
           style={{
-            marginLeft: getSidebarThreadRowPaddingLeft(
-              getProjectThreadTreeRootDepthOffset(variant),
-            ),
+            marginLeft: getSidebarThreadRowPaddingLeft(0),
           }}
         >
           Show more
@@ -1499,7 +1292,6 @@ export const ChronologicalSectionThreadSections = memo(
         items={items}
         sectionDnd={renderedSectionDnd}
         previewBeforeKey={loosePreviewBeforeKey}
-        variant="section"
         selectedThreadId={selectedThreadId}
         collapsedThreadIds={collapsedThreadIds}
         onProjectSelect={onProjectSelect}
@@ -1520,10 +1312,10 @@ export const ChronologicalSectionThreadSections = memo(
             ? "Threads unavailable"
             : "No threads"
         }
-        icon={getProjectThreadTreeEmptyStateIcon("section")}
-        className={getProjectThreadTreeEmptyStateClassName("section")}
+        icon="MessageSquare"
+        className="py-0.5 px-2"
         iconClassName="size-3.5 text-subtle-foreground/50"
-        messageClassName={getProjectThreadTreeEmptyStateMessageClassName()}
+        messageClassName={SIDEBAR_EMPTY_STATE_MESSAGE_CLASS}
       />
     );
     const threadsListContent =
@@ -1560,14 +1352,7 @@ export const ChronologicalSectionThreadSections = memo(
       >
         {threadsListContent}
         {looseItems.length > 0 ? (
-          <DropPreviewRow
-            visible={showLoosePreview}
-            depth={getThreadRowDepth({
-              depthOffset: 0,
-              nodeDepth: 0,
-              variant: "section",
-            })}
-          />
+          <DropPreviewRow visible={showLoosePreview} depth={0} />
         ) : null}
       </SectionDndDroppableParent>
     ) : (
@@ -1744,7 +1529,6 @@ function ProjectRowComponent({
             selectedThreadId={selectedThreadId}
             collapsedThreadIds={collapsedThreadIds}
             compareThreads={compareThreads}
-            variant="section"
             onProjectSelect={onProjectSelect}
             onToggleThreadCollapsed={onToggleThreadCollapsed}
           />
@@ -1810,7 +1594,6 @@ function areProjectRowPropsEqual(
     prev.threadListState !== next.threadListState ||
     prev.rootItems !== next.rootItems ||
     prev.progressiveDisclosureEnabled !== next.progressiveDisclosureEnabled ||
-    prev.isActive !== next.isActive ||
     prev.isCollapsed !== next.isCollapsed ||
     prev.compareThreads !== next.compareThreads ||
     prev.isLocalPathInvalid !== next.isLocalPathInvalid ||

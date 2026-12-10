@@ -247,6 +247,10 @@ export function PromptBoxInternal({
 
   const doc = usePromptDocument(value, mentionRanges, onChange);
 
+  // The editor's features. Typeahead state lives in `<ComposerTypeaheadIsland />`
+  // behind this stable bridge so typing `/` or `@` and arrow keys never re-render PromptBoxInternal.
+  const [typeahead] = useState(createTypeaheadBridge);
+
   // Submitting.
   const hasInput = value.trim().length > 0 || attachments.length > 0;
   const isBlocked =
@@ -256,6 +260,12 @@ export function PromptBoxInternal({
     isVoiceActive;
   const canSubmit = hasInput && !isBlocked;
   const blurAfterSubmit = useRef(false);
+  // A submit asked for mid-keystroke waits one render, so it sends the newest draft.
+  const [submitRequested, setSubmitRequested] = useState(false);
+  const submitAfterRender = useCallback(() => {
+    flushPromptDraftNotifies();
+    setSubmitRequested(true);
+  }, []);
   const submit = () => {
     const blur = blurAfterSubmit.current;
     blurAfterSubmit.current = false;
@@ -264,22 +274,13 @@ export function PromptBoxInternal({
     if (isPointerCoarse) popSentControl(formRef.current);
     if (blur) blurPromptEditor(doc.ref.current);
   };
-  // A submit asked for mid-keystroke waits one render, so it sends the newest draft.
   const latestSubmit = useLatest(submit);
-  const [submitRequested, setSubmitRequested] = useState(false);
-  const submitAfterRender = useCallback(() => {
-    flushPromptDraftNotifies();
-    setSubmitRequested(true);
-  }, []);
   useEffect(() => {
     if (!submitRequested) return;
     setSubmitRequested(false);
     latestSubmit.current();
   }, [latestSubmit, submitRequested]);
 
-  // The editor's features. Typeahead state lives in `<ComposerTypeaheadIsland />`
-  // behind this stable bridge so typing `/` or `@` and arrow keys never re-render PromptBoxInternal.
-  const [typeahead] = useState(createTypeaheadBridge);
   const composerScopeKey = composerScopeIdentity(composerView.scope);
   const history = usePromptHistory(historyConfig, (draft) => {
     historyConfig?.onSelectEntry(draft);

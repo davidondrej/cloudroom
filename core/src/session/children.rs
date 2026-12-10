@@ -1101,8 +1101,8 @@ impl Manager {
                 .as_ref()
                 .unwrap_or(&self.config.harnesses[&kind].model);
             return Err(match error {
-                Error::Conflict("invalid reasoning effort") => self
-                    .effort_refusal(kind, selected, reasoning)
+                Error::Conflict(why @ ("invalid reasoning effort" | "invalid model")) => self
+                    .effort_refusal(kind, selected, reasoning, why == "invalid model")
                     .await
                     .unwrap_or(error),
                 error => error,

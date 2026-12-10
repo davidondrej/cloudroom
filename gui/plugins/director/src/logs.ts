@@ -39,6 +39,8 @@ export const EMPTY_SYNC_LOGS: SyncLogsResult = { added: 0, checked: {}, lastPing
 export interface LogStore {
   db: ReturnType<RoomPluginApi["storage"]["database"]>;
   inflight: Map<string, Promise<SyncLogsResult>>;
+  /** Usage tracking: the kinds of the last day's newly logged actions. Older ones (a backfill) are not counted. */
+  onAdded?: (kinds: LogKind[]) => void;
 }
 
 /** Append-only SQLite migrations in the plugin's own data.db. Never reorder or edit shipped statements. */
@@ -763,6 +765,7 @@ export async function syncDirectorThreadLogs(
       }
       if (safeSeq > savedSeq) cursor.run(directorThreadId, safeSeq, lastMode, Date.now());
     })();
+    store.onAdded?.(drafts.filter((d) => d.at > Date.now() - 864e5).map((d) => d.kind));
     return { added: drafts.length, checked, lastPingNoAction, lastPingAt };
   })().finally(() => {
     store.inflight.delete(directorThreadId);

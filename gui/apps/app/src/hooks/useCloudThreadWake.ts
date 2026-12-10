@@ -11,7 +11,7 @@ import { SIDEBAR_CONTENT_SELECTOR } from "@/components/ui/sidebar";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { isDocumentVisible, subscribeToDocumentVisibility, useDocumentVisibilityRevision } from "@/lib/document-visibility";
 
-export type CloudWakeReason = "view" | "typing" | "hover";
+export type CloudWakeReason = "view" | "typing" | "hover" | "retry";
 
 const WAKE_INTERVAL_MS = 60_000;
 const VIEW_WAKE_INTERVAL_MS = 5_000;
@@ -25,14 +25,16 @@ const lastWakeAt = new Map<string, number>();
 export function requestCloudThreadWake(
   threadId: string,
   reason: CloudWakeReason,
-  minInterval = reason === "view" ? VIEW_WAKE_INTERVAL_MS : WAKE_INTERVAL_MS,
-): void {
+  minInterval = reason === "retry" ? 0 : reason === "view" ? VIEW_WAKE_INTERVAL_MS : WAKE_INTERVAL_MS,
+): Promise<void> {
   const key = reason === "hover" ? `hover:${threadId}` : threadId;
-  if (!isDocumentVisible() || Date.now() - (lastWakeAt.get(key) ?? 0) < minInterval) return;
-  lastWakeAt.set(key, Date.now());
-  void fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/wake`, {
+  if (reason !== "retry" && (!isDocumentVisible() || Date.now() - (lastWakeAt.get(key) ?? 0) < minInterval)) {
+    return Promise.resolve();
+  }
+  if (reason !== "retry") lastWakeAt.set(key, Date.now());
+  return fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/wake`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }),
-  }).catch(() => {});
+  }).then(() => {}, () => {});
 }
 
 /** `retry`: the website holds this thread's wake while its server restarts or restores, so the open thread asks the

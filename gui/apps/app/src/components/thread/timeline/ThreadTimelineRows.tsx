@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -349,11 +350,6 @@ interface TimelineRowTitleRenderStateArgs extends ActiveSummaryTreatmentArgs {
   compactActivityIntents: boolean;
 }
 
-interface TimelineRowTitleRenderStateCache {
-  key: string;
-  state: TimelineRowTitleRenderState;
-}
-
 type TimelineConversationViewRow = Extract<
   ThreadTimelineViewRow,
   { kind: "conversation" }
@@ -439,7 +435,9 @@ function useMessageNumberResolver({
 }): ResolveMessageNumber {
   const queryClient = useQueryClient();
   const latestRef = useRef({ hasOlderTimelineRows, threadId, timelineRows });
-  latestRef.current = { hasOlderTimelineRows, threadId, timelineRows };
+  useLayoutEffect(() => {
+    latestRef.current = { hasOlderTimelineRows, threadId, timelineRows };
+  });
   return useCallback(
     (rowId) => {
       const latest = latestRef.current;
@@ -554,21 +552,26 @@ function buildTimelineRowTitleRenderState({
   };
 }
 
-function useTimelineRowTitleRenderState(
+const TITLE_RENDER_STATE_CACHE_LIMIT = 512;
+const titleRenderStateCache = new Map<string, TimelineRowTitleRenderState>();
+
+function getTimelineRowTitleRenderState(
   args: TimelineRowTitleRenderStateArgs,
 ): TimelineRowTitleRenderState {
-  const cacheRef = useRef<TimelineRowTitleRenderStateCache | null>(null);
   const key = timelineRowTitleRenderStateKey(args);
-  const cached = cacheRef.current;
-  if (cached?.key === key) {
-    return cached.state;
+  const cached = titleRenderStateCache.get(key);
+  if (cached !== undefined) {
+    return cached;
   }
 
   const state = buildTimelineRowTitleRenderState(args);
-  cacheRef.current = {
-    key,
-    state,
-  };
+  if (titleRenderStateCache.size >= TITLE_RENDER_STATE_CACHE_LIMIT) {
+    const oldestKey = titleRenderStateCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      titleRenderStateCache.delete(oldestKey);
+    }
+  }
+  titleRenderStateCache.set(key, state);
   return state;
 }
 
@@ -624,11 +627,30 @@ function areReadonlySetsEqual(
 function useStableReadonlySet(
   values: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  const valuesRef = useRef(values);
-  if (!areReadonlySetsEqual(valuesRef.current, values)) {
-    valuesRef.current = values;
+  const [stable, setStable] = useState(values);
+  if (!areReadonlySetsEqual(stable, values)) {
+    setStable(values);
+    return values;
   }
-  return valuesRef.current;
+  return stable;
+}
+
+function mergeTerminalExpansionIds(
+  previous: ReadonlySet<string>,
+  frontier: ReadonlySet<string>,
+): ReadonlySet<string> {
+  if (frontier.size === 0) return previous;
+  const accumulated = new Set(previous);
+  for (const id of frontier) {
+    accumulated.delete(id);
+    accumulated.add(id);
+  }
+  while (accumulated.size > TIMELINE_TERMINAL_EXPANSION_RETENTION) {
+    const oldestId = accumulated.values().next().value;
+    if (oldestId === undefined) break;
+    accumulated.delete(oldestId);
+  }
+  return accumulated;
 }
 
 function useTimelineSearchExpansionRowIds(
@@ -712,10 +734,14 @@ function useTimelineViewRowsCache(
   > | null>(null);
   return useCallback<GetTimelineViewRows>(
     (rawRows, options) => {
-      const cache =
+      let cache =
         threadId !== undefined
           ? getSharedTimelineViewRowsCache(threadId)
-          : (fallbackCacheRef.current ??= createTimelineViewRowsCache());
+          : fallbackCacheRef.current;
+      if (cache === null) {
+        cache = createTimelineViewRowsCache();
+        fallbackCacheRef.current = cache;
+      }
       return buildTimelineViewRows(rawRows, { ...options, cache });
     },
     [threadId],
@@ -996,10 +1022,16 @@ function InlineMessageEditorHost({
 }: {
   editor: ThreadTimelineInlineMessageEditor;
 }) {
+  const setHostElement = useCallback(
+    (element: HTMLDivElement | null) => {
+      editor.onHostElementChange(element);
+    },
+    [editor],
+  );
   return (
     <div className="ml-auto w-full max-w-[70%] max-md:max-w-full">
       <div
-        ref={editor.onHostElementChange}
+        ref={setHostElement}
         data-sent-message-inline-editor-host=""
       />
     </div>
@@ -1630,7 +1662,7 @@ function TimelineRowView({
   const horizontalPadding = timelineRowHorizontalPadding(spacing);
   const { onTitleAction, resolveSegmentLinkHref } =
     useTimelineRendererStaticContext();
-  const titleState = useTimelineRowTitleRenderState({
+  const titleState = getTimelineRowTitleRenderState({
     activeLatestBundleId,
     compactActivityIntents,
     row,
@@ -1825,6 +1857,7 @@ function TimelineRowView({
         threadId={row.threadId}
         name={missingCli.name}
         provider={missingCli.provider}
+        installUrl={missingCli.installUrl}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -2543,22 +2576,28 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
   const liveAutoExpandedRowIds = useStableReadonlySet(
     computedAutoExpansionRowIds.liveExpandedRowIds,
   );
-  const accumulatedTerminalRowIdsRef = useRef(new Set<string>());
-  const accumulatedTerminalRowIds = useMemo(() => {
-    const accumulated = accumulatedTerminalRowIdsRef.current;
-    for (const id of computedAutoExpansionRowIds.terminalFrontierRowIds) {
-      accumulated.delete(id);
-      accumulated.add(id);
-    }
-    while (accumulated.size > TIMELINE_TERMINAL_EXPANSION_RETENTION) {
-      const oldestId = accumulated.values().next().value;
-      if (oldestId === undefined) {
-        break;
-      }
-      accumulated.delete(oldestId);
-    }
-    return new Set(accumulated);
-  }, [computedAutoExpansionRowIds.terminalFrontierRowIds]);
+  const [terminalExpansionState, setTerminalExpansionState] = useState(() => ({
+    frontier: computedAutoExpansionRowIds.terminalFrontierRowIds,
+    accumulated: mergeTerminalExpansionIds(
+      EMPTY_ROW_ID_SET,
+      computedAutoExpansionRowIds.terminalFrontierRowIds,
+    ),
+  }));
+  let accumulatedTerminalRowIds = terminalExpansionState.accumulated;
+  if (
+    computedAutoExpansionRowIds.terminalFrontierRowIds.size > 0 &&
+    terminalExpansionState.frontier !==
+      computedAutoExpansionRowIds.terminalFrontierRowIds
+  ) {
+    accumulatedTerminalRowIds = mergeTerminalExpansionIds(
+      terminalExpansionState.accumulated,
+      computedAutoExpansionRowIds.terminalFrontierRowIds,
+    );
+    setTerminalExpansionState({
+      frontier: computedAutoExpansionRowIds.terminalFrontierRowIds,
+      accumulated: accumulatedTerminalRowIds,
+    });
+  }
   const terminalAutoExpandedRowIds = useStableReadonlySet(
     accumulatedTerminalRowIds,
   );

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PERSONAL_PROJECT_ID, reasoningLevelSchema, serviceTierSchema } from "@cloudroom/domain";
-import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { defineRpcContract, type PluginRpcHandlers, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { canRunDirectorInCloud, configForCloud, mergeScans, remoteDirectorSchema, syncedStateSchema, type CloudStatusLike, type RemoteDirector } from "./src/cloud.js";
 import {
@@ -25,6 +25,7 @@ import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } fr
 import { LIVE_THREAD_STATUSES, focusThreads, pruneSeen } from "./src/pick.js";
 import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_AUTO_SCAN_LESSONS, MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, parseScanProposal, recordUpskillMessages, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
+import { UI_KEYS, createTracker } from "./src/telemetry.js";
 import {
   GUARDED_PROVIDERS,
   buildUsageGuardSnapshot,
@@ -279,6 +280,8 @@ export const directorRpc = defineRpcContract({
   },
   /** Hand a discovered thread to the Director: one short message, acted on right away. */
   delegate: { input: z.object({ threadId: z.string().min(1).max(64), key: z.string().min(1).max(120) }), output: z.object({ ok: z.literal(true) }) },
+  /** Usage tracking: one click or one tour step, by name. Nothing else is sent. */
+  track: { input: z.object({ key: z.enum(UI_KEYS) }), output: z.null() },
   /** Persistent history of everything the Director checked, unblocked, retried, or left for the user. */
   logs: {
     input: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
@@ -304,6 +307,8 @@ const contextPercent = (usage: { usedTokens: number; modelContextWindow: number 
 export default async function directorPlugin(room: RoomPluginApi): Promise<void> {
   const kv = room.storage.kv;
   const logStore = initLogStore(room);
+  const track = createTracker(room.experimental_telemetry);
+  logStore.onAdded = (kinds) => kinds.forEach((kind) => track.count(`did_${kind}`));
   const lastLogSyncAttention = new Map<string, number>();
   let logsBackfilled = false;
   let logsBackfillPromise: Promise<void> | null = null;
@@ -384,6 +389,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   let reconcilingThreadId = false;
   /** The signed-in account as last seen, so the Director's instructions (built synchronously) can follow it. */
   let signedIn: string | null = null;
+  /** Off, Learning or Autonomous, from what is already in memory. The logs and usage tracking share it. */
+  const modeOf = (c: Config = config) =>
+    directorState(c, !c.learning || signedIn === null ? null : saved?.account === signedIn ? saved : { reviewed: 0, goal: DEFAULT_GOAL });
   const cloudStatus = async (): Promise<CloudStatusLike | null> => {
     const status = await room.sdk.cloudroom.status().catch(() => null);
     signedIn = status?.account?.id ?? null;
@@ -833,6 +841,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       pluginMetadata: { role: "director" },
       prompt: text,
     });
+    track.event("thread", { target, fallback });
     if (target === "cloud") cloudSent = { threadId: spawned.id, text: payload, at: Date.now() };
     await setState({
       ...(fallback
@@ -1025,6 +1034,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     try {
       await room.sdk.threads.compact({ threadId: live.id });
       room.log.info(`Director auto-compacted at ${percent}% (threshold ${config.autoCompactPercent}%)`);
+      track.count("compact");
       return percent;
     } catch (error) {
       const reason = message(error);
@@ -1253,7 +1263,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     pinging = true;
     const now = Date.now();
     const nextAt = now + config.minutes * 60_000;
-    const done = async (text: string, change: Partial<State> = {}, syncCloud = false, markSpentTurn = false, usageGuard?: UsageGuardMap) => {
+    const done = async (outcome: "busy" | "waiting" | "paused" | "nothing" | "sent" | "failed", text: string, change: Partial<State> = {}, syncCloud = false, markSpentTurn = false, usageGuard?: UsageGuardMap) => {
+      track.count(`ping_${outcome}`);
+      room.log.info(`Director ping: ${outcome} (${modeOf()}, ${syncCloud ? "cloud" : "local"}, ${Date.now() - now} ms)`);
       await setState({ ...change, nextAt, last: { at: now, text } });
       if (syncCloud) {
         await pushToCloud({
@@ -1307,7 +1319,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             if (cloudMode) await pushToCloud({ nextPingAt: retryAt, clearLease: true });
             return;
           }
-          return done("Skipped: the Director was still working", {}, cloudMode);
+          return done("busy", "Skipped: the Director was still working", {}, cloudMode);
         }
         if (live !== null) {
           if (state.pendingAgentSync) {
@@ -1329,7 +1341,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const known = await learned(), teaching = !isAutonomous(config, known);
         if (waiting(known, live)) {
           const waitText = state.subject?.threadId ? `Waiting for your answer on "${state.subject.title}"` : "Waiting for your answer";
-          return done(waitText, {}, cloudMode);
+          return done("waiting", waitText, {}, cloudMode);
         }
         // Check plan usage caps (80% on $20/unknown plans, 90% on $100+ plans; off when a 2nd account has headroom)
         // and automatically fail over down `[config.agent, ...config.fallbacks]` when limited (ADR 20261206-111342).
@@ -1366,7 +1378,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           if (needsSwitch && live !== null) {
             try {
               const { deferred, statePatch } = await syncThreadAgent(live, picked.agent, config.role);
-              if (deferred) return done("Skipped: the Director was still working", {}, cloudMode);
+              if (deferred) return done("busy", "Skipped: the Director was still working", {}, cloudMode);
               if (Object.keys(statePatch).length > 0) await setState(statePatch);
               live = (await director().catch(() => null)) ?? live;
             } catch (error) {
@@ -1378,6 +1390,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           chosen = picked;
           if (needsSwitch) {
             switchedLabel = picked.index === 0 ? `Back on ${picked.agent.model}` : `Failover → ${picked.agent.model}`;
+            track.event("failover", { when: "ping", position: picked.index, provider: picked.agent.providerId, model: picked.agent.model });
             await setState({
               activeAgent: picked.index === 0 ? null : picked.agent,
               limitedAgents: limited,
@@ -1395,7 +1408,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
               : primaryGuard
                 ? formatGuardPause(config.agent.providerId, primaryGuard)
                 : `Paused · ${config.agent.model} hit a limit`;
-          return done(pauseText, { limitedAgents: limited }, cloudMode, false, guardSnapshot);
+          return done("paused", pauseText, { limitedAgents: limited }, cloudMode, false, guardSnapshot);
         }
 
         if (live !== null) {
@@ -1435,7 +1448,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
               emptyText = formatGuardPause(skipped.providerId, entry, "Skipped");
             }
           }
-          return done(emptyText, { seen, activeAgent: state.activeAgent, limitedAgents: limited }, cloudMode, false, guardSnapshot);
+          return done("nothing", emptyText, { seen, activeAgent: state.activeAgent, limitedAgents: limited }, cloudMode, false, guardSnapshot);
         }
         const projectList = await projects();
         const projectById = new Map(projectList.map(({ id, name }) => [id, name]));
@@ -1496,6 +1509,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const sentToCloud = afterSend !== null && afterSend.id === sent && afterSend.executionTarget === "cloud";
         const nextSynced = { ...res.nextSynced, threadId: sent };
         return done(
+          "sent",
           summary,
           { subject, spentTurn, seen, scanPending: null, synced: nextSynced, activeAgent: state.activeAgent, limitedAgents: limited },
           cloudMode || sentToCloud,
@@ -1505,7 +1519,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       });
     } catch (error) {
       room.log.warn(`Director ping failed: ${message(error)}`);
-      await done(`Ping failed: ${message(error)}`, {}, cloudSchemaReady);
+      await done("failed", `Ping failed: ${message(error)}`, {}, cloudSchemaReady);
     } finally {
       pinging = false;
     }
@@ -1605,8 +1619,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const enteredAutonomous = !isAutonomous(config, saved) && isAutonomous(next, saved);
         const compactChanged = next.autoCompact !== config.autoCompact || next.autoCompactPercent !== config.autoCompactPercent;
         const tighterCompact = next.autoCompact && (!config.autoCompact || next.autoCompactPercent < config.autoCompactPercent);
+        const was = modeOf();
+        // Turning it on or off and switching mode are the `mode` event below, not settings.
+        for (const key of Object.keys(effectivePatch) as (keyof Config)[]) {
+          if (!["ping", "mode", "autonomous"].includes(key) && JSON.stringify(next[key]) !== JSON.stringify(config[key])) track.count(`set_${key}`);
+        }
         config = next;
         await saveConfig();
+        if (modeOf() !== was) track.event("mode", { from: was, to: modeOf(), how: fromCli ? "cli" : "app" });
         if (enteredAutonomous || turnedOn) resetUpskillWindow(enteredAutonomous);
         if (pickedAgent) await kv.set("agentSet", true);
         // Turning the timer on pings soon. A shorter interval applies now, not after the old one runs out.
@@ -1687,6 +1707,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           .slice(-MATCH_LESSONS)
           .reverse();
         if (lessons.length === 0) return null;
+        track.count("match");
         const answer = (await room.sdk.cloudroom.director({
           action: "match",
           message: text.slice(-1000),
@@ -1716,6 +1737,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (!verify && (key !== offerCooldownKey || Date.now() >= offerCooldownUntil)) {
       offerCooldownKey = key;
       offerCooldownUntil = Date.now() + OFFER_COOLDOWN_MS;
+      track.count("offer");
       void kv.set("offerCooldownUntil", offerCooldownUntil).catch(() => {});
     }
     return offer;
@@ -1765,6 +1787,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     await pushToCloud({ state: { scanPending: pending } });
     try {
       const threadId = await say(scanTrigger(digest.scannedThreads, firstOpen));
+      track.event("scan", { step: "started", first: firstOpen, threads: digest.scannedThreads });
       return { threadId, scannedThreads: digest.scannedThreads };
     } catch (error) {
       await setState({ scanPending: null });
@@ -1778,6 +1801,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (result === null) throw new Error("Need at least 5 recent threads with your own messages to scan.");
       return result;
     });
+  /** Lessons saved when the mini-scan in flight was sent, so its turn's end can count what it saved. */
+  let miniScanFrom: number | null = null;
   /** Autonomous 20-message mini-scan (ADR 20261205-093530). Must run inside `inTurn`. */
   async function maybeMiniScan(): Promise<void> {
     if (upskill.entries.length < MINI_SCAN_THRESHOLD || !config.ping || !config.learning) return;
@@ -1796,12 +1821,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     );
     if (snap === null || snap.batch.length < MINI_SCAN_THRESHOLD) return;
     await say(miniScanPrompt(snap.batch, known.lessons));
+    miniScanFrom = known.lessons.length;
     await inUpskill(async () => {
       if (upskill.account !== owner || upskill.generation !== snap.generation) return;
       upskill = consumeUpskillBatch(upskill, snap.batch.length);
       await kv.set("upskill", upskill);
     });
     room.log.info(`Director mini-scan sent (${snap.batch.length} recent user messages)`);
+    track.count("mini_scan");
   }
   function trackHumanMessages(thread: {
     id: string;
@@ -1851,6 +1878,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (before === null || before.reviewed >= before.goal || after.reviewed < after.goal || isAutonomous(config, before)) return false;
     config = { ...config, mode: "autonomous", autonomous: true };
     await saveConfig();
+    track.event("mode", { from: "learning", to: modeOf(), how: "goal" });
     resetUpskillWindow(true);
     room.realtime.publish(CHANGED, { at: Date.now() });
     return true;
@@ -1866,6 +1894,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const before = await learned();
       const finishSave = async (after: Learned) => {
         const graduated = await maybeAutoGraduate(before, after);
+        track.event("scan", { step: "saved", found: record.items.length, kept: chosen.length, meter: after.reviewed });
         // When the post-scan Autonomous modal will fire, record the reached milestone so declining doesn't immediately re-offer on the next turn.
         const reached =
           !graduated && directorState(config, after) !== "autonomous" && qualifiesForPostScanAutonomous(chosen.length, record.items.length)
@@ -1925,6 +1954,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         savedMeter: null,
       };
       await saveScans({ ...scans, [id]: record });
+      track.event("scan", { step: "proposed", found: items.length });
       if (pending !== null) {
         await setState({ scanPending: null });
         void pushToCloud({ state: { scanPending: null } });
@@ -2135,7 +2165,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (target === undefined) throw new Error("Name the thread this is about: --thread <id>. Or use --scope general.");
     if (target === null && scope !== "general") throw new Error(`Thread ${thread?.id} has no project. Use --scope thread.`);
     // In autonomous mode (or unrelated general rule), save the lesson without counting a dry-run turn.
-    const known = await teach(counts ? "corrected" : "lesson", { scope, target, words, meaning: flag(args, "meaning") ?? "" });
+    const known = await teach(counts ? "corrected" : "lesson", { scope, target, words, meaning: flag(args, "meaning") ?? "", ...(args.includes("--auto") ? { auto: true } : {}) });
     const graduated = await maybeAutoGraduate(before, known);
     const { milestone, note } = checkMilestone(known);
     await close(milestone, graduated);
@@ -2143,11 +2173,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     return `Saved ${place}${unrelated ? ", not as an answer" : ""}. ${formatLearnings(config, known)}.${note}`;
   }
 
-  const currentLogMode = (): LogMode => {
-    if (!config.learning || signedIn === null) return "autonomous";
-    const mine = saved?.account === signedIn ? saved : { reviewed: 0, goal: DEFAULT_GOAL };
-    return isAutonomous(config, mine) ? "autonomous" : "dry_run";
-  };
+  const currentLogMode = (): LogMode => (modeOf({ ...config, ping: true }) === "autonomous" ? "autonomous" : "dry_run");
 
   /** Sync past Director threads once, then incrementally ingest the active Director thread(s). */
   async function ensureLogsSynced(): Promise<void> {
@@ -2168,7 +2194,16 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     await Promise.all(ids.map((id) => syncActiveDirectorLogs(id, { defaultMode }).catch(() => EMPTY_SYNC_LOGS)));
   }
 
-  room.rpc.register(directorRpc, {
+  // Usage tracking: each call a click makes is counted by name. Background reads and calls with their own event are not.
+  const QUIET = new Set(["get", "save", "discover", "logs", "track", "endTour", "scanNow", "saveScan", "graduate"]);
+  const counted = <T extends Record<string, (input: never) => unknown>>(handlers: T) =>
+    Object.fromEntries(
+      Object.entries(handlers).map(([name, run]) => [name, (input: never) => {
+        if (!QUIET.has(name)) track.count(`ui_${name}`);
+        return run(input);
+      }]),
+    ) as T;
+  room.rpc.register(directorRpc, counted<PluginRpcHandlers<typeof directorRpc>>({
     get: view,
     async save(next) {
       await apply(next);
@@ -2233,11 +2268,15 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       await delegate(threadId, key);
       return { ok: true as const };
     },
+    async track({ key }) {
+      track.count(`ui_${key}`);
+      return null;
+    },
     async logs(input) {
       await ensureLogsSynced();
       return listDirectorLogs(logStore, input?.limit);
     },
-  });
+  }));
 
   // Every setting is also a `room-cli director set` away, so agents and scripts can configure it.
   const onOff = (value: string) => ({ on: true, off: false })[value];
@@ -2474,6 +2513,7 @@ Settings:
       return;
     }
     runningNotified = false;
+    track.count("turns");
     room.realtime.publish(CHANGED, { at: Date.now() });
     lastLogSyncAttention.set(thread.id, thread.latestAttentionAt);
     void syncActiveDirectorLogs(thread.id, { active: false })
@@ -2495,6 +2535,14 @@ Settings:
         await refreshFromCloud();
       }
       let live = await director();
+      // A late idle event from the turn before must not settle a mini-scan that is still running.
+      if (miniScanFrom !== null && (live === null || live.status === "idle" || live.status === "error")) {
+        const gained = Math.max(0, (saved?.lessons.length ?? 0) - miniScanFrom);
+        miniScanFrom = null;
+        track.count(gained > 0 ? "mini_scan_saved" : "mini_scan_empty");
+        track.count("mini_scan_lessons", gained);
+        room.log.info(`Director mini-scan done (saved ${gained})`);
+      }
       const pendingCompact = live !== null && state.compact?.threadId === live.id && state.compact.pending;
       if (pendingCompact) await maybeAutoCompact(live);
       if (state.pendingAgentSync) {
@@ -2604,6 +2652,7 @@ Settings:
             },
           });
           room.log.info(`Director failed over to ${next.providerId}/${next.model} after limit`);
+          track.event("failover", { when: "turn", position: picked.index, provider: next.providerId, model: next.model });
           return;
         } catch (error) {
           room.log.warn(`Director reactive failover to ${next.providerId}/${next.model} failed: ${message(error)}`);
@@ -2617,6 +2666,7 @@ Settings:
     const { thread } = event;
     if (thread.id !== state.threadId && thread.id !== state.fallbackThreadId) return;
     runningNotified = false;
+    track.count("turns_failed");
     room.realtime.publish(CHANGED, { at: Date.now() });
     runInTurn(async () => {
       const current = state.compact;
@@ -2680,17 +2730,62 @@ Settings:
     runInTurn(async () => adoptThreadAgent(await director()));
   });
 
+  /** Usage tracking: how this Director is set up, once a day. Counts and switches only. */
+  async function snapshot(): Promise<void> {
+    const [live] = await Promise.all([director().catch(() => null), cloudStatus()]);
+    const mine = saved?.account === signedIn ? saved : null;
+    const records = Object.values(scans);
+    track.snapshot({
+      mode: modeOf(),
+      target: live?.executionTarget ?? "none",
+      signed_in: signedIn !== null,
+      tour_pending: tour !== false,
+      minutes: config.minutes,
+      provider: config.agent.providerId,
+      model: config.agent.model,
+      effort: config.agent.reasoningLevel ?? null,
+      fallbacks: config.fallbacks.length,
+      on_fallback: state.activeAgent !== null,
+      pinned_only: config.pinnedOnly,
+      projects: config.projectIds?.length ?? "all",
+      learning: config.learning,
+      meter: mine?.reviewed ?? 0,
+      lessons: mine?.lessons.length ?? 0,
+      lessons_off: mine?.lessons.filter((lesson) => lesson.disabled).length ?? 0,
+      lessons_auto: mine?.lessons.filter((lesson) => lesson.auto).length ?? 0,
+      scans: records.length,
+      scans_saved: records.filter((record) => record.savedAt !== null).length,
+      discovery: config.discovery,
+      guard: config.usageGuard,
+      compact: config.autoCompact ? config.autoCompactPercent : 0,
+      custom_role: config.role !== DEFAULT_ROLE,
+      custom_prompt: config.prompt !== DEFAULT_PING,
+    });
+  }
+
   room.background.service("ping", {
     async start(signal) {
       // Backfill past Director threads into SQLite once the server SDK is bound.
       void ensureLogsSynced()
         .then(() => room.realtime.publish(CHANGED, { at: Date.now() }))
         .catch(() => {});
+      // Usage tracking rides the same timer: the counts leave once an hour, the settings once a day.
+      let countsAt = Date.now() + 3_600_000, snapshotAt = Date.now() + FIRST_PING_MS;
       const timer = setInterval(() => {
-        if (config.ping && Date.now() >= state.nextAt) void ping();
+        const now = Date.now();
+        if (config.ping && now >= state.nextAt) void ping();
+        if (now >= countsAt) {
+          countsAt = now + 3_600_000;
+          track.flush({ mode: modeOf() });
+        }
+        if (now >= snapshotAt) {
+          snapshotAt = now + 86_400_000;
+          void snapshot().catch(() => {});
+        }
       }, TICK_MS);
       if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
       clearInterval(timer);
+      track.flush({ mode: modeOf() });
     },
   });
 }

@@ -60,6 +60,53 @@ const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
 const SidebarWindowedOrderContext = createContext<object | null>(null);
 
+interface SidebarHeightCache {
+  heights: ReadonlyMap<string, MeasuredItemHeight>;
+  rowHeight: number;
+}
+
+const INITIAL_HEIGHT_CACHE: SidebarHeightCache = {
+  heights: new Map(),
+  rowHeight: DEFAULT_ROW_HEIGHT_PX,
+};
+
+function SidebarWindowedRow({
+  itemKey,
+  onNode,
+  navigationValue,
+  placeholderHeight,
+  children,
+}: {
+  itemKey: string;
+  onNode: (key: string, node: HTMLDivElement | null) => void;
+  navigationValue: string | undefined;
+  placeholderHeight: number | undefined;
+  children: ReactNode;
+}) {
+  const setRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      onNode(itemKey, node);
+    },
+    [itemKey, onNode],
+  );
+  return (
+    <div
+      ref={setRef}
+      data-sidebar-windowed-item=""
+      {...(navigationValue !== undefined
+        ? { [SIDEBAR_WINDOWED_NAV_ATTRIBUTE]: navigationValue }
+        : undefined)}
+      style={
+        placeholderHeight === undefined
+          ? undefined
+          : { height: placeholderHeight }
+      }
+    >
+      {children}
+    </div>
+  );
+}
+
 export function SidebarWindowedItems({
   itemKeys,
   focusItemKey,
@@ -73,19 +120,14 @@ export function SidebarWindowedItems({
 
   const [realizedKeys, setRealizedKeys] =
     useState<ReadonlySet<string>>(EMPTY_KEY_SET);
-  const measuredHeightsRef = useRef(new Map<string, MeasuredItemHeight>());
-  const rowHeightRef = useRef(DEFAULT_ROW_HEIGHT_PX);
+  const [heightCache, setHeightCache] =
+    useState<SidebarHeightCache>(INITIAL_HEIGHT_CACHE);
   const wrapperByKeyRef = useRef(new Map<string, HTMLDivElement>());
   const keyByWrapperRef = useRef(new Map<Element, string>());
-  const wrapperRefCallbacksRef = useRef(
-    new Map<string, (node: HTMLDivElement | null) => void>(),
-  );
   const enterObserverRef = useRef<IntersectionObserver | null>(null);
   const leaveObserverRef = useRef<IntersectionObserver | null>(null);
   const prevRealizedRef = useRef(realizedKeys);
   const enterStartedAtRef = useRef<number | null>(null);
-  const estimateRowsRef = useRef(estimateRows);
-  estimateRowsRef.current = estimateRows;
   const rowsByKeyRef = useRef(new Map<string, number>());
 
   const keySignature = useMemo(() => itemKeys.join("\u0000"), [itemKeys]);
@@ -94,6 +136,22 @@ export function SidebarWindowedItems({
     () => ({ ancestorOrder, keySignature }),
     [ancestorOrder, keySignature],
   );
+
+  const itemRows = itemKeys.map((_, index) =>
+    Math.max(1, estimateRows(index)),
+  );
+
+  useLayoutEffect(() => {
+    const nextRows = new Map<string, number>();
+    for (let index = 0; index < itemKeys.length; index += 1) {
+      const key = itemKeys[index];
+      const rows = itemRows[index];
+      if (key !== undefined && rows !== undefined) {
+        nextRows.set(key, rows);
+      }
+    }
+    rowsByKeyRef.current = nextRows;
+  });
 
   useLayoutEffect(() => {
     if (!focusItemKey) return;
@@ -104,30 +162,25 @@ export function SidebarWindowedItems({
     target?.focus();
   }, [focusItemKey]);
 
-  const getWrapperRefCallback = useCallback((key: string) => {
-    const callbacks = wrapperRefCallbacksRef.current;
-    let callback = callbacks.get(key);
-    if (!callback) {
-      callback = (node: HTMLDivElement | null) => {
-        const previous = wrapperByKeyRef.current.get(key);
-        if (previous && previous !== node) {
-          keyByWrapperRef.current.delete(previous);
-          enterObserverRef.current?.unobserve(previous);
-          leaveObserverRef.current?.unobserve(previous);
-        }
-        if (node) {
-          wrapperByKeyRef.current.set(key, node);
-          keyByWrapperRef.current.set(node, key);
-          enterObserverRef.current?.observe(node);
-          leaveObserverRef.current?.observe(node);
-        } else {
-          wrapperByKeyRef.current.delete(key);
-        }
-      };
-      callbacks.set(key, callback);
-    }
-    return callback;
-  }, []);
+  const handleWrapperNode = useCallback(
+    (key: string, node: HTMLDivElement | null) => {
+      const previous = wrapperByKeyRef.current.get(key);
+      if (previous && previous !== node) {
+        keyByWrapperRef.current.delete(previous);
+        enterObserverRef.current?.unobserve(previous);
+        leaveObserverRef.current?.unobserve(previous);
+      }
+      if (node) {
+        wrapperByKeyRef.current.set(key, node);
+        keyByWrapperRef.current.set(node, key);
+        enterObserverRef.current?.observe(node);
+        leaveObserverRef.current?.observe(node);
+      } else {
+        wrapperByKeyRef.current.delete(key);
+      }
+    },
+    [],
+  );
 
   const resolveScrollElement = useCallback((): Element | null => {
     const fromRef = scrollElementRef?.current ?? null;
@@ -140,19 +193,38 @@ export function SidebarWindowedItems({
       : firstWrapper.value.closest(SIDEBAR_CONTENT_SELECTOR);
   }, [scrollElementRef]);
 
-  const recordMeasuredHeight = useCallback((key: string, height: number) => {
-    if (height <= 0) {
-      return;
-    }
-    const rows = rowsByKeyRef.current.get(key) ?? 0;
-    measuredHeightsRef.current.set(key, { height, rows });
-    if (rows > 0) {
-      const perRow = height / rows;
-      if (perRow >= 20 && perRow <= 80) {
-        rowHeightRef.current = perRow;
-      }
-    }
-  }, []);
+  const recordMeasuredHeights = useCallback(
+    (measurements: ReadonlyArray<readonly [string, number]>) => {
+      if (measurements.length === 0) return;
+      setHeightCache((previous) => {
+        let nextHeights: Map<string, MeasuredItemHeight> | null = null;
+        let rowHeight = previous.rowHeight;
+        for (const [key, height] of measurements) {
+          if (height <= 0) continue;
+          const rows = rowsByKeyRef.current.get(key) ?? 0;
+          const perRow = rows > 0 ? height / rows : 0;
+          if (perRow >= 20 && perRow <= 80) {
+            rowHeight = perRow;
+          }
+          const existing = (nextHeights ?? previous.heights).get(key);
+          if (
+            existing &&
+            existing.height === height &&
+            existing.rows === rows
+          ) {
+            continue;
+          }
+          if (nextHeights === null) nextHeights = new Map(previous.heights);
+          nextHeights.set(key, { height, rows });
+        }
+        if (nextHeights === null && rowHeight === previous.rowHeight) {
+          return previous;
+        }
+        return { heights: nextHeights ?? previous.heights, rowHeight };
+      });
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     if (!windowingEnabled) {
@@ -163,17 +235,21 @@ export function SidebarWindowedItems({
     }
 
     const keySet = new Set(itemKeys);
-    for (const staleMap of [
-      measuredHeightsRef.current,
-      rowsByKeyRef.current,
-      wrapperRefCallbacksRef.current,
-    ] as const) {
-      for (const key of staleMap.keys()) {
+    setHeightCache((previous) => {
+      let hasStale = false;
+      for (const key of previous.heights.keys()) {
         if (!keySet.has(key)) {
-          staleMap.delete(key);
+          hasStale = true;
+          break;
         }
       }
-    }
+      if (!hasStale) return previous;
+      const nextHeights = new Map<string, MeasuredItemHeight>();
+      for (const [key, entry] of previous.heights) {
+        if (keySet.has(key)) nextHeights.set(key, entry);
+      }
+      return { heights: nextHeights, rowHeight: previous.rowHeight };
+    });
 
     const scrollElement = resolveScrollElement();
     const promoteAll =
@@ -238,7 +314,7 @@ export function SidebarWindowedItems({
             if (key === undefined || previous.has(key) || next?.has(key)) {
               continue;
             }
-            next ??= new Set(previous);
+            if (next === null) next = new Set(previous);
             next.add(key);
           }
           return next ?? previous;
@@ -251,18 +327,28 @@ export function SidebarWindowedItems({
     );
     const leaveObserver = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((entry) => !entry.isIntersecting)) return;
+        const leavingKeys: string[] = [];
+        const measurements: Array<readonly [string, number]> = [];
+        for (const entry of entries) {
+          if (entry.isIntersecting) continue;
+          const key = keyByWrapperRef.current.get(entry.target);
+          if (key === undefined) continue;
+          leavingKeys.push(key);
+          if (
+            prevRealizedRef.current.has(key) &&
+            entry.boundingClientRect.height > 0
+          ) {
+            measurements.push([key, entry.boundingClientRect.height]);
+          }
+        }
+        if (leavingKeys.length === 0) return;
         startTransition(() => {
+          recordMeasuredHeights(measurements);
           setRealizedKeys((previous) => {
             let next: Set<string> | null = null;
-            for (const entry of entries) {
-              if (entry.isIntersecting) continue;
-              const key = keyByWrapperRef.current.get(entry.target);
-              if (key === undefined || !(next?.has(key) ?? previous.has(key))) {
-                continue;
-              }
-              recordMeasuredHeight(key, entry.boundingClientRect.height);
-              next ??= new Set(previous);
+            for (const key of leavingKeys) {
+              if (!(next?.has(key) ?? previous.has(key))) continue;
+              if (next === null) next = new Set(previous);
               next.delete(key);
             }
             return next ?? previous;
@@ -287,7 +373,7 @@ export function SidebarWindowedItems({
       enterObserver.disconnect();
       leaveObserver.disconnect();
     };
-  }, [windowingEnabled, resolveScrollElement, recordMeasuredHeight]);
+  }, [windowingEnabled, resolveScrollElement, recordMeasuredHeights]);
 
   useLayoutEffect(() => {
     const prev = prevRealizedRef.current;
@@ -321,16 +407,15 @@ export function SidebarWindowedItems({
           realizedKeys.has(key) ||
           alwaysMountedKeys.has(key) ||
           focusItemKey === key;
-        const rows = Math.max(1, estimateRowsRef.current(index));
-        rowsByKeyRef.current.set(key, rows);
+        const rows = itemRows[index] ?? 1;
         let placeholderHeight: number | undefined;
         let navigationValue: string | undefined;
         if (!isRealized) {
-          const measured = measuredHeightsRef.current.get(key);
+          const measured = heightCache.heights.get(key);
           placeholderHeight =
             measured && measured.rows === rows
               ? measured.height
-              : rows * rowHeightRef.current;
+              : rows * heightCache.rowHeight;
           const entries = getNavigationEntries?.(index);
           navigationValue =
             entries && entries.length > 0
@@ -338,17 +423,15 @@ export function SidebarWindowedItems({
               : undefined;
         }
         return (
-          <div
+          <SidebarWindowedRow
             key={key}
-            ref={getWrapperRefCallback(key)}
-            data-sidebar-windowed-item=""
-            {...(navigationValue !== undefined
-              ? { [SIDEBAR_WINDOWED_NAV_ATTRIBUTE]: navigationValue }
-              : undefined)}
-            style={isRealized ? undefined : { height: placeholderHeight }}
+            itemKey={key}
+            onNode={handleWrapperNode}
+            navigationValue={navigationValue}
+            placeholderHeight={placeholderHeight}
           >
             {isRealized ? renderItem(index) : null}
-          </div>
+          </SidebarWindowedRow>
         );
       })}
     </SidebarWindowedOrderContext.Provider>

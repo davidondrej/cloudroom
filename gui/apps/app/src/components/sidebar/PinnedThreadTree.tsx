@@ -115,11 +115,9 @@ const PinnedRootItem = memo(function PinnedRootItem({
     <ThreadTreeNodeRow
       projectId={node.thread.projectId}
       node={node}
-      depthOffset={0}
       sectionDnd={sectionDnd}
       selectedThreadId={selectedThreadId}
       collapsedThreadIds={collapsedThreadIds}
-      variant="section"
       onProjectSelect={onProjectSelect}
       onToggleThreadCollapsed={onToggleThreadCollapsed}
       consumeClickSuppression={consumeClickSuppression}

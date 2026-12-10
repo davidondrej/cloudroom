@@ -175,6 +175,11 @@ class CloudroomService {
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
   runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }
   wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent?: boolean) { return this.rt.wakeAhead(threadId, trigger, warmAgent); }
+  retryReconnect(threadId: string) {
+    const sandbox = sandboxThread(binding(this.rt.host.db, threadId)?.coreUrl ?? "");
+    if (sandbox) this.sandboxes.retryNow(sandbox);
+    return this.delivery.deliver(threadId);
+  }
   preload(threadIds: string[]) { return this.rt.preload(threadIds); }
 
   // Account & logins

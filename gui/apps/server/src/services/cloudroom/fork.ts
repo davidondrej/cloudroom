@@ -704,7 +704,7 @@ const CLEANUP_TIMEOUT = 15_000;
 /** Removes one transfer's files: its archive, the archive's file list, or its bundle (and the lock `git bundle` writes first). */
 const removeTransfer = (id: string) => `rm -f ${["tgz", "tgz.list", "bundle", "bundle.lock"].map((end) => `~/.cache/cloudroom/${id}.${end}`).join(" ")}`;
 /** Deletes transfer files a cut-off pack or landing left behind, once a day old, so no running transfer loses one (#2222). */
-const SWEEP = String.raw`find ~/.cache/cloudroom -maxdepth 1 -type f \( -name 'child_*' -o -name 'fork_*' \) \( -name '*.tgz' -o -name '*.tgz.list' -o -name '*.bundle' -o -name '*.bundle.lock' \) -mmin +1440 -delete >/dev/null 2>&1`;
+const SWEEP = String.raw`find ~/.cache/cloudroom -maxdepth 1 -type f \( -name 'child_*' -o -name 'fork_*' -o -name 'teleport_*' \) \( -name '*.tgz' -o -name '*.tgz.list' -o -name '*.bundle' -o -name '*.bundle.lock' \) -mmin +1440 -delete >/dev/null 2>&1`;
 
 function codeScript(workspace: string, id: string, thin: boolean): string {
   const ref = `refs/cloudroom/${id}`;

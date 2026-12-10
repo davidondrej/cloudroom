@@ -7,6 +7,8 @@ import {
   useSyncExternalStore,
 } from "react";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useStore } from "jotai";
+import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { matchPath, useLocation, useNavigate } from "react-router";
 import type {
   PromptMentionResource,
@@ -87,6 +89,7 @@ import {
   getCachedThreadListPlaceholder,
 } from "@/hooks/cache-owners/query-cache";
 import { useAppNavigationHost } from "@/lib/app-navigation-host";
+import { openThreadInSplit } from "@/lib/split-layout/openThreadInSplit";
 import { useOptionalQuickCreateProject } from "@/hooks/useQuickCreateProject";
 import { normalizeExperimentalFileOpenOptions } from "@/lib/live-file-navigation";
 import { deprecatedAlias } from "@/lib/plugin-sdk-deprecated-aliases";
@@ -325,6 +328,8 @@ export function useRoomNavigate(): RoomNavigate {
   const queryClient = useContext(QueryClientContext);
   const appNavigation = useAppNavigationHost();
   const setRootComposeProjectId = useSetRootComposeProjectId();
+  const store = useStore();
+  const isCompact = useIsCompactViewport();
   // A ref: the controller is a new object on every provider render, and navigate must keep its identity.
   const quickCreateProject = useOptionalQuickCreateProject();
   const quickCreateProjectRef = useRef(quickCreateProject);
@@ -334,6 +339,22 @@ export function useRoomNavigate(): RoomNavigate {
   const toThread = useCallback(
     (threadId: string, options?: { split?: boolean; replace?: boolean }) => {
       const navOptions = options?.replace ? { replace: true } : undefined;
+      const open = (projectId: string) => {
+        if (!options?.split) {
+          return navigate(
+            getThreadRoutePath({ projectId, threadId }),
+            navOptions,
+          );
+        }
+        openThreadInSplit({
+          store,
+          navigate: (route, splitOptions) =>
+            void navigate(route, navOptions ?? splitOptions),
+          projectId,
+          threadId,
+          isCompact,
+        });
+      };
       const cached =
         queryClient?.getQueryData<ThreadResponse>(threadQueryKey(threadId)) ??
         (queryClient
@@ -341,10 +362,7 @@ export function useRoomNavigate(): RoomNavigate {
             findSidebarNavigationThreadPlaceholder(queryClient, threadId))
           : undefined);
       if (cached) {
-        void navigate(
-          getThreadRoutePath({ projectId: cached.projectId, threadId }),
-          navOptions,
-        );
+        void open(cached.projectId);
         return;
       }
       void sdk.threads
@@ -354,14 +372,11 @@ export function useRoomNavigate(): RoomNavigate {
             threadQueryKey(thread.id),
             (previous) => previous ?? thread,
           );
-          return navigate(
-            getThreadRoutePath({ projectId: thread.projectId, threadId }),
-            navOptions,
-          );
+          return open(thread.projectId);
         })
         .catch(() => navigate(`/threads/${threadId}`, navOptions));
     },
-    [navigate, queryClient],
+    [isCompact, navigate, queryClient, store],
   );
   const toProject = useCallback(
     (projectId: string) => {

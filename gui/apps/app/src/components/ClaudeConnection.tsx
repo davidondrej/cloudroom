@@ -716,18 +716,18 @@ export function useInstallPercent(since: number | null | undefined): number | nu
   return since ? installPercent(since, now) : null;
 }
 
-/** Claude Code installs before Cloud sign-in when it's missing, and shows it (ADR 20261111-123959). */
-function InstallProgress({ since }: { since: number }) {
+/** A CLI install shows itself: Claude Code before Cloud sign-in, or `label` in a thread's missing-CLI row (ADR 20261111-123959). */
+export function InstallProgress({ since, label = "Installing Claude Code" }: { since: number; label?: string }) {
   const now = useTicking(since);
   const percent = installPercent(since, now);
   const seconds = Math.max(0, Math.floor((now - since) / 1000));
   return (
     <div className="space-y-1.5">
       <p className="flex justify-between text-muted-foreground">
-        <span>Installing Claude Code</span>
+        <span>{label}</span>
         <span className="tabular-nums">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</span>
       </p>
-      <div role="progressbar" aria-label="Installing Claude Code" className="h-1 overflow-hidden rounded-full bg-muted">
+      <div role="progressbar" aria-label={label} className="h-1 overflow-hidden rounded-full bg-muted">
         <div
           className="h-full rounded-full bg-primary transition-[width] duration-1000 ease-linear"
           style={{ width: `${percent}%` }}

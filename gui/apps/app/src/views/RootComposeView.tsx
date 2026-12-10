@@ -99,6 +99,7 @@ import {
   FORK_THREAD_CREATE_SEED_LOCATION_STATE_KEY,
   type ForkThreadCreateSeed,
 } from "@cloudroom/client-core";
+import { recordModelPickAtom } from "@/lib/model-usage";
 import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
 import {
   readInitialPromptFromSearch,
@@ -665,6 +666,9 @@ export function RootComposeView() {
         );
         if (firstAgent) {
           reportFirstAgentStep("done", firstAgent.inCloud ? "cloud" : "local");
+        } else if (forkSeed === null && request.model) {
+          // Only threads started by hand count toward the model picker's order.
+          jotaiStore.set(recordModelPickAtom, request.providerId, request.model);
         }
         await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
         setLastCreatedThreadId(thread.id);

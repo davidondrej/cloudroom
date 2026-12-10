@@ -13,6 +13,7 @@ import {
   hostProviderCliStatusQueryKey,
   threadQueryKey,
 } from "@/hooks/queries/query-keys";
+import { sdk } from "@/lib/sdk";
 import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 import { systemRow } from "@/test/fixtures/thread-timeline-rows";
 import { StoryCard, StoryRow } from "../../../../../.ladle/story-card";
@@ -205,7 +206,8 @@ const systemThreadStartClaudeMissing: TimelineNonOperationSystemRow = systemRow(
   },
 );
 
-function MissingCliPreview() {
+/** `setup`: the install never ends, so the progress stays up. `stuck`: this computer offers no install. */
+function MissingCliPreview({ state }: { state: "setup" | "stuck" | "ready" }) {
   const queryClient = useQueryClient();
   useState(() => {
     const environment = makeEnvironment();
@@ -216,17 +218,21 @@ function MissingCliPreview() {
     queryClient.setQueryData(environmentQueryKey(environment.id), environment);
     queryClient.setQueryData(hostProviderCliStatusQueryKey(HOST_IDS.local), {
       "claude-code": makeProviderCliStatus("claude-code", {
-        installed: false,
+        installed: state === "ready",
         installSource: "notInstalled",
         executablePath: null,
         currentVersion: null,
-        installAction: {
-          kind: "install",
-          label: "Install",
-          command: "curl -fsSL https://claude.ai/install.sh | bash",
-        },
+        installAction:
+          state === "setup"
+            ? {
+                kind: "install",
+                label: "Install",
+                command: "curl -fsSL https://claude.ai/install.sh | bash",
+              }
+            : null,
       }),
     });
+    sdk.hosts.installProviderCli = () => new Promise(() => {});
   });
   return <ErrorRowsPreview rows={[systemThreadStartClaudeMissing]} />;
 }
@@ -312,11 +318,22 @@ export function Errors() {
           rows={[systemThreadStartModuleMissing]}
         />
       </StoryRow>
+    </StoryCard>
+  );
+}
+
+/** One state per page: the row's install queue and thread are shared. `?cli=setup|stuck|ready`. */
+export function MissingCli() {
+  const state = new URLSearchParams(window.location.search).get("cli");
+  return (
+    <StoryCard>
       <StoryRow
         label="system/error — provider CLI missing"
-        hint="replaced by an install prompt with Install and Retry buttons"
+        hint="a setup step with progress; a warning, the install page and Retry only when nothing can install"
       >
-        <MissingCliPreview />
+        <MissingCliPreview
+          state={state === "stuck" || state === "ready" ? state : "setup"}
+        />
       </StoryRow>
     </StoryCard>
   );

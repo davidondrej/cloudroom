@@ -899,7 +899,8 @@ export function createApp(
             },
             pluginService,
           ),
-        onClose: () => onDaemonSocketClose(deps, websocketContext.sessionId),
+        onClose: (event) =>
+          onDaemonSocketClose(deps, websocketContext.sessionId, event.code),
       };
     }),
   );

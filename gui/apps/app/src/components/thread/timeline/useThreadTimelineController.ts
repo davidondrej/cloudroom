@@ -32,6 +32,18 @@ const TIMELINE_CONTROLLER_PROPS_WITH_ROWS: TimelineQueryResultProp[] = [
 export const TIMELINE_CONTROLLER_PROPS_WITHOUT_ROWS: TimelineQueryResultProp[] =
   [...TIMELINE_CONTROLLER_PROPS_WITH_ROWS, "isFetching"];
 
+async function runWithLoadingFlag(
+  setLoading: (loading: boolean) => void,
+  work: () => Promise<void>,
+): Promise<void> {
+  setLoading(true);
+  try {
+    await work();
+  } finally {
+    setLoading(false);
+  }
+}
+
 interface UseThreadTimelineControllerArgs {
   enabled?: boolean;
   surfaceKey?: string;
@@ -177,63 +189,62 @@ export function useThreadTimelineController({
       return;
     }
 
-    setIsLoadingOlderTimelineRows(true);
-    try {
-      const response = await sdk.threads.timeline({
-        beforeAnchorId: nextOlderCursor.anchorId,
-        beforeAnchorSeq: String(nextOlderCursor.anchorSeq),
-        threadId,
-      });
-      const olderRows = [...response.rows];
-      updateLoadedTimeline((current) => {
-        if (
-          current.surfaceKey !== surfaceKey ||
-          !areTimelinePaginationCursorsEqual({
-            left: current.olderCursor,
-            right: nextOlderCursor,
-          })
-        ) {
-          return current;
-        }
-        return {
-          ...current,
-          olderCursor: response.timelinePage.olderCursor,
-          rows: prependOlderTimelineRows({
-            loadedRows: current.rows,
-            olderRows,
-          }),
-        };
-      });
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !isStaleTimelinePaginationCursorError(error)
-      ) {
-        throw error;
-      }
-
-      const latestTimelineResult = await refetchLatestTimeline();
-      const recoveredLatestTimeline =
-        latestTimelineResult.data ?? latestTimeline;
-      updateLoadedTimeline((current) => {
-        if (current.surfaceKey !== surfaceKey) {
-          return current;
-        }
-        if (!recoveredLatestTimeline) {
+    await runWithLoadingFlag(setIsLoadingOlderTimelineRows, async () => {
+      try {
+        const response = await sdk.threads.timeline({
+          beforeAnchorId: nextOlderCursor.anchorId,
+          beforeAnchorSeq: String(nextOlderCursor.anchorSeq),
+          threadId,
+        });
+        const olderRows = [...response.rows];
+        updateLoadedTimeline((current) => {
+          if (
+            current.surfaceKey !== surfaceKey ||
+            !areTimelinePaginationCursorsEqual({
+              left: current.olderCursor,
+              right: nextOlderCursor,
+            })
+          ) {
+            return current;
+          }
           return {
             ...current,
-            olderCursor: null,
+            olderCursor: response.timelinePage.olderCursor,
+            rows: prependOlderTimelineRows({
+              loadedRows: current.rows,
+              olderRows,
+            }),
           };
-        }
-        return recoverLoadedTimelineAfterStaleCursor({
-          current,
-          latestTimeline: recoveredLatestTimeline,
-          surfaceKey,
         });
-      });
-    } finally {
-      setIsLoadingOlderTimelineRows(false);
-    }
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !isStaleTimelinePaginationCursorError(error)
+        ) {
+          throw error;
+        }
+
+        const latestTimelineResult = await refetchLatestTimeline();
+        const recoveredLatestTimeline =
+          latestTimelineResult.data ?? latestTimeline;
+        updateLoadedTimeline((current) => {
+          if (current.surfaceKey !== surfaceKey) {
+            return current;
+          }
+          if (!recoveredLatestTimeline) {
+            return {
+              ...current,
+              olderCursor: null,
+            };
+          }
+          return recoverLoadedTimelineAfterStaleCursor({
+            current,
+            latestTimeline: recoveredLatestTimeline,
+            surfaceKey,
+          });
+        });
+      }
+    });
   }, [
     enabled,
     isLoadingOlderTimelineRows,

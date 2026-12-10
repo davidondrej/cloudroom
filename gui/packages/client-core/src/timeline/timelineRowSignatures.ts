@@ -95,6 +95,10 @@ function presentationSignature(
     presentation.suppress ?? null,
     presentation.tint?.light ?? null,
     presentation.tint?.dark ?? null,
+    presentation.badge?.glyph ?? null,
+    presentation.badge?.label ?? null,
+    presentation.badge?.hint ?? null,
+    presentation.badge?.tone ?? null,
   ]);
 }
 

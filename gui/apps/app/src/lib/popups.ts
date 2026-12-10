@@ -11,7 +11,7 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; localHandoff?: LocalHandoff | null };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
 const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
@@ -146,15 +146,17 @@ export function usePlanLoopsPopup() {
   return { offer, save, refresh };
 }
 
-/** The first-strike banner, riding on the shared pop-up query. `confirm` closes it at once and saves "I understand". */
+/** The first-strike / soft-strike warning banner, riding on the shared pop-up query. `confirm` closes it at once and saves "I understand". */
 export function useStrikeWarning() {
-  const strike = usePopupState().data?.strike ?? null;
+  const data = usePopupState().data;
+  const strike = data?.strike ?? null;
+  const softStrike = data?.softStrike ?? null;
   const client = useQueryClient();
   const confirm = useCallback(() => {
-    client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: null });
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: null, softStrike: null });
     void fetchWithAppSurface(STRIKE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
   }, [client]);
-  return { strike, confirm };
+  return { strike, softStrike, confirm };
 }
 
 /** Calm Cloud-to-Local handoff band (docs/scopes/uncensored.md), riding on the shared pop-up query. */
@@ -176,7 +178,7 @@ export function checkStrikeSoon(client: QueryClient) {
     strikeCheck = null;
     void fetchWithAppSurface(`${PATH}?fresh=1`).then(async (response) => {
       const fresh = response.ok ? await response.json() as State | null : null;
-      if (fresh) client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: fresh.strike ?? null, localHandoff: fresh.localHandoff ?? null });
+      if (fresh) client.setQueryData<State | null>(KEY, (current) => current && { ...current, strike: fresh.strike ?? null, softStrike: fresh.softStrike ?? null, localHandoff: fresh.localHandoff ?? null });
     }).catch(() => undefined);
   }, STRIKE_CHECK_MS);
 }

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants as fsConstants } from "node:fs";
+import { accessSync, constants as fsConstants, readFileSync } from "node:fs";
 import { posix as posixPath } from "node:path";
 import {
   hasProcessExited,
@@ -376,6 +376,51 @@ export function closeInheritedFdsOnLinux(
   };
 }
 
+interface RunInOwnOomScopeArgs {
+  cgroup?: string;
+  launch: RoomAppProcessLaunch;
+  platform: NodeJS.Platform;
+}
+
+// A desktop launcher starts Cloudroom in an app-*.scope or app-*.service, and
+// systemd 252+ stops that whole unit when the kernel OOM-kills any process in
+// it, so one runaway agent closed Cloudroom and every thread (#3992). A running
+// unit's OOMPolicy can't be changed, so room-runtime and its agents get their
+// own scope with OOMPolicy=continue, stopped along with the app's unit
+// (PartOf=). systemd-run execs the runtime, keeping its PID. If the probe fails
+// (no user manager, systemd before 254), the runtime starts in place, as before.
+const APP_UNIT_PATTERN = /^app-[\w:.\\@-]+\.(?:scope|service)$/u;
+const SCOPE_RUN =
+  'systemd-run --user --scope --quiet --collect --expand-environment=no -p OOMPolicy=continue -p "PartOf=$u" --';
+
+export function runInOwnOomScopeOnLinux(
+  args: RunInOwnOomScopeArgs,
+): RoomAppProcessLaunch {
+  if (args.platform !== "linux" || !isExecutable("/bin/sh")) {
+    return args.launch;
+  }
+  let cgroup = args.cgroup;
+  try {
+    cgroup ??= readFileSync("/proc/self/cgroup", "utf8");
+  } catch {
+    return args.launch;
+  }
+  const unit = /^0::\/(?:.*\/)?([^/\n]+)$/mu.exec(cgroup)?.[1];
+  if (unit === undefined || !APP_UNIT_PATTERN.test(unit)) {
+    return args.launch;
+  }
+  // sh adds PWD, like bash above.
+  const unset = args.launch.env.PWD === undefined ? "unset PWD; " : "";
+  const script =
+    `${unset}u=$1; shift; ${SCOPE_RUN} true >/dev/null 2>&1 && ` +
+    `exec ${SCOPE_RUN} "$0" "$@"; exec "$0" "$@"`;
+  return {
+    args: ["-c", script, args.launch.executablePath, unit, ...args.launch.args],
+    env: args.launch.env,
+    executablePath: "/bin/sh",
+  };
+}
+
 export function startRoomAppProcess(args: StartRoomAppProcessArgs): RoomAppProcess {
   const logs = createRuntimeLogBuffer({ maxLines: args.logLineLimit });
   const directLaunch = createRoomAppProcessLaunch({
@@ -384,7 +429,10 @@ export function startRoomAppProcess(args: StartRoomAppProcessArgs): RoomAppProce
     runtime: args.runtime,
   });
   const launch = closeInheritedFdsOnLinux({
-    launch: directLaunch,
+    launch: runInOwnOomScopeOnLinux({
+      launch: directLaunch,
+      platform: process.platform,
+    }),
     platform: process.platform,
   });
   const spawnLaunch = (target: RoomAppProcessLaunch): ChildProcess =>

@@ -360,9 +360,20 @@ case "${CLAUDE_ENV_FILE:+hook}|$ANTHROPIC_AUTH_TOKEN|$ANTHROPIC_API_KEY|$CLAUDE_
     )
     .unwrap();
     fs::write(state.join("claude-oauth-token"), "plan\nmax\n").unwrap();
-    runtime::probe(&config, runtime::Kind::Claude, "haiku", None)
-        .await
-        .unwrap();
+    // A parallel test can fork while the script above is still open for writing; until that child execs, running the
+    // script fails with "Text file busy". The script never started, so retry briefly.
+    let mut attempts = 0;
+    loop {
+        match runtime::probe(&config, runtime::Kind::Claude, "haiku", None).await {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+            {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => break result.unwrap(),
+        }
+    }
     // Removing the app key restarts an idle agent that started with it.
     let (handle, _events) = runtime::Handle::spawn_guarded(
         &config,

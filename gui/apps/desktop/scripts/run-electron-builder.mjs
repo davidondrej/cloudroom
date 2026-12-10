@@ -52,9 +52,37 @@ const requiredSigningEnvironmentKeys = [
   ...notarizationKeys,
 ];
 
+// Azure Artifact Signing for Windows. electron-builder reads the AZURE_TENANT_ID,
+// AZURE_CLIENT_ID, and AZURE_CLIENT_SECRET login itself.
+const azureSigningKeys = [
+  "AZURE_TENANT_ID",
+  "AZURE_CLIENT_ID",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_SIGNING_ENDPOINT",
+  "AZURE_SIGNING_ACCOUNT",
+  "AZURE_SIGNING_PROFILE",
+];
+
 const printConfigFlag = "--print-config";
 // Same as ROOM_CLOUDROOM_STAMP=1, for package scripts that run in cmd.exe.
 const stampFlag = "--stamp";
+
+/** Azure signing options, or undefined when none of its settings are set. */
+function azureSignOptions(env) {
+  const present = presentEnvironmentKeys(azureSigningKeys, env);
+  if (present.length === 0) return undefined;
+  const missing = missingEnvironmentKeys(azureSigningKeys, env);
+  if (missing.length > 0) {
+    throw new Error(`Incomplete Azure signing environment. Missing: ${formatEnvironmentKeyList(missing)}.`);
+  }
+  return {
+    // Must match the certificate's subject exactly.
+    publisherName: "Cloudroom Inc.",
+    endpoint: env.AZURE_SIGNING_ENDPOINT.trim(),
+    codeSigningAccountName: env.AZURE_SIGNING_ACCOUNT.trim(),
+    certificateProfileName: env.AZURE_SIGNING_PROFILE.trim(),
+  };
+}
 
 // The release workflow only signs here. scripts/notarize-once.sh then sends just the DMG to Apple.
 function notarizeLater(env) {
@@ -195,7 +223,7 @@ function resolveElectronBuilderConfig(
   cloudroomVersion,
   windows = false,
 ) {
-  // Windows signs with WIN_CSC_* or CSC_* itself; the Apple signing rules don't apply.
+  // Windows signs with Azure Artifact Signing (or WIN_CSC_*/CSC_* itself); the Apple signing rules don't apply.
   const signingPlan = windows === "only"
     ? { mode: "windows", identityName: undefined, notarizationEnabled: false }
     : adHoc
@@ -230,6 +258,8 @@ function resolveElectronBuilderConfig(
   };
   if (windows) {
     config.win = { ...config.win, icon: "assets/" + releaseConfig.iconFileName };
+    const azure = azureSignOptions(env);
+    if (azure) config.win.azureSignOptions = azure;
     // The one-click per-user installer names %LOCALAPPDATA%\Programs\<folder> after the package.
     config.extraMetadata = { ...config.extraMetadata, name: releaseConfig.windowsInstallName };
   }
@@ -366,9 +396,11 @@ async function main() {
     console.log("macOS signing is not applicable for Linux-only builds.");
   } else if (windows === "only") {
     console.log(
-      process.env.WIN_CSC_LINK?.trim()
-        ? "Windows code signing enabled with WIN_CSC_LINK."
-        : "Windows installer is unsigned; SmartScreen warns before it runs.",
+      config.win.azureSignOptions
+        ? "Windows code signing enabled with Azure Artifact Signing."
+        : process.env.WIN_CSC_LINK?.trim()
+          ? "Windows code signing enabled with WIN_CSC_LINK."
+          : "Windows installer is unsigned; SmartScreen warns before it runs.",
     );
   } else if (prepackaged) {
     console.log("Prepackaged app: packaged as it is, with the signature it already has.");

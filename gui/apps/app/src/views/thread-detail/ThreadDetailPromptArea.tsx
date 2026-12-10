@@ -115,7 +115,7 @@ import {
 } from "@/lib/workspace-checkout-display";
 import { CLOUDROOM_CLOUD_PRIMARY } from "@/lib/cloudroom-environment-label";
 import { useComposerTextEffects } from "@/lib/composer-text-effects";
-import { useCloudThreadWake } from "@/hooks/useCloudThreadWake";
+import { requestCloudThreadWake, useCloudThreadWake } from "@/hooks/useCloudThreadWake";
 import { useOptionalPaneContext } from "./PaneContext";
 import { useLatestRef } from "@/hooks/useLatestRef";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
@@ -2565,7 +2565,9 @@ export function ThreadDetailPromptArea({
       showContinueFromCopy={Boolean(cloudWaiting && cloudState.data?.fromCopy)}
       threadId={thread.id}
       isFetching={cloudState.isFetching}
-      onRetry={() => void cloudState.refetch()}
+      onRetry={() => {
+        void requestCloudThreadWake(thread.id, "retry").finally(() => void cloudState.refetch());
+      }}
       onUpgrade={() => openUpgrade("limit_link")}
     />
   ) : null;

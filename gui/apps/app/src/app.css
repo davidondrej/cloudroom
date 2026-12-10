@@ -158,9 +158,10 @@
   /*
    * Mention-pill surface. PROMPT_MENTION_PILL_CLASS owns layout, radius, and
    * border width; this paints the theme-specific face, border, and soft shadow.
-   * The --selected modifier tints the same chip for the editor's drag-select
+   * The selected rule tints the same chip for the editor's drag-select
    * highlight (mention icons are SVG and never take the native ::selection
-   * paint, so the pill colors itself).
+   * paint, so the pill colors itself). Skills are plain text and keep the
+   * native highlight instead.
    */
   .prompt-mention-pill {
     color: var(--pill-foreground);
@@ -176,7 +177,8 @@
     color: var(--pill-icon);
   }
 
-  .prompt-mention-pill--selected {
+  .prompt-mention-pill--selected,
+  .prompt-mention-selected > .prompt-mention-pill {
     background: var(--pill-surface-selected);
     border-color: var(--pill-surface-selected-border);
   }

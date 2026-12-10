@@ -1243,6 +1243,7 @@ export function prepareProviderEnvironment(
   options: {
     advance?: boolean;
     contextReady?: boolean;
+    pathKey?: string;
     statusMessage?: string;
   } = {},
 ): ProviderEnvironmentCreationDecision {
@@ -1320,9 +1321,10 @@ export function prepareProviderEnvironment(
   if (start) {
     const attempt = (row?.attempt ?? previous?.attempt ?? 0) + 1;
     const pathKey =
-      policy.pathKeys === "per-attempt" || context.environment !== null
+      options.pathKey ??
+      (policy.pathKeys === "per-attempt" || context.environment !== null
         ? `${context.thread.id}-${attempt}`
-        : context.thread.id;
+        : context.thread.id);
     // A per-attempt create (a worktree) may replace the folder at its path
     // key, so never aim one at a folder a thread is using (#576).
     const live =

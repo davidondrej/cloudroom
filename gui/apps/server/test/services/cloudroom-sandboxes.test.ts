@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
@@ -1893,6 +1894,74 @@ it("throttles awake rechecks to once per 10 s when the website awake call itself
     expect(awakeCalls).toBe(2);
   } finally { nowSpy.mockRestore(); service.stop(); websiteServer.close(); await harness.cleanup(); }
 });
+
+it("clears orphaned stream reconnecting after an awake poll drops a sleeping sandbox, and Retry only clears transient cooldowns", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let asleep = false, streamHits = 0, coreUrl = "", targetThread = "";
+
+  const coreServer = createServer((req, res) => {
+    if (req.url?.includes("/stream?")) {
+      streamHits++;
+      res.writeHead(asleep ? 502 : 200, { "Content-Type": asleep ? "text/plain" : "text/event-stream" });
+      if (asleep) { res.end("upstream gone"); return; }
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
+    if (input.action === "threads") return json({ error: "Invalid sandbox request." }, 400);
+    if (input.action === "awake") {
+      return json({ sandboxes: !asleep && targetThread ? [{ thread: targetThread, origin: coreUrl, token: "t".repeat(64) }] : [], recheck_ms: 60_000 });
+    }
+    return json({ ok: true });
+  });
+
+  coreUrl = await listen(coreServer);
+  const websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "idle" });
+    targetThread = thread.id;
+    harness.deps.db.insert(cloudroomThreads).values({
+      threadId: thread.id, coreUrl: `sandbox:${thread.id}`, startRequestId: "start_sleep", sessionId: "cr_sleep", model: "claude-fable-5-2", reasoning: "high", cursor: 10,
+    }).run();
+
+    // Routine discover() marks it awake without stamping the 10 s forced-recheck cooldown.
+    const sandboxes = service.sandboxes as unknown as { awakeNext: number; recheckedAt: Map<string, number>; backoff: Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null }> };
+    await waitFor(() => streamHits >= 1, "initial stream connected");
+    expect(sandboxes.recheckedAt.has(thread.id)).toBe(false);
+
+    // Sandbox goes to sleep: stream drops and a routine awake poll drops it from awake/forgotten before the next tick.
+    asleep = true;
+    coreServer.closeAllConnections();
+    await waitFor(() => service.threadStatus(thread.id)?.reconnecting === true, "stream broke on sleep");
+    sandboxes.awakeNext = 0;
+    await service.sandboxes.discover();
+    expect(service.sandboxes.isAwake(thread.id)).toBe(false);
+    expect(service.sandboxes.isForgotten(thread.id)).toBe(false);
+    await waitFor(() => service.threadStatus(thread.id)?.reconnecting === false, "orphaned stream reconnecting cleared on sleep");
+
+    // Retry clears recheckedAt and transient backoff, but preserves refusal backoff (limits/queue/restore).
+    sandboxes.recheckedAt.set(thread.id, Date.now());
+    sandboxes.backoff.set(thread.id, { until: Date.now() + 60_000, delay: 60_000, tries: 3, refusal: null });
+    const retryRes = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/wake`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "retry" }),
+    });
+    expect(retryRes.status).toBe(202);
+    expect(sandboxes.recheckedAt.has(thread.id)).toBe(false);
+    expect(sandboxes.backoff.has(thread.id)).toBe(false);
+
+    sandboxes.backoff.set(thread.id, { until: Date.now() + 60_000, delay: 60_000, tries: 1, refusal: new CloudroomError("Out of credits", 402, "cloud_usage_limit") });
+    service.sandboxes.retryNow(thread.id);
+    expect(sandboxes.backoff.has(thread.id)).toBe(true);
+  } finally { service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup(); }
+}, 15_000);
 
 it("restores active status when a sandbox stream reconnects mid-turn after asleep(), while keeping resuming wakes idle", async () => {
   const harness = await createTestAppHarness();

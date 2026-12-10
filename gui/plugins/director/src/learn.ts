@@ -68,6 +68,8 @@ export const lessonSchema = z.object({
   meaning: z.string(),
   /** Paused by the user: kept in the list, excluded from pings. */
   disabled: z.boolean().optional(),
+  /** Saved by a mini-scan (`learn correct --auto`), not taught by the user. */
+  auto: z.boolean().optional(),
 });
 export type Lesson = z.infer<typeof lessonSchema>;
 

@@ -419,7 +419,7 @@ export function miniScanPrompt(entries: readonly UpskillEntry[], existingLessons
 Look for 1–2 genuinely new habits or rules about how the user works (git/shipping, testing, tone, autonomy limits, or project rules) that are not already in your saved lessons. Skip one-off tasks.
 Use \`room-cli thread log <id>\` only if a short reply needs context.
 - Nothing genuinely new? Reply in one short line and save nothing.
-- Found 1–2 new habits? Save each directly with \`room-cli director learn correct --scope general --words "<short rule>" --meaning "<one-sentence habit>"\` (or \`--scope project --thread <id> --project "<exact project>"\` for one project), then reply in 1–3 short lines.
+- Found 1–2 new habits? Save each directly with \`room-cli director learn correct --auto --scope general --words "<short rule>" --meaning "<one-sentence habit>"\` (or \`--scope project --thread <id> --project "<exact project>"\` for one project), then reply in 1–3 short lines.
 Do not message, retry, or touch any other thread.${activeLessons}
 
 --- RECENT USER MESSAGES (${entries.length}) ---

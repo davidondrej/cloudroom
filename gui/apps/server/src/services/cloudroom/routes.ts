@@ -1117,7 +1117,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/threads/:id/wake", async (context) => {
     const { reason } = await context.req.json<{ reason?: unknown }>().catch(() => ({ reason: undefined }));
-    void cloudroom(deps).wakeAhead(context.req.param("id"), reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
+    const id = context.req.param("id");
+    if (reason === "retry") {
+      void cloudroom(deps).retryReconnect(id).catch(() => {});
+      return context.json({ ok: true }, 202);
+    }
+    void cloudroom(deps).wakeAhead(id, reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
     return context.json({ ok: true }, 202);
   });
   app.post("/api/v1/cloudroom/preload", async (context) => {

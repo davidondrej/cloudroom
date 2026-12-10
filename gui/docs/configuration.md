@@ -707,7 +707,6 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `appearance.showSubagentBar`     | `false` hides the subagent bar under thread titles  |
 | `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours) or `cloud` |
 | `defaults.showUltraEfforts`       | `true` adds Claude Ultracode and Codex Ultra to the effort menu (default `false`) |
-| `defaults.favoriteModels`         | Starred model ids per harness, listed first in the model picker (default `{}`) |
 
 By project (`project`) is the default for `sidebar.organizationMode` when no
 value is saved. Existing server and legacy browser choices are preserved.

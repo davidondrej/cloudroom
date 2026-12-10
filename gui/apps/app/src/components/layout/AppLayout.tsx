@@ -9,7 +9,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { Link, matchPath, useLocation, useNavigate } from "react-router";
-import type { ProjectResponse } from "@cloudroom/server-contract";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { RESOURCE_ROUTE_LABEL_EVENT } from "@cloudroom/shared-ui/resource-route-label";
@@ -46,8 +45,7 @@ import { runAppUpdateCheck } from "@/components/settings/app-update-check-store"
 import { CloudPausedBanner } from "./CloudPausedBanner";
 import { OtherMacStatus } from "./OtherMacStatus";
 import { resourceRouteLabelAtom } from "./resourceRouteLabelAtom";
-import { AppPageHeader, HEADER_ICON_BUTTON_CLASS } from "./AppPageHeader";
-import { stripProjectThreads } from "@/hooks/queries/project-queries";
+import { AppPageHeader } from "./AppPageHeader";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import {
   didThreadDetailBootstrapRefreshAfterMount,
@@ -61,19 +59,10 @@ import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { APP_OVERLAY_LAYER } from "@/components/ui/app-overlay-layers";
 import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
-import { ProjectActionsMenu } from "@/components/project/ProjectActionsMenu";
 import { ProjectActionsProvider } from "@/components/project/ProjectActionsProvider";
-import {
-  PluginPanelHeaderActions,
-  PluginPanelHeaderCenter,
-} from "@/components/plugin/PluginPanelHeader";
 import { PluginAppOverlays } from "@/components/plugin/PluginAppOverlays";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
-import {
-  usePluginNavPanelChrome,
-  type PluginNavPanelChrome,
-} from "@/lib/plugin-nav-panel-chrome";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import {
   booleanLocalStorage,
   createLocalStorageSyncStorage,
@@ -98,11 +87,8 @@ import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
 import { useServerDaemonLogsCommand } from "@/hooks/useServerDaemonLogsCommand";
 import { useServerUpdateReload } from "@/hooks/useServerUpdateReload";
 import {
-  getLegacyProjectComposeRoutePath,
-  getSettingsProjectRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
-  isProjectlessProjectId,
   PLUGIN_PANEL_ROUTE_PATH,
   SETTINGS_ROUTE_PATH,
 } from "@/lib/route-paths";
@@ -447,88 +433,28 @@ function resolveRouteTitle(pathname: string): { title: string } | undefined {
 }
 
 interface AppHeaderProps {
-  usesProjectChromeStyle: boolean;
   usesDesktopChrome: boolean;
-  projectId?: string;
-  project?: ProjectResponse;
-  pluginPanel?: PluginNavPanelSlot;
-  pluginPanelChrome?: PluginNavPanelChrome;
-  pluginPanelSubPath?: string;
   meta: {
     title: string;
     breadcrumbs?: Array<{ label: string; to?: string }>;
   };
 }
 
-function AppHeader({
-  usesProjectChromeStyle,
-  usesDesktopChrome,
-  projectId,
-  project,
-  pluginPanel,
-  pluginPanelChrome,
-  pluginPanelSubPath,
-  meta,
-}: AppHeaderProps) {
-  const headerBreadcrumbs = meta.breadcrumbs;
-  const headerTitle =
-    headerBreadcrumbs || usesProjectChromeStyle ? undefined : meta.title;
-
-  const hasCenterContent = Boolean(headerBreadcrumbs) || Boolean(headerTitle);
-
-  const center = headerBreadcrumbs ? (
+function AppHeader({ usesDesktopChrome, meta }: AppHeaderProps) {
+  const center = meta.breadcrumbs ? (
     <div className="min-w-0 flex-1">
       <AppBreadcrumbs
-        breadcrumbs={headerBreadcrumbs}
+        breadcrumbs={meta.breadcrumbs}
         usesDesktopChrome={usesDesktopChrome}
       />
     </div>
-  ) : pluginPanelChrome ? (
-    <PluginPanelHeaderCenter chrome={pluginPanelChrome} />
-  ) : hasCenterContent ? (
+  ) : meta.title ? (
     <div className="min-w-0 flex-1">
-      {headerTitle ? (
-        <p className="truncate text-sm font-semibold">{headerTitle}</p>
-      ) : null}
+      <p className="truncate text-sm font-semibold">{meta.title}</p>
     </div>
   ) : null;
 
-  const actions = pluginPanel ? (
-    <PluginPanelHeaderActions
-      panel={pluginPanel}
-      subPath={pluginPanelSubPath ?? ""}
-    />
-  ) : usesProjectChromeStyle &&
-    projectId &&
-    !isProjectlessProjectId(projectId) ? (
-    <>
-      <Link
-        to={getSettingsProjectRoutePath(projectId)}
-        className={cn(
-          HEADER_ICON_BUTTON_CLASS,
-          "inline-flex items-center justify-center transition-colors",
-          "text-muted-foreground hover:bg-state-hover hover:text-foreground",
-        )}
-        aria-label="Project settings"
-      >
-        <Icon name="Settings" />
-      </Link>
-      {project ? (
-        <ProjectActionsMenu
-          project={project}
-          triggerClassName={HEADER_ICON_BUTTON_CLASS}
-        />
-      ) : null}
-    </>
-  ) : null;
-
-  return (
-    <AppPageHeader
-      center={center}
-      actions={actions}
-      className={pluginPanel ? "border-b-0" : undefined}
-    />
-  );
+  return <AppPageHeader center={center} />;
 }
 
 interface AppLayoutProps {
@@ -552,8 +478,7 @@ export function AppLayout({ children }: AppLayoutProps) {
     restoreIOSViewportOnKeyboardDismissal,
   );
   const location = useLocation();
-  const { projectId, threadId, isThreadView, isArchivedView, isRootView } =
-    useRouteState();
+  const { projectId, threadId, isThreadView, isRootView } = useRouteState();
   const [resourceRouteLabel, setResourceRouteLabel] = useAtom(
     resourceRouteLabelAtom,
   );
@@ -647,9 +572,6 @@ export function AppLayout({ children }: AppLayoutProps) {
     return true;
   });
   useServerDaemonLogsCommand();
-  const archivedSectionId = isArchivedView
-    ? new URLSearchParams(location.search).get("sectionId")
-    : null;
   const navPanelChrome = usePluginNavPanelChrome();
   const isGlobalSettingsView =
     matchPath(`${SETTINGS_ROUTE_PATH}/*`, location.pathname) !== null;
@@ -683,21 +605,14 @@ export function AppLayout({ children }: AppLayoutProps) {
     backToAppRoutePath !== null &&
     pluginPanelMatch !== null &&
     !isCompactViewport;
-  const pluginPanelEntry = pluginPanelMatch
+  const pluginPanel = pluginPanelMatch
     ? navPanelChrome.find(
         (candidate) =>
           candidate.chrome.pluginId === pluginPanelMatch.params.pluginId &&
           candidate.chrome.path === pluginPanelMatch.params.panelPath,
-      )
+      )?.panel
     : undefined;
-  const pluginPanel = pluginPanelEntry?.panel ?? undefined;
-  const pluginPanelChrome = pluginPanelEntry?.chrome;
-  const pluginPanelSubPath = pluginPanelMatch?.params["*"] ?? "";
   const sidebarNavigationQuery = useSidebarNavigation();
-  const projects = useMemo(
-    () => sidebarNavigationQuery.data?.projects.map(stripProjectThreads),
-    [sidebarNavigationQuery.data],
-  );
   const sidebarThreads = useMemo(() => {
     const sidebarNavigation = sidebarNavigationQuery.data;
     if (!sidebarNavigation) {
@@ -731,16 +646,6 @@ export function AppLayout({ children }: AppLayoutProps) {
     desktopInfo,
     windowState: desktopWindowState,
   });
-  const project = projectId
-    ? projects?.find((candidate) => candidate.id === projectId)
-    : undefined;
-  const archivedSectionName = archivedSectionId
-    ? (sidebarNavigationQuery.data?.sections.find(
-        (section) => section.id === archivedSectionId,
-      )?.name ?? archivedSectionId)
-    : null;
-  const projectName = projectId ? project?.name : undefined;
-  const projectLabel = projectName ?? (projectId ? projectId : undefined);
   const {
     data: thread,
     isFetching: isThreadFetching,
@@ -796,35 +701,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             title: "",
             breadcrumbs: resourceWorkspaceHeaderMeta.breadcrumbs,
           }
-        : automationBreadcrumbs !== null
-          ? { title: "", breadcrumbs: automationBreadcrumbs }
-          : isArchivedView && projectId
-            ? isProjectlessProjectId(projectId)
-              ? {
-                  title: "",
-                  breadcrumbs: [
-                    { label: "Threads", to: getRootComposeRoutePath() },
-                    ...(archivedSectionName
-                      ? [{ label: archivedSectionName }]
-                      : []),
-                    { label: "Archived" },
-                  ],
-                }
-              : {
-                  title: "",
-                  breadcrumbs: [
-                    {
-                      label: projectLabel ?? projectId,
-                      to: getLegacyProjectComposeRoutePath(projectId),
-                    },
-                    { label: "Archived" },
-                  ],
-                }
-            : projectId
-              ? {
-                  title: projectLabel ?? projectId,
-                }
-              : (resolveRouteTitle(location.pathname) ?? { title: "" });
+        : (resolveRouteTitle(location.pathname) ?? { title: "" });
 
   const documentTitle = (() => {
     if (isThreadView) {
@@ -839,17 +716,6 @@ export function AppLayout({ children }: AppLayoutProps) {
       return pageLabel === sectionLabel
         ? sectionLabel
         : `${pageLabel} · ${sectionLabel}`;
-    }
-    if (isArchivedView && projectId) {
-      if (isProjectlessProjectId(projectId)) {
-        return archivedSectionName
-          ? `${archivedSectionName} · Archived`
-          : "Threads · Archived";
-      }
-      return `${projectLabel ?? projectId} · Archived`;
-    }
-    if (projectId) {
-      return projectLabel ?? projectId;
     }
     const routeTitle = resolveRouteTitle(location.pathname)?.title;
     return routeTitle && routeTitle.length > 0 ? routeTitle : "Cloudroom";
@@ -997,12 +863,6 @@ export function AppLayout({ children }: AppLayoutProps) {
                   {showHeader ? (
                     <AppHeader
                       usesDesktopChrome={usesDesktopChrome}
-                      usesProjectChromeStyle={isRootView || isArchivedView}
-                      projectId={projectId}
-                      project={project}
-                      pluginPanel={pluginPanel}
-                      pluginPanelChrome={pluginPanelChrome}
-                      pluginPanelSubPath={pluginPanelSubPath}
                       meta={meta}
                     />
                   ) : null}

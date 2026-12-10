@@ -314,8 +314,10 @@ export function onDaemonSocketMessage(
 export function onDaemonSocketClose(
   deps: LoggedPendingInteractionWorkSessionDeps & Pick<AppDeps, "sharedPorts">,
   sessionId: string,
+  code?: number,
 ): void {
   handleDaemonSocketClosed(deps, {
     sessionId,
+    code,
   });
 }

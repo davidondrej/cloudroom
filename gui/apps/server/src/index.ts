@@ -3,6 +3,7 @@ import { loadServerConfig } from "@cloudroom/config/server";
 import {
   installSafeProcessDiagnostics,
   installSocketTypeOfServiceGuard,
+  raiseAutoSelectFamilyAttemptTimeout,
   writeSafeProcessDiagnosticReport,
 } from "@cloudroom/process-utils";
 
@@ -14,6 +15,7 @@ installSafeProcessDiagnostics({
   processName: "server",
 });
 installSocketTypeOfServiceGuard();
+raiseAutoSelectFamilyAttemptTimeout();
 
 function reportStartupFailure(error: unknown): void {
   try {

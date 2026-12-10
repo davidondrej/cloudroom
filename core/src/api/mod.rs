@@ -608,6 +608,10 @@ impl IntoResponse for session::Error {
                 let body = json!({"error": self.message(), "code": "invalid_reasoning_effort"});
                 return (StatusCode::CONFLICT, Json(body)).into_response();
             }
+            Self::Model(_) => {
+                let body = json!({"error": self.message(), "code": "invalid_model"});
+                return (StatusCode::CONFLICT, Json(body)).into_response();
+            }
             Self::Storage(detail) => {
                 eprintln!("storage unavailable: {detail}");
                 return (

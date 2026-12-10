@@ -15,7 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { chmod, mkdir, readFile, readdir, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { homedir, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -1021,11 +1021,19 @@ function canStartOllama(): boolean {
   );
 }
 
+function ramScaledOllamaContextWindow(): number {
+  const ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3));
+  if (ramGb <= 12) return 16384;
+  if (ramGb < 48) return 32768;
+  if (ramGb < 96) return 65536;
+  return 262144;
+}
+
 function defaultOllamaContextWindow(): number {
   const configured = Number(process.env.OLLAMA_CONTEXT_LENGTH);
   return Number.isFinite(configured) && configured >= 2048
     ? Math.min(configured, 262144)
-    : MANAGED_LLAMACPP_CTX;
+    : ramScaledOllamaContextWindow();
 }
 
 function safeReaddir(dir: string) {
@@ -1055,7 +1063,7 @@ export function listOllamaManifestModels(
         for (const tag of safeReaddir(join(manifestsDir, registry.name, namespace.name, model.name))) {
           if (!tag.isFile()) continue;
           const name =
-            registry.name === "registry.ollama.ai"
+            registry.name === "registry.ollama.ai" || registry.name === "ollama.com"
               ? namespace.name === "library"
                 ? `${model.name}:${tag.name}`
                 : `${namespace.name}/${model.name}:${tag.name}`
@@ -1181,9 +1189,19 @@ async function probeOllama(
     { timeoutMs },
   );
   if (!tags || !Array.isArray(tags.models)) {
-    const models = canStartOllama()
-      ? listOllamaManifestModels(join(ollamaModelsDir(), "manifests"), baseUrl, unusable)
-      : [];
+    let models: DetectedLocalModel[] = [];
+    if (canStartOllama()) {
+      const seen = new Set<string>();
+      for (const folder of ["manifests-v2", "manifests"]) {
+        for (const model of listOllamaManifestModels(join(ollamaModelsDir(), folder), baseUrl, unusable)) {
+          if (seen.has(model.id)) continue;
+          seen.add(model.id);
+          models.push(model);
+          if (models.length >= 24) break;
+        }
+        if (models.length >= 24) break;
+      }
+    }
     return { running: false, baseUrl, models };
   }
   const names = tags.models
@@ -1743,16 +1761,14 @@ function ollamaModelIdFromSpec(model: string | null | undefined): string | null 
   return id ? id : null;
 }
 
-function ramSafeOllamaContextWindow(): number {
-  const ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3));
-  const ramCap = ramGb <= 12 ? 16384 : MANAGED_LLAMACPP_CTX;
-  return Math.min(defaultOllamaContextWindow(), ramCap);
-}
+/** Modern Ollama (>= 0.14) picks a large VRAM-based default context on >= 48 GB machines. */
+const OLLAMA_VRAM_CTX_MIN_VERSION = "0.14.0";
 
 /**
- * Best-effort check before sending to any Ollama model: if it lacks an explicit `num_ctx`
- * (or is below our RAM-capped minimum) and its trained context allows more, bakes a safe
- * `num_ctx` once per process so Ollama.app's 4096-token default doesn't reject our prompt.
+ * Best-effort check before sending to any Ollama model: on low-RAM machines or older Ollama
+ * that still default to 4096 tokens, bakes a RAM-scaled `num_ctx` once per process so the
+ * prompt is not rejected. Never overwrites models on >= 48 GB machines running modern Ollama,
+ * where Ollama's own VRAM-based default (up to 262k) and Settings UI already apply.
  */
 async function ensureOllamaModelContextBestEffort(
   modelId: string,
@@ -1767,13 +1783,29 @@ async function ensureOllamaModelContextBestEffort(
   if (!shown) return;
   const params = shown.parameters ?? "";
   const trained = ollamaTrainedCtx(shown.model_info);
-  const desired = ramSafeOllamaContextWindow();
+  const desired = defaultOllamaContextWindow();
   const numCtx = Math.min(desired, trained ?? desired);
   const existing = Number(/^num_ctx\s+(\d+)/mu.exec(params)?.[1]);
   const minCtx = Math.min(16384, numCtx);
   if (numCtx <= 4096 || (Number.isFinite(existing) && existing >= minCtx)) {
     ensuredOllamaContextModels.add(modelId);
     return;
+  }
+  const ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3));
+  if (!Number.isFinite(existing) && ramGb >= 48) {
+    const version = (
+      await fetchJson<{ version?: string }>(`${origin}/api/version`, {
+        timeoutMs: 1_500,
+        ...(signal ? { signal } : {}),
+      })
+    )?.version;
+    if (
+      version &&
+      version.localeCompare(OLLAMA_VRAM_CTX_MIN_VERSION, "en", { numeric: true }) >= 0
+    ) {
+      ensuredOllamaContextModels.add(modelId);
+      return;
+    }
   }
   const stop = [...params.matchAll(/^stop\s+"(.*)"$/gmu)].map((m) => unquoteGo(m[1] ?? ""));
   const created = await fetchJson<{ status?: string }>(`${origin}/api/create`, {
@@ -1835,13 +1867,18 @@ async function startLocalEngineUncached(
     if (await waitForUrlOk(`${origin}/api/tags`, 500, signal)) return true;
     const bin = findOnPath("ollama");
     if (bin) {
+      const ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3));
       const child = spawn(bin, ["serve"], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
         env: {
           ...process.env,
-          OLLAMA_CONTEXT_LENGTH: process.env.OLLAMA_CONTEXT_LENGTH || String(MANAGED_LLAMACPP_CTX),
+          ...(process.env.OLLAMA_CONTEXT_LENGTH
+            ? {}
+            : ramGb < 48
+              ? { OLLAMA_CONTEXT_LENGTH: String(defaultOllamaContextWindow()) }
+              : {}),
         },
       });
       child.unref();
@@ -1956,20 +1993,29 @@ export function shutdownManagedLlamaServer(): Promise<void> {
   return stopManagedLlamaServerNow();
 }
 
-/** With `onlyFromDir`, stops the recorded pid only if it runs a binary from that folder (a stale pid may be reused). */
+/** With `onlyFromDir`, stops the recorded pid only if it runs a binary from that folder. */
 async function stopManagedLlamaServerNow(onlyFromDir?: string): Promise<void> {
   const pidPath = managedLlamaPidFile();
   const raw = await readFile(pidPath, "utf8").catch(() => "");
   const pid = Number.parseInt(raw.trim(), 10);
-  if (!Number.isInteger(pid) || pid <= 1) {
+  if (!Number.isInteger(pid) || pid <= 1 || !isPidAlive(pid)) {
     await rm(pidPath, { force: true }).catch(() => {});
     return;
   }
-  if (onlyFromDir) {
-    const command =
-      (await readProcessIdentity(pid))?.command?.replace(/^"/u, "") ?? "";
-    if (!command.startsWith(onlyFromDir + sep)) return;
+  // After a crash or reboot the pid may belong to another program: ours started before the file was written (ps rounds to whole seconds).
+  const [identity, writtenAt] = await Promise.all([
+    readProcessIdentity(pid),
+    stat(pidPath)
+      .then((s) => s.mtimeMs)
+      .catch(() => null),
+  ]);
+  if (identity?.startedAt == null || writtenAt === null) return;
+  if (identity.startedAt > writtenAt + 5_000) {
+    await rm(pidPath, { force: true }).catch(() => {});
+    return;
   }
+  const command = identity.command?.replace(/^"/u, "") ?? "";
+  if (onlyFromDir && !command.startsWith(onlyFromDir + sep)) return;
   try {
     process.kill(pid, "SIGTERM");
   } catch {

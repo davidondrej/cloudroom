@@ -105,7 +105,6 @@ export const UI_PREFERENCE_KEYS = [
   "appearance.showSubagentBar",
   "defaults.startingMachine",
   "defaults.showUltraEfforts",
-  "defaults.favoriteModels",
 ] as const;
 export type UiPreferenceKey = (typeof UI_PREFERENCE_KEYS)[number];
 const uiPreferenceKeySchema = z.enum(UI_PREFERENCE_KEYS);
@@ -330,11 +329,6 @@ export const uiPreferenceDefinitions = {
     z.boolean(),
     false,
     "Show Claude Ultracode and Codex Ultra in the effort menu. A thread already on one keeps it visible.",
-  ),
-  "defaults.favoriteModels": defineUiPreference(
-    z.record(uiPreferenceStringSchema, uiPreferenceStringListSchema),
-    {},
-    "Starred model ids per harness provider id. The model picker lists them first.",
   ),
 } as const satisfies Record<UiPreferenceKey, UiPreferenceDefinition>;
 

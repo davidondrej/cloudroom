@@ -69,7 +69,6 @@ function makeThread(overrides: Partial<ThreadListEntry> = {}): ThreadListEntry {
 function renderProjectRow(
   onToggleProjectCollapsed = vi.fn(),
   threadListState: ProjectThreadListState = { status: "ready", threads: [] },
-  isActive = false,
   isCollapsed = false,
 ) {
   const result = render(
@@ -79,7 +78,6 @@ function renderProjectRow(
           <ProjectRow
             project={makeProjectResponse()}
             threadListState={threadListState}
-            isActive={isActive}
             isCollapsed={isCollapsed}
             compareThreads={() => 0}
             progressiveDisclosureEnabled
@@ -337,7 +335,6 @@ describe("ProjectRow interactions", () => {
           }),
         ],
       },
-      false,
       true,
     );
 
@@ -360,7 +357,6 @@ describe("ProjectRow interactions", () => {
           }),
         ],
       },
-      false,
       true,
     );
 
@@ -390,7 +386,6 @@ describe("ProjectRow interactions", () => {
           }),
         ],
       },
-      false,
       true,
     );
 

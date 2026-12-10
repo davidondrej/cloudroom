@@ -292,17 +292,17 @@ impl Manager {
         .ok_or(Error::Conflict("invalid model"))
     }
 
-    /// Why the catalog refuses `reasoning` for `model`, naming the levels it takes (ADR 0123).
+    /// Why the catalog refuses `reasoning` for `model`, naming the levels it takes (ADR 0123), or with
+    /// `model_refused` the models it offers.
     pub(super) async fn effort_refusal(
         &self,
         kind: runtime::Kind,
         model: &str,
         reasoning: &str,
+        model_refused: bool,
     ) -> Option<Error> {
         let models = self.saved_catalog(kind).await.ok()?;
-        runtime::supports(kind, &models, model, reasoning)
-            .err()
-            .map(Error::Effort)
+        refusal(kind, &models, model, reasoning, model_refused)
     }
 
     /// The effort levels of a Claude model's own catalog row. Claude lists an exact model its catalog omits only once
@@ -829,6 +829,24 @@ impl Manager {
     }
 }
 
+/// A refused effort keeps its code whatever the catalog says; a refused model names the offered ones only
+/// when the catalog also lacks it (#3922).
+fn refusal(
+    kind: runtime::Kind,
+    models: &[runtime::Model],
+    model: &str,
+    reasoning: &str,
+    model_refused: bool,
+) -> Option<Error> {
+    let detail = runtime::supports(kind, models, model, reasoning).err()?;
+    if !model_refused {
+        return Some(Error::Effort(detail));
+    }
+    runtime::reasoning_levels(kind, models, model)
+        .is_none()
+        .then_some(Error::Model(detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,6 +859,22 @@ mod tests {
             reasoning_levels: vec!["high".into()],
             service_tiers: vec![],
         }]
+    }
+
+    #[test]
+    fn refusal_keeps_the_refused_code() {
+        let check = |kind, model, reasoning, model_refused| {
+            refusal(kind, &sample_models(), model, reasoning, model_refused)
+        };
+        // OpenCode's `default` selector is missing from its catalog; a refused effort stays an effort refusal.
+        let opencode = check(runtime::Kind::OpenCode, "default", "minimal", false);
+        assert!(matches!(opencode, Some(Error::Effort(_))));
+        let codex = check(runtime::Kind::Codex, "gone", "high", true);
+        assert!(
+            matches!(codex, Some(Error::Model(m)) if m.ends_with("offered models: test-model"))
+        );
+        // A listed model refused before the catalog refreshed gets no model detail.
+        assert!(check(runtime::Kind::Codex, "test-model", "low", true).is_none());
     }
 
     #[test]

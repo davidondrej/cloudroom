@@ -46,6 +46,35 @@ const parseLogin = (json: string) => {
   }
 };
 
+/** The first complete root object, without reparsing every nested `}` when the file has a corrupt tail. */
+const firstJsonObject = (text: string) => {
+  let depth = 0;
+  let started = false;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (!started) {
+      if (char === " " || char === "\t" || char === "\n" || char === "\r") continue;
+      if (char !== "{") return text;
+      started = true;
+    }
+    if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) return text.slice(0, index + 1);
+  }
+  return text;
+};
+
 /** An account's login file. The refresh token names the grant: agy renews the access token beside it. agy rewrites
  *  the file in place, so two refreshes at once can leave the end of a longer login after a shorter one (#3996): the
  *  first complete login counts, and `text` is only that login, the file agy can read. */
@@ -58,14 +87,9 @@ export function readAgyLogin(text: string): {
 } {
   let json = text;
   let login = parseLogin(json);
-  // Else the shortest start of the file that ends at a "}" and is a whole login.
-  for (
-    let end = text.indexOf("}");
-    !login && end !== -1;
-    end = text.indexOf("}", end + 1)
-  ) {
-    json = text.slice(0, end + 1);
-    login = parseLogin(json);
+  if (!login) {
+    json = firstJsonObject(text);
+    if (json !== text) login = parseLogin(json);
   }
   if (!login) throw new Error(LOGIN_UNREADABLE);
   const parsedExpiry = login.token.expiry ? Date.parse(login.token.expiry) : NaN;

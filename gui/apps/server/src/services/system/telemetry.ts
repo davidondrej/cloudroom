@@ -181,6 +181,12 @@ export type TelemetryEvent =
         started_by?: string;
         /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, step, this computer's logins, and the default agent. */
         cloud_code?: string | null; cloud_step?: string | null; local_logins?: string; default_agent?: string;
+        /** `host-disconnected` (a new daemon instance replaced the host's, #2742): why, as far as the server can tell
+         *  (`daemon_died`, `computer_restarted`, `app_restarted`, or `daemon_replaced`: swapped while both stayed up), the
+         *  seconds since the old daemon's last heartbeat or close, and its WebSocket close code when the server saw one. */
+        disconnect_kind?: string;
+        daemon_gone_s?: number;
+        socket_close_code?: number;
         /** `host-disconnected` after the host daemon died (#2742): its exit code or signal, the reason it left
          *  (`uncaughtException`, `memory`, or its logged shutdown reason like `SIGTERM`), uptime, and free and total memory. */
         daemon_exit_code?: number | null;

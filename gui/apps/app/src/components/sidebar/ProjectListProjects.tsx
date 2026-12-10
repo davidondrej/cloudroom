@@ -7,7 +7,6 @@ import { useSidebarSortable } from "./sortableMotion";
 export interface ProjectListRowModel {
   project: ProjectResponse;
   threadListState: ProjectThreadListState;
-  isActive: boolean;
   isLocalPathInvalid: boolean;
 }
 

@@ -19,6 +19,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
+import { mostUsedModels } from "@/lib/model-usage";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
@@ -1325,20 +1326,28 @@ describe("buildModelNavRows", () => {
     ).toEqual(["ollama/qwen", "ollama/gemma", "a", "b", "c"]);
   });
 
-  it("lists starred models first, then local ones, even from the extra models", () => {
+  it("lists the models picked most first, even from the extra models, and leaves search alone", () => {
+    const allModels = { value: "", label: "All models" };
     const local = { value: "ollama/qwen", label: "Qwen", localOnly: true };
-    const starredLocal = { value: "ollama/gemma", label: "Gemma", localOnly: true };
-    const rows = buildModelNavRows({
-      modelOptions: [primary[0]!, local, primary[1]!, starredLocal],
+    const rare = { value: "d", label: "D" };
+    const input = {
+      modelOptions: [allModels, primary[0]!, local, primary[1]!, rare],
       moreModelOptions: more,
-      isSearching: false,
       showMoreModels: false,
-      favorites: new Set(["b", "c", "ollama/gemma"]),
-    });
+      // "gone" leads with 4 picks but is no longer offered, so it takes no top spot.
+      // "a", "c" and "b" tie at 3: the latest pick leads. "d" has 2: too few to move up.
+      mostUsed: mostUsedModels([
+        ...["gone", "gone", "gone", "gone", "d", "d"],
+        ...["a", "a", "a", "c", "c", "c", "b", "b", "b"],
+      ]),
+    };
+    const values = (isSearching: boolean) =>
+      buildModelNavRows({ ...input, isSearching }).map((row) =>
+        row.kind === "model" ? row.option.value : row.kind,
+      );
 
-    expect(
-      rows.map((row) => (row.kind === "model" ? row.option.value : row.kind)),
-    ).toEqual(["b", "ollama/gemma", "c", "ollama/qwen", "a"]);
+    expect(values(false)).toEqual(["", "b", "c", "a", "ollama/qwen", "d"]);
+    expect(values(true)).toEqual(["", "ollama/qwen", "a", "b", "d", "c"]);
   });
 
   it("keeps the reasoning effort control visible for Codex, Claude Code, and Antigravity Cloud threads even when capabilities are degraded", () => {

@@ -995,7 +995,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.73.3",
+    version: "0.73.4",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },

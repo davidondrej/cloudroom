@@ -243,22 +243,8 @@ type ToggleCollapsedSidebarSectionId = (
 ) => void;
 type OpenSidebarMenu = `displayOptions:${string}` | null;
 
-function removeCollapsedIds<T extends string>(
-  current: T[],
-  idsToRemove: ReadonlySet<string>,
-): T[] {
-  if (idsToRemove.size === 0) {
-    return current;
-  }
-  let removed = false;
-  const next = current.filter((id) => {
-    if (!idsToRemove.has(id)) {
-      return true;
-    }
-    removed = true;
-    return false;
-  });
-  return removed ? next : current;
+function removeCollapsedId<T extends string>(current: T[], id: T): T[] {
+  return current.includes(id) ? current.filter((item) => item !== id) : current;
 }
 
 export function getSelectedThreadSidebarExpansion({
@@ -722,29 +708,90 @@ function buildGroupSectionItem(
   };
 }
 
-function useGroupedModeThreadDnd({
-  collapsedThreadIds,
-  compareThreadsForSection,
-  draftThreadIds,
-  onToggleThreadCollapsed,
-  order,
-  onOrderChange,
-  pinned,
-  projectMoves = false,
-  rootItems,
-  threads,
-}: {
+function useCollapsedIdSet(
+  collapsedIdsAtom: typeof collapsedProjectIdsAtom,
+): {
+  collapsedIds: ReadonlySet<string>;
+  toggleCollapsed: ToggleCollapsedId;
+} {
+  const [collapsedIdList, setCollapsedIdList] = useAtom(collapsedIdsAtom);
+  const collapsedIds = useMemo(
+    () => new Set(collapsedIdList),
+    [collapsedIdList],
+  );
+  const toggleCollapsed = useCallback<ToggleCollapsedId>(
+    (id) => {
+      setCollapsedIdList((current) => toggleCollapsedIdList({ current, id }));
+    },
+    [setCollapsedIdList],
+  );
+  return { collapsedIds, toggleCollapsed };
+}
+
+interface SidebarModeSectionsBaseProps
+  extends BuiltInSectionRenderState, GroupedModePinnedProps {
   collapsedThreadIds: Set<string>;
   compareThreadsForSection: SidebarSectionComparator;
-  draftThreadIds: ReadonlySet<string>;
+  effectivePinnedThreadIds: ReadonlySet<string>;
+  onProjectSelect?: () => void;
   onToggleThreadCollapsed: ToggleCollapsedId;
-  order: readonly SidebarSectionId[];
-  onOrderChange: (order: SidebarSectionId[]) => void;
-  pinned: GroupedModePinnedProps;
+  pinnedSection: BuiltInSidebarSectionOptions;
+  selectedThreadId?: string;
+  status: ConnectionAwareQueryStatus;
+  threads: ThreadListEntry[];
+  threadsSection: Omit<BuiltInSidebarSectionOptions, "content">;
+}
+
+interface ReorderableModeSectionsProps
+  extends Omit<SidebarModeSectionsBaseProps, "effectivePinnedThreadIds"> {
+  draftThreadIds: ReadonlySet<string>;
+  entityGroupItems: readonly Extract<ProjectThreadItem, { kind: "section" }>[];
+  entitySectionIds: readonly SidebarSectionId[];
+  hasThreadsSection: boolean;
+  looseItems: readonly ProjectThreadItem[];
+  looseProjectId?: string;
+  looseThreads: ThreadListEntry[];
+  mode: Exclude<SidebarOrganizationMode, "chronological">;
   projectMoves?: boolean;
-  rootItems: readonly ProjectThreadItem[];
-  threads: readonly ThreadListEntry[];
-}) {
+  renderEntitySection: (args: {
+    consumeClickSuppression: () => boolean;
+    progressiveDisclosureEnabled: boolean;
+    reorderDisabled: boolean;
+    sectionId: SidebarSectionId;
+  }) => ReactNode;
+}
+
+function ReorderableModeSections(props: ReorderableModeSectionsProps) {
+  const {
+    collapsedThreadIds,
+    compareThreadsForSection,
+    draftThreadIds,
+    entityGroupItems,
+    entitySectionIds,
+    hasThreadsSection,
+    looseItems,
+    looseProjectId,
+    looseThreads,
+    mode,
+    onToggleThreadCollapsed,
+    projectMoves = false,
+    renderEntitySection,
+    showPinnedSection,
+    threads,
+  } = props;
+  const progressiveDisclosureEnabled = useSidebarProgressiveDisclosureEnabled();
+  const { onOrderChange, order, persistedOrder } = useSidebarModeSectionOrder({
+    mode,
+    entitySectionIds,
+    hasThreadsSection,
+    showPinnedSection,
+  });
+  const reorderDisabled = order.length < 2;
+  const compareThreads = compareThreadsForSection("threads");
+  const groupRootItems = useMemo<ProjectThreadItem[]>(
+    () => [...looseItems, ...entityGroupItems],
+    [entityGroupItems, looseItems],
+  );
   const expandThread = useCallback(
     (threadId: string) => {
       if (collapsedThreadIds.has(threadId)) {
@@ -753,88 +800,107 @@ function useGroupedModeThreadDnd({
     },
     [collapsedThreadIds, onToggleThreadCollapsed],
   );
-  const threadDnd = useSectionThreadDnd({
+  const sectionDnd = useSectionThreadDnd({
     containerId: CHRONOLOGICAL_CONTAINER_ID,
     enabled: true,
-    rootItems,
-    topLevelSectionOrder: order,
+    rootItems: groupRootItems,
+    topLevelSectionOrder: persistedOrder,
     onTopLevelSectionOrderChange: onOrderChange,
     onExpandThread: expandThread,
     groups: true,
     projectMoves,
-    pinnedReorderPending: pinned.pinnedReorderPending,
-    pinnedThreads: pinned.pinnedThreads,
-    pinnedRootNodes: pinned.pinnedRootNodes,
-    onReorderPinnedThread: pinned.onReorderPinnedThread,
+    pinnedReorderPending: props.pinnedReorderPending,
+    pinnedThreads: props.pinnedThreads,
+    pinnedRootNodes: props.pinnedRootNodes,
+    onReorderPinnedThread: props.onReorderPinnedThread,
   });
-  return useRenderedSectionThreadDnd({
+  const threadDnd = useRenderedSectionThreadDnd({
     compareThreadsForSection,
     draftThreadIds,
     groups: true,
-    pinnedRootNodes: pinned.pinnedRootNodes,
-    pinnedThreads: pinned.pinnedThreads,
-    rootItems,
-    sectionDnd: threadDnd,
+    pinnedRootNodes: props.pinnedRootNodes,
+    pinnedThreads: props.pinnedThreads,
+    rootItems: groupRootItems,
+    sectionDnd,
     sections: EMPTY_SECTION_DEFINITIONS,
     threads,
   });
+  const builtInSections: BuiltInSidebarSectionOptionsById = {
+    pinned: props.pinnedSection,
+    threads: {
+      ...props.threadsSection,
+      activity: getCollapsedChildActivity(looseThreads, draftThreadIds),
+      collapsedThreads: looseThreads,
+      content: (
+        <ProjectThreadTree
+          projectId={looseProjectId}
+          dndParentKey={CHRONOLOGICAL_CONTAINER_ID}
+          rootItems={looseItems}
+          threadListState={getProjectThreadListState({
+            status: props.status,
+            threads: looseThreads,
+          })}
+          progressiveDisclosureEnabled={progressiveDisclosureEnabled}
+          selectedThreadId={props.selectedThreadId}
+          collapsedThreadIds={collapsedThreadIds}
+          compareThreads={compareThreads}
+          onProjectSelect={props.onProjectSelect}
+          onToggleThreadCollapsed={onToggleThreadCollapsed}
+        />
+      ),
+    },
+  };
+
+  return (
+    <ReorderableSidebarSectionOrderList order={order} threadDnd={threadDnd}>
+      {(sectionId, consumeClickSuppression) => {
+        const builtInSection = renderBuiltInSidebarSection({
+          sectionId,
+          sections: builtInSections,
+          disabled: reorderDisabled,
+          collapsedSectionIds: props.collapsedSectionIds,
+          onToggleCollapsed: props.onToggleCollapsed,
+          consumeClickSuppression,
+          showPinnedSection,
+        });
+        if (builtInSection !== undefined) return builtInSection;
+        return renderEntitySection({
+          consumeClickSuppression,
+          progressiveDisclosureEnabled,
+          reorderDisabled,
+          sectionId,
+        });
+      }}
+    </ReorderableSidebarSectionOrderList>
+  );
 }
 
-interface ProjectModeSectionsProps
-  extends BuiltInSectionRenderState, GroupedModePinnedProps {
-  collapsedThreadIds: Set<string>;
-  compareThreadsForSection: SidebarSectionComparator;
+interface ProjectModeSectionsProps extends SidebarModeSectionsBaseProps {
   draftThreadIds: ReadonlySet<string>;
-  effectivePinnedThreadIds: ReadonlySet<string>;
   onCreateProjectThread: (projectId: string) => void;
-  onProjectSelect?: () => void;
-  onToggleThreadCollapsed: ToggleCollapsedId;
-  pinnedSection: BuiltInSidebarSectionOptions;
   projects: readonly ProjectResponse[];
-  selectedThreadId?: string;
-  status: ConnectionAwareQueryStatus;
-  threads: ThreadListEntry[];
-  threadsSection: Omit<BuiltInSidebarSectionOptions, "content">;
 }
 
 function ProjectModeSections({
-  collapsedSectionIds,
-  collapsedThreadIds,
-  compareThreadsForSection,
-  draftThreadIds,
   effectivePinnedThreadIds,
   onCreateProjectThread,
-  onProjectSelect,
-  onToggleCollapsed,
-  onToggleThreadCollapsed,
-  pinnedReorderPending,
-  pinnedRootNodes,
-  pinnedSection,
-  pinnedThreads,
-  onReorderPinnedThread,
   projects,
-  selectedThreadId,
-  showPinnedSection,
-  status,
   threads,
-  threadsSection,
+  ...sharedProps
 }: ProjectModeSectionsProps) {
-  const progressiveDisclosureEnabled = useSidebarProgressiveDisclosureEnabled();
-  const [collapsedProjectIdList, setCollapsedProjectIdList] = useAtom(
-    collapsedProjectIdsAtom,
-  );
-  const collapsedProjectIds = useMemo(
-    () => new Set(collapsedProjectIdList),
-    [collapsedProjectIdList],
-  );
-  const toggleProjectCollapsed = useCallback<ToggleCollapsedId>(
-    (projectId) => {
-      setCollapsedProjectIdList((current) =>
-        toggleCollapsedIdList({ current, id: projectId }),
-      );
-    },
-    [setCollapsedProjectIdList],
-  );
+  const {
+    collapsedThreadIds,
+    compareThreadsForSection,
+    draftThreadIds,
+    onProjectSelect,
+    onToggleThreadCollapsed,
+    selectedThreadId,
+    status,
+  } = sharedProps;
+  const {
+    collapsedIds: collapsedProjectIds,
+    toggleCollapsed: toggleProjectCollapsed,
+  } = useCollapsedIdSet(collapsedProjectIdsAtom);
   const primaryHost = usePrimaryHost();
   const workHostId =
     primaryHost?.status === "connected" ? primaryHost.id : null;
@@ -901,7 +967,6 @@ function ProjectModeSections({
           threads: groupedThreads.get(project.id),
           pinnedCount: threadsByProject.pinnedCounts.get(project.id),
         }),
-        isActive: false,
         isLocalPathInvalid: isHostPathMissing(
           pathExistence,
           localSourcePathsByProjectId.get(project.id),
@@ -923,26 +988,22 @@ function ProjectModeSections({
       ),
     [projectRows],
   );
-  const projectRowsBySectionId = useMemo(() => {
-    const rows = new Map<SidebarSectionId, ProjectListRowModel>();
-    for (const row of projectRows) {
-      rows.set(buildSidebarEntitySectionId("project", row.project.id), row);
-    }
-    return rows;
-  }, [projectRows]);
+  const projectRowsBySectionId = useMemo(
+    () =>
+      new Map<SidebarSectionId, ProjectListRowModel>(
+        projectRows.map((row) => [
+          buildSidebarEntitySectionId("project", row.project.id),
+          row,
+        ]),
+      ),
+    [projectRows],
+  );
   const personalThreads = useMemo(
     () =>
       groupedThreads.get(PERSONAL_PROJECT_ID)?.filter(isSidebarProjectThread) ??
       EMPTY_THREAD_LIST,
     [groupedThreads],
   );
-  const { onOrderChange, order, persistedOrder } = useSidebarModeSectionOrder({
-    mode: "project",
-    entitySectionIds: projectSectionIds,
-    hasThreadsSection: personalThreads.length > 0 || projectRows.length === 0,
-    showPinnedSection,
-  });
-  const reorderDisabled = order.length < 2;
   const compareThreads = compareThreadsForSection("threads");
   const personalItems = useStableValue(
     useMemo(
@@ -988,71 +1049,29 @@ function ProjectModeSections({
     ),
     reuseSameListsByKey,
   );
-  const groupRootItems = useMemo<ProjectThreadItem[]>(
-    () => [...personalItems, ...projectGroups],
-    [personalItems, projectGroups],
-  );
   const nonPinnedThreads = useMemo(
     () => threads.filter((thread) => !effectivePinnedThreadIds.has(thread.id)),
     [effectivePinnedThreadIds, threads],
   );
-  const threadDnd = useGroupedModeThreadDnd({
-    collapsedThreadIds,
-    compareThreadsForSection,
-    draftThreadIds,
-    onToggleThreadCollapsed,
-    order: persistedOrder,
-    onOrderChange,
-    pinned: {
-      pinnedReorderPending,
-      pinnedRootNodes,
-      pinnedThreads,
-      onReorderPinnedThread,
-    },
-    projectMoves: true,
-    rootItems: groupRootItems,
-    threads: nonPinnedThreads,
-  });
-  const builtInSections: BuiltInSidebarSectionOptionsById = {
-    pinned: pinnedSection,
-    threads: {
-      ...threadsSection,
-      activity: getCollapsedChildActivity(personalThreads, draftThreadIds),
-      collapsedThreads: personalThreads,
-      content: (
-        <ProjectThreadTree
-          projectId={PERSONAL_PROJECT_ID}
-          dndParentKey={CHRONOLOGICAL_CONTAINER_ID}
-          rootItems={personalItems}
-          threadListState={getProjectThreadListState({
-            status,
-            threads: personalThreads,
-          })}
-          progressiveDisclosureEnabled={progressiveDisclosureEnabled}
-          selectedThreadId={selectedThreadId}
-          collapsedThreadIds={collapsedThreadIds}
-          compareThreads={compareThreads}
-          variant="section"
-          onProjectSelect={onProjectSelect}
-          onToggleThreadCollapsed={onToggleThreadCollapsed}
-        />
-      ),
-    },
-  };
 
   return (
-    <ReorderableSidebarSectionOrderList order={order} threadDnd={threadDnd}>
-      {(sectionId, consumeClickSuppression) => {
-        const builtInSection = renderBuiltInSidebarSection({
-          sectionId,
-          sections: builtInSections,
-          disabled: reorderDisabled,
-          collapsedSectionIds,
-          onToggleCollapsed,
-          consumeClickSuppression,
-          showPinnedSection,
-        });
-        if (builtInSection !== undefined) return builtInSection;
+    <ReorderableModeSections
+      {...sharedProps}
+      mode="project"
+      threads={nonPinnedThreads}
+      entitySectionIds={projectSectionIds}
+      entityGroupItems={projectGroups}
+      hasThreadsSection={personalThreads.length > 0 || projectRows.length === 0}
+      looseProjectId={PERSONAL_PROJECT_ID}
+      looseThreads={personalThreads}
+      looseItems={personalItems}
+      projectMoves
+      renderEntitySection={({
+        consumeClickSuppression,
+        progressiveDisclosureEnabled,
+        reorderDisabled,
+        sectionId,
+      }) => {
         const row = projectRowsBySectionId.get(sectionId);
         if (!row) return null;
         return (
@@ -1064,7 +1083,6 @@ function ProjectModeSections({
             threadListState={row.threadListState}
             progressiveDisclosureEnabled={progressiveDisclosureEnabled}
             selectedThreadId={selectedThreadId}
-            isActive={row.isActive}
             isCollapsed={collapsedProjectIds.has(row.project.id)}
             collapsedThreadIds={collapsedThreadIds}
             compareThreads={compareThreadsForSection(sectionId)}
@@ -1078,31 +1096,15 @@ function ProjectModeSections({
           />
         );
       }}
-    </ReorderableSidebarSectionOrderList>
+    />
   );
 }
 
-interface SectionModeSectionsProps extends BuiltInSectionRenderState {
-  collapsedThreadIds: Set<string>;
-  compareThreadsForSection: SidebarSectionComparator;
+interface SectionModeSectionsProps extends SidebarModeSectionsBaseProps {
   sections: readonly SidebarSectionDefinition[];
   onCreateThreadInSection: (sectionId: string) => void;
-  onProjectSelect?: () => void;
   onRemoveSection: (section: SidebarSectionDefinition) => void;
   onRenameSection: (section: SidebarSectionDefinition) => void;
-  onToggleThreadCollapsed: ToggleCollapsedId;
-  pinnedSection: BuiltInSidebarSectionOptions;
-  pinnedReorderPending: boolean;
-  pinnedRootNodes: readonly ProjectThreadNode[];
-  pinnedThreads: readonly ThreadListEntry[];
-  onReorderPinnedThread: NonNullable<
-    PinnedThreadTreeProps["onReorderPinnedRoot"]
-  >;
-  selectedThreadId?: string;
-  status: ConnectionAwareQueryStatus;
-  threads: ThreadListEntry[];
-  threadsSection: Omit<BuiltInSidebarSectionOptions, "content">;
-  effectivePinnedThreadIds: ReadonlySet<string>;
 }
 
 function SectionModeSections({
@@ -1201,70 +1203,40 @@ const GROUPED_MODE_COLLAPSED_ATOMS = {
   harness: sidebarCollapsedHarnessesAtom,
 } satisfies Record<GroupedSidebarMode, typeof sidebarCollapsedMachinesAtom>;
 
-interface GroupedModeSectionsProps
-  extends BuiltInSectionRenderState, GroupedModePinnedProps {
-  collapsedThreadIds: Set<string>;
-  compareThreadsForSection: SidebarSectionComparator;
+interface GroupedModeSectionsProps extends SidebarModeSectionsBaseProps {
   draftThreadIds: ReadonlySet<string>;
-  effectivePinnedThreadIds: ReadonlySet<string>;
-  onProjectSelect?: () => void;
-  onToggleThreadCollapsed: ToggleCollapsedId;
-  pinnedSection: BuiltInSidebarSectionOptions;
   renderSectionDisplayOptions: (
     sectionId: SidebarSectionId,
     label: string,
   ) => ReactNode;
   isSectionDisplayOptionsOpen: (sectionId: SidebarSectionId) => boolean;
   mode: GroupedSidebarMode;
-  selectedThreadId?: string;
-  status: ConnectionAwareQueryStatus;
-  threads: ThreadListEntry[];
-  threadsSection: Omit<BuiltInSidebarSectionOptions, "content">;
 }
 
 export function GroupedModeSections({
-  collapsedSectionIds,
-  collapsedThreadIds,
-  compareThreadsForSection,
-  draftThreadIds,
   effectivePinnedThreadIds,
   isSectionDisplayOptionsOpen,
   mode,
-  onProjectSelect,
-  onToggleCollapsed,
-  onToggleThreadCollapsed,
-  pinnedReorderPending,
-  pinnedRootNodes,
-  pinnedSection,
-  pinnedThreads,
-  onReorderPinnedThread,
   renderSectionDisplayOptions,
-  selectedThreadId,
-  showPinnedSection,
-  status,
   threads,
-  threadsSection,
+  ...sharedProps
 }: GroupedModeSectionsProps) {
-  const progressiveDisclosureEnabled = useSidebarProgressiveDisclosureEnabled();
+  const {
+    collapsedThreadIds,
+    compareThreadsForSection,
+    draftThreadIds,
+    onProjectSelect,
+    onToggleThreadCollapsed,
+    selectedThreadId,
+  } = sharedProps;
   const { data: hosts } = useHosts({ enabled: mode === "machine" });
   const { data: providers } = useSystemProviders({
     enabled: mode === "harness",
   });
-  const [collapsedGroupKeyList, setCollapsedGroupKeyList] = useAtom(
-    GROUPED_MODE_COLLAPSED_ATOMS[mode],
-  );
-  const collapsedGroupKeys = useMemo(
-    () => new Set(collapsedGroupKeyList),
-    [collapsedGroupKeyList],
-  );
-  const toggleGroupCollapsed = useCallback<ToggleCollapsedId>(
-    (groupKey) => {
-      setCollapsedGroupKeyList((current) =>
-        toggleCollapsedIdList({ current, id: groupKey }),
-      );
-    },
-    [setCollapsedGroupKeyList],
-  );
+  const {
+    collapsedIds: collapsedGroupKeys,
+    toggleCollapsed: toggleGroupCollapsed,
+  } = useCollapsedIdSet(GROUPED_MODE_COLLAPSED_ATOMS[mode]);
   const nonPinnedThreads = useMemo(
     () =>
       threads.filter(
@@ -1274,10 +1246,6 @@ export function GroupedModeSections({
       ),
     [effectivePinnedThreadIds, threads],
   );
-  const allThreadsListState = getProjectThreadListState({
-    status,
-    threads: nonPinnedThreads,
-  });
   const groupSections = useMemo(
     () =>
       (mode === "machine"
@@ -1311,13 +1279,6 @@ export function GroupedModeSections({
       ),
     [groupSections, mode],
   );
-  const { onOrderChange, order, persistedOrder } = useSidebarModeSectionOrder({
-    mode,
-    entitySectionIds: groupSectionIds,
-    hasThreadsSection: groupSections.length === 0,
-    showPinnedSection,
-  });
-  const reorderDisabled = order.length < 2;
   const compareThreads = compareThreadsForSection("threads");
   const allThreadItems = useMemo(
     () =>
@@ -1350,62 +1311,23 @@ export function GroupedModeSections({
       new Map(groupItems.map((group) => [group.group.key, group.group.items])),
     [groupItems],
   );
-  const groupRootItems = useMemo<ProjectThreadItem[]>(
-    () => [...allThreadItems, ...groupItems],
-    [allThreadItems, groupItems],
-  );
-  const threadDnd = useGroupedModeThreadDnd({
-    collapsedThreadIds,
-    compareThreadsForSection,
-    draftThreadIds,
-    onToggleThreadCollapsed,
-    order: persistedOrder,
-    onOrderChange,
-    pinned: {
-      pinnedReorderPending,
-      pinnedRootNodes,
-      pinnedThreads,
-      onReorderPinnedThread,
-    },
-    rootItems: groupRootItems,
-    threads: nonPinnedThreads,
-  });
-  const builtInSections: BuiltInSidebarSectionOptionsById = {
-    pinned: pinnedSection,
-    threads: {
-      ...threadsSection,
-      activity: getCollapsedChildActivity(nonPinnedThreads, draftThreadIds),
-      collapsedThreads: nonPinnedThreads,
-      content: (
-        <ProjectThreadTree
-          dndParentKey={CHRONOLOGICAL_CONTAINER_ID}
-          rootItems={allThreadItems}
-          threadListState={allThreadsListState}
-          progressiveDisclosureEnabled={progressiveDisclosureEnabled}
-          compareThreads={compareThreads}
-          variant="section"
-          selectedThreadId={selectedThreadId}
-          collapsedThreadIds={collapsedThreadIds}
-          onProjectSelect={onProjectSelect}
-          onToggleThreadCollapsed={onToggleThreadCollapsed}
-        />
-      ),
-    },
-  };
 
   return (
-    <ReorderableSidebarSectionOrderList order={order} threadDnd={threadDnd}>
-      {(sectionId, consumeClickSuppression) => {
-        const builtInSection = renderBuiltInSidebarSection({
-          sectionId,
-          sections: builtInSections,
-          disabled: reorderDisabled,
-          collapsedSectionIds,
-          onToggleCollapsed,
-          consumeClickSuppression,
-          showPinnedSection,
-        });
-        if (builtInSection !== undefined) return builtInSection;
+    <ReorderableModeSections
+      {...sharedProps}
+      mode={mode}
+      threads={nonPinnedThreads}
+      entitySectionIds={groupSectionIds}
+      entityGroupItems={groupItems}
+      hasThreadsSection={groupSections.length === 0}
+      looseThreads={nonPinnedThreads}
+      looseItems={allThreadItems}
+      renderEntitySection={({
+        consumeClickSuppression,
+        progressiveDisclosureEnabled,
+        reorderDisabled,
+        sectionId,
+      }) => {
         const section = groupSectionsById.get(sectionId);
         if (!section) return null;
         return (
@@ -1431,7 +1353,6 @@ export function GroupedModeSections({
               threadListState={section.threadListState}
               progressiveDisclosureEnabled={progressiveDisclosureEnabled}
               compareThreads={compareThreadsForSection(sectionId)}
-              variant="section"
               selectedThreadId={selectedThreadId}
               collapsedThreadIds={collapsedThreadIds}
               onProjectSelect={onProjectSelect}
@@ -1440,7 +1361,7 @@ export function GroupedModeSections({
           </SortableSidebarSection>
         );
       }}
-    </ReorderableSidebarSectionOrderList>
+    />
   );
 }
 
@@ -1770,33 +1691,25 @@ function ProjectListComponent({
       sidebarProjectId: resolveSidebarProjectId(selectedThread, threadById),
     });
     if (expansion.machineKey) {
-      const machineKey = expansion.machineKey;
-      setCollapsedMachineKeyList((current) =>
-        removeCollapsedIds(current, new Set([machineKey])),
-      );
+      const id = expansion.machineKey;
+      setCollapsedMachineKeyList((current) => removeCollapsedId(current, id));
     }
     if (expansion.harnessKey) {
-      const harnessKey = expansion.harnessKey;
-      setCollapsedHarnessKeyList((current) =>
-        removeCollapsedIds(current, new Set([harnessKey])),
-      );
+      const id = expansion.harnessKey;
+      setCollapsedHarnessKeyList((current) => removeCollapsedId(current, id));
     }
     if (expansion.sectionKey) {
-      const sectionKey = expansion.sectionKey;
-      setCollapsedSectionList((current) =>
-        removeCollapsedIds(current, new Set([sectionKey])),
-      );
+      const id = expansion.sectionKey;
+      setCollapsedSectionList((current) => removeCollapsedId(current, id));
     }
     if (expansion.projectId) {
-      const projectId = expansion.projectId;
-      setCollapsedProjectIdList((current) =>
-        removeCollapsedIds(current, new Set([projectId])),
-      );
+      const id = expansion.projectId;
+      setCollapsedProjectIdList((current) => removeCollapsedId(current, id));
     }
     if (expansion.sidebarSectionId) {
-      const sidebarSectionId = expansion.sidebarSectionId;
+      const id = expansion.sidebarSectionId;
       setCollapsedSidebarSectionIdList((current) =>
-        removeCollapsedIds(current, new Set([sidebarSectionId])),
+        removeCollapsedId(current, id),
       );
     }
   }, [
@@ -1831,12 +1744,12 @@ function ProjectListComponent({
     }
     if (projectRevealRequest.projectId === PERSONAL_PROJECT_ID) {
       setCollapsedSidebarSectionIdList((current) =>
-        removeCollapsedIds(current, new Set(["threads"])),
+        removeCollapsedId(current, "threads"),
       );
       return;
     }
     setCollapsedProjectIdList((current) =>
-      removeCollapsedIds(current, new Set([projectRevealRequest.projectId])),
+      removeCollapsedId(current, projectRevealRequest.projectId),
     );
   }, [
     isPlaceholderNavigation,
@@ -1931,6 +1844,26 @@ function ProjectListComponent({
     );
   }
 
+  const sharedModeProps: SidebarModeSectionsBaseProps = {
+    threads,
+    effectivePinnedThreadIds: pinnedSidebarState.effectivePinnedThreadIds,
+    status: projectsState.status,
+    showPinnedSection: hasPinnedSection,
+    pinnedSection,
+    pinnedReorderPending: pinnedReorderLocked,
+    pinnedRootNodes: pinnedSidebarState.rootNodes,
+    pinnedThreads: pinnedRootThreads,
+    onReorderPinnedThread: handleReorderPinnedRoot,
+    threadsSection,
+    selectedThreadId,
+    collapsedSectionIds: collapsedSidebarSectionIds,
+    collapsedThreadIds,
+    compareThreadsForSection,
+    onProjectSelect,
+    onToggleCollapsed: toggleSidebarSectionCollapsed,
+    onToggleThreadCollapsed: toggleThreadCollapsed,
+  };
+
   return (
     <SidebarHeaderActionsProvider
       value={{
@@ -1943,88 +1876,30 @@ function ProjectListComponent({
           mode={organizationMode}
           renderGrouped={(groupedMode) => (
             <GroupedModeSections
+              {...sharedModeProps}
               key={groupedMode}
               mode={groupedMode}
-              threads={threads}
               draftThreadIds={draftThreadIds}
-              effectivePinnedThreadIds={
-                pinnedSidebarState.effectivePinnedThreadIds
-              }
-              status={projectsState.status}
-              showPinnedSection={hasPinnedSection}
-              pinnedSection={pinnedSection}
-              pinnedReorderPending={pinnedReorderLocked}
-              pinnedRootNodes={pinnedSidebarState.rootNodes}
-              pinnedThreads={pinnedRootThreads}
-              onReorderPinnedThread={handleReorderPinnedRoot}
-              threadsSection={threadsSection}
-              selectedThreadId={selectedThreadId}
-              collapsedSectionIds={collapsedSidebarSectionIds}
-              collapsedThreadIds={collapsedThreadIds}
-              compareThreadsForSection={compareThreadsForSection}
               renderSectionDisplayOptions={renderSectionDisplayOptions}
               isSectionDisplayOptionsOpen={isSectionDisplayOptionsOpen}
-              onProjectSelect={onProjectSelect}
-              onToggleCollapsed={toggleSidebarSectionCollapsed}
-              onToggleThreadCollapsed={toggleThreadCollapsed}
             />
           )}
           renderChronological={() => (
-            <>
-              <SectionModeSections
-                threads={threads}
-                effectivePinnedThreadIds={
-                  pinnedSidebarState.effectivePinnedThreadIds
-                }
-                status={projectsState.status}
-                showPinnedSection={hasPinnedSection}
-                sections={sections}
-                pinnedSection={pinnedSection}
-                pinnedReorderPending={pinnedReorderLocked}
-                pinnedRootNodes={pinnedSidebarState.rootNodes}
-                pinnedThreads={pinnedRootThreads}
-                onReorderPinnedThread={handleReorderPinnedRoot}
-                threadsSection={threadsSection}
-                selectedThreadId={selectedThreadId}
-                collapsedSectionIds={collapsedSidebarSectionIds}
-                collapsedThreadIds={collapsedThreadIds}
-                compareThreadsForSection={compareThreadsForSection}
-                onProjectSelect={onProjectSelect}
-                onCreateThreadInSection={handleCreateProjectlessThread}
-                onRenameSection={handleOpenRenameThreadSection}
-                onRemoveSection={handleRemoveThreadSection}
-                onToggleCollapsed={toggleSidebarSectionCollapsed}
-                onToggleThreadCollapsed={toggleThreadCollapsed}
-              />
-            </>
+            <SectionModeSections
+              {...sharedModeProps}
+              sections={sections}
+              onCreateThreadInSection={handleCreateProjectlessThread}
+              onRenameSection={handleOpenRenameThreadSection}
+              onRemoveSection={handleRemoveThreadSection}
+            />
           )}
           renderProject={() => (
-            <>
-              <ProjectModeSections
-                projects={projects ?? EMPTY_PROJECTS}
-                threads={threads}
-                draftThreadIds={draftThreadIds}
-                effectivePinnedThreadIds={
-                  pinnedSidebarState.effectivePinnedThreadIds
-                }
-                status={projectsState.status}
-                showPinnedSection={hasPinnedSection}
-                pinnedSection={pinnedSection}
-                pinnedReorderPending={pinnedReorderLocked}
-                pinnedRootNodes={pinnedSidebarState.rootNodes}
-                pinnedThreads={pinnedRootThreads}
-                onReorderPinnedThread={handleReorderPinnedRoot}
-                threadsSection={threadsSection}
-                selectedThreadId={selectedThreadId}
-                collapsedSectionIds={collapsedSidebarSectionIds}
-                collapsedThreadIds={collapsedThreadIds}
-                compareThreadsForSection={compareThreadsForSection}
-                onProjectSelect={onProjectSelect}
-                onCreateProjectThread={handleCreateProjectThread}
-                onToggleCollapsed={toggleSidebarSectionCollapsed}
-                onToggleThreadCollapsed={toggleThreadCollapsed}
-              />
-            </>
+            <ProjectModeSections
+              {...sharedModeProps}
+              projects={projects ?? EMPTY_PROJECTS}
+              draftThreadIds={draftThreadIds}
+              onCreateProjectThread={handleCreateProjectThread}
+            />
           )}
         />
       </ProjectListShell>

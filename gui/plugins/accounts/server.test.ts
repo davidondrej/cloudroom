@@ -8,7 +8,7 @@ import {
   makeTurnFailedEvent,
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
-import { AntigravityLogin } from "./src/antigravity.js";
+import { AntigravityLogin, readAgyLogin } from "./src/antigravity.js";
 
 const dirs: string[] = [];
 afterEach(() =>
@@ -152,6 +152,16 @@ it.each([
     limited,
   );
 });
+
+it(
+  "Antigravity rejects a malformed token file with many braces without hanging",
+  { timeout: 1_000 },
+  () => {
+    expect(() => readAgyLogin("}".repeat(1_000_000))).toThrow(
+      "saved Antigravity login can't be read",
+    );
+  },
+);
 
 // If agy's Keychain fallback or an SSH login overwrites ~/.gemini/antigravity-cli/antigravity-oauth-token while an
 // added account is active, Cloudroom backs it up, places the selected account back, and restores the backup on This Mac.

@@ -282,6 +282,9 @@ describe("telemetry service", () => {
             const properties = batch?.events[0]?.properties;
             expect(properties).toMatchObject({
               error_category: "host-disconnected",
+              // No note: a new daemon took over while this server and computer stayed up.
+              disconnect_kind: stale ? "daemon_replaced" : "daemon_died",
+              daemon_gone_s: expect.any(Number),
             });
             expect(properties?.daemon_exit_signal).toBe(
               stale ? undefined : "SIGKILL",

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
+import { uptime } from "node:os";
 import { join } from "node:path";
 import { HOST_DAEMON_EXIT_FILE } from "@cloudroom/config/child-process-exit";
 import { z } from "zod";
@@ -49,15 +50,26 @@ const daemonExitSchema = z.object({
   totalMb: z.number().int().nonnegative(),
 });
 type DaemonExit = z.infer<typeof daemonExitSchema>;
-const daemonExit = new AsyncLocalStorage<DaemonExit>();
+/** Why a new daemon instance replaced the host's previous one, as far as this server can tell (#2742). */
+interface DaemonEnd {
+  kind: "daemon_died" | "computer_restarted" | "app_restarted" | "daemon_replaced";
+  goneS: number;
+  closeCode?: number;
+  exit?: DaemonExit;
+}
+const daemonEnd = new AsyncLocalStorage<DaemonEnd>();
+/** When this server process started. Read once: `process.uptime()` stops counting while the computer sleeps. */
+const serverStartedAt = Date.now() - process.uptime() * 1_000;
 
 /**
- * Runs `interrupt`, the turns a new daemon instance ends, with how the host's previous daemon died, so their
- * `turn_failed` says why (#2742). Only a note room-runtime wrote for this host after `since`, the previous daemon's last
- * session start: an older note is an older daemon's, and another host's daemon runs on another computer.
+ * Runs `interrupt`, the turns a new daemon instance ends, with how the host's previous daemon ended, so their
+ * `turn_failed` says why (#2742). `daemon_died` needs a note room-runtime wrote for this host after `since`, the previous
+ * daemon's last session start: an older note is an older daemon's, and another host's daemon runs on another computer.
+ * Without one, `lastSeenAt` (that session's last heartbeat or close) tells a restart of the computer or of this server
+ * from a daemon that was swapped while both stayed up. `closeCode` is its WebSocket close code, when this server saw it.
  */
 export function withDaemonExit<T>(
-  args: { dataDir: string; hostId: string; since: number },
+  args: { dataDir: string; hostId: string; since: number; lastSeenAt: number; closeCode?: number },
   interrupt: () => T,
 ): T {
   if (!deps) return interrupt();
@@ -69,9 +81,17 @@ export function withDaemonExit<T>(
       ),
     );
   } catch {}
-  return exit?.hostId === args.hostId && exit.exitedAt >= args.since
-    ? daemonExit.run(exit, interrupt)
-    : interrupt();
+  if (exit?.hostId !== args.hostId || exit.exitedAt < args.since) exit = undefined;
+  const now = Date.now();
+  const kind = exit
+    ? "daemon_died"
+    : args.lastSeenAt < now - uptime() * 1_000
+      ? "computer_restarted"
+      : args.lastSeenAt < serverStartedAt
+        ? "app_restarted"
+        : "daemon_replaced";
+  const goneS = Math.max(0, Math.round((now - args.lastSeenAt) / 1_000));
+  return daemonEnd.run({ kind, goneS, closeCode: args.closeCode, exit }, interrupt);
 }
 
 export function installAuthFailureTelemetry(next: Deps): () => void {
@@ -84,7 +104,7 @@ export function installAuthFailureTelemetry(next: Deps): () => void {
 export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
   const current = deps;
   if (!current) return;
-  const exit = daemonExit.getStore();
+  const end = daemonEnd.getStore();
   setImmediate(async () => {
     const thread = getThread(current.db, threadId);
     if (!thread || thread.deletedAt !== null) return;
@@ -120,14 +140,21 @@ export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
         ...(info?.httpStatusCode ? { http_status: info.httpStatusCode } : {}),
         ...(providerCode ? { provider_code: providerCode } : {}),
         ...(facts.startedBy ? { started_by: facts.startedBy } : {}),
-        ...(exit && facts.code === "host-disconnected"
+        ...(end && facts.code === "host-disconnected"
           ? {
-              daemon_exit_code: exit.code,
-              daemon_exit_signal: exit.signal,
-              daemon_exit_reason: exit.reason,
-              daemon_uptime_s: exit.uptimeS,
-              free_mem_mb: exit.freeMb,
-              total_mem_mb: exit.totalMb,
+              disconnect_kind: end.kind,
+              daemon_gone_s: end.goneS,
+              ...(end.closeCode !== undefined ? { socket_close_code: end.closeCode } : {}),
+              ...(end.exit
+                ? {
+                    daemon_exit_code: end.exit.code,
+                    daemon_exit_signal: end.exit.signal,
+                    daemon_exit_reason: end.exit.reason,
+                    daemon_uptime_s: end.exit.uptimeS,
+                    free_mem_mb: end.exit.freeMb,
+                    total_mem_mb: end.exit.totalMb,
+                  }
+                : {}),
             }
           : {}),
         ...(cloud?.code && !refused ? { cloud_code: cloud.code } : {}),

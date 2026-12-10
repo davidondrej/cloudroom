@@ -531,7 +531,8 @@ pub(super) fn session_failure(error: super::Error) -> Failure {
         super::Error::Conflict(_)
         | super::Error::Refused(_)
         | super::Error::NeverStarted(_)
-        | super::Error::Effort(_) => StatusCode::CONFLICT,
+        | super::Error::Effort(_)
+        | super::Error::Model(_) => StatusCode::CONFLICT,
         super::Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
     fail(status, &error.message())

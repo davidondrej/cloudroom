@@ -18,7 +18,7 @@ import {
   hasPendingPromptDraftNotifies,
 } from "@/hooks/usePromptDraftStorage";
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
-import { recordSlowWork } from "@/lib/perf";
+import { recordEditorCreate, recordSlowWork } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { blurPromptEditor } from "./ComposerEditorSlot";
 import { removeEmptyBlockquotes } from "./editor/prompt-editor-blockquote";
@@ -500,12 +500,14 @@ export function usePromptEditor(
         text: latest.current.text,
         mentions: latest.current.mentions,
       };
+      const editorStartedAt = performance.now();
       const next = new Editor({
         ...editorOptions.current,
         content: promptEditorContentFromValue(createdValue, {
           richTextMarkdown: richText,
         }),
       });
+      recordEditorCreate(editorStartedAt);
       persistentRef.current = { editor: next, richText, createdValue };
       doc.ref.current = next;
       setEditor(next);

@@ -63,7 +63,6 @@ function renderThreadTree(
             compareThreads={() => 0}
             selectedThreadId={selectedThreadId}
             collapsedThreadIds={new Set()}
-            variant="section"
             onToggleThreadCollapsed={vi.fn()}
           />
         </MemoryRouter>

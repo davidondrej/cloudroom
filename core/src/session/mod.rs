@@ -537,6 +537,8 @@ pub enum Error {
     NeverStarted(String),
     /// A refused effort, with the levels the model takes (`invalid_reasoning_effort`).
     Effort(String),
+    /// A refused model, with the models the catalog offers (`invalid_model`).
+    Model(String),
     /// Carries the underlying cause so API clients can see why storage failed.
     Storage(String),
 }
@@ -548,6 +550,7 @@ impl Error {
             Self::Conflict(message) => (*message).into(),
             Self::Refused(message) | Self::NeverStarted(message) => message.clone(),
             Self::Effort(message) => format!("invalid reasoning effort: {message}"),
+            Self::Model(message) => format!("invalid model: {message}"),
             // A locked journal or a write that found no space: the only way in is `vm run` (#211).
             Self::Storage(detail)
                 if detail == JOURNAL_UNWRITABLE || detail.contains("os error 28") =>

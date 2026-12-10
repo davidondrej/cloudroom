@@ -66,13 +66,12 @@ export const PromptMentionExtension = Mention.extend({
                     pos >= selection.from &&
                     pos + node.nodeSize <= selection.to
                   ) {
+                    // A class on the node's own DOM, not a prop: TipTap does
+                    // not re-render a node view when only decorations change.
                     decorations.push(
-                      Decoration.node(
-                        pos,
-                        pos + node.nodeSize,
-                        {},
-                        { mentionSelected: true },
-                      ),
+                      Decoration.node(pos, pos + node.nodeSize, {
+                        class: "prompt-mention-selected",
+                      }),
                     );
                   }
                 },

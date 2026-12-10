@@ -6,6 +6,7 @@ import { applyTurnCompletedEvent } from "../../src/internal/turn-completed-event
 import {
   pruneThreadEventHistory,
   pruneThreadEventHistoryBestEffort,
+  runLeftoverStreamPiecePruneSweep,
 } from "../../src/services/system/event-pruning.js";
 import { buildThreadTimelineWithProfile } from "../../src/services/threads/timeline.js";
 import {
@@ -341,6 +342,14 @@ describe("thread event pruning", () => {
           type: "thread/tokenUsage/updated",
         }).at(0),
       ).toBe(11);
+      // Resolved deltas are deferred to the budgeted background sweep rather than deleted inline.
+      expect(
+        listEventSequencesForType(harness, {
+          threadId: thread.id,
+          type: "item/agentMessage/delta",
+        }),
+      ).toEqual([307, 308]);
+      await runLeftoverStreamPiecePruneSweep(harness.deps);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
@@ -444,6 +453,13 @@ describe("thread event pruning", () => {
           type: "thread/tokenUsage/updated",
         }).at(0),
       ).toBe(14);
+      expect(
+        listEventSequencesForType(harness, {
+          threadId: thread.id,
+          type: "item/agentMessage/delta",
+        }),
+      ).toEqual([131, 132]);
+      await runLeftoverStreamPiecePruneSweep(harness.deps);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
@@ -584,6 +600,7 @@ describe("thread event pruning", () => {
           type: "thread/tokenUsage/updated",
         }).at(0),
       ).toBe(8);
+      await runLeftoverStreamPiecePruneSweep(harness.deps);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,

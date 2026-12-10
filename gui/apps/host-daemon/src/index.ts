@@ -7,6 +7,7 @@ import { loadHostDaemonEntrypointConfig } from "@cloudroom/config/host-daemon-en
 import {
   installSafeProcessDiagnostics,
   installSocketTypeOfServiceGuard,
+  raiseAutoSelectFamilyAttemptTimeout,
   writeSafeProcessDiagnosticReport,
 } from "@cloudroom/process-utils";
 import { fillAccountHome } from "./host-platform.js";
@@ -86,6 +87,7 @@ if (isMainModule) {
     processName: "host-daemon",
   });
   installSocketTypeOfServiceGuard();
+  raiseAutoSelectFamilyAttemptTimeout();
   const handleMainFailure: MainFailureHandler = (error) => {
     reportStartupFailure({ diagnosticsLogsDir, error });
   };

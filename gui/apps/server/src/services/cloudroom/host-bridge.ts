@@ -320,7 +320,11 @@ export class CloudHostBridge {
   }
 
   pruneEvents(mode: "idle" | "archived", threadId: string): void {
-    pruneThreadEventHistory(this.deps, { mode, threadId });
+    pruneThreadEventHistory(this.deps, {
+      deferResolvedItemDeltas: true,
+      mode,
+      threadId,
+    });
   }
 
   emitThreadCreated(thread: Thread): void { emitPluginThreadCreated(thread); }
