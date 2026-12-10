@@ -38,6 +38,7 @@ pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod pi_auth;
 mod process;
+mod qwen;
 mod targeted_prompts;
 pub mod terminal;
 
@@ -81,6 +82,8 @@ pub enum Kind {
     Omp,
     #[serde(rename = "a0lite")]
     A0Lite,
+    #[serde(rename = "qwen-code")]
+    QwenCode,
 }
 impl Kind {
     /// A harness as Core or the app names it: `cursor` or `acp-cursor`, `hermes` or `acp-hermes-agent`.
@@ -255,6 +258,7 @@ pub use omp::REASONING_LEVELS as OMP_REASONING_LEVELS;
 pub use openclaw::REASONING_LEVELS as OPENCLAW_REASONING_LEVELS;
 pub use opencode::REASONING_LEVELS as OPENCODE_REASONING_LEVELS;
 pub use opencode::import as import_opencode;
+pub use qwen::REASONING_LEVELS as QWEN_REASONING_LEVELS;
 
 /// Readies what a harness shares between sessions before one starts (OpenClaw, Hermes v0.23+ gateways).
 pub async fn prepare(
@@ -842,6 +846,12 @@ impl Handle {
                 None,
                 None,
             ),
+            Kind::QwenCode => (
+                qwen::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), qwen::QWEN)),
+                None,
+                None,
+            ),
             Kind::AgentZero => (
                 agent_zero::command(config, &profile)?,
                 Box::new(cursor::Protocol::new(
@@ -1050,6 +1060,7 @@ impl Handle {
                 | Kind::Devin
                 | Kind::Droid
                 | Kind::Kimi
+                | Kind::QwenCode
                 | Kind::Antigravity
                 | Kind::OpenClaw
                 | Kind::AgentZero
@@ -1076,6 +1087,7 @@ impl Handle {
             Kind::Devin => devin::start(&startup).await,
             Kind::Droid => droid::start(&startup).await,
             Kind::Kimi => kimi::start(&startup).await,
+            Kind::QwenCode => qwen::start(&startup).await,
             Kind::Antigravity => antigravity::start(&startup).await,
             Kind::OpenClaw => openclaw::start(&startup).await,
             Kind::AgentZero => agent_zero::start(&startup).await,
@@ -1136,6 +1148,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
@@ -1164,6 +1177,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
@@ -1185,6 +1199,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::OpenClaw
             | Kind::AgentZero => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1216,6 +1231,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
@@ -1347,6 +1363,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
@@ -1373,6 +1390,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
@@ -1392,6 +1410,7 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
+            | Kind::QwenCode
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
@@ -1447,6 +1466,7 @@ pub fn check_resume_history(
         Kind::Droid => return droid::validate(profile, saved, identity),
         Kind::Antigravity => return antigravity::validate(profile, saved, identity),
         Kind::Kimi => return kimi::validate(profile, saved, identity),
+        Kind::QwenCode => return qwen::validate(profile, saved, identity),
         Kind::OpenClaw => return openclaw::validate(profile, saved, identity),
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
         Kind::Omp => return omp::validate(profile, saved, identity),
@@ -1497,6 +1517,10 @@ pub fn recover_records(
             antigravity::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
         Kind::Kimi => kimi::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        // Qwen Code keeps its own JSONL transcripts; Cloudroom stores the ACP stream only.
+        Kind::QwenCode => {
+            qwen::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
+        }
         Kind::OpenClaw => {
             openclaw::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
@@ -1576,6 +1600,7 @@ pub fn checkpoint(
         | Kind::Devin
         | Kind::Droid
         | Kind::Kimi
+        | Kind::QwenCode
         | Kind::Antigravity
         | Kind::OpenClaw
         | Kind::AgentZero

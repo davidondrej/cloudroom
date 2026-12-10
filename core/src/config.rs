@@ -93,6 +93,7 @@ impl Config {
             "agent-zero" => Kind::AgentZero,
             "omp" => Kind::Omp,
             "a0lite" => Kind::A0Lite,
+            "qwen-code" => Kind::QwenCode,
             _ => return Err(io::Error::other("unsupported CLOUDROOM_HARNESS")),
         };
         let account_home: PathBuf = required("CLOUDROOM_ACCOUNT_HOME")?.into();
@@ -168,6 +169,7 @@ impl Config {
             (Kind::AgentZero, "a0", ".agent-zero"),
             (Kind::Omp, "omp", ".omp/agent"),
             (Kind::A0Lite, "a0lite", ".a0lite"),
+            (Kind::QwenCode, "qwen", ".qwen"),
         ] {
             let home = account_home.join(home);
             let binary = [

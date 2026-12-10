@@ -145,7 +145,7 @@ impl Manager {
 }
 
 /// Harnesses a child sharing its parent's sandbox may run. Cursor and fx children run in sandboxes of their own.
-const CHILD_HARNESSES: [runtime::Kind; 13] = [
+const CHILD_HARNESSES: [runtime::Kind; 14] = [
     runtime::Kind::Codex,
     runtime::Kind::Claude,
     runtime::Kind::Pi,
@@ -159,6 +159,7 @@ const CHILD_HARNESSES: [runtime::Kind; 13] = [
     runtime::Kind::AgentZero,
     runtime::Kind::Omp,
     runtime::Kind::A0Lite,
+    runtime::Kind::QwenCode,
 ];
 pub(super) const FINISHED: [&str; 5] = [
     "completed",
@@ -1270,7 +1271,7 @@ impl Manager {
             let kind = spawn.harness.unwrap_or(p.harness);
             if !CHILD_HARNESSES.contains(&kind) {
                 return Err(Error::Conflict(
-                    "Only codex, claude-code, pi, opencode, hermes, devin, droid, kimi, antigravity, openclaw, agent-zero, omp and a0lite children can share this sandbox. Omit --shared-sandbox to start it in a sandbox of its own.",
+                    "Only codex, claude-code, pi, opencode, hermes, devin, droid, kimi, antigravity, openclaw, agent-zero, omp, a0lite and qwen-code children can share this sandbox. Omit --shared-sandbox to start it in a sandbox of its own.",
                 ));
             }
             let same = kind == p.harness;
