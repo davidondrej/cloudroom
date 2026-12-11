@@ -66,6 +66,7 @@ pub const FEATURES: &[&str] = &[
     "queue_reorder",
     "resume_keep_paused",
     "steer",
+    "steer_interrupt",
     "rewind",
     "fork",
     "side_chat",

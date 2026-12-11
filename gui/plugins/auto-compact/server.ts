@@ -290,11 +290,16 @@ export function createAutoCompactPlugin(options: { idleDelayMs?: number } = {}) 
         }
         return [];
       }
+      const thread = await room.sdk.threads.get({ threadId: ctx.threadId }).catch(() => null);
+      if (thread && (thread.parentThreadId !== null || thread.originPluginId === "director")) {
+        lastClaudeWindow.delete(ctx.threadId);
+        return [];
+      }
       let model = ctx.model ?? null;
-      if (model === null && config.overrides.some((o) => o.providerId === "claude-code" && o.model !== null)) {
+      if (model === null) {
         const exec = await room.sdk.threads.defaultExecutionOptions({ threadId: ctx.threadId }).catch(() => null);
         model = exec?.model ?? null;
-        if (model === null) {
+        if (model === null && config.overrides.some((o) => o.providerId === "claude-code" && o.model !== null)) {
           if (noteClaudeWindow(ctx.threadId, "missing-model")) {
             room.log.warn(`Claude auto-compact window skipped for ${ctx.threadId}: thread model unavailable`);
           }

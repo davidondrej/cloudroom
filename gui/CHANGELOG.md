@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 200
+
+GPT 6.3 Astra in Cloudroom (2026-12-11)
+
+### Changes
+
+- GPT 6.3 Astra works in Cloud threads, and future Codex, Claude Code, and Antigravity models will work there the day they launch.
+- A message you send while Claude Code works now interrupts it in under a second, while Loops and other agents still wait their turn.
+- Your phone suggests your next prompt even when your Mac is off.
+- Claude Team and Enterprise org skills now reach Cloud threads.
+- Hitting an Antigravity plan limit shows a card that switches you to another agent in one click.
+- Security fixes.
+
 ## 199
 
 Full Computer Access on Windows (2026-12-10)

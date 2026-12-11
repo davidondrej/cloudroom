@@ -3,6 +3,7 @@ import { win32 } from "node:path";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
 import {
+  cliSelectsModel,
   encodeClientTurnRequestIdNumber,
   promptInputSchema,
   reasoningLevelSchema,
@@ -154,6 +155,7 @@ export const capabilitiesSchema = z.object({
   resume_keep_paused: z.boolean().default(false),
   mac_device: z.boolean().default(false),
   steer: z.boolean().default(false),
+  steer_interrupt: z.boolean().default(false),
   rewind: z.boolean().default(false),
   fork: z.boolean().default(false),
   side_chat: z.boolean().default(false),
@@ -397,13 +399,7 @@ export function reasoningLevels(harness: string, model: string, capabilities: Ca
   }
   const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
   if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
-  if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === resolved)?.reasoning_levels ?? profile?.reasoning_levels;
-  // Claude runs exact models its catalog omits, such as claude-opus-5-5[1m]; core allows any VM level (ADR 0133),
-  // and `none`, which runs any model without an effort override (#1059).
-  const anyLevel = harness === "claude-code"
-    ? [...new Set(["none", ...(profile?.models ?? []).flatMap((item) => item.reasoning_levels)])]
-    : undefined;
-  return profile?.models ? (profile.models.find((item) => item.model === resolved)?.reasoning_levels ?? anyLevel) : profile?.reasoning_levels;
+  return profile?.models ? profile.models.find((item) => item.model === resolved)?.reasoning_levels : profile?.reasoning_levels;
 }
 
 /** The model's own catalog row takes no effort, such as Claude's Haiku (#1059). */
@@ -413,8 +409,9 @@ export function takesNoEffort(capabilities: Capabilities | null, harness: string
 }
 
 export function validateReasoning(harness: string, model: string, reasoning: string, capabilities: Capabilities): void {
+  if (cliSelectsModel(harness)) return;
   const profile = harnessProfile(capabilities, harness);
-  if (profile?.models === null && harness !== "acp-opencode" && harness !== "acp-antigravity") throw new ApiError(503, "model_catalog_unavailable", "Cloud model discovery is unavailable. Try again when the cloud harness is ready.");
+  if (profile?.models === null && harness !== "acp-opencode") throw new ApiError(503, "model_catalog_unavailable", "Cloud model discovery is unavailable. Try again when the cloud harness is ready.");
   const levels = reasoningLevels(harness, model, capabilities);
   if (profile?.models && !levels) {
     const slash = harness === "acp-opencode" ? model.indexOf("/") : -1;
@@ -629,10 +626,10 @@ export async function startFailure(client: CloudroomClient, sessionId: string, r
 /** True when cached capabilities already cover the target harness/model so a switch can skip Core's live model probes. */
 export function hasCachedSwitchModels(known: Capabilities | null, providerId: CloudProvider, targetModel: string): boolean {
   const profile = known ? harnessProfile(known, providerId) : undefined;
+  if (cliSelectsModel(providerId)) return true;
   if (!profile) return false;
   if (profile.models === undefined) return true;
-  if (profile.models === null) return providerId === "acp-opencode" || providerId === "acp-antigravity";
-  if (providerId === "claude-code" || providerId === "acp-antigravity") return true;
+  if (profile.models === null) return providerId === "acp-opencode";
   const resolved = isPi(providerId)
     ? targetModel.slice(targetModel.indexOf("/") + 1)
     : (isAcpProvider(providerId) && targetModel === "acp-default" ? "default" : targetModel);
@@ -652,13 +649,14 @@ export function mergeKnownHarnessModels(live: Capabilities, known: Capabilities,
 }
 
 /** Validates and resolves a harness switch's target model, provider, and reasoning effort against `capabilities`. */
-export function resolveSwitchTarget(capabilities: Capabilities, providerId: CloudProvider, targetModel: string, targetReasoning: ReasoningLevel | null, currentReasoning: string) {
-  if (!harnessProfile(capabilities, providerId)) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[providerId]} isn't set up in Cloud yet.`);
+export function resolveSwitchTarget(capabilities: Capabilities, providerId: CloudProvider, targetModel: string, targetReasoning: ReasoningLevel | null, currentReasoning: string, savedSandbox = false) {
+  const profile = harnessProfile(capabilities, providerId);
+  if (!profile) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[providerId]} isn't set up in Cloud yet.`);
   const resolved = coreModel(providerId, targetModel, capabilities);
-  const levels = reasoningLevels(providerId, resolved.model, capabilities) as ReasoningLevel[] | undefined;
+  const levels = targetReasoning && cliSelectsModel(providerId) ? undefined : reasoningLevels(providerId, resolved.model, capabilities) as ReasoningLevel[] | undefined;
   const requested = (targetReasoning ?? currentReasoning) as ReasoningLevel;
   const reasoning = levels?.length ? reconcileReasoningLevel(requested, levels) : requested;
-  validateReasoning(providerId, resolved.model, reasoning, capabilities);
+  if (!(savedSandbox && (profile.models === null || providerId === "acp-opencode"))) validateReasoning(providerId, resolved.model, reasoning, capabilities);
   return { ...resolved, reasoning };
 }
 

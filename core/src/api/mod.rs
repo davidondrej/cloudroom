@@ -781,7 +781,7 @@ struct Prompt {
     /// A loop run that must not spend extra credits (ADR 0292); `false` says it is not guarded, even as a resume.
     #[serde(default)]
     plan_only: Option<bool>,
-    /// Cloudroom Auto-compact override for Claude Code's auto-compact window (tokens, >= 100k).
+    /// Cloudroom Auto-compact override for Claude Code's auto-compact window (tokens, >= 100k, or 0 to clear).
     #[serde(default)]
     auto_compact_window: Option<u64>,
 }
@@ -820,6 +820,8 @@ struct Steer {
     request_id: String,
     target_request_id: String,
     text: String,
+    #[serde(default)]
+    interrupt: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1329,7 +1331,7 @@ async fn session_settings(
         .collect();
     Ok(Json(json!({"session":{
         "harness":s.harness,"reasoning":s.reasoning,"provider":s.provider,"archived":s.archived,
-        "workspace":s.workspace,"receipts":receipts,
+        "workspace":s.workspace,"receipts":receipts,"auto_compact_window":s.auto_compact_window,
     }})))
 }
 async fn recovery(
@@ -1398,7 +1400,7 @@ async fn prompt(
     if let Some(plan_only) = body.plan_only {
         input["plan_only"] = json!(plan_only);
     }
-    if let Some(window) = body.auto_compact_window.filter(|&w| w >= 100_000) {
+    if let Some(window) = body.auto_compact_window.filter(|&w| w == 0 || w >= 100_000) {
         input["auto_compact_window"] = json!(window);
     }
     // A tell another thread sent through the app (a header, as older Cores refuse unknown body fields): when Core took
@@ -1546,13 +1548,12 @@ async fn steer(
             "prompt must contain 1-262144 bytes of text",
         ));
     }
+    let mut input = json!({"target_request_id":body.target_request_id,"text":body.text});
+    if body.interrupt {
+        input["interrupt"] = json!(true);
+    }
     let receipt = manager
-        .command(
-            &id,
-            body.request_id,
-            "steer",
-            json!({"target_request_id":body.target_request_id,"text":body.text}),
-        )
+        .command(&id, body.request_id, "steer", input)
         .map_err(|error| preserve_start_failure(&manager, &id, error))?;
     Ok(accepted(&manager, &id, receipt))
 }
@@ -1640,13 +1641,19 @@ async fn rewind(
     }
     if let Some(prompt) = body.replacement {
         key(&prompt.request_id)?;
-        let payload = prompt_input(
+        let mut payload = prompt_input(
             prompt.text,
             prompt.content,
             prompt.attachments,
             prompt.reasoning.clone(),
             prompt.service_tier.clone(),
         )?;
+        if let Some(window) = prompt
+            .auto_compact_window
+            .filter(|&w| w == 0 || w >= 100_000)
+        {
+            payload["auto_compact_window"] = json!(window);
+        }
         if !manager.known_request(&id, &body.request_id) {
             manager
                 .check_prompt_reasoning(&id, prompt.reasoning.as_deref())

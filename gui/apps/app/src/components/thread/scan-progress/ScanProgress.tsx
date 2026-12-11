@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
+import type { HostPlatform } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { sdk } from "@/lib/sdk";
 
@@ -22,6 +24,8 @@ const scanSchema = z.object({
   // The Cyber scan shares this card: repos instead of chats (docs/scopes/cyber-scan.md).
   kind: z.enum(["workflow", "cyber"]).catch("workflow"),
   critical: z.number().catch(0),
+  // Off macOS, collect.py skips computer checks; older scan metadata omits this field (#3758).
+  computerChecks: z.boolean().optional().catch(undefined),
 });
 type Scan = z.output<typeof scanSchema>;
 
@@ -49,6 +53,20 @@ const WAITING_TEXT: Record<Scan["kind"], [string, string, string]> = {
     "Repos are cloned to the cloud",
   ],
 };
+const CYBER_REPOS_ONLY_WAITING_TEXT: [string, string, string] = [
+  "Checking your repos",
+  "Every repo active in the last 30 days",
+  "Repos are cloned to the cloud",
+];
+
+function resolveCyberComputerChecks(
+  saved: boolean | undefined,
+  hostPlatform: HostPlatform | null | undefined,
+): boolean {
+  if (saved !== undefined) return saved;
+  if (!hostPlatform || hostPlatform === "unknown") return true;
+  return hostPlatform === "darwin";
+}
 
 const fmt = (n: number) => n.toLocaleString("en-US");
 
@@ -82,8 +100,28 @@ function ScanProgressLoader({
     refetchInterval: busy ? 3_000 : false,
   });
   const raw = data?.workflowScan;
-  if (raw === undefined || raw === null || typeof raw !== "object") return null;
-  return <ScanProgressCard scan={scanSchema.parse(raw)} busy={busy} />;
+  const scan =
+    raw !== undefined &&
+    raw !== null &&
+    typeof raw === "object" &&
+    !Array.isArray(raw)
+      ? scanSchema.parse(raw)
+      : null;
+  // Older Cyber scan threads didn't save `computerChecks`: fall back to the host's platform, not the viewer's browser.
+  const primaryHostPlatform = useSystemConfig({
+    enabled: scan?.kind === "cyber" && scan.computerChecks === undefined,
+  }).data?.primaryHostPlatform;
+  if (scan === null) return null;
+  return (
+    <ScanProgressCard
+      scan={scan}
+      busy={busy}
+      computerChecks={resolveCyberComputerChecks(
+        scan.computerChecks,
+        primaryHostPlatform,
+      )}
+    />
+  );
 }
 
 function useScrollCollapse() {
@@ -110,11 +148,27 @@ function useScrollCollapse() {
   return { ref, collapse: collapse * collapse * (3 - 2 * collapse) };
 }
 
-function ScanProgressCard({ scan, busy }: { scan: Scan; busy: boolean }) {
+function ScanProgressCard({
+  scan,
+  busy,
+  computerChecks,
+}: {
+  scan: Scan;
+  busy: boolean;
+  computerChecks: boolean;
+}) {
   const { ref, collapse } = useScrollCollapse();
   const read = scan.read.reduce((sum, n) => sum + n, 0);
   const finished = scan.stage === "patterns";
   const cyber = scan.kind === "cyber";
+  const stageLabel =
+    cyber && !computerChecks && scan.stage === "finding"
+      ? "checking your repos"
+      : STAGE_LABEL[scan.kind][scan.stage];
+  const waitingText =
+    cyber && !computerChecks
+      ? CYBER_REPOS_ONLY_WAITING_TEXT
+      : WAITING_TEXT[scan.kind];
   const waiting = busy && scan.chats === 0 && scan.stage === "finding";
   const status = waiting
     ? ""
@@ -148,12 +202,7 @@ function ScanProgressCard({ scan, busy }: { scan: Scan; busy: boolean }) {
             {cyber ? "Cyber scan" : "Workflow scan"}
           </span>
           <span className="truncate text-muted-foreground">
-            ·{" "}
-            {busy
-              ? STAGE_LABEL[scan.kind][scan.stage]
-              : finished
-                ? "done"
-                : "stopped"}
+            · {busy ? stageLabel : finished ? "done" : "stopped"}
           </span>
           <span className="ml-auto flex items-center gap-3">
             <span
@@ -191,13 +240,13 @@ function ScanProgressCard({ scan, busy }: { scan: Scan; busy: boolean }) {
             {waiting ? (
               <div className="min-w-0 pb-1">
                 <div className="text-[17px] leading-none font-semibold text-foreground">
-                  {WAITING_TEXT[scan.kind][0]}
+                  {waitingText[0]}
                 </div>
                 <div className="mt-2 text-[11px] text-muted-foreground">
-                  {WAITING_TEXT[scan.kind][1]}
+                  {waitingText[1]}
                 </div>
                 <div className="mt-1 text-[11px] text-muted-foreground">
-                  {WAITING_TEXT[scan.kind][2]}
+                  {waitingText[2]}
                 </div>
               </div>
             ) : cyber ? (
@@ -210,7 +259,9 @@ function ScanProgressCard({ scan, busy }: { scan: Scan; busy: boolean }) {
                   </span>
                 </div>
                 <div className="mt-1 text-[11px] text-muted-foreground">
-                  checked, plus this computer
+                  {computerChecks
+                    ? "checked, plus this computer"
+                    : "checked · computer checks are Mac only"}
                 </div>
                 <div className="mt-2 text-[11px] text-muted-foreground tabular-nums">
                   <span className="text-primary">{scan.readersDone}</span>/

@@ -51,13 +51,14 @@ export function MachineRemoveDialog({
   const forgetHost = useForgetHost();
   const forget = target !== null && canForgetMachine(target);
   const mutation = forget ? forgetHost : removeHost;
+  const pending = removeHost.isPending || forgetHost.isPending;
 
   return (
     <ConfirmDeleteDialog
       modal={false}
       open={target !== null}
       onOpenChange={(open) => {
-        if (!open && !mutation.isPending) {
+        if (!open && !pending) {
           mutation.reset();
           onOpenChange(false);
         }
@@ -74,11 +75,11 @@ export function MachineRemoveDialog({
               {machineRemovalConsequences(target)}
             </DialogDescription>
           </DialogHeader>
-          {mutation.isError ? (
+          {mutation.isError || target.lifecycle.teardown?.status === "failed" ? (
             <p className="text-sm text-destructive" role="alert">
               {getMutationErrorMessage({
                 error: mutation.error,
-                fallbackMessage: `Couldn't ${forget ? "forget" : "remove"} ${target.name}.`,
+                fallbackMessage: target.lifecycle.message ?? `Couldn't ${forget ? "forget" : "remove"} ${target.name}.`,
               })}
             </p>
           ) : null}
@@ -86,7 +87,7 @@ export function MachineRemoveDialog({
             <Button
               type="button"
               variant="destructive"
-              disabled={mutation.isPending}
+              disabled={pending}
               onClick={() =>
                 mutation.mutate(target.id, {
                   onSuccess: () => {
@@ -96,7 +97,7 @@ export function MachineRemoveDialog({
                 })
               }
             >
-              {machineRemoveLabel(target)}
+              {pending ? (forgetHost.isPending ? "Forgetting…" : "Removing…") : machineRemoveLabel(target)}
             </Button>
           </DialogFooter>
         </>

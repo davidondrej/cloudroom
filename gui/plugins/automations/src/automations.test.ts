@@ -4314,22 +4314,23 @@ describe("scans_start on the Free plan (#2645)", () => {
   });
 
   it("gives a Cyber scan no Cloud readers in a blocked region, unless the user's VPS is ready for them (#3208)", async () => {
+    const computerChecks = process.platform === "darwin";
     // No VPS, busy, and an older website's answer without `state` or a health report: none of them takes readers.
     for (const vps of [[], [{ state: "busy" }], [{}]]) {
       const blocked = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 0, ...vps);
       expect(blocked.result).toEqual({ threadId: "thr_scan", readersReason: "region" });
-      expect(blocked.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 0, readersReason: "region" } });
+      expect(blocked.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", computerChecks, maxReaders: 0, readersReason: "region" } });
     }
     // Online on the one read it makes, though a second read would say busy and unpaired: uncapped, no reason.
     const ready = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 0, { state: "online" }, { state: "busy", connected: false });
     expect(ready.result).toEqual({ threadId: "thr_scan" });
-    expect(ready.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber" } });
+    expect(ready.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", computerChecks } });
     // A region answer over 10 minutes old keeps the usual Free cap.
     const stale = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 11 * 60_000);
-    expect(stale.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 3 } });
+    expect(stale.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", computerChecks, maxReaders: 3 } });
   });
 
-  it("tells the Cyber card that computer checks run on macOS only (#3758)", async () => {
+  it("tells the Cyber card and progress metadata that computer checks run on macOS only (#3758)", async () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     onTestFinished(
       () => void Object.defineProperty(process, "platform", platform),
@@ -4344,7 +4345,65 @@ describe("scans_start on the Free plan (#2645)", () => {
         (await createRpcHandlers({} as never, undefined).scans_state())
           .computerChecks,
       ).toBe(computerChecks);
+      const started = await start(
+        { threadsLeft: 7, threadsHourLeft: 5 },
+        "cyber",
+      );
+      expect(started.spawned[0]?.pluginMetadata).toEqual({
+        workflowScan: {
+          stage: "finding",
+          kind: "cyber",
+          computerChecks,
+          maxReaders: 3,
+        },
+      });
+      expect(started.spawned[0]?.prompt).toContain(
+        computerChecks
+          ? "cyber scan of my computer and active repos."
+          : "cyber scan of my active repos.",
+      );
     }
+    // scan-progress accepts `computerChecks` from collect.py and keeps it across later stage updates.
+    let metadata: Record<string, unknown> = {
+      workflowScan: { stage: "finding", kind: "cyber" },
+    };
+    let cli: PluginCliRegistration | undefined;
+    registerAutomationCli({
+      bb: {
+        sdk: {
+          threads: {
+            getPluginMetadata: async () => metadata,
+            updatePluginMetadata: async ({
+              set,
+            }: {
+              set: Record<string, unknown>;
+            }) => {
+              metadata = { ...metadata, ...set };
+            },
+          },
+        } as never,
+        cli: { register: (r) => void (cli = r) },
+      },
+      service: {} as never,
+    });
+    await cli!.run(
+      [
+        "scan-progress",
+        "--data",
+        JSON.stringify({ chats: 0, computerChecks: false }),
+      ],
+      { threadId: "thr_scan" } as never,
+    );
+    await cli!.run(
+      ["scan-progress", "--data", JSON.stringify({ stage: "patterns" })],
+      { threadId: "thr_scan" } as never,
+    );
+    expect(metadata.workflowScan).toEqual({
+      stage: "patterns",
+      kind: "cyber",
+      chats: 0,
+      computerChecks: false,
+    });
   });
 });
 
@@ -4387,28 +4446,159 @@ describe("scan readers on Windows (#2810)", () => {
     expect(cli(join(dir, "gone.cmd"))).toBe("C:/bin/room-cli.CMD");
   });
 
-  it("wait names a reader Cloud refused and why (#3354, #3321)", async () => {
+  it("wait names a reader Cloud refused and why (#3354, #3321, #3982)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-3354-"));
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    const login = "Connect your Claude subscription to use Claude Code in Cloud. Your prompt is saved.";
-    const quota = "You started 10 new cloud threads this month, the Free plan's limit. It resets on Dec 9, or upgrade.";
+    const login =
+      "Connect your Claude subscription to use Claude Code in Cloud. Your prompt is saved.";
+    const quota =
+      "You started 10 new cloud threads this month, the Free plan's limit. It resets on Dec 9, or upgrade.";
     const hourly =
       "You started 5 new Cloud threads in the last hour, the Free plan's limit. The next one can start at Dec 7, 14:32 UTC."; // #3827
-    const run = (status: string, cloud: object) =>
-      spawnSync("python3", ["-B", "-c", `
+    const concurrent =
+      "You have 5 Cloud threads running at once (Free plan limit: 5). Wait for an idle thread to sleep, or upgrade to Pro."; // #3982
+    const badModel =
+      "This model is unavailable on Cloud. Refresh the model selection."; // #3982
+    const run = (status: string, show: object) =>
+      spawnSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
 import json, subprocess, sys, time; sys.path.insert(0, sys.argv[1]); import readers
-status, cloud, d = sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
+status, show, d = sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
 json.dump({"provider": "p", "model": "m", "all": [], "readers": {"01": {"id": "t1", "tries": 2, "at": time.time() - 400}}}, open(d + "/readers.json", "w"))
-answers = {"thread list": [{"id": "t1", "status": status}], "thread show": {"thread": {"status": status}, "cloud": cloud}}
+answers = {"thread list": [{"id": "t1", "status": status}], "thread show": {"thread": {"status": status}, **show}}
 readers.cli = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(answers.get(" ".join(a[:2]), {})), "")
-readers.wait(d)`, join(import.meta.dirname, "../skills/workflow-scan"), status, JSON.stringify(cloud), dir], { encoding: "utf8" });
-    for (const [status, cloud, why] of [
-      ["error", { error: login }, login],
-      ["pending", { waiting: quota }, quota],
-      ["pending", { waiting: hourly }, hourly],
+readers.wait(d)`,
+          join(import.meta.dirname, "../skills/workflow-scan"),
+          status,
+          JSON.stringify(show),
+          dir,
+        ],
+        { encoding: "utf8" },
+      );
+    for (const [status, show, why] of [
+      ["error", { cloud: { error: login } }, login],
+      ["pending", { cloud: { waiting: quota } }, quota],
+      ["pending", { cloud: { waiting: hourly } }, hourly],
+      ["pending", { cloud: { waiting: concurrent } }, concurrent],
+      ["error", { cloud: { error: badModel } }, badModel],
+      [
+        "pending",
+        { cloud: { error: null, reconnecting: true } },
+        "Cloudroom can't reach this thread's cloud",
+      ],
+      [
+        "error",
+        { lastError: "Claude Code exited with status 1" },
+        "Claude Code exited with status 1",
+      ],
     ] as const) {
-      expect(run(status, cloud).stdout).toContain(`Readers 01 could not run: ${why}`);
+      expect(run(status, show).stdout).toContain(
+        `Readers 01 could not run: ${why}`,
+      );
     }
+    expect(run("idle", { cloud: { error: login } }).stdout).not.toContain(
+      "could not run:",
+    );
+  });
+
+  it("wait surfaces why a reader retry could not spawn without leaking its prompt (#3982, #2376)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3982-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const concurrent =
+      "You have 5 Cloud threads running at once (Free plan limit: 5). Wait for an idle thread to sleep, or upgrade to Pro.";
+    const secret = "PRIVATE_CHAT_TEXT_NEVER_PRINT";
+    const run = (spawnErr: string) =>
+      spawnSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
+import json, os, subprocess, sys, time; sys.path.insert(0, sys.argv[1]); import readers
+d, err_kind, concurrent, secret = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+os.makedirs(d + "/slices", exist_ok=True)
+open(d + "/slices/slice-01.txt", "w").write("Repo: acme/x\\n" + secret + "\\n")
+json.dump({"provider": "p", "model": "m", "all": ["t1"], "title": "Cyber scan", "readers": {"01": {"id": "t1", "tries": 1, "at": time.time() - 400}}}, open(d + "/readers.json", "w"))
+def cli(*a, check=False, timeout=None):
+    if a[:2] == ("thread", "list"): return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "pending"}]), "")
+    if a[:2] == ("thread", "spawn"):
+        if err_kind == "badjson": return subprocess.CompletedProcess(a, 0, "not-json", "")
+        if check: raise subprocess.CalledProcessError(1, ["room-cli", *a], "", f"(node) warning\\nError: {concurrent}\\n")
+    return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "pending"}}), "")
+readers.cli = cli
+readers.wait(d, 60)
+assert readers.refusals(readers.load(d), 0).get("01")`,
+          join(import.meta.dirname, "../skills/workflow-scan"),
+          dir,
+          spawnErr,
+          concurrent,
+          secret,
+        ],
+        { encoding: "utf8" },
+      );
+    // Retry refused by 429 cloud_start_refused: persisted and surfaced in stdout and lines.txt without leaking the prompt.
+    const refused = run("stderr");
+    expect(refused.status, refused.stderr).toBe(0);
+    expect(refused.stdout).toContain(`Readers 01 could not run: ${concurrent}`);
+    expect(refused.stdout).not.toContain(secret);
+    expect(refused.stderr).not.toContain(secret);
+    const lines = await readFile(join(dir, "lines.txt"), "utf8");
+    expect(lines).toContain(`not checked: ${concurrent}`);
+    expect(lines).not.toContain(secret);
+    // Unreadable JSON on retry falls back cleanly without leaking the prompt.
+    const badJson = run("badjson");
+    expect(badJson.status, badJson.stderr).toBe(0);
+    expect(badJson.stdout).toContain(
+      "Readers 01 could not run: room-cli returned unreadable output",
+    );
+    expect(badJson.stdout).not.toContain(secret);
+  });
+
+  it("wait keeps both try-1 error and try-2 spawn refusal in lines.txt and stdout (#3982)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3982-both-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const cloneErr = "error | clone failed: repo not found";
+    const concurrent =
+      "You have 5 Cloud threads running at once (Free plan limit: 5). Wait for an idle thread to sleep, or upgrade to Pro.";
+    const secret = "PRIVATE_CHAT_TEXT_NEVER_PRINT";
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import json, os, subprocess, sys; sys.path.insert(0, sys.argv[1]); import readers
+d, clone_err, concurrent, secret = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+os.makedirs(d + "/slices", exist_ok=True)
+open(d + "/slices/slice-01.txt", "w").write("Repo: acme/x\\n" + secret + "\\n")
+json.dump({"provider": "p", "model": "m", "all": ["t1"], "title": "Cyber scan", "readers": {"01": {"id": "t1", "tries": 1}}}, open(d + "/readers.json", "w"))
+def cli(*a, check=False, timeout=None):
+    if a[:2] == ("thread", "list"): return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "idle"}]), "")
+    if a[:2] == ("thread", "output"): return subprocess.CompletedProcess(a, 0, json.dumps({"output": clone_err}), "")
+    if a[:2] == ("thread", "spawn") and check: raise subprocess.CalledProcessError(1, ["room-cli", *a], "", f"Error: {concurrent}\\n")
+    return subprocess.CompletedProcess(a, 0, "{}", "")
+readers.cli = cli
+readers.wait(d, 60)`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+        dir,
+        cloneErr,
+        concurrent,
+        secret,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toContain(`Readers 01 could not run: ${concurrent}`);
+    expect(out.stdout).not.toContain(secret);
+    const lines = await readFile(join(dir, "lines.txt"), "utf8");
+    expect(lines).toContain(
+      `not checked: ${cloneErr}; retry failed: ${concurrent}`,
+    );
+    expect(lines).not.toContain(secret);
   });
 
   it("wait restarts a reader with its skill's reader.md after an app restart moved the skills folder (#3494)", async () => {

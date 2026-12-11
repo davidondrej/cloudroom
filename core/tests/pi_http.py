@@ -289,7 +289,7 @@ class MixedHarnessTests(unittest.TestCase):
         for kind in ['codex', 'pi']:
             until(lambda kind=kind: self.service.session('cr_'+kind)['state'] == 'idle' and self.service.session('cr_'+kind)['reasoning'] == 'high', 'launch '+kind, 10)
         before = {kind: (self.service.session('cr_'+kind)['session_id'], self.service.session('cr_'+kind)['native_id']) for kind in ['codex', 'pi']}
-        self.prompt('codex', 'bad', 'no', 'ultra', 409)
+        self.prompt('codex', 'bad', 'no', 'bad-level', 409)
         self.prompt('codex', 'busy', 'hold', 'max')
         until(lambda: (self.repo / 'codex-native.ticks').exists(), 'codex hold', 8)
         self.prompt('codex', 'queued-low', 'one', 'low')
@@ -352,12 +352,10 @@ class MixedHarnessTests(unittest.TestCase):
         self.assertEqual(self.service.session(reply['session_id'])['parent_session'], 'cr_pi')
         self.assertEqual([r['data'] for r in self.service.records('cr_pi') if r['kind'] == 'child'], links)
 
-    def test_codex_child_with_an_unlisted_model_names_the_offered_ones(self):
-        # #3922: a Codex child of a Pi parent, with a model the Codex catalog lacks, says which models it offers.
-        body = {'request_id': 'unlisted', 'parent_session': 'cr_pi', 'harness': 'codex', 'model': 'missing', 'reasoning': 'medium', 'prompt': 'hi'}
-        error = self.service.request('POST', '/v1/sessions', body, 409)
-        self.assertEqual(error['code'], 'invalid_model')
-        self.assertEqual(error['error'], 'invalid model: model missing is not offered on this VM; offered models: fixture, basic')
+    def test_codex_child_uses_the_requested_unlisted_model(self):
+        body = {'request_id': 'unlisted', 'parent_session': 'cr_pi', 'harness': 'codex', 'model': 'new-model', 'reasoning': 'medium', 'prompt': 'hi'}
+        reply = self.service.request('POST', '/v1/sessions', body, 202)
+        self.assertEqual(reply['receipt']['model'], 'new-model')
 
     def test_pi_rewind_uses_user_checkpoint_and_restores_usage(self):
         self.send('pi', 'original', 'hello'); self.settled('pi', 'original')

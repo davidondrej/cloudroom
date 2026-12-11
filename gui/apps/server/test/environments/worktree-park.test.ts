@@ -273,6 +273,51 @@ it("keeps an archived thread's worktree with over 200 MB of its own ignored file
     expect(tooBig()).toHaveLength(1);
   }));
 
+it("logs the error and surfaces a safe keepReason when saving an archived worktree fails (#4087)", () =>
+  withWorktree(async ({ h, tree, provider, environment, archive }) => {
+    const gitDir = git(tree, "rev-parse", "--absolute-git-dir").trim();
+    const indexLock = join(gitDir, "index.lock");
+    writeFileSync(indexLock, "");
+    const warn = vi.spyOn(h.deps.logger, "warn");
+    archive();
+    await sweepProviderLifecycles(h.deps);
+
+    expect(provider.removed).toEqual([]);
+    expect(existsSync(join(tree, "draft.txt"))).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        environmentId: environment.id,
+        folder: tree,
+        errorCode: 128,
+        errorMessage: expect.stringContaining("index.lock"),
+      }),
+      "Worktree kept: could not save work automatically",
+    );
+    const lifecycle = async () =>
+      (
+        await (
+          await h.app.request(`/api/v1/environments/${environment.id}`)
+        ).json()
+      ).lifecycle;
+    const reason = (await lifecycle()).keepReason;
+    expect(reason).toBe(
+      "Its work could not be saved automatically: Git lock file in use",
+    );
+    expect(reason).not.toContain(tree);
+
+    rmSync(indexLock, { force: true });
+    h.db
+      .update(environments)
+      .set({ retireAt: Date.now() })
+      .where(eq(environments.id, environment.id))
+      .run();
+    await sweepProviderLifecycles(h.deps);
+    expect(existsSync(tree)).toBe(false);
+    expect(getEnvironment(h.db, environment.id)?.parkedAt).toEqual(
+      expect.any(Number),
+    );
+  }));
+
 it("reports a rebuild after unarchive as restoring, and a failed one as parked with its error until a retry", () =>
   withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
     archive();

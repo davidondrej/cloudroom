@@ -206,12 +206,15 @@ interface ThreadSession {
   /** Why Cloudroom is ending this session: its remaining tool calls are denied with it. */
   closeReason?: string;
   restartBeforeNextTurn: ClaudeSessionRestart | null;
+  appliedAutoCompactWindow?: string;
   recoveryHintRaisedThisTurn: "authRequired" | "rateLimited" | null;
   streamEnded: boolean;
   /** Claude is between a prompt, or a turn it started itself, and that turn's result. */
   turnRunning: boolean;
   /** Set while a stopped turn winds down. Called on its result; its other messages are dropped. */
   interruptedTurn: (() => void) | null;
+  /** Set while a human steer cuts off the previous turn so its aborted result does not fail the turn. */
+  steerInterrupt: { nextPromptId: string } | null;
   /** Turn setup runs one at a time, so a stopped setup still in flight never overtakes the next turn's. */
   turnSetup: Promise<void>;
   /** Set while a new turn is still being set up: a Stop waiting behind it calls this. */
@@ -274,6 +277,7 @@ interface SessionConstructionConfig {
 }
 
 interface ClaudeLiveSessionSettings {
+  autoCompactWindow?: string;
   memoryEnabled: boolean;
   model?: string;
   providerSubagentsEnabled: boolean;
@@ -733,8 +737,8 @@ function pushPromptInput(
   input: string,
   permissionEscalation: PermissionEscalation | null,
   steerPreview?: string,
+  promptId: NonNullable<Parameters<SdkSession["pushInput"]>[1]> = randomUUID(),
 ): Promise<void> {
-  const promptId = randomUUID();
   threadSession.permissionEscalationByPromptId.set(
     promptId,
     permissionEscalation,
@@ -792,11 +796,18 @@ async function applyLiveSessionSettings(
     seedModelContextWindowHint(threadSession, threadId, next.model);
   }
 
+  const windowChanged =
+    threadSession.appliedAutoCompactWindow !== next.autoCompactWindow;
   if (
     current.memoryEnabled !== next.memoryEnabled ||
     current.reasoningLevel !== next.reasoningLevel ||
-    current.workflowsEnabled !== next.workflowsEnabled
+    current.workflowsEnabled !== next.workflowsEnabled ||
+    windowChanged
   ) {
+    const autoCompactWindow = windowChanged
+      ? (next.autoCompactWindow ??
+        (threadSession.appliedAutoCompactWindow !== undefined ? "" : undefined))
+      : undefined;
     await threadSession.session.applyMutableSettings({
       effort:
         next.reasoningLevel === undefined
@@ -806,8 +817,12 @@ async function applyLiveSessionSettings(
         memoryEnabled: next.memoryEnabled,
         reasoningLevel: next.reasoningLevel,
         workflowsEnabled: next.workflowsEnabled,
+        ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
       }),
     });
+    if (windowChanged) {
+      threadSession.appliedAutoCompactWindow = next.autoCompactWindow;
+    }
   }
 
   threadSession.attachment.liveSettings = next;
@@ -1036,7 +1051,7 @@ function toSessionConstructionConfig(
   params: SessionConstructionParams,
 ): SessionConstructionConfig {
   return {
-    config: params.config,
+    config: stripLiveFlagConfig(params.config),
     dynamicTools: params.dynamicTools,
     sessionOptions: {
       additionalWorkspaceWriteRoots: params.additionalWorkspaceWriteRoots,
@@ -1058,7 +1073,9 @@ function toSessionConstructionConfig(
 function toInitialLiveSessionSettings(
   params: SessionConstructionParams,
 ): ClaudeLiveSessionSettings {
+  const autoCompactWindow = readAutoCompactWindow(params.config);
   return {
+    ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
     memoryEnabled: params.memoryEnabled ?? true,
     ...(params.model !== undefined ? { model: params.model } : {}),
     providerSubagentsEnabled: params.providerSubagentsEnabled ?? true,
@@ -1075,7 +1092,12 @@ function withTurnLiveSessionSettings(
 ): ClaudeLiveSessionSettings {
   const model = params.model ?? current.model;
   const reasoningLevel = params.reasoningLevel ?? current.reasoningLevel;
+  const autoCompactWindow =
+    "config" in params && params.config !== undefined
+      ? readAutoCompactWindow(params.config)
+      : current.autoCompactWindow;
   return {
+    ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
     memoryEnabled: params.memoryEnabled ?? current.memoryEnabled,
     ...(model !== undefined ? { model } : {}),
     providerSubagentsEnabled:
@@ -1120,7 +1142,6 @@ function createThreadAttachment(
   attachment.residentSession = createThreadSession(attachment);
   const initialEnv = readConfigEnvOverrides(args.sessionConstructionConfig.config);
   settingsSignatures.set(attachment, settingsSignature(initialEnv));
-  quietSignatures.set(attachment, quietSignature(initialEnv));
   return attachment;
 }
 
@@ -1179,6 +1200,7 @@ function createThreadSession(attachment: ThreadAttachment): ThreadSession {
     streamEnded: false,
     turnRunning: false,
     interruptedTurn: null,
+    steerInterrupt: null,
     turnSetup: Promise.resolve(),
     cancelTurnSetup: null,
     translator,
@@ -1619,6 +1641,23 @@ function getCurrentThreadSession(
   return threadSession;
 }
 
+function resultUserUuids(message: SDKMessage): string[] {
+  const raw = message as {
+    user_message_uuid?: unknown;
+    user_message_uuids?: unknown;
+  };
+  const ids: string[] = [];
+  if (Array.isArray(raw.user_message_uuids)) {
+    for (const id of raw.user_message_uuids) {
+      if (typeof id === "string") ids.push(id);
+    }
+  }
+  if (typeof raw.user_message_uuid === "string") {
+    ids.push(raw.user_message_uuid);
+  }
+  return ids;
+}
+
 function createOnSdkMessage(
   args: CreateSdkCallbackArgs,
 ): (message: SDKMessage) => void {
@@ -1635,7 +1674,42 @@ function createOnSdkMessage(
         : undefined;
     if (steer && lifecycle.state === "queued") steer.queued = true;
     else if (steer) threadSession.unstartedSteers.delete(lifecycle.command_uuid as string);
+    if (
+      threadSession.steerInterrupt !== null &&
+      lifecycle.type === "command_lifecycle" &&
+      lifecycle.command_uuid === threadSession.steerInterrupt.nextPromptId &&
+      lifecycle.state !== "queued"
+    ) {
+      threadSession.steerInterrupt = null;
+    }
     if (message.type === "result") {
+      const uuids = resultUserUuids(message);
+      if (
+        threadSession.interruptedTurn === null &&
+        threadSession.steerInterrupt !== null &&
+        !uuids.includes(threadSession.steerInterrupt.nextPromptId)
+      ) {
+        const steerStillQueued =
+          threadSession.unstartedSteers.get(
+            threadSession.steerInterrupt.nextPromptId,
+          )?.queued === true;
+        const isAbortResult =
+          message.subtype !== "success" || message.is_error === true;
+        if (isAbortResult || steerStillQueued) {
+          // Swallow the cut-off turn's abort (or an earlier turn while Claude confirms the steer is still queued).
+          if (!steerStillQueued) {
+            threadSession.steerInterrupt = null;
+          }
+          sendThreadDeltas(
+            args.threadIdRef.current,
+            threadSession.translator.closeOpenStreamChannels(
+              args.threadIdRef.current,
+            ),
+          );
+          return;
+        }
+      }
+      threadSession.steerInterrupt = null;
       threadSession.turnRunning = false;
     } else if (
       (message.type === "assistant" || message.type === "stream_event") &&
@@ -1888,6 +1962,7 @@ export function withoutBlankAccountEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEn
   return env;
 }
 
+const AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 const ACCOUNT_ENV_KEYS = new Set([
   "CLAUDE_CODE_OAUTH_TOKEN",
   "ANTHROPIC_API_KEY",
@@ -1895,32 +1970,48 @@ const ACCOUNT_ENV_KEYS = new Set([
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_SECURESTORAGE_CONFIG_DIR",
 ]);
-const QUIET_ENV_KEYS = new Set([
-  ...ACCOUNT_ENV_KEYS,
-  "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-]);
 const settingsSignatures = new WeakMap<ThreadAttachment, string>();
-const quietSignatures = new WeakMap<ThreadAttachment, string>();
-function envSignatureWithout(
-  env: Readonly<Record<string, string>>,
-  excluded: ReadonlySet<string>,
-): string {
+function settingsSignature(env: Readonly<Record<string, string>>): string {
   return environmentSignature(
-    Object.fromEntries(Object.entries(env).filter(([key]) => !excluded.has(key))),
+    Object.fromEntries(Object.entries(env).filter(([key]) => !ACCOUNT_ENV_KEYS.has(key))),
   );
 }
-const settingsSignature = (env: Readonly<Record<string, string>>) =>
-  envSignatureWithout(env, ACCOUNT_ENV_KEYS);
-const quietSignature = (env: Readonly<Record<string, string>>) =>
-  envSignatureWithout(env, QUIET_ENV_KEYS);
 
 const sessionConfigEnvVarsSchema = z.record(z.string(), z.string());
 
-function readConfigEnvOverrides(
+function readRawConfigEnvOverrides(
   config: Record<string, unknown> | undefined,
 ): Record<string, string> {
   const parsed = sessionConfigEnvVarsSchema.safeParse(config?.["envVars"]);
   return parsed.success ? parsed.data : {};
+}
+
+function readAutoCompactWindow(
+  config: Record<string, unknown> | undefined,
+): string | undefined {
+  const value = readRawConfigEnvOverrides(config)[AUTO_COMPACT_WINDOW_ENV];
+  return value && value.length > 0 ? value : undefined;
+}
+
+/** Process-scoped env overrides; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` applies live via `applyFlagSettings`. */
+function readConfigEnvOverrides(
+  config: Record<string, unknown> | undefined,
+): Record<string, string> {
+  const env = readRawConfigEnvOverrides(config);
+  if (!(AUTO_COMPACT_WINDOW_ENV in env)) return env;
+  const { [AUTO_COMPACT_WINDOW_ENV]: _live, ...rest } = env;
+  return rest;
+}
+
+function stripLiveFlagConfig(
+  config: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!config) return undefined;
+  const { envVars: _rawEnv, ...other } = config;
+  const envVars = readConfigEnvOverrides(config);
+  const hasEnv = Object.keys(envVars).length > 0;
+  if (!hasEnv && Object.keys(other).length === 0) return undefined;
+  return hasEnv ? { ...other, envVars } : other;
 }
 
 function environmentSignature(env: Readonly<Record<string, string>>): string {
@@ -1945,12 +2036,9 @@ function applyTurnEnvironment(
   const settings = settingsSignature(envOverrides);
   const accountOnly = settingsSignatures.get(attachment) === settings;
   settingsSignatures.set(attachment, settings);
-  const quiet = quietSignature(envOverrides);
-  const quietOnly = quietSignatures.get(attachment) === quiet;
-  quietSignatures.set(attachment, quiet);
   attachment.sessionConstructionConfig = {
     ...attachment.sessionConstructionConfig,
-    config,
+    config: stripLiveFlagConfig(config),
   };
   attachment.sessionOptions.env = buildSessionEnv(
     envOverrides,
@@ -1961,10 +2049,8 @@ function applyTurnEnvironment(
     attachment.residentSession.restartBeforeNextTurn = {
       reason: accountOnly
         ? "Switched Claude account; the session was rebuilt to use it."
-        : quietOnly
-          ? "Updated Claude auto-compact window; the session was rebuilt to apply it."
-          : "Execution settings changed; the Claude session was rebuilt to apply them.",
-      showRuntimeNote: !quietOnly,
+        : "Execution settings changed; the Claude session was rebuilt to apply them.",
+      showRuntimeNote: !accountOnly,
     };
   }
 }
@@ -2801,8 +2887,7 @@ async function runTurnInput(
   acceptance: CanonicalTurnAcceptance,
   intent: "new-turn" | "steer",
 ): Promise<void> {
-  let promptText = buildPromptText(params.input);
-  if (promptText === undefined) {
+  if (buildPromptText(params.input) === undefined) {
     sendError(id, BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS, "Missing input text");
     return;
   }
@@ -2862,6 +2947,9 @@ async function runTurnInput(
     endStoppedTurn();
     return;
   }
+  const promptId = randomUUID();
+  const hardInterruptSteer =
+    intent === "steer" && "interrupt" in params && params.interrupt === true;
   const setup = threadSession.turnSetup.then(async () => {
     const text = buildPromptText(await expandClaudeSkillInput(
       params.input,
@@ -2877,6 +2965,18 @@ async function runTurnInput(
     );
     if (stopped) return text;
     await enterPlanModeIfRequested(threadSession, params);
+    if (hardInterruptSteer) {
+      await interruptTurnForSteer(threadSession, promptId);
+    }
+    if (stopped) return text;
+    await pushPromptInput(
+      threadSession,
+      text,
+      params.permissionEscalation,
+      intent === "steer" ? visibleSteerPreview(params.input) : undefined,
+      promptId,
+    );
+    threadSession.turnRunning = true;
     return text;
   });
   threadSession.turnSetup = setup.then(
@@ -2894,8 +2994,10 @@ async function runTurnInput(
       endStoppedTurn();
       return;
     }
-    promptText = text;
   } catch (error) {
+    if (threadSession.steerInterrupt?.nextPromptId === promptId) {
+      threadSession.steerInterrupt = null;
+    }
     const message = error instanceof Error ? error.message : String(error);
     sendError(id, -32000, message);
     return;
@@ -2903,35 +3005,23 @@ async function runTurnInput(
     threadSession.cancelTurnSetup = null;
   }
 
-  try {
-    await pushPromptInput(
-      threadSession,
-      promptText,
-      params.permissionEscalation,
-      intent === "steer" ? visibleSteerPreview(params.input) : undefined,
-    );
-    threadSession.turnRunning = true;
-    if (intent === "new-turn") {
-      // In the background: ToolSearch finds the new servers' tools during this turn.
-      void threadSession.session.refreshMcpServers().catch((error) => {
-        if (threadSession.closing || threadSession.streamEnded) return;
-        logBridgeError(
-          `Failed to refresh MCP servers: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
-    }
-    emitCanonicalTurnInputAccepted(
-      threadSession,
-      acceptance,
-      params.threadId,
-      intent === "new-turn",
-    );
-    threadSession.attachment.permissionEscalation = params.permissionEscalation;
-    sendResult(id, { threadId: params.threadId });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    sendError(id, -32000, message);
+  if (intent === "new-turn") {
+    // In the background: ToolSearch finds the new servers' tools during this turn.
+    void threadSession.session.refreshMcpServers().catch((error) => {
+      if (threadSession.closing || threadSession.streamEnded) return;
+      logBridgeError(
+        `Failed to refresh MCP servers: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
   }
+  emitCanonicalTurnInputAccepted(
+    threadSession,
+    acceptance,
+    params.threadId,
+    intent === "new-turn",
+  );
+  threadSession.attachment.permissionEscalation = params.permissionEscalation;
+  sendResult(id, { threadId: params.threadId });
 }
 
 async function handleTurnStart(
@@ -2967,6 +3057,7 @@ async function handleTurnSteer(
         threadId: params.threadId,
         providerThreadId: params.providerThreadId,
         expectedTurnId: params.expectedTurnId,
+        ...(params.interrupt ? { interrupt: true } : {}),
         input: params.input,
         options: params.options,
       }),
@@ -3076,6 +3167,50 @@ async function stopRunningTasks(
 }
 
 /**
+ * Aborts the running Claude turn so a human steer takes effect right away
+ * instead of queuing behind thinking, streaming, or Bash. Leaves earlier
+ * queued items (such as child notices) intact; keeps the result fence armed
+ * on timeout since an in-flight interrupt may still land.
+ */
+async function interruptTurnForSteer(
+  threadSession: ThreadSession,
+  nextPromptId: string,
+): Promise<void> {
+  await threadSession.session.mcpRefreshSettled(MCP_REFRESH_STOP_WAIT_MS);
+  if (
+    threadSession.closing ||
+    threadSession.streamEnded ||
+    !threadSession.turnRunning ||
+    threadSession.interruptedTurn !== null
+  ) {
+    return;
+  }
+  resolvePendingSessionWork(
+    threadSession,
+    "Interrupted by follow-up message",
+    true,
+  );
+  const fence = { nextPromptId };
+  threadSession.steerInterrupt = fence;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const outcome = await Promise.race([
+      threadSession.session
+        .interrupt({ cancelQueued: false })
+        .then((ok) => (ok ? "ok" : "failed"), () => "failed"),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), TURN_INTERRUPT_TIMEOUT_MS);
+      }),
+    ]);
+    if (outcome === "failed" && threadSession.steerInterrupt === fence) {
+      threadSession.steerInterrupt = null;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Ends Claude's running turn and waits for Claude to confirm it, as Esc does
  * in Claude Code. False when Claude does not confirm in time or would start
  * another turn by itself, so the caller ends the session instead.
@@ -3084,6 +3219,7 @@ async function stopRunningTasks(
 async function interruptRunningTurn(
   threadSession: ThreadSession,
 ): Promise<boolean> {
+  threadSession.steerInterrupt = null;
   if (process.platform === "win32") return false;
   // Claude stays up, so the host must hear that its pending approvals ended.
   resolvePendingSessionWork(threadSession, THREAD_STOPPED_MESSAGE, true);

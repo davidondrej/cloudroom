@@ -147,13 +147,17 @@ const SIGKILL: i32 = 9;
 // settings. Beyond those named tools, they cannot run programs from the temp folders, open apps or URLs through Launch
 // Services, send Apple Events, create launchd jobs, or write preferences through cfprefsd.
 // Nothing they start outlives them (end). They also cannot reach this Mac's own servers and sockets or read Cloudroom's
-// folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works. Seatbelt's
-// localhost misses IPv4-mapped IPv6, so IPv6 is blocked outright and clients fall back to IPv4.
+// folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its browser's logins
+// (ADR 0260). The internet works. Seatbelt's localhost misses IPv4-mapped IPv6, so IPv6 is blocked outright and clients
+// fall back to IPv4.
 const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
 // Cloudroom's own tools stay readable in its hidden data folder.
 pub(super) const READ_ONLY_TOOLS: &str = r#"(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))"#;
 // Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
 pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.curl$")"##;
+// The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME, holds the
+// built-in browser's logins (Electron keeps cookies in plain text) and the app's own sessions. As client.py's.
+const DESKTOP_APPS: [&str; 3] = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
 const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
@@ -715,9 +719,11 @@ pub(super) fn staged_archive(
     Ok(archive)
 }
 
-/// Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
-/// machine install here for another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's
-/// relay key. An install can be a link. Older installs could use another folder; their LaunchAgent names it.
+/// Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
+/// build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
+/// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, and the desktop app's
+/// profile on each release channel (DESKTOP_APPS). An install or a profile can be a link. Older installs could use
+/// another folder; their LaunchAgent names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
     for root in machines.clone() {
@@ -765,6 +771,11 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         }
         seen
     };
+    machines.extend(
+        DESKTOP_APPS
+            .iter()
+            .map(|name| home.join("Library/Application Support").join(name)),
+    );
     (
         real(vec![
             data.to_owned(),
@@ -814,7 +825,8 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
     } else {
         format!("(deny mach-lookup{names})")
     };
-    // Machine installs come last, after the tools and temp-folder exceptions, so neither can reopen them.
+    // Machine installs and desktop profiles come last, after the tools and temp-folder exceptions, so neither can reopen
+    // them.
     let profile = format!(
         "{READ_ONLY}{names}(deny file-read*{}){READ_ONLY_TOOLS}(deny file-read* file-write*{} {READ_ONLY_OLD_KEYS})",
         subpaths("FOLDER", folders.len()),
@@ -1807,7 +1819,7 @@ impl Jobs {
                 body["script"] = Value::Null;
                 if !READING.swap(true, Ordering::SeqCst) {
                     let read = tokio::task::spawn_blocking(move || {
-                        let found = script_of(&job, &data);
+                        let found = script_of(&job, &data, &home());
                         READING.store(false, Ordering::SeqCst);
                         found
                     });
@@ -2313,8 +2325,8 @@ fn local_disk(_: &std::fs::File, real: &Path) -> bool {
 /// It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
 /// regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
 /// real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
-/// as in in_temp). Anything it can't tell attaches nothing. As in client.py.
-pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
+/// as in in_temp). Anything it can't tell attaches nothing. As in client.py. `home` is the user's home folder.
+pub(super) fn script_of(job: &Value, data: &Path, home: &Path) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(target_os = "macos")]
     const O_NONBLOCK: i32 = 0x0004;
@@ -2333,18 +2345,17 @@ pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
         info.file_type().is_file() && info.nlink() == 1 && !dataless
     };
     let id = |info: &std::fs::Metadata| (info.dev(), info.ino());
-    let home = home();
     let folder = home.join(expanduser(
         job["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or("~"),
-        &home,
+        home,
     ));
     for word in job["command"].as_str()?.split_whitespace() {
         let path = folder.join(expanduser(
             word.trim_matches(|c| "'\"();&|".contains(c)),
-            &home,
+            home,
         ));
         let remote = path.starts_with("/Volumes") || path.starts_with("/Network");
         if !script(&path) || (!cfg!(target_os = "macos") && remote) {
@@ -2374,7 +2385,7 @@ pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
         {
             return None;
         }
-        let (folders, machines) = hidden_folders(data, &home);
+        let (folders, machines) = hidden_folders(data, home);
         let hidden: Vec<_> = folders
             .iter()
             .chain(&machines)

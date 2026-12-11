@@ -15,10 +15,12 @@ import {
 } from "@cloudroom/process-utils";
 import {
   createBrowserOpener,
+  diagnoseClaudeExit,
   NO_TERMINAL,
   readClaudeToken,
   readOpenedUrl,
   spawnInTerminal,
+  type ClaudeExitCode,
 } from "@cloudroom/process-utils/claude-token";
 import type { UsageWindow } from "./contract.js";
 import { readLogin } from "./profile.js";
@@ -169,19 +171,37 @@ export function profileEnv(profile?: string): NodeJS.ProcessEnv {
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_SUBSCRIPTION_TYPE",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDECODE",
   ])
     delete env[key];
   return env;
+}
+
+function withoutClaudeCode(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  delete env.CLAUDECODE;
+  return env;
+}
+
+export class ClaudeSignInError extends Error {
+  constructor(
+    message: string,
+    readonly telemetryCode: ClaudeExitCode,
+    readonly openedUrl: boolean,
+    readonly detail: string | null = null,
+  ) {
+    super(message);
+  }
 }
 
 interface Run {
   url: string | null;
   result: string | null;
   error: string | null;
+  code: ClaudeExitCode | null;
+  detail: string | null;
   stop: () => void;
 }
-
-const SIGN_IN_DID_NOT_FINISH = "Claude sign-in did not finish. Try again.";
 
 // Safe single-token email for `claude auth login --email`: skips whitespace, control chars, and leading dashes.
 const loginEmail = (email?: string | null) => {
@@ -202,13 +222,21 @@ function windowsLogin(
     command: binary,
     args: ["auth", "login", "--claudeai", ...(email ? ["--email", email] : [])],
     env: { ...profileEnv(profile), BROWSER: browser },
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
-  const run: Run = { url: null, result: null, error: null, stop: () => {} };
+  const run: Run = { url: null, result: null, error: null, code: null, detail: null, stop: () => {} };
   let done = false;
-  const finish = (error: string | null) => {
-    if (run.result === null) run.error ??= error;
+  const finish = (
+    error: string | null,
+    code: ClaudeExitCode | null = null,
+    detail: string | null = null,
+  ) => {
+    if (run.result === null && run.error === null && error !== null) {
+      run.error = error;
+      run.code = code;
+      run.detail = detail;
+    }
     if (done) return;
     done = true;
     clearTimeout(timer);
@@ -226,14 +254,21 @@ function windowsLogin(
     run.url ??= readOpenedUrl(dir);
   }, 250);
   let output = "";
-  child.stdout?.on("data", (chunk: Buffer) => {
+  const append = (chunk: Buffer) => {
     output = (output + chunk.toString()).slice(-65536);
-  });
+  };
+  child.stdout?.on("data", append);
+  child.stderr?.on("data", append);
   child.on("error", () => finish("Could not start Claude Code."));
-  child.on("close", (code) => {
-    if (code === 0 || output.includes("Login successful"))
+  child.on("close", (exitCode) => {
+    if (exitCode === 0 || output.includes("Login successful"))
       run.result ??= profile;
-    finish(SIGN_IN_DID_NOT_FINISH);
+    if (run.result === null && run.error === null) {
+      const diagnosis = diagnoseClaudeExit(output);
+      finish(diagnosis.message, diagnosis.code, diagnosis.detail);
+      return;
+    }
+    finish(null);
   });
   return run;
 }
@@ -247,6 +282,7 @@ export class ClaudeLogin {
     private readonly setupToken: () =>
       | PluginClaudeSetupTokenRun
       | undefined = () => undefined,
+    private readonly onWarn: (message: string) => void = () => {},
   ) {}
 
   private windowsToken(): Run {
@@ -262,6 +298,8 @@ export class ClaudeLogin {
       get error() {
         return token.error;
       },
+      code: null,
+      detail: null,
       stop: () => token.stop(),
     };
   }
@@ -284,9 +322,10 @@ export class ClaudeLogin {
       await new Promise((resolve) => setTimeout(resolve, 250));
     if (run.url) return { sessionId, authorizeUrl: run.url };
     const error = run.error ?? "Claude did not open its sign-in page.";
+    const { code, detail } = run;
     run.stop();
     this.runs.delete(sessionId);
-    throw new Error(error);
+    throw code ? new ClaudeSignInError(error, code, false, detail) : new Error(error);
   }
 
   private async launch(
@@ -302,7 +341,7 @@ export class ClaudeLogin {
         : 'stty cols 1000; exec "$CLAUDE_BIN" auth login --claudeai'
       : 'stty cols 1000; exec "$CLAUDE_BIN" setup-token';
     const child = spawnInTerminal(command, {
-      ...(profile ? profileEnv(profile) : process.env),
+      ...(profile ? profileEnv(profile) : withoutClaudeCode(process.env)),
       ...(email ? { CLAUDE_LOGIN_EMAIL: email } : {}),
       CLAUDE_BIN: binary,
       BROWSER: browser,
@@ -312,9 +351,17 @@ export class ClaudeLogin {
       throw new Error(NO_TERMINAL);
     }
     const sessionId = randomUUID();
-    const run: Run = { url: null, result: null, error: null, stop: () => {} };
-    const finish = (error: string | null) => {
-      if (run.result === null) run.error ??= error;
+    const run: Run = { url: null, result: null, error: null, code: null, detail: null, stop: () => {} };
+    const finish = (
+      error: string | null,
+      code: ClaudeExitCode | null = null,
+      detail: string | null = null,
+    ) => {
+      if (run.result === null && run.error === null && error !== null) {
+        run.error = error;
+        run.code = code;
+        run.detail = detail;
+      }
       clearTimeout(timer);
       try {
         process.kill(-child.pid!);
@@ -343,7 +390,12 @@ export class ClaudeLogin {
     child.on("error", () => finish("Could not start Claude Code."));
     child.on("close", () => {
       if (profile && signedIn) run.result ??= profile;
-      finish(SIGN_IN_DID_NOT_FINISH);
+      if (run.result === null && run.error === null) {
+        const diagnosis = diagnoseClaudeExit(output);
+        finish(diagnosis.message, diagnosis.code, diagnosis.detail);
+        return;
+      }
+      finish(null);
     });
     this.runs.set(sessionId, run);
     for (
@@ -358,9 +410,10 @@ export class ClaudeLogin {
     }
     if (!run.url) {
       const error = run.error ?? "Claude did not open its sign-in page.";
+      const { code, detail } = run;
       run.stop();
       this.runs.delete(sessionId);
-      throw new Error(error);
+      throw code ? new ClaudeSignInError(error, code, false, detail) : new Error(error);
     }
     return { sessionId, authorizeUrl: run.url };
   }
@@ -373,13 +426,19 @@ export class ClaudeLogin {
     if (!binary)
       throw new Error("Install Claude Code on this computer, then try again.");
     const hint = profile ? loginEmail(email) : undefined;
-    if (!hint) return this.launch(binary, profile);
     try {
-      return await this.launch(binary, profile, hint);
+      if (!hint) return await this.launch(binary, profile);
+      try {
+        return await this.launch(binary, profile, hint);
+      } catch (error) {
+        // Older or changed Claude CLIs that reject `--email` exit before printing a URL: fall back cleanly.
+        if (error instanceof ClaudeSignInError && !error.openedUrl)
+          return await this.launch(binary, profile);
+        throw error;
+      }
     } catch (error) {
-      // Older or changed Claude CLIs that reject `--email` exit before printing a URL: fall back cleanly.
-      if (error instanceof Error && error.message === SIGN_IN_DID_NOT_FINISH)
-        return this.launch(binary, profile);
+      if (error instanceof ClaudeSignInError && !error.openedUrl && error.detail)
+        this.onWarn(`Claude sign-in exited before opening a URL (${error.telemetryCode}): ${error.detail}`);
       throw error;
     }
   }
@@ -393,7 +452,9 @@ export class ClaudeLogin {
     }
     if (run.error) {
       this.runs.delete(sessionId);
-      throw new Error(run.error);
+      throw run.code
+        ? new ClaudeSignInError(run.error, run.code, Boolean(run.url), run.detail)
+        : new Error(run.error);
     }
     return null;
   }

@@ -21,6 +21,7 @@ import {
   machineHasStartingThreadLaunch,
   machineHasProvisioningEnvironment,
   machineHasLiveThreads,
+  countMachineLiveThreads,
   machineHasPendingThreads,
   updateHost,
 } from "@cloudroom/db";
@@ -1107,12 +1108,26 @@ async function resumeRemovingMachine(
   await resumeMachineWithIntent(deps, hostId, true);
 }
 
-export function requestMachineRemoval(deps: Deps, hostId: string): boolean {
+export function requestMachineRemoval(
+  deps: Deps,
+  hostId: string,
+  explainBlockers = false,
+): boolean {
   const row = getHost(deps.db, hostId);
   if (row === null || row.destroyedAt !== null) return false;
   if (row.machineProviderId === null) return false;
-  if (row.phase !== "creating" && machineHasLiveThreads(deps.db, hostId))
-    return false;
+  if (row.phase !== "creating") {
+    if (explainBlockers) {
+      const count = countMachineLiveThreads(deps.db, hostId);
+      if (count > 0) {
+        throw new ApiError(
+          409,
+          "machine_has_live_threads",
+          `${count} ${count === 1 ? "thread still uses" : "threads still use"} this machine. Archive or delete open threads and wait for running threads to stop, then try again.`,
+        );
+      }
+    } else if (machineHasLiveThreads(deps.db, hostId)) return false;
+  }
   updateHost(deps.db, deps.hub, hostId, {
     phase: "removing",
     machineOperationId:
@@ -1172,7 +1187,7 @@ export async function retryMachineCleanup(
     );
   }
   updateHost(deps.db, deps.hub, hostId, { removeRetryAt: Date.now() });
-  await sweepProviderMachine(deps, hostId);
+  await sweepProviderMachine(deps, hostId, true);
 }
 
 // A machine gone for good can't remove its environments, so forgetting retires
@@ -1331,6 +1346,7 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
 export async function sweepProviderMachine(
   deps: Deps,
   hostId: string,
+  retryFailed = false,
 ): Promise<void> {
   requestAutomaticMachineRemoval(deps, hostId);
   let row = getHost(deps.db, hostId);
@@ -1424,7 +1440,7 @@ export async function sweepProviderMachine(
   );
   // A machine whose daemon never connected holds no environments to remove;
   // removeMachine retires their rows locally (#1065).
-  if (row.type === "persistent" && !neverConnected(deps, row)) {
+  if (environments.length > 0 && row.type === "persistent" && !neverConnected(deps, row)) {
     if (
       environments.some((environment) => environment.providerOwnsPath) &&
       row.suspendedAt !== null
@@ -1435,32 +1451,27 @@ export async function sweepProviderMachine(
       row = getHost(deps.db, hostId);
       if (row === null || row.phase !== "removing") return;
     }
-    let pendingEnvironment = false;
     for (const environment of environments) {
-      requestEnvironmentRemoval(deps, environment.id);
+      requestEnvironmentRemoval(deps, environment.id, retryFailed ? "retry" : true);
       await sweepProviderEnvironment(deps, environment.id);
-      const current = listEnvironments(deps.db, {
-        hostId,
-        limit: 1,
-        statuses: ["provisioning", "ready", "error"],
-      });
-      if (current.length > 0) pendingEnvironment = true;
     }
-    if (pendingEnvironment) {
-      // An offline machine can't remove its environments. Show that as a
-      // failed teardown so the user sees why and can retry cleanup (#1307).
-      if (!deps.hub.hasDaemonForHost(hostId)) {
+    const remaining = listEnvironments(deps.db, {
+      hostId,
+      statuses: ["creating", "provisioning", "ready", "error"],
+    });
+    if (remaining.length > 0) {
+      const failed = remaining.find(environment => environment.teardownStatus === "failed");
+      const message = !deps.hub.hasDaemonForHost(hostId) ? OFFLINE_CLEANUP_MESSAGE
+        : failed ? failed.teardownMessage ?? "Environment cleanup failed." : null;
+      if (message !== null) {
         updateHost(deps.db, deps.hub, hostId, {
           teardownAttempt: row.teardownAttempt + 1,
           teardownStatus: "failed",
-          statusMessage: OFFLINE_CLEANUP_MESSAGE,
+          statusMessage: message,
           removeRetryAt: Date.now() + 60_000,
         });
-      } else if (row.statusMessage === OFFLINE_CLEANUP_MESSAGE) {
-        updateHost(deps.db, deps.hub, hostId, {
-          teardownStatus: null,
-          statusMessage: null,
-        });
+      } else if (row.teardownStatus === "failed") {
+        updateHost(deps.db, deps.hub, hostId, { teardownStatus: null, statusMessage: null });
       }
       return;
     }

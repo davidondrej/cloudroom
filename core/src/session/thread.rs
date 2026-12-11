@@ -718,22 +718,12 @@ async fn own_child(
     // A start refused only for now goes to the website again (#2908).
     if known().is_none_or(|s| s.again) {
         let title = input.title.as_ref().map(|t| t.trim().to_owned());
-        // With no effort given, the website picks medium or the parent's level; a Claude model without effort gets
-        // none, and a level its own row lacks is refused before the website starts a sandbox (#1059).
-        let claude = match input.reasoning.as_deref() {
-            Some("none") => None,
-            _ => {
-                m.child_claude_levels(parent, harness, input.model.as_deref())
-                    .await
-            }
-        };
         let mut reasoning = input.reasoning.clone();
-        if reasoning.is_none() && claude.as_ref().is_some_and(|(_, l)| *l == ["none"]) {
+        if reasoning.is_none()
+            && m.child_takes_no_effort(parent, harness, input.model.as_deref())
+                .await
+        {
             reasoning = Some("none".into());
-        }
-        let refusal = super::children::claude_effort_refusal(claude.as_ref(), reasoning.as_deref());
-        if let Some(error) = refusal {
-            return Err(fail(StatusCode::CONFLICT, &error.message()));
         }
         let mut body = json!({"request_id":key,"session":parent,"prompt":input.prompt,"title":title,"harness":input.provider,"model":input.model,"reasoning":reasoning,"service_tier":input.service_tier});
         if input.pin {

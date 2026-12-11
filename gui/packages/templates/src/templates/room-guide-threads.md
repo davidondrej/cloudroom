@@ -236,6 +236,16 @@ Inspecting:
 
   Shows pull request status for the attached environment branch when available.
 
+  room-cli usage [thread-id]                     Show account Cloud Credits (--days, --threads, or one thread's 7-day hours; --json)
+
+  Cloud Credits terms:
+  - Idle burn (`room-cli usage`; per thread in `usage --threads --json`): estimated
+    sandbox CPU credits spent while no agent turn was working (leftover background
+    jobs, strays, or services); already included in sandbox totals, not added on top.
+  - No command running (`room-cli thread show --credits`): credits from CPU minutes
+    that did not overlap any recorded shell command span (agent thinking, non-shell
+    tools, or background jobs running after their turn ended).
+
   room-cli thread log [id]                       Show thread event log
     --self                                 Target current thread
     --format <format>                      Output format: json, minimal, verbose

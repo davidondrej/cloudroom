@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   deleteStoredProviderModelCatalogsForHost,
   getHost,
@@ -24,6 +27,7 @@ import {
   hostUnavailableReason,
   isHostUnavailableApiError,
 } from "../hosts/online-rpc.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import {
   expectedFallbackErrorLogFields,
   runtimeErrorLogFields,
@@ -113,6 +117,7 @@ interface CatalogGood {
   modelsJson: string;
   selectedOnlyModelsJson: string;
   fetchedAt: number;
+  authMtimeMs?: number | null;
 }
 
 interface CatalogFailure {
@@ -123,6 +128,7 @@ interface CatalogFailure {
   /** The host's scrubbed error for `failed` or `timeout`, so a broken CLI isn't read as signed out (#3519). */
   detail?: string;
   failedAt: number;
+  authMtimeMs?: number | null;
 }
 
 interface CatalogRefresh {
@@ -131,6 +137,7 @@ interface CatalogRefresh {
   startedAt: number;
   markedStale: boolean;
   restart: boolean;
+  authMtimeMs: number | null;
   /** Resolves to the machine's state when it was offline or suspended: told to those waiting, never cached (#3519). */
   promise: Promise<HostUnavailable | null>;
 }
@@ -186,6 +193,29 @@ function errorResult(
       : { updateHint: failure.updateHint }),
     ...(failure?.detail === undefined ? {} : { detail: failure.detail }),
   };
+}
+
+function localCodexAuthMtimeMs(
+  deps: Pick<WorkSessionDeps, "config">,
+  hostId: string,
+  providerId: string,
+): number | null {
+  if (
+    providerId !== "codex" ||
+    readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) !== hostId
+  ) {
+    return null;
+  }
+  try {
+    return statSync(
+      join(
+        process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
+        "auth.json",
+      ),
+    ).mtimeMs;
+  } catch {
+    return null;
+  }
 }
 
 function catalogFingerprint(
@@ -511,6 +541,7 @@ export function createProviderModelCatalogStore(options: {
         modelsJson: JSON.stringify(settlement.models),
         selectedOnlyModelsJson: JSON.stringify(settlement.selectedOnlyModels),
         fetchedAt: refresh.markedStale ? 0 : now,
+        authMtimeMs: refresh.authMtimeMs,
       };
       entry.failure = null;
       persistGood(deps, entry.key, entry.good);
@@ -560,6 +591,7 @@ export function createProviderModelCatalogStore(options: {
             ? {}
             : { detail }),
         failedAt: now,
+        authMtimeMs: refresh.authMtimeMs,
       };
       level = code === null ? "error" : "warn";
       fields = { outcome: code ?? "failed", ...errorFields };
@@ -586,6 +618,7 @@ export function createProviderModelCatalogStore(options: {
       startedAt: options.now(),
       markedStale: false,
       restart,
+      authMtimeMs: localCodexAuthMtimeMs(deps, hostId, providerId),
       promise: Promise.resolve(null),
     };
     entry.refresh = refresh;
@@ -630,6 +663,23 @@ export function createProviderModelCatalogStore(options: {
       );
       const fingerprint = catalogFingerprint(args.provider.id, bridgeLaunch);
       const entry = loadEntry(deps, catalogKey(args));
+      const authMtimeMs = localCodexAuthMtimeMs(
+        deps,
+        args.hostId,
+        args.provider.id,
+      );
+      const recordedAuthMtimeMs =
+        entry.refresh !== null
+          ? entry.refresh.authMtimeMs
+          : entry.good?.authMtimeMs !== undefined
+            ? entry.good.authMtimeMs
+            : entry.failure?.authMtimeMs;
+      if (
+        recordedAuthMtimeMs !== undefined &&
+        recordedAuthMtimeMs !== authMtimeMs
+      ) {
+        markStale(entry);
+      }
       if (args.access.kind === "restart") {
         const previousGood = entry.good;
         const hostUnavailable = await (entry.refresh?.restart &&

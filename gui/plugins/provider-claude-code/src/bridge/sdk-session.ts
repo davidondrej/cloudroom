@@ -30,6 +30,7 @@ import {
 } from "./missing-cli-error.js";
 import {
   readProjectInstructions,
+  readProjectSkills,
   withProjectInstructions,
 } from "./session-options.js";
 
@@ -74,6 +75,7 @@ export type ClaudeMutableFlagSettings = {
   enableWorkflows: boolean;
   effortLevel?: ClaudeSdkReasoningEffort;
   ultracode: boolean;
+  env?: Record<string, string>;
 };
 
 type SdkSessionMessageHandler = (message: SDKMessage) => void;
@@ -582,7 +584,7 @@ export class SdkSession {
   }): Promise<void> {
     await this.query?.applyFlagSettings(args.settings);
     this.options.effort = args.effort;
-    const { effortLevel: _effortLevel, ...sessionSettings } = args.settings;
+    const { effortLevel: _effortLevel, env: _env, ...sessionSettings } = args.settings;
     const currentSettings =
       typeof this.options.settings === "object" ? this.options.settings : {};
     this.options.settings = {
@@ -613,20 +615,26 @@ export class SdkSession {
     const recordThreadId = this.options.recordThreadId;
     const env = this.options.env ?? process.env;
     const projectSettings = this.options.projectSettings === true;
+    const projectContext = projectSettings
+      ? ""
+      : [
+          readProjectInstructions(
+            this.options.cwd,
+            env,
+            this.options.systemPrompt,
+          ),
+          readProjectSkills(this.options.cwd, env),
+        ]
+          .filter(Boolean)
+          .join("\n\n");
     const sdkOptions: Options = {
       abortController: this.abortController,
       cwd: this.options.cwd,
-      // Without the folder's settings Claude skips its CLAUDE.md too, so it gets them as text.
+      // Without the folder's settings Claude skips its CLAUDE.md and .claude/skills/ too,
+      // so it gets them as plain text (without hooks, helper commands, or MCP servers).
       systemPrompt: projectSettings
         ? this.options.systemPrompt
-        : withProjectInstructions(
-            this.options.systemPrompt,
-            readProjectInstructions(
-              this.options.cwd,
-              env,
-              this.options.systemPrompt,
-            ),
-          ),
+        : withProjectInstructions(this.options.systemPrompt, projectContext),
       ...permissionOptions,
       ...claudeSpawnOptions({
         onSpawn: (child) => {
@@ -833,14 +841,30 @@ export class SdkSession {
   }
 
   /**
-   * Ends the running turn and keeps Claude alive. False when Claude still
-   * holds a message that would start a turn of its own afterwards, or is too
-   * old to say.
+   * Ends the running turn and keeps Claude alive. With `cancelQueued` (default,
+   * for Stop), also cancels Claude's queued prompts and returns false if any
+   * survive or the CLI is too old to confirm. Without `cancelQueued` (for
+   * human steers), aborts only the active turn and keeps earlier queued items.
    */
-  async interrupt(): Promise<boolean> {
-    this.rejectQueuedInputs("Claude turn stopped before input consumed");
-    const receipt = await this.query?.interrupt();
-    return receipt !== undefined && receipt.still_queued.length === 0;
+  async interrupt(options?: { cancelQueued?: boolean }): Promise<boolean> {
+    const cancelQueued = options?.cancelQueued ?? true;
+    if (cancelQueued) {
+      this.rejectQueuedInputs("Claude turn stopped before input consumed");
+    }
+    const queryWithOptions = this.query as
+      | (Query & {
+          interrupt(opts?: {
+            cancelQueued?: boolean;
+          }): Promise<{ still_queued: string[] } | undefined>;
+        })
+      | undefined;
+    if (!queryWithOptions) return false;
+    const receipt = await queryWithOptions.interrupt(
+      cancelQueued ? { cancelQueued: true } : undefined,
+    );
+    return cancelQueued
+      ? receipt !== undefined && receipt.still_queued.length === 0
+      : true;
   }
 
   /** Ends one command, agent, or workflow Claude runs. Fine if it already ended. */

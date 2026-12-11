@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { DbConnection, DbTransaction } from "../connection.js";
 import { environments, hosts, threads } from "../schema.js";
 
@@ -28,6 +28,15 @@ export function machineHasLiveThreads(db: Connection, hostId: string): boolean {
       .limit(1)
       .get() !== undefined
   );
+}
+
+export function countMachineLiveThreads(db: Connection, hostId: string): number {
+  return db
+    .select({ total: count() })
+    .from(threads)
+    .innerJoin(environments, eq(threads.environmentId, environments.id))
+    .where(and(eq(environments.hostId, hostId), liveThreadCondition))
+    .get()!.total;
 }
 
 function machineHasThreadLaunchWhere(

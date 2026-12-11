@@ -2,7 +2,7 @@ export const solarizedThemeCss = `
 :root, .light {
   --canvas: #fdf6e3;
   --ink: #073642;
-  --primary: #268bd2;
+  --primary: #1c6ea8;
   --primary-foreground: #fdf6e3;
   --muted-foreground: color-mix(in oklch, var(--ink) 70%, var(--canvas));
   --subtle-foreground: color-mix(in oklch, var(--ink) 58%, var(--canvas));
@@ -55,7 +55,7 @@ export const solarizedThemeCss = `
 .dark {
   --canvas: #002b36;
   --ink: #93a1a1;
-  --primary: #268bd2;
+  --primary: #3c9ce5;
   --primary-foreground: #002b36;
   --timeline-accent: #2aa198;
   --file-accent: var(--timeline-accent);

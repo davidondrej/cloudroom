@@ -665,6 +665,9 @@ async function steerSubmittedTurn(
       options: command.options,
       contributedEnv: command.resumeContext.contributedEnv,
       instructions: command.resumeContext.instructions,
+      ...(command.target.mode !== "start" && command.target.interrupt
+        ? { interrupt: true }
+        : {}),
     });
 
     if (result.status === "steered") {

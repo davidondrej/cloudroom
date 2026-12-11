@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { unlinkSync } from "node:fs";
 import {
   chmod,
   mkdtemp,
   readdir,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -15,11 +17,13 @@ import {
   CALLER_PROOF_TIMED_OUT_MESSAGE,
   CALLER_TOKEN_HEADER,
   callerTokenFor,
+  checkOpenWithoutCallerProof,
   createCallerProofFetch,
   createCallerProofIssuer,
   lsofListsCaller,
   proveLocalCaller,
   SERVER_CALLER_PROOF_PATH,
+  SERVER_READ_PROOF_PATH,
   tcpConnectionOwner,
   type CallerProofIssuer,
 } from "../src/caller-proof.js";
@@ -40,9 +44,12 @@ afterEach(async () => {
   }
 });
 
+const urlOf = (input: Parameters<typeof fetch>[0]) =>
+  new URL(input instanceof Request ? input.url : String(input));
+
 function issuerFetch(issuer: CallerProofIssuer, origin: string): typeof fetch {
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    const url = new URL(String(input));
+    const url = urlOf(input);
     const json = (body: unknown, status = 200, headers: HeadersInit = {}) =>
       new Response(JSON.stringify(body), { headers, status });
     if (url.origin !== origin) throw new Error(`unexpected ${url.href}`);
@@ -425,6 +432,174 @@ describe("caller proof", () => {
     expect(proofs[1]!.signal.aborted).toBe(false);
     proofs[1]!.answer(new Response("{}", { status: 503 }));
     expect((await patient).status).toBe(401);
+  });
+});
+
+// Like the server on Windows: a read of user data needs a read token.
+function readProofFetch(
+  issuer: CallerProofIssuer,
+  origin: string,
+  hideProof = false,
+): typeof fetch {
+  const base = issuerFetch(issuer, origin);
+  return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = urlOf(input);
+    const json = (body: unknown, status = 200, headers: HeadersInit = {}) =>
+      new Response(JSON.stringify(body), { headers, status });
+    if (url.pathname === SERVER_READ_PROOF_PATH) {
+      const started = issuer.startRead()!;
+      // A Low-integrity command can't read the folder; here the file is gone.
+      if (hideProof) unlinkSync(join(started.directory, started.id));
+      return json(started);
+    }
+    if (url.pathname.startsWith(`${SERVER_READ_PROOF_PATH}/`)) {
+      const { secret } = JSON.parse(String(init?.body)) as { secret: string };
+      const token = issuer.finishRead(url.pathname.split("/").pop()!, secret);
+      return token === null ? json({}, 403) : json({ token });
+    }
+    if (url.pathname === "/api/v1/threads") {
+      const token = new Headers(init?.headers).get(CALLER_TOKEN_HEADER);
+      return issuer.verifyRead(token ?? undefined)
+        ? json({ ok: true })
+        : json({}, 401, { [CALLER_PROOF_STATUS_HEADER]: "required" });
+    }
+    return base(input, init);
+  }) as typeof fetch;
+}
+
+describe("read proof", () => {
+  it("trades a secret the caller read for a token that opens reads only, once", async () => {
+    let now = 1_000_000;
+    const issuer = await createCallerProofIssuer({
+      dataDir: await tempDataDir(),
+      now: () => now,
+    });
+    const secretOf = (started: { directory: string; id: string }) =>
+      readFile(join(started.directory, started.id), "utf8");
+
+    const guessed = issuer.startRead()!;
+    const secret = await secretOf(guessed);
+    expect(issuer.finishRead(guessed.id, "guess")).toBeNull();
+    expect(issuer.finishRead(guessed.id, secret)).toBeNull();
+
+    const old = issuer.startRead()!;
+    const oldSecret = await secretOf(old);
+    now += 31_000;
+    expect(issuer.finishRead(old.id, oldSecret)).toBeNull();
+
+    const started = issuer.startRead()!;
+    const startedSecret = await secretOf(started);
+    const token = issuer.finishRead(started.id, startedSecret);
+    expect(token).toEqual(expect.any(String));
+    expect(issuer.finishRead(started.id, startedSecret)).toBeNull();
+    expect(issuer.verifyRead(token!)).toBe(true);
+    expect(issuer.verify(token!)).toBe(false);
+    expect(await readdir(issuer.directory)).toEqual([]);
+  });
+
+  it("on Windows, opens the reads of user data only with a read token", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const peer = {
+        localAddress: "127.0.0.1",
+        localPort: 39_886,
+        remoteAddress: "127.0.0.1",
+        remotePort: 50_000,
+      };
+      for (const path of [
+        "/api/v1/threads",
+        "/api/v1/threads/thread-1/events",
+        "/api/v1/threads/thread-1/timeline",
+        "/api/v1/threads/thread-1/output",
+        "/api/v1/system/config",
+      ]) {
+        expect(await checkOpenWithoutCallerProof("GET", path, peer)).toBe(
+          "refused",
+        );
+        expect(await checkOpenWithoutCallerProof("GET", path, peer, true)).toBe(
+          "open",
+        );
+      }
+      expect(
+        await checkOpenWithoutCallerProof(
+          "GET",
+          "/api/v1/system/version",
+          peer,
+        ),
+      ).toBe("open");
+      expect(
+        await checkOpenWithoutCallerProof("GET", "/api/v1/hosts", peer, true),
+      ).toBe("refused");
+      expect(
+        await checkOpenWithoutCallerProof(
+          "POST",
+          "/api/v1/threads",
+          peer,
+          true,
+        ),
+      ).toBe("refused");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("proves a read token when a read of user data is refused, and keeps it", async () => {
+    const issuer = await createCallerProofIssuer({
+      dataDir: await tempDataDir(),
+    });
+    const origin = "http://127.0.0.1:21";
+    const calls: string[] = [];
+    const base = readProofFetch(issuer, origin);
+    const authed = createCallerProofFetch(((input, init) => {
+      calls.push(`${init?.method ?? "GET"} ${urlOf(input).pathname}`);
+      return base(input, init);
+    }) as typeof fetch);
+
+    // A Request without a body is sent again too.
+    expect((await authed(new Request(`${origin}/api/v1/threads`))).status).toBe(
+      200,
+    );
+    expect(calls).toEqual([
+      "GET /api/v1/threads",
+      `POST ${SERVER_READ_PROOF_PATH}`,
+      expect.stringMatching(/^POST \/api\/v1\/caller-proofs\/reads\//u),
+      "GET /api/v1/threads",
+    ]);
+    calls.length = 0;
+    expect((await authed(`${origin}/api/v1/threads`)).status).toBe(200);
+    expect(calls).toEqual(["GET /api/v1/threads"]);
+  });
+
+  it("says why when the caller can't read the proof folder", async () => {
+    const issuer = await createCallerProofIssuer({
+      dataDir: await tempDataDir(),
+    });
+    const origin = "http://127.0.0.1:22";
+    const calls: string[] = [];
+    const base = readProofFetch(issuer, origin, true);
+    const authed = createCallerProofFetch(((input, init) => {
+      calls.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname}`);
+      return base(input, init);
+    }) as typeof fetch);
+
+    const refused = await authed(`${origin}/api/v1/threads`);
+    expect(refused.status).toBe(401);
+    expect(((await refused.json()) as { message: string }).message).toContain(
+      "could not read",
+    );
+    // No write proof: a caller that can't read the folder can't write it.
+    expect(calls).not.toContain(`POST ${SERVER_CALLER_PROOF_PATH}`);
+  });
+
+  it("falls back to a write proof on a server without read proofs", async () => {
+    const issuer = await createCallerProofIssuer({
+      dataDir: await tempDataDir(),
+    });
+    const origin = "http://127.0.0.1:23";
+    // issuerFetch has no read proofs and wants a full token for every read.
+    const authed = createCallerProofFetch(issuerFetch(issuer, origin));
+    expect((await authed(`${origin}/api/v1/threads`)).status).toBe(200);
   });
 });
 

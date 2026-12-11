@@ -1,5 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import { useId, useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
@@ -169,7 +169,7 @@ function TemplateRepoPicker({
         type="button"
         aria-label={`Add ${template.name} to repos`}
         className={cn(
-          "flex h-9 min-w-21 cursor-pointer items-center justify-center gap-1.5 border-t border-l px-3 text-sm font-medium transition-colors",
+          "flex h-7.5 min-w-16 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors @[18rem]:min-w-19 pointer-coarse:min-h-10",
           on
             ? "border-primary bg-primary font-semibold text-primary-foreground hover:bg-primary/90"
             : "border-border bg-foreground/8 text-foreground hover:bg-foreground/14",
@@ -355,121 +355,42 @@ export function templateAction(template: LoopTemplate): string | null {
   return null;
 }
 
-// The infinity on every template card: two round loops joined by two straight strands that cross at (0, 0).
-const LOOP_MARK = (() => {
-  const radius = 27;
-  const reach = 39; // from the crossing to each loop's centre
-  const strand = Math.sqrt(reach ** 2 - radius ** 2);
-  const x = strand ** 2 / reach; // where a strand meets a loop
-  const y = (strand * radius) / reach;
-  const loop = `A${radius} ${radius} 0 1`;
-  return {
-    // Drawn a hair long, so no seam shows where it meets the other strand's loops.
-    under: `M${-x * 1.012} ${y * 1.012} L${x * 1.012} ${-y * 1.012}`,
-    over: `M${x} ${-y} ${loop} 1 ${x} ${y} L${-x} ${-y} ${loop} 0 ${-x} ${y}`,
-    crossing: `M${x * 0.72} ${y * 0.72} L${-x * 0.72} ${-y * 0.72}`,
-  };
-})();
-const mix = (percent: number, other: string) =>
-  `color-mix(in oklab, var(--primary) ${percent}%, ${other})`;
-// Reflections down the tube, top to bottom: black chrome, and the accent color for a template that is on.
-const CHROME = {
-  off: {
-    rim: "#8a8f96",
-    stops: [
-      [0, "#f4f6f8"],
-      [0.1, "#6c7178"],
-      [0.24, "#1a1b1e"],
-      [0.5, "#000"],
-      [0.56, "#3c4046"],
-      [0.74, "#0e0f11"],
-      [0.9, "#8d939a"],
-      [1, "#fff"],
-    ],
-  },
-  on: {
-    rim: mix(80, "white"),
-    stops: [
-      [0, mix(35, "white")],
-      [0.3, "var(--primary)"],
-      [0.5, mix(22, "black")],
-      [0.56, mix(72, "black")],
-      [0.8, mix(70, "white")],
-      [1, "#fff"],
-    ],
-  },
-} as const;
+const ART_COLORS = ["#5297ff", "#b38cff", "#2fd4a3", "#ff9a14", "#ff7066"];
 
-/** A chrome infinity, tilted 30°, in the card's top right corner. Decoration: the card's text says the rest. */
-function LoopMark({ on }: { on: boolean }) {
-  const id = useId();
-  const { rim, stops } = on ? CHROME.on : CHROME.off;
-  // Two bands of the same reflections, the inner one flipped, read as a round tube.
-  const reflections = (key: string, from: number, to: number) => (
-    <linearGradient
-      id={`${id}${key}`}
-      gradientUnits="userSpaceOnUse"
-      gradientTransform="rotate(30)"
-      x1="0"
-      y1={from}
-      x2="0"
-      y2={to}
-      spreadMethod="reflect"
-    >
-      {stops.map(([offset, color]) => (
-        <stop key={offset} offset={offset} style={{ stopColor: color }} />
-      ))}
-    </linearGradient>
-  );
-  const tube = (d: string) => (
-    <>
-      <path d={d} style={{ stroke: rim }} strokeWidth="18.4" />
-      <path d={d} stroke={`url(#${id}a)`} strokeWidth="17" />
-      <path d={d} stroke={`url(#${id}b)`} strokeWidth="9.5" />
-    </>
-  );
+const TemplateArt = memo(function TemplateArt({ name }: { name: string }) {
+  const angle = ((name.charCodeAt(1) || 0) * 23 + name.length * 11) % 360;
+  const phase = (angle * Math.PI) / 180;
   return (
     <svg
       aria-hidden
-      viewBox="0 0 150 122"
+      viewBox="0 0 360 96"
+      preserveAspectRatio="xMidYMid slice"
       fill="none"
-      className="pointer-events-none absolute top-0 right-0 hidden h-[8.47rem] w-[10.42rem] overflow-visible @[19rem]:block"
+      stroke="currentColor"
+      strokeWidth="1.05"
+      className="size-full overflow-visible"
     >
-      <defs>
-        {reflections("a", -21.5, 26.8)}
-        {reflections("b", 26.8, -12.5)}
-        <filter id={`${id}s`} x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur stdDeviation="2.9" />
-        </filter>
-        <filter id={`${id}d`} x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur stdDeviation="4.5" />
-        </filter>
-      </defs>
-      <g transform="translate(71.2 64.7) rotate(-30)">
-        <path
-          d={`${LOOP_MARK.under} ${LOOP_MARK.over}`}
-          stroke="#000"
-          strokeWidth="17"
-          opacity="0.6"
-          filter={`url(#${id}d)`}
-          transform="rotate(30) translate(2.7 4.5) rotate(-30)"
-        />
-        {tube(LOOP_MARK.under)}
-        <path
-          d={LOOP_MARK.crossing}
-          stroke="#000"
-          strokeWidth="21"
-          opacity="0.75"
-          filter={`url(#${id}s)`}
-        />
-        {tube(LOOP_MARK.over)}
-      </g>
+      {Array.from({ length: 44 }, (_, i) => {
+        const x = 210 + Math.sin(i / 16 + phase) * 60 + i * 1.35;
+        return (
+          <ellipse
+            key={i}
+            cx={x}
+            cy={48 + Math.cos(i / 18 + phase) * 24}
+            rx={58 + i * 1.8}
+            ry={23 + i * 0.9}
+            transform={`rotate(${angle + i * 1.75} ${x} 48)`}
+          />
+        );
+      })}
     </svg>
   );
-}
+});
 
 function TemplateCard({
   template,
+  color,
+  wide,
   category,
   repos,
   activeIds,
@@ -480,6 +401,8 @@ function TemplateCard({
   onAddProject,
 }: {
   template: LoopTemplate;
+  color: string;
+  wide: boolean;
   category: TemplateCategoryItem | undefined;
   repos: readonly { name: string; github: string | null }[];
   activeIds: ReadonlySet<string>;
@@ -497,93 +420,101 @@ function TemplateCard({
     </span>
   );
   return (
-    // The text keeps clear of the infinity, so nothing ever covers it.
     <div
       className={cn(
-        "@container relative flex min-h-[10.3rem] min-w-0 flex-col overflow-hidden border bg-surface-raised",
-        on
-          ? "border-primary bg-linear-[105deg] from-transparent from-35% to-primary/25"
-          : "border-border",
+        "@container flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-surface-raised",
+        wide ? "@[44rem]:col-span-3" : "@[44rem]:col-span-2",
       )}
     >
-      <LoopMark on={on} />
-      <div className="relative pt-4 pl-4.5 @[19rem]:pr-[10.5rem]">
+      <div
+        className="relative flex min-h-22.5 flex-col items-start justify-center gap-1 overflow-hidden border-b border-white/10 px-4.5 py-3 @[18rem]:min-h-31 @[18rem]:gap-2"
+        style={{
+          color,
+          background:
+            "linear-gradient(112deg, color-mix(in srgb, currentColor 28%, #101010), color-mix(in srgb, currentColor 7%, #101010))",
+        }}
+      >
+        <div className="absolute inset-0 overflow-hidden [content-visibility:auto] [mask-image:linear-gradient(to_right,transparent_6%,black_66%)]">
+          <TemplateArt name={template.name} />
+        </div>
+        <Icon
+          name={template.icon}
+          fallback="Repeat"
+          aria-hidden
+          className="relative size-10 text-white drop-shadow-md @[18rem]:size-12"
+        />
         {category ? (
-          <span
-            className="mb-2 inline-flex h-5 items-center px-1.5 text-xs font-medium"
-            style={{
-              color: category.color,
-              background: `color-mix(in oklab, ${category.color} 14%, transparent)`,
-            }}
-          >
+          <span className="relative text-xs font-medium text-white drop-shadow-md">
             {category.label}
           </span>
         ) : null}
-        <h3 className="text-xl leading-snug font-semibold text-foreground dark:text-white">
+      </div>
+      <div className="min-h-37 flex-1 p-3.5 wrap-anywhere @[18rem]:min-h-23">
+        <h3 className="text-lg leading-tight font-semibold tracking-tight text-foreground dark:text-white @[18rem]:text-xl">
           {template.name}
         </h3>
-        {/* One sentence only: the card stays short and easy to scan. */}
-        <p className="mt-1 text-[0.95rem] leading-snug text-muted-foreground">
+        <p className="mt-1 text-[0.875rem] leading-snug text-pretty text-muted-foreground">
           {template.description.split(/(?<=\.)\s/u)[0]}
         </p>
       </div>
-      <div className="relative mt-auto flex flex-col gap-1.5 pt-2.5 pr-24 pb-3.5 pl-4.5 text-sm text-muted-foreground @[19rem]:pr-[10.5rem]">
-        {/* The schedule and what it costs share a line: the schedule drives the usage. */}
-        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-          <Icon
-            name="Repeat"
-            className={cn("size-3.5 shrink-0", on && "text-primary-text")}
-            aria-hidden
-          />
-          <span
-            className={cn(
-              "font-medium",
-              on ? "text-primary-text" : "text-foreground dark:text-white",
-            )}
-          >
-            {cronCadence(template.cron)}
-          </span>
-          {usage ? (
-            <>
-              {dot}
-              <span
-                title={`A rough share of your weekly ${usage.limit} limit, from what this loop's runs usually use`}
-              >
-                {shareLabel(usage.percent)}/wk
-              </span>
-            </>
-          ) : null}
-          {action ? (
-            <>
-              {dot}
-              <span className="font-medium text-primary-text">{action}</span>
-            </>
-          ) : null}
-        </span>
-        {on ? (
-          <span className="flex flex-wrap gap-1">
-            {repos.slice(0, 3).map((repo) => (
-              <span
-                key={repo.name}
-                className="inline-flex h-5 items-center gap-1 border border-primary/50 bg-primary/10 px-1.5 text-xs text-primary-text"
-              >
-                <Icon
-                  name={repo.github ? "GithubLogo" : "Laptop"}
-                  className="size-3 shrink-0"
-                  aria-hidden
-                />
-                {repo.name}
-              </span>
-            ))}
-            {repos.length > 3 ? (
-              <span className="inline-flex h-5 items-center bg-foreground/7 px-1.5 text-xs text-subtle-foreground">
-                +{repos.length - 3} more
-              </span>
+      <div className="flex items-center justify-between gap-1.5 px-3.5 pb-3.5">
+        <div className="flex min-w-0 flex-col gap-0.5 text-xs text-muted-foreground @[18rem]:text-[13px]">
+          <span className="flex flex-wrap items-center gap-1">
+            <Icon
+              name="Repeat"
+              className={cn(
+                "size-3.5 shrink-0",
+                on && "text-foreground dark:text-primary-text",
+              )}
+              aria-hidden
+            />
+            <span className="font-medium text-foreground">
+              {cronCadence(template.cron)}
+            </span>
+            {usage ? (
+              <>
+                {dot}
+                <span
+                  title={`A rough share of your weekly ${usage.limit} limit, from what this loop's runs usually use`}
+                >
+                  {shareLabel(usage.percent)}/wk
+                </span>
+              </>
+            ) : null}
+            {action ? (
+              <>
+                {dot}
+                <span className="font-medium text-foreground dark:text-primary-text">
+                  {action}
+                </span>
+              </>
             ) : null}
           </span>
-        ) : null}
-      </div>
-      <div className="absolute right-0 bottom-0">
+          {on ? (
+            <span className="flex flex-wrap gap-x-2 gap-y-1 text-xs text-foreground dark:text-primary-text">
+              {repos.slice(0, 3).map((repo) => (
+                <span
+                  key={repo.name}
+                  className="inline-flex max-w-full items-center gap-1"
+                >
+                  <Icon
+                    name={repo.github ? "GithubLogo" : "Laptop"}
+                    className="size-3 shrink-0"
+                    aria-hidden
+                  />
+                  <span className="truncate" title={repo.name}>
+                    {repo.name}
+                  </span>
+                </span>
+              ))}
+              {repos.length > 3 ? (
+                <span className="whitespace-nowrap">
+                  +{repos.length - 3} more
+                </span>
+              ) : null}
+            </span>
+          ) : null}
+        </div>
         <TemplateRepoPicker
           template={template}
           projects={projects}
@@ -620,8 +551,11 @@ export function LoopSideMenu<T extends string>({
   onChange: (id: T) => void;
 }) {
   return (
-    <nav aria-label={label} className="sticky top-0 flex flex-col gap-0.5">
-      <div className="px-2.5 pb-1.5 text-2xs font-medium text-subtle-foreground">
+    <nav
+      aria-label={label}
+      className="sticky top-0 flex flex-col gap-0.5 @max-[32rem]/templates:static @max-[32rem]/templates:flex-row @max-[32rem]/templates:overflow-x-auto"
+    >
+      <div className="px-2.5 pb-1.5 text-2xs font-medium text-subtle-foreground @max-[32rem]/templates:hidden">
         {heading}
       </div>
       {items.map((item) => (
@@ -632,7 +566,7 @@ export function LoopSideMenu<T extends string>({
           aria-pressed={value === item.id}
           onClick={() => onChange(item.id)}
           className={cn(
-            "flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground",
+            "flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 @max-[32rem]/templates:shrink-0 text-left text-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground",
             value === item.id && "bg-state-hover text-foreground",
             item.separated && "mt-3",
           )}
@@ -668,7 +602,8 @@ export function LoopTemplatesView({
   const catalog = templates.catalog ?? BUNDLED_LOOP_TEMPLATES_CATALOG;
   const [category, setCategory] = useState<TemplateCategory | "all">("all");
   const activeCategory =
-    category === "all" || catalog.categories.some((item) => item.id === category)
+    category === "all" ||
+    catalog.categories.some((item) => item.id === category)
       ? category
       : "all";
   // Where each template runs: Local and Cloud loops that kept its name (or a prior name), per project.
@@ -693,75 +628,90 @@ export function LoopTemplatesView({
     () => new Map(catalog.categories.map((item) => [item.id, item])),
     [catalog.categories],
   );
-  const shown = catalog.templates.filter(
-    (t) => activeCategory === "all" || t.category === activeCategory,
-  );
 
   return (
-    <div className="grid grid-cols-[10rem_minmax(0,1fr)] items-start gap-7">
-      <LoopSideMenu
-        label="Template categories"
-        heading="Categories"
-        value={activeCategory}
-        onChange={setCategory}
-        items={[
-          {
-            id: "all" as const,
-            label: "All",
-            icon: "GridView",
-            count: catalog.templates.length,
-          },
-          ...catalog.categories.map((item) => ({
-            ...item,
-            count: catalog.templates.filter((t) => t.category === item.id).length,
-          })),
-        ]}
-      />
-      <div className="@container -mt-6 min-w-0">
-        {TEMPLATE_PRIORITIES.map((priority) => {
-          const group = shown.filter((t) => t.priority === priority.level);
-          if (group.length === 0) return null;
-          return (
-            <section key={priority.level} aria-label={priority.label}>
-              <LoopGroupDivider
-                label={`P${priority.level}`}
-                title={priority.label}
-                count={group.length}
-                hint={priority.hint}
-                className={LOOP_PRIORITY_STYLE[priority.level].text}
-              />
-              <div className="grid grid-cols-1 gap-4 @2xl:grid-cols-2">
-                {group.map((template) => {
-                  const active = new Map<string, string>();
-                  for (const name of templateNames(template)) {
-                    for (const [id, projectName] of running.get(name) ?? []) {
-                      active.set(id, projectName);
+    <div className="@container/templates">
+      <div className="grid items-start gap-5 @[32rem]:grid-cols-[10rem_minmax(0,1fr)] @[32rem]:gap-7">
+        <LoopSideMenu
+          label="Template categories"
+          heading="Categories"
+          value={activeCategory}
+          onChange={setCategory}
+          items={[
+            {
+              id: "all" as const,
+              label: "All",
+              icon: "GridView",
+              count: catalog.templates.length,
+            },
+            ...catalog.categories.map((item) => ({
+              ...item,
+              count: catalog.templates.filter((t) => t.category === item.id)
+                .length,
+            })),
+          ]}
+        />
+        <div className="@container -mt-6 min-w-0">
+          {TEMPLATE_PRIORITIES.map((priority) => {
+            // Assign colors before filtering so a template keeps its artwork.
+            const group = catalog.templates
+              .filter((t) => t.priority === priority.level)
+              .map((template, i) => ({
+                template,
+                color: ART_COLORS[i % ART_COLORS.length],
+              }))
+              .filter(
+                ({ template }) =>
+                  activeCategory === "all" ||
+                  template.category === activeCategory,
+              );
+            // Start with pairs so a three-column grid never ends in a lone card.
+            const wideCount = group.length % 3 === 1 ? 4 : group.length % 3;
+            if (group.length === 0) return null;
+            return (
+              <section key={priority.level} aria-label={priority.label}>
+                <LoopGroupDivider
+                  label={`P${priority.level}`}
+                  title={priority.label}
+                  count={group.length}
+                  hint={priority.hint}
+                  className={LOOP_PRIORITY_STYLE[priority.level].text}
+                />
+                <div className="grid grid-cols-1 gap-3 @[29rem]:grid-cols-2 @[44rem]:grid-cols-6">
+                  {group.map(({ template, color }, index) => {
+                    const active = new Map<string, string>();
+                    for (const name of templateNames(template)) {
+                      for (const [id, projectName] of running.get(name) ?? []) {
+                        active.set(id, projectName);
+                      }
                     }
-                  }
-                  return (
-                    <TemplateCard
-                      key={template.id}
-                      template={template}
-                      category={categoriesById.get(template.category)}
-                      repos={[...active].map(([id, name]) => ({
-                        name,
-                        github:
-                          templates.projects?.find((p) => p.id === id)
-                            ?.github ?? null,
-                      }))}
-                      activeIds={new Set(active.keys())}
-                      projects={templates.projects}
-                      usage={templates.usage?.[template.id]}
-                      freePlan={templates.freePlan}
-                      onAdd={templates.onAdd}
-                      onAddProject={templates.onAddProject}
-                    />
-                  );
-                })}
-              </div>
-            </section>
-          );
-        })}
+                    return (
+                      <TemplateCard
+                        key={template.id}
+                        wide={index < wideCount}
+                        color={color}
+                        template={template}
+                        category={categoriesById.get(template.category)}
+                        repos={[...active].map(([id, name]) => ({
+                          name,
+                          github:
+                            templates.projects?.find((p) => p.id === id)
+                              ?.github ?? null,
+                        }))}
+                        activeIds={new Set(active.keys())}
+                        projects={templates.projects}
+                        usage={templates.usage?.[template.id]}
+                        freePlan={templates.freePlan}
+                        onAdd={templates.onAdd}
+                        onAddProject={templates.onAddProject}
+                      />
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

@@ -558,18 +558,10 @@ export class CloudDelivery {
       const text = context ? `${enriched.text}\n\n${context}` : enriched.text;
       const content = context && Array.isArray(enriched.content) ? [...enriched.content, { type: "text", text: `\n${context}` }] : enriched.content;
       const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), ...(parsed.service_tier ? { service_tier: parsed.service_tier } : {}) };
-      const autoCompactWindow =
-        capabilities.auto_compact_window && harness === "claude-code" && !fork
-          ? await resolveClaudeAutoCompactWindowForCloud(
-              threadId,
-              this.rt.host.getThread(threadId)?.projectId,
-              saved.model,
-              (message, error, meta) => this.rt.host.warn(message, error, meta),
-            )
-          : undefined;
+      const windowOption = await this.autoCompactOption(threadId, capabilities, harness, saved.model);
       return fork
-        ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options }, true)
-        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...(autoCompactWindow === undefined ? {} : { auto_compact_window: autoCompactWindow }), ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}) }, signal));
+        ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true)
+        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}) }, signal));
     }
     if (pending.command === "edit") {
       const parsed = z.object({
@@ -611,12 +603,12 @@ export class CloudDelivery {
     if (pending.command === "cancel") return client.cancel(sessionId, pending.id, JSON.parse(pending.input).target_request_id);
     if (pending.command === "reorder") return client.reorder(sessionId, pending.id, z.object({ order: z.array(z.string()) }).parse(JSON.parse(pending.input)).order);
     if (pending.command === "steer") {
-      const parsed = z.object({ target_request_id: z.string(), text: z.string(), customInstructions: z.string().default(""), attachments: z.array(z.object({ name: z.string(), kind: z.enum(["image", "file"]), localPath: z.string().optional(), path: z.string().optional(), id: z.string().optional() })).default([]) }).parse(JSON.parse(pending.input));
+      const parsed = z.object({ target_request_id: z.string(), text: z.string(), interrupt: z.boolean().default(false), customInstructions: z.string().default(""), attachments: z.array(z.object({ name: z.string(), kind: z.enum(["image", "file"]), localPath: z.string().optional(), path: z.string().optional(), id: z.string().optional() })).default([]) }).parse(JSON.parse(pending.input));
       if (parsed.attachments.length && !capabilities.attachments) throw new ApiError(400, "cloudroom_unsupported", "Update the cloud core to use attachments. Your message is saved.");
       // Core steers text only, so files go up first and the agent gets their paths, as Core does for prompt files.
       const uploaded = await this.queue.uploadAttachments(client, sessionId, pending.id, parsed.attachments, this.rt.host.getThread(threadId)?.projectId ?? "", capabilities.upload_parts);
       const text = [this.rt.host.prepareInstructionInput(parsed, parsed.customInstructions, cloudPromptLimit(capabilities)).text, ...uploaded.map((file) => `[Attached ${file.kind}: ${file.path}]`)].join("\n");
-      return hedge((signal) => client.steer(sessionId, pending.id, parsed.target_request_id, text, signal));
+      return hedge((signal) => client.steer(sessionId, pending.id, parsed.target_request_id, text, signal, parsed.interrupt && feature(capabilities, "steer_interrupt")));
     }
     if (pending.command === "compact") return client.compact(sessionId, pending.id, z.object({ then: z.string().optional() }).parse(JSON.parse(pending.input)).then);
     if (pending.command === "clear") return client.clearContext(sessionId, pending.id);
@@ -626,7 +618,8 @@ export class CloudDelivery {
       requireClaudeSkillSupport(parsed.replacement.content, capabilities, harness);
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.replacement.text, content: cloudTextContent(parsed.replacement.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       const attachments = await this.queue.uploadAttachments(client, sessionId, parsed.replacement.request_id, parsed.replacement.attachments ?? [], this.rt.host.getThread(threadId)!.projectId, capabilities.upload_parts);
-      return client.rewind(sessionId, pending.id, parsed.before, parsed.last_turn_id, { ...parsed.replacement, ...enriched, content: enriched.content as never, attachments: attachments as never });
+      const windowOption = await this.autoCompactOption(threadId, capabilities, harness, saved.model);
+      return client.rewind(sessionId, pending.id, parsed.before, parsed.last_turn_id, { ...parsed.replacement, ...enriched, content: enriched.content as never, attachments: attachments as never, ...windowOption });
     }
     if (pending.command === "resume") {
       const keepPaused = JSON.parse(pending.input).keep_paused === true;
@@ -726,5 +719,11 @@ export class CloudDelivery {
     }
     // The cause tells a Stop whether anything answered (#1699).
     throw Object.assign(new ApiError(permanent ? 400 : 503, error instanceof CloudroomError ? error.code ?? "cloudroom_unavailable" : "cloudroom_unavailable", message), { cause: error });
+  }
+
+  private async autoCompactOption(threadId: string, capabilities: { auto_compact_window?: boolean }, harness: string | undefined, model: string): Promise<{ auto_compact_window?: number }> {
+    if (!capabilities.auto_compact_window || harness !== "claude-code") return {};
+    const window = await resolveClaudeAutoCompactWindowForCloud(threadId, this.rt.host.getThread(threadId)?.projectId, model, (m, e, meta) => this.rt.host.warn(m, e, meta));
+    return window === undefined ? {} : { auto_compact_window: window };
   }
 }

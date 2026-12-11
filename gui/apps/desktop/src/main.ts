@@ -3,7 +3,7 @@ import {
   callerTokenFor,
   renewCallerToken,
 } from "@cloudroom/config/caller-proof";
-import { createLocalCallerAuth } from "./local-caller-auth.js";
+import { createLocalCallerAuth, localServerFetch } from "./local-caller-auth.js";
 import { randomUUID } from "node:crypto";
 import { accessSync, appendFileSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
@@ -1167,7 +1167,7 @@ function createSystemConfigSync(serverUrl: string): SystemConfigSync {
         parsed.data.entity === "system" &&
         parsed.data.changes.includes("config-changed")
       ) {
-        void refreshSystemConfig({ fetchImpl: fetch, serverUrl });
+        void refreshSystemConfig({ fetchImpl: localServerFetch, serverUrl });
       }
     } catch {
       return;
@@ -1193,7 +1193,7 @@ function createSystemConfigSync(serverUrl: string): SystemConfigSync {
     socket.addEventListener("open", () => {
       opened = true;
       socket?.send(JSON.stringify(subscribeMessage));
-      void refreshSystemConfig({ fetchImpl: fetch, serverUrl });
+      void refreshSystemConfig({ fetchImpl: localServerFetch, serverUrl });
     });
     socket.addEventListener("message", handleMessage);
     socket.addEventListener("close", () => {
@@ -1373,7 +1373,7 @@ function stopLocalAlertSync(): void {
 function startSystemConfigSync(serverUrl: string): void {
   systemConfigSync?.stop();
   systemConfigSync = createSystemConfigSync(serverUrl);
-  void refreshSystemConfig({ fetchImpl: fetch, serverUrl });
+  void refreshSystemConfig({ fetchImpl: localServerFetch, serverUrl });
 }
 
 function startRemoteSystemConfigSync(serverUrl: string): void {

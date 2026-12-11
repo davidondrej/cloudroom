@@ -139,6 +139,7 @@ export function buildMutableFlagSettings(args: {
   memoryEnabled: boolean;
   reasoningLevel: ReasoningLevel | undefined;
   workflowsEnabled: boolean;
+  autoCompactWindow?: string | undefined;
 }): ClaudeMutableFlagSettings {
   return {
     autoMemoryEnabled: args.memoryEnabled,
@@ -147,6 +148,9 @@ export function buildMutableFlagSettings(args: {
       ? { effortLevel: toSdkEffort(args.reasoningLevel) }
       : {}),
     ultracode: args.reasoningLevel === "ultracode",
+    ...(args.autoCompactWindow !== undefined
+      ? { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: args.autoCompactWindow } }
+      : {}),
   };
 }
 
@@ -380,6 +384,12 @@ export function keepClaudeTranscripts(env: NodeJS.ProcessEnv): void {
 }
 
 const INSTRUCTION_FILE_MAX_BYTES = 200_000;
+const SKILL_FILE_HEAD_MAX_BYTES = 16_384;
+const MAX_PROJECT_SKILLS = 200;
+const MAX_SKILL_NAME_CHARS = 128;
+const MAX_SKILL_DESCRIPTION_CHARS = 1_024;
+const MAX_PROJECT_SKILLS_CHARS = 32_000;
+const CLAUDE_PLUGIN_MANIFEST_PATH = join(".claude-plugin", "plugin.json");
 
 function safeRealpath(target: string): string | null {
   try {
@@ -399,7 +409,30 @@ function isPathWithin(parentDir: string, childPath: string): boolean {
   );
 }
 
-function readBoundedRegularFile(realPath: string): string | null {
+function buildPrivateDataPathChecker(
+  env: NodeJS.ProcessEnv,
+): (realPath: string) => boolean {
+  const deniedPaths = new Set<string>();
+  for (const rawPath of privateDataPaths(env.ROOM_DATA_DIR)) {
+    const resolved = resolve(rawPath);
+    deniedPaths.add(resolved);
+    const real = safeRealpath(resolved);
+    if (real !== null) deniedPaths.add(real);
+  }
+  return (realPath: string): boolean => {
+    if (deniedPaths.has(realPath)) return true;
+    for (const denied of deniedPaths) {
+      if (isPathWithin(denied, realPath)) return true;
+    }
+    return false;
+  };
+}
+
+function readBoundedRegularFile(
+  realPath: string,
+  maxBytes = INSTRUCTION_FILE_MAX_BYTES,
+  allowTruncate = false,
+): string | null {
   const flags =
     constants.O_RDONLY |
     (constants.O_NOFOLLOW ?? 0) |
@@ -412,13 +445,13 @@ function readBoundedRegularFile(realPath: string): string | null {
   }
   try {
     const info = fstatSync(fd, { bigint: true });
-    if (!info.isFile() || info.size > BigInt(INSTRUCTION_FILE_MAX_BYTES)) {
+    if (!info.isFile() || (!allowTruncate && info.size > BigInt(maxBytes))) {
       return null;
     }
     // A hard link can point anywhere, including Cloudroom private data files
     // that a path check cannot see, so instruction files must have one link.
     if (info.nlink !== 1n) return null;
-    const buffer = Buffer.alloc(INSTRUCTION_FILE_MAX_BYTES + 1);
+    const buffer = Buffer.alloc(allowTruncate ? maxBytes : maxBytes + 1);
     let total = 0;
     while (total < buffer.length) {
       const bytesRead = readSync(
@@ -431,7 +464,7 @@ function readBoundedRegularFile(realPath: string): string | null {
       if (bytesRead === 0) break;
       total += bytesRead;
     }
-    if (total > INSTRUCTION_FILE_MAX_BYTES) return null;
+    if (!allowTruncate && total > maxBytes) return null;
     return buffer.subarray(0, total).toString("utf8");
   } catch {
     return null;
@@ -486,20 +519,7 @@ export function readProjectInstructions(
     const real = safeRealpath(resolved);
     if (real !== null) userFiles.add(real);
   }
-  const deniedPaths = new Set<string>();
-  for (const rawPath of privateDataPaths(env.ROOM_DATA_DIR)) {
-    const resolved = resolve(rawPath);
-    deniedPaths.add(resolved);
-    const real = safeRealpath(resolved);
-    if (real !== null) deniedPaths.add(real);
-  }
-  const isDeniedPath = (realPath: string): boolean => {
-    if (deniedPaths.has(realPath)) return true;
-    for (const denied of deniedPaths) {
-      if (isPathWithin(denied, realPath)) return true;
-    }
-    return false;
-  };
+  const isDeniedPath = buildPrivateDataPathChecker(env);
   const dirs: string[] = [];
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     dirs.unshift(dir);
@@ -547,6 +567,375 @@ export function readProjectInstructions(
         "Codebase instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.",
         ...found,
       ].join("\n\n");
+}
+
+function unescapeDoubleQuotedYaml(text: string): string {
+  return text.replace(/\\(.)/gu, (_, escaped: string) => {
+    switch (escaped) {
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      case '"':
+      case "\\":
+      case "/":
+      case "'":
+        return escaped;
+      default:
+        return `\\${escaped}`;
+    }
+  });
+}
+
+function findUnescapedDoubleQuote(text: string, fromIndex: number): number {
+  let escaped = false;
+  for (let i = fromIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+    } else if (ch === "\\") {
+      escaped = true;
+    } else if (ch === '"') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findClosingSingleQuote(text: string, fromIndex: number): number {
+  for (let i = fromIndex; i < text.length; i += 1) {
+    if (text[i] === "'") {
+      if (text[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parseSkillFrontmatterFields(
+  lines: readonly string[],
+): Map<string, string> {
+  const fields = new Map<string, string>();
+  let index = 0;
+  while (index < lines.length) {
+    const match = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))[ \t]*:(.*)$/u.exec(
+      lines[index]!,
+    );
+    if (!match) {
+      index += 1;
+      continue;
+    }
+    const key = (match[1] ?? match[2] ?? match[3]!).trim();
+    const rest = match[4]!.trim();
+    index += 1;
+
+    const blockMatch = /^([|>])(?:[+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$/u.exec(
+      rest,
+    );
+    if (blockMatch) {
+      const blockLines: string[] = [];
+      let blockIndent: number | null = null;
+      while (index < lines.length) {
+        const line = lines[index]!;
+        if (line.trim() === "") {
+          blockLines.push("");
+          index += 1;
+          continue;
+        }
+        const indentMatch = /^[ \t]+/u.exec(line);
+        if (!indentMatch) break;
+        const indent = indentMatch[0].length;
+        if (blockIndent === null) blockIndent = indent;
+        if (indent < blockIndent) break;
+        blockLines.push(line.slice(blockIndent));
+        index += 1;
+      }
+      fields.set(
+        key,
+        blockLines.join(blockMatch[1] === ">" ? " " : "\n").trim(),
+      );
+      continue;
+    }
+
+    if (rest.startsWith('"')) {
+      let combined = rest;
+      let end = findUnescapedDoubleQuote(combined, 1);
+      while (
+        end < 0 &&
+        index < lines.length &&
+        (lines[index]!.trim() === "" || /^[ \t]+/u.test(lines[index]!))
+      ) {
+        combined += `\n${lines[index]!.trim()}`;
+        index += 1;
+        end = findUnescapedDoubleQuote(combined, 1);
+      }
+      if (end >= 0) {
+        fields.set(key, unescapeDoubleQuotedYaml(combined.slice(1, end)));
+      }
+      continue;
+    }
+
+    if (rest.startsWith("'")) {
+      let combined = rest;
+      let end = findClosingSingleQuote(combined, 1);
+      while (
+        end < 0 &&
+        index < lines.length &&
+        (lines[index]!.trim() === "" || /^[ \t]+/u.test(lines[index]!))
+      ) {
+        combined += `\n${lines[index]!.trim()}`;
+        index += 1;
+        end = findClosingSingleQuote(combined, 1);
+      }
+      if (end >= 0) {
+        fields.set(key, combined.slice(1, end).replaceAll("''", "'"));
+      }
+      continue;
+    }
+
+    const parts = rest ? [rest] : [];
+    while (index < lines.length) {
+      const line = lines[index]!;
+      if (line.trim() === "") {
+        // Keep consuming only if an indented continuation follows the blank line.
+        let lookahead = index + 1;
+        while (lookahead < lines.length && lines[lookahead]!.trim() === "") {
+          lookahead += 1;
+        }
+        if (lookahead < lines.length && /^[ \t]+/u.test(lines[lookahead]!)) {
+          index += 1;
+          continue;
+        }
+        break;
+      }
+      if (!/^[ \t]+/u.test(line)) break;
+      parts.push(line.trim());
+      index += 1;
+    }
+    fields.set(key, parts.join(" ").trim());
+  }
+  return fields;
+}
+
+interface ParsedProjectSkill {
+  disableModelInvocation: boolean;
+  name?: string;
+  description: string;
+}
+
+function parseProjectSkillMetadata(raw: string): ParsedProjectSkill | null {
+  const normalized = raw.replace(/^\uFEFF/u, "").replaceAll("\r\n", "\n");
+  const lines = normalized.split("\n");
+  let fields = new Map<string, string>();
+  let bodyLines = lines;
+
+  if (/^---[ \t]*$/u.test(lines[0] ?? "")) {
+    let closeIndex = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (/^(?:---|\.\.\.)[ \t]*$/u.test(lines[i]!)) {
+        closeIndex = i;
+        break;
+      }
+    }
+    if (closeIndex < 0) return null;
+    fields = parseSkillFrontmatterFields(lines.slice(1, closeIndex));
+    bodyLines = lines.slice(closeIndex + 1);
+  }
+
+  const disableModelInvocation =
+    fields
+      .get("disable-model-invocation")
+      ?.replace(/[ \t]+#.*$/u, "")
+      .trim()
+      .toLowerCase() === "true";
+  if (disableModelInvocation) {
+    return { disableModelInvocation: true, description: "" };
+  }
+
+  const rawName = fields.get("name")?.replace(/\s+/gu, " ").trim();
+  const name =
+    rawName && rawName.length > 0
+      ? rawName.slice(0, MAX_SKILL_NAME_CHARS)
+      : undefined;
+
+  let description = fields.get("description")?.replace(/\s+/gu, " ").trim();
+  if (!description) {
+    description = bodyLines
+      .map((line) => line.replace(/\s+/gu, " ").trim())
+      .find((line) => line.length > 0);
+  }
+  if (!description) return null;
+  if (description.length > MAX_SKILL_DESCRIPTION_CHARS) {
+    description = `${description.slice(0, MAX_SKILL_DESCRIPTION_CHARS - 1).trimEnd()}…`;
+  }
+
+  return {
+    disableModelInvocation: false,
+    ...(name !== undefined ? { name } : {}),
+    description,
+  };
+}
+
+function projectSkillDirs(cwd: string): string[] {
+  const dirs: string[] = [];
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    dirs.push(dir);
+    try {
+      if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) {
+        return dirs;
+      }
+    } catch {
+      // Ignore non-ENOENT stat errors (e.g. EACCES/ENOTDIR/ELOOP) while walking up.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return dirs.slice(0, 1);
+  }
+}
+
+/**
+ * Outside Full access Claude skips the folder's own settings (`settingSources: ["user"]`),
+ * which also hides project skills in `.claude/skills/`. This surfaces read-only skill
+ * metadata (name, description, and `SKILL.md` path) as plain text without loading
+ * `.claude/settings.json`, hooks, `allowed-tools`, `!` shell commands, or MCP servers (#4149).
+ * Walks `cwd` up to the `.git` root (or `cwd` alone outside Git), skips user skill roots
+ * already loaded by Claude, and enforces the same intra-folder containment, single-link,
+ * and private-data checks as `readProjectInstructions`.
+ */
+export function readProjectSkills(cwd: string, env: NodeJS.ProcessEnv): string {
+  const userSkillDirs = new Set<string>();
+  for (const candidate of [
+    join(claudeConfigDir(env), "skills"),
+    join(env.HOME || homedir(), ".claude", "skills"),
+  ]) {
+    const resolved = resolve(candidate);
+    userSkillDirs.add(resolved);
+    const real = safeRealpath(resolved);
+    if (real !== null) userSkillDirs.add(real);
+  }
+  const isUserSkillPath = (
+    candidatePath: string,
+    realPath: string,
+  ): boolean => {
+    if (userSkillDirs.has(candidatePath) || userSkillDirs.has(realPath)) {
+      return true;
+    }
+    for (const userDir of userSkillDirs) {
+      if (isPathWithin(userDir, realPath)) return true;
+    }
+    return false;
+  };
+  const isDeniedPath = buildPrivateDataPathChecker(env);
+
+  const seenNames = new Set<string>();
+  const seenRealFiles = new Set<string>();
+  const lines: string[] = [];
+  let totalChars = 0;
+  let capped = false;
+
+  for (const dir of projectSkillDirs(cwd)) {
+    if (capped || lines.length >= MAX_PROJECT_SKILLS) break;
+    const realDir = safeRealpath(dir);
+    if (realDir === null) continue;
+    const skillsDir = join(dir, ".claude", "skills");
+    const realSkillsDir = safeRealpath(skillsDir);
+    if (
+      realSkillsDir === null ||
+      !isPathWithin(realDir, realSkillsDir) ||
+      isDeniedPath(realSkillsDir) ||
+      isUserSkillPath(skillsDir, realSkillsDir)
+    ) {
+      continue;
+    }
+    let entries: string[];
+    try {
+      entries = readdirSync(realSkillsDir).sort((left, right) =>
+        left.localeCompare(right),
+      );
+    } catch {
+      continue;
+    }
+    for (const entryName of entries) {
+      if (lines.length >= MAX_PROJECT_SKILLS) break;
+      if (
+        entryName.startsWith(".") ||
+        /[\r\n]/u.test(entryName) ||
+        seenNames.has(entryName)
+      ) {
+        continue;
+      }
+      const entryDir = join(skillsDir, entryName);
+      const realEntryDir = safeRealpath(entryDir);
+      if (
+        realEntryDir === null ||
+        !isPathWithin(realDir, realEntryDir) ||
+        isDeniedPath(realEntryDir) ||
+        isUserSkillPath(entryDir, realEntryDir)
+      ) {
+        continue;
+      }
+      try {
+        if (!statSync(realEntryDir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      try {
+        if (
+          lstatSync(join(realEntryDir, CLAUDE_PLUGIN_MANIFEST_PATH), {
+            throwIfNoEntry: false,
+          })?.isFile()
+        ) {
+          continue;
+        }
+      } catch {
+        // Ignore non-ENOENT stat errors (e.g. a regular file named .claude-plugin).
+      }
+      const skillFile = join(entryDir, "SKILL.md");
+      if (/[\r\n]/u.test(skillFile)) continue;
+      const realSkillFile = safeRealpath(skillFile);
+      if (
+        realSkillFile === null ||
+        seenRealFiles.has(realSkillFile) ||
+        !isPathWithin(realDir, realSkillFile) ||
+        isDeniedPath(realSkillFile) ||
+        isUserSkillPath(skillFile, realSkillFile)
+      ) {
+        continue;
+      }
+      const raw = readBoundedRegularFile(
+        realSkillFile,
+        SKILL_FILE_HEAD_MAX_BYTES,
+        true,
+      );
+      if (raw === null) continue;
+      const parsed = parseProjectSkillMetadata(raw);
+      if (parsed === null) continue;
+      seenNames.add(entryName);
+      seenRealFiles.add(realSkillFile);
+      if (parsed.disableModelInvocation) continue;
+      const label =
+        parsed.name && parsed.name !== entryName
+          ? `${entryName} (${parsed.name})`
+          : entryName;
+      const line = `- ${label}: ${parsed.description} (SKILL.md: ${skillFile})`;
+      if (totalChars + line.length + 1 > MAX_PROJECT_SKILLS_CHARS) {
+        capped = true;
+        break;
+      }
+      lines.push(line);
+      totalChars += line.length + 1;
+    }
+  }
+
+  if (lines.length === 0) return "";
+  return [
+    "Project skills in .claude/skills/ are listed below (read-only metadata; project settings, hooks, and MCP servers are not loaded outside Full access). When the current task matches a listed skill, read its SKILL.md at the given path with the Read tool before proceeding instead of calling the Skill tool, and resolve relative paths from that skill's directory.",
+    ...lines,
+  ].join("\n");
 }
 
 export function withProjectInstructions(

@@ -1,3 +1,4 @@
+import { reasoningLevelSchema, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
 import type { CloudRecord } from "./cloud-timeline";
 
 export type CloudTurnState = "working" | "waiting" | "error" | "idle";
@@ -58,12 +59,42 @@ export interface CloudAttachChunkParams {
   total?: number;
 }
 
+export interface CloudPromptSuggestionInput {
+  userMessage: string;
+  agentReply: string;
+  purpose?: string;
+  instructions?: string;
+  styleSamples?: string[];
+}
+
 export interface CloudBootstrap {
   threads: CloudThreadSummary[];
   projects?: CloudProjectSummary[];
 }
 
+type CloudModel = { model: string; reasoning_levels: string[] };
+export type CloudModels = Record<string, CloudModel[]>;
+
+/** Supplement a saved picker without losing its labels, default or newer local models. */
+export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel = "high", saved: AvailableModel[] = []): AvailableModel[] {
+  const models = [...saved];
+  const known = new Set(saved.map(m => m.model));
+  for (const { model, reasoning_levels } of rows) {
+    if (known.has(model)) continue;
+    const levels = reasoningLevelSchema.options.filter(level => reasoning_levels.includes(level));
+    if (!levels.length) continue;
+    models.push({
+      id: model, model, displayName: model, description: "",
+      supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort, description: "" })),
+      defaultReasoningEffort: levels.includes(preferred) ? preferred : levels[0]!,
+      isDefault: models.length === 0,
+    });
+  }
+  return models;
+}
+
 export interface CloudApi {
+  models(): Promise<CloudModels>;
   bootstrap(): Promise<CloudBootstrap>;
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
@@ -93,6 +124,10 @@ export interface CloudApi {
     body: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>;
+  promptSuggestion(
+    body: CloudPromptSuggestionInput,
+    signal?: AbortSignal,
+  ): Promise<{ suggestion: string | null }>;
   stop(threadId: string): Promise<void>;
   archive(
     threadId: string,
@@ -173,6 +208,7 @@ const post = (threadId: string, body: unknown) =>
   });
 
 export const cloudApi: CloudApi = {
+  models: () => request<CloudModels>("models", { signal: AbortSignal.timeout(5000) }),
   bootstrap: () => request<CloudBootstrap>("threads?include=projects"),
   threads: async () =>
     (await request<{ threads: CloudThreadSummary[] }>("threads")).threads,
@@ -233,6 +269,13 @@ export const cloudApi: CloudApi = {
     }),
   antigravity: (body, signal) =>
     request<Record<string, unknown>>("antigravity", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  promptSuggestion: (body, signal) =>
+    request<{ suggestion: string | null }>("prompt-suggestion", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),

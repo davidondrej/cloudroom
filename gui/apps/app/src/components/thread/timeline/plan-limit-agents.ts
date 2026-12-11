@@ -49,6 +49,18 @@ export interface PlanLimitAgent extends PlanLimitModel {
 /** The id of the timeline's last row, when a plan limit stopped that turn. */
 export const LatestPlanLimitRowIdContext = createContext<string | null>(null);
 
+/** The last row, skipping warnings after it: a late one (say Codex's "MCP server did not start") must not hide an error's card. */
+export function lastRowBeforeWarnings(
+  rows: readonly ThreadTimelineViewRow[],
+): ThreadTimelineViewRow | undefined {
+  return rows.findLast(
+    (row) =>
+      row.kind !== "system" ||
+      row.systemKind !== "operation" ||
+      row.operationKind !== "warning",
+  );
+}
+
 /** The card shows while the thread is stopped, or while another agent picks up after a switch with resend. */
 export function findLatestPlanLimitRowId(
   rows: readonly ThreadTimelineViewRow[],
@@ -56,7 +68,7 @@ export function findLatestPlanLimitRowId(
 ): string | null {
   let candidates = rows;
   for (;;) {
-    const last = candidates[candidates.length - 1];
+    const last = lastRowBeforeWarnings(candidates);
     if (last?.kind === "turn" && last.children) {
       candidates = last.children;
       continue;

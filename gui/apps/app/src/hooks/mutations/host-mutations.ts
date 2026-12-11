@@ -3,6 +3,7 @@ import type { Host, PermissionMode } from "@cloudroom/domain";
 import { apiClient } from "@/lib/api-server";
 import { request } from "@/lib/api";
 import { sdk } from "@/lib/sdk";
+import { hostsQueryKey } from "../queries/query-keys";
 import { invalidateHostListQueries } from "../cache-owners/mutation-cache-effects";
 
 interface RenameHostRequest {
@@ -33,10 +34,16 @@ export function useRemoveHost() {
       showErrorToast: false,
     },
     mutationFn: async (hostId: string) => {
-      await sdk.hosts.delete({ hostId });
-    },
-    onSuccess: () => {
+      const result = await sdk.hosts.delete({ hostId });
+      if (result.removal === "removed") {
+        queryClient.setQueriesData<Host[]>({ queryKey: hostsQueryKey() }, hosts =>
+          hosts?.filter(host => host.id !== hostId),
+        );
+      }
       invalidateHostListQueries({ queryClient });
+      if (result.removal === "pending" || result.removal === "failed") {
+        throw new Error(result.message);
+      }
     },
   });
 }

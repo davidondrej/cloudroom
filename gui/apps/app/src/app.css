@@ -1,5 +1,6 @@
 @import "./assets/inter/inter.css";
 @import "@/components/ui/theme.css";
+@import "./loop-overview.css";
 
 /* Set per element by watchMacosDesktopZoom; non-inherited so zoom steps restyle only `.room-zoom` elements. */
 @property --room-desktop-zoom {
@@ -1020,16 +1021,17 @@
 }
 
 @keyframes loop-orbit-hit {
-  0% {
+  0%,
+  1% {
     stroke: var(--loop-orbit-lit-stroke);
-    stroke-opacity: var(--loop-orbit-lit);
-    stroke-width: 8.5;
+    stroke-opacity: 1;
+    stroke-width: 10;
   }
-  28%,
+  24%,
   100% {
     stroke: var(--loop-orbit-rest-stroke);
     stroke-opacity: var(--loop-orbit-rest);
-    stroke-width: 6;
+    stroke-width: var(--loop-orbit-width);
   }
 }
 

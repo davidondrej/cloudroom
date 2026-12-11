@@ -418,22 +418,24 @@ export class CloudHostBridge {
   }
 }
 
-/** The Auto-compact plugin's Claude window for a Cloud prompt, if it sets a valid one. */
+/** The Auto-compact plugin's Claude window for a Cloud prompt: >= 100k to set, 0 to clear, undefined on lookup error. */
 export async function resolveClaudeAutoCompactWindowForCloud(
   threadId: string,
   projectId: string | undefined,
   model: string,
   warn: (message: string, error: unknown, meta?: Record<string, unknown>) => void,
 ): Promise<number | undefined> {
-  const entries = await resolvePluginProviderEnv({
-    providerId: "claude-code",
-    pluginId: "auto-compact",
-    context: { hostId: "", threadId, ...(projectId ? { projectId } : {}), model },
-  }).catch((error: unknown) => {
+  try {
+    const entries = await resolvePluginProviderEnv({
+      providerId: "claude-code",
+      pluginId: "auto-compact",
+      context: { hostId: "", threadId, ...(projectId ? { projectId } : {}), ...(model ? { model } : {}) },
+    });
+    const raw = entries.find((entry) => entry.name === "CLAUDE_CODE_AUTO_COMPACT_WINDOW")?.value;
+    const parsed = typeof raw === "string" ? Number(raw) : NaN;
+    return Number.isInteger(parsed) && parsed >= 100_000 ? parsed : 0;
+  } catch (error: unknown) {
     warn("Could not resolve Claude auto-compact window for Cloud prompt", error, { threadId, model });
-    return [];
-  });
-  const raw = entries.find((entry) => entry.name === "CLAUDE_CODE_AUTO_COMPACT_WINDOW")?.value;
-  const parsed = typeof raw === "string" ? Number(raw) : NaN;
-  return Number.isInteger(parsed) && parsed >= 100_000 ? parsed : undefined;
+    return undefined;
+  }
 }

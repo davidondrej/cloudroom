@@ -114,6 +114,10 @@ export const hostContract = defineRpcContract({
     input: z.object({ name: z.string().min(1).max(200) }).strict(),
     output: appSchema.nullable(),
   },
+  appIcon: {
+    input: z.object({ key: z.string().min(1).max(200) }).strict(),
+    output: z.string().nullable(),
+  },
   requestPermission: {
     input: z.object({ kind: permissionKindSchema }).strict(),
     output: hostStatusSchema,
@@ -125,9 +129,17 @@ export const hostContract = defineRpcContract({
   restart: { input: z.object({}).strict(), output: hostStatusSchema },
 });
 
+// The app's own icon as a small PNG, shown on the approval card. A bad icon is dropped, never the card.
+const appIconSchema = z
+  .string()
+  .max(200_000)
+  .regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/)
+  .optional()
+  .catch(undefined);
 export const approvalPayloadSchema = z
   .object({
     app: appSchema,
+    icon: appIconSchema,
     tool: z.string(),
     purpose: z.string().nullable(),
     platform: z.string(),

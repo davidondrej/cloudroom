@@ -796,7 +796,7 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
         per_slice[key] = {str(i): c for i, c in enumerate(r["days"]) if c}
     json.dump({"chats": len(repos), "days": heat, "secrets": sum(len(r["secrets"]) for r in repos), "slices": per_slice},
               open(os.path.join(out, "slices", "progress.json"), "w"))
-    progress({"chats": len(repos), "days": heat, "critical": critical})
+    progress({"chats": len(repos), "days": heat, "critical": critical, "computerChecks": checked["computer"]})
 
     lines = [f"# Cyber scan facts ({time.strftime('%Y-%m-%d %H:%M')}, {round(time.time() - started)}s)", ""]
     if unchecked:

@@ -160,6 +160,12 @@ pinned, sort, limit })`.
   few minutes. A `--shared-sandbox` child's use counts under the thread whose sandbox
   it shares. `credits.status` is `unavailable` with a `message` when they can't be
   read, never 0. One website read per call, so don't add it when polling.
+  - `No command running` is credits from CPU minutes that did not overlap a recorded
+    shell command span (agent thinking, non-shell tools, or background jobs still
+    running after their turn ended).
+  - `Idle burn` (in `room-cli usage`, and per thread in `room-cli usage --threads --json`)
+    is estimated sandbox CPU credits used while no agent turn was working (leftover
+    background jobs, strays, or services), already included in sandbox totals.
 - Use `room-cli thread log <thread-id>` to inspect the conversation. The default
   shows only the newest 20 user-message turns and ends with a notice when older
   history was omitted. For timeline text, `--limit <n>` accepts at most 100.

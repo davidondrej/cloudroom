@@ -235,23 +235,35 @@ export function UncensoredGateDialog({
                   <Icon name="CreditCard" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="text-foreground">$10+ in Cloud Credits</span>
                 </div>
-                <span className="text-xs text-muted-foreground">Free plan</span>
+                {/* One click per amount, $20 marked as the suggested one (David, 2026-12-11, option A). */}
+                <div className="flex items-center gap-1.5">
+                  {[10, 20, 50].map((usd) => (
+                    <Button
+                      key={usd}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      asChild
+                      className={usd === 20 ? "border-primary text-primary-text" : undefined}
+                    >
+                      <a
+                        href={billingUrl("uncensored_gate", usd * 1000)}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Add $${usd} of credits`}
+                        onClick={() => {
+                          pendingBillingRef.current = true;
+                          reportUpgradePromptClick("uncensored_gate", "credits");
+                        }}
+                      >
+                        ${usd}
+                      </a>
+                    </Button>
+                  ))}
+                </div>
               </div>
             </div>
             <DialogFooter>
-              <Button type="button" variant="outline" asChild>
-                <a
-                  href={billingUrl("uncensored_gate", 10000)}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={() => {
-                    pendingBillingRef.current = true;
-                    reportUpgradePromptClick("uncensored_gate", "credits");
-                  }}
-                >
-                  Add credits
-                </a>
-              </Button>
               <Button type="button" asChild>
                 <a
                   href={billingUrl("uncensored_gate")}

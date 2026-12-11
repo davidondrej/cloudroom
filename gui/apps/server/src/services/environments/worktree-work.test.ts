@@ -149,25 +149,91 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       writeFileSync(data, "");
       truncateSync(data, 201e6);
       const notes = path.join(base, "notes");
-      const save = (keep?: () => void) =>
-        saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, keep);
+      const save = (
+        keep?: (entry: string) => void,
+        onError?: (error: {
+          code: string | number | null;
+          message: string;
+          reason: string | null;
+        }) => void,
+      ) =>
+        saveWorktreeWork(
+          tree,
+          notes,
+          "cloudroom/saved-env",
+          undefined,
+          keep,
+          onError,
+        );
       const tooBig = vi.fn();
+      const onError = vi.fn();
 
-      expect(await save(tooBig)).toBeNull();
-      expect(tooBig).toHaveBeenCalledOnce();
+      expect(await save(tooBig, onError)).toBeNull();
+      expect(tooBig).toHaveBeenCalledExactlyOnceWith("data");
+      expect(onError).not.toHaveBeenCalled();
       expect(git(tree, "status", "--porcelain")).toBe(" M .gitignore\n");
-      // Unlisted files keep the folder too, but aren't called too big (#3706).
+      // Unlisted files keep the folder too, report the error, and aren't called too big (#3706, #4087).
       truncateSync(data, 0);
       chmodSync(locked, 0);
-      const unlisted = await save(tooBig);
+      const unlisted = await save(tooBig, onError);
       chmodSync(locked, 0o755);
       expect(unlisted).toBeNull();
       expect(tooBig).toHaveBeenCalledOnce();
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: "EACCES",
+          reason: "permission denied (EACCES)",
+        }),
+      );
       // Removing a deleted thread's folder drops them.
       truncateSync(data, 201e6);
       expect(await save()).toBe("room/task");
       expect(existsSync(path.join(base, "notes.ignored"))).toBe(false);
     }));
+
+  it.skipIf(process.platform === "win32")(
+    "saves, detects shared branches, and undoes when git emits CRLF (#4087)",
+    () =>
+      withRepo(async (base, repo) => {
+        const tree = path.join(base, "tree");
+        const shared = path.join(base, "shared");
+        const notes = path.join(base, "notes");
+        const mainBranch = git(repo, "branch", "--show-current").trim();
+        git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+        git(repo, "worktree", "add", "-q", "--force", shared, mainBranch);
+        writeFileSync(path.join(tree, "draft.txt"), "draft");
+        writeFileSync(path.join(shared, "shared.txt"), "shared");
+
+        const bin = path.join(base, "bin");
+        mkdirSync(bin);
+        const origPath = process.env.PATH ?? "";
+        writeFileSync(
+          path.join(bin, "git"),
+          `#!/bin/sh\nhas_z=0\nfor a; do [ "$a" = "-z" ] && has_z=1; done\n[ "$has_z" = "1" ] && exec env PATH='${origPath}' git "$@"\nout=$(PATH='${origPath}' git "$@")\nrc=$?\n[ -n "$out" ] && printf '%s\\n' "$out" | awk '{ printf "%s\\r\\n", $0 }'\nexit $rc\n`,
+        );
+        chmodSync(path.join(bin, "git"), 0o755);
+        process.env.PATH = `${bin}${path.delimiter}${origPath}`;
+        try {
+          expect(
+            await saveWorktreeWork(tree, notes, "cloudroom/saved-env"),
+          ).toBe("room/task");
+          await undoWorktreeSave(tree, notes, "room/task");
+          expect(
+            await saveWorktreeWork(
+              shared,
+              path.join(base, "notes-shared"),
+              "cloudroom/saved-shared",
+            ),
+          ).toBe("cloudroom/saved-shared");
+        } finally {
+          process.env.PATH = origPath;
+        }
+        expect(git(tree, "status", "--porcelain").trim()).toBe("?? draft.txt");
+        expect(git(repo, "show", "cloudroom/saved-shared:shared.txt")).toBe(
+          "shared",
+        );
+      }),
+  );
 
   it("drops `_build` and `deps` only beside a mix.exs (#3991)", () =>
     withRepo(async (base, repo) => {

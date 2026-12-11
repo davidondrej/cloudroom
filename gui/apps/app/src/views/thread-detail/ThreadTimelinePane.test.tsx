@@ -1,8 +1,70 @@
 // @vitest-environment jsdom
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { HostPlatform } from "@cloudroom/domain";
 import type { ThreadTimelineSurfaceProps } from "@/components/thread/timeline/ThreadTimelineSurface";
+
+const scanState = vi.hoisted(() => ({
+  thread: null as {
+    originPluginId: string;
+    executionTarget: "local" | "cloud";
+    status: "starting" | "active" | "idle";
+  } | null,
+  workflowScan: null as Record<string, unknown> | null,
+  primaryHostPlatform: null as HostPlatform | null,
+}));
+
+vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/queries/thread-queries")>();
+  return {
+    ...actual,
+    useThread: (...args: Parameters<typeof actual.useThread>) =>
+      scanState.thread !== null
+        ? { data: scanState.thread }
+        : actual.useThread(...args),
+  };
+});
+
+vi.mock("@/hooks/queries/system-queries", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/queries/system-queries")>();
+  return {
+    ...actual,
+    useSystemConfig: (
+      options?: Parameters<typeof actual.useSystemConfig>[0],
+    ) =>
+      scanState.thread !== null
+        ? {
+            data:
+              options?.enabled === false
+                ? undefined
+                : { primaryHostPlatform: scanState.primaryHostPlatform },
+          }
+        : actual.useSystemConfig(options),
+  };
+});
+
+vi.mock("@/lib/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+  return {
+    ...actual,
+    sdk: {
+      ...actual.sdk,
+      threads: {
+        ...actual.sdk.threads,
+        getPluginMetadata: async (
+          ...args: Parameters<typeof actual.sdk.threads.getPluginMetadata>
+        ) =>
+          scanState.workflowScan !== null
+            ? { workflowScan: scanState.workflowScan }
+            : actual.sdk.threads.getPluginMetadata(...args),
+      },
+    },
+  };
+});
 
 vi.mock("@/components/thread/timeline/ThreadTimelineSurface", () => ({
   ThreadTimelineSurface: (props: ThreadTimelineSurfaceProps) => (
@@ -30,8 +92,15 @@ vi.mock("@/components/thread/toc/ThreadTableOfContents", () => ({
 }));
 
 const { ThreadTimelinePane } = await import("./ThreadTimelinePane");
+const { ScanProgress } =
+  await import("@/components/thread/scan-progress/ScanProgress");
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  scanState.thread = null;
+  scanState.workflowScan = null;
+  scanState.primaryHostPlatform = null;
+});
 
 it("forwards pane callbacks to the timeline and conversation outline", () => {
   render(
@@ -68,4 +137,71 @@ it("forwards pane callbacks to the timeline and conversation outline", () => {
   expect(screen.getByTestId("navigation-target").textContent).toBe(
     "row-target",
   );
+});
+
+it("shows repos-only Cyber scan progress copy off macOS and keeps macOS copy on darwin (#3758)", async () => {
+  async function show(
+    status: "active" | "idle",
+    workflowScan: Record<string, unknown>,
+    primaryHostPlatform: HostPlatform | null,
+  ) {
+    cleanup();
+    scanState.thread = {
+      originPluginId: "automations",
+      executionTarget: "local",
+      status,
+    };
+    scanState.workflowScan = workflowScan;
+    scanState.primaryHostPlatform = primaryHostPlatform;
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ScanProgress threadId="thr_scan" />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("Cyber scan");
+  }
+
+  // Non-macOS waiting and done: saved `computerChecks: false` wins even if the viewer's host fallback is darwin.
+  await show(
+    "active",
+    { stage: "finding", kind: "cyber", computerChecks: false },
+    "darwin",
+  );
+  expect(screen.getByText(/checking your repos/)).toBeDefined();
+  expect(screen.getByText("Checking your repos")).toBeDefined();
+  expect(
+    screen.getByText("Every repo active in the last 30 days"),
+  ).toBeDefined();
+  expect(screen.queryByText(/your computer/i)).toBeNull();
+
+  await show(
+    "idle",
+    { stage: "patterns", kind: "cyber", chats: 0, computerChecks: false },
+    "darwin",
+  );
+  expect(
+    screen.getByText("checked · computer checks are Mac only"),
+  ).toBeDefined();
+  expect(screen.queryByText(/plus this computer/)).toBeNull();
+
+  // Older metadata without `computerChecks`: falls back to the host's platform, defaulting to macOS when unknown.
+  await show("idle", { stage: "patterns", kind: "cyber", chats: 0 }, "win32");
+  expect(
+    screen.getByText("checked · computer checks are Mac only"),
+  ).toBeDefined();
+
+  await show("idle", { stage: "patterns", kind: "cyber", chats: 2 }, null);
+  expect(screen.getByText("checked, plus this computer")).toBeDefined();
+
+  // macOS keeps the computer + repos copy.
+  await show(
+    "active",
+    { stage: "finding", kind: "cyber", computerChecks: true },
+    "darwin",
+  );
+  expect(screen.getByText(/checking your computer and repos/)).toBeDefined();
+  expect(screen.getByText("Checking your computer")).toBeDefined();
 });

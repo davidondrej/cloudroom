@@ -5,7 +5,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, Navigate, useNavigate, useParams } from "react-router";
 import type { Host, PermissionMode, ProviderInfo } from "@cloudroom/domain";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
 import type {
@@ -400,12 +400,12 @@ export function MachineSettingsHeader({
 
 function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
   const navigate = useNavigate();
-  const hostsQuery = useHosts();
+  const hostsQuery = useHosts({ includeCreating: true });
   const { providers: machineProviders } = useSystemMachineProviders();
   const systemConfig = useSystemConfig();
   const { localDaemonHostId, platform: localDaemonPlatform } = useHostDaemon();
   const sidebarNavigationQuery = useSidebarNavigation();
-  const updateInventory = useUpdateInventory();
+  const updateInventory = useUpdateInventory({ includeCreating: true });
   const providerRoster = useSystemProviders().data;
   const renameHost = useRenameHost();
   const retryHostUpdate = useRetryHostUpdate();
@@ -428,6 +428,7 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
 
   const host = hosts.find((candidate) => candidate.id === hostId) ?? null;
   if (host === null) {
+    if (removeOpen) return <Navigate to={getSettingsRoutePath("machines")} replace />;
     return (
       <MachinePageFrame className="space-y-3">
         <MachinesBackLink />
@@ -488,6 +489,7 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
             }
           />
           <MachineRemoveDialog
+            key={removeOpen ? host.id : null}
             target={removeOpen ? host : null}
             onOpenChange={setRemoveOpen}
             onRemoved={() => navigate(getSettingsRoutePath("machines"))}

@@ -102,6 +102,87 @@ const COPY = {
   },
 };
 
+/** Safe error details reported when `saveWorktreeWork` keeps the folder. */
+export interface WorktreeSaveError {
+  code: string | number | null;
+  message: string;
+  reason: string | null;
+}
+
+const ERRNO_REASONS: Readonly<Record<string, string>> = {
+  EACCES: "permission denied (EACCES)",
+  EPERM: "permission denied (EPERM)",
+  EBUSY: "file is busy (EBUSY)",
+  ENAMETOOLONG: "path too long (ENAMETOOLONG)",
+  ENOSPC: "disk full (ENOSPC)",
+  ENOENT: "file or command not found (ENOENT)",
+  ETIMEDOUT: "timed out (ETIMEDOUT)",
+  ERR_CHILD_PROCESS_STDIO_MAXBUFFER: "git output exceeded buffer limit",
+};
+
+const GIT_STDERR_REASONS: readonly [RegExp, string][] = [
+  [
+    /missing (?:(?:blob|tree|commit|tag) )?object|bad object/iu,
+    "missing Git objects",
+  ],
+  [
+    /unable to create ['"][^'"]*\.lock['"]|cannot lock ref|could not lock|index\.lock/iu,
+    "Git lock file in use",
+  ],
+  [/filename too long/iu, "path too long"],
+  [/dubious ownership/iu, "Git safe.directory ownership error"],
+  [/not a git repository/iu, "not a Git repository"],
+];
+
+function describeWorktreeSaveError(error: unknown): WorktreeSaveError {
+  const fields =
+    error !== null && typeof error === "object"
+      ? (error as {
+          code?: unknown;
+          killed?: unknown;
+          signal?: unknown;
+          stderr?: unknown;
+        })
+      : {};
+  const rawCode =
+    typeof fields.code === "string" || typeof fields.code === "number"
+      ? fields.code
+      : null;
+  const signal = typeof fields.signal === "string" ? fields.signal : null;
+  const killed = fields.killed === true;
+  const stderr =
+    typeof fields.stderr === "string"
+      ? fields.stderr.trim()
+      : Buffer.isBuffer(fields.stderr)
+        ? fields.stderr.toString("utf8").trim()
+        : "";
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  // Git's stderr can be huge (a missing-object list), so the log keeps its start.
+  const message = (stderr !== "" ? stderr : rawMessage).slice(0, 2000);
+  const code = rawCode ?? signal ?? (killed ? "ETIMEDOUT" : null);
+
+  let reason: string | null = null;
+  if (rawMessage === "Checked out elsewhere") {
+    reason = "branch changed during save";
+  } else if (rawMessage === "Still changing") {
+    reason = "files changed during save";
+  } else if (typeof rawCode === "string") {
+    reason =
+      ERRNO_REASONS[rawCode] ??
+      (/^[A-Z0-9_]{1,40}$/u.test(rawCode) ? rawCode : null);
+  } else if (killed) {
+    reason = "git timed out";
+  } else if (typeof rawCode === "number") {
+    reason =
+      GIT_STDERR_REASONS.find(([pattern]) => pattern.test(stderr))?.[1] ??
+      `git exited with code ${rawCode}`;
+  } else if (signal !== null && /^[A-Z0-9_]{1,20}$/u.test(signal)) {
+    reason = `git killed by ${signal}`;
+  }
+
+  return { code, message, reason };
+}
+
 /** Where a parked worktree's own ignored files wait, next to its notes. */
 export const ownIgnoredDir = (notesDir: string) => `${notesDir}.ignored`;
 
@@ -112,17 +193,31 @@ async function git(folder: string, args: string[]): Promise<string> {
     await execGit("git", [...gitSafetyArgs(), "-C", folder, ...args], {
       timeout: 60_000,
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, ...GIT_NO_FETCH_ENV },
+      env: {
+        ...process.env,
+        ...(process.env.LC_ALL
+          ? {
+              LC_CTYPE: process.env.LC_CTYPE ?? process.env.LC_ALL,
+              LC_ALL: "",
+            }
+          : {}),
+        LC_MESSAGES: "C",
+        LANGUAGE: "C",
+        ...GIT_NO_FETCH_ENV,
+      },
+      windowsHide: true,
     })
   ).stdout;
 }
 
 /**
  * The ignored files that are the worktree's own, like a hand-made `.env`: all
- * but `private/`, what a tool rebuilds, and tagged caches. Null when they
- * hold more than `MAX_OWN_IGNORED_BYTES`.
+ * but `private/`, what a tool rebuilds, and tagged caches. Reports the entry
+ * that crossed `MAX_OWN_IGNORED_BYTES` when they are too big to keep.
  */
-async function ownIgnoredFiles(folder: string): Promise<string[] | null> {
+async function ownIgnoredFiles(
+  folder: string,
+): Promise<{ own: string[] } | { tooBigEntry: string }> {
   const listed = await git(folder, [
     "ls-files",
     "--others",
@@ -145,17 +240,20 @@ async function ownIgnoredFiles(folder: string): Promise<string[] | null> {
         !existsSync(path.join(folder, entry, CACHE_TAG)),
     );
   let bytes = 0;
-  const pending = own.map((entry) => path.join(folder, entry));
-  for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
-    const stat = await lstat(file);
-    if (stat.isDirectory()) {
-      const inside = file;
-      pending.push(
-        ...(await readdir(inside)).map((name) => path.join(inside, name)),
-      );
-    } else if ((bytes += stat.size) > MAX_OWN_IGNORED_BYTES) return null;
+  for (const entry of own) {
+    const pending = [path.join(folder, entry)];
+    for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+      const stat = await lstat(file);
+      if (stat.isDirectory()) {
+        const inside = file;
+        pending.push(
+          ...(await readdir(inside)).map((name) => path.join(inside, name)),
+        );
+      } else if ((bytes += stat.size) > MAX_OWN_IGNORED_BYTES)
+        return { tooBigEntry: entry };
+    }
   }
-  return own;
+  return { own };
 }
 
 /**
@@ -167,14 +265,16 @@ async function ownIgnoredFiles(folder: string): Promise<string[] | null> {
  * clean worktree holding it.
  * `onMassDeletion` hears how many tracked files are gone when that keeps it.
  * Own ignored files too big to keep are dropped, or, with `onIgnoredTooBig`,
- * keep the folder and it hears that (#3706).
+ * keep the folder and it hears which entry crossed the limit (#3706).
+ * `onError` hears any caught failure that kept the folder (#4087).
  */
 export async function saveWorktreeWork(
   folder: string,
   notesDir: string,
   detachedBranch: string,
   onMassDeletion?: (deletedFiles: number) => void,
-  onIgnoredTooBig?: () => void,
+  onIgnoredTooBig?: (entry: string) => void,
+  onError?: (error: WorktreeSaveError) => void,
 ): Promise<string | null> {
   let saved: { branch: string; commit: string; parent: string } | null = null;
   try {
@@ -192,17 +292,20 @@ export async function saveWorktreeWork(
     // objects are missing locally, before touching notes, HEAD, or the index (#2189).
     await git(folder, CHECK_OBJECTS);
     // A folder that must keep them stays too when they can't be listed.
-    const own = await ownIgnoredFiles(folder).catch((error: unknown) => {
+    const ignored = await ownIgnoredFiles(folder).catch((error: unknown) => {
       if (onIgnoredTooBig !== undefined) throw error;
       return null;
     });
-    if (own === null && onIgnoredTooBig !== undefined) {
-      onIgnoredTooBig();
-      return null;
+    if (ignored !== null && "tooBigEntry" in ignored) {
+      if (onIgnoredTooBig !== undefined) {
+        onIgnoredTooBig(ignored.tooBigEntry);
+        return null;
+      }
     }
+    const own = ignored !== null && "own" in ignored ? ignored.own : null;
     const status = await git(folder, STATUS);
     const deleted = status
-      .split("\n")
+      .split(/\r?\n/u)
       .filter((line) => line.slice(0, 2).includes("D")).length;
     if (deleted > MASS_DELETION_FILES) {
       onMassDeletion?.(deleted);
@@ -213,7 +316,7 @@ export async function saveWorktreeWork(
     // A branch another worktree also has checked out would move under that
     // worktree too, so the work goes to the unique branch instead (#2415).
     const holders = (await git(folder, ["worktree", "list", "--porcelain"]))
-      .split("\n")
+      .split(/\r?\n/u)
       .filter((line) => line === `branch ${ref}`).length;
     if (branch === "" || holders > 1) {
       branch = detachedBranch;
@@ -229,7 +332,7 @@ export async function saveWorktreeWork(
           ...UNDER_WAY.flatMap((name) => ["--git-path", name]),
         ])
       )
-        .split("\n")
+        .split(/\r?\n/u)
         .some((file) => file !== "" && existsSync(path.resolve(folder, file)));
       for (const name of UNDER_WAY_REFS) busy ||= await hasRef(folder, name);
       await still(on);
@@ -247,7 +350,9 @@ export async function saveWorktreeWork(
         ]);
         const [commit, parent] = (
           await git(folder, ["rev-parse", "HEAD", "HEAD^"])
-        ).split("\n");
+        )
+          .trim()
+          .split(/\r?\n/u);
         saved = { branch, commit, parent };
       } else {
         const tree = (await git(folder, ["write-tree"])).trim();
@@ -277,13 +382,14 @@ export async function saveWorktreeWork(
     await still(`${saved?.commit ?? tip}\nrefs/heads/${branch}`);
     if ((await git(folder, STATUS)) !== "") throw new Error("Still changing");
     return branch;
-  } catch {
+  } catch (error) {
     // The folder stays, so only this save's commit is undone. Earlier copies
     // may belong to a cut-off removal, so they stay too.
     if (saved !== null)
       await uncommit(folder, saved.branch, saved.commit, saved.parent).catch(
         () => undefined,
       );
+    onError?.(describeWorktreeSaveError(error));
     return null;
   }
 }
@@ -304,7 +410,9 @@ async function hasRef(folder: string, name: string): Promise<boolean> {
 async function checkedOut(folder: string): Promise<string> {
   return (
     await git(folder, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
-  ).trim();
+  )
+    .trim()
+    .replace(/\r\n/gu, "\n");
 }
 
 /**
@@ -359,7 +467,7 @@ export async function undoWorktreeSave(
         `refs/heads/${branch}`,
         "--",
       ])
-    ).split("\n");
+    ).split(/\r?\n/u);
     if (subject === SAVE_MESSAGE)
       await uncommit(folder, branch, commit, parents.split(" ")[0]);
   }
@@ -405,7 +513,7 @@ export async function savedBeforeRemoval(
 ): Promise<string | null> {
   try {
     const saved = (await readFile(marker, "utf8")).trim();
-    const status = (await git(folder, STATUS)).split("\n");
+    const status = (await git(folder, STATUS)).split(/\r?\n/u);
     if (status.some((line) => line !== "" && !line.startsWith(" D")))
       return null;
     if ((await git(folder, ["rev-parse", "HEAD"])).trim() !== saved)

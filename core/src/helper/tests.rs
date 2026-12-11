@@ -183,7 +183,7 @@ fn review_never_reads_hidden_files_through_links() {
     std::fs::write(temp.join("run.sh"), "echo hi").unwrap();
     let read = |name: &str| {
         let job = json!({"command": format!("cat a; true {}", temp.join(name).display())});
-        jobs::script_of(&job, &data)
+        jobs::script_of(&job, &data, &base)
     };
     for name in [
         "cloudroom.x.sh",
@@ -194,6 +194,15 @@ fn review_never_reads_hidden_files_through_links() {
         assert_eq!(read(name), None, "{name}");
     }
     assert_eq!(read("run.sh").as_deref(), Some("echo hi"));
+    // Nor from the desktop app's profile, which holds the built-in browser's logins. Its path has a space, so the
+    // command names the script from inside it.
+    let profile = base.join("Library/Application Support/Cloudroom");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("run.sh"), "echo profile").unwrap();
+    for (cwd, expected) in [(&profile, None), (&temp, Some("echo hi"))] {
+        let job = json!({"command": "sh run.sh", "cwd": cwd.to_str().unwrap()});
+        assert_eq!(jobs::script_of(&job, &data, &base).as_deref(), expected);
+    }
     // A folder named like a script is skipped, as before.
     std::fs::create_dir(temp.join("lib.js")).unwrap();
     let both = format!("lib.js {}", temp.join("run.sh").display());
@@ -635,9 +644,9 @@ async fn push_places_only_its_named_item() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn read_only_hides_every_cloudroom_folder_with_keys() {
-    // Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for.
+    // Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for. Also on Linux CI;
+    // only the LaunchAgents' folders need macOS's plutil.
     let home = folder("read-only");
     let (data, machines, legacy_machines, disk) = (
         home.join("data"),
@@ -670,6 +679,12 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
         "<?xml version=\"1.0\"?><plist><dict>",
     )
     .unwrap();
+    // Security fix: the desktop app's profile holds the built-in browser's logins as plain-text cookies. One channel's
+    // is a link, hidden where it points; the others are hidden even before they exist.
+    let support = home.join("Library/Application Support");
+    std::fs::create_dir_all(disk.join("profile")).unwrap();
+    std::fs::create_dir_all(&support).unwrap();
+    std::os::unix::fs::symlink(disk.join("profile"), support.join("Cloudroom")).unwrap();
     let temp = home.join("temp");
     let args = jobs::read_only(
         &data,
@@ -709,18 +724,20 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
             home.join(".gui-cloudroom-dev")
         ])
     );
-    assert_eq!(
-        group("MACHINE_"),
-        sorted(vec![
-            machines.clone(),
-            machines.join("pro.cloudroom.run"),
-            legacy_machines.clone(),
-            legacy_machines.join("legacy.cloudroom.run"),
-            disk.join("air"),
-            home.join("new-machine"),
-            home.join("old-machine")
-        ])
-    );
+    let mut installs = vec![
+        machines.clone(),
+        machines.join("pro.cloudroom.run"),
+        legacy_machines.clone(),
+        legacy_machines.join("legacy.cloudroom.run"),
+        disk.join("air"),
+        disk.join("profile"),
+        support.join("Cloudroom Nightly"),
+        support.join("Cloudroom Dev"),
+    ];
+    if cfg!(target_os = "macos") {
+        installs.extend([home.join("new-machine"), home.join("old-machine")]);
+    }
+    assert_eq!(group("MACHINE_"), sorted(installs));
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
     // #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
     assert!(params.contains(&("TEMP".into(), temp)));
@@ -738,8 +755,8 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
             .filter(|(key, _)| key.starts_with("FOLDER_") || key.starts_with("MACHINE_"))
             .all(|(key, _)| profile.contains(&format!("(subpath (param \"{key}\"))")))
     );
-    // The tools exception reopens only this app's tools. Machine installs and old key copies come last, so neither the
-    // tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
+    // The tools exception reopens only this app's tools. Machine installs, desktop profiles and old key copies come last,
+    // so neither the tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
     let order: Vec<usize> = [
         r#"(deny file-read* (subpath (param "FOLDER_0"))"#,
         jobs::READ_ONLY_TOOLS,

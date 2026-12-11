@@ -115,7 +115,7 @@ def codex():
                     Path("crash-ready").touch()
                     while not Path("release-crash").exists():
                         time.sleep(.01)
-                    os.kill(os.getpid(), signal.SIGSEGV)  # A native crash, like Codex's signal 11 (#2360).
+                    os.kill(os.getpid(), signal.SIGTERM)  # Unexpected signal exit, without triggering macOS CrashReporter (#2360).
                 if text in ("reject", "late-reject"):
                     if text == "late-reject":
                         Path("reject-ready").touch()
@@ -505,15 +505,12 @@ class ReplayTests(unittest.TestCase):
             self.service.stop()
             private.chmod(0o700)
 
-    def test_failed_model_discovery_names_a_fixed_reason(self):
-        # #819: the refusal says why discovery failed, never with the agent's own text.
-        (self.repo / 'models-fail').write_text('exit')
-        self.start()
-        start = lambda i: self.service.request('POST', '/v1/sessions', {'request_id': i, 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 409)
-        self.assertEqual(start('exit'), {'code': 'model_catalog_unavailable', 'error': 'model catalog unavailable (agent exited while starting; try again)'})
+    def test_failed_model_discovery_does_not_block_an_explicit_model(self):
         (self.repo / 'models-fail').write_text('reject')
-        self.assertEqual(start('reject')['error'], 'model catalog unavailable (agent sent an invalid model list)')
-        self.assertNotIn('fixture model listing rejected', (self.root / 'service.log').read_text())
+        self.start()
+        self.service.request('POST', '/v1/sessions', {'request_id': 'new', 'harness': 'codex', 'model': 'unlisted', 'reasoning': 'high'}, 202)
+        until(lambda: self.service.session('cr_new')['state'] == 'idle', 'unlisted model', 10)
+        self.assertEqual(self.service.session('cr_new')['receipts']['new']['model'], 'unlisted')
 
     def test_capabilities_caches_models_and_failures_and_refreshes_on_login_change(self):
         (self.repo / 'count-model-list').touch()
@@ -548,14 +545,12 @@ class ReplayTests(unittest.TestCase):
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
 
-        # ...but an interactive session start retries live and repopulates the cache.
+        # ...and an explicit session start needs no model probe.
         (self.repo / 'models-fail').unlink()
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
         self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 202)
-        self.assertEqual(calls(), 5)
-        self.assertTrue(codex_models())
-        self.assertEqual(calls(), 5)
+        self.assertEqual(calls(), 4)
 
     def test_restart_limits_concurrent_startup_not_loaded_sessions(self):
         total = (os.cpu_count() or 1) + 2
@@ -816,7 +811,7 @@ class RecoveryTests(unittest.TestCase):
             self.wait(lambda: self.service.session("cr_copyfail")["state"] == "closed", "candidate closed after a failed copy")
             self.assertIsNone(self.service.session("cr_next").get("continuing"))
             # An agent that fails to start says why, as one line; the thread stays as it was (#1802).
-            refused = self.service.request("POST", "/v1/sessions", {"request_id": "startfail", "continue_from": "cr_next", "harness": "codex", "model": "start-fails"}, 409)
+            refused = self.service.request("POST", "/v1/sessions", {"request_id": "startfail", "continue_from": "cr_next", "harness": "codex", "model": "start-fails", "reasoning": "high"}, 409)
             self.assertRegex(refused["error"], r"^the new agent couldn't start in Cloud, so this thread wasn't changed: Harness initialization failed\b.*start-fails is unavailable sign in again")
             self.assertIsNone(self.service.session("cr_next").get("continuing"))
             # Two switches in a row: the note's inline tail stays within its 8 KB, the file keeps the long message.
@@ -1623,7 +1618,7 @@ for line in sys.stdin:
         self.ready()
         self.assertEqual(self.status()["receipts"]["crash"]["state"], "unknown_after_restart")
         # #2360: the lost turn names its agent and the diagnostic that holds its stderr, even after the recovery.
-        self.assertRegex(self.status()["receipts"]["crash"]["error"], r"^Codex: harness \D+ \(signal 11; diagnostic \S+\)$")
+        self.assertRegex(self.status()["receipts"]["crash"]["error"], r"^Codex: harness \D+ \(signal 15; diagnostic \S+\)$")
         (self.repo / "release-crash").unlink(); (self.repo / "crash-ready").unlink()
         self.prompt("crash2", "crash")
         self.wait(lambda: (self.repo / "crash-ready").exists(), "second crash gate")
@@ -1631,7 +1626,7 @@ for line in sys.stdin:
         (self.repo / "reject-resume").touch(); (self.repo / "release-crash").touch()
         self.wait(lambda: self.status()["state"] == "process_lost", "failed resume")
         self.wait(lambda: self.status()["receipts"]["unrun"]["state"] == "failed", "failed pending receipt")
-        self.assertRegex(self.status()["receipts"]["unrun"]["error"], r"^Native resume failed.* \(after Codex: harness \D+ \(signal 11; diagnostic \S+\)\)$")
+        self.assertRegex(self.status()["receipts"]["unrun"]["error"], r"^Native resume failed.* \(after Codex: harness \D+ \(signal 15; diagnostic \S+\)\)$")
         launches = len([r for r in self.service.records("cr_seed") if r["kind"] == "harness" and r["data"]["pid"] is not None])
         time.sleep(.5)
         self.assertEqual(len([r for r in self.service.records("cr_seed") if r["kind"] == "harness" and r["data"]["pid"] is not None]), launches)

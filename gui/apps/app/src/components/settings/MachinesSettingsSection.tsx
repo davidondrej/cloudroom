@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { COMPUTER, type Host } from "@cloudroom/domain";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
@@ -133,6 +133,7 @@ export function MachineRowContent({
   const projectLabel = `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
   const connectionLabel = machineStatusLabel({ host, now });
   const updateStatus = formatHostUpdateStatus(host);
+  const openingRemoveDialog = useRef(false);
   const removeItem = (
     <DropdownMenuItem
       variant="destructive"
@@ -146,6 +147,7 @@ export function MachineRowContent({
           event.preventDefault();
           return;
         }
+        openingRemoveDialog.current = true;
         onRemove();
       }}
     >
@@ -221,7 +223,10 @@ export function MachineRowContent({
                 <Icon name="MoreHorizontal" className="size-4" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-max min-w-0">
+            <DropdownMenuContent align="end" className="w-max min-w-0" onCloseAutoFocus={(event) => {
+              if (openingRemoveDialog.current) event.preventDefault();
+              openingRemoveDialog.current = false;
+            }}>
               <DropdownMenuItem
                 className={MACHINE_MENU_ITEM_CLASS}
                 onSelect={onRename}
@@ -286,7 +291,7 @@ export function MachinesSettingsSection() {
   const retryHostCleanup = useRetryHostCleanup();
   const [showAllMachines, setShowAllMachines] = useState(false);
   const [renameTarget, setRenameTarget] = useState<Host | null>(null);
-  const [removeTarget, setRemoveTarget] = useState<Host | null>(null);
+  const [removeTargetId, setRemoveTargetId] = useState<string | null>(null);
 
   const hosts = hostsQuery.data;
   const macs = withoutOldCopies(useYourMacs().data ?? []);
@@ -354,7 +359,7 @@ export function MachinesSettingsSection() {
             setRenameTarget(host);
           }}
           onRemove={() => {
-            setRemoveTarget(host);
+            setRemoveTargetId(host.id);
           }}
           onRetryUpdate={() =>
             retryHostUpdate.mutate(host.id, {
@@ -483,9 +488,10 @@ export function MachinesSettingsSection() {
       />
 
       <MachineRemoveDialog
-        target={removeTarget}
+        key={removeTargetId}
+        target={hosts?.find(host => host.id === removeTargetId) ?? null}
         onOpenChange={(open) => {
-          if (!open) setRemoveTarget(null);
+          if (!open) setRemoveTargetId(null);
         }}
       />
     </>

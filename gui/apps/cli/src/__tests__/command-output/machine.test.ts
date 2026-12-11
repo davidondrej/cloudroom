@@ -181,7 +181,7 @@ describe("room-cli machine command output", () => {
     async (command) => {
       const pending = { ...creating, id: "host-pending", name: "pending" };
       const get = vi.fn(async () => pending);
-      const remove = vi.fn(async () => undefined);
+      const remove = vi.fn(async () => ({ ok: true, removal: "removed" }));
       stubServerApi({
         "v1.hosts.$get": vi.fn(
           async ({ query }: { query: { includeCreating?: string } }) =>
@@ -480,7 +480,7 @@ describe("room-cli machine command output", () => {
   });
 
   it("room-cli machine remove resolves and removes a provider machine", async () => {
-    const remove = vi.fn(async () => undefined);
+    const remove = vi.fn(async () => ({ ok: true, removal: "removed" }));
     stubServerApi({
       "v1.hosts.$get": vi.fn(async () => hosts),
       "v1.hosts.:id.$delete": remove,
@@ -491,6 +491,23 @@ describe("room-cli machine command output", () => {
     expect(remove).toHaveBeenCalledWith({ param: { id: "host-remote" } });
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
       "Machine host-remote removed",
+    ]);
+  });
+
+  it("room-cli machine remove says when cleanup is still in progress", async () => {
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => hosts),
+      "v1.hosts.:id.$delete": vi.fn(async () => ({
+        ok: true,
+        removal: "pending",
+        message: "Machine cleanup is still in progress.",
+      })),
+    });
+
+    await runCommand(["machine", "remove", "laptop", "--yes"], register);
+
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+      "Machine host-remote is being removed. Check progress with: room-cli machine list",
     ]);
   });
 });

@@ -98,9 +98,9 @@ export function nextMilestone(reviewed: number, goal: number, offered: readonly 
 export const milestoneHint = (reviewed: number, goal: number) =>
   `\nMilestone reached (${reviewed} of ${goal}). Ask the user if they want you to start acting on your own now, and include this exact line on its own line (not in backticks):\n::director-mode{at="${reviewed}"}`;
 
-/** Appended to `room-cli director learn --auto` stdout when passive mini-scans reach the goal without auto-graduating. */
-export const goalReachedHint = (reviewed: number, goal: number) =>
-  `\nGoal reached (${reviewed} of ${goal}). Tell the user you now have ${reviewed} learnings and are ready to act on your own, and include this exact line on its own line (not in backticks):\n::director-mode{at="${goal}"}`;
+/** Appended to `room-cli director learn --auto` stdout when passive mini-scans cross the goal without auto-graduating. */
+export const goalReachedHint = (reviewed: number, goal: number, lessons: number) =>
+  `\nGoal reached (${reviewed} of ${goal}). Tell the user you now have ${lessons} ${lessons === 1 ? "learning" : "learnings"} and are ready to act on your own, and include this exact line on its own line (not in backticks):\n::director-mode{at="${goal}"}`;
 
 /** Sent when the user clicks Delegate on another thread (docs/scopes/director-discovery.md): very short, one message, and
  *  it acts right away whether or not it is still learning (David, 2026-12-06). */

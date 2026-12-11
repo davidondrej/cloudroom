@@ -480,7 +480,7 @@ function FailedBadge({
 function NeedsYouBadge({ count }: { count: number }) {
   if (count === 0) return null;
   return (
-    <span className="inline-flex shrink-0 items-center gap-1 self-center whitespace-nowrap rounded-full bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning-text">
+    <span className="loop-needs-you inline-flex shrink-0 items-center gap-1 self-center whitespace-nowrap rounded-full bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning-text">
       <span className="size-1.5 rounded-full bg-warning" aria-hidden />
       {count} need{count === 1 ? "s" : ""} you
     </span>
@@ -557,16 +557,16 @@ function OrbitStat({
       onClick={onClick}
       className="min-w-0 rounded-lg text-left enabled:cursor-pointer enabled:hover:opacity-80"
     >
-      <div className="truncate text-[11px] font-semibold uppercase tracking-[0.07em] text-muted-foreground">
+      <div className="text-[10.5px] font-bold uppercase tracking-[0.105em] text-muted-foreground @max-sm:text-[9px] @max-sm:tracking-normal">
         {label}
       </div>
-      <div className="mt-1 font-mono text-[19px] font-semibold tabular-nums leading-tight">
+      <div className="mt-1 truncate text-[20px] font-semibold tabular-nums leading-[1.1] tracking-[-0.045em] @xl:text-[24px]">
         {value}
       </div>
-      <div className="mt-2 h-1 overflow-hidden rounded-full bg-foreground/10">
+      <div className="loop-meter mt-2 h-1.5 overflow-hidden bg-foreground/10">
         {bar}
       </div>
-      <div className="mt-1.5 truncate text-[11.5px] text-muted-foreground">{hint}</div>
+      <div className="mt-1.5 text-[11.5px] text-muted-foreground @max-sm:text-[10px]">{hint}</div>
     </button>
   );
 }
@@ -630,9 +630,11 @@ function OrbitRing({
       <g ref={group} style={{ transformOrigin: `${center}px ${center}px` }}>
         {ring.ticks.map((tick, index) => {
           const opacity =
-            tick === null ? 0.08 : 0.3 + (0.7 * index) / (ORBIT_TICKS - 1);
+            tick === null ? 0.08 : 0.4 + (0.6 * index) / (ORBIT_TICKS - 1);
           const color =
             tick === null ? "var(--foreground)" : ORBIT_TICK_COLOR[tick];
+          const width = tick === "done" ? 7 : 6;
+          const lit = tick === "done" ? "var(--loop-orbit-pop)" : color;
           return (
             <path
               key={index}
@@ -640,17 +642,16 @@ function OrbitRing({
               className="loop-orbit-tick"
               d={orbitArc(radius, index * span + 1.5, (index + 1) * span - 1.5)}
               fill="none"
-              strokeWidth={6}
+              strokeWidth={width}
               stroke={color}
               strokeOpacity={opacity}
               style={
                 {
                   // The sweep lights an empty tick lime, so a circle with no runs still moves in colour.
                   "--loop-orbit-rest": opacity,
+                  "--loop-orbit-width": width,
                   "--loop-orbit-rest-stroke": color,
-                  "--loop-orbit-lit": tick === null ? 0.8 : 1,
-                  "--loop-orbit-lit-stroke":
-                    tick === null ? "var(--primary)" : color,
+                  "--loop-orbit-lit-stroke": tick === null ? "var(--primary)" : lit,
                   "--loop-orbit-at": (index + 0.5) / ORBIT_TICKS,
                 } as CSSProperties
               }
@@ -696,7 +697,7 @@ function OrbitDial({
     return () => observer.disconnect();
   }, []);
   return (
-    <div className="relative mx-auto size-[168px] shrink-0">
+    <div className="loop-dial relative mx-auto size-[168px] shrink-0">
       <svg
         ref={svg}
         viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
@@ -747,8 +748,8 @@ function OrbitDial({
         </g>
       </svg>
       <div className="absolute inset-0 grid place-items-center text-center">
-        <div>
-          <div className="font-mono text-[18px] font-semibold tabular-nums">
+        <div className="loop-dial-center">
+          <div className="font-mono text-[19px] font-semibold tracking-tighter tabular-nums">
             {Math.round(runsPerDay).toLocaleString("en-US")}
           </div>
           <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
@@ -790,22 +791,22 @@ function LoopOrbit({
   return (
     <section
       aria-label="Loops at a glance"
-      className="relative flex items-center gap-7 overflow-hidden rounded-[14px] border border-foreground/10 bg-linear-to-b from-foreground/[0.035] to-foreground/[0.012] px-6 pt-[18px] pb-9 @max-lg:flex-col @max-lg:items-stretch"
+      className="loop-orbit-panel relative isolate flex items-center gap-7 overflow-hidden rounded-[14px] border border-foreground/15 px-4 pt-[18px] pb-9 @max-xl:flex-col @max-xl:items-stretch @xl:px-6 @2xl:gap-[42px] @2xl:pr-[34px] @2xl:pl-10"
     >
       <OrbitDial rings={rings} runsPerDay={runsPerDay} ready={ready} />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.08em] text-primary-text">
-          <span className="size-1.5 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
+        <div className="flex items-center gap-2 text-[10.5px] font-bold tracking-[0.105em] text-primary-text">
+          <span className="loop-live size-1.5 rounded-full bg-primary" />
           LIVE
         </div>
-        <div className="mt-2 text-[26px] font-semibold leading-none tracking-[-0.03em]">
+        <div className="mt-1.5 text-[26px] font-bold leading-none tracking-[-0.045em] @lg:text-[32px]">
           {running} {running === 1 ? "loop" : "loops"} running
         </div>
-        <div className="mt-1.5 text-[12.5px] text-muted-foreground">
+        <div className="mt-1.5 text-[13px] text-muted-foreground">
           {cloud} in Cloud · {running - cloud} on this Mac · every ring is a
           loop, every tick a run
         </div>
-        <div className="mt-3.5 grid grid-cols-3 gap-5">
+        <div className="mt-[18px] grid grid-cols-3 items-start gap-3 @xl:gap-5 @2xl:gap-8">
           <OrbitStat
             label="Runs so far"
             value={totalRuns.toLocaleString("en-US")}
@@ -816,11 +817,15 @@ function LoopOrbit({
           />
           <OrbitStat
             label="On their own"
-            value={ownPercent === null ? "—" : `${ownPercent}%`}
+            value={
+              ownPercent === null ? "—" : (
+                <span className="text-primary-text">{ownPercent}%</span>
+              )
+            }
             hint="No human needed"
             bar={
               <div
-                className="h-full rounded-full bg-primary"
+                className="h-full bg-primary"
                 style={{ width: `${ownPercent ?? 0}%` }}
               />
             }
@@ -839,7 +844,7 @@ function LoopOrbit({
             }
             bar={
               <div
-                className="h-full rounded-full bg-warning-text"
+                className="h-full bg-warning-text"
                 style={{
                   width: `${ownPercent === null ? 0 : 100 - ownPercent}%`,
                 }}
@@ -849,15 +854,15 @@ function LoopOrbit({
           />
         </div>
         {next ? (
-          <div className="mt-3.5 truncate border-t border-foreground/10 pt-2.5 text-[12.5px] text-muted-foreground">
+          <div className="mt-3.5 truncate border-t border-foreground/10 pt-2.5 font-mono text-xs text-muted-foreground">
             Next up:{" "}
-            <span className="font-medium text-foreground">
+            <span className="font-sans text-[13px] font-medium text-foreground">
               {next.name} {formatTimeUntil(next.at, now)}
             </span>
           </div>
         ) : null}
       </div>
-      <div className="absolute bottom-3 left-6 flex gap-3.5 text-[10.5px] text-muted-foreground">
+      <div className="absolute bottom-3 left-4 flex gap-3 text-[10.5px] text-muted-foreground @lg:left-6">
         {(
           [
             ["On its own", "bg-primary"],
@@ -880,7 +885,7 @@ function LoopLocation({ cloud }: { cloud: boolean }) {
     <>
       <span
         className={cn(
-          "flex shrink-0 items-center gap-1",
+          "flex shrink-0 items-center gap-1 font-medium",
           cloud ? "text-primary-text" : "text-muted-foreground",
         )}
       >
@@ -1014,15 +1019,15 @@ function LoopCard({
     <div
       data-loop-card=""
       className={cn(
-        "group/card relative flex min-w-0 flex-col rounded-xl border border-foreground/10 bg-surface-raised px-3.5 pt-3 pb-2.5 transition-colors hover:border-foreground/20 [contain-intrinsic-size:auto_150px] [content-visibility:auto]",
+        "loop-tile group/card relative flex min-w-0 flex-col rounded-xl border border-foreground/10 bg-surface-raised px-3.5 pt-3.5 pb-3 transition-colors hover:border-foreground/25 @2xl:px-[18px] [contain-intrinsic-size:auto_175px] [content-visibility:auto]",
         muted && "opacity-60",
       )}
     >
-      <div className="flex items-start gap-3">
+      <div className="flex items-center gap-3">
         <button
           type="button"
           onClick={onOpen}
-          className="min-w-0 flex-1 cursor-pointer text-left text-[14px] font-semibold leading-[1.35] tracking-[-0.005em] text-foreground after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-ring"
+          className="min-w-0 flex-1 cursor-pointer text-left text-[16px] font-semibold leading-[1.35] tracking-tight text-foreground after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-ring"
         >
           <span className="line-clamp-2">{name}</span>
         </button>
@@ -1036,14 +1041,14 @@ function LoopCard({
         </div>
       </div>
       <div className="mt-2 flex min-w-0 items-center gap-2">
-        <span className="inline-flex min-w-0 items-center rounded-full border border-foreground/10 bg-foreground/[0.06] py-0.5 pr-2 pl-1.5 text-[11.5px] font-medium text-foreground/85">
+        <span className="inline-flex min-w-0 items-center rounded-full border border-foreground/10 bg-linear-to-b from-foreground/[0.06] to-foreground/[0.025] py-0.5 pr-2 pl-1.5 text-[11.5px] font-medium text-foreground/85 shadow-xs">
           {agent}
         </span>
         {badges}
       </div>
       <p
         className={cn(
-          "mt-2 line-clamp-2 text-[12.5px] leading-normal",
+          "mt-2.5 line-clamp-2 text-[13px] leading-[1.45]",
           report === null
             ? "italic text-subtle-foreground"
             : "text-muted-foreground",
@@ -1052,19 +1057,19 @@ function LoopCard({
         {report ?? "No reviewed runs yet."}
       </p>
       <div className="flex-1" />
-      <div className="mt-2 flex min-w-0 items-center gap-1.5 text-[11.5px] text-subtle-foreground">
+      <div className="mt-2.5 flex min-w-0 items-center gap-1.5 text-xs text-subtle-foreground @2xl:gap-2">
         <LoopLocation cloud={cloud} />
         <span className="min-w-0 truncate">{schedule}</span>
         {repo}
       </div>
-      <div className="mt-2 flex items-center gap-2 border-t border-foreground/[0.06] pt-2 text-[11.5px] text-subtle-foreground">
+      <div className="loop-history mt-[9px] flex items-center gap-2 border-t border-foreground/10 pt-[9px] text-[11.5px] text-subtle-foreground">
         <LoopRunDots runs={runs} />
         <span
           className={cn(
-            "relative ml-auto whitespace-nowrap font-mono tabular-nums",
+            "relative ml-auto whitespace-nowrap font-mono font-medium tabular-nums",
             nextRun === "Running"
               ? "font-sans font-medium text-primary-text"
-              : "text-muted-foreground",
+              : "text-foreground/85",
           )}
           title={
             nextRunAt === null ? undefined : formatScheduleRunTime(nextRunAt)
@@ -1553,7 +1558,7 @@ function NewLoopMenu({
           type="button"
           size="sm"
           aria-label="New loop"
-          className="ml-1 h-8 gap-1.5 px-2.5"
+          className="loop-new ml-1 h-8 gap-1.5 px-2.5"
         >
           <Icon name="Plus" className="size-3.5" aria-hidden />
           New
@@ -2063,7 +2068,7 @@ export function AutomationOverviewView({
       };
     };
     const grid = (items: readonly ListItem[]) => (
-      <div className="grid grid-cols-1 gap-2.5 @xl:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3.5 @xl:grid-cols-2">
         {items.map((item) => item.node)}
       </div>
     );
@@ -2271,8 +2276,8 @@ export function AutomationOverviewView({
       );
     }
     body = (
-      <div className="@container">
-        <div className="grid items-start gap-7 pb-6 @2xl:grid-cols-[10rem_minmax(0,1fr)]">
+      <div className="loop-overview @container/templates">
+        <div className="grid items-start gap-5 pb-6 @[32rem]/templates:grid-cols-[10rem_minmax(0,1fr)] @[32rem]/templates:gap-7">
           <LoopSideMenu
             label="Repos"
             heading="Repos"
@@ -2333,7 +2338,7 @@ export function AutomationOverviewView({
         <>
           {activeMode === "installed" && !emptyOverview ? (
             <>
-              <div className="relative w-44 sm:w-56">
+              <div className="relative w-44 min-w-0 sm:w-56">
                 <Icon
                   name="Search"
                   className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -2344,7 +2349,7 @@ export function AutomationOverviewView({
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder="Search loops"
                   aria-label="Search loops"
-                  className="h-8 border-0 bg-muted/50 pl-8 text-sm"
+                  className="h-8 border-foreground/10 bg-foreground/5 pl-8 text-sm"
                 />
               </div>
               <ResourceSortMenu

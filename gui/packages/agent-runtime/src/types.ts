@@ -223,6 +223,8 @@ export interface SteerTurnArgs {
   options: AgentRuntimeExecutionOptions;
   contributedEnv?: readonly AgentRuntimeContributedEnvEntry[];
   instructions?: string;
+  /** Interrupt the active turn immediately (human steers); false/omitted soft-queues (e.g. child notices). */
+  interrupt?: boolean;
 }
 
 interface SteerTurnAppliedResult {

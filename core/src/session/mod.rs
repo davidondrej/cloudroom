@@ -337,6 +337,9 @@ pub struct Session {
     starting_since: Option<u64>,
     #[serde(skip)]
     silent_told: Option<String>,
+    // Last explicit Claude auto-compact window (>= 100k), kept across wakes, loops, and resumes.
+    #[serde(skip)]
+    pub(crate) auto_compact_window: Option<u64>,
 }
 
 impl Session {
@@ -1352,7 +1355,7 @@ impl Manager {
         Ok(())
     }
 
-    /// Model and effort checks shared by new sessions and Teleport's preflight.
+    /// Launch and follow-up checks. Codex and Claude resolve the exact pick when they run.
     async fn execution_supported(
         &self,
         kind: runtime::Kind,
@@ -1360,7 +1363,8 @@ impl Manager {
         reasoning: &str,
     ) -> Result<()> {
         let supported = match kind {
-            runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Cursor => {
+            runtime::Kind::Codex | runtime::Kind::Claude => true,
+            runtime::Kind::Cursor => {
                 let selected = model.unwrap_or(&self.config.harnesses[&kind].model);
                 self.reasoning_supported(kind, selected, reasoning).await?
             }
@@ -3225,6 +3229,21 @@ impl Manager {
                 {
                     input["model"] = json!(model);
                 }
+                if session.harness == runtime::Kind::Claude {
+                    match state::auto_compact_window_update(&input) {
+                        Some(Some(window)) => input["auto_compact_window"] = json!(window),
+                        Some(None) => {
+                            if let Some(fields) = input.as_object_mut() {
+                                fields.remove("auto_compact_window");
+                            }
+                        }
+                        None => {
+                            if let Some(window) = session.auto_compact_window {
+                                input["auto_compact_window"] = json!(window);
+                            }
+                        }
+                    }
+                }
                 (input, reasoning, session.harness)
             };
             let input = prompt::with_sent_time(input, now_ms(), harness);
@@ -3289,20 +3308,23 @@ impl Manager {
         handle: runtime::Handle,
     ) {
         tokio::spawn(async move {
-            let text = {
+            let (text, interrupt) = {
                 let local = self.local.lock().unwrap();
                 local.sessions[&id]
                     .receipts
                     .get(&request)
                     .map(|receipt| {
-                        receipt.input["text"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
+                        (
+                            receipt.input["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            receipt.input["interrupt"].as_bool().unwrap_or(false),
+                        )
                     })
                     .unwrap_or_default()
             };
-            let result = handle.steer(&target, &text).await;
+            let result = handle.steer(&target, &text, interrupt).await;
             let state = match &result {
                 Ok(_) => "completed",
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => "failed",

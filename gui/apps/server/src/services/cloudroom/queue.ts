@@ -222,7 +222,7 @@ export class CloudQueue {
     if (active) {
       const capabilities = await this.rt.queueCapabilities(saved);
       if (feature(capabilities, "steer") && feature(capabilities, "queue_cancel") && harnessProfile(capabilities, thread.providerId)?.steer !== false) {
-        await this.hooks.send(thread, { mode: "steer", input: queued.content });
+        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true });
         await this.cancelQueued(thread, queuedMessageId).catch(() => {});
         return { ok: true, delivery: "sent" };
       }

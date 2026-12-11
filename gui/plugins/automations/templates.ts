@@ -11,7 +11,6 @@ export interface TemplateCategoryItem {
   color: string;
 }
 
-// Color: the category chip on each template card (David, 2026-12-05).
 export const TEMPLATE_CATEGORIES: readonly TemplateCategoryItem[] = [
   { id: "security", label: "Security", icon: "SecurityCheck", color: "#ff7066" },
   { id: "code-health", label: "Code health", icon: "Clean", color: "#5297ff" },

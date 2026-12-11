@@ -34,6 +34,7 @@ import {
   type ExperimentalDesktopBrowserTabRequest,
   type ExperimentalDesktopBrowserTabs,
   type HostActionResponse,
+  type HostDeleteResponse,
   type HostCloneDefaultPathQuery,
   type HostCloneDefaultPathResponse,
   type HostDirectoryListing,
@@ -135,7 +136,7 @@ export interface MachineProviderListArgs {
 }
 
 export type HostCreateJoinCodeResult = CreateHostJoinCodeResponse;
-export type HostDeleteResult = { ok: true };
+export type HostDeleteResult = HostDeleteResponse;
 export type HostDirectoryResult = HostDirectoryListing;
 export type HostGetResult = Host & { connectMachineId: string | null };
 export type HostEnrollmentCommandResult = HostEnrollmentCommandResponse;
@@ -200,10 +201,8 @@ export function createHostsArea({ transport }: CreateSdkAreaArgs): HostsArea {
     experimental_getEnrollmentCommand: async ({ hostId, signal }) =>
       transport.readJson(h()[":id"]["enrollment-command"].$get({ param: { id: hostId } }, ...withSignal(signal))),
     createJoinCode: async () => transport.readJson(h()["join-codes"].$post({ json: {} })),
-    async delete({ hostId }) {
-      await transport.readVoid(h()[":id"].$delete({ param: { id: hostId } }));
-      return { ok: true };
-    },
+    delete: ({ hostId }) =>
+      transport.readJson(h()[":id"].$delete({ param: { id: hostId } })),
     directory: async ({ hostId, path, search, signal }) =>
       transport.readJson(h()[":id"].directory.$get({ param: { id: hostId }, query: { path, search } }, ...withSignal(signal))),
     get,

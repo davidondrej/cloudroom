@@ -7,10 +7,11 @@ import {
   proveLocalCaller,
   readMachineProxyUrl,
   SERVER_CALLER_PROOF_PATH,
+  SERVER_READ_PROOF_PATH,
 } from "@cloudroom/config/caller-proof";
 import http from "node:http";
 import { once } from "node:events";
-import { mkdtemp, stat } from "node:fs/promises";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -463,13 +464,17 @@ describe("startMachineAuthProxy", () => {
     expect(received).toHaveLength(0);
     expect(upstreamUpgrades).toBe(0);
 
-    // The reads a sandboxed agent may make on the Mac still go through.
-    expect((await fetch(`${proxy.serverUrl}/api/v1/threads`)).status).toBe(200);
+    // The reads a sandboxed agent may make on the Mac still go through. On
+    // Windows they need a read token (the Windows test below).
+    const windows = process.platform === "win32";
+    expect((await fetch(`${proxy.serverUrl}/api/v1/threads`)).status).toBe(
+      windows ? 401 : 200,
+    );
     expect((await openTerminal({ [CALLER_TOKEN_HEADER]: token })).status).toBe(
       200,
     );
     expect(received.map((request) => request.url)).toEqual([
-      "/api/v1/threads",
+      ...(windows ? [] : ["/api/v1/threads"]),
       "/api/v1/terminals",
     ]);
     for (const request of received) {
@@ -510,6 +515,51 @@ describe("startMachineAuthProxy", () => {
       expect(received).toEqual(["/api/v1/threads"]);
     },
   );
+
+  // Windows can't name a loopback caller's account. There the reads of user
+  // data need a read token, which only a caller that read the proof folder gets.
+  it("on Windows, forwards reads of user data only with a read token", async () => {
+    const received: string[] = [];
+    const upstream = http.createServer((request, response) => {
+      received.push(request.url ?? "");
+      response.end("{}");
+    });
+    const { proxy } = await startProxy(await listen(upstream));
+    const post = (path: string, body: unknown, headers = {}) =>
+      fetch(`${proxy.serverUrl}${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const refused = await fetch(`${proxy.serverUrl}/api/v1/threads`);
+      expect(refused.status).toBe(401);
+      expect(refused.headers.get(CALLER_PROOF_STATUS_HEADER)).toBe("required");
+      const started = (await (
+        await post(SERVER_READ_PROOF_PATH, {})
+      ).json()) as { directory: string; id: string };
+      const secret = await readFile(
+        join(started.directory, started.id),
+        "utf8",
+      );
+      const { token } = (await (
+        await post(`${SERVER_READ_PROOF_PATH}/${started.id}`, { secret })
+      ).json()) as { token: string };
+      const read = { [CALLER_TOKEN_HEADER]: token };
+      expect(
+        (await fetch(`${proxy.serverUrl}/api/v1/threads`, { headers: read }))
+          .status,
+      ).toBe(200);
+      const terminal = await post("/api/v1/terminals", {}, read);
+      expect(terminal.status).toBe(401);
+      expect(terminal.headers.get(CALLER_PROOF_STATUS_HEADER)).toBe("required");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(received).toEqual(["/api/v1/threads"]);
+  });
 
   it("says busy, not sandboxed, when the OS user check gets no answer (#2435)", async () => {
     const upstream = http.createServer((_request, response) => {
@@ -555,7 +605,7 @@ describe("startMachineAuthProxy", () => {
     // `new URL` throws on this target; the proxy must answer, not crash.
     expect(await rawStatus(proxyUrl, "/\\[")).toBe(400);
     expect(await rawStatus(proxyUrl, "/\\evil.test/api/v1/threads")).toBe(400);
-    expect(await rawStatus(proxyUrl, "/api/v1/threads")).toBe(200);
+    expect(await rawStatus(proxyUrl, "/api/v1/system/version")).toBe(200);
     expect(upstreamRequests).toBe(1);
   });
 
@@ -576,7 +626,7 @@ describe("startMachineAuthProxy", () => {
       client.resetAndDestroy();
     }
     // An unhandled socket error would have crashed the daemon before this.
-    expect(await rawStatus(proxyUrl, "/api/v1/threads")).toBe(200);
+    expect(await rawStatus(proxyUrl, "/api/v1/system/version")).toBe(200);
   });
 
   it("publishes its URL owner-only for room-cli outside a thread (#1564)", async () => {

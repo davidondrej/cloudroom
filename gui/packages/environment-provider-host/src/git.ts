@@ -330,7 +330,7 @@ async function detectGitRepoKind(
   if (result.exitCode !== 0) {
     return "none";
   }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split("\n");
+  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
   if (insideWorkTree === "true") {
     return "work-tree";
   }
@@ -429,7 +429,7 @@ export async function findWorktreeForBranch(
     ...options,
   });
   let worktreePath: string | null = null;
-  for (const line of result.stdout.split("\n")) {
+  for (const line of result.stdout.split(/\r?\n/u)) {
     if (line.startsWith("worktree ")) {
       worktreePath = line.slice("worktree ".length);
     } else if (

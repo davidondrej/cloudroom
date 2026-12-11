@@ -50,6 +50,70 @@ export function screenText(output: string, conpty = false): string {
 export const readClaudeToken = (output: string, conpty = false): string | undefined =>
   (screenText(output, conpty).match(TOKEN) ?? output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").match(TOKEN))?.[1];
 
+export type ClaudeExitCode = "cli_outdated" | "cli_broken" | "cli_exited_early";
+export interface ClaudeExitDiagnosis {
+  code: ClaudeExitCode;
+  message: string;
+  /** Scrubbed last error line from Claude Code's output (capped at 200 chars), or null when none. */
+  detail: string | null;
+}
+
+const SIGN_IN_FALLBACK = "Claude sign-in did not finish. Try again.";
+const OUTDATED_CLI =
+  /unknown (?:command|option)\b.*(?:['"`]?auth['"`]?|--claudeai)|unrecognized (?:subcommand|option)\b.*(?:auth|--claudeai)/i;
+const BROKEN_CLI =
+  /env:\s*node:\s*No such file|bad interpreter|ENOEXEC|Exec format error|cannot execute binary|command not found|\d+: \S+: not found|No such file or directory|SyntaxError|ReferenceError|TypeError|Cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|dyld\[|Library not loaded|Killed:\s*9|Segmentation fault/i;
+
+function scrubDetailLine(line: string): string {
+  const scrubbed = line
+    .replace(/\b(Bearer|Basic)\s+\S+/gi, "$1 ***")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
+    .replace(/\b(?:ey[A-Za-z0-9_-]{10,}\.){2}[A-Za-z0-9_-]+/g, "jwt-***")
+    .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  return scrubbed.length > 200 ? `${scrubbed.slice(0, 199)}…` : scrubbed;
+}
+
+/**
+ * Classifies an unexpected exit of `claude auth login` or `claude setup-token` from its terminal output alone
+ * (macOS/Linux `spawnInTerminal` ends the shell with SIGTERM via `kill 0`, so exit codes aren't reliable).
+ */
+export function diagnoseClaudeExit(output: string, conpty = false): ClaudeExitDiagnosis {
+  const lines = screenText(output, conpty)
+    .split("\n")
+    .map((line) => line.replace(/[✢✳✶✻✽·]/g, "").trim())
+    .filter((line) => line.length > 0 && !/^[\s─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼-]+$/.test(line));
+  // Skip stack frames and Node's `Node.js vX.Y.Z` footer so the detail is the real error line.
+  const nonFrame = [...lines].reverse().find((line) => !/^at\s+\S|^Node\.js v\d/.test(line));
+  const rawDetail = nonFrame ?? lines.at(-1) ?? null;
+  const detail = rawDetail ? scrubDetailLine(rawDetail) || null : null;
+  const joined = lines.join("\n");
+
+  if (OUTDATED_CLI.test(joined)) {
+    return {
+      code: "cli_outdated",
+      message: "Your Claude Code CLI is outdated. Run claude update (or reinstall Claude Code), then try again.",
+      detail,
+    };
+  }
+  if (BROKEN_CLI.test(joined)) {
+    const clean = detail?.replace(/\.+$/, "");
+    return {
+      code: "cli_broken",
+      message: clean
+        ? `Claude Code failed to start: ${clean}. Reinstall Claude Code, then try again.`
+        : "Claude Code failed to start. Reinstall Claude Code, then try again.",
+      detail,
+    };
+  }
+  return {
+    code: "cli_exited_early",
+    message: detail ? `Claude sign-in failed: ${detail}` : SIGN_IN_FALLBACK,
+    detail,
+  };
+}
+
 /**
  * Claude's sign-in opener (`BROWSER`), which saves the link to `open.url` beside it, in a fresh folder in the data
  * folder (`ensureDataTempDir`). Claude runs it outside any sandbox, so it never goes in the OS temp folder.

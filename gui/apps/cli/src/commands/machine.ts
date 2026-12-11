@@ -219,18 +219,21 @@ async function verifyCleanupResult(
   sdk: ReturnType<typeof createCliRoomSdk>,
   hostId: string,
   successText: string,
+  failure?: string,
 ): Promise<void> {
   const host = await sdk.hosts.get({ hostId }).catch(() => null);
   if (
-    host?.lifecycle.phase === "removing" &&
-    host.lifecycle.teardown?.status === "failed"
+    host === null
+      ? failure !== undefined
+      : host.lifecycle.phase === "removing" &&
+        host.lifecycle.teardown?.status === "failed"
   ) {
     const forgetHint =
-      host.status === "disconnected"
+      host?.status === "disconnected"
         ? `\nGone for good? Forget it with: room-cli machine forget ${hostId}`
         : "";
     throw new Error(
-      `Machine ${hostId} cleanup failed: ${host.lifecycle.message ?? "unknown error"}\nRetry with: room-cli machine retry-cleanup ${hostId}${forgetHint}`,
+      `Machine ${hostId} cleanup failed: ${host?.lifecycle.message ?? failure ?? "unknown error"}\nRetry with: room-cli machine retry-cleanup ${hostId}${forgetHint}`,
     );
   }
   console.log(successText);
@@ -505,7 +508,14 @@ export function registerMachineCommands(
         }
         const res = await sdk.hosts.delete({ hostId });
         if (outputJson(opts, res)) return;
-        await verifyCleanupResult(sdk, hostId, `Machine ${hostId} removed`);
+        await verifyCleanupResult(
+          sdk,
+          hostId,
+          res.removal === "pending"
+            ? `Machine ${hostId} is being removed. Check progress with: room-cli machine list`
+            : `Machine ${hostId} removed`,
+          res.removal === "failed" ? res.message : undefined,
+        );
       }),
     );
 

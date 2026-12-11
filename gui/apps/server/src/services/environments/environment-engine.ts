@@ -768,7 +768,7 @@ const deferredRemovals = new Map<string, number>();
 export function requestEnvironmentRemoval(
   deps: Deps,
   environmentId: string,
-  explicit = true,
+  explicit: boolean | "retry" = true,
 ): boolean {
   const row = getEnvironment(deps.db, environmentId);
   if (row === null || environmentHasLiveThreads(deps.db, environmentId))
@@ -797,6 +797,9 @@ export function requestEnvironmentRemoval(
       environmentId,
       event: { type: "destroy.recorded" },
     }).applied;
+  }
+  if (explicit === "retry" && row.teardownStatus === "failed" && row.retireAt !== null && row.retireAt > Date.now()) {
+    writeEnvironment(deps, environmentId, { retireAt: Date.now() });
   }
   if (row.teardownStatus === null) {
     deps.db
@@ -956,22 +959,35 @@ async function runRemove(
           (deletedFiles) => {
             kept = `Its changes delete ${deletedFiles} tracked files, too many to save automatically`;
             deps.logger.warn(
-              { environmentId, deletedFiles },
+              { environmentId, folder: row.path, deletedFiles },
               "Worktree kept: its changes delete too many tracked files to save automatically",
             );
           },
           // A thread that can come back keeps its folder rather than lose its
           // own ignored files; a deleted thread's go with it (#3706).
           park
-            ? () => {
+            ? (entry) => {
                 kept =
                   "Its own ignored files are over 200 MB, too big to save automatically. Deleting the thread removes them";
                 deps.logger.warn(
-                  { environmentId },
+                  { environmentId, folder: row.path, entry },
                   "Worktree kept: its own ignored files are over 200 MB, too big to save automatically",
                 );
               }
             : undefined,
+          (error) => {
+            if (error.reason !== null)
+              kept = `Its work could not be saved automatically: ${error.reason}`;
+            deps.logger.warn(
+              {
+                environmentId,
+                folder: row.path,
+                ...(error.code === null ? {} : { errorCode: error.code }),
+                errorMessage: error.message,
+              },
+              "Worktree kept: could not save work automatically",
+            );
+          },
         );
         if (branchName === null) {
           // Open threads clear a recheck time, so a quiet park sets none.

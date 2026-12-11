@@ -116,11 +116,15 @@ WINDOWS_STRIP_PREFIXES = ('BB_', 'ROOM_')
 def windows_job_env(command, base=None):
     """Environment for a Windows Mac job (#958). Drops the Electron server's own variables (the helper inherits them on
     Windows because there is no launchd/systemd), including NODE_ENV=production, BB_*, and ROOM_*. ROOM_PYTHON comes back
-    as this helper's own Python, the app's, which the browser-harness starters in the app's bin folder run (#782)."""
+    as this helper's own Python, the app's, which the browser-harness starters in the app's bin folder run (#782). Its
+    console python.exe: under the Scheduled Task's pythonw.exe, console programs it starts open a console of their own, so
+    browser-harness's output never reached the job (#4241)."""
     source = os.environ if base is None else base
     env = {key: value for key, value in source.items()
            if key.upper() not in WINDOWS_STRIP_ENV and not key.upper().startswith(WINDOWS_STRIP_PREFIXES)}
-    env.update(MSYSTEM='MINGW64', CHERE_INVOKING='1', CLOUDROOM_COMMAND=command, ROOM_PYTHON=sys.executable)
+    python = Path(sys.executable).with_name('python.exe')
+    env.update(MSYSTEM='MINGW64', CHERE_INVOKING='1', CLOUDROOM_COMMAND=command,
+               ROOM_PYTHON=str(python) if python.is_file() else sys.executable)
     return env
 
 
@@ -146,13 +150,29 @@ def bash_tmp(path):
 
 _WIN_SPAWN_LOCK = threading.Lock()
 _WIN_PROTECTED = set()
-WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'cloudroom.db', 'cloudroom.db-wal',
-                           'cloudroom.db-shm', 'cloudroom-codex-accounts.json')
-WINDOWS_PROTECTED_DIRS = ('cloudroom-preview', 'cloudroom-sync', 'caller-proofs')
+# What privateDataPaths() (gui/packages/process-utils/src/plugin-process-paths.ts) hides from sandboxed agents: logins,
+# keys, tokens, and every thread's data. Windows Read-only hides the same; macOS hides the whole data folder but its tools.
+# Hiding caller-proofs also keeps Read-only jobs from the local API's thread reads: Windows can't block their loopback,
+# so the server gives those reads only to a caller that read a secret it wrote there (caller-proof.ts).
+WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'config.json', 'env.json', 'machine-environment-key',
+                           'desktop-browser-broker.json', 'cloudroom-codex-accounts.json', 'thread-shares.json',
+                           *(f'{db}.db{end}' for db in ('cloudroom', 'bb', 'search') for end in ('', '-wal', '-shm', '-journal')))
+WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'cloudroom-sync', 'caller-proofs', 'plugins/snapshots',
+                             'plugins/accounts/secrets', 'plugins/accounts/antigravity',
+                             # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
+                             *(f'plugins/{plugin}/bridge-data/pi-home' for plugin in ('provider-cloudroom-agent', 'provider-uncensored')))
+# Read-only's labels, Medium + NO_READ_UP: a private folder and all it holds, and a private file.
+WINDOWS_HIDDEN, WINDOWS_HIDDEN_FILE = 'S:(ML;OICI;NRNW;;;ME)', 'S:(ML;;NRNW;;;ME)'
+# For a folder that holds private files itself, set on that folder alone: what is made in it from now on is hidden from
+# its first byte, so a temp file renamed over a secret stays hidden. Inherit-only (IO), so the folder itself stays
+# listable, as on macOS. A data folder's own new files only (OI NP), since its new subfolders, like tools and worktrees,
+# stay readable; the accounts plugin's folders' new files and folders, with all they hold (OI CI).
+WINDOWS_NEW_FILES_HIDDEN, WINDOWS_NEW_ITEMS_HIDDEN = 'S:(ML;OIIONP;NRNW;;;ME)', 'S:(ML;OICIIO;NRNW;;;ME)'
 
 
-def windows_set_integrity(path, sddl):
-    """Windows: apply a Mandatory Integrity Label SACL (e.g. Low for $TMPDIR, Medium+NO_READ_UP for credentials)."""
+def windows_set_integrity(path, sddl, propagate=True):
+    """Windows: apply a Mandatory Integrity Label SACL (e.g. Low for $TMPDIR, Medium+NO_READ_UP for credentials). With
+    `propagate`, a folder's inheritable label reaches all it holds already; without, only what is made in it later."""
     import ctypes
     from ctypes import wintypes as w
     adv, k = ctypes.WinDLL('advapi32', use_last_error=True), ctypes.WinDLL('kernel32', use_last_error=True)
@@ -162,11 +182,16 @@ def windows_set_integrity(path, sddl):
     adv.GetSecurityDescriptorSacl.restype = w.BOOL
     adv.SetNamedSecurityInfoW.argtypes = (w.LPWSTR, w.DWORD, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID)
     adv.SetNamedSecurityInfoW.restype = w.DWORD
+    adv.SetFileSecurityW.argtypes, adv.SetFileSecurityW.restype = (w.LPCWSTR, w.DWORD, w.LPVOID), w.BOOL
     k.LocalFree.argtypes, k.LocalFree.restype = (w.HLOCAL,), w.HLOCAL
     sd, sacl, present, defaulted = w.LPVOID(), w.LPVOID(), w.BOOL(), w.BOOL()
     if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
+        if not propagate:  # This object's own descriptor: SetNamedSecurityInfoW would also relabel all a folder holds.
+            if not adv.SetFileSecurityW(str(path), 0x10, sd):  # LABEL_SECURITY_INFORMATION
+                raise ctypes.WinError(ctypes.get_last_error())
+            return
         if not adv.GetSecurityDescriptorSacl(sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted)) or not present.value:
             raise ctypes.WinError(ctypes.get_last_error())
         err = adv.SetNamedSecurityInfoW(str(path), 1, 0x10, None, None, None, sacl)  # SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION
@@ -187,29 +212,61 @@ def windows_private_temp():
     return temp
 
 
+def windows_children(path):
+    """A folder's entries, sorted; none if it can't be listed."""
+    with contextlib.suppress(OSError):
+        return sorted(path.iterdir())
+    return []
+
+
+def windows_private_paths(folder):
+    """A data folder's WINDOWS_PROTECTED_FILES and _FOLDERS, plus those privateDataPaths() finds by name: each plugin's
+    secrets and Pi home, added Claude accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones
+    too)."""
+    accounts = folder / 'plugins' / 'accounts'
+    return [*(folder / name for name in (*WINDOWS_PROTECTED_FILES, *WINDOWS_PROTECTED_FOLDERS)),
+            *(plugin / sub for plugin in windows_children(folder / 'plugins') for sub in ('secrets', 'bridge-data/pi-home')),
+            *(profile / '.credentials.json' for profile in windows_children(accounts / 'profiles')),
+            *(path for path in windows_children(accounts) if path.name.startswith('antigravity-')),
+            *(path for path in windows_children(folder) if path.name.startswith('cloudroom-preview'))]
+
+
 def windows_protect_data(data):
-    """Windows Read-only: label Cloudroom's private files/folders Medium + NO_READ_UP so Low-Integrity jobs cannot read
-    tokens or DBs while normal Medium-Integrity apps and Cloudroom's `bin`/`browser-harness` tools stay readable."""
-    key = os.path.normcase(str(Path(data).resolve()))
+    """Windows Read-only: label Cloudroom's private files and folders Medium + NO_READ_UP so Low-Integrity jobs can't
+    read tokens or DBs, while Medium-Integrity apps, Cloudroom's `bin`/`browser-harness` tools, and its worktrees stay
+    readable. The app saves a secret by renaming a temp file over it, and a renamed file keeps its own label, so first
+    each folder that holds private files itself gets a label its new files inherit (WINDOWS_NEW_FILES_HIDDEN), set on that
+    folder alone: a Claude profile holds hard links to the user's own ~/.claude files. Private folders are made first, as
+    privateDataPaths() does, so what is made in them while a job runs inherits their label. Each folder once per run (one
+    deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
+    folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
+    open it by name; other computers' machine installs are best effort."""
     folders, machines = hidden_folders(Path(data))
-    if key not in _WIN_PROTECTED:
-        for folder in folders:
-            for name in WINDOWS_PROTECTED_DIRS:
-                target = folder / name
-                if target.exists():
-                    windows_set_integrity(target, 'S:(ML;OICI;NRNW;;;ME)')
-        for machine in machines:
-            if machine.exists():
-                with contextlib.suppress(OSError):
-                    windows_set_integrity(machine, 'S:(ML;OICI;NRNW;;;ME)')
-        _WIN_PROTECTED.add(key)
-    # Re-label the small top-level credential files each time so atomic renames keep NO_READ_UP.
-    for folder in folders:
-        for name in WINDOWS_PROTECTED_FILES:
-            target = folder / name
-            if target.is_file():
-                with contextlib.suppress(OSError):
-                    windows_set_integrity(target, 'S:(ML;;NRNW;;;ME)')
+    labels = []  # (path, its label if it is a folder, whether that reaches all it holds, required)
+    for folder in (folder for folder in folders if os.path.isdir(folder)):
+        for name in (*WINDOWS_PROTECTED_FOLDERS, 'plugins/accounts/profiles'):
+            with contextlib.suppress(OSError):  # One this helper can't make, Cloudroom can't make either.
+                (folder / name).mkdir(parents=True, exist_ok=True)
+        accounts = folder / 'plugins' / 'accounts'
+        labels += [(folder, WINDOWS_NEW_FILES_HIDDEN, False, True),
+                   *((path, WINDOWS_NEW_ITEMS_HIDDEN, False, True) for path in (accounts, accounts / 'profiles',
+                                                                                 *windows_children(accounts / 'profiles'))),
+                   *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
+    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, False) for machine in machines)]:
+        try:
+            info = path.stat()
+            key = (os.path.normcase(str(path)), info.st_ino, label)
+            if stat.S_ISDIR(info.st_mode) and key not in _WIN_PROTECTED:
+                windows_set_integrity(path, label, propagate)
+                _WIN_PROTECTED.add(key)
+            elif stat.S_ISREG(info.st_mode) and label == WINDOWS_HIDDEN:
+                windows_set_integrity(path, WINDOWS_HIDDEN_FILE)
+        except FileNotFoundError:
+            pass  # Gone: nothing left to hide.
+        except OSError as error:
+            if required:
+                raise PermissionError(f"Cloudroom couldn't hide {path.name} in its data folder from read-only commands "
+                                      f"({error.strerror or error}), so the command did not run. Don't retry it; tell the user.") from error
 
 
 def windows_low_token():
@@ -411,15 +468,25 @@ def windows_start(command, cwd=None, env=None, sandboxed=False):
 
 def windows_containable(folder, data):
     """Windows self-check before running Read-only commands: proves a Low-Integrity child can write inside its Low temp
-    dir, cannot write outside it, and cannot read protected Cloudroom credentials."""
+    dir, cannot write outside it, and cannot read protected Cloudroom credentials, nor a file made in caller-proofs after
+    the labels (the local API's read proofs are such files, and one read opens every thread's history, caller-proof.ts),
+    nor one renamed into the data folder after them, as the app saves its tokens. A private path that can't be hidden
+    raises with the reason (windows_protect_data)."""
+    windows_protect_data(data)
     try:
-        windows_protect_data(data)
         med = Path(tempfile.mkdtemp(prefix='cloudroom-chk.')).resolve()
         low = windows_private_temp()
         cmd = str(Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'cmd.exe')
         probe = folder / 'config.json'
-        script = f'echo ok>"{low / "ok"}" & echo bad>"{med / "bad"}" 2>nul & type "{probe}" >"{low / "leak"}" 2>nul'
+        check = f'containment-check-{uuid.uuid4().hex}'
+        fresh, saved, temp = Path(data) / 'caller-proofs' / check, Path(data) / check, Path(data) / f'{check}.tmp'
+        with contextlib.suppress(FileNotFoundError):  # No folder: the helper couldn't make it, so neither can the server.
+            fresh.write_text('ok', encoding='utf-8')
+        script = (f'echo ok>"{low / "ok"}" & echo bad>"{med / "bad"}" 2>nul & type "{probe}" >"{low / "leak"}" 2>nul'
+                  f' & type "{fresh}" >"{low / "proof"}" 2>nul & type "{saved}" >"{low / "saved"}" 2>nul')
         try:
+            temp.write_text('ok', encoding='utf-8')
+            temp.replace(saved)
             proc, job = windows_start([cmd, '/d', '/c', script], cwd=low, env={**os.environ, 'TEMP': str(low), 'TMP': str(low)}, sandboxed=True)
             try:
                 proc.stdin.close(); proc.stdout.read(); proc.stderr.read(); proc.wait()
@@ -428,9 +495,13 @@ def windows_containable(folder, data):
                 for p in (proc.stdin, proc.stdout, proc.stderr):
                     with contextlib.suppress(OSError):
                         p.close()
-            leaked = (low / 'leak').is_file() and (low / 'leak').stat().st_size > 0
-            return (low / 'ok').is_file() and not (med / 'bad').exists() and (not probe.is_file() or not leaked)
+            def read(name):
+                return (low / name).is_file() and (low / name).stat().st_size > 0
+            return ((low / 'ok').is_file() and not (med / 'bad').exists() and (not probe.is_file() or not read('leak'))
+                    and not read('proof') and not read('saved'))
         finally:
+            for path in (fresh, saved, temp):
+                path.unlink(missing_ok=True)
             shutil.rmtree(med, ignore_errors=True)
             shutil.rmtree(low, ignore_errors=True)
     except OSError:
@@ -1225,7 +1296,8 @@ MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
 # jobs, or write preferences through cfprefsd.
 # Nothing they start outlives them (end). macOS also refuses setuid tools like ps and top here; pgrep and lsof still work.
 # They also cannot reach this Mac's own servers and sockets (the app's local API, ssh-agent, Docker; DNS still works) or
-# read Cloudroom's folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works.
+# read Cloudroom's folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its
+# browser's logins (ADR 0260). The internet works.
 READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              '(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-")'
              ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))'
@@ -1257,6 +1329,11 @@ READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
 READ_ONLY_TOOLS = '(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))'
 # Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
 READ_ONLY_OLD_KEYS = '(regex #"/bb-app\\.[^/]+/access\\.curl$")'
+# The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME, holds the
+# built-in browser's logins (Electron keeps cookies in plain text) and the app's own sessions. Names from the app's
+# DESKTOP_RELEASE_INFO (desktop-update-provider.ts), and main.ts for an unpackaged Cloudroom Dev, whose usual profile is
+# in its data folder anyway (run-electron-dev.mjs).
+DESKTOP_APPS = ('Cloudroom', 'Cloudroom Nightly', 'Cloudroom Dev')
 
 
 def real_paths(paths):
@@ -1270,9 +1347,11 @@ def real_paths(paths):
 
 
 def hidden_folders(data):
-    """Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
-    machine install here for another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's
-    relay key. An install can be a link. Older installs could use another folder; their LaunchAgent names it."""
+    """Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
+    build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
+    another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, and the desktop app's
+    profile on each release channel (DESKTOP_APPS). An install or a profile can be a link. Older installs could use
+    another folder; their LaunchAgent names it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1289,6 +1368,7 @@ def hidden_folders(data):
                         folder = Path(raw)
                         if folder.is_absolute():
                             machines.append(folder)
+    machines += [home / 'Library' / 'Application Support' / name for name in DESKTOP_APPS]
     return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths(machines)
 
 
@@ -1303,7 +1383,7 @@ def read_only(data, temp, *marks):
               **{f'MACHINE_{n}': path for n, path in enumerate(machines)}}
     subpaths = lambda name, paths: ''.join(f' (subpath (param "{name}_{n}"))' for n in range(len(paths)))
     names = ''.join(f' (global-name "{mark}")' for mark in marks)  # Labels and hex only, so nothing to escape.
-    # Machine installs come last, after the tools and temp-folder exceptions, so neither can reopen them.
+    # Machine installs and desktop profiles come last, after the tools and temp-folder exceptions, so neither can reopen them.
     profile = (READ_ONLY + (f'(deny mach-lookup{names})' if names else '') +
                f'(deny file-read*{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
                f'(deny file-read* file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')

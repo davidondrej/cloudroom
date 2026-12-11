@@ -29,6 +29,14 @@ const CODES: [RegExp, string][] = [
 
 /** A fixed code for an error: the message itself may hold an email. */
 export function errorCode(error: unknown): string {
+  const coded =
+    error &&
+    typeof error === "object" &&
+    "telemetryCode" in error &&
+    typeof error.telemetryCode === "string"
+      ? error.telemetryCode
+      : null;
+  if (coded) return coded;
   const message = error instanceof Error ? error.message : String(error ?? "");
   return CODES.find(([pattern]) => pattern.test(message))?.[1] ?? "other";
 }

@@ -267,6 +267,26 @@ async function resolveApp(ref: string): Promise<AppIdentity | null> {
   return app.key ? { key: app.key, name: app.name || app.key } : null;
 }
 
+// The app's own icon as an 88px PNG data URL, for the approval card. Null when macOS doesn't know the app.
+async function appIcon(key: string): Promise<string | null> {
+  const png = await osascript(
+    `ObjC.import("AppKit");
+(() => {
+  const ws = $.NSWorkspace.sharedWorkspace, url = ws.URLForApplicationWithBundleIdentifier(${JSON.stringify(key)});
+  if (!url || url.isNil()) return "";
+  const px = 88, rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, px, px, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  ws.iconForFile(url.path).drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, px, px), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1);
+  $.NSGraphicsContext.restoreGraphicsState;
+  return rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).base64EncodedStringWithOptions(0).js;
+})()`,
+    undefined,
+    { timeout: 5_000 },
+  );
+  return png ? `data:image/png;base64,${png}` : null;
+}
+
 // A name the driver can't find (#975) goes to it as the bundle ID macOS knows. Paths stay (#914).
 async function withBundleId(args: Record<string, unknown>) {
   const name = args.name;
@@ -1220,6 +1240,10 @@ export function createHostEntry() {
       async appForName({ name }) {
         if (process.platform !== "darwin") return { key: name, name };
         return resolveApp(name).catch(() => ({ key: name, name }));
+      },
+      async appIcon({ key }) {
+        if (process.platform !== "darwin") return null;
+        return appIcon(key).catch(() => null);
       },
       async requestPermission({ kind }, context) {
         paths = context.experimental_paths;

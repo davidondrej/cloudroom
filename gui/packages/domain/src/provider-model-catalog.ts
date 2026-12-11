@@ -1,5 +1,10 @@
 import type { ProviderModelCatalogScope } from "./provider-types.js";
 
+/** These CLIs resolve the requested model on launch. A spare sandbox's catalog is only a picker hint. */
+export function cliSelectsModel(provider: string): boolean {
+  return provider === "codex" || provider === "claude-code" || provider === "acp-antigravity";
+}
+
 export function providerModelCatalogDependsOnWorkspace(
   scope: ProviderModelCatalogScope | undefined,
 ): boolean {

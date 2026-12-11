@@ -331,7 +331,7 @@ it.each(["invalid_reasoning_effort", "codex_auth_required"])("holds rejected clo
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url === "/v1/health") return json({});
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["high", "xhigh", "max"] }] }] });
+    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", models: [{ model: "old-model", reasoning_levels: ["high"] }] }] });
     if (req.url === "/v1/ready") return json({ ready: true });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     let text = "";
@@ -339,7 +339,7 @@ it.each(["invalid_reasoning_effort", "codex_auth_required"])("holds rejected clo
     const body = JSON.parse(text);
     if (req.url === "/v1/sessions") {
       attempts[body.request_id] = (attempts[body.request_id] ?? 0) + 1;
-      expect(body.reasoning).toBe("max");
+      expect(body).toMatchObject({ model: "test-model", reasoning: "max" });
       if (body.request_id === "temporary" && attempts.temporary === 1) return json({ code: "storage_blocked" }, 409);
       if (body.request_id === "lost-reply" && attempts["lost-reply"] === 1) { req.socket.destroy(); return; }
       if (reject) return json({ code: rejectCode, error: "SECRET-CANARY" }, 409);
@@ -355,11 +355,8 @@ it.each(["invalid_reasoning_effort", "codex_auth_required"])("holds rejected clo
   const input = { executionTarget: "cloud", requestId: "max-start", title: "Rejected start", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "max", environment: { type: "project-default" }, input: [{ type: "text", text: "Keep this exact prompt", mentions: [] }] };
   try {
     await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40), projectId: project.id });
-    const invalid = await request("/threads", { ...input, reasoningLevel: "ultra" });
+    const invalid = await request("/threads", { ...input, reasoningLevel: "invalid-level" });
     expect(invalid.status).toBe(400);
-    const wrongModel = await request("/threads", { ...input, model: "claude-fable-5-1" });
-    expect(wrongModel.status).toBe(400);
-    expect((await wrongModel.json()).message).toBe("claude-fable-5-1 is not a Codex model on Cloud. Codex offers test-model. Use the claude-code provider for Claude.");
     expect(attempts).toEqual({});
     expect(harness.deps.db.select().from(cloudroomThreads).all()).toHaveLength(0);
     expect((await request("/threads", input)).status).toBe(201);
@@ -1307,7 +1304,7 @@ it("keeps each queued follow-up's reasoning and rejects locked or conflicting ch
     expect(prompts).toHaveLength(4);
     expect((await send(thread.id, { requestId: "max-turn", mode: "auto", reasoningLevel: "high", input: text })).status).toBe(409);
     expect((await send(thread.id, { mode: "auto", model: "other-model", reasoningLevel: "max", input: text })).status).toBe(409);
-    expect((await send(thread.id, { mode: "auto", reasoningLevel: "low", input: text })).status).toBe(400);
+    expect((await send(thread.id, { mode: "auto", reasoningLevel: "invalid-level", input: text })).status).toBe(400);
     expect((await send(thread.id, { requestId: "plain", mode: "auto", input: text })).status).toBe(200);
     await expect.poll(() => plain(prompts.at(-1))).toEqual({ request_id: "plain", text: "queued", reasoning: "xhigh" });
     record("state", { state: "starting_turn", request_id: tagged("same-launch") });
@@ -1457,8 +1454,9 @@ it("starts Cloud Claude with no level at the Mac catalog default, after a retry'
     });
     const picked = await pick("opus");
     expect(picked.status, await picked.clone().text()).toBe(200);
-    for (const unavailable of ["absent", "declined"]) expect((await pick(unavailable)).status).toBe(409);
-    expect(service.threadStatus(thread.id)).toMatchObject({ model: "opus", sessionId: "cr_shortcut" });
+    expect((await pick("absent")).status).toBe(200); // The catalog omits a model the CLI accepts.
+    expect((await pick("declined")).status).toBe(409);
+    expect(service.threadStatus(thread.id)).toMatchObject({ model: "absent", sessionId: "cr_shortcut" });
   } finally {
     service.stop();
     core.closeAllConnections();

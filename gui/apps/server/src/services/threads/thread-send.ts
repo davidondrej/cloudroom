@@ -867,6 +867,9 @@ async function sendThreadMessageWithoutContextClear(
     target: {
       mode,
       expectedTurnId: expectedSteerTurnId,
+      ...(payload.fromComposer === true && !payload.senderThreadId
+        ? { interrupt: true }
+        : {}),
     },
     environment: {
       id: readyEnvironment.id,

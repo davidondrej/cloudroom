@@ -48,6 +48,7 @@ import {
   type TimelineSnapshot,
 } from "./timeline-snapshot.js";
 import {
+  selectPostTurnSwitchRowsFromTail,
   THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
   toThreadEventWithMeta,
 } from "./timeline.js";
@@ -591,7 +592,14 @@ export function buildTimelineTurnSummaryDetailsFromJournal(
       row.sequence <= options.sourceSeqEnd &&
       !EXCLUDED_TIMELINE_TYPES.has(row.type),
   );
-  const projectionEvents = inRange.map(toMetaEvent);
+  const postTurnSwitchRows = selectPostTurnSwitchRowsFromTail({
+    afterSequence: options.sourceSeqEnd,
+    maxSeq: snapshot.maxSeq,
+    rowsAfterTurn: allRows,
+    turnId: options.turnId,
+    turnRows: inRange,
+  });
+  const projectionEvents = [...inRange, ...postTurnSwitchRows].map(toMetaEvent);
   const children = buildThreadTimelineTurnDetailsFromEvents({
     events: projectionEvents,
     options: {

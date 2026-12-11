@@ -1836,8 +1836,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       upskill.account === owner ? { batch: upskill.entries.slice(0, MINI_SCAN_THRESHOLD), generation: upskill.generation } : null,
     );
     if (snap === null || snap.batch.length < MINI_SCAN_THRESHOLD) return;
-    await say(miniScanPrompt(snap.batch));
+    const sent = await say(miniScanPrompt(snap.batch));
     miniScanFrom = known.lessons.length;
+    // Like a ping or Delegate: a mini-scan turn can never count an answer the user did not give.
+    const spentTurn = live.id === sent ? live.latestAttentionAt : (await currentTurn().catch(() => null));
+    await setState({ spentTurn });
+    const after = await director().catch(() => null);
+    if (after !== null && after.id === sent && after.executionTarget === "cloud") void pushToCloud({ markSpentTurn: true });
     await inUpskill(async () => {
       if (upskill.account !== owner || upskill.generation !== snap.generation) return;
       upskill = consumeUpskillBatch(upskill, snap.batch.length);
@@ -2120,7 +2125,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     // A general rule with no thread named answers no proposal: it is saved as a plain lesson, and an open one keeps waiting.
     const unrelated =
       step === "correct" && named === undefined && flag(args, "scope") === "general";
-    const thread = unrelated ? null : await about(named);
+    const thread = unrelated || (auto && named === undefined) ? null : await about(named);
     const before = await learned(), autonomous = isAutonomous(config, before);
     const turn = fromDirector && !auto && !unrelated && !autonomous ? await currentTurn() : null;
     const counts =
@@ -2181,17 +2186,18 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       await saveConfig();
     }
     const known = await teach(counts || autoCounts ? "corrected" : "lesson", { scope, target, words, meaning: flag(args, "meaning") ?? "", ...(auto ? { auto: true } : {}) });
-    const reachedAutoGoal = auto && !autonomous && known.reviewed >= known.goal;
-    const pinnedLearning = pinLearningBefore || (reachedAutoGoal && config.mode === undefined);
-    if (reachedAutoGoal && config.mode === undefined) {
+    const crossedAutoGoal = auto && !autonomous && (before?.reviewed ?? 0) < known.goal && known.reviewed >= known.goal;
+    const pinnedLearning = pinLearningBefore || (crossedAutoGoal && config.mode === undefined);
+    if (crossedAutoGoal && config.mode === undefined) {
       config = { ...config, mode: "learning", autonomous: false };
       await saveConfig();
       room.realtime.publish(CHANGED, { at: Date.now() });
     }
     const graduated = auto ? false : await maybeAutoGraduate(before, known);
+    const activeLessons = known.lessons.filter((l) => !l.disabled).length;
     const { milestone, note } = auto
-      ? reachedAutoGoal && !state.offeredMilestones.includes(known.goal)
-        ? { milestone: known.goal, note: goalReachedHint(known.reviewed, known.goal) }
+      ? crossedAutoGoal && !state.offeredMilestones.includes(known.goal)
+        ? { milestone: known.goal, note: goalReachedHint(known.reviewed, known.goal, activeLessons) }
         : { milestone: null as number | null, note: "" }
       : checkMilestone(known);
     await close(milestone, graduated || pinnedLearning);
@@ -2409,7 +2415,8 @@ Settings:
         const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
         return { exitCode: 0, stdout: `${text.join("\n")}\n` };
       };
-      if (command === "--help" || command === "-h" || command === "help") return { exitCode: 0, stdout: USAGE };
+      // A help flag anywhere (`learn approve --help`) prints usage and never runs the command (#4199).
+      if (command === "help" || argv.includes("--help") || argv.includes("-h")) return { exitCode: 0, stdout: USAGE };
       if (command === "status") return status();
       if (command === "lessons") {
         const known = await learned();

@@ -1889,6 +1889,7 @@ const scanProgressSchema = z
     readersDone: z.number().int().nonnegative(),
     secrets: z.number().int().nonnegative(),
     critical: z.number().int().nonnegative(),
+    computerChecks: z.boolean(),
   })
   .partial()
   .strict();

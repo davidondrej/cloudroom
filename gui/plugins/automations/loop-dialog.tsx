@@ -143,6 +143,7 @@ export function LoopRunDots({
           (run, index) => (
             <span
               key={index}
+              data-run={run}
               className={cn(
                 "size-1.5 rounded-full",
                 run === null ? "bg-foreground/10" : RUN_DOT[run],

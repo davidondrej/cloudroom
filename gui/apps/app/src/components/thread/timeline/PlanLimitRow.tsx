@@ -324,7 +324,14 @@ export function PlanLimitRow({
   const limit =
     modelLimitName(detail) ??
     (selfLimit !== "plan limit" ? selfLimit : limitName(detail));
-  const reset = formatUsageReset(selfResetsAt) ?? detailReset(detail, rowAt);
+  // Antigravity only says "Resets in 29h32m5s": counted from the row, it gives the reset and the retry their time.
+  const noticeResetAt = relativeResetAt(detail, rowAt);
+  const resetsAt =
+    selfResetsAt ||
+    (noticeResetAt === null || noticeResetAt <= Date.now()
+      ? null
+      : new Date(noticeResetAt).toISOString());
+  const reset = formatUsageReset(resetsAt) ?? detailReset(detail, rowAt);
   const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
   const inUse = accounts.inUse;
   const listed = accounts.others;
@@ -332,7 +339,7 @@ export function PlanLimitRow({
   const SelfIcon = self?.icon;
   const retryAt = refusal
     ? null
-    : (waitingRetry ?? (selfResetsAt ? Date.parse(selfResetsAt) : null));
+    : (waitingRetry ?? (resetsAt ? Date.parse(resetsAt) : null));
   const retryScheduled = waitingRetry !== null;
   const settingUp = setup === "running" || installing;
   const setupFailed = setup === "failed" && !installing && !cloudroomAgent;
@@ -588,8 +595,12 @@ function useWaitingRetry(
   return data ?? null;
 }
 
+/** "09:59 PM", with the day ("Sat 09:59 PM") when it isn't today. */
 function clockTime(at: number): string {
-  return new Date(at).toLocaleTimeString([], {
+  const date = new Date(at);
+  const today = date.toDateString() === new Date().toDateString();
+  return date.toLocaleString([], {
+    ...(today ? {} : { weekday: "short" as const }),
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -823,6 +834,25 @@ function limitName(detail: string | null): string {
 }
 
 const RELATIVE_RESET_FRESH_MS = 60_000;
+const RESET_UNIT_MS: Record<string, number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+};
+
+/** When a notice's "Resets in 29h32m5s" is over, counted from the row that carries it. */
+function relativeResetAt(detail: string | null, rowAt: number): number | null {
+  // Only a compact duration: "2 hr 26 min" is another agent's wording and is left to its own reset.
+  const reset = /\bresets in ((?:\d+\s*[dhms]\s*)+)(?![a-z])/iu.exec(detail ?? "")?.[1];
+  if (!reset) return null;
+  let ms = 0;
+  for (const [, count, unit] of reset.toLowerCase().matchAll(/(\d+)\s*([dhms])/gu)) {
+    ms += Number(count) * RESET_UNIT_MS[unit!]!;
+  }
+  // Past a year it is no reset time (and no valid date).
+  return ms > 0 && ms < 366 * RESET_UNIT_MS.d! ? rowAt + ms : null;
+}
 
 function detailReset(detail: string | null, rowAt?: number): string | null {
   if (!detail) return null;
@@ -834,7 +864,11 @@ function detailReset(detail: string | null, rowAt?: number): string | null {
       rowAt !== undefined &&
       Date.now() - rowAt > RELATIVE_RESET_FRESH_MS
     ) {
-      return null;
+      // An old row says when, not "in 29h": that was counted from the row.
+      const at = relativeResetAt(detail, rowAt);
+      return at === null || at <= Date.now()
+        ? null
+        : formatUsageReset(new Date(at).toISOString());
     }
     return `Resets ${value}`;
   }

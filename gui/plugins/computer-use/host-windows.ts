@@ -532,6 +532,9 @@ export function createWindowsHostEntry({ saveImages, pruneOldVersions }: SharedH
       async appForName({ name }) {
         return normalizeWindowsAppTarget(name);
       },
+      async appIcon() {
+        return null;
+      },
       async requestPermission({ kind }, context) {
         paths = context.experimental_paths;
         return status(kind === "fullDiskAccess");

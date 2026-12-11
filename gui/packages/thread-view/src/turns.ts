@@ -33,6 +33,7 @@ export interface AssembleTimelineArgs {
   completedTurnDisplay: CompletedTurnDisplay;
   includeNestedRows: boolean;
   turnMessageDetail: "summary" | "full";
+  preserveTurns?: boolean;
 }
 
 interface TurnBucket {
@@ -686,6 +687,7 @@ function dropErrorEchoes(
   rows: TimelineRow[],
   targetIds: ReadonlySet<string>,
   completedTurnIds: ReadonlySet<string>,
+  preserveTurns = false,
 ): TimelineRow[] {
   const gone = new Set<string>();
   const isEcho = (candidate: TimelineRow | undefined, error: TimelineRow) =>
@@ -700,6 +702,15 @@ function dropErrorEchoes(
       // Core fails the turn on Google's account check after the reply that the timeline already made its row.
       (isGoogleVerifyRow(candidate) && isGoogleVerifyRow(error)));
 
+  const isEchoWarning = (candidate: TimelineRow | undefined, error: TimelineRow) =>
+    candidate?.kind === "system" &&
+    candidate.systemKind === "operation" &&
+    candidate.operationKind === "warning" &&
+    candidate.turnId === null &&
+    candidate.detail === null &&
+    // A repeated warning's title ends " ×2".
+    matchesErrorEcho(candidate.title.replace(/ ×\d+$/u, ""), error);
+
   const scan = (list: readonly TimelineRow[]) => {
     for (let i = 0; i < list.length; i += 1) {
       const r = list[i]!;
@@ -708,6 +719,8 @@ function dropErrorEchoes(
 
       const prev = list[i - 1];
       if (prev && isEcho(prev, r)) gone.add(prev.id);
+      // A bridge also sends its turn error as a thread warning, which lands after the row and would hide its card.
+      for (let j = i + 1; isEchoWarning(list[j], r); j += 1) gone.add(list[j]!.id);
       const nested = prev?.kind === "turn" ? prev.children?.at(-1) : undefined;
       if (nested && isEcho(nested, r)) gone.add(nested.id);
 
@@ -718,6 +731,7 @@ function dropErrorEchoes(
         ? list.find((o) => o.kind === "turn" && o.turnId === turnId)
         : undefined;
       if (
+        !preserveTurns &&
         turn?.kind === "turn" &&
         turnId &&
         (turn.children === null
@@ -745,7 +759,9 @@ function dropErrorEchoes(
       if (r.kind !== "turn" || !r.children) return [r];
       const children = drop(r.children);
       const only = children.length === 1 ? children[0] : undefined;
-      return only && targetIds.has(only.id) ? [only] : [{ ...r, children }];
+      return !preserveTurns && only && targetIds.has(only.id)
+        ? [only]
+        : [{ ...r, children }];
     });
   return drop(rows);
 }
@@ -753,20 +769,25 @@ function dropErrorEchoes(
 function markPlanLimitSwitches(
   rows: TimelineRow[],
   events: readonly ThreadEventWithMeta[],
+  preserveTurns = false,
 ): TimelineRow[] {
-  const completedTurnIds = collectCompletedTurnIds(events);
+  // Echoes go first: a bridge's warning echo sits between a limit and its switch, and would hide the switch.
+  const echoIds = collectEchoDropRowIds(rows);
+  if (echoIds.length > 0) {
+    rows = dropErrorEchoes(
+      rows,
+      new Set(echoIds),
+      collectCompletedTurnIds(events),
+      preserveTurns,
+    );
+  }
   const switches = events.filter(
     ({ event }) =>
       event.type === "system/operation" &&
       (event.operation === THREAD_HARNESS_SWITCH_OPERATION ||
         event.operation === THREAD_ACCOUNT_SWITCH_OPERATION),
   );
-  if (switches.length === 0) {
-    const echoIds = collectEchoDropRowIds(rows);
-    return echoIds.length === 0
-      ? rows
-      : dropErrorEchoes(rows, new Set(echoIds), completedTurnIds);
-  }
+  if (switches.length === 0) return rows;
 
   const flat: TimelineRow[] = [];
   const walk = (list: readonly TimelineRow[]) => {
@@ -850,12 +871,7 @@ function markPlanLimitSwitches(
     }
   }
 
-  if (marks.size === 0 && accountMarks.size === 0) {
-    const echoIds = collectEchoDropRowIds(rows);
-    return echoIds.length === 0
-      ? rows
-      : dropErrorEchoes(rows, new Set(echoIds), completedTurnIds);
-  }
+  if (marks.size === 0 && accountMarks.size === 0) return rows;
 
   const applyMarks = (list: TimelineRow[]): TimelineRow[] =>
     list.map((r) => {
@@ -873,23 +889,13 @@ function markPlanLimitSwitches(
       };
     });
 
-  const marked = applyMarks(rows);
-  return dropErrorEchoes(
-    marked,
-    new Set([
-      ...marks.keys(),
-      ...accountMarks.keys(),
-      ...collectEchoDropRowIds(marked),
-    ]),
-    completedTurnIds,
-  );
+  return applyMarks(rows);
 }
 
 // ── Main Assembly Pipeline ───────────────────────────────────────────────────
 
 export function assembleTimelineRows(
   args: AssembleTimelineArgs,
-  applyPlanLimitSwitches: boolean,
 ): TimelineRow[] {
   const rootRows = nestDelegations(args.rows, args.parentByRow);
 
@@ -1086,7 +1092,5 @@ export function assembleTimelineRows(
   }
 
   const converted = convertPlanLimitReplies(ordered);
-  return applyPlanLimitSwitches
-    ? markPlanLimitSwitches(converted, args.events)
-    : converted;
+  return markPlanLimitSwitches(converted, args.events, args.preserveTurns);
 }

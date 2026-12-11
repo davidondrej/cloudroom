@@ -1096,6 +1096,59 @@ describe("worktree host entry", () => {
     await harness.experimental_dispose();
   });
 
+  it.skipIf(process.platform === "win32")(
+    "removes a linked worktree and keeps a main checkout when git emits CRLF (#4087)",
+    async () => {
+      const { root, sourcePath, dataDir } = await createSourceRepository();
+      const harness = createHarness(dataDir);
+      const created = await harness.experimental_call(
+        "create",
+        createInput({
+          operationId: "create-crlf",
+          sourcePath,
+          pathKey: "thr_crlf",
+          branchName: "bb/crlf-thr",
+        }),
+      );
+      if (created.status !== "created") throw new Error(created.message);
+
+      const bin = join(root, "bin");
+      await mkdir(bin);
+      const origPath = process.env.PATH ?? "";
+      await writeFile(
+        join(bin, "git"),
+        `#!/bin/sh\nhas_z=0\nfor a; do [ "$a" = "-z" ] && has_z=1; done\n[ "$has_z" = "1" ] && exec env PATH='${origPath}' git "$@"\nout=$(PATH='${origPath}' git "$@")\nrc=$?\n[ -n "$out" ] && printf '%s\\n' "$out" | awk '{ printf "%s\\r\\n", $0 }'\nexit $rc\n`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("PATH", `${bin}:${origPath}`);
+      try {
+        expect(
+          await harness.experimental_call("remove", {
+            operationId: "remove-main-crlf",
+            pathKey: "thr_crlf",
+            path: sourcePath,
+          }),
+        ).toMatchObject({
+          status: "failed",
+          message: expect.stringContaining("is not a Git worktree"),
+        });
+        expect(existsSync(sourcePath)).toBe(true);
+
+        expect(
+          await harness.experimental_call("remove", {
+            operationId: "remove-crlf",
+            pathKey: "thr_crlf",
+            path: created.path,
+          }),
+        ).toEqual({ status: "removed" });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(existsSync(created.path)).toBe(false);
+      await harness.experimental_dispose();
+    },
+  );
+
   it("claims the prebuilt spare, and falls back when it is broken", async () => {
     const { root, sourcePath, dataDir } = await createSourceRepository();
     const hookLog = join(root, "hook.log");

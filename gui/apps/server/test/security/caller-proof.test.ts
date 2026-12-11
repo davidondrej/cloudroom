@@ -1,8 +1,9 @@
 import { once } from "node:events";
-import { chmod } from "node:fs/promises";
+import { chmod, readFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { networkInterfaces } from "node:os";
+import { join } from "node:path";
 import {
   CALLER_PROOF_STATUS_HEADER,
   CALLER_TOKEN_HEADER,
@@ -11,6 +12,7 @@ import { createNodeRoomSdk } from "@cloudroom/sdk/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { upsertHost } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
+import { loopbackPeer } from "../../src/caller-access.js";
 import {
   createTestDaemonHostKey,
   startTestServer,
@@ -62,7 +64,11 @@ describe("local caller proof", () => {
       (await send("/internal/hosts/enroll-key", { body: {} })).status,
     ).toBe(401);
 
-    expect((await send("/api/v1/threads")).status).toBe(200);
+    // Windows can't name a loopback caller's OS user, so thread reads there
+    // need a read token (the Windows test below).
+    expect((await send("/api/v1/threads")).status).toBe(
+      process.platform === "win32" ? 401 : 200,
+    );
     expect((await send("/api/v1/system/version")).status).toBe(200);
   });
 
@@ -168,6 +174,95 @@ describe("local caller proof", () => {
       } finally {
         vi.restoreAllMocks();
       }
+    },
+  );
+
+  // Windows can't name a loopback caller's account, and Read-only computer
+  // access runs commands at Low integrity with no loopback block. Such a
+  // command can't read the caller-proofs folder (NO_READ_UP), so here it is
+  // a caller that never reads the proof file.
+  it("on Windows, gives thread reads only to a caller that read the proof folder", async () => {
+    server = await startTestServer();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      for (const path of [
+        "/api/v1/threads",
+        "/api/v1/threads/thread-1",
+        "/api/v1/threads/thread-1/events",
+        "/api/v1/threads/thread-1/timeline",
+        "/api/v1/threads/thread-1/output",
+        "/api/v1/system/config",
+      ]) {
+        const refused = await send(path);
+        expect(refused.status, path).toBe(401);
+        expect(refused.headers.get(CALLER_PROOF_STATUS_HEADER)).toBe(
+          "required",
+        );
+      }
+      expect((await send("/api/v1/system/version")).status).toBe(200);
+
+      const startRead = async () =>
+        (await (
+          await send("/api/v1/caller-proofs/reads", { body: {} })
+        ).json()) as { directory: string; id: string };
+      const finishRead = (id: string, secret: string) =>
+        send(`/api/v1/caller-proofs/reads/${id}`, { body: { secret } });
+      // A guess fails and uses the proof up.
+      const guessed = await startRead();
+      const secret = await readFile(
+        join(guessed.directory, guessed.id),
+        "utf8",
+      );
+      expect((await finishRead(guessed.id, "guess")).status).toBe(403);
+      expect((await finishRead(guessed.id, secret)).status).toBe(403);
+
+      const started = await startRead();
+      const finished = await finishRead(
+        started.id,
+        await readFile(join(started.directory, started.id), "utf8"),
+      );
+      const { token } = (await finished.json()) as { token: string };
+      const read = { [CALLER_TOKEN_HEADER]: token };
+      expect((await send("/api/v1/threads", { headers: read })).status).toBe(
+        200,
+      );
+      expect(
+        (await send("/api/v1/threads/thread-1/events", { headers: read }))
+          .status,
+      ).toBe(404);
+      // A read token opens these reads only.
+      const hosts = await send("/api/v1/hosts", { headers: read });
+      expect(hosts.status).toBe(401);
+      expect(hosts.headers.get(CALLER_PROOF_STATUS_HEADER)).toBe("required");
+      expect(
+        (await send("/api/v1/threads", { body: {}, headers: read })).status,
+      ).toBe(401);
+
+      // room-cli and the SDK prove it on their own.
+      const sdk = createNodeRoomSdk({ baseUrl: server.baseUrl });
+      await expect(sdk.threads.list()).resolves.toEqual(expect.any(Object));
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it.skipIf(lanAddress === undefined)(
+    "checks a caller on this computer whichever of its addresses it reached",
+    () => {
+      const context = (socket: object) =>
+        ({ env: { incoming: { socket } } }) as Parameters<
+          typeof loopbackPeer
+        >[0];
+      const local = {
+        localAddress: lanAddress,
+        localPort: 39_886,
+        remoteAddress: `::ffff:${lanAddress}`,
+        remotePort: 50_000,
+      };
+      expect(loopbackPeer(context(local))).toBe(local);
+      const remote = { ...local, remoteAddress: "192.0.2.7" };
+      expect(loopbackPeer(context(remote))).toBeNull();
     },
   );
 

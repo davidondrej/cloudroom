@@ -418,9 +418,9 @@ export function useTeleportLocal(threadId: string) {
   const client = useQueryClient();
   return useMutation({
     mutationKey: ["cloudroom", "teleport-local", threadId],
+    meta: { errorMessage: "Could not teleport to Local" },
     mutationFn: () => sdk.cloudroom.teleportLocal(threadId),
     onSuccess: ({ conflicts }) => appToast.success(conflicts ? `Moved to this computer. ${conflicts} files could not be merged safely; the cloud versions are in .cloudroom/teleport/.` : "Moved to this computer."),
-    onError: (error) => showMutationErrorToast({ error, fallbackMessage: "Could not teleport to Local" }),
     onSettled: () => client.invalidateQueries(),
   });
 }

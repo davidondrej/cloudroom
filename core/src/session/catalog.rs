@@ -5,6 +5,7 @@ use std::{
     hash::{Hash, Hasher},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
 };
 
 /// How long `/v1/capabilities` and interactive model checks reuse a discovered model list.
@@ -23,7 +24,7 @@ const CAPABILITIES_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) enum Probe {
     Listed(Vec<String>),
     Unlisted,
-    Failed(Instant),
+    Failed(SystemTime),
 }
 
 pub(super) type ClaudeProbes =
@@ -32,10 +33,10 @@ pub(super) type ClaudeProbes =
 struct CatalogEntry {
     generation: u64,
     fingerprint: u64,
-    /// The last good list and when it was read; a later failed probe keeps it.
-    models: Option<(Instant, Vec<runtime::Model>)>,
+    /// The last good list and when it was read (wall clock, so VM sleep advances TTLs); a later failed probe keeps it.
+    models: Option<(SystemTime, Vec<runtime::Model>)>,
     /// The last failed probe, for `/v1/capabilities` back-off.
-    failure: Option<(Instant, &'static str)>,
+    failure: Option<(SystemTime, &'static str)>,
 }
 
 #[derive(Default)]
@@ -59,7 +60,7 @@ enum CachePolicy {
 impl CatalogEntry {
     fn cached(
         &self,
-        now: Instant,
+        now: SystemTime,
         generation: u64,
         fingerprint: u64,
         policy: CachePolicy,
@@ -67,7 +68,8 @@ impl CatalogEntry {
         if self.generation != generation || self.fingerprint != fingerprint {
             return None;
         }
-        let age = |at: &Instant| now.saturating_duration_since(*at);
+        // Treat a backward wall-clock jump as expired so the next call probes fresh.
+        let age = |at: &SystemTime| now.duration_since(*at).unwrap_or(Duration::MAX);
         if let Some((checked, models)) = &self.models {
             let fresh = match policy {
                 CachePolicy::SavedOk => true,
@@ -258,10 +260,6 @@ impl Manager {
         }
     }
 
-    pub(super) async fn codex_models(&self) -> Result<Vec<runtime::Model>> {
-        self.model_catalog(runtime::Kind::Codex).await
-    }
-
     pub(super) async fn model_catalog(&self, kind: runtime::Kind) -> Result<Vec<runtime::Model>> {
         self.catalog(kind, CachePolicy::Standard, false).await
     }
@@ -325,7 +323,8 @@ impl Manager {
         let probe = tokio::spawn(async move {
             let mut answer = slot.lock().await;
             match &*answer {
-                Some(Probe::Failed(at)) if at.elapsed() >= Duration::from_secs(60) => {}
+                Some(Probe::Failed(at))
+                    if at.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(60) => {}
                 Some(found) => return found.clone(),
                 None => {}
             }
@@ -334,7 +333,7 @@ impl Manager {
                     let mut config = manager.config.clone();
                     match config.harnesses.get_mut(&runtime::Kind::Claude) {
                         Some(profile) => profile.model.clone_from(&model),
-                        None => return Probe::Failed(Instant::now()),
+                        None => return Probe::Failed(SystemTime::now()),
                     }
                     match runtime::models(&config, runtime::Kind::Claude).await.0 {
                         Ok(models) => models
@@ -343,10 +342,10 @@ impl Manager {
                             .map_or(Probe::Unlisted, |entry| {
                                 Probe::Listed(entry.reasoning_levels)
                             }),
-                        Err(_) => Probe::Failed(Instant::now()),
+                        Err(_) => Probe::Failed(SystemTime::now()),
                     }
                 }
-                Err(_) => Probe::Failed(Instant::now()),
+                Err(_) => Probe::Failed(SystemTime::now()),
             };
             *answer = Some(found.clone());
             found
@@ -374,7 +373,8 @@ impl Manager {
             let generation = slot.generation.load(Ordering::Acquire);
             let fingerprint = catalog_fingerprint(&self.config, kind);
             if let Some(entry) = &*cached {
-                if let Some(hit) = entry.cached(Instant::now(), generation, fingerprint, policy) {
+                if let Some(hit) = entry.cached(SystemTime::now(), generation, fingerprint, policy)
+                {
                     return hit;
                 }
                 if kind == runtime::Kind::Claude && entry.fingerprint != fingerprint {
@@ -464,7 +464,7 @@ impl Manager {
                 *cached = Some(CatalogEntry {
                     generation,
                     fingerprint,
-                    models: Some((Instant::now(), models.clone())),
+                    models: Some((SystemTime::now(), models.clone())),
                     failure: None,
                 });
                 return Ok(models);
@@ -533,7 +533,7 @@ impl Manager {
             generation,
             fingerprint,
             models,
-            failure: Some((Instant::now(), failure)),
+            failure: Some((SystemTime::now(), failure)),
         });
         Err(Error::Conflict(failure))
     }
@@ -744,20 +744,15 @@ impl Manager {
             );
         }
         if let Some(level) = reasoning {
-            if !self.reasoning_supported(kind, model, level).await? {
-                return Err(Error::Conflict("invalid reasoning effort"));
-            }
             return Ok(level.to_owned());
         }
-        let models = self.saved_catalog(kind).await?;
-        if let Some(level) = runtime::fit_reasoning(kind, &models, model, &current) {
-            return Ok(level);
-        }
-        let models = self
-            .catalog(kind, CachePolicy::RefreshIfStale, false)
-            .await?;
-        runtime::fit_reasoning(kind, &models, model, &current)
-            .ok_or(Error::Conflict("invalid model"))
+        // Only use the catalog to choose a default when the user omitted effort.
+        Ok(self
+            .saved_catalog(kind)
+            .await
+            .ok()
+            .and_then(|models| runtime::fit_reasoning(kind, &models, model, &current))
+            .unwrap_or(current))
     }
 
     /// Follow-up reasoning is checked against the launch model. Omitted reasoning stays on the launch default.
@@ -781,33 +776,10 @@ impl Manager {
             {
                 return Err(Error::Conflict("invalid reasoning effort"));
             }
-            let model = session.model.clone().or_else(|| {
-                self.config
-                    .harnesses
-                    .get(&session.harness)
-                    .map(|profile| profile.model.clone())
-            });
-            (session.harness, model)
+            (session.harness, session.model.clone())
         };
-        let supported = match kind {
-            runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Cursor => {
-                let selected = model.ok_or(Error::Conflict("invalid model"))?;
-                self.reasoning_supported(kind, &selected, reasoning).await?
-            }
-            runtime::Kind::Pi | runtime::Kind::Fx => runtime::pi_reasoning_accepted(reasoning),
-            runtime::Kind::OpenCode => runtime::OPENCODE_REASONING_LEVELS.contains(&reasoning),
-            runtime::Kind::Hermes => runtime::HERMES_REASONING_LEVELS.contains(&reasoning),
-            runtime::Kind::Devin => runtime::DEVIN_REASONING_LEVELS.contains(&reasoning),
-            runtime::Kind::Droid => runtime::DROID_REASONING_LEVELS.contains(&reasoning),
-            runtime::Kind::Kimi => runtime::KIMI_REASONING_LEVELS.contains(&reasoning),
-            runtime::Kind::Antigravity => runtime::antigravity::LEVELS.contains(&reasoning),
-            runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS.contains(&reasoning),
-            runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS.contains(&reasoning),
-        };
-        if !supported {
-            return Err(Error::Conflict("invalid reasoning effort"));
-        }
-        Ok(())
+        self.execution_supported(kind, model.as_ref(), reasoning)
+            .await
     }
 
     pub fn check_prompt_service_tier(&self, id: &str, tier: Option<&str>) -> Result<()> {
@@ -879,7 +851,7 @@ mod tests {
 
     #[test]
     fn catalog_cache_policy_respects_ttls_and_invalidation() {
-        let checked = Instant::now();
+        let checked = SystemTime::now();
         let ok = CatalogEntry {
             generation: 1,
             fingerprint: 42,

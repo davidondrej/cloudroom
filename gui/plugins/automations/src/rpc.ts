@@ -578,6 +578,7 @@ export function createRpcHandlers(
             },
         (providerId) => sdk.system.executionOptions({ providerId }),
       );
+      const computerChecks = process.platform === "darwin";
       const spawned = await sdk.threads.spawn({
           projectId: PERSONAL_PROJECT_ID,
           executionTarget: "local",
@@ -585,11 +586,14 @@ export function createRpcHandlers(
           ...lead,
           title: cyber ? "Cyber scan" : SCAN_TITLE,
           prompt: (cyber
-            ? "Run a cyber scan of my computer and active repos. Follow the cyber-scan skill."
+            ? computerChecks
+              ? "Run a cyber scan of my computer and active repos. Follow the cyber-scan skill."
+              : "Run a cyber scan of my active repos. Follow the cyber-scan skill."
             : "Scan my workflow. Follow the workflow-scan skill.") + free,
-          // Both scans share the progress card's metadata; `kind` picks the Cyber scan's labels.
+          // Both scans share the progress card's metadata; `kind` picks the Cyber scan's labels, and
+          // `computerChecks` tells ScanProgress whether this host runs computer checks (#3758).
           // `maxReaders`: readers.py starts no more than this (#2645), whatever the lead passes to the slicers.
-          pluginMetadata: { workflowScan: { stage: "finding", ...(cyber ? { kind } : {}), ...(readers === null ? {} : { maxReaders: readers }), ...(readersReason ? { readersReason } : {}) } },
+          pluginMetadata: { workflowScan: { stage: "finding", ...(cyber ? { kind, computerChecks } : {}), ...(readers === null ? {} : { maxReaders: readers }), ...(readersReason ? { readersReason } : {}) } },
         }).catch((error: unknown) => {
           trackScan("start_failed", { reason: "spawn", kind, ...source });
           throw error;

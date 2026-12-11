@@ -121,6 +121,7 @@ import {
   callerProofRequiredResponse,
   captureCallerTrust,
   checkOpenWithoutCallerProof,
+  isReadTrustedCaller,
   isTrustedCaller,
   loopbackPeer,
   PLUGIN_WIRE_HTTP_PATH,
@@ -614,6 +615,7 @@ export function createApp(
       context.req.method,
       context.req.path,
       loopbackPeer(context),
+      isReadTrustedCaller(context),
     );
     if (access === "open") return next();
     return callerProofRequiredResponse(context, access === "unanswered");

@@ -108,8 +108,10 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
   if (!binary) throw new ApiError(409, "claude_missing", `Claude Code isn't installed on ${here}.`);
   if (windows) return runWindowsSetupToken(deps, id, binary, save);
   const { dir, browser } = browserOpener(deps);
-  // A wide terminal keeps the token on one line.
-  const child = spawnInTerminal(`stty cols 1000; exec "$CLAUDE_BIN" setup-token`, { ...process.env, CLAUDE_BIN: binary, BROWSER: browser });
+  // A wide terminal keeps the token on one line. Unset CLAUDECODE so launching from a Claude session never fails.
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_BIN: binary, BROWSER: browser };
+  delete env.CLAUDECODE;
+  const child = spawnInTerminal(`stty cols 1000; exec "$CLAUDE_BIN" setup-token`, env);
   if (!child) {
     rmSync(dir, { recursive: true, force: true });
     reportAgentConnect("claude", "failed", { code: "missing_terminal", cliPlace: cliPlace(binary) });

@@ -1,7 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { prependOlderTimelineRows } from "@cloudroom/client-core";
 import { describe, expect, it } from "vitest";
 import {
   encodeClientTurnRequestIdNumber,
+  THREAD_ACCOUNT_SWITCH_OPERATION,
+  THREAD_HARNESS_SWITCH_OPERATION,
   threadScope,
   turnScope,
 } from "@cloudroom/domain";
@@ -12,9 +17,11 @@ import {
   createThread,
   getLatestThreadSequence,
   insertEvents,
+  listStoredEventRows,
   migrate,
   migrateNextLegacyImageGenerationOutput,
   noopNotifier,
+  ThreadHistoryStore,
   upsertHost,
 } from "@cloudroom/db";
 import { LOCAL_WORKFLOW_TASK_TYPE } from "@cloudroom/domain";
@@ -23,6 +30,7 @@ import type {
   TimelinePaginationCursor,
   TimelineRow,
 } from "@cloudroom/server-contract";
+import { buildTimelineTurnSummaryDetailsFromJournal } from "../../../src/services/threads/history-timeline.js";
 import {
   buildTimelineTurnSummaryDetails as buildTurnDetailsPage,
   buildThreadTimelineWithProfile,
@@ -2169,5 +2177,453 @@ describe("turn details for an item that finishes in a later turn", () => {
       ]);
       expect(details, turnId).toEqual(children);
     }
+  });
+});
+
+describe("post-turn plan-limit switches in turn details (#4181)", () => {
+  const limitText = "You've hit your limit · resets 3pm (UTC)";
+
+  function withJournalStore<T>(
+    db: DbConnection,
+    threadId: string,
+    fn: (historyStore: ThreadHistoryStore) => T,
+  ): T {
+    const dir = mkdtempSync(join(tmpdir(), "cloudroom-4181-journal-"));
+    try {
+      const store = new ThreadHistoryStore({ rootDir: dir });
+      store.writeSnapshotSync(threadId, listStoredEventRows(db, { threadId }));
+      return fn(store);
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  }
+
+  function makeEvent(
+    seq: number,
+    fields: Pick<EventInput, "threadId" | "scope" | "type" | "data"> &
+      Partial<
+        Pick<
+          EventInput,
+          | "environmentId"
+          | "providerThreadId"
+          | "itemId"
+          | "itemKind"
+          | "parentToolCallId"
+        >
+      >,
+  ): EventInput {
+    return {
+      environmentId: null,
+      providerThreadId: null,
+      itemId: null,
+      itemKind: null,
+      parentToolCallId: null,
+      ...fields,
+      sequence: seq,
+      createdAt: seq * 1_000,
+    };
+  }
+
+  function appendRateLimitedTurn(
+    threadId: string,
+    turnId: string,
+    startSeq: number,
+  ): {
+    events: EventInput[];
+    nextSeq: number;
+    sourceSeqEnd: number;
+    sourceSeqStart: number;
+  } {
+    let seq = startSeq;
+    const base = { threadId, scope: turnScope(turnId), providerThreadId };
+    const events: EventInput[] = [
+      makeEvent(seq++, {
+        ...base,
+        type: "turn/started",
+        data: JSON.stringify({ providerThreadId }),
+      }),
+      makeEvent(seq++, {
+        ...base,
+        type: "item/completed",
+        itemId: `${turnId}-read`,
+        itemKind: "toolCall",
+        data: JSON.stringify({
+          providerThreadId,
+          item: {
+            type: "toolCall",
+            id: `${turnId}-read`,
+            tool: "Read",
+            status: "completed",
+            input: { file_path: "README.md" },
+            output: "ok",
+          },
+        }),
+      }),
+      makeEvent(seq++, {
+        ...base,
+        type: "provider/error",
+        data: JSON.stringify({
+          providerThreadId,
+          message: "Provider error",
+          detail: limitText,
+          errorInfo: {
+            category: "rate-limit",
+            providerCode: "rate_limit",
+            httpStatusCode: 429,
+          },
+          willRetry: false,
+        }),
+      }),
+      makeEvent(seq++, {
+        ...base,
+        type: "item/completed",
+        itemId: `${turnId}-echo`,
+        itemKind: "agentMessage",
+        data: JSON.stringify({
+          providerThreadId,
+          item: { type: "agentMessage", id: `${turnId}-echo`, text: limitText },
+        }),
+      }),
+      makeEvent(seq++, {
+        ...base,
+        type: "turn/completed",
+        data: JSON.stringify({ providerThreadId, status: "failed" }),
+      }),
+    ];
+    return {
+      events,
+      nextSeq: seq,
+      sourceSeqStart: startSeq,
+      sourceSeqEnd: seq - 1,
+    };
+  }
+
+  it("attaches post-turn account_switch on SQLite and journal paths even after agent-only retry dispatch", () => {
+    const { db, thread } = setup();
+    const turn1 = appendRateLimitedTurn(thread.id, "turn-1", 1);
+    let seq = turn1.nextSeq;
+    const tail: EventInput[] = [
+      // Mirrors Local turn-retry.ts: agent-only retry request and next turn/started can precede account_switch.
+      makeEvent(seq++, {
+        threadId: thread.id,
+        scope: threadScope(),
+        type: "client/turn/requested",
+        data: JSON.stringify({
+          direction: "outbound",
+          requestId: requestId(1),
+          source: "tell",
+          initiator: "user",
+          senderThreadId: null,
+          input: [
+            {
+              type: "text",
+              text: "Continue.",
+              mentions: [],
+              visibility: "agent-only",
+            },
+          ],
+          target: { kind: "new-turn" },
+          request: { method: "turn/start", params: {} },
+          execution,
+        }),
+      }),
+      makeEvent(seq++, {
+        threadId: thread.id,
+        scope: turnScope("turn-2"),
+        providerThreadId,
+        type: "turn/started",
+        data: JSON.stringify({ providerThreadId }),
+      }),
+      makeEvent(seq++, {
+        threadId: thread.id,
+        scope: threadScope(),
+        type: "system/operation",
+        data: JSON.stringify({
+          operation: THREAD_ACCOUNT_SWITCH_OPERATION,
+          operationId: "op-switch-1",
+          status: "completed",
+          message: "Continued on Work.",
+          metadata: { provider: "claude-code", from: "Personal", to: "Work" },
+        }),
+      }),
+      makeEvent(seq++, {
+        threadId: thread.id,
+        scope: turnScope("turn-2"),
+        providerThreadId,
+        type: "turn/completed",
+        data: JSON.stringify({ providerThreadId, status: "completed" }),
+      }),
+    ];
+    insertEvents(db, noopNotifier, [...turn1.events, ...tail]);
+
+    const detailOptions = {
+      completedTurnDisplay: "collapse" as const,
+      includeDiagnosticOperations: false,
+      sourceSeqStart: turn1.sourceSeqStart,
+      sourceSeqEnd: turn1.sourceSeqEnd,
+      turnId: "turn-1",
+    };
+    const expectedSwitch = {
+      provider: "claude-code",
+      from: "Personal",
+      to: "Work",
+    };
+
+    const sqliteDetails = buildTimelineTurnSummaryDetails(
+      db,
+      thread,
+      detailOptions,
+    );
+    expect(sqliteDetails.rows).toContainEqual(
+      expect.objectContaining({
+        kind: "system",
+        systemKind: "error",
+        planLimit: true,
+        planLimitAccountSwitch: expectedSwitch,
+      }),
+    );
+
+    const journalDetails = withJournalStore(db, thread.id, (historyStore) =>
+      buildTimelineTurnSummaryDetailsFromJournal(
+        db,
+        thread,
+        historyStore,
+        detailOptions,
+      ),
+    );
+    expect(journalDetails.rows).toEqual(sqliteDetails.rows);
+  });
+
+  it("never attaches a later turn's account_switch or harness_switch to an earlier turn", () => {
+    const { db, thread } = setup();
+    const turn1 = appendRateLimitedTurn(thread.id, "turn-1", 1);
+    let seq = turn1.nextSeq;
+    const userMsg2 = makeEvent(seq++, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "client/turn/requested",
+      data: JSON.stringify({
+        direction: "outbound",
+        requestId: requestId(2),
+        source: "tell",
+        initiator: "user",
+        senderThreadId: null,
+        input: [{ type: "text", text: "Try another task", mentions: [] }],
+        target: { kind: "new-turn" },
+        request: { method: "turn/start", params: {} },
+        execution,
+      }),
+    });
+    const turn2 = appendRateLimitedTurn(thread.id, "turn-2", seq);
+    seq = turn2.nextSeq;
+    const afterTurn2: EventInput[] = [
+      makeEvent(seq++, {
+        threadId: thread.id,
+        scope: threadScope(),
+        type: "system/operation",
+        data: JSON.stringify({
+          operation: THREAD_ACCOUNT_SWITCH_OPERATION,
+          operationId: "op-switch-2",
+          status: "completed",
+          message: "Continued on Work.",
+          metadata: { provider: "claude-code", from: "Personal", to: "Work" },
+        }),
+      }),
+      makeEvent(seq++, {
+        threadId: thread.id,
+        scope: threadScope(),
+        type: "system/operation",
+        data: JSON.stringify({
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "op-harness-2",
+          status: "completed",
+          message: "Switched to codex.",
+          metadata: { from: "claude-code", to: "codex", resend: true },
+        }),
+      }),
+    ];
+    // Turn 3 also hits a limit and switches Work -> Team; turn 2 must keep Personal -> Work.
+    const turn3 = appendRateLimitedTurn(thread.id, "turn-3", seq);
+    seq = turn3.nextSeq;
+    const afterTurn3 = makeEvent(seq++, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: JSON.stringify({
+        operation: THREAD_ACCOUNT_SWITCH_OPERATION,
+        operationId: "op-switch-3",
+        status: "completed",
+        message: "Continued on Team.",
+        metadata: { provider: "claude-code", from: "Work", to: "Team" },
+      }),
+    });
+    insertEvents(db, noopNotifier, [
+      ...turn1.events,
+      userMsg2,
+      ...turn2.events,
+      ...afterTurn2,
+      ...turn3.events,
+      afterTurn3,
+    ]);
+
+    const check = (
+      load: (
+        turn: { sourceSeqStart: number; sourceSeqEnd: number },
+        turnId: string,
+      ) => TimelineRow[],
+    ) => {
+      const turn1Error = load(turn1, "turn-1").find(
+        (row) => row.kind === "system" && row.systemKind === "error",
+      );
+      expect(turn1Error).toMatchObject({ planLimit: true });
+      expect(turn1Error).not.toHaveProperty("planLimitAccountSwitch");
+      expect(turn1Error).not.toHaveProperty("planLimitSwitch");
+
+      const turn2Error = load(turn2, "turn-2").find(
+        (row) => row.kind === "system" && row.systemKind === "error",
+      );
+      expect(turn2Error).toMatchObject({
+        planLimit: true,
+        planLimitAccountSwitch: {
+          provider: "claude-code",
+          from: "Personal",
+          to: "Work",
+        },
+      });
+    };
+
+    check(
+      (turn, turnId) =>
+        buildTimelineTurnSummaryDetails(db, thread, {
+          completedTurnDisplay: "collapse",
+          includeDiagnosticOperations: false,
+          sourceSeqStart: turn.sourceSeqStart,
+          sourceSeqEnd: turn.sourceSeqEnd,
+          turnId,
+        }).rows,
+    );
+    withJournalStore(db, thread.id, (historyStore) =>
+      check(
+        (turn, turnId) =>
+          buildTimelineTurnSummaryDetailsFromJournal(db, thread, historyStore, {
+            completedTurnDisplay: "collapse",
+            includeDiagnosticOperations: false,
+            sourceSeqStart: turn.sourceSeqStart,
+            sourceSeqEnd: turn.sourceSeqEnd,
+            turnId,
+          }).rows,
+      ),
+    );
+  });
+
+  it("attaches post-turn harness_switch only when no later turn sits in between", () => {
+    const { db, thread } = setup();
+    const events: EventInput[] = [
+      makeEvent(1, {
+        threadId: thread.id,
+        scope: turnScope("turn-1"),
+        providerThreadId,
+        type: "turn/started",
+        data: JSON.stringify({ providerThreadId }),
+      }),
+      makeEvent(2, {
+        threadId: thread.id,
+        scope: turnScope("turn-1"),
+        providerThreadId,
+        type: "provider/error",
+        data: JSON.stringify({
+          providerThreadId,
+          message: "Provider error",
+          detail: limitText,
+          errorInfo: {
+            category: "rate-limit",
+            providerCode: "rate_limit",
+            httpStatusCode: 429,
+          },
+          willRetry: false,
+        }),
+      }),
+      makeEvent(3, {
+        threadId: thread.id,
+        scope: turnScope("turn-1"),
+        providerThreadId,
+        type: "turn/completed",
+        data: JSON.stringify({ providerThreadId, status: "failed" }),
+      }),
+      makeEvent(4, {
+        threadId: thread.id,
+        scope: threadScope(),
+        type: "system/operation",
+        data: JSON.stringify({
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "op-h1",
+          status: "completed",
+          message: "Switched to codex.",
+          metadata: { from: "claude-code", to: "codex", resend: true },
+        }),
+      }),
+      // A later turn + switch back must NOT cancel turn-1's harness_switch.
+      makeEvent(5, {
+        threadId: thread.id,
+        scope: turnScope("turn-2"),
+        providerThreadId,
+        type: "turn/started",
+        data: JSON.stringify({ providerThreadId }),
+      }),
+      makeEvent(6, {
+        threadId: thread.id,
+        scope: turnScope("turn-2"),
+        providerThreadId,
+        type: "turn/completed",
+        data: JSON.stringify({ providerThreadId, status: "completed" }),
+      }),
+      makeEvent(7, {
+        threadId: thread.id,
+        scope: threadScope(),
+        type: "system/operation",
+        data: JSON.stringify({
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "op-h2",
+          status: "completed",
+          message: "Switched back.",
+          metadata: { from: "codex", to: "claude-code", resend: false },
+        }),
+      }),
+    ];
+    insertEvents(db, noopNotifier, events);
+
+    const opts = {
+      completedTurnDisplay: "flat" as const,
+      includeDiagnosticOperations: false,
+      sourceSeqStart: 1,
+      sourceSeqEnd: 3,
+      turnId: "turn-1",
+    };
+    const expected = {
+      from: "claude-code",
+      to: "codex",
+      resend: true,
+      at: 4_000,
+    };
+
+    const sqliteError = buildTimelineTurnSummaryDetails(
+      db,
+      thread,
+      opts,
+    ).rows.find((row) => row.kind === "system" && row.systemKind === "error");
+    expect(sqliteError).toMatchObject({
+      planLimit: true,
+      planLimitSwitch: expected,
+    });
+
+    const journalError = withJournalStore(db, thread.id, (historyStore) =>
+      buildTimelineTurnSummaryDetailsFromJournal(
+        db,
+        thread,
+        historyStore,
+        opts,
+      ).rows.find((row) => row.kind === "system" && row.systemKind === "error"),
+    );
+    expect(journalError).toEqual(sqliteError);
   });
 });

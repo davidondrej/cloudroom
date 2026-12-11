@@ -126,6 +126,16 @@ describe("director save RPC", () => {
     });
   });
 
+  it("prints usage for a help flag after a subcommand and never runs it (#4199)", async () => {
+    const { harness } = await bootDirector({ minutes: 15 });
+    const help = await harness.runCli(["set", "role", "terse", "--help"], {});
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toMatch(/^Usage:/);
+    expect(
+      ((await harness.callRpc("get", null)) as { config: Config }).config.role,
+    ).toBe(DEFAULTS.role);
+  });
+
   it("maps unified Off | Learning | Autonomous states and unpauses on graduate", async () => {
     const { harness } = await bootDirector({ ping: false, autonomous: false, mode: "learning" });
     const initial = (await harness.callRpc("get", null)) as { config: Config; learned: typeof LEARNED | null };

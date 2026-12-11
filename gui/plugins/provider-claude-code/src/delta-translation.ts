@@ -421,7 +421,8 @@ interface ClaudeThreadDialectState {
   /** This turn showed reply text, so a hook stop after it is not a silent turn (#1036). */
   turnReplied: boolean;
   openCompaction: { segment: number } | undefined;
-  openThinkingChannels: Set<string>;
+  /** Open thinking channels keyed by `parent\0channel` -> whether non-whitespace text streamed. */
+  openThinkingChannels: Map<string, boolean>;
   startedTools: Map<string, ClaudeClassifiedTool>;
   /** This turn's tool uses, kept after their result: Claude can move a Bash to the background and send its task_started after the result (#3600). */
   forwardedToolUseIds: Set<string>;
@@ -445,7 +446,7 @@ function createThreadState(): ClaudeThreadDialectState {
     followUpQueued: false,
     turnReplied: false,
     openCompaction: undefined,
-    openThinkingChannels: new Set(),
+    openThinkingChannels: new Map(),
     startedTools: new Map(),
     forwardedToolUseIds: new Set(),
     tasksById: new Map(),
@@ -929,7 +930,7 @@ export function createClaudeDeltaTranslator(
       });
     }
     // Close any thinking block opened on content_block_start whose summary stayed empty/redacted.
-    for (const openKey of [...state.openThinkingChannels]) {
+    for (const openKey of [...state.openThinkingChannels.keys()]) {
       if (
         !openKey.startsWith(scopePrefix) ||
         closedThinkingChannels.has(openKey)
@@ -1059,7 +1060,11 @@ export function createClaudeDeltaTranslator(
     const translated = withMirror(state, deltas);
     // Record after withMirror: mirrorOpenTurn clears openThinkingChannels on turn.open.
     if (openedThinkingKey !== undefined) {
-      state.openThinkingChannels.add(openedThinkingKey);
+      state.openThinkingChannels.set(openedThinkingKey, false);
+    }
+    if (reasoningDelta && reasoningDelta.delta.trim().length > 0) {
+      const key = `${parentToolCallId ?? ""}\0${thinkingStreamChannel(reasoningDelta.contentIndex)}`;
+      state.openThinkingChannels.set(key, true);
     }
     return translated;
   }
@@ -1457,6 +1462,38 @@ export function createClaudeDeltaTranslator(
       .map(([taskId]) => taskId);
   }
 
+  /** Closes any open root thinking/text streams after a steer-interrupt cuts a turn off before its assistant frame. */
+  function closeOpenStreamChannels(threadId: string): ThreadDelta[] {
+    const state = statesByThreadId.get(threadId);
+    if (!state) return [];
+    const deltas: ThreadDelta[] = [];
+    for (const [openKey, hasText] of [...state.openThinkingChannels]) {
+      if (!openKey.startsWith("\0")) continue;
+      state.openThinkingChannels.delete(openKey);
+      const channel = openKey.slice(1);
+      deltas.push(
+        hasText
+          ? {
+              kind: "item.textClose",
+              key: { channel },
+              channel: "reasoningText",
+            }
+          : {
+              kind: "item.close",
+              key: { channel },
+              status: "completed",
+              item: { type: "reasoning", summary: [], content: [] },
+            },
+      );
+    }
+    deltas.push({
+      kind: "item.textClose",
+      key: { channel: ASSISTANT_STREAM_KEY },
+      channel: "agentMessage",
+    });
+    return deltas;
+  }
+
   function buildSessionSettlementDeltas(
     threadId: string,
     includeUnopenedTurn = false,
@@ -1515,6 +1552,7 @@ export function createClaudeDeltaTranslator(
     buildEndedTaskDeltas,
     buildSessionSettlementDeltas,
     cancelInput,
+    closeOpenStreamChannels,
     configureInjectedTools,
     getClaudeModelContextWindow,
     hasOpenTurn,

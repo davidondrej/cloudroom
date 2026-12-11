@@ -13,7 +13,7 @@ import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOri
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
 import type { WorkSessionDeps } from "../../types.js";
-import { requirePrimaryHostId } from "../hosts/primary-host.js";
+import { readPrimaryHostIdFromDataDir, requirePrimaryHostId } from "../hosts/primary-host.js";
 import { resolveBuiltinSkillsRootPath, resolveSharedBuiltinSkillsRootPath } from "../skills/builtin-skills-copy.js";
 import { hasSupportedFrontmatterDelimiter, parseFrontmatter } from "../skills/injected-skills.js";
 import { reportProviderCliInstallResult, runProviderCliInstall } from "../system/provider-installations.js";
@@ -25,6 +25,12 @@ import { cancelMcpSignIns, isRemoteMcp, mcpSignInKey, needsMcpSignIn, type McpSi
 export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
 export class SandboxAsleep extends Error {}
+
+class TransferCreditRefusal extends CloudroomError {
+  constructor(accountMessage: string, status: number, readonly transferMessage: string) {
+    super(accountMessage, status, USAGE_LIMIT);
+  }
+}
 
 const viewSchema = z.object({
   thread: z.string(), state: z.enum(["new", "awake", "asleep", "archived", "deleted", "failed"]), generation: z.number(),
@@ -193,6 +199,9 @@ const SIGNED_OUT = "desktop_signed_out";
 export const startRefused = (error: unknown): error is CloudroomError & { code: string } => error instanceof CloudroomError && [USAGE_LIMIT, AGENT_LIMIT, THREAD_LIMIT, CONCURRENT_LIMIT, CAPACITY_LIMIT, CLOUD_QUEUE, CLOUD_REGION].includes(error.code ?? "");
 // The Mac's skills and global instructions that sandboxes receive, one way (docs/scopes/sandboxes.md).
 const SKILL_ROOTS = [".agents/skills", ".claude/skills", ".codex/skills", ".pi/agent/skills", ".cloudroom/skills"];
+// Claude Code keeps Team/Enterprise org skills in `synced/<account>/<skill>` and loads them only through its claude.ai
+// account sync, which Cloud sandboxes lack. Cloud gets them as plain `.claude/skills/<skill>` (#4053).
+const SYNCED_SKILLS = ".claude/skills/synced";
 const INSTRUCTION_FILES = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".pi/agent/AGENTS.md", ".config/opencode/AGENTS.md"];
 const CONFIG_LIMIT = 45 * 1024 * 1024;
 const CONFIG_TAR_LIMIT = 4 * CONFIG_LIMIT;
@@ -311,7 +320,7 @@ export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
   macCodexLoginRun = run;
   const codex = findCliExecutable("codex");
   if (codex) {
-    runCodexLogin(run, codex);
+    runCodexLogin(run, codex, deps);
     return run;
   }
   run.installingSince = now;
@@ -325,7 +334,7 @@ export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
       return;
     }
     const installed = findCliExecutable("codex");
-    if (installed) runCodexLogin(run, installed);
+    if (installed) runCodexLogin(run, installed, deps);
     else Object.assign(run, { done: true, finishedAt: Date.now(), errorCode: "login_failed" as const, error: codexMissing() });
   }, (error: unknown) => {
     if (macCodexLoginRun !== run || run.stopReason !== null) return;
@@ -335,7 +344,7 @@ export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
   return run;
 }
 
-function runCodexLogin(run: MacCodexLogin, codex: string): void {
+function runCodexLogin(run: MacCodexLogin, codex: string, deps: WorkSessionDeps): void {
   // Own the timeout so Windows `taskkill` (exit code 1) records a timeout instead of dumping Codex's last stdout line.
   const child = spawnPortableProcess({ command: codex, args: ["login"], stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   run.child = child;
@@ -371,6 +380,14 @@ function runCodexLogin(run: MacCodexLogin, codex: string): void {
       const timedOut = run.stopReason === "timed_out";
       run.errorCode ??= timedOut ? "timed_out" : output.includes("Login cancelled") ? "cancelled" : "login_failed";
       run.error ??= codexLoginFailure(code === null && !timedOut ? "" : output, run.stopReason);
+      return;
+    }
+    const localHostId = deps.config?.dataDir
+      ? readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir })
+      : null;
+    if (localHostId) {
+      deps.lifecycleDedupers?.providerModelCatalogs.markProviderStale(localHostId, "codex");
+      deps.hub?.notifyHost(localHostId, ["provider-model-catalog-changed"]);
     }
   });
 }
@@ -895,18 +912,47 @@ function secretVariables(entries: string[]): Record<string, string> {
 }
 
 export type MacSkill = { name: string; description: string; paths: string[] };
-/** This Mac's skills: folders with a SKILL.md in a harness skill root. One name may sit in several roots. */
+/** This Mac's skills: folders with a SKILL.md in a harness skill root, then Claude Code's org skills. One name may sit
+ *  in several roots. A personal skill beats an org skill of the same name, and the first account folder beats later ones. */
 export async function macSkills(): Promise<MacSkill[]> {
   const home = homedir();
   const found = new Map<string, MacSkill>();
-  for (const root of SKILL_ROOTS) {
+  const scan = async (root: string, org: boolean) => {
     for (const name of await readdir(join(home, root)).catch(() => [])) {
       const file = join(home, root, name, "SKILL.md");
-      if (name.startsWith(".") || !await stat(file).then(info => info.isFile(), () => false)) continue;
-      const skill = found.get(name) ?? { name, paths: [], description: await readFile(file, "utf8").then(text => hasSupportedFrontmatterDelimiter(text) ? String(parseFrontmatter(text).description ?? "").replace(/\s+/g, " ").trim() : "").catch(() => "") };
+      if (
+        name.startsWith(".") ||
+        `${root}/${name}` === SYNCED_SKILLS ||
+        (org && found.has(name)) ||
+        !(await stat(file).then(
+          (info) => info.isFile(),
+          () => false,
+        ))
+      )
+        continue;
+      const skill = found.get(name) ?? {
+        name,
+        paths: [],
+        description: await readFile(file, "utf8")
+          .then((text) =>
+            hasSupportedFrontmatterDelimiter(text)
+              ? String(parseFrontmatter(text).description ?? "")
+                  .replace(/\s+/g, " ")
+                  .trim()
+              : "",
+          )
+          .catch(() => ""),
+      };
       skill.paths.push(`${root}/${name}`);
       found.set(name, skill);
     }
+  };
+  for (const root of SKILL_ROOTS) await scan(root, false);
+  for (const account of (
+    await readdir(join(home, SYNCED_SKILLS)).catch(() => [])
+  ).sort()) {
+    if (!account.startsWith("."))
+      await scan(`${SYNCED_SKILLS}/${account}`, true);
   }
   return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -918,17 +964,64 @@ class ConfigTarError extends CloudroomError {
 }
 
 /** Ustar holds up to 100 UTF-8 bytes in `name`, or `prefix/name` with prefix <= 155 and name <= 100. */
-function fitsUstarPath(relPath: string): boolean {
+function ustarSplit(relPath: string): [prefix: string, name: string] | null {
   const bytes = Buffer.byteLength(relPath, "utf8");
-  if (bytes <= 100) return true;
-  if (bytes > 256) return false;
-  for (let i = relPath.indexOf("/"); i !== -1; i = relPath.indexOf("/", i + 1)) {
+  if (bytes <= 100) return ["", relPath];
+  if (bytes > 256) return null;
+  for (
+    let i = relPath.indexOf("/");
+    i !== -1;
+    i = relPath.indexOf("/", i + 1)
+  ) {
     const prefix = Buffer.byteLength(relPath.slice(0, i), "utf8");
-    if (prefix > 155) return false;
+    if (prefix > 155) return null;
     const name = Buffer.byteLength(relPath.slice(i + 1), "utf8");
-    if (name > 0 && name <= 100) return true;
+    if (name > 0 && name <= 100)
+      return [relPath.slice(0, i), relPath.slice(i + 1)];
   }
-  return false;
+  return null;
+}
+const fitsUstarPath = (relPath: string) => ustarSplit(relPath) !== null;
+
+/** Renames org skills in a ustar archive from `.claude/skills/synced/<account>/<skill>` to `.claude/skills/<skill>`,
+ *  hard link targets included. Only org skills reach the archive under `synced` (macSkills). */
+function flattenSyncedSkills(tar: Buffer): Buffer {
+  const read = (at: number, length: number) => {
+    const field = tar.subarray(at, at + length),
+      end = field.indexOf(0);
+    return field.subarray(0, end < 0 ? length : end).toString("utf8");
+  };
+  const write = (at: number, length: number, value: string) => {
+    tar.fill(0, at, at + length);
+    tar.write(value, at, length, "utf8");
+  };
+  const moved = (path: string) => {
+    const parts = path.split("/");
+    return parts.length > 4 && parts.slice(0, 3).join("/") === SYNCED_SKILLS
+      ? [".claude/skills", ...parts.slice(4)].join("/")
+      : null;
+  };
+  for (
+    let at = 0;
+    at + 512 <= tar.length && tar[at] !== 0;
+    at += 512 + Math.ceil(parseInt(read(at + 124, 12), 8) / 512) * 512
+  ) {
+    const prefix = read(at + 345, 155),
+      name = moved(prefix ? `${prefix}/${read(at, 100)}` : read(at, 100));
+    const split = name === null ? null : ustarSplit(name),
+      link = moved(read(at + 157, 100));
+    if (!split && !link) continue;
+    if (split) {
+      write(at, 100, split[1]);
+      write(at + 345, 155, split[0]);
+    }
+    if (link) write(at + 157, 100, link);
+    tar.fill(0x20, at + 148, at + 156);
+    let sum = 0;
+    for (let i = at; i < at + 512; i += 1) sum += tar[i]!;
+    write(at + 148, 8, `${sum.toString(8).padStart(6, "0")}\0 `);
+  }
+  return tar;
 }
 
 async function configFiles(home: string, paths: string[]): Promise<ConfigPathFiles> {
@@ -1023,7 +1116,7 @@ async function packConfigTar(home: string, files: string[]): Promise<Buffer> {
   );
   run.child.stdin?.on("error", () => {}).end(files.join("\0") + "\0");
   try {
-    return (await run).stdout;
+    return flattenSyncedSkills((await run).stdout);
   } catch (error) {
     throw formatConfigTarError(error, files.length, Date.now() - startedAt);
   }
@@ -1128,7 +1221,7 @@ export class SandboxDirectory {
   keySource: (thread: string) => string | undefined = () => undefined;
   /** Whether the account has a VPS connected, from its last status check: VPS accounts' prompts explain VPS threads. */
   vpsConnected = false;
-  private readonly wakes = new Map<string, Promise<View>>();
+  private readonly wakes = new Map<string, { exit: boolean; done: Promise<View> }>();
   private readonly wakeStarts = new Map<string, number>();
   private readonly wakeHarnesses = new Map<string, Awaited<ReturnType<typeof macHarnessVersions>>>();
   // After a failed wake, wait before asking again. Network and server errors retry every 2 s three times first;
@@ -1189,7 +1282,7 @@ export class SandboxDirectory {
       cancelled(cancel);
       throw new CloudroomConnectionError(`Cloudroom could not reach the website to manage this thread's sandbox: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const value = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; restore?: unknown };
+    const value = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; restore?: unknown; transferMessage?: unknown };
     // A reply that comes after a reset is dropped, or answers only its bound caller, before it changes anything (#1940).
     cancelled(cancel);
     const stale = session.aborted;
@@ -1210,6 +1303,8 @@ export class SandboxDirectory {
       // A 4xx (say, "This account is not enabled") means the database answered: Cloud is back, whatever the answer.
       if (code === CLOUD_PAUSED) this.pausedAnswers += 1;
       else if (response.status < 500) this.cloudAnswered(path);
+      if (code === USAGE_LIMIT && body.trigger === "teleport_local" && typeof value.transferMessage === "string")
+        throw new TransferCreditRefusal(message, response.status, value.transferMessage);
       throw new CloudroomError(message, path !== "gitlab" && response.status >= 500 ? null : response.status, code);
     }
     if (!stale) this.cloudAnswered(path);
@@ -1498,10 +1593,12 @@ export class SandboxDirectory {
    *  the thread that started it, goes with the wake: the website saves it when it registers the thread, so the parent
    *  lists and reaches its child before the child's Core runs, not only once its label is saved (#317). */
   async connection(thread: string, project: SandboxProject, wake: boolean, trigger?: SandboxWakeTrigger, fresh = false, parent?: string): Promise<SandboxConnection | null> {
+    const session = this.session.signal;
     const preloading = wake ? this.preloads.get(thread) : undefined;
     if (preloading) {
       this.wakeStarts.set(thread, Date.now());
       await preloading;
+      cancelled(session);
     }
     let view = this.views.get(thread);
     const place = placeOf(thread, project);
@@ -1526,13 +1623,15 @@ export class SandboxDirectory {
       const { refusal } = waiting, retry = `Retrying in ${Math.ceil((waiting.until - Date.now()) / 1000)} seconds.`;
       throw !refusal ? new CloudroomConnectionError(`The cloud sandbox could not start. ${retry}`) : !refusal.code && refusal.retryable ? new CloudroomError(`${refusal.message} ${retry}`, refusal.status) : refusal;
     }
-    let pending = this.wakes.get(thread);
+    const active = this.wakes.get(thread);
+    let pending = active?.done;
     if (!pending) {
       let fresh = false;
       const startedAt = Date.now();
       this.wakeStarts.set(thread, startedAt);
       // The Mac's harness versions: the sandbox upgrades to them before its agent starts (ADR 0133).
       pending = macHarnessVersions().then(harnesses => {
+        cancelled(session);
         this.wakeHarnesses.set(thread, harnesses);
         const hints = this.firstWake.get(thread), from = this.keySource(thread);
         fresh = hints !== undefined;
@@ -1543,14 +1642,15 @@ export class SandboxDirectory {
         const usage = this.usage?.value, less = (left?: number | null) => typeof left === "number" ? Math.max(0, left - 1) : left;
         if (fresh && this.usage && usage) this.usage = { ...this.usage, value: { ...usage, threadsLeft: less(usage.threadsLeft), threadsHourLeft: less(usage.threadsHourLeft) } };
         this.woke(view.thread);
-        this.backoff.delete(thread);
+        if (!exit || this.backoff.get(thread)?.refusal?.code !== USAGE_LIMIT) this.backoff.delete(thread);
         this.restoreProgress.delete(thread);
         this.clearRestoreRetry(thread);
         this.capped.delete(thread);
         if (this.refused?.thread === thread) this.refused = null;
-        if (this.limit?.on) this.limit = { on: false, at: Date.now() };
+        if (!exit && this.limit?.on) this.limit = { on: false, at: Date.now() };
         return view;
       }, error => {
+        cancelled(session);
         if (error instanceof CloudroomError && error.code === AGENT_LIMIT) this.capped.add(thread);
         if (startRefused(error)) this.refused = { thread, code: error.code, message: error.message, at: Date.now() };
         const previous = this.backoff.get(thread);
@@ -1575,9 +1675,21 @@ export class SandboxDirectory {
         this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait) ? error : null });
         throw error;
       }).finally(() => this.wakes.delete(thread));
-      this.wakes.set(thread, pending);
+      this.wakes.set(thread, { exit, done: pending });
     }
-    const woken = await pending;
+    let woken: View;
+    try {
+      woken = await pending;
+    } catch (error) {
+      cancelled(session);
+      // An exit can get a pass after an ordinary refusal. A refused exit already checked account credits.
+      if (exit && active && !active.exit && error instanceof CloudroomError && error.code === USAGE_LIMIT)
+        return this.connection(thread, project, wake, trigger, fresh, parent);
+      if (exit && error instanceof TransferCreditRefusal)
+        throw new CloudroomError(error.transferMessage, error.status, error.code);
+      throw error;
+    }
+    cancelled(session);
     if (!woken.origin || !woken.token) throw new CloudroomError(woken.issue ?? "The sandbox did not start.");
     return { url: woken.origin, token: woken.token };
   }

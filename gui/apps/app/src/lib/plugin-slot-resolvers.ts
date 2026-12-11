@@ -338,6 +338,11 @@ export function resolveFileOpenerReplacement(args: {
  *  a Cloud agent's Mac command (docs/scopes/local-access.md). The chat box stays where it is. */
 const CHAT_CARD_PLUGINS = new Set(["gpu"]);
 const CHAT_CARD_RENDERERS = new Set(["computer-use:computer-use-browser-setup", "connect:computer-pick"]);
+/** Renderers that draw their whole card in place of the composer, without the shared header row:
+ *  the Computer Use approval (docs/scopes/computer-use.md). */
+const OWN_CARD_RENDERERS = new Set(["computer-use:computer-use-approval"]);
+export const drawsOwnPluginInteractionCard = (pluginId: string, rendererId: string) =>
+  OWN_CARD_RENDERERS.has(`${pluginId}:${rendererId}`);
 export const isChatCardPluginInteraction = (
   pluginId: string | undefined,
   rendererId?: string,

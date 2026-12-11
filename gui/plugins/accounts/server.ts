@@ -416,8 +416,10 @@ export default async function plugin(room: RoomPluginApi) {
   // When each limit was noted and each running turn began, since this start. They tell a limit that has lifted.
   const limitedAt = new Map<string, number>();
   const turnBegan = new Map<string, number>();
-  const claudeLogin = new ClaudeLogin(path.dirname(secretsDir), () =>
-    room.server.experimental_claudeSetupToken?.(),
+  const claudeLogin = new ClaudeLogin(
+    path.dirname(secretsDir),
+    () => room.server.experimental_claudeSetupToken?.(),
+    (message) => room.log.warn(message),
   );
   const adding = new Map<string, Adding>();
   // An unreadable record may own any folder, so none is dropped then.

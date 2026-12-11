@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads, type DbTransaction } from "@cloudroom/db";
-import { defaultReasoningLevel, PERSONAL_PROJECT_ID, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { cliSelectsModel, defaultReasoningLevel, PERSONAL_PROJECT_ID, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import type { CreateThreadRequest, ForkThreadRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./client.js";
@@ -28,7 +28,7 @@ import {
   ROOT_WORKSPACE,
   startFailure,
   takesNoEffort,
-  validateReasoning,
+  resolveSwitchTarget,
   waitQuietSession,
   WEBSITE_CHILD,
   WORKING,
@@ -470,7 +470,7 @@ export class CloudLifecycle {
     const { model, provider } = coreModel(harness, saved.model, capabilities);
     const current = this.hooks.currentReasoning(threadId, saved);
     const levels = reasoningLevels(harness, model, capabilities) as ReasoningLevel[] | undefined;
-    const reasoning = levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current;
+    const reasoning = levels?.length && !cliSelectsModel(harness) ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current;
     const ids = roomIds(capabilities, threadId, thread?.projectId);
     const direct = async () => {
       const from = await client.session(liveSource).catch(() => liveSource !== sourceSessionId ? client.session(sourceSessionId).catch(() => null) : null);
@@ -527,15 +527,11 @@ export class CloudLifecycle {
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
       if (!isCloudProvider(target.providerId))
         throw unsupportedCloudProvider(target.providerId);
-      const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
-      const profile = known ? harnessProfile(known, target.providerId) : null;
-      if (known && !profile) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[target.providerId]} isn't set up in Cloud yet.`);
-      const remote = known ? coreModel(target.providerId, target.model, known) : null;
+      const sandbox = sandboxThread(saved.coreUrl);
+      const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
       const current = this.hooks.currentReasoning(thread.id, saved);
-      const levels = known && remote ? reasoningLevels(target.providerId, remote.model, known) as ReasoningLevel[] | undefined : undefined;
-      const requested = (target.reasoningLevel ?? current) as ReasoningLevel;
-      const reasoning = levels?.length ? reconcileReasoningLevel(requested, levels) : requested;
-      if (known && remote && !(sandboxThread(saved.coreUrl) && (profile?.models === null || target.providerId === "acp-opencode"))) validateReasoning(target.providerId, remote.model, reasoning, known);
+      const remote = known ? resolveSwitchTarget(known, target.providerId, target.model, target.reasoningLevel, current, Boolean(sandbox)) : null;
+      const reasoning = remote?.reasoning ?? target.reasoningLevel ?? current;
       this.rt.host.db.transaction((tx) => {
         // A retry (say, after a sign-in) may have sent the first message again while this switch waited.
         if (binding(tx, thread.id)?.sessionId || command(tx, initial.id)?.state !== initial.state) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");

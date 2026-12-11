@@ -101,7 +101,7 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
             {
                 prompt.revision = prompt.revision.saturating_add(1);
                 let mut updated = prompt_payload(&receipt.input);
-                for key in ["reasoning", "service_tier"] {
+                for key in ["reasoning", "service_tier", "auto_compact_window"] {
                     if updated.get(key).is_none()
                         && let Some(value) = prompt.input.get(key)
                     {

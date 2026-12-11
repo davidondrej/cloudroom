@@ -330,10 +330,12 @@ const turnSubmitTargetSchema = z.discriminatedUnion("mode", [
   z.object({
     mode: z.literal("auto"),
     expectedTurnId: z.string().min(1).nullable(),
+    interrupt: z.boolean().optional(),
   }),
   z.object({
     mode: z.literal("steer"),
     expectedTurnId: z.string().min(1).nullable(),
+    interrupt: z.boolean().optional(),
   }),
 ]);
 export type TurnSubmitTarget = z.infer<typeof turnSubmitTargetSchema>;

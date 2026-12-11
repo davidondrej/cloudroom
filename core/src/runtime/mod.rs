@@ -537,7 +537,7 @@ pub struct Handle {
     baseline: Arc<Mutex<Option<String>>>,
     /// The model Claude runs now: its launch model, then each one a prompt switched it to (`set_model`).
     live_model: Arc<Mutex<String>>,
-    /// Last `autoCompactWindow` applied to Claude via `apply_flag_settings`, to log only changes.
+    /// Last `CLAUDE_CODE_AUTO_COMPACT_WINDOW` applied to Claude via `apply_flag_settings`, to clear/log only changes.
     auto_compact_window: Arc<Mutex<Option<u64>>>,
     /// ACP agent capabilities from `initialize`; empty for other harnesses.
     acp: Arc<Mutex<Value>>,
@@ -875,6 +875,9 @@ impl Handle {
     pub(super) fn set_live_model(&self, model: &str) {
         *self.live_model.lock().unwrap() = model.to_owned();
     }
+    pub(super) fn auto_compact_window(&self) -> Option<u64> {
+        *self.auto_compact_window.lock().unwrap()
+    }
     pub(super) fn note_auto_compact_window(&self, window: Option<u64>) -> bool {
         let mut current = self.auto_compact_window.lock().unwrap();
         if *current == window {
@@ -1031,7 +1034,7 @@ impl Handle {
             Kind::Fx => fx::send(self, request, input).await.map(|()| Vec::new()),
         }
     }
-    pub async fn steer(&self, request: &str, text: &str) -> io::Result<()> {
+    pub async fn steer(&self, request: &str, text: &str, interrupt: bool) -> io::Result<()> {
         let state = self.process.progress.borrow().clone();
         if state.request.as_deref() != Some(request) || state.finished {
             return Err(io::Error::new(
@@ -1042,7 +1045,7 @@ impl Handle {
         match self.kind {
             Kind::Codex => codex::steer(self, state, text).await,
             Kind::Pi => pi::steer(self, request, text).await,
-            Kind::Claude => claude::steer(self, request, text).await,
+            Kind::Claude => claude::steer(self, request, text, interrupt).await,
             Kind::Cursor
             | Kind::OpenCode
             | Kind::Hermes

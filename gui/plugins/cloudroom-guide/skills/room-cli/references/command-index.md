@@ -86,6 +86,12 @@ This index lists every command path that the core CLI registers. Read the task-s
 
 - `room-cli status`
 
+## usage
+
+- `room-cli usage [THREAD_ID] [--days|--threads] [--json]`
+
+Shows the account's Cloud Credits and last-7-day history (`--days`, `--threads`, or one thread's hours). `Idle burn` (per thread in `usage --threads --json`) is estimated sandbox CPU credits spent while no agent turn was working, already included in sandbox totals; `No command running` (in `thread show --credits`) is credits from CPU minutes outside any recorded shell command span.
+
 ## settings
 
 - `room-cli settings`

@@ -4,12 +4,18 @@ import { errorCode } from "./telemetry.js";
 describe("errorCode", () => {
   // Approving this computer's Claude login for Cloud fails in four ways, each with its own code.
   it.each([
-    ["Sign in to Claude Code on this computer first: run `claude`, then try again.", "signed_out"],
+    [
+      "Sign in to Claude Code on this computer first: run `claude`, then try again.",
+      "signed_out",
+    ],
     [
       "Couldn't read this computer's Claude login. Run `claude auth status` in a terminal, then try again.",
       "mac_login_unreadable",
     ],
-    ["Couldn't confirm which Claude account you approved. Try again.", "unconfirmed"],
+    [
+      "Couldn't confirm which Claude account you approved. Try again.",
+      "unconfirmed",
+    ],
     [
       "Your browser approved a different Claude account than this computer uses. Sign out of claude.ai or open the link in a private window, then approve with a@b.co.",
       "different_account",
@@ -25,4 +31,11 @@ describe("errorCode", () => {
   ])("%s", (message, code) => {
     expect(errorCode(new Error(message))).toBe(code);
   });
+});
+
+it("prefers a typed telemetry code over the message", () => {
+  const error = Object.assign(new Error("Claude sign-in failed: a@b.co"), {
+    telemetryCode: "cli_outdated",
+  });
+  expect(errorCode(error)).toBe("cli_outdated");
 });

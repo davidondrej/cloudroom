@@ -144,6 +144,7 @@ function fallbackName(
 }
 
 function AccountRow({
+  provider,
   account: loaded,
   limits,
   index,
@@ -156,6 +157,7 @@ function AccountRow({
   onSignInAgain,
   signingIn,
 }: {
+  provider: Provider;
   account: AccountView;
   // The limits every row of this agent shows, in order, each as it looks when the account doesn't report it.
   limits: Limit[];
@@ -213,12 +215,15 @@ function AccountRow({
   const local = account.id === LOCAL;
   // A name belongs to a login, so "This Mac" needs one to be named.
   const renamable = !local || account.email !== null;
+  // Only Claude reads this computer's login directly from `~/.claude.json`; Cursor offline and Codex API-key logins can have no email.
+  const localSignedOut = local && provider === "claude-code" && account.email === null;
   // Privacy mode hides emails. A name the user wrote stays.
   const real = account.name ?? fallbackName(account, index, computer);
   const fallback = hideEmail(fallbackName(account, index, computer), privacy);
   const name = hideEmail(real, privacy);
   const detail = [
     real === account.email ? null : hideEmail(account.email ?? "", privacy),
+    localSignedOut ? "Not signed in" : null,
     account.plan,
     local && account.name ? fallback : null,
   ]
@@ -392,42 +397,64 @@ function AccountRow({
           </Button>
         ) : null}
       </div>
-      {/* "This Mac" signed out has nothing to do: no login to name, and the computer's own login is never removed here. */}
-      <DropdownMenu modal={false}>
-        <DropdownMenuTrigger asChild disabled={!renamable}>
+      {/* "This Mac" signed out has nothing to do: keep ⋯ visibly disabled with a tooltip and no hover highlight. */}
+      {renamable ? (
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-7 shrink-0 text-muted-foreground opacity-50 transition-opacity duration-200 focus-visible:opacity-100 group-hover/account:opacity-100 data-[state=open]:opacity-100"
+              aria-label="Account actions"
+            >
+              <Icon name="MoreHorizontal" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="end"
+            // Keep focus on the rename field instead of the menu button.
+            onCloseAutoFocus={(event) => event.preventDefault()}
+          >
+            <DropdownMenuItem onSelect={() => setEditing(true)}>
+              <Icon name="Edit" /> Rename
+            </DropdownMenuItem>
+            {onSignInAgain ? (
+              <DropdownMenuItem disabled={signingIn} onSelect={onSignInAgain}>
+                <Icon name="RotateCcw" /> Sign in again
+              </DropdownMenuItem>
+            ) : null}
+            {/* Removing This Mac signs the computer out, so it asks first. */}
+            {onRemove ? (
+              <DropdownMenuItem
+                onSelect={onRemove}
+                className="text-destructive-text focus:text-destructive-text"
+              >
+                <Icon name="Trash2" /> Remove
+              </DropdownMenuItem>
+            ) : null}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
+        <span
+          className="shrink-0"
+          onClick={(event) => event.stopPropagation()}
+          title={
+            localSignedOut
+              ? `Sign in to Claude Code on this ${computer.name} first`
+              : "No account actions available"
+          }
+        >
           <Button
             variant="ghost"
             size="icon"
-            className="size-7 shrink-0 text-muted-foreground opacity-50 transition-opacity duration-200 focus-visible:opacity-100 group-hover/account:opacity-100 data-[state=open]:opacity-100"
+            disabled
+            className="size-7 text-muted-foreground disabled:opacity-25"
             aria-label="Account actions"
           >
             <Icon name="MoreHorizontal" />
           </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          // Keep focus on the rename field instead of the menu button.
-          onCloseAutoFocus={(event) => event.preventDefault()}
-        >
-          <DropdownMenuItem onSelect={() => setEditing(true)}>
-            <Icon name="Edit" /> Rename
-          </DropdownMenuItem>
-          {onSignInAgain ? (
-            <DropdownMenuItem disabled={signingIn} onSelect={onSignInAgain}>
-              <Icon name="RotateCcw" /> Sign in again
-            </DropdownMenuItem>
-          ) : null}
-          {/* Removing This Mac signs the computer out, so it asks first. */}
-          {onRemove ? (
-            <DropdownMenuItem
-              onSelect={onRemove}
-              className="text-destructive-text focus:text-destructive-text"
-            >
-              <Icon name="Trash2" /> Remove
-            </DropdownMenuItem>
-          ) : null}
-        </DropdownMenuContent>
-      </DropdownMenu>
+        </span>
+      )}
     </div>
   );
 }
@@ -1047,6 +1074,7 @@ function AccountsSection({
             {accounts.map((account, index) => (
               <AccountRow
                 key={account.id}
+                provider={provider}
                 account={account}
                 limits={limits}
                 index={index}

@@ -51,6 +51,7 @@ export interface UpdateInventory {
 
 interface UseUpdateInventoryOptions {
   enabled?: boolean;
+  includeCreating?: boolean;
 }
 
 export function buildUpdateInventoryProviderIssues(
@@ -71,13 +72,16 @@ export function useUpdateInventory(
   const enabled = options?.enabled ?? true;
   const systemVersionQuery = useSystemVersion({ enabled });
   const systemConfigQuery = useSystemConfig({ enabled });
-  const hostsQuery = useHosts({ enabled });
+  const hostsQuery = useHosts({ enabled, includeCreating: options?.includeCreating });
   const { desktopInfo, isDesktop } = useDesktopUpdateInfo();
   const pluginAttentionCount = pluginsNeedingAttention(
     usePluginList({ enabled }).data?.plugins ?? [],
   ).length;
 
-  const hosts = useMemo(() => hostsQuery.data ?? [], [hostsQuery.data]);
+  const hosts = useMemo(
+    () => hostsQuery.data?.filter(host => host.lifecycle.phase !== "creating") ?? [],
+    [hostsQuery.data],
+  );
   const updateHosts = updateInventoryHosts(hosts);
   const connectedHosts = updateHosts.filter(
     (host) => host.status === "connected",

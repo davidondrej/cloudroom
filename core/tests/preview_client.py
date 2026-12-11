@@ -369,6 +369,78 @@ class WindowsPathTests(unittest.TestCase):
                          'BB_SERVER_PORT', 'BB_SERVER_HEADERS', 'CLOUDROOM_SERVER_URL',
                          'CLOUDROOM_ROOM_CLI', 'CLOUDROOM_PREVIEW_START'):
             self.assertNotIn(stripped, env)
+        # The Scheduled Task's pythonw.exe hands jobs its console python.exe, so browser-harness output reaches them (#4241).
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ('pythonw.exe', 'python.exe'):
+                Path(folder, name).touch()
+            with mock.patch.object(preview.sys, 'executable', str(Path(folder, 'pythonw.exe'))):
+                self.assertEqual(preview.windows_job_env('echo hi', {})['ROOM_PYTHON'], str(Path(folder, 'python.exe')))
+
+    def test_read_only_hides_every_private_data_path(self):
+        """Security fix: Windows Read-only and Ask first label NO_READ_UP each path privateDataPaths() hides from sandboxed
+        agents (macOS hides the whole data folder), so a cloud agent can't read added Claude logins or plugin keys. Tools stay readable."""
+        private = ['auth.json', 'config.json', 'env.json', 'machine-environment-key', 'desktop-browser-broker.json', 'thread-shares.json',
+                   'bb.db', 'search.db-wal', 'cloudroom.db-journal', 'history/t.jsonl', 'cache/cloud/t.json', 'search/index',
+                   'chat-file-copies/a.png', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
+                   'plugins/accounts/antigravity-local-backup.json', 'plugins/accounts/antigravity-mac-cloud-1/token',
+                   'plugins/accounts/profiles/p1/.credentials.json', 'plugins/snapshots/s.json', 'plugins/github/secrets/.http-token',
+                   'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519']
+        with tempfile.TemporaryDirectory() as home:
+            data = Path(home).resolve() / 'data'
+            shared = ['bin/room-cli', 'browser-harness/python.exe', 'worktrees/w/a.txt', 'attachments/p/a.png', 'AGENTS.md',
+                      'plugins/accounts/profiles/p1/settings.json']  # On Windows a hard link to the user's own ~/.claude file.
+            for name in (*private, *shared):
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_text('x')
+            labels = {}
+            with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.setdefault(Path(path), (sddl, propagate))):
+                preview.windows_protect_data(data)
+            # Hidden now: by its own label, or a folder label that reached all the folder held (propagate).
+            hidden = lambda path: any('NR' in labels.get(p, ('', 0))[0] and (p == path or labels[p][1]) for p in (path, *path.parents))
+            self.assertEqual([name for name in private if not hidden(data / name)], [])
+            self.assertEqual([name for name in shared if hidden(data / name) or any(data / name in (p, *p.parents) for p in labels)], [])
+            # The app saves a token by renaming a temp file over it, and a renamed file keeps its own label: so the folders
+            # that hold private files themselves get a label for what is made in them later, and nothing else.
+            accounts = data / 'plugins/accounts'
+            self.assertEqual({path: label for path, label in labels.items() if 'IO' in label[0]},
+                             {data: (preview.WINDOWS_NEW_FILES_HIDDEN, False), **{path: (preview.WINDOWS_NEW_ITEMS_HIDDEN, False) for path in
+                                                                                 (accounts, accounts / 'profiles', accounts / 'profiles/p1')}})
+            # A folder that holds secrets is made first, so what is made in it while a command runs inherits its label.
+            fresh = Path(home).resolve() / 'fresh'
+            fresh.mkdir()
+            with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.setdefault(Path(path), (sddl, propagate))):
+                preview.windows_protect_data(fresh)
+            self.assertEqual([name for name in (*preview.WINDOWS_PROTECTED_FOLDERS, 'plugins/accounts/profiles') if (fresh / name) not in labels], [])
+            self.assertIn(fresh / 'plugins/provider-uncensored/bridge-data/pi-home', labels)  # Before Pi's first turn writes its token.
+            # A private path that can't be labeled stops the command; one that is gone, or another Mac's install, does not.
+            (Path(home) / '.cloudroom-machines').mkdir()
+            def fail(error, name='auth.json'):
+                def label(path, sddl, propagate=True):
+                    if Path(path).name == name:
+                        raise error
+                with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=label):
+                    preview.windows_protect_data(data)
+            with self.assertRaisesRegex(PermissionError, "couldn't hide auth.json"):
+                fail(PermissionError(5, 'Access is denied'))
+            with self.assertRaisesRegex(PermissionError, "couldn't hide accounts"):
+                fail(PermissionError(5, 'Access is denied'), 'accounts')
+            fail(FileNotFoundError(2, 'gone'))
+            fail(PermissionError(5, 'Access is denied'), '.cloudroom-machines')
+            # A plugin snapshot restore deletes a plugin's secrets and copies them back while the helper runs: a new folder.
+            secrets, calls = data / 'plugins/github/secrets', []
+            with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: calls.append(Path(path))):
+                preview.windows_protect_data(data)
+                calls.clear()
+                preview.windows_protect_data(data)
+                self.assertNotIn(secrets, calls)  # A folder is labeled once per run.
+                secrets.rename(secrets.with_name('secrets-old'))  # Kept, so the new folder can't reuse its inode.
+                secrets.mkdir()
+                preview.windows_protect_data(data)
+                self.assertIn(secrets, calls)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows helper lifecycle')
@@ -629,6 +701,12 @@ class MacJobTests(unittest.TestCase):
             (agents / 'app.getbb.host-daemon.old.plist').write_bytes(
                 plistlib.dumps({'EnvironmentVariables': {'BB_DATA_DIR': str(home / 'old-machine')}}))
             (agents / 'app.getbb.host-daemon.broken.plist').write_text('<?xml version="1.0"?><plist><dict>')
+            # Security fix: the desktop app's profile holds the built-in browser's logins as plain-text cookies. One
+            # channel's is a link, hidden where it points; the others are hidden even before they exist.
+            support = home / 'Library' / 'Application Support'
+            (disk / 'profile').mkdir()
+            support.mkdir(parents=True)
+            (support / 'Cloudroom').symlink_to(disk / 'profile')
             with mock.patch.dict(os.environ, {'HOME': str(home)}):
                 args = preview.read_only(data, home / 'temp', 'helper.read-only', 'helper.read-only.job')
         params = dict(args[n + 1].split('=', 1) for n, arg in enumerate(args) if arg == '-D')
@@ -637,6 +715,7 @@ class MacJobTests(unittest.TestCase):
         self.assertEqual(group('MACHINE_'), {
             machines, machines / 'pro.cloudroom.run', legacy_machines, legacy_machines / 'legacy.cloudroom.run',
             disk / 'air', home / 'new-machine', home / 'old-machine',
+            disk / 'profile', support / 'Cloudroom Nightly', support / 'Cloudroom Dev',
         })
         profile = args[args.index('-p') + 1]
         # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
@@ -646,8 +725,8 @@ class MacJobTests(unittest.TestCase):
         self.assertIn('(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))', profile)
         self.assertIn('(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))', profile)
         self.assertTrue(all(f'(subpath (param "{key}"))' in profile for key in params if key.startswith(('FOLDER_', 'MACHINE_'))))
-        # The tools exception reopens only this app's tools. Machine installs and old key copies come last, so neither the
-        # tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
+        # The tools exception reopens only this app's tools. Machine installs, desktop profiles and old key copies come last,
+        # so neither the tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
         order = [profile.index(rule) for rule in ('(deny file-read* (subpath (param "FOLDER_0"))', preview.READ_ONLY_TOOLS,
                                                     '(deny file-read* file-write* (subpath (param "MACHINE_0"))')]
         self.assertEqual(order, sorted(order))
@@ -676,6 +755,13 @@ class MacJobTests(unittest.TestCase):
                 for name in ('cloudroom.x.sh', 'cloudroom.d/history/chat.js', 'cloudroom.h.sh', 'cloudroom.f.sh'):
                     self.assertIsNone(read(name), name)
                 self.assertEqual(read('run.sh'), 'echo hi')
+                # Nor from the desktop app's profile, which holds the built-in browser's logins. Its path has a space,
+                # so the command names the script from inside it.
+                profile = home / 'Library' / 'Application Support' / 'Cloudroom'
+                profile.mkdir(parents=True)
+                (profile / 'run.sh').write_text('echo profile')
+                for cwd, expected in ((profile, None), (temp, 'echo hi')):
+                    self.assertEqual(preview.script_of({'command': 'sh run.sh', 'cwd': str(cwd)}, data), expected)
                 (temp / 'lib.js').mkdir()  # A folder named like a script is skipped, as before.
                 self.assertEqual(read(f'lib.js {temp / "run.sh"}'), 'echo hi')
                 if sys.platform != 'darwin':

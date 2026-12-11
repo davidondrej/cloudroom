@@ -79,13 +79,15 @@ interface ExistingThreadExecutionPlan {
 }
 
 export function resolveExistingThreadPermissionMode(
-  deps: Pick<AppDeps, "db" | "providerRegistry">,
+  deps: Pick<AppDeps, "db" | "providerRegistry"> &
+    Partial<Pick<AppDeps, "historyStore">>,
   threadId: string,
 ): PermissionMode {
   const thread = getThread(deps.db, threadId);
   if (!thread) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
   }
+  rehydrateThreadJournalToSqlite(deps.db, thread.id, deps.historyStore);
   const projectDefaults = getProjectExecutionDefaults(deps.db, {
     projectId: thread.projectId,
   });
@@ -95,6 +97,9 @@ export function resolveExistingThreadPermissionMode(
     thread.parentThreadId !== null
       ? getThread(deps.db, thread.parentThreadId)
       : null;
+  if (parentThread !== null) {
+    rehydrateThreadJournalToSqlite(deps.db, parentThread.id, deps.historyStore);
+  }
   const lastExecutionPermissionMode = getLastExecutionOptions(
     deps,
     thread.id,
@@ -383,6 +388,9 @@ export async function resolveExistingThreadExecutionPlan(
     thread.parentThreadId !== null
       ? getThread(deps.db, thread.parentThreadId)
       : null;
+  if (parentThread !== null) {
+    rehydrateThreadJournalToSqlite(deps.db, parentThread.id, deps.historyStore);
+  }
   const parentExecution =
     parentThread !== null
       ? getLastExecutionOptions(deps, parentThread.id)

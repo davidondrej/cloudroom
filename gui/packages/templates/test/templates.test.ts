@@ -40,6 +40,9 @@ describe("@cloudroom/templates", () => {
 
     expect(guide).toContain("@thread:thr_abc123");
     expect(guide).toContain("do not construct thread URLs manually");
+    expect(guide).toContain("Idle burn");
+    expect(guide).toContain("No command running");
+    expect(guide).toContain("usage --threads --json");
   });
 
   it("renders agent thread messages without inline reply guidance", () => {

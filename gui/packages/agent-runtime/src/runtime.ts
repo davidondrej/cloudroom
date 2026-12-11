@@ -2381,6 +2381,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       options: execOpts,
       contributedEnv,
       instructions,
+      interrupt,
     }) {
       return runThreadOperation({
         threadId,
@@ -2439,6 +2440,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             expectedTurnId,
             input,
             clientRequestId,
+            ...(interrupt ? { interrupt: true } : {}),
             options: toProviderExecutionContext({
               envVars: resolvedEnvironment.envVars,
               execOpts,

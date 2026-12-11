@@ -11,7 +11,7 @@ and each spawn and wait saves progress for the scan's progress card (room-cli lo
                                           archived or never-started (pending 5 minutes) reader once; prints "done" (and
                                           writes DIR/lines.txt, without chat IDs that are not in a reader's slice) or
                                           "running: N/M read, F failed, P not started yet"; a failed room-cli read is retried until --max, then it exits with the error.
-                                          At "done", it names readers Cloud refused (a missing agent login, a monthly, hourly or 24-hour thread cap)
+                                          At "done", it names readers that could not run and why (a failed retry spawn, or Cloud's error or wait notice)
   readers.py archive DIR               -> archives every reader thread
 
 Other scans reuse it (the Cyber scan): SCAN_READER_PROMPT, SCAN_TITLE and SCAN_READER_REASONING, set on spawn, replace
@@ -30,7 +30,6 @@ NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the C
 CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
 PENDING = 300  # seconds a reader may wait to start; past it, it is restarted once, then failed (#2515)
 WAVE = 3  # readers started at once on the user's own VPS: 31 at once took one offline before its busy check saw them
-REFUSED = re.compile(r"^Connect your .+ in Cloud\b|new cloud threads (?:this month|in the last (?:hour|24 hours))", re.I)  # Cloud's texts for these (#3354, #3321, #3827)
 
 
 def cli(*args, check=False, timeout=None):
@@ -87,12 +86,22 @@ def starting(state, status):
                for r in state["readers"].values() if "output" not in r)
 
 
+def cli_error(e):
+    """One-line reason from a failed room-cli call; never reads e.cmd, which holds the chat-containing prompt (#2376)."""
+    if isinstance(e, subprocess.CalledProcessError):
+        lines = [line.strip() for line in (e.stderr or "").splitlines() if line.strip()]
+        errors = [line[7:].strip() for line in lines if line.startswith("Error: ") and line[7:].strip()]
+        fallback = [line for line in lines if line != "Error:"]
+        return errors[-1] if errors else (fallback[-1] if fallback else f"room-cli exited with status {e.returncode}")
+    return "room-cli returned unreadable output"
+
+
 def start_all(d, state, names, status=None):
     for n in names:
         try:
             got = start(d, state, n)
-        except subprocess.CalledProcessError as e:  # never print e: it holds the spawn command and its chat-containing prompt (#2376)
-            why = ((e.stderr or "").strip().splitlines() or [f"room-cli exited with status {e.returncode}"])[-1]
+        except (subprocess.CalledProcessError, ValueError) as e:  # never print e: it holds the spawn command and its chat-containing prompt (#2376)
+            why = cli_error(e)
             fix = "Cloud readers need Cloudroom sign-in: ask the user to sign in, then run" if "sign in" in why.lower() and "cloudroom" in why.lower() else "Run"
             sys.exit(f"Reader {n} could not start: {why}\n{len(state['readers'])} reader threads created. {fix} the same command again: it starts only the missing readers.")
         if status is not None:
@@ -213,22 +222,38 @@ def heading(d, state, n):
 
 
 def refusals(state, end):
-    """At "done": Cloud's refusal of each reader that read nothing, while `thread show` still says error or pending (a
-    missing agent login, a monthly, hourly or 24-hour thread cap). At most 5 s a reader and 15 s in all, never past --max."""
+    """At "done": why each reader that read nothing could not run (a failed retry spawn, or Cloud's error/wait notice
+    while `thread show` still says error or pending). At most 5 s a reader and 15 s in all, never past --max."""
     found, stop = {}, min(end, time.time() + 15)
     for n, r in state["readers"].items():
+        if r["output"]:
+            continue
+        if r.get("refused"):
+            found[n] = r["refused"]
+            continue
+        if r.get("last"):
+            continue
         budget = min(5, stop - time.time())
-        if r["output"] or budget <= 0:
+        if budget <= 0:
             continue
         try:
             got = json.loads(cli("thread", "show", r["id"], "--no-pr", "--json", check=True, timeout=budget).stdout)
             cloud = got.get("cloud") or {}
-            why = (cloud.get("error") or cloud.get("waiting") or got.get("lastError") or "").strip()
-            if (got.get("thread") or {}).get("status") in ("error", "pending") and REFUSED.search(why):
-                found[n] = why.splitlines()[0]
+            why = next((s.strip() for s in (cloud.get("error"), cloud.get("waiting"), got.get("lastError")) if isinstance(s, str) and s.strip()), "")
+            if not why and cloud.get("reconnecting"):
+                why = "Cloudroom can't reach this thread's cloud"
+            if (got.get("thread") or {}).get("status") in ("error", "pending") and why:
+                found[n] = why.splitlines()[0].strip()
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, AttributeError):
             pass
     return found
+
+
+def not_checked(r, refused):
+    last = r.get("last")
+    if last and refused and last != refused:
+        return f"{last}; retry failed: {refused}"
+    return last or refused or ("never started" if r.get("stuck") else "no output")
 
 
 def wait(d, limit=540):
@@ -262,8 +287,9 @@ def wait(d, limit=540):
                 try:
                     status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
                     continue
-                except (subprocess.CalledProcessError, ValueError):  # Cloud unreachable; never print e: it holds the prompt (#2376)
+                except (subprocess.CalledProcessError, ValueError) as e:  # Cloud unreachable or start refused; never print e: it holds the prompt (#2376)
                     stuck = True
+                    r["refused"] = cli_error(e)
             # the last try: an answer with no line (a usage limit message) is a failed reader (#2515)
             r["output"], r["stuck"], r["last"] = "", stuck, error[1] if error else output.splitlines()[-1] if output else ""
         save(d, state)
@@ -274,7 +300,7 @@ def wait(d, limit=540):
         if finished:
             refused = refusals(state, end)
             with open(os.path.join(d, "lines.txt"), "w", encoding="utf-8") as f:  # other scans list a failed reader's repo, never as clean
-                f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + (r.get("last") or refused.get(n) or ("never started" if r.get("stuck") else "no output")))
+                f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + not_checked(r, refused.get(n)))
                                     for n, r in state["readers"].items() if r["output"] or state.get("title")))
             failed = [n for n, r in state["readers"].items() if not r["output"]]
             stuck = [n for n, r in state["readers"].items() if r.get("stuck")]

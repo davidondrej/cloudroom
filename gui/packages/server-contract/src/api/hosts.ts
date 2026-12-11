@@ -107,6 +107,12 @@ export const hostActionResponseSchema = z
   .strict();
 export type HostActionResponse = z.infer<typeof hostActionResponseSchema>;
 
+/** Older servers return only ok. */
+export type HostDeleteResponse = HostActionResponse & (
+  | { removal?: "removed" }
+  | { removal: "pending" | "failed"; message: string }
+);
+
 export const hostRetryUpdateResponseSchema = hostActionResponseSchema;
 export type HostRetryUpdateResponse = z.infer<
   typeof hostRetryUpdateResponseSchema

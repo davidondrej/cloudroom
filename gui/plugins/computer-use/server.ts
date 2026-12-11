@@ -574,9 +574,14 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     tool: string;
     purpose: string | null;
     status: HostStatus;
+    hostId: string;
   }): Promise<PluginCliResult | null> {
     const { threadId, app } = args;
     if (await isThreadGranted(threadId)) return null;
+    // Fetched before the pending check, so nothing awaits between that check and pending.set.
+    const icon = pending.has(threadId)
+      ? null
+      : await host.call("appIcon", { key: app.key }, { hostId: args.hostId, timeoutMs: 5_000 }).catch(() => null);
     let entry = pending.get(threadId);
     if (!entry) {
       const startedAt = Date.now();
@@ -586,6 +591,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
         title: "Allow this thread to use Computer Use?",
         payload: {
           app,
+          ...(icon ? { icon } : {}),
           tool: args.tool,
           purpose: args.purpose,
           platform: args.status.platform,
@@ -737,7 +743,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
           "app_busy",
           `${app.name} is being used by @thread:${holder.threadId}. Wait a minute or pick another app.`,
         );
-      const blocked = await approveThread({ threadId, app, tool, purpose, status });
+      const blocked = await approveThread({ threadId, app, tool, purpose, status, hostId });
       if (blocked) return blocked;
     }
     if (app && control) busy.set(app.key, { threadId, at: Date.now() });

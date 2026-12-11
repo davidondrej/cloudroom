@@ -153,6 +153,16 @@ struct Derived {
     /// Missing in snapshots from before token counting: their base is unknown, so the next reading only sets it.
     #[serde(default)]
     tokens_restored: Option<bool>,
+    #[serde(default)]
+    auto_compact_window: Option<u64>,
+}
+
+/// Explicit auto-compact window change: `Some(Some(w))` sets `w` (>= 100k), `Some(None)` clears (`0`), `None` inherits.
+pub(super) fn auto_compact_window_update(input: &Value) -> Option<Option<u64>> {
+    input
+        .get("auto_compact_window")
+        .and_then(Value::as_u64)
+        .map(|w| (w >= 100_000).then_some(w))
 }
 
 impl Derived {
@@ -182,6 +192,7 @@ impl Derived {
             replies: s.replies.clone(),
             tokens: s.tokens,
             tokens_restored: Some(s.tokens_restored),
+            auto_compact_window: s.auto_compact_window,
         }
     }
 
@@ -210,6 +221,7 @@ impl Derived {
         s.replies = self.replies;
         s.tokens = self.tokens;
         s.tokens_restored = self.tokens_restored.unwrap_or(true);
+        s.auto_compact_window = self.auto_compact_window;
     }
 }
 
@@ -573,6 +585,9 @@ impl Local {
                         session.recovery_attempted = false; // A new user request permits one recovery.
                         session.usage_limited = false;
                         session.usage_resets_ms = None;
+                        if let Some(window) = auto_compact_window_update(&receipt.input) {
+                            session.auto_compact_window = window;
+                        }
                         session.resume_plan_only = false;
                         // Only the resume loop's own prompt counts toward the cap, not a notice, switch, or user's.
                         if session.resume_loop.as_deref().is_some_and(|id| {
@@ -809,6 +824,9 @@ impl Local {
                 if let Some(replacement) = record.data.get("replacement").filter(|v| !v.is_null()) {
                     let receipt: Receipt = serde_json::from_value(replacement.clone())?;
                     if !session.receipts.contains_key(&receipt.request_id) {
+                        if let Some(window) = auto_compact_window_update(&receipt.input) {
+                            session.auto_compact_window = window;
+                        }
                         prompt::apply(&mut session.prompts, &receipt);
                         session.queue.push(receipt.request_id.clone());
                         session.receipts.insert(receipt.request_id.clone(), receipt);

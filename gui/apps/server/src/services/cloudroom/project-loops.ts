@@ -6,6 +6,7 @@ import { getAppSettings, getProject } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
+import { resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import { envRefusal, cloudRepository, localFiles, localProjectPath, pack, projectRemote, workspaceId, workspaceName } from "./project-copy.js";
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
@@ -32,7 +33,7 @@ export async function packedEnv(root: string | undefined, repository: string | n
 
 /** What a Cloud loop made from a project needs, which a Cloud thread start sends too (ADR 20261101-004659): its GitHub repo,
  *  folder, .env files, and the app's system prompt and guards. The website adds the agent. */
-export async function projectLoopSettings(deps: Deps, projectId: string, vps: boolean): Promise<Record<string, unknown>> {
+export async function projectLoopSettings(deps: Deps, projectId: string, vps: boolean, model?: string): Promise<Record<string, unknown>> {
   const project = getProject(deps.db, projectId);
   if (!project) throw new ApiError(404, "cloud_automation", "Project not found.");
   const root = localProjectPath(deps, project.id);
@@ -41,9 +42,11 @@ export async function projectLoopSettings(deps: Deps, projectId: string, vps: bo
   if (!repository) throw new ApiError(400, "cloud_automation", "This project needs a GitHub or GitLab.com remote. Create its Cloud loop from a Cloud thread in it instead.");
   const settings = getAppSettings(deps.db), systemPrompt = cloudroomSystemPrompt(deps.db, "cloud", { vps });
   const env = await packedEnv(root, repository);
+  const autoCompactWindow = await resolveClaudeAutoCompactWindowForCloud("loop", projectId, model ?? "", () => {});
   return {
     repository, workspace: workspaceId(project.id), folder: workspaceName(project.name), project_name: project.name,
     ...(env === null ? {} : { env }),
+    ...(autoCompactWindow && autoCompactWindow >= 100_000 ? { auto_compact_window: autoCompactWindow } : {}),
     start: { command_guard_enabled: settings.commandGuardEnabled, strip_ai_co_authors: settings.stripAiCoAuthorsEnabled, ...(systemPrompt ? { system_prompt: systemPrompt } : {}) },
   };
 }

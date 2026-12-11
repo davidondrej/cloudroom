@@ -1,5 +1,6 @@
 import {
   COMPUTER,
+  DEFAULT_PROMPT_SUGGESTION_PROMPT,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
 } from "@cloudroom/domain";
@@ -11,6 +12,8 @@ import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 import { wsManager } from "@/lib/ws";
 import {
   cloudApi,
+  cloudModelOptions,
+  type CloudModels,
   CloudError,
   SignedOutError,
   type CloudAttachmentRef,
@@ -23,6 +26,10 @@ import { CloudAutomations } from "./cloud-automations";
 import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
 import { CloudPlugins } from "./cloud-plugins";
+import {
+  CloudPromptSuggestions,
+  extractCloudStyleSamples,
+} from "./cloud-prompt-suggestion";
 import {
   CloudThreadEvents,
   cloudPromptHistory,
@@ -67,6 +74,7 @@ const PROJECTS_TTL_MS = 60_000;
 const SIDEBAR_REFRESH_MS = 60_000;
 const SIGNAL_DEBOUNCE_MS = 400;
 const READ_STORAGE_KEY = "cloudroom:mac-off-read-v1";
+const PREFS_STORAGE_KEY = "cloudroom:mac-off-prefs-v1";
 const READ_MAX_ENTRIES = 500;
 const WAKE_MS = 90_000;
 const FIRST_ROWS_MS = 1500;
@@ -85,148 +93,46 @@ const AUTO_RETRIES = 3;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const NEEDS_MAC = `This needs your ${COMPUTER} for now. Open Cloudroom on your ${COMPUTER} and try again.`;
 
-const FALLBACK_REASONING = (levels: string[]) =>
-  levels.map((reasoningEffort) => ({
-    reasoningEffort,
-    description: `${reasoningEffort} reasoning effort`,
-  }));
-
-const FALLBACK_CLOUD_PROVIDERS: Json[] = [
-  {
-    id: "claude-code",
-    pluginId: "claude-code",
-    displayName: "Claude Code",
-    logoUrl: null,
-    maintenance: { health: false, usage: false, installation: false },
-    capabilities: {
-      supportsThreadArchive: true,
-      supportsThreadRename: true,
-      supportsServiceTier: false,
-      supportsNativeUserQuestion: false,
-      supportsFork: false,
-      supportsSessionRewind: false,
-      permissionModes: ["full"],
-      modelCatalogScope: "host",
-    },
-    composerActions: [],
-    completedTurnDisplay: "collapse",
-    available: true,
+const FALLBACK_CLOUD_PROVIDERS = [
+  ["claude-code", "Claude Code"], ["codex", "Codex"], ["acp-antigravity", "Antigravity"],
+].map(([id, displayName]) => ({
+  id, pluginId: id, displayName, logoUrl: null,
+  maintenance: { health: false, usage: false, installation: false },
+  capabilities: {
+    supportsThreadArchive: true, supportsThreadRename: true, supportsServiceTier: false,
+    supportsNativeUserQuestion: false, supportsFork: false, supportsSessionRewind: false,
+    permissionModes: ["full"], modelCatalogScope: "host",
   },
-  {
-    id: "codex",
-    pluginId: "codex",
-    displayName: "Codex",
-    logoUrl: null,
-    maintenance: { health: false, usage: false, installation: false },
-    capabilities: {
-      supportsThreadArchive: true,
-      supportsThreadRename: true,
-      supportsServiceTier: false,
-      supportsNativeUserQuestion: false,
-      supportsFork: false,
-      supportsSessionRewind: false,
-      permissionModes: ["full"],
-      modelCatalogScope: "host",
-    },
-    composerActions: [],
-    completedTurnDisplay: "collapse",
-    available: true,
-  },
-];
+  composerActions: [], completedTurnDisplay: "collapse", available: true,
+}));
 
+// Last resort for a phone without a saved Mac catalog or a running sandbox.
 const FALLBACK_CLOUD_MODELS: Record<string, Json[]> = {
   "claude-code": [
-    {
-      id: "claude-opus-5-5[1m]",
-      model: "claude-opus-5-5[1m]",
-      displayName: "Opus 5.5 (1M)",
-      description: "Opus 5.5 with 1M context",
-      supportedReasoningEfforts: FALLBACK_REASONING([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-      ]),
-      defaultReasoningEffort: "high",
-      isDefault: true,
-    },
-    {
-      id: "claude-opus-5[1m]",
-      model: "claude-opus-5[1m]",
-      displayName: "Opus 5 (1M)",
-      description: "Opus 5 with 1M context",
-      supportedReasoningEfforts: FALLBACK_REASONING([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-      ]),
-      defaultReasoningEffort: "high",
-      isDefault: false,
-    },
-    {
-      id: "claude-sonnet-5",
-      model: "claude-sonnet-5",
-      displayName: "Sonnet 5",
-      description: "Sonnet 5 for everyday coding",
-      supportedReasoningEfforts: FALLBACK_REASONING([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-      ]),
-      defaultReasoningEffort: "medium",
-      isDefault: false,
-    },
-  ],
+    ["claude-opus-5-5[1m]", "Opus 5.5 (1M)", "Opus 5.5 with 1M context"],
+    ["claude-opus-5[1m]", "Opus 5 (1M)", "Opus 5 with 1M context"],
+    ["claude-sonnet-5", "Sonnet 5", "Sonnet 5 for everyday coding"],
+  ].map(([model, displayName, description], index) => ({
+    ...offlineModel(model!, index, true), displayName, description,
+  })),
   codex: [
-    {
-      id: "gpt-6.1-sol",
-      model: "gpt-6.1-sol",
-      displayName: "GPT-6.1 Sol",
-      description: "GPT-6.1 Sol",
-      supportedReasoningEfforts: FALLBACK_REASONING([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-      ]),
-      defaultReasoningEffort: "high",
-      isDefault: true,
-    },
-    {
-      id: "gpt-6.2-astra",
-      model: "gpt-6.2-astra",
-      displayName: "GPT-6.2 Astra",
-      description: "GPT-6.2 Astra",
-      supportedReasoningEfforts: FALLBACK_REASONING([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-      ]),
-      defaultReasoningEffort: "high",
-      isDefault: false,
-    },
-    {
-      id: "gpt-6.1-terra",
-      model: "gpt-6.1-terra",
-      displayName: "GPT-6.1 Terra",
-      description: "GPT-6.1 Terra",
-      supportedReasoningEfforts: FALLBACK_REASONING([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-      ]),
-      defaultReasoningEffort: "medium",
-      isDefault: false,
-    },
-  ],
+    ["gpt-6.1-sol", "GPT-6.1 Sol"],
+    ["gpt-6.2-astra", "GPT-6.2 Astra"],
+    ["gpt-6.1-terra", "GPT-6.1 Terra"],
+  ].map(([model, displayName], index) => ({
+    ...offlineModel(model!, index, false), displayName, description: displayName,
+  })),
 };
+
+function offlineModel(model: string, index: number, claude: boolean) {
+  const levels = ["low", "medium", "high", "xhigh"];
+  if (claude) levels.push("max");
+  return {
+    id: model, model, isDefault: index === 0,
+    defaultReasoningEffort: index === 2 ? "medium" : "high",
+    supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })),
+  };
+}
 
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), {
@@ -314,6 +220,23 @@ function saveReadState(state: ReadState): void {
       READ_STORAGE_KEY,
       JSON.stringify({ baseline: state.baseline, read: trimmed }),
     );
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function loadPreferences(): Json {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    return raw ? object(JSON.parse(raw)) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePreferences(preferences: Json): void {
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(preferences));
   } catch {
     // Ignore storage errors.
   }
@@ -711,11 +634,12 @@ class CloudServer {
   private readonly attachments = new CloudAttachments();
   private readonly interactions: CloudInteractions;
   private readonly automations: CloudAutomations;
+  private readonly promptSuggestions: CloudPromptSuggestions;
   private busy = 0;
   private warmedAt = 0;
   private unsubscribeEvents: (() => void) | null = null;
   private signalTimer: ReturnType<typeof setTimeout> | undefined;
-  private readonly preferences: Json = {};
+  private readonly preferences: Json = loadPreferences();
   private readonly savedCopies = new Map<
     string,
     { at: number; value: Promise<Json | null> }
@@ -738,6 +662,55 @@ class CloudServer {
     this.automations = new CloudAutomations({
       getThreadSummary: (id) => this.summaryById.get(id),
       getProjectName: (projectId) => this.projectNameById.get(projectId) ?? null,
+    });
+    this.promptSuggestions = new CloudPromptSuggestions({
+      getPreferences: async () => {
+        const merged = {
+          ...object((await this.saved("/api/v1/preferences/ui"))?.preferences),
+          ...this.preferences,
+        };
+        const enabled =
+          object(merged["promptSuggestions.enabled"]).value !== false;
+        const rawPrompt = object(merged["promptSuggestions.prompt"]).value;
+        const custom = typeof rawPrompt === "string" ? rawPrompt.trim() : "";
+        return {
+          enabled,
+          prompt:
+            custom && custom !== DEFAULT_PROMPT_SUGGESTION_PROMPT.trim()
+              ? custom
+              : undefined,
+        };
+      },
+      getPurpose: async (threadId) => {
+        const entry =
+          (await this.saved(`/api/v1/threads/${threadId}`)) ??
+          (await this.savedEntry(threadId));
+        const text = object(entry?.purpose).text;
+        return typeof text === "string" && text.trim()
+          ? text.trim()
+          : undefined;
+      },
+      getStyleSamples: (excludeThreadId) =>
+        extractCloudStyleSamples(
+          [...this.threads.entries()]
+            .filter(([id]) => !this.summaryById.get(id)?.parent_thread_id)
+            .map(([id, thread]) => ({
+              id,
+              events: thread.events.events,
+            })),
+          excludeThreadId,
+        ),
+      getThreadEvents: async (threadId) => {
+        if (this.summaryById.get(threadId)?.parent_thread_id) return null;
+        const thread = this.threads.get(threadId);
+        if (!thread) return null;
+        await thread.loaded().catch(() => undefined);
+        return thread.events.events;
+      },
+      isIdle: (threadId) =>
+        this.status(threadId) === "idle" &&
+        (this.threads.get(threadId)?.queued().length ?? 0) === 0,
+      request: (body, signal) => cloudApi.promptSuggestion(body, signal),
     });
   }
 
@@ -1117,6 +1090,7 @@ class CloudServer {
         value: body.value ?? null,
       };
       this.preferences[key] = entry;
+      savePreferences(this.preferences);
       void Promise.all([
         this.savedCache(),
         this.saved("/api/v1/preferences/ui"),
@@ -1168,6 +1142,24 @@ class CloudServer {
         }
         throw error;
       }
+    }
+    if (
+      path === "/api/v1/cloudroom/account/prompt-suggestion" &&
+      request.method === "POST"
+    ) {
+      const body = object(await request.json().catch(() => null));
+      const threadId = typeof body.threadId === "string" ? body.threadId : "";
+      return json({
+        suggestion: threadId
+          ? await this.promptSuggestions.suggest(threadId, request.signal)
+          : null,
+      });
+    }
+    if (
+      path === "/api/v1/cloudroom/account/prompt-suggestion/event" &&
+      request.method === "POST"
+    ) {
+      return json({ ok: true });
     }
     if (path === "/api/v1/cloudroom/account/activity") {
       if (Date.now() - this.warmedAt >= WARM_EVERY_MS) {
@@ -1331,32 +1323,29 @@ class CloudServer {
       : list;
   }
 
+  private catalog?: { at: number; value: Promise<CloudModels> };
+
   private async systemExecutionOptions(url: URL): Promise<Json> {
-    const exact = await this.saved(url.pathname + url.search);
-    if (exact) return exact;
     const providerId = url.searchParams.get("providerId");
-    if (providerId && url.searchParams.has("projectId")) {
-      const byProvider = await this.saved(
-        `${url.pathname}?providerId=${encodeURIComponent(providerId)}`,
-      );
-      if (byProvider) return byProvider;
+    const saved = await this.saved(url.pathname + url.search) ??
+      (providerId && url.searchParams.has("projectId")
+        ? await this.saved(`${url.pathname}?providerId=${encodeURIComponent(providerId)}`)
+        : null);
+    const providers = Array.isArray(saved?.providers) ? saved.providers :
+      (await this.savedArray("/api/v1/system/providers")) ?? FALLBACK_CLOUD_PROVIDERS;
+    const defaultProvider = object(providers.find(p => object(p).id !== "uncensored")).id;
+    const provider = providerId || (typeof defaultProvider === "string" ? defaultProvider : "claude-code");
+    const harness = provider === "acp-antigravity" ? "antigravity" : provider;
+    const options = saved ?? { providers, permissionCeiling: "full", selectedOnlyModels: [], modelLoadError: null };
+    if (!["codex", "claude-code", "antigravity"].includes(harness)) return { models: [], ...options };
+    if (!this.catalog || Date.now() - this.catalog.at >= 60_000) {
+      this.catalog = { at: Date.now(), value: cloudApi.models().catch(() => ({})) };
     }
-    const providers =
-      (await this.savedArray("/api/v1/system/providers")) ??
-      FALLBACK_CLOUD_PROVIDERS;
-    const defaultProvider = object(
-      providers.find((p) => object(p).id !== "uncensored") ?? providers[0],
-    ).id;
-    const activeProvider =
-      providerId ||
-      (typeof defaultProvider === "string" ? defaultProvider : "claude-code");
-    return {
-      providers,
-      permissionCeiling: "full",
-      models: FALLBACK_CLOUD_MODELS[activeProvider] ?? [],
-      selectedOnlyModels: [],
-      modelLoadError: null,
-    };
+    const live = (await this.catalog.value)[harness] ?? [];
+    const known = Array.isArray(saved?.models) ? saved.models : [];
+    if (!live.length && known.length) return options;
+    const models = live.length ? cloudModelOptions(live, "high", known) : FALLBACK_CLOUD_MODELS[harness] ?? [];
+    return { ...options, models, modelLoadError: null };
   }
 
   private async account(): Promise<Json> {

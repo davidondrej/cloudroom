@@ -31,6 +31,7 @@ import {
 import { isGoogleVerifyRow } from "./GoogleVerifyRow";
 import { hermesLoginRow } from "./CloudLoginRow";
 import { MenuRow, SplitButton } from "./PlanLimitRow";
+import { lastRowBeforeWarnings } from "./plan-limit-agents";
 
 /** The latest auth-failure or Hermes-login error row at the tail of a stopped thread. */
 export const LatestAuthFailureRowIdContext = createContext<string | null>(null);
@@ -61,7 +62,7 @@ export function findLatestAuthFailureRowId(
   if (running) return null;
   let candidates = rows;
   for (;;) {
-    const last = candidates[candidates.length - 1];
+    const last = lastRowBeforeWarnings(candidates);
     if (last?.kind === "turn" && last.children) {
       candidates = last.children;
       continue;

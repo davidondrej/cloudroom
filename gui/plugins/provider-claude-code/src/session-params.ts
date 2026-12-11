@@ -63,8 +63,7 @@ function buildClaudeCodeConfig(
   if (!envVars) {
     return undefined;
   }
-  const overrides = buildShellEnvOverrides(envVars);
-  return Object.keys(overrides).length > 0 ? { envVars: overrides } : undefined;
+  return { envVars: buildShellEnvOverrides(envVars) };
 }
 
 export type ClaudeSessionExecutionOptions = RuntimePermissionPolicy & {
@@ -187,7 +186,6 @@ export function buildClaudeSessionParams(
   const providerOptions = claudeProviderOptionsSchema.parse(
     args.options.providerOptions ?? {},
   );
-  const config = buildClaudeCodeConfig(args.options.envVars);
   return buildInternalSessionParams({
     additionalWorkspaceWriteRoots:
       providerOptions.additionalWorkspaceWriteRoots ?? [],
@@ -228,6 +226,7 @@ interface BuildClaudeTurnParamsArgs {
   threadId: string;
   providerThreadId: string | null;
   expectedTurnId?: string | undefined;
+  interrupt?: boolean | undefined;
   input: readonly PromptInput[];
   options: ClaudeCanonicalExecutionOptions;
 }
@@ -245,6 +244,7 @@ export function buildClaudeTurnParams(
     ...(args.expectedTurnId !== undefined
       ? { expectedTurnId: args.expectedTurnId }
       : {}),
+    ...(args.interrupt ? { interrupt: true } : {}),
     input: stripClaudePlanCommandMentions({
       input: args.input,
       claudeCodePermissionMode: providerOptions.claudeCodePermissionMode,

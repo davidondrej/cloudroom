@@ -130,6 +130,7 @@ import type {
   HostEnrollmentCommandResponse,
   HostListQuery,
   HostActionResponse,
+  HostDeleteResponse,
   HostCloneDefaultPathQuery,
   HostCloneDefaultPathResponse,
   HostFileListRequest,
@@ -884,7 +885,7 @@ export const publicApiRoutes = {
       path: "/hosts/:id",
       method: "delete",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<HostDeleteResponse>(),
     }),
     directory: defineRoute({
       path: "/hosts/:id/directory",

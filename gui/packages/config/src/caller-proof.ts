@@ -14,6 +14,7 @@ import {
   readSync,
   type Stats,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import {
   chmod,
@@ -42,6 +43,7 @@ export const CALLER_PROOF_TIMED_OUT_MESSAGE =
   "Cloudroom's caller proof timed out while Cloudroom was busy or reconnecting, so this request was not run. Wait a moment and run it again; if it keeps happening in a sandboxed thread, the sandbox may be the cause.";
 export const CALLER_PROOF_DIRECTORY_NAME = "caller-proofs";
 export const SERVER_CALLER_PROOF_PATH = "/api/v1/caller-proofs";
+export const SERVER_READ_PROOF_PATH = "/api/v1/caller-proofs/reads";
 export const DAEMON_CALLER_PROOF_PATH = "/caller-proofs";
 
 const PROOF_MAX_AGE_MS = 30_000;
@@ -51,24 +53,41 @@ const TOKEN_IDLE_MS = 24 * 60 * 60 * 1000;
 const MAX_TOKENS = 10_000;
 const MAX_TOKEN_LENGTH = 128;
 const MAX_PROOF_FILE_BYTES = 256;
+const MAX_READ_PROOFS = 32;
 const PROOF_ID_PATTERN = /^[0-9a-f]{12}-[0-9a-f]{32}$/u;
 
 const OPEN_POSTS = [
   /^\/api\/v1\/caller-proofs$/u,
   /^\/api\/v1\/caller-proofs\/[^/]+$/u,
+  /^\/api\/v1\/caller-proofs\/reads\/[^/]+$/u,
 ];
 
-const OPEN_READS = [
-  /^\/api\/v1\/system\/(?:config|version)$/u,
+// Reads of the user's data: threads with their tool output, projects,
+// environments, plugins, settings. Where the OS can't name a loopback
+// caller's user (Windows), only a caller with a read proof gets them.
+const DATA_READS = [
+  /^\/api\/v1\/system\/config$/u,
   /^\/api\/v1\/plugins(?:\/contributions)?$/u,
   /^\/api\/v1\/projects\/[^/]+$/u,
   /^\/api\/v1\/threads$/u,
   /^\/api\/v1\/threads\/[^/]+$/u,
   /^\/api\/v1\/threads\/[^/]+\/(?:timeline|output|events|events\/wait)$/u,
   /^\/api\/v1\/environments\/[^/]+$/u,
+];
+
+// The version, and reads whose URL holds its own secret (an OAuth state, a
+// random preview lease). Browsers and sandboxed preview frames make them
+// and can't prove, so any local caller gets them where the OS can't tell.
+const ANY_CALLER_READS = [
+  /^\/api\/v1\/system\/version$/u,
   /^\/api\/v1\/cloudroom\/account\/mcp\/callback$/u,
   /^\/api\/v1\/file-previews\/[^/]+\/.+$/u,
 ];
+
+const OPEN_READS = [...DATA_READS, ...ANY_CALLER_READS];
+
+const matches = (patterns: readonly RegExp[], path: string) =>
+  patterns.some((pattern) => pattern.test(path));
 
 // The TCP connection a request arrived on (a `net.Socket`).
 export interface CallerPeer {
@@ -395,17 +414,22 @@ function nextLsofListing(port: number, uid: number): Promise<LsofListing> {
 
 const peerUserChecks = new WeakMap<CallerPeer, Promise<boolean | null>>();
 
-// Every OS account on a computer can reach its loopback, so the open reads
-// need a caller that runs as this OS user. Linux names each socket's owner,
-// and on macOS lsof lists this user's sockets. Windows can't tell cheaply,
-// so there every local caller still gets them (docs/scopes/security.md).
-// One lookup per connection. Null when lsof gave no answer or failed (#2435).
-function runsAsThisOsUser(peer: CallerPeer): Promise<boolean | null> {
-  const uid = process.getuid?.();
+// Linux names each socket's owner, and on macOS lsof lists this user's
+// sockets. Elsewhere (Windows) nothing cheap says who a loopback caller is.
+function osUserCheckable(): boolean {
   const { platform } = process;
-  if ((platform !== "linux" && platform !== "darwin") || uid === undefined) {
-    return Promise.resolve(true);
-  }
+  return (
+    (platform === "linux" || platform === "darwin") &&
+    process.getuid !== undefined
+  );
+}
+
+// Every OS account on a computer can reach its loopback, so the open reads
+// need a caller that runs as this OS user. One lookup per connection. Null
+// when lsof gave no answer or failed (#2435). Only where osUserCheckable().
+function runsAsThisOsUser(peer: CallerPeer): Promise<boolean | null> {
+  const uid = process.getuid!();
+  const { platform } = process;
   let check = peerUserChecks.get(peer);
   if (check === undefined) {
     check =
@@ -434,26 +458,29 @@ function runsAsThisOsUser(peer: CallerPeer): Promise<boolean | null> {
 // The requests a caller without a token may make. The Mac's server and a
 // remote machine's agent proxy both use this list. `peer` is the loopback
 // connection the request came on; null skips the OS user check (no socket,
-// or a request from another computer). "unanswered" is an open read whose OS
-// user check got no answer (a busy Mac), not a sandboxed caller (#2435).
+// or a request from another computer). `readProven`: the caller sent a read
+// token, so it can read the proof folder. "unanswered" is an open read whose
+// OS user check got no answer (a busy Mac), not a sandboxed caller (#2435).
+// Windows runs Read-only computer access commands at Low integrity with no
+// loopback block, so there a caller without a read token gets no user data.
 export async function checkOpenWithoutCallerProof(
   method: string,
   path: string,
   peer: CallerPeer | null,
+  readProven = false,
 ): Promise<"open" | "refused" | "unanswered"> {
   const verb = method.toUpperCase();
   if (verb === "POST") {
-    return OPEN_POSTS.some((pattern) => pattern.test(path))
-      ? "open"
-      : "refused";
+    return matches(OPEN_POSTS, path) ? "open" : "refused";
   }
-  if (
-    (verb !== "GET" && verb !== "HEAD") ||
-    !OPEN_READS.some((pattern) => pattern.test(path))
-  ) {
+  if ((verb !== "GET" && verb !== "HEAD") || !matches(OPEN_READS, path)) {
     return "refused";
   }
-  const sameUser = peer === null || (await runsAsThisOsUser(peer));
+  if (peer === null || readProven) return "open";
+  if (!osUserCheckable()) {
+    return matches(ANY_CALLER_READS, path) ? "open" : "refused";
+  }
+  const sameUser = await runsAsThisOsUser(peer);
   return sameUser === null ? "unanswered" : sameUser ? "open" : "refused";
 }
 
@@ -461,8 +488,18 @@ export async function isOpenWithoutCallerProof(
   method: string,
   path: string,
   peer: CallerPeer | null,
+  readProven = false,
 ): Promise<boolean> {
-  return (await checkOpenWithoutCallerProof(method, path, peer)) === "open";
+  return (
+    (await checkOpenWithoutCallerProof(method, path, peer, readProven)) ===
+    "open"
+  );
+}
+
+/** A read of the user's data that a read token opens (`createCallerProofFetch`). */
+function isDataRead(method: string, path: string): boolean {
+  const verb = method.toUpperCase();
+  return (verb === "GET" || verb === "HEAD") && matches(DATA_READS, path);
 }
 
 export interface StartedCallerProof {
@@ -471,11 +508,26 @@ export interface StartedCallerProof {
   id: string;
 }
 
+export interface StartedReadProof {
+  directory: string;
+  id: string;
+}
+
 export interface CallerProofIssuer {
   readonly directory: string;
   start(): StartedCallerProof;
   finish(id: string, claim: string): Promise<string | null>;
+  /**
+   * A read proof: the issuer writes a one-time secret to `<directory>/<id>`,
+   * and a caller that can read it trades it for a read token. Null when the
+   * file can't be written.
+   */
+  startRead(): StartedReadProof | null;
+  finishRead(id: string, secret: string): string | null;
+  /** A full token: any request. Read tokens never pass. */
   verify(token: string | undefined): boolean;
+  /** A read token or a full one: the open reads. */
+  verifyRead(token: string | undefined): boolean;
   /** True for a token this process issued to its own code, like the phone relay. */
   isInternal(token: string | undefined): boolean;
   issueInternal(): string;
@@ -566,26 +618,57 @@ export async function createCallerProofIssuer(
   const secret = randomBytes(32);
   const finished = new Map<string, number>();
   const tokens = new Map<string, number>();
+  const readTokens = new Map<string, number>();
   const internalTokens = new Set<string>();
+  // Open read proofs: ID → when it started and the SHA-256 of its secret.
+  const readProofs = new Map<string, { at: number; secret: string }>();
 
   const sign = (id: string) =>
     createHmac("sha256", secret).update(id).digest("base64url");
 
-  const issue = (): string => {
+  const newId = () =>
+    `${now().toString(16).padStart(12, "0")}-${randomBytes(16).toString("hex")}`;
+
+  const issue = (into: Map<string, number>): string => {
     const token = randomBytes(32).toString("base64url");
-    tokens.set(sha256(token), now());
-    while (tokens.size > MAX_TOKENS) {
-      const oldest = tokens.keys().next().value;
+    into.set(sha256(token), now());
+    while (into.size > MAX_TOKENS) {
+      const oldest = into.keys().next().value;
       if (oldest === undefined) break;
-      tokens.delete(oldest);
+      into.delete(oldest);
     }
     return token;
+  };
+
+  // Moves a live token to the back, so the oldest idle ones go first.
+  const touch = (from: Map<string, number>, key: string): boolean => {
+    const lastUsedAt = from.get(key);
+    if (lastUsedAt === undefined) return false;
+    from.delete(key);
+    if (now() - lastUsedAt > TOKEN_IDLE_MS) return false;
+    from.set(key, now());
+    return true;
+  };
+
+  const verify = (token: string | undefined): boolean => {
+    if (token === undefined || token.length > MAX_TOKEN_LENGTH) return false;
+    const key = sha256(token);
+    return internalTokens.has(key) || touch(tokens, key);
+  };
+
+  const dropReadProof = (id: string) => {
+    readProofs.delete(id);
+    try {
+      unlinkSync(join(directory, id));
+    } catch {
+      // Already gone; a stale file is swept at startup.
+    }
   };
 
   return {
     directory,
     start() {
-      const id = `${now().toString(16).padStart(12, "0")}-${randomBytes(16).toString("hex")}`;
+      const id = newId();
       return { claim: sign(id), directory, id };
     },
     async finish(id, claim) {
@@ -612,18 +695,51 @@ export async function createCallerProofIssuer(
       } catch {
         // The caller removes it too; a stale file is swept at startup.
       }
-      return issue();
+      return issue(tokens);
     },
-    verify(token) {
-      if (token === undefined || token.length > MAX_TOKEN_LENGTH) return false;
-      const key = sha256(token);
-      if (internalTokens.has(key)) return true;
-      const lastUsedAt = tokens.get(key);
-      if (lastUsedAt === undefined) return false;
-      tokens.delete(key);
-      if (now() - lastUsedAt > TOKEN_IDLE_MS) return false;
-      tokens.set(key, now());
-      return true;
+    startRead() {
+      for (const [id, proof] of readProofs) {
+        if (now() - proof.at > PROOF_MAX_AGE_MS) dropReadProof(id);
+      }
+      while (readProofs.size >= MAX_READ_PROOFS) {
+        const oldest = readProofs.keys().next().value;
+        if (oldest === undefined) break;
+        dropReadProof(oldest);
+      }
+      const id = newId();
+      const value = randomBytes(32).toString("base64url");
+      // Sync, like the proof reads (#939). `wx` never follows or reuses a
+      // file someone else put at this name.
+      try {
+        writeFileSync(join(directory, id), value, { flag: "wx", mode: 0o600 });
+      } catch {
+        return null;
+      }
+      readProofs.set(id, { at: now(), secret: sha256(value) });
+      return { directory, id };
+    },
+    finishRead(id, value) {
+      const proof = readProofs.get(id);
+      if (proof === undefined) return null;
+      // One try, right or wrong.
+      dropReadProof(id);
+      if (
+        value.length > MAX_CLAIM_LENGTH ||
+        now() - proof.at > PROOF_MAX_AGE_MS ||
+        !sameText(sha256(value), proof.secret)
+      ) {
+        return null;
+      }
+      return issue(readTokens);
+    },
+    verify,
+    verifyRead(token) {
+      return (
+        verify(token) ||
+        (token !== undefined &&
+          token.length <= MAX_TOKEN_LENGTH &&
+          touch(readTokens, sha256(token)))
+      );
     },
     isInternal(token) {
       return (
@@ -640,13 +756,20 @@ export async function createCallerProofIssuer(
   };
 }
 
-function parseStartedProof(value: unknown): StartedCallerProof | null {
+// A read proof's challenge has no claim (`read`): its secret is in the file.
+function parseStartedProof(
+  value: unknown,
+  read: boolean,
+): StartedCallerProof | null {
   if (typeof value !== "object" || value === null) return null;
   const { claim, directory, id } = value as Record<string, unknown>;
+  const claimOk = read
+    ? claim === undefined
+    : typeof claim === "string" &&
+      claim.length > 0 &&
+      claim.length <= MAX_CLAIM_LENGTH;
   if (
-    typeof claim !== "string" ||
-    claim.length === 0 ||
-    claim.length > MAX_CLAIM_LENGTH ||
+    !claimOk ||
     typeof directory !== "string" ||
     typeof id !== "string" ||
     !PROOF_ID_PATTERN.test(id) ||
@@ -655,7 +778,7 @@ function parseStartedProof(value: unknown): StartedCallerProof | null {
   ) {
     return null;
   }
-  return { claim, directory, id };
+  return { claim: typeof claim === "string" ? claim : "", directory, id };
 }
 
 async function isOwnedDirectory(path: string): Promise<boolean> {
@@ -692,16 +815,22 @@ export function isLocalCallerProofTarget(baseUrl: string): boolean {
 }
 
 // `failed` names the step that failed, for the refusal's message (#3072).
+// `noChallenge`: the server offered none, like one without read proofs.
 type ProofAttempt =
   | { token: string }
   | { retry: string }
-  | { failed: string }
+  | { failed: string; noChallenge?: true }
   | null;
 
 // A sandbox's answer to a write; a full disk is not one.
 const SANDBOX_WRITE_ERRORS = new Set(["EACCES", "EPERM", "EROFS"]);
 
-async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
+// A write proof writes the challenge's file; a read proof (`read`) reads the
+// secret the server wrote there, which earns only a read token.
+async function attemptProof(
+  args: ProveLocalCallerArgs,
+  read = false,
+): Promise<ProofAttempt> {
   if (!isLocalCallerProofTarget(args.baseUrl)) {
     return { failed: `${args.baseUrl} is not a loopback http address` };
   }
@@ -714,20 +843,44 @@ async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
       redirect: "error",
       ...(args.signal ? { signal: args.signal } : {}),
     });
+  const finish = async (
+    id: string,
+    body: { claim: string } | { secret: string },
+  ): Promise<ProofAttempt> => {
+    const finishResponse = await post(`${args.proofPath}/${id}`, body);
+    if (!finishResponse.ok) {
+      return { retry: `was refused (${finishResponse.status})` };
+    }
+    const answer: unknown = await finishResponse.json();
+    const token =
+      typeof answer === "object" && answer !== null
+        ? (answer as { token?: unknown }).token
+        : undefined;
+    return typeof token === "string" ? { token } : null;
+  };
   try {
     const startResponse = await post(args.proofPath, {});
     const started = startResponse.ok
-      ? parseStartedProof(await startResponse.json())
+      ? parseStartedProof(await startResponse.json(), read)
       : null;
     if (started === null) {
       return {
-        failed: `its proof request got no challenge (HTTP ${startResponse.status})`,
+        failed: `its ${read ? "read " : ""}proof request got no challenge (HTTP ${startResponse.status})`,
+        noChallenge: true,
       };
     }
     if (!(await isOwnedDirectory(started.directory))) {
       return { failed: `it found no folder it owns at ${started.directory}` };
     }
     const filePath = join(started.directory, started.id);
+    if (read) {
+      const secret = readProofFile(filePath);
+      return secret === null
+        ? {
+            failed: `it could not read ${filePath}, so it most likely runs in a sandbox that hides Cloudroom's data, such as a Read-only computer access command`,
+          }
+        : await finish(started.id, { secret });
+    }
     try {
       await writeFile(filePath, started.id, { flag: "wx", mode: 0o600 });
     } catch (error) {
@@ -738,18 +891,7 @@ async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
       };
     }
     try {
-      const finishResponse = await post(`${args.proofPath}/${started.id}`, {
-        claim: started.claim,
-      });
-      if (!finishResponse.ok) {
-        return { retry: `was refused (${finishResponse.status})` };
-      }
-      const body: unknown = await finishResponse.json();
-      const token =
-        typeof body === "object" && body !== null
-          ? (body as { token?: unknown }).token
-          : undefined;
-      return typeof token === "string" ? { token } : null;
+      return await finish(started.id, { claim: started.claim });
     } finally {
       await unlink(filePath).catch(() => {});
     }
@@ -774,6 +916,7 @@ const FAILED_PROOF_RETRY_MS = 2_000;
 
 interface ProofResult {
   failure?: string;
+  noChallenge?: boolean;
   timedOut?: boolean;
   token: string | null;
 }
@@ -783,6 +926,7 @@ async function proveWithRetries(
   fetchImpl: typeof fetch,
   proofPath: string,
   stop: AbortSignal,
+  read: boolean,
 ): Promise<ProofResult> {
   const deadline = Date.now() + CALLER_PROOF_WAIT_MS;
   let warned = false;
@@ -792,17 +936,26 @@ async function proveWithRetries(
     // the challenge counted against that cap, so every attempt was aborted
     // even when the server would have accepted it (#939). A proof that really
     // got too old is refused, and that retries.
-    const attempt = await attemptProof({
-      baseUrl,
-      fetch: fetchImpl,
-      proofPath,
-      signal: AbortSignal.any([
-        AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
-        stop,
-      ]),
-    });
+    const attempt = await attemptProof(
+      {
+        baseUrl,
+        fetch: fetchImpl,
+        proofPath,
+        signal: AbortSignal.any([
+          AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
+          stop,
+        ]),
+      },
+      read,
+    );
     if (attempt === null) return { token: null };
-    if ("failed" in attempt) return { failure: attempt.failed, token: null };
+    if ("failed" in attempt) {
+      return {
+        failure: attempt.failed,
+        ...(attempt.noChallenge ? { noChallenge: true } : {}),
+        token: null,
+      };
+    }
     if ("token" in attempt) {
       if (warned) console.warn("Cloudroom caller proof succeeded on retry");
       return { token: attempt.token };
@@ -842,10 +995,14 @@ interface CachedCallerToken {
 interface ProvenTokenOptions {
   force?: boolean;
   proofPath?: string;
+  // A read proof, for a read token (SERVER_READ_PROOF_PATH unless `proofPath`).
+  read?: boolean;
   rejected?: string | null;
 }
 
+// Each origin's full token, and apart from it, its read token.
 const callerTokens = new Map<string, CachedCallerToken>();
+const readTokens = new Map<string, CachedCallerToken>();
 
 function keepsCachedToken(
   cached: CachedCallerToken,
@@ -868,15 +1025,19 @@ function provenProof(
   options: ProvenTokenOptions = {},
   signal?: AbortSignal,
 ): Promise<ProofResult> {
-  let entry = callerTokens.get(origin);
+  const read = options.read === true;
+  const cache = read ? readTokens : callerTokens;
+  let entry = cache.get(origin);
   if (entry === undefined || !keepsCachedToken(entry, options)) {
     const stop = new AbortController();
     const created: CachedCallerToken = {
       proof: proveWithRetries(
         origin,
         fetchImpl,
-        options.proofPath ?? SERVER_CALLER_PROOF_PATH,
+        options.proofPath ??
+          (read ? SERVER_READ_PROOF_PATH : SERVER_CALLER_PROOF_PATH),
         stop.signal,
+        read,
       ).then((result) => {
         created.value = result.token;
         created.settledAt = Date.now();
@@ -885,18 +1046,19 @@ function provenProof(
       waiting: 0,
       stop,
     };
-    callerTokens.set(origin, created);
+    cache.set(origin, created);
     entry = created;
   }
   if (entry.value !== undefined) return entry.proof;
   entry.waiting += 1;
   return signal === undefined
     ? entry.proof
-    : waitForProof(origin, entry, signal);
+    : waitForProof(cache, origin, entry, signal);
 }
 
 // An aborted request stops waiting at once, like fetch; the proof stops when no request waits for it.
 function waitForProof(
+  cache: Map<string, CachedCallerToken>,
   origin: string,
   entry: CachedCallerToken,
   signal: AbortSignal,
@@ -908,7 +1070,7 @@ function waitForProof(
       if (entry.waiting > 0 || entry.value !== undefined) return;
       entry.stop.abort();
       // Not a failed proof: the next request proves afresh.
-      if (callerTokens.get(origin) === entry) callerTokens.delete(origin);
+      if (cache.get(origin) === entry) cache.delete(origin);
     };
     if (signal.aborted) {
       leave();
@@ -941,7 +1103,8 @@ function canReplay(
   input: Parameters<typeof fetch>[0],
   init: RequestInit | undefined,
 ): boolean {
-  if (input instanceof Request) return false;
+  // A Request's own body can be read only once; one without a body can go again.
+  if (input instanceof Request && input.body !== null) return false;
   const body = init?.body;
   return (
     body === undefined ||
@@ -1017,6 +1180,47 @@ async function explainFailedProof(
   return callerProofRefusal(message);
 }
 
+// A read of the user's data without a full token at hand goes with a read
+// token, proved when the server asks (Windows): a sandbox that can read
+// Cloudroom's data folder but not write it keeps these reads. Undefined
+// sends the request the usual way: a server without read proofs, or a
+// failure that a write proof may still get past.
+async function readWithReadToken(
+  fetchImpl: typeof fetch,
+  origin: string,
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+  signal: AbortSignal | undefined,
+): Promise<Response | undefined> {
+  const held = readTokens.has(origin)
+    ? await provenProof(origin, fetchImpl, { read: true }, signal)
+    : undefined;
+  const sent = held?.token ?? undefined;
+  const response = await fetchImpl(input, withCallerToken(input, init, sent));
+  if (!isCallerProofRequired(response) || !canReplay(input, init)) {
+    return response;
+  }
+  const fresh = await provenProof(
+    origin,
+    fetchImpl,
+    { read: true, rejected: sent ?? null },
+    signal,
+  ).catch(async (error: unknown) => {
+    await response.body?.cancel().catch(() => {});
+    throw error;
+  });
+  if (fresh.token === null || fresh.token === sent) {
+    // It could not read the proof folder: a write proof can't pass either.
+    if (fresh.failure !== undefined && fresh.noChallenge !== true) {
+      return explainFailedProof(fresh, response);
+    }
+    await response.body?.cancel().catch(() => {});
+    return undefined;
+  }
+  await response.body?.cancel().catch(() => {});
+  return fetchImpl(input, withCallerToken(input, init, fresh.token));
+}
+
 export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
   const wrapped = async (
     input: Parameters<typeof fetch>[0],
@@ -1038,6 +1242,21 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
     const unsafe = method !== "GET" && method !== "HEAD";
     const signal =
       init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    // `null`: no full token (a failed proof); undefined: none tried, or one is on its way.
+    if (
+      isDataRead(method, url.pathname) &&
+      (!callerTokens.has(url.origin) ||
+        callerTokens.get(url.origin)?.value === null)
+    ) {
+      const read = await readWithReadToken(
+        fetchImpl,
+        url.origin,
+        input,
+        init,
+        signal,
+      );
+      if (read !== undefined) return read;
+    }
     const proof =
       unsafe || callerTokens.has(url.origin)
         ? await provenProof(url.origin, fetchImpl, {}, signal)

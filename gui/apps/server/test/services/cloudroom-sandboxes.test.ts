@@ -11,6 +11,7 @@ import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
+import { macSkills } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import {
   reportQueuedCommandSuccess,
@@ -90,6 +91,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
   try {
     const account = { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" };
     await service.configure(null, account, undefined, websiteUrl, "a".repeat(64));
+    await writeFile(join(harness.deps.config.dataDir, "cloudroom-capability-cache.json"), JSON.stringify({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "old-model", models: [{ model: "old-model", reasoning_levels: ["medium"] }] }] }));
     const status = await (await request("/cloudroom")).json();
     expect(status).toMatchObject({ ready: true, account });
     expect(JSON.stringify(status)).not.toContain("a".repeat(64));
@@ -510,6 +512,7 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
     try {
       await writeFile(join(fakeCodex, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       vi.stubEnv("PATH", `${fakeCodex}:${process.env.PATH}`);
+      vi.stubEnv("CODEX_HOME", fakeCodex);
       const { cancelMacCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
       const run = startMacCodexLogin({} as never);
       await waitFor(() => run.done, "local codex login exit");
@@ -524,7 +527,12 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
       expect(await service.codexAuth()).toMatchObject({ state: "error", message: expect.stringContaining("cancelled in your browser") });
       cloudCodex = false;
       cancelMacCodexLogin();
-    } finally { vi.unstubAllEnvs(); await rm(fakeCodex, { recursive: true, force: true }); }
+    } finally {
+      const { cancelMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+      cancelMacCodexLogin();
+      vi.unstubAllEnvs();
+      await rm(fakeCodex, { recursive: true, force: true });
+    }
     sandboxesOn = false;
     (service.sandboxes as unknown as { mode: null }).mode = null;
     const onVm = await start("moved-back");
@@ -1054,12 +1062,15 @@ it("tells the user to remove forced API login when Codex refuses ChatGPT sign-in
 
 it.runIf(process.platform !== "win32")("reads a sign-in link split across chunks, and Cancel stops Codex with no error (#3061)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "codex-cancel-"));
-  const path = process.env.PATH;
+  const path = process.env.PATH, codexHome = process.env.CODEX_HOME;
+  let cancel: (() => void) | undefined;
   try {
     // The link arrives in two writes, in color, then Codex waits for the browser.
     await writeFile(join(dir, "codex"), "#!/bin/sh\nprintf '\\033[94mhttps://auth.openai.com/oauth/authorize?a=1'\nsleep 0.3\nprintf '&b=2\\033[0m\\n'\nsleep 30\n", { mode: 0o755 });
     process.env.PATH = `${dir}:${path}`;
+    process.env.CODEX_HOME = dir;
     const { cancelMacCodexLogin, codexLoginFailure, macCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+    cancel = cancelMacCodexLogin;
     const run = startMacCodexLogin({} as never);
     await waitFor(() => run.url !== null, "sign-in link");
     expect(run.url).toBe("https://auth.openai.com/oauth/authorize?a=1&b=2");
@@ -1070,7 +1081,9 @@ it.runIf(process.platform !== "win32")("reads a sign-in link split across chunks
     expect(codexLoginFailure("Login cancelled\n")).toContain("cancelled in your browser");
     expect(codexLoginFailure("anything", "timed_out")).toContain("timed out");
   } finally {
+    cancel?.();
     process.env.PATH = path;
+    if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -2161,6 +2174,103 @@ it("falls back once to legacy upload when an older website rejects computer iden
   }
 });
 
+it("copies Claude Code's org skills to Cloud as plain .claude/skills, where a personal or earlier org skill of the same name wins (#4053)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cloudroom-org-skills-"));
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  const skill = async (path: string, text = path) => {
+    await mkdir(join(home, path), { recursive: true });
+    await writeFile(
+      join(home, path, "SKILL.md"),
+      `---\ndescription: ${text}\n---\n`,
+    );
+  };
+  const account = "0f1e2d3c-4b5a-4968-8776-655443322110";
+  // Over ustar's 100-byte name both before and after the move, so the header's prefix field moves too.
+  const deep =
+    "pdf/ooxml/schemas/ISO-IEC29500-4_2016/microsoft-office-extended-properties-v2";
+  await skill(".claude/skills/mine");
+  await skill(`.claude/skills/synced/${account}/mine`);
+  await skill(`.claude/skills/synced/${account}/pdf`, "first org");
+  await skill(".claude/skills/synced/zz-org/pdf", "second org");
+  await skill(`.claude/skills/synced/${account}/${deep}`);
+  const harness = await createTestAppHarness();
+  const service = cloudroom(harness.deps);
+  const out = await mkdtemp(join(tmpdir(), "cloudroom-org-skills-out-"));
+  let uploaded = Buffer.alloc(0);
+  let websiteUrl = "";
+  const websiteServer = createServer(async (req, res) => {
+    const json = (value: unknown) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(value));
+    };
+    if (req.method === "PUT") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      uploaded = Buffer.concat(chunks);
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    const input = await body(req);
+    if (req.url === "/api/desktop/config")
+      return json(
+        input.action === "upload"
+          ? { url: `${websiteUrl}/r2/config.tgz` }
+          : { ok: true },
+      );
+    if (req.url === "/api/desktop/logins")
+      return json({ claude: false, codex: false, pi: false, github: false });
+    return json(input.action === "awake" ? { sandboxes: [] } : { ok: true });
+  });
+  websiteUrl = await listen(websiteServer);
+  try {
+    expect((await macSkills()).map(({ name, paths }) => [name, paths])).toEqual(
+      [
+        ["mine", [".claude/skills/mine"]],
+        ["pdf", [`.claude/skills/synced/${account}/pdf`]],
+      ],
+    );
+    await service.configure(
+      null,
+      { id: "11111111-1111-4111-8111-111111111111", email: "org@example.com" },
+      undefined,
+      websiteUrl,
+      "a".repeat(64),
+    );
+    await service.sandboxes.copyMacConfig(() => true, true);
+    // GNU tar checks every header's checksum while listing.
+    execFileSync("tar", ["-xzf", "-", "-C", out], { input: uploaded });
+    expect(
+      execFileSync("tar", ["-tzf", "-"], { input: uploaded, encoding: "utf8" })
+        .split("\n")
+        .filter(Boolean)
+        .sort(),
+    ).toEqual([
+      ".claude/skills/mine/",
+      ".claude/skills/mine/SKILL.md",
+      ".claude/skills/pdf/",
+      ".claude/skills/pdf/SKILL.md",
+      ".claude/skills/pdf/ooxml/",
+      ".claude/skills/pdf/ooxml/schemas/",
+      ".claude/skills/pdf/ooxml/schemas/ISO-IEC29500-4_2016/",
+      `.claude/skills/${deep}/`,
+      `.claude/skills/${deep}/SKILL.md`,
+    ]);
+    expect(
+      await readFile(join(out, ".claude/skills/pdf/SKILL.md"), "utf8"),
+    ).toContain("first org");
+  } finally {
+    service.stop();
+    websiteServer.close();
+    await harness.cleanup();
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    await rm(home, { recursive: true, force: true });
+    await rm(out, { recursive: true, force: true });
+  }
+});
+
 it("preserves cached harness models when a sandbox capabilities poll returns models: null", async () => {
   const base = { version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true };
   const full = capabilitiesSchema.parse({
@@ -2225,3 +2335,58 @@ it("preserves cached harness models when a sandbox capabilities poll returns mod
     await harness.cleanup();
   }
 });
+
+it("out of credits, a transfer to Local survives an overlapping thread view wake and gets its own refusal text", async () => {
+  const { SandboxDirectory } = await import("../../src/services/cloudroom/sandboxes.js");
+  const account = "You are out of Cloud Credits.", transfer = "This thread already used its out-of-credits transfer window.";
+  const triggers: unknown[] = [];
+  const signal = () => { let resolve = () => {}; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
+  let release = () => {}, passes = true, arrived = signal();
+  const website = createServer(async (req, res) => {
+    const input = await body(req);
+    if (input.action !== "wake") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("{}"); }
+    triggers.push(input.trigger);
+    const held = new Promise<void>(resolve => { release = resolve; });
+    arrived.resolve();
+    await held;
+    const exit = input.trigger === "teleport_local";
+    res.writeHead(exit && passes ? 200 : 429, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(exit && passes
+      ? { thread: input.thread, state: "awake", generation: 1, issue: null, origin: "http://127.0.0.1:1", token: "t".repeat(64) }
+      : { error: account, code: "cloud_usage_limit", ...(exit ? { transferMessage: transfer } : {}) }));
+  });
+  const url = await listen(website);
+  // No agent CLIs here: their version checks would only slow each wake.
+  const dir = await mkdtemp(join(tmpdir(), "exit-wake-"));
+  for (const name of ["PATH", "HOME"]) vi.stubEnv(name, dir);
+  const directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  const project = { id: "p", repository: null, folder: "/tmp" };
+  const asked = async () => { await arrived.promise; arrived = signal(); };
+  try {
+    // A view's ordinary wake is refused while a transfer waits on it: the transfer asks again as an exit and gets out.
+    const view = directory.connection("thr_a", project, true, "thread_view");
+    await asked();
+    const exit = directory.connection("thr_a", project, true, "teleport_local");
+    release();
+    await expect(view).rejects.toThrow(account);
+    await asked();
+    release();
+    await expect(exit).resolves.toEqual({ url: "http://127.0.0.1:1", token: "t".repeat(64) });
+    expect(triggers).toEqual(["thread_view", "teleport_local"]);
+
+    // A refused transfer shows its own advice; a view sharing that wake keeps the account message and asks nothing more.
+    passes = false; triggers.length = 0;
+    const refusedExit = directory.connection("thr_b", project, true, "teleport_local");
+    await asked();
+    const sharedView = directory.connection("thr_b", project, true, "thread_view");
+    release();
+    await expect(refusedExit).rejects.toThrow(transfer);
+    await expect(sharedView).rejects.toThrow(account);
+    expect(triggers).toEqual(["teleport_local"]);
+  } finally {
+    directory.reset();
+    vi.unstubAllEnvs();
+    website.closeAllConnections(); website.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);

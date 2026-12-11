@@ -943,21 +943,6 @@ pub(super) fn notice(
     }
 }
 
-/// A level a Claude child's model's own row lacks is refused as for a model its catalog lists; `none` always runs.
-pub(super) fn claude_effort_refusal(
-    claude: Option<&(String, Vec<String>)>,
-    reasoning: Option<&str>,
-) -> Option<Error> {
-    let ((model, levels), reasoning) = (claude?, reasoning.filter(|r| *r != "none")?);
-    let row = [runtime::Model {
-        model: model.clone(),
-        reasoning_levels: levels.clone(),
-        service_tiers: Vec::new(),
-    }];
-    let refusal = runtime::supports(runtime::Kind::Claude, &row, model, reasoning).err();
-    refusal.map(Error::Effort)
-}
-
 /// How long a child keeps asking again when its account check could not finish (#1949).
 const UNVERIFIED_RETRY: Duration = Duration::from_secs(20);
 
@@ -992,16 +977,10 @@ impl Manager {
     ) -> Result<(String, Receipt)> {
         let id = format!("cr_child_{key}");
         let start_id = format!("child_{key}");
-        // A Claude model's own row gives a child with no effort `none` if it takes none, and refuses a level it lacks (#1059).
-        let claude = match spawn.reasoning.as_deref() {
-            Some("none") => None,
-            _ => {
-                self.child_claude_levels(parent, spawn.harness, spawn.model.as_deref())
-                    .await
-            }
-        };
-        let no_effort =
-            spawn.reasoning.is_none() && claude.as_ref().is_some_and(|(_, l)| *l == ["none"]);
+        let no_effort = spawn.reasoning.is_none()
+            && self
+                .child_takes_no_effort(parent, spawn.harness, spawn.model.as_deref())
+                .await;
         let (kind, input, model, provider, workspace) = {
             let local = self.local.lock().unwrap();
             let p = local.sessions.get(parent).ok_or(Error::NotFound)?;
@@ -1108,9 +1087,6 @@ impl Manager {
                 error => error,
             });
         }
-        if let Some(error) = claude_effort_refusal(claude.as_ref(), input["reasoning"].as_str()) {
-            return Err(error);
-        }
         let profile = &self.config.harnesses[&kind];
         let receipt = Receipt {
             request_id: start_id.clone(),
@@ -1159,27 +1135,37 @@ impl Manager {
         Ok((id, receipt))
     }
 
-    /// A Claude child's model and its own row's levels, read before the spawn settles its effort (#1059).
-    pub(super) async fn child_claude_levels(
+    /// Claude models like Haiku default to no effort (#1059).
+    pub(super) async fn child_takes_no_effort(
         self: &Arc<Self>,
         parent: &str,
         harness: Option<runtime::Kind>,
         model: Option<&str>,
-    ) -> Option<(String, Vec<String>)> {
+    ) -> bool {
         let claude = runtime::Kind::Claude;
         let model = {
             let local = self.local.lock().unwrap();
-            let p = local.sessions.get(parent)?;
-            let kind = harness.unwrap_or(p.harness);
-            if kind != claude {
-                return None;
+            let Some(p) = local.sessions.get(parent) else {
+                return false;
+            };
+            if harness.unwrap_or(p.harness) != claude {
+                return false;
             }
-            let model = model.map(str::to_owned);
-            model.or((kind == p.harness).then(|| p.model.clone()).flatten())
+            model
+                .or_else(|| {
+                    (p.harness == claude)
+                        .then_some(p.model.as_deref())
+                        .flatten()
+                })
+                .or_else(|| self.config.harnesses.get(&claude).map(|h| h.model.as_str()))
+                .map(str::to_owned)
         };
-        let model = model.or_else(|| Some(self.config.harnesses.get(&claude)?.model.clone()))?;
-        let levels = self.claude_levels(&model).await?;
-        Some((model, levels))
+        let Some(model) = model else {
+            return false;
+        };
+        self.claude_levels(&model)
+            .await
+            .is_some_and(|levels| levels == ["none"])
     }
 
     /// `anthropic/claude-opus-5.5` from a parent on OpenRouter may name OpenRouter's model of that

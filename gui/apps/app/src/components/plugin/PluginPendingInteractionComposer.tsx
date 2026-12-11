@@ -3,10 +3,11 @@ import {
   type PendingInteractionSourceThread,
 } from "@/components/thread/pending-interactions/PendingInteractionShell";
 import { useCallback, useMemo, useState } from "react";
+import { NavLink } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
 import type { JsonValue, PendingInteraction } from "@cloudroom/domain";
 import { PluginSlotMount } from "./PluginSlotMount";
-import { isChatCardPluginInteraction, resolvePendingInteraction } from "@/lib/plugin-slot-resolvers";
+import { drawsOwnPluginInteractionCard, isChatCardPluginInteraction, resolvePendingInteraction } from "@/lib/plugin-slot-resolvers";
 import { usePluginSlots } from "@/lib/plugin-slots";
 import { useStopThread } from "@/hooks/mutations/thread-runtime-mutations";
 import { sdk } from "@/lib/sdk";
@@ -146,6 +147,25 @@ export function PluginPendingInteractionComposer({
   if (isChatCardPluginInteraction(request.pluginId, request.rendererId)) {
     return (
       <section aria-label={request.title}>
+        {form}
+        {error ? <p className="mt-2 text-sm text-destructive">{error}</p> : null}
+      </section>
+    );
+  }
+
+  // The plugin draws the whole card here too, but in place of the composer.
+  if (drawsOwnPluginInteractionCard(request.pluginId, request.rendererId)) {
+    return (
+      <section aria-label={request.title} data-testid="plugin-interaction-own-card" className="mb-2">
+        {sourceThread ? (
+          <NavLink
+            to={sourceThread.href}
+            title={sourceThread.title}
+            className="mb-1.5 block max-w-full truncate text-xs text-subtle-foreground no-underline hover:underline"
+          >
+            From {sourceThread.title}
+          </NavLink>
+        ) : null}
         {form}
         {error ? <p className="mt-2 text-sm text-destructive">{error}</p> : null}
       </section>

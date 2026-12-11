@@ -15,10 +15,17 @@ import {
   THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
   buildThreadTimelineTurnDetailsFromEvents,
   compactThreadTimelineSummaryEvents,
+  HIDDEN_OPERATIONS,
+  isPlanLimitReply,
   type AcceptedClientRequestContext,
   type ThreadEventWithMeta,
 } from "@cloudroom/thread-view";
-import { LEGACY_CODEX_GOAL_EXTENSION_KIND } from "@cloudroom/domain";
+import {
+  LEGACY_CODEX_GOAL_EXTENSION_KIND,
+  THREAD_ACCOUNT_SWITCH_OPERATION,
+  THREAD_CONTEXT_CLEAR_OPERATION,
+  THREAD_HARNESS_SWITCH_OPERATION,
+} from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
   CompletedTurnDisplay,
@@ -1758,6 +1765,306 @@ export function loadThreadConversationOutline(
   return response;
 }
 
+function hasPlanLimitCandidateRow(rows: readonly StoredEventRow[]): boolean {
+  let completedAgentIds: Set<string> | null = null;
+  for (const row of rows) {
+    if (row.type === "provider/error" || row.type === "system/error") {
+      return true;
+    }
+    if (row.type === "item/completed" && row.itemKind === "agentMessage") {
+      if (row.data.includes("quota reached")) return true;
+      if (row.itemId !== null) {
+        completedAgentIds ??= new Set();
+        completedAgentIds.add(row.itemId);
+      }
+    }
+  }
+  for (const row of rows) {
+    if (
+      row.type === "item/agentMessage/delta" &&
+      (row.itemId === null || !completedAgentIds?.has(row.itemId))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isVisibleClientTurnRequest(row: StoredEventRow): boolean {
+  const event = parseStoredEvent(row);
+  if (event.type !== "client/turn/requested") return false;
+  const groups = event.inputGroups ?? [event.input];
+  return groups.some((group) =>
+    group.some((part) => part.visibility !== "agent-only"),
+  );
+}
+
+function isQuotaReplyRow(row: StoredEventRow): boolean {
+  if (
+    row.type !== "item/completed" ||
+    row.itemKind !== "agentMessage" ||
+    !row.data.includes("quota reached")
+  ) {
+    return false;
+  }
+  const event = parseStoredEvent(row);
+  return (
+    event.type === "item/completed" &&
+    event.item.type === "agentMessage" &&
+    isPlanLimitReply(event.item.text)
+  );
+}
+
+export function selectPostTurnSwitchRowsFromTail(args: {
+  afterSequence: number;
+  maxSeq: number;
+  rowsAfterTurn: readonly StoredEventRow[];
+  turnId: string;
+  turnRows: readonly StoredEventRow[];
+}): StoredEventRow[] {
+  if (
+    args.afterSequence >= args.maxSeq ||
+    !hasPlanLimitCandidateRow(args.turnRows)
+  ) {
+    return [];
+  }
+
+  let allowAccountSwitch = true;
+  let allowHarnessSwitch = true;
+  let startedNextTurnId: string | null = null;
+  const switches: StoredEventRow[] = [];
+
+  for (const row of args.rowsAfterTurn) {
+    if (row.sequence <= args.afterSequence) continue;
+    if (row.sequence > args.maxSeq) break;
+    if (!allowAccountSwitch && !allowHarnessSwitch) break;
+
+    if (row.type === "system/operation") {
+      const event = parseStoredEvent(row);
+      if (event.type !== "system/operation") continue;
+      if (event.operation === THREAD_CONTEXT_CLEAR_OPERATION) {
+        if (event.status === "completed") break;
+        allowHarnessSwitch = false;
+        continue;
+      }
+      if (event.operation === THREAD_ACCOUNT_SWITCH_OPERATION) {
+        if (allowAccountSwitch) switches.push(row);
+        continue;
+      }
+      if (event.operation === THREAD_HARNESS_SWITCH_OPERATION) {
+        if (allowHarnessSwitch) switches.push(row);
+        continue;
+      }
+      if (!HIDDEN_OPERATIONS.has(event.operation)) {
+        allowHarnessSwitch = false;
+      }
+      continue;
+    }
+
+    if (
+      row.type === "thread/context/cleared" ||
+      row.type === "provider/error" ||
+      row.type === "system/error"
+    ) {
+      break;
+    }
+    if (row.type === "turn/completed") {
+      if (row.turnId !== args.turnId) break;
+      continue;
+    }
+    if (row.type === "client/turn/requested") {
+      allowHarnessSwitch = false;
+      if (isVisibleClientTurnRequest(row)) break;
+      continue;
+    }
+    if (row.type === "turn/started") {
+      if (row.turnId === args.turnId) continue;
+      allowHarnessSwitch = false;
+      if (startedNextTurnId === null) {
+        startedNextTurnId = row.turnId;
+      } else if (row.turnId !== startedNextTurnId) {
+        allowAccountSwitch = false;
+      }
+      continue;
+    }
+    if (row.type === "item/completed") {
+      allowHarnessSwitch = false;
+      if (row.turnId !== args.turnId && isQuotaReplyRow(row)) break;
+      continue;
+    }
+    if (
+      row.type === "item/started" ||
+      (row.type === "provider/warning" &&
+        !isErrorEchoWarning(row, args.turnRows)) ||
+      row.type === "thread/compacted" ||
+      row.type === "system/interaction/lifecycle" ||
+      row.type === "system/thread/interrupted" ||
+      row.type === "system/thread-provisioning"
+    ) {
+      allowHarnessSwitch = false;
+    }
+  }
+
+  return switches;
+}
+
+/** A bridge repeats its turn error as a thread warning, the echo thread-view drops: no step between a limit and its switch. */
+function isErrorEchoWarning(
+  row: StoredEventRow,
+  turnRows: readonly StoredEventRow[],
+): boolean {
+  const warning = parseStoredEvent(row);
+  return (
+    warning.type === "provider/warning" &&
+    turnRows.some((turnRow) => {
+      const error =
+        turnRow.type === "provider/error" ? parseStoredEvent(turnRow) : null;
+      return (
+        error?.type === "provider/error" &&
+        (error.detail ?? error.message) === warning.summary
+      );
+    })
+  );
+}
+
+function listPostTurnSwitchRows(
+  db: DbConnection,
+  args: {
+    maxSeq: number;
+    sourceSeqEnd: number;
+    threadId: string;
+    turnId: string;
+    turnRows: readonly StoredEventRow[];
+  },
+): StoredEventRow[] {
+  const afterSequence = Math.min(args.sourceSeqEnd, args.maxSeq);
+  if (
+    afterSequence >= args.maxSeq ||
+    !hasPlanLimitCandidateRow(args.turnRows)
+  ) {
+    return [];
+  }
+
+  const hardBoundaries = listStoredEventRows(db, {
+    threadId: args.threadId,
+    afterSequence,
+    beforeSequence: args.maxSeq + 1,
+    types: [
+      "provider/error",
+      "system/error",
+      "turn/completed",
+      "thread/context/cleared",
+    ],
+    limit: 2,
+  });
+  let upperBound = args.maxSeq + 1;
+  for (const row of hardBoundaries) {
+    if (row.type === "turn/completed" && row.turnId === args.turnId) continue;
+    upperBound = Math.min(upperBound, row.sequence);
+    break;
+  }
+
+  const clientRequests = listStoredEventRows(db, {
+    threadId: args.threadId,
+    afterSequence,
+    beforeSequence: upperBound,
+    types: ["client/turn/requested"],
+  });
+  for (const row of clientRequests) {
+    if (isVisibleClientTurnRequest(row)) {
+      upperBound = Math.min(upperBound, row.sequence);
+      break;
+    }
+  }
+
+  const operationRows = listStoredEventRows(db, {
+    threadId: args.threadId,
+    afterSequence,
+    beforeSequence: upperBound,
+    types: ["system/operation"],
+  });
+  let maxSwitchSeq = 0;
+  let hasAccountSwitch = false;
+  let hasHarnessSwitch = false;
+  for (const row of operationRows) {
+    const event = parseStoredEvent(row);
+    if (event.type !== "system/operation") continue;
+    if (
+      event.operation === THREAD_CONTEXT_CLEAR_OPERATION &&
+      event.status === "completed"
+    ) {
+      upperBound = Math.min(upperBound, row.sequence);
+      break;
+    }
+    if (event.operation === THREAD_ACCOUNT_SWITCH_OPERATION) {
+      hasAccountSwitch = true;
+      maxSwitchSeq = Math.max(maxSwitchSeq, row.sequence);
+    } else if (event.operation === THREAD_HARNESS_SWITCH_OPERATION) {
+      hasHarnessSwitch = true;
+      maxSwitchSeq = Math.max(maxSwitchSeq, row.sequence);
+    }
+  }
+  if (!hasAccountSwitch && !hasHarnessSwitch) {
+    return [];
+  }
+
+  const extraTailRows: StoredEventRow[] = [
+    ...listStoredEventRows(db, {
+      threadId: args.threadId,
+      afterSequence,
+      beforeSequence: maxSwitchSeq,
+      types: ["turn/started"],
+      limit: 3,
+    }),
+  ];
+  if (hasAccountSwitch) {
+    extraTailRows.push(
+      ...listStoredEventRows(db, {
+        threadId: args.threadId,
+        afterSequence,
+        beforeSequence: maxSwitchSeq,
+        types: ["item/completed"],
+        itemKinds: ["agentMessage"],
+      }),
+    );
+  }
+  if (hasHarnessSwitch) {
+    extraTailRows.push(
+      ...listStoredEventRows(db, {
+        threadId: args.threadId,
+        afterSequence,
+        beforeSequence: maxSwitchSeq,
+        types: [
+          "item/started",
+          "item/completed",
+          "provider/warning",
+          "thread/compacted",
+          "system/interaction/lifecycle",
+          "system/thread/interrupted",
+          "system/thread-provisioning",
+        ],
+        // Two: the first may be the error's warning echo, which blocks nothing.
+        limit: 2,
+      }),
+    );
+  }
+
+  const rowsAfterTurn = mergeStoredEventRowsById([
+    ...hardBoundaries,
+    ...clientRequests,
+    ...operationRows,
+    ...extraTailRows,
+  ]).filter((row) => row.sequence <= maxSwitchSeq);
+
+  return selectPostTurnSwitchRowsFromTail({
+    afterSequence,
+    maxSeq: Math.min(args.maxSeq, maxSwitchSeq),
+    rowsAfterTurn,
+    turnId: args.turnId,
+    turnRows: args.turnRows,
+  });
+}
+
 export function buildTimelineTurnSummaryDetails(
   db: DbConnection,
   thread: Thread,
@@ -1940,6 +2247,13 @@ function buildTimelineTurnSummaryDetailsPage(
     THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT
       ? hydratedEventRows
       : eventRowsWithBackgroundTaskState;
+  const postTurnSwitchRows = listPostTurnSwitchRows(db, {
+    maxSeq: snapshot.maxSeq,
+    sourceSeqEnd: options.sourceSeqEnd,
+    threadId: thread.id,
+    turnId: options.turnId,
+    turnRows: projectionEventRows,
+  });
   const projectionSourceSeqStart = eventRowsWithTurnStarts.reduce(
     (sourceSeqStart, row) =>
       row.type === "turn/started" && row.turnId === options.turnId
@@ -1947,7 +2261,10 @@ function buildTimelineTurnSummaryDetailsPage(
         : sourceSeqStart,
     sourceRange.sourceSeqStart,
   );
-  const projectionEvents = projectionEventRows
+  const projectionEvents = mergeStoredEventRowsById([
+    ...projectionEventRows,
+    ...postTurnSwitchRows,
+  ])
     .filter((row) => row.sequence <= snapshot.maxSeq)
     .map((row) => toThreadEventWithMeta(row));
   const children = buildThreadTimelineTurnDetailsFromEvents({

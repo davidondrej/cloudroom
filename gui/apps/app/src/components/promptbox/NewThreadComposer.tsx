@@ -1,4 +1,4 @@
-import { gitlabRepository } from "@cloudroom/domain";
+import { cliSelectsModel, gitlabRepository } from "@cloudroom/domain";
 import { AntigravityCloudLogin } from "@/components/AntigravityCloudLogin";
 import { antigravityCloudState, useAntigravityCloud } from "@/lib/antigravity-cloud";
 import { CONNECT_AGENT_IDS, ConnectAgentsButton } from "@/components/ConnectAgentsButton";
@@ -1192,9 +1192,7 @@ export function NewThreadComposer({
   useEffect(() => {
     if (cloudChoiceAction) reportCloudChoice(cloudChoiceAction, cloudChoiceReason);
   }, [cloudChoiceAction, cloudChoiceReason]);
-  // Sandboxes upgrade to the Mac's harness version before the agent starts (ADR 0133), so a model the saved cloud
-  // catalog lacks, such as one released today, keeps the Mac's levels; Core still rejects an unsupported one.
-  const cloudFiltered = cloudKnown && cloudLevels.length > 0;
+  const cloudFiltered = cloudKnown && !cliSelectsModel(selectedProviderId) && cloudLevels.length > 0;
   const availableReasoningOptions = cloudFiltered ? reasoningOptions.filter((option) => cloudLevels.includes(option.value)) : reasoningOptions;
   const cloudOpenCodeModelsRef =
     executionTarget === "cloud" && selectedProviderId === "acp-opencode"

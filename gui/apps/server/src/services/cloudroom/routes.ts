@@ -533,7 +533,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const project = input.project ?? (local && !isCloudThread(local) && !local.archivedAt && !local.deletedAt && input.new_thread !== false ? local.projectId : undefined);
     if (input.action === "create" && project && (!input.thread || !input.project && local && !isCloudThread(local))) {
       const { thread: _thread, ...rest } = input;
-      body = { ...rest, project, settings: await projectLoopSettings(deps, project, cloudroom(deps).sandboxes.vpsConnected) };
+      const model = typeof rest.model === "string" ? rest.model : undefined;
+      body = { ...rest, project, settings: await projectLoopSettings(deps, project, cloudroom(deps).sandboxes.vpsConnected, model) };
     } else if (input.action === "reports") {
       // Loops → Review (ADR 0298): a Cloud loop run's report is found by the run's request, which started its thread's session.
       const ids = z.object({ runs: z.array(z.string()).max(300), threads: z.array(z.string()).max(300) }).parse(input);

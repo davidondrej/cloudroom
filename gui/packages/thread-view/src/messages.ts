@@ -118,7 +118,7 @@ const CODEX_POLICY_CODES = new Set([
   "misalignmentPolicyViolation",
 ]);
 const RECONNECT_LINE_RE = /^Reconnecting\.\.\.\s+\d+\/\d+$/u;
-const HIDDEN_OPERATIONS = new Set<string>([
+export const HIDDEN_OPERATIONS: ReadonlySet<string> = new Set<string>([
   "plugin_interaction",
   "edit_message",
   "checkpoint",

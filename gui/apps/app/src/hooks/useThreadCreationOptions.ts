@@ -1,3 +1,4 @@
+import { cloudModelOptions } from "@/cloud/cloud-api";
 import { cloudHarness, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import {
   antigravityCloudModels,
@@ -483,25 +484,12 @@ export function useThreadCreationOptions(
     !selfHostedModels
       ? antigravityCloudState(cloudStatus, agyAuth)
       : null;
-  const agyModels = useMemo(
-    () =>
-      antigravityCloudModels(
-        selfHostedModels
-          ? selfHostedModels
-              .map((m) =>
-                [
-                  m.model,
-                  m.model,
-                  m.reasoning_levels.join(","),
-                  m.reasoning_levels[0] ?? "none",
-                ].join("\t"),
-              )
-              .join("\n")
-          : (agyAuth.data?.catalog ?? ""),
-        hermesSelfHosted ? "medium" : "high",
-      ),
-    [agyAuth.data?.catalog, hermesSelfHosted, selfHostedModels],
-  );
+  const agyModels = useMemo(() => {
+    if (selfHostedModels) return cloudModelOptions(selfHostedModels, hermesSelfHosted ? "medium" : "high");
+    const saved = antigravityCloudModels(agyAuth.data?.catalog ?? "");
+    // Core asks the signed-in CLI for models released since this login's last refresh.
+    return agyAuth.data?.connected ? cloudModelOptions(cloudProfile?.models ?? [], "high", saved) : saved;
+  }, [agyAuth.data, cloudProfile, hermesSelfHosted, selfHostedModels]);
   const isLoadingModels = agySelected
     ? agyAuth.isLoading || agyCloudState === "checking"
     : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||

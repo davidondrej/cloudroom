@@ -373,6 +373,7 @@ function sendQueuedMessagePayload(
   mode: SendMessageRequest["mode"],
   senderThreadId: string | null,
   switchedSince: boolean,
+  sendNow: boolean,
 ): SendMessageRequest {
   return {
     input: queuedMessage.content,
@@ -388,6 +389,7 @@ function sendQueuedMessagePayload(
         }),
     permissionMode: queuedMessage.permissionMode,
     ...(senderThreadId !== null ? { senderThreadId } : {}),
+    ...(sendNow ? { fromComposer: true as const } : {}),
   };
 }
 
@@ -623,6 +625,7 @@ async function sendClaimedQueuedMessageForThread(
       mode,
       claimed.senderThreadId,
       switchedSince,
+      args.sendNow,
     ),
     source: {
       kind: "drain",

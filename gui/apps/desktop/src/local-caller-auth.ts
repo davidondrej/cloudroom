@@ -107,9 +107,11 @@ function headerValue(
 }
 
 async function readLocalHelperPorts(serverUrl: string): Promise<number[]> {
-  const response = await fetch(new URL("/api/v1/system/config", serverUrl), {
-    signal: AbortSignal.timeout(CONFIG_TIMEOUT_MS),
-  });
+  // Windows serves it only to a caller that proves it (caller-proof.ts).
+  const response = await localServerFetch(
+    new URL("/api/v1/system/config", serverUrl),
+    { signal: AbortSignal.timeout(CONFIG_TIMEOUT_MS) },
+  );
   if (!response.ok) return [];
   const body: unknown = await response.json();
   const ports =

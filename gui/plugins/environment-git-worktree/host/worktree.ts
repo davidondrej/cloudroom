@@ -111,12 +111,14 @@ function classifyConcurrentRemoteRefUpdateError(
   }
 
   if (
-    /^is at [0-9a-f]+ but expected [0-9a-f]+(?:\n|$)/u.test(lockFailureDetail)
+    /^is at [0-9a-f]+ but expected [0-9a-f]+(?:\r?\n|$)/u.test(
+      lockFailureDetail,
+    )
   ) {
     return "stale-value";
   }
   if (
-    /^Unable to create '.+\.lock': File exists\.(?:\n|$)/u.test(
+    /^Unable to create '.+\.lock': File exists\.(?:\r?\n|$)/u.test(
       lockFailureDetail,
     )
   ) {
@@ -281,9 +283,10 @@ async function isRemovableWorktree(
     top.exitCode === 0 ? await realpathOrResolved(top.stdout.trim()) : null;
   if (toplevel !== null && path.relative(toplevel, resolved) === "") {
     const listed = await git(["worktree", "list", "--porcelain"]);
+    if (listed.exitCode !== 0) return false;
     // The first entry is the main checkout.
     const linked = listed.stdout
-      .split("\n")
+      .split(/\r?\n/u)
       .filter((line) => line.startsWith("worktree "))
       .slice(1);
     for (const line of linked) {
@@ -417,7 +420,7 @@ async function listRemotes(
   return (
     await runGit(["remote"], { cwd: sourcePath, ...signalOptions(signal) })
   ).stdout
-    .split("\n")
+    .split(/\r?\n/u)
     .map((remote) => remote.trim())
     .filter(Boolean);
 }
@@ -749,7 +752,7 @@ async function findCutOffCheckout(args: {
     ["rev-parse", "--absolute-git-dir", "--git-common-dir"],
     { cwd: args.targetPath, ...signalOptions(args.signal), allowFailure: true },
   );
-  const [gitDir, commonDir] = resolved.stdout.trim().split("\n");
+  const [gitDir, commonDir] = resolved.stdout.trim().split(/\r?\n/u);
   if (
     resolved.exitCode !== 0 ||
     gitDir === undefined ||
@@ -1378,7 +1381,9 @@ export async function removeWorktree(args: RemoveWorktreeArgs): Promise<void> {
   );
 
   const [rawGitDir, rawCommonDir] =
-    gitDirsResult.exitCode === 0 ? gitDirsResult.stdout.trim().split("\n") : [];
+    gitDirsResult.exitCode === 0
+      ? gitDirsResult.stdout.trim().split(/\r?\n/u)
+      : [];
   if (rawGitDir && rawCommonDir) {
     const commonDir = path.resolve(workspacePath, rawCommonDir);
     const lockReason = await fs

@@ -443,37 +443,13 @@ impl Manager {
             json!({"reasoning":manifest.reasoning,"service_tier":manifest.service_tier}),
         )
         .chain(manifest.queued.iter().map(QueuedPrompt::input));
-        let models = if manifest.harness == runtime::Kind::Codex {
-            Some(self.codex_models().await?)
-        } else {
-            None
-        };
-        let codex_model = models
-            .as_ref()
-            .map(|models| {
-                models
-                    .iter()
-                    .find(|model| model.model == manifest.model)
-                    .ok_or(Error::Conflict("invalid model"))
-            })
-            .transpose()?;
         for input in settings {
-            // Claude and Cursor validate reasoning in their own runtimes.
+            // Codex, Claude, Antigravity, and Cursor validate models and efforts in their own runtimes.
             if let Some(reasoning) = input["reasoning"].as_str()
-                && matches!(manifest.harness, runtime::Kind::Codex | runtime::Kind::Pi)
+                && manifest.harness == runtime::Kind::Pi
+                && !runtime::pi_reasoning_accepted(reasoning)
             {
-                let valid = codex_model.map_or_else(
-                    || runtime::pi_reasoning_accepted(reasoning),
-                    |model| {
-                        model
-                            .reasoning_levels
-                            .iter()
-                            .any(|level| level == reasoning)
-                    },
-                );
-                if !valid {
-                    return Err(Error::Conflict("invalid reasoning effort"));
-                }
+                return Err(Error::Conflict("invalid reasoning effort"));
             }
             if let Some(tier) = input["service_tier"].as_str()
                 && !manifest.harness.tier(tier)

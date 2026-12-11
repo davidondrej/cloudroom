@@ -264,15 +264,18 @@ export function registerHostRoutes(
     }
 
     if (host.machineProviderId !== null) {
-      if (!requestMachineRemoval(deps, hostId)) {
-        throw new ApiError(
-          409,
-          "machine_has_live_threads",
-          "Archive or delete every thread on this machine before removing it",
-        );
+      requestMachineRemoval(deps, hostId, true);
+      await sweepProviderMachine(deps, hostId, true);
+      const remaining = getNonDestroyedHost(deps.db, hostId);
+      if (remaining) {
+        const failed = remaining.teardownStatus === "failed";
+        return context.json({
+          ok: true,
+          removal: failed ? "failed" : "pending",
+          message: failed ? remaining.statusMessage ?? "Machine cleanup failed." : "Machine cleanup is still in progress.",
+        } as const);
       }
-      await sweepProviderMachine(deps, hostId);
-      return context.json({ ok: true });
+      return context.json({ ok: true, removal: "removed" } as const);
     }
 
     await serverAccess.release(deps, { key: hostId, hostId });
@@ -292,7 +295,7 @@ export function registerHostRoutes(
         host.connectMachineId,
       );
     }
-    return context.json({ ok: true });
+    return context.json({ ok: true, removal: "removed" } as const);
   });
 
   get(routes.directory, async (context, query) => {

@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads, type DbQueryConnection } from "@cloudroom/db";
 import {
+  cliSelectsModel,
   cloudLoginProvider,
   defaultReasoningLevel,
   isStandaloneBuiltinClearCommand,
@@ -274,23 +275,16 @@ export class CloudMessaging {
       const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
       const asleep = sandbox !== null && !this.rt.sandboxes.isAwake(sandbox);
       const live = async () => this.rt.capabilities(await this.rt.client(saved, false));
-      const knownProfile = known ? harnessProfile(known, thread.providerId) : undefined;
-      const knownHasModel = !checkIdleSession || Boolean(knownProfile?.models?.some((item) => item.model === model));
-      // Reuse the cached catalog so switching stays local (~3ms); delivery rolls back if an older Core refuses.
-      const catalog = known && knownHasModel
-        ? known
-        : !asleep
-          ? checkIdleSession
-            ? await live()
-            : await live().catch(() => known)
-          : known;
+      const needsModel = checkIdleSession && !cliSelectsModel(thread.providerId);
+      const cached = known && (!needsModel || harnessProfile(known, thread.providerId)?.models?.some(item => item.model === model));
+      const catalog = cached || asleep ? known : checkIdleSession ? await live() : await live().catch(() => null);
       if (!catalog) return false;
       const profile = harnessProfile(catalog, thread.providerId);
       if (!profile?.set_model) return false;
       step = "validate";
       if (checkIdleSession) {
         if (!profile.idle_set_model) return false;
-        if (!profile.models?.some((item) => item.model === model)) throw new ApiError(409, "model_unavailable", "That model is unavailable in this Cloud session.");
+        if (needsModel && !profile.models?.some(item => item.model === model)) throw new ApiError(409, "model_unavailable", "That model is unavailable in this Cloud session.");
         checkIdleSession();
         const current = binding(this.rt.host.db, thread.id);
         const entry = this.rt.peek(thread.id);
@@ -429,7 +423,7 @@ export class CloudMessaging {
       parsed = followUpPayload(thread.providerId, saved, payload, validated, capabilities = await live());
     }
     if (steer) {
-      this.queue.enqueue(thread.id, id, "steer", { target_request_id: saved.turnId, text: parsed.text, content: parsed.content, attachments: parsed.attachments, ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}) });
+      this.queue.enqueue(thread.id, id, "steer", { target_request_id: saved.turnId, text: parsed.text, content: parsed.content, attachments: parsed.attachments, ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}), ...(payload.fromComposer === true && !payload.senderThreadId ? { interrupt: true } : {}) });
       await this.hooks.deliver(thread.id);
       return { ok: true, delivery: "sent" };
     }

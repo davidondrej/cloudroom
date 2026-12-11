@@ -53,7 +53,7 @@ export function CloudCapacityCard({ capacity, onUseLocal }: { capacity: CloudCap
 /** "Dec 18" from an ISO date, or null. */
 export const limitDay = (iso: string | null | undefined) => {
   const at = iso ? new Date(iso) : null;
-  return at && Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric" }) : null;
+  return at && Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }) : null;
 };
 
 /** Under the new-thread composer when Free's Cloud is used up (David, 2026-11-26): says so before the send, with when it

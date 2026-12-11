@@ -2,7 +2,7 @@ export const nordThemeCss = `
 :root, .light {
   --canvas: #eceff4;
   --ink: #2e3440;
-  --primary: #5e81ac;
+  --primary: #4a678b;
   --primary-foreground: #eceff4;
   --muted-foreground: color-mix(in oklch, var(--ink) 70%, var(--canvas));
   --subtle-foreground: color-mix(in oklch, var(--ink) 58%, var(--canvas));

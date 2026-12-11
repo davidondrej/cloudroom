@@ -377,15 +377,16 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
     let info = initialize(handle).await?;
     // `none` runs any model without an effort override; a start picks it for a model without effort (#1059).
     if let Some(reasoning) = handle.reasoning.as_deref().filter(|r| *r != "none") {
-        let models = model_catalog(&info)?;
-        let model = &handle.profile.model;
-        let level = match super::supports(super::Kind::Claude, &models, model, reasoning) {
-            Ok(()) => Some(reasoning.to_owned()),
-            Err(error) if handle.resume.is_none() => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
-            }
-            // A resume never fails on an effort its model doesn't take: it runs the nearest one.
-            Err(_) => super::fit_reasoning(super::Kind::Claude, &models, model, reasoning),
+        // A resume keeps the nearest supported effort. New sessions send the user's exact choice.
+        let level = if handle.resume.is_some() {
+            super::fit_reasoning(
+                super::Kind::Claude,
+                &model_catalog(&info)?,
+                &handle.profile.model,
+                reasoning,
+            )
+        } else {
+            Some(reasoning.to_owned())
         };
         if let Some(level) = level.filter(|level| level != "none") {
             handle
@@ -452,7 +453,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             })?;
         handle.set_live_model(model);
     }
-    let mut settings = json!({"fastMode":false,"effortLevel":null,"autoCompactWindow":null});
+    let mut settings = json!({"fastMode":false,"effortLevel":null});
     if let Some(reasoning) = input["reasoning"].as_str().or(handle.reasoning.as_deref()) {
         settings["effortLevel"] = if reasoning == "none" {
             Value::Null
@@ -460,9 +461,14 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             json!(reasoning)
         };
     }
-    let auto_compact_window = input["auto_compact_window"].as_u64();
+    let auto_compact_window = input["auto_compact_window"]
+        .as_u64()
+        .filter(|&w| w >= 100_000);
+    // Claude ignores top-level `autoCompactWindow` in `apply_flag_settings`; `env` updates it live.
     if let Some(window) = auto_compact_window {
-        settings["autoCompactWindow"] = json!(window);
+        settings["env"] = json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": window.to_string()});
+    } else if handle.auto_compact_window().is_some() {
+        settings["env"] = json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": ""});
     }
     handle
         .call("apply_flag_settings", json!({"settings":settings}))
@@ -523,12 +529,23 @@ pub(super) async fn notice(handle: &Handle, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// A message sent mid-turn, which Claude reads at its next step, as Local's Claude steering does.
-pub(super) async fn steer(handle: &Handle, request: &str, text: &str) -> io::Result<()> {
+/// A message sent mid-turn. Human steers (`interrupt: true`) abort the active turn first so Claude
+/// responds immediately; background child notices (`interrupt: false`) keep soft-queuing.
+pub(super) async fn steer(
+    handle: &Handle,
+    request: &str,
+    text: &str,
+    interrupt: bool,
+) -> io::Result<()> {
+    let _control = handle.controls.lock().await;
     handle
         .process
         .control(
-            "steer",
+            if interrupt {
+                "steer_interrupt"
+            } else {
+                "steer"
+            },
             json!({"content":[{"type":"text","text":text}]}),
             request,
         )
@@ -694,6 +711,14 @@ struct ChildCall {
     wire: String,
     rpc: Value,
 }
+struct SteerInterrupt {
+    call_id: u64,
+    ctrl_id: String,
+    wire: String,
+    frame: Value,
+    request: String,
+    aborted_result: bool,
+}
 
 pub(super) struct Protocol {
     profile: HarnessConfig,
@@ -706,6 +731,7 @@ pub(super) struct Protocol {
     children: HashMap<String, ChildCall>,
     reply: Option<(u64, Value, Option<String>)>,
     pending_frames: Vec<Value>,
+    steer_interrupt: Option<SteerInterrupt>,
     interrupting: bool,
     compacted: bool,
     bootstrapped: bool,
@@ -753,6 +779,7 @@ impl Protocol {
             children: HashMap::new(),
             reply: None,
             pending_frames: Vec::new(),
+            steer_interrupt: None,
             interrupting: false,
             compacted: false,
             bootstrapped: false,
@@ -778,6 +805,17 @@ impl Protocol {
             self.skills.insert(id.into());
         }
         self.tools.insert(id.into(), name.into());
+    }
+    fn close_open_blocks(&mut self, events: &mut Vec<Event>) {
+        for (_, block) in self.blocks.drain() {
+            if block["item_type"] != "tool_use" {
+                events.push(Event::Record {
+                    kind: "item_completed",
+                    data: block,
+                    native: None,
+                });
+            }
+        }
     }
     fn reply_control(id: &str, response: Value) -> Value {
         json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})
@@ -848,7 +886,7 @@ impl Protocol {
 
 impl Adapter for Protocol {
     fn validate(&self, method: &str, params: &Value) -> io::Result<()> {
-        if matches!(method, "prompt" | "steer") {
+        if matches!(method, "prompt" | "steer" | "steer_interrupt") {
             let frame = json!({"type":"user","uuid":self.input_namespace,"session_id":self.native,"parent_tool_use_id":null,"message":{"role":"user","content":params["content"]},"isSynthetic":false,"shouldQuery":true});
             if serde_json::to_vec(&frame)?.len() + 1 > MAX_LINE {
                 return Err(io::Error::new(
@@ -865,8 +903,28 @@ impl Adapter for Protocol {
         method: &str,
         params: Value,
         request: Option<&str>,
-        _: &mut Progress,
+        state: &mut Progress,
     ) -> Value {
+        if method == "steer_interrupt" {
+            let wire = format!("{}{:012x}", &self.input_namespace[..24], id);
+            let frame = json!({"type":"user","uuid":wire,"session_id":self.native,"parent_tool_use_id":null,"message":{"role":"user","content":params["content"]},"isSynthetic":false,"shouldQuery":true});
+            let ctrl_id = format!("steer-int-{id}");
+            let active_request = state
+                .request
+                .clone()
+                .or_else(|| self.active.as_ref().map(|(_, r)| r.clone()))
+                .unwrap_or_default();
+            self.steer_interrupt = Some(SteerInterrupt {
+                call_id: id,
+                ctrl_id: ctrl_id.clone(),
+                wire,
+                frame,
+                request: active_request,
+                aborted_result: false,
+            });
+            // Plain interrupt (no cancel_queued): aborts the active turn without dropping queued child notices.
+            return json!({"type":"control_request","request_id":ctrl_id,"request":{"subtype":"interrupt"}});
+        }
         if matches!(
             method,
             "prompt" | "steer" | "bootstrap" | "notice" | "compact"
@@ -976,6 +1034,46 @@ impl Adapter for Protocol {
         if kind == "control_response" {
             let response = &value["response"];
             if let Some(wire) = response["request_id"].as_str() {
+                if self
+                    .steer_interrupt
+                    .as_ref()
+                    .is_some_and(|pending| pending.ctrl_id == wire)
+                {
+                    let pending = self.steer_interrupt.take().unwrap();
+                    if response["subtype"] == "success" && !self.interrupting {
+                        self.users.insert(
+                            pending.wire.clone(),
+                            UserCall {
+                                id: pending.call_id,
+                                kind: "steer".into(),
+                            },
+                        );
+                        self.active = Some((pending.wire, pending.request));
+                        self.recheck = true;
+                        self.pending_frames.push(pending.frame);
+                    } else {
+                        let error = if self.interrupting {
+                            "turn was interrupted".to_owned()
+                        } else {
+                            response["error"]
+                                .as_str()
+                                .map_or_else(|| response.to_string(), str::to_owned)
+                        };
+                        self.reply =
+                            Some((pending.call_id, response["response"].clone(), Some(error)));
+                        if pending.aborted_result {
+                            let status = if self.interrupting {
+                                "interrupted"
+                            } else {
+                                "completed"
+                            };
+                            events.extend(state.finished(status, None));
+                            self.active = None;
+                            self.children.clear();
+                        }
+                    }
+                    return Ok(events);
+                }
                 let id = wire
                     .parse::<u64>()
                     .ok()
@@ -1034,26 +1132,44 @@ impl Adapter for Protocol {
             && let Some(wire) = value["command_uuid"].as_str()
             && let Some(call) = self.users.get(wire)
         {
+            let lifecycle = value["state"].as_str();
             if call.kind != "bootstrap"
-                && matches!(
-                    value["state"].as_str(),
-                    Some("queued" | "rejected" | "cancelled")
-                )
+                && matches!(lifecycle, Some("queued" | "rejected" | "cancelled"))
             {
                 self.reply = Some((
                     call.id,
                     Value::Null,
-                    (value["state"] != "queued").then(|| format!("command was {}", value["state"])),
+                    (lifecycle != Some("queued"))
+                        .then(|| format!("command was {}", value["state"])),
                 ));
             }
-            if value["state"] == "started" && self.active.as_ref().is_some_and(|(id, _)| id == wire)
-            {
+            let is_active = self.active.as_ref().is_some_and(|(id, _)| id == wire);
+            if lifecycle == Some("started") && is_active {
                 events.extend(state.started());
-                events.push(Event::Record {
-                    kind: "checkpoint",
-                    data: json!({"kind":"message","id":wire,"request_id":state.request}),
-                    native: None,
-                });
+                if call.kind != "steer" {
+                    events.push(Event::Record {
+                        kind: "checkpoint",
+                        data: json!({"kind":"message","id":wire,"request_id":state.request}),
+                        native: None,
+                    });
+                }
+            } else if matches!(lifecycle, Some("rejected" | "cancelled"))
+                && call.kind == "steer"
+                && is_active
+            {
+                // Stop cancelled (or Claude rejected) the active hard-steer before it ran; finish the turn now
+                // because the cut-off turn's result no longer matches `self.active`.
+                self.users.remove(wire);
+                self.close_open_blocks(&mut events);
+                let status = if self.interrupting {
+                    "interrupted"
+                } else {
+                    "failed"
+                };
+                let error = (!self.interrupting).then(|| format!("command was {}", value["state"]));
+                events.extend(state.finished(status, error));
+                self.active = None;
+                self.children.clear();
             }
         }
         // Claude's whole list of background tasks, sent on each change. A count of processes can miss them (#1216).
@@ -1151,7 +1267,7 @@ impl Adapter for Protocol {
             let index = event["index"].as_u64().unwrap_or(0);
             match event["type"].as_str() {
                 Some("message_start") => {
-                    self.blocks.clear();
+                    self.close_open_blocks(&mut events);
                     self.message_id = event["message"]["id"].as_str().unwrap_or("").into();
                     self.streamed.insert(self.message_id.clone());
                     "native_event"
@@ -1401,12 +1517,12 @@ impl Adapter for Protocol {
             }
         }
         if kind == "result" {
+            self.close_open_blocks(&mut events);
             // Clear any armed limit on every result so interrupted or unmatched turns never leak into the next turn.
             let mut pending_limit = self.limit.take();
             let rejected = std::mem::take(&mut self.login_rejected);
             // The next turn, prompted or Claude's own, hears about credits again.
             self.recheck = true;
-            self.last_result_failed = value["is_error"] == true;
             let ids: HashSet<&str> = value["user_message_uuids"]
                 .as_array()
                 .into_iter()
@@ -1445,12 +1561,17 @@ impl Adapter for Protocol {
                     }
                 }
             }
-            if auto
+            let matches_active = auto
                 || self
                     .active
                     .as_ref()
-                    .is_some_and(|(id, _)| ids.contains(id.as_str()))
-            {
+                    .is_some_and(|(id, _)| ids.contains(id.as_str()));
+            if let Some(pending) = self.steer_interrupt.as_mut() {
+                if matches_active {
+                    pending.aborted_result = true;
+                }
+            } else if matches_active {
+                self.last_result_failed = value["is_error"] == true;
                 let previous_window = state.last_usage["contextUsage"]["contextWindow"].as_u64();
                 state.last_usage = usage(value, self.context, previous_window, &self.profile.model);
                 data["usage"] = state.last_usage.clone();

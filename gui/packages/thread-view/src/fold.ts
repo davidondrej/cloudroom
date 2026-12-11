@@ -1430,18 +1430,15 @@ export function buildThreadTimelineFromEvents(
           workspaceRoot: args.options.workspaceRoot,
         });
 
-  const assembled = assembleTimelineRows(
-    {
-      rows: folded.rows,
-      events: ordered,
-      parentByRow: folded.parentByRow,
-      legacyAssistantIds: folded.legacyAssistantIds,
-      completedTurnDisplay: args.options.completedTurnDisplay,
-      includeNestedRows: args.options.includeNestedRows,
-      turnMessageDetail: args.options.turnMessageDetail,
-    },
-    true,
-  );
+  const assembled = assembleTimelineRows({
+    rows: folded.rows,
+    events: ordered,
+    parentByRow: folded.parentByRow,
+    legacyAssistantIds: folded.legacyAssistantIds,
+    completedTurnDisplay: args.options.completedTurnDisplay,
+    includeNestedRows: args.options.includeNestedRows,
+    turnMessageDetail: args.options.turnMessageDetail,
+  });
   const rows = folded.hasUnresolvedClientRequest
     ? [
         ...assembled,
@@ -1519,18 +1516,16 @@ export function buildThreadTimelineTurnDetailsFromEvents(
           workspaceRoot: args.options.workspaceRoot,
         });
 
-  const nestedRows = assembleTimelineRows(
-    {
-      rows: folded.rows,
-      events: ordered,
-      parentByRow: folded.parentByRow,
-      legacyAssistantIds: folded.legacyAssistantIds,
-      completedTurnDisplay: args.options.completedTurnDisplay,
-      includeNestedRows: true,
-      turnMessageDetail: "full",
-    },
-    false,
-  ).filter(
+  const nestedRows = assembleTimelineRows({
+    rows: folded.rows,
+    events: ordered,
+    parentByRow: folded.parentByRow,
+    legacyAssistantIds: folded.legacyAssistantIds,
+    completedTurnDisplay: args.options.completedTurnDisplay,
+    includeNestedRows: true,
+    turnMessageDetail: "full",
+    preserveTurns: true,
+  }).filter(
     (r) => !(r.kind === "turn" && r.summaryCount === 0 && r.children === null),
   );
 

@@ -806,14 +806,14 @@ export class CloudroomClient {
     );
   }
 
-  steer(sessionId: string, id: string, targetRequestId: string, text: string, signal?: AbortSignal) {
+  steer(sessionId: string, id: string, targetRequestId: string, text: string, signal?: AbortSignal, interrupt?: boolean) {
     if (!text.trim() || new TextEncoder().encode(text).length > 256 * 1024) {
       throw new CloudroomError("Prompt must contain 1–262144 bytes of text", 400);
     }
     return this.#command(
       `${sessionPath(sessionId)}/steer`,
       "steer",
-      { request_id: id, target_request_id: requestId(targetRequestId), text },
+      { request_id: id, target_request_id: requestId(targetRequestId), text, ...(interrupt ? { interrupt: true } : {}) },
       sessionId,
       {},
       signal,
@@ -836,7 +836,7 @@ export class CloudroomClient {
   }
 
   /** `fork` also gives a whole-conversation copy its own native identity, with no checkpoint. */
-  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string }, fork = false) {
+  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string; auto_compact_window?: number }, fork = false) {
     return this.#command(
       `${sessionPath(sessionId)}/rewind`,
       "rewind",
