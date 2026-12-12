@@ -773,6 +773,124 @@ describe("public thread default routes", () => {
     });
   });
 
+  it("refuses a Cloud spawn reasoning level the model does not offer", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps);
+      seedPrimaryHost(harness.deps, host.id);
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        restoreCommandCaptureAfterResponse: true,
+        modelsByProviderId: {
+          codex: {
+            models: [
+              availableModelFixture({
+                model: "gpt-cloud-no-medium",
+                reasoningLevels: ["low", "high", "max"],
+                defaultReasoningLevel: "high",
+              }),
+            ],
+            selectedOnlyModels: [],
+          },
+        },
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/thread-defaults-cloud-model-reasoning",
+      });
+      const response = await harness.app.request("/api/v1/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          executionTarget: "cloud",
+          origin: "cli",
+          requestId: "cloud-reasoning-refused",
+          projectId: project.id,
+          providerId: "codex",
+          model: "gpt-cloud-no-medium",
+          reasoningLevel: "medium",
+          input: [{ type: "text", text: "Spawn in Cloud" }],
+          environment: { type: "project-default" },
+        }),
+      });
+
+      // The Cloud branch checked its primary host's catalog before starting anything.
+      expect(response.status).toBe(400);
+      expect(await readJson(response)).toMatchObject({
+        code: "invalid_request",
+        message:
+          'Reasoning level "medium" is not supported by model "gpt-cloud-no-medium". Supported reasoning levels: low, high, max.',
+      });
+    });
+  });
+
+  it("refuses a plugin spawn reasoning level the model does not offer", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps);
+      seedPrimaryHost(harness.deps, host.id);
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        restoreCommandCaptureAfterResponse: true,
+        modelsByProviderId: {
+          codex: {
+            models: [
+              availableModelFixture({
+                model: "gpt-plugin-no-medium",
+                reasoningLevels: ["low", "high", "max"],
+                defaultReasoningLevel: "high",
+              }),
+            ],
+            selectedOnlyModels: [],
+          },
+        },
+      });
+      const path = "/tmp/thread-defaults-plugin-model-reasoning";
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path,
+      });
+      const spawn = (reasoningLevel: string) =>
+        harness.app.request("/api/v1/threads", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            origin: "plugin",
+            originPluginId: "tasks",
+            projectId: project.id,
+            providerId: "codex",
+            model: "gpt-plugin-no-medium",
+            reasoningLevel,
+            input: [{ type: "text", text: "Plugin spawn" }],
+            environment: { type: "reuse", environmentId: environment.id },
+          }),
+        });
+
+      const refused = await spawn("medium");
+      expect(refused.status).toBe(400);
+      expect(await readJson(refused)).toMatchObject({
+        code: "invalid_request",
+        message:
+          'Reasoning level "medium" is not supported by model "gpt-plugin-no-medium". Supported reasoning levels: low, high, max.',
+      });
+
+      const accepted = await spawn("high");
+      expect(accepted.status).toBe(201);
+      const { id } = threadSchema.parse(await readJson(accepted));
+      const { command } = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" && command.threadId === id,
+      );
+      expect(command).toMatchObject({ options: { reasoningLevel: "high" } });
+    });
+  });
+
   it("creates from displayed execution values when only the provider has a client source", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps);

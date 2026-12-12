@@ -111,7 +111,10 @@ import {
   createCheckoutInspectionCache,
   getCachedProjectSourceByHost,
 } from "../environments/provider-availability.js";
-import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import {
+  requireConnectedPrimaryHostId,
+  resolvePrimaryHostId,
+} from "../hosts/primary-host.js";
 import {
   getEnvironmentProvider,
   listEnvironmentCompositions,
@@ -1009,6 +1012,24 @@ export async function createThreadFromRequest(
   }
   if (rawRequestInput.executionTarget === "cloud" || cloudChild || cloudFork) {
     const cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
+    // A Cloud start has no child host whose catalog could be read; validate against the user's primary host, as the
+    // Cloud default level does above. Without that host there is no catalog, so an explicit level stays unchecked
+    // rather than guessed, as before.
+    if (rawRequestInput.reasoningLevel !== undefined) {
+      const catalogHostId = resolvePrimaryHostId(deps);
+      if (
+        catalogHostId !== null &&
+        cloudRequest.providerId !== undefined &&
+        cloudRequest.model !== undefined
+      ) {
+        await assertRequestedReasoningLevelSupported(deps, {
+          hostId: catalogHostId,
+          model: cloudRequest.model,
+          providerId: cloudRequest.providerId,
+          reasoningLevel: rawRequestInput.reasoningLevel,
+        });
+      }
+    }
     const thread = await cloudroom(deps).create({ ...cloudRequest, origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
     // Cloud threads count in the same usage events as local ones, tagged with where they run.
     const execution = cloudExecution(deps, thread.id);
@@ -1307,13 +1328,9 @@ export async function createThreadFromRequest(
     }
     request.providerId = resolvedExecutionDefaults.providerId;
   }
-  // A spawn's explicit level must name one its model offers, not just one its provider does. Plugin runs start the
-  // models their config stored, as checkModel leaves them alone.
-  if (
-    requestedReasoningLevel &&
-    request.reasoningLevel !== undefined &&
-    request.origin !== "plugin"
-  ) {
+  // A spawn's explicit level must name one its model offers, not just one its provider does. Plugin runs keep the
+  // models their config stored (checkModel leaves them alone), so a model the catalog doesn't list is not checked.
+  if (requestedReasoningLevel && request.reasoningLevel !== undefined) {
     await assertRequestedReasoningLevelSupported(deps, {
       ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
       hostId: childHostId,
