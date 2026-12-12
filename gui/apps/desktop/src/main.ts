@@ -3489,22 +3489,33 @@ async function runDesktopApp(): Promise<void> {
       if (quitting && stager.close()) autoUpdater.autoInstallOnAppQuit = false;
     });
   }
+  // Failed: Squirrel.Mac may still need its staging folder and state to put the old bundle back, so
+  // only electron-updater's cache goes. Successful: everything from earlier installs. Only older
+  // entries, so a download starting now is safe.
+  const cleanupAfterUpdate = (scope: "all" | "cache"): void => {
+    desktopLogger.info(
+      `Updater cleanup after ${scope === "cache" ? "a failed" : "a successful"} Restart to update.`,
+    );
+    void cleanupUpdaterLeftovers({
+      cacheRoot: join(homedir(), "Library", "Caches"),
+      logger: desktopLogger,
+      platform: process.platform,
+      scope,
+      // Process start, not now: a download that began during startup is not a leftover.
+      startedAt: Date.now() - process.uptime() * 1000,
+      tempRoot: tmpdir(),
+    }).catch(() => undefined);
+  };
   if (restartFailed) {
     desktopLogger.error(
       `Restart to update didn't install ${updateAttempt.to}; offering it again.`,
     );
     desktopAutoUpdateService.markInstallFailed(updateAttempt.to);
+    if (process.platform === "darwin" && app.isPackaged) {
+      cleanupAfterUpdate("cache");
+    }
   } else if (process.platform === "darwin" && app.isPackaged && updateAttempt !== null) {
-    // The app runs the version the last Restart to update meant to install: drop what Squirrel.Mac
-    // and electron-updater left behind. Only older entries, so a download starting now is safe.
-    void cleanupUpdaterLeftovers({
-      cacheRoot: join(homedir(), "Library", "Caches"),
-      logger: desktopLogger,
-      platform: process.platform,
-      // Process start, not now: a download that began during startup is not a leftover.
-      startedAt: Date.now() - process.uptime() * 1000,
-      tempRoot: tmpdir(),
-    }).catch(() => undefined);
+    cleanupAfterUpdate("all");
   }
   if (process.platform === "win32") {
     void takeFailedWindowsUpdate(userDataPath, desktopVersion)

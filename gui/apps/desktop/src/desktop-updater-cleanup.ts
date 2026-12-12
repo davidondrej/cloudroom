@@ -14,11 +14,20 @@ export interface UpdaterCleanupLogger {
   warn(message: string): void;
 }
 
+/**
+ * "all": electron-updater's cache plus Squirrel.Mac's staging and state, after the update installed.
+ * "cache": only electron-updater's cache, e.g. after a failed install where Squirrel.Mac may still
+ * need its staging folder and state to put the old bundle back.
+ */
+export type UpdaterCleanupScope = "all" | "cache";
+
 export interface CleanupUpdaterLeftoversArgs {
   /** ~/Library/Caches on macOS. */
   cacheRoot: string;
   logger: UpdaterCleanupLogger;
   platform: NodeJS.Platform;
+  /** Defaults to "all". */
+  scope?: UpdaterCleanupScope;
   /** When this app process started; only entries older than this are leftovers. */
   startedAt: number;
   /** The user's temp dir (NSTemporaryDirectory, i.e. a /var/folders/.../T folder on macOS). */
@@ -114,6 +123,7 @@ export async function cleanupUpdaterLeftovers(
   if (args.platform !== "darwin") {
     return removed;
   }
+  const scope = args.scope ?? "all";
   try {
     await removeOldEntries(
       join(args.cacheRoot, UPDATER_CACHE_DIR_NAME),
@@ -121,18 +131,20 @@ export async function cleanupUpdaterLeftovers(
       args.logger,
       removed,
     );
-    await removeIfOlder(
-      join(args.cacheRoot, SHIPIT_STATE_CACHE_DIR, SHIPIT_STATE_FILE),
-      args.startedAt,
-      args.logger,
-      removed,
-    );
-    await removeOldShipItStaging(
-      args.tempRoot,
-      args.startedAt,
-      args.logger,
-      removed,
-    );
+    if (scope === "all") {
+      await removeIfOlder(
+        join(args.cacheRoot, SHIPIT_STATE_CACHE_DIR, SHIPIT_STATE_FILE),
+        args.startedAt,
+        args.logger,
+        removed,
+      );
+      await removeOldShipItStaging(
+        args.tempRoot,
+        args.startedAt,
+        args.logger,
+        removed,
+      );
+    }
     if (removed.length > 0) {
       args.logger.info(
         `Updater cleanup removed ${removed.length} leftover(s) from earlier installs.`,
