@@ -29,6 +29,7 @@ import type {
   ProjectExecutionDefaults,
   Project,
   PromptInput,
+  ReasoningLevel,
   Thread,
   ThreadOriginKind,
   ThreadVisibility,
@@ -90,7 +91,10 @@ import {
   resolveCreateThreadEnvironment,
   supportedReasoningLevel,
 } from "./thread-default-policy.js";
-import { getSupportedReasoningLevelsForProvider } from "./thread-reasoning-policy.js";
+import {
+  getSupportedReasoningLevelsForProvider,
+  resolveSupportedReasoningLevelsForModel,
+} from "./thread-reasoning-policy.js";
 import { assertValidParentThread } from "./thread-parent.js";
 import { offersSignIn } from "./thread-lifecycle.js";
 import {
@@ -150,6 +154,43 @@ interface ResolveCatalogExecutionDefaultsArgs {
   remembersStart: boolean;
   requestedModel: string | null;
   requestedReasoningLevel: boolean;
+}
+
+/** A spawn that names a reasoning level the model doesn't offer used to start and die in its first turn with
+ *  "model does not support thinking level". Refuse it here, as a thread update already does, before anything is saved. */
+async function assertRequestedReasoningLevelSupported(
+  deps: ThreadCreateDeps,
+  args: {
+    cwd?: string | undefined;
+    hostId: string | null;
+    model: string | null;
+    providerId: string;
+    reasoningLevel: ReasoningLevel;
+  },
+): Promise<void> {
+  if (args.hostId === null || args.model === null) return;
+  const catalog = await resolveSystemProviderModels(deps, {
+    ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+    hostId: args.hostId,
+    providerId: args.providerId,
+    requiredModel: args.model,
+  }).catch(() => null);
+  // A listing that failed or didn't offer the model says nothing about its levels.
+  if (catalog === null || catalog.modelLoadError !== null) return;
+  const entry = [...catalog.models, ...catalog.selectedOnlyModels].find(
+    (candidate) => candidate.model === args.model,
+  );
+  if (entry === undefined) return;
+  const supported = resolveSupportedReasoningLevelsForModel(deps.providerRegistry, {
+    model: entry,
+    providerId: args.providerId,
+  });
+  if (supported.length === 0 || supported.includes(args.reasoningLevel)) return;
+  throw new ApiError(
+    400,
+    "invalid_request",
+    `Reasoning level "${args.reasoningLevel}" is not supported by model "${args.model}". Supported reasoning levels: ${supported.join(", ")}.`,
+  );
 }
 
 async function loadCatalogDefaultForProvider(
@@ -1265,6 +1306,21 @@ export async function createThreadFromRequest(
       );
     }
     request.providerId = resolvedExecutionDefaults.providerId;
+  }
+  // A spawn's explicit level must name one its model offers, not just one its provider does. Plugin runs start the
+  // models their config stored, as checkModel leaves them alone.
+  if (
+    requestedReasoningLevel &&
+    request.reasoningLevel !== undefined &&
+    request.origin !== "plugin"
+  ) {
+    await assertRequestedReasoningLevelSupported(deps, {
+      ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
+      hostId: childHostId,
+      model: requestedModel ?? resolvedExecutionDefaults?.model ?? null,
+      providerId: request.providerId,
+      reasoningLevel: request.reasoningLevel,
+    });
   }
 
   const { environmentId, environmentIntent } =
