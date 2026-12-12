@@ -1,4 +1,6 @@
 import { AgentTip } from "@/components/settings/AgentTip";
+import { LanguageSetting } from "@/components/settings/LanguageSetting";
+import { useT } from "@/hooks/useLanguage";
 import { AutoDeleteSettingsSection } from "@/components/settings/AutoDeleteSettingsSection";
 import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
@@ -890,6 +892,7 @@ export function AppearanceSettingsSection({
   onThemePreferenceChange,
   themePreference,
 }: AppearanceSettingsSectionProps) {
+  const t = useT();
   const paletteSelectedRef = useRef(false);
   const previewPalette = (themeId: string | null) => {
     if (themeId === null && paletteSelectedRef.current) return;
@@ -900,11 +903,11 @@ export function AppearanceSettingsSection({
     onAppearanceThemeChange(themeId);
   };
   return (
-    <SettingsSection title="Appearance">
+    <SettingsSection title={t("Appearance")}>
       <div className="space-y-5">
         <AgentTip
-          title="Your agent can change these too."
-          prompt="Switch Cloudroom to light mode"
+          title={t("Your agent can change these too.")}
+          prompt={t("Switch Cloudroom to light mode")}
         />
         <SidebarThreadListSetting />
         <SidebarNavigationSetting />
@@ -913,16 +916,16 @@ export function AppearanceSettingsSection({
         <SidebarArchivedSetting />
         <HarnessIconsSetting />
         <CodeRendererSettings />
-        <SettingsWithControl label="Theme">
+        <SettingsWithControl label={t("Theme")}>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
                 variant="outline"
                 size="sm"
                 className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-                aria-label="Theme"
+                aria-label={t("Theme")}
               >
-                {THEME_PREFERENCE_LABELS[themePreference]}
+                {t(THEME_PREFERENCE_LABELS[themePreference])}
                 <Icon
                   name="ChevronDown"
                   className="size-3.5 text-muted-foreground"
@@ -938,7 +941,7 @@ export function AppearanceSettingsSection({
                   key={option.value}
                   onSelect={() => onThemePreferenceChange(option.value)}
                 >
-                  {option.label}
+                  {t(option.label)}
                   <Icon
                     name="Check"
                     className={cn(
@@ -952,6 +955,7 @@ export function AppearanceSettingsSection({
             </DropdownMenuContent>
           </DropdownMenu>
         </SettingsWithControl>
+        <LanguageSetting />
         <CornersSetting />
         <BrandMarkSetting />
         <ProjectLogosSetting />

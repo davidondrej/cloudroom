@@ -102,6 +102,7 @@ export const UI_PREFERENCE_KEYS = [
   "projectNudge.confidence",
   "search.smart",
   "appearance.theme",
+  "appearance.language",
   "appearance.showSubagentBar",
   "defaults.startingMachine",
   "defaults.showUltraEfforts",
@@ -314,6 +315,11 @@ export const uiPreferenceDefinitions = {
     z.enum(["light", "dark", "system"]),
     "system",
     "Light, dark, or system color mode for every Cloudroom window.",
+  ),
+  "appearance.language": defineUiPreference(
+    z.enum(["system", "en", "ru"]),
+    "system",
+    "Interface language. system follows the operating system locale, en is English, ru is Russian; strings without a translation stay in English.",
   ),
   "appearance.showSubagentBar": defineUiPreference(
     z.boolean(),
