@@ -8,6 +8,9 @@ export const SHIPIT_STAGING_PREFIX = "dev.cloudroom.gui.ShipIt.";
 /** Squirrel.Mac's state file; rewritten on every install, so an old one only lies around. */
 const SHIPIT_STATE_CACHE_DIR = "dev.cloudroom.gui.ShipIt";
 const SHIPIT_STATE_FILE = "ShipItState.plist";
+// APFS and tmpfs can round mtimes down to whole seconds, so a file written just after this process
+// started can look older than it. Keeping entries within this window never deletes a running download.
+export const UPDATER_CLEANUP_MTIME_TOLERANCE_MS = 2_000;
 
 export interface UpdaterCleanupLogger {
   info(message: string): void;
@@ -42,7 +45,7 @@ async function removeIfOlder(
 ): Promise<void> {
   try {
     const stat = await lstat(path);
-    if (stat.mtimeMs >= startedAt) {
+    if (stat.mtimeMs >= startedAt - UPDATER_CLEANUP_MTIME_TOLERANCE_MS) {
       return;
     }
     await rm(path, { force: true, recursive: true });
