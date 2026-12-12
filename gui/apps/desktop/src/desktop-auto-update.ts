@@ -103,7 +103,7 @@ export interface DesktopAutoUpdateService extends DesktopUpdateService {
   /** Windows and Linux: whether the downloaded installer is still on disk. If not, offers the download again. */
   installerReady(): boolean;
   /** The last Restart to update didn't change the version: offer the download again, and say so until this app quits. */
-  markInstallFailed(version: string): void;
+  markInstallFailed(version: string, reason?: string | null): void;
 }
 
 function createBaseInfo(
@@ -494,11 +494,14 @@ export function createDesktopAutoUpdateService(
       scheduler.updateInfo({ ...scheduler.getInfo(), downloadState: "failed", pendingVersion: null, updateDownloaded: false });
       return false;
     },
-    markInstallFailed(version: string): void {
+    markInstallFailed(version: string, reason?: string | null): void {
       scheduler.updateInfo({
         ...scheduler.getInfo(),
         downloadState: "failed",
         installFailed: true,
+        ...(reason === undefined || reason === null || reason.length === 0
+          ? {}
+          : { installFailureReason: reason }),
         // The Mac's update-attempt.json says "v139"; electron-updater says "139.0.0".
         latestVersion: version.replace(/^v(\d+)$/u, "$1.0.0"),
         pendingVersion: null,

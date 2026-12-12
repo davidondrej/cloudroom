@@ -44,6 +44,9 @@ export function mergeDesktopUpdateInfo(
       ? {}
       : { downloadState: nativeDownloadState }),
     ...(args.autoInfo?.installFailed === true ? { installFailed: true } : {}),
+    ...(args.autoInfo?.installFailureReason === undefined
+      ? {}
+      : { installFailureReason: args.autoInfo.installFailureReason }),
     ...(args.autoInfo?.installNeedsPassword === true
       ? { installNeedsPassword: true }
       : {}),

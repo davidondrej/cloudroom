@@ -199,7 +199,7 @@ export function DesktopUpdateBanner() {
       role="status"
       data-testid="desktop-update-banner"
       className={cn(
-        "relative flex h-9 shrink-0 items-center justify-center gap-3 px-11 text-sm",
+        "relative flex min-h-9 shrink-0 items-center justify-center gap-3 px-11 py-1 text-sm",
         BANNER_CLASS,
       )}
     >
@@ -208,27 +208,37 @@ export function DesktopUpdateBanner() {
         className="size-1.5 shrink-0 rounded-full bg-primary shadow-[0_0_0_3px_color-mix(in_oklab,var(--primary)_18%,transparent)]"
       />
       <span className="min-w-0 truncate">
-        <strong className="font-semibold text-foreground">
-          {failed
-            ? "Update didn't install"
-            : ready
-              ? "Update ready"
-              : `Cloudroom ${version} is available`}
-        </strong>
-        <span>
-          {" · "}
-          {failed
-            ? ready
-              ? "Restart to try again, or download it."
-              : "Download it from the website."
-            : ready
-              ? desktopInfo?.installNeedsPassword
-                ? "Enter your Mac password once, then updates install by themselves."
-                : "Running agents resume automatically."
-              : desktopInfo?.installNeedsMove
-                ? "Move Cloudroom to Applications, then reopen it there."
-                : `You have ${desktopInfo?.version}.`}
+        <span className="block truncate">
+          <strong className="font-semibold text-foreground">
+            {failed
+              ? "Update didn't install"
+              : ready
+                ? "Update ready"
+                : `Cloudroom ${version} is available`}
+          </strong>
+          <span>
+            {" · "}
+            {failed
+              ? ready
+                ? "Restart to try again, or download it."
+                : "Download it from the website."
+              : ready
+                ? desktopInfo?.installNeedsPassword
+                  ? "Enter your Mac password once, then updates install by themselves."
+                  : "Running agents resume automatically."
+                : desktopInfo?.installNeedsMove
+                  ? "Move Cloudroom to Applications, then reopen it there."
+                  : `You have ${desktopInfo?.version}.`}
+          </span>
         </span>
+        {failed && desktopInfo?.installFailureReason ? (
+          <span
+            data-testid="desktop-update-failure-reason"
+            className="block truncate text-[11px] leading-4 text-muted-foreground"
+          >
+            {desktopInfo.installFailureReason}
+          </span>
+        ) : null}
       </span>
       {ready ? (
         <Button

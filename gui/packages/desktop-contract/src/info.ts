@@ -59,6 +59,8 @@ export const roomDesktopInfoSchema = z.object({
   downloadState: roomDesktopDownloadStateSchema.optional(),
   /** The last Restart to update left this version installed. */
   installFailed: z.boolean().optional(),
+  /** The last error line from Squirrel.Mac's ShipIt log, when the restart didn't install. */
+  installFailureReason: z.string().min(1).optional(),
   /** Mac: opened from the disk image or Downloads, so it can't update itself until it's moved to Applications. */
   installNeedsMove: z.boolean().optional(),
   installNeedsPassword: z.boolean().optional(),

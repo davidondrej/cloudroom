@@ -194,6 +194,10 @@ import {
 } from "./desktop-auto-update.js";
 import { mergeDesktopUpdateInfo } from "./desktop-update-info.js";
 import {
+  readInstallFailureReason,
+  shipItStderrPath,
+} from "./desktop-update-failure-reason.js";
+import {
   reportDesktopUpdate,
   resumeThreadsAfterUpdate,
   runningLocalThreadIds,
@@ -3510,7 +3514,20 @@ async function runDesktopApp(): Promise<void> {
     desktopLogger.error(
       `Restart to update didn't install ${updateAttempt.to}; offering it again.`,
     );
-    desktopAutoUpdateService.markInstallFailed(updateAttempt.to);
+    // Squirrel.Mac's reason, so the banner can say why instead of only that it failed.
+    const installFailureReason =
+      process.platform === "darwin"
+        ? readInstallFailureReason(
+            shipItStderrPath(join(homedir(), "Library", "Caches")),
+          )
+        : null;
+    if (installFailureReason !== null) {
+      desktopLogger.error(`Squirrel.Mac said: ${installFailureReason}`);
+    }
+    desktopAutoUpdateService.markInstallFailed(
+      updateAttempt.to,
+      installFailureReason,
+    );
     if (process.platform === "darwin" && app.isPackaged) {
       cleanupAfterUpdate("cache");
     }
