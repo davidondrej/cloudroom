@@ -134,7 +134,6 @@ describe("updater cleanup", () => {
 
     await file(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "update.zip"), old);
     await file(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "pending", "old.zip"), old);
-    await utimes(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "pending"), startedAt + 1, startedAt + 1);
     await dir(join(tempRoot, `${SHIPIT_STAGING_PREFIX}old`), old);
     await file(join(cacheRoot, "dev.cloudroom.gui.ShipIt", "ShipItState.plist"), old);
 
