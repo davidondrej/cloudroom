@@ -26,7 +26,7 @@ From `gui/`, use `pnpm room -- status --json` for the installed app or `pnpm roo
 
 ## Packaged Cloudroom desktop
 
-The installed app uses server `39886`, daemon `39887`, and `~/.gui-cloudroom/`. It ignores inherited BB connection settings and saved BB port/profile overrides, without changing those files or provider settings. For an isolated desktop instance, set the existing `ROOM_SERVER_URL` (local HTTP only), `ROOM_HOST_DAEMON_PORT`, and `ROOM_DATA_DIR` together. Source/dev launchers retain their `BB_*` configuration.
+The installed app uses server `39886`, daemon `39887`, and `~/.gui-cloudroom/`. It ignores inherited BB connection settings and saved BB port/profile overrides, without changing those files or provider settings. For an isolated desktop instance, set the existing `ROOM_SERVER_URL` (local HTTP only), `ROOM_HOST_DAEMON_PORT`, and `ROOM_DATA_DIR` together. The app trusts a local server only when its replies are signed with the key in that `ROOM_DATA_DIR`, so the app and the server must share it. Source/dev launchers retain their `BB_*` configuration.
 
 Startup failures show the service log path and recent output. An occupied Cloudroom port is reported; the app does not kill its owner or silently pick another port.
 
@@ -253,7 +253,9 @@ installs updates as soon as it finds them,
 even while threads run. Settings shows progress. A failed update retries
 on the first check at least two minutes later. After two failures, the sidebar
 offers Retry and automatic checks retry that version hourly. Standalone Codex and native Claude Code use their
-own release channels.
+own release channels. On Windows, a Cursor build such as `2026.12.10-bbb5732`
+counts as newer only on a later day: Cursor's launcher there picks builds by
+date (#4235).
 The switch is off by default and shows for agents whose newest version
 Cloudroom can read: npm CLIs and Cursor (from its install script).
 Agents that can be installed but are not appear under "Not installed" with an

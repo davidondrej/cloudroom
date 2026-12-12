@@ -17,7 +17,8 @@ type Settings = ReturnType<typeof useSettings>;
 type Ready = Settings & { view: NonNullable<Settings["view"]>; config: Config; onClose(): void };
 
 /** The chat input's surface: no border, quiet shadow. */
-const SURFACE = "gap-0 border-0 bg-composer p-0 shadow-message sm:rounded-2xl";
+const SURFACE = "gap-0 border-0 bg-composer p-0 shadow-message sm:rounded-2xl focus:outline-1 focus:outline-offset-1 focus:outline-subtle-foreground";
+const NEUTRAL_SWITCH = "data-[state=checked]:bg-foreground/85 data-[state=checked]:border-transparent [--primary-foreground:var(--background)] focus-visible:ring-subtle-foreground";
 const QUIET_INPUT = "border-0 bg-state-hover shadow-none focus-visible:ring-0";
 const LABEL = "text-[13px] font-medium text-muted-foreground";
 
@@ -323,7 +324,7 @@ function AutoCompact({ view, config, save }: Ready) {
     <div className="space-y-2">
       <div className="flex items-center justify-between">
         <span className={LABEL}>Auto-compact</span>
-        <Switch checked={config.autoCompact} disabled={!supported} onCheckedChange={(autoCompact) => save({ autoCompact })} aria-label="Auto-compact Director context" />
+        <Switch className={NEUTRAL_SWITCH} checked={config.autoCompact} disabled={!supported} onCheckedChange={(autoCompact) => save({ autoCompact })} aria-label="Auto-compact Director context" />
       </div>
       <div className={`space-y-2 transition-opacity ${active ? "" : "opacity-40"}`}>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -374,6 +375,7 @@ function OpenThreadDiscovery({ config, save }: Ready) {
       <div className="flex items-center justify-between gap-3">
         <span className={LABEL}>Offer to handle the thread I have open</span>
         <Switch
+          className={NEUTRAL_SWITCH}
           checked={config.discovery}
           disabled={!config.learning}
           onCheckedChange={(discovery) => save({ discovery })}
@@ -804,6 +806,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
       {/* At any zoom it leaves at least 7% of the window free above and below; clicking Manage learnings expands the modal to fullscreen. */}
       <DialogContent
         hideCloseButton
+        overlayClassName="backdrop-blur-[2px]"
         onPointerDownOutside={(event) => {
           if (cancelInlineRef.current) event.preventDefault();
         }}

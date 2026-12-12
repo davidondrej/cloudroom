@@ -139,31 +139,31 @@ it("forwards pane callbacks to the timeline and conversation outline", () => {
   );
 });
 
-it("shows repos-only Cyber scan progress copy off macOS and keeps macOS copy on darwin (#3758)", async () => {
-  async function show(
-    status: "active" | "idle",
-    workflowScan: Record<string, unknown>,
-    primaryHostPlatform: HostPlatform | null,
-  ) {
-    cleanup();
-    scanState.thread = {
-      originPluginId: "automations",
-      executionTarget: "local",
-      status,
-    };
-    scanState.workflowScan = workflowScan;
-    scanState.primaryHostPlatform = primaryHostPlatform;
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={client}>
-        <ScanProgress threadId="thr_scan" />
-      </QueryClientProvider>,
-    );
-    await screen.findByText("Cyber scan");
-  }
+async function show(
+  status: "active" | "idle",
+  workflowScan: Record<string, unknown>,
+  primaryHostPlatform: HostPlatform | null,
+) {
+  cleanup();
+  scanState.thread = {
+    originPluginId: "automations",
+    executionTarget: "local",
+    status,
+  };
+  scanState.workflowScan = workflowScan;
+  scanState.primaryHostPlatform = primaryHostPlatform;
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <ScanProgress threadId="thr_scan" />
+    </QueryClientProvider>,
+  );
+  await screen.findByText("Cyber scan");
+}
 
+it("shows repos-only Cyber scan progress copy off macOS and keeps macOS copy on darwin (#3758)", async () => {
   // Non-macOS waiting and done: saved `computerChecks: false` wins even if the viewer's host fallback is darwin.
   await show(
     "active",
@@ -204,4 +204,15 @@ it("shows repos-only Cyber scan progress copy off macOS and keeps macOS copy on 
   );
   expect(screen.getByText(/checking your computer and repos/)).toBeDefined();
   expect(screen.getByText("Checking your computer")).toBeDefined();
+});
+
+it("keeps a finished scan's card Done during follow-up turns, live while the scan runs (#4220)", async () => {
+  const scan = { kind: "cyber", chats: 6, readers: 6, readersDone: 3 };
+  await show("active", { ...scan, stage: "patterns" }, "darwin");
+  expect(screen.getByText(/writing your report/)).toBeDefined();
+  expect(screen.getByText("50%")).toBeDefined();
+  // The report is posted: a later turn in the thread isn't the scan.
+  await show("active", { ...scan, stage: "done" }, "darwin");
+  expect(screen.getByText("Done")).toBeDefined();
+  expect(screen.queryByText(/writing your report/)).toBeNull();
 });

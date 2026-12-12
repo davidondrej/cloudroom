@@ -23,4 +23,5 @@ export const ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL =
   "room-desktop:auto-reload-response";
 export const ROOM_DESKTOP_REPORT_FREEZES_CHANNEL =
   "room-desktop:report-freezes";
+export const ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL = "room-desktop:voice-active";
 export const CLOSE_WINDOW_REQUEST_TIMEOUT_MS = 1000;

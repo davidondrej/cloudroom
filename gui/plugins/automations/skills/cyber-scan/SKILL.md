@@ -34,7 +34,11 @@ Cheap readers review GitHub repos in the cloud.
    When the prompt says `Free plan: at most N readers`, add `--max-readers N` (0 means no readers).
    Every step below runs scripts with this `$py`.
    No working Python: stop. Tell the user the scan needs Python 3.8 or newer from python.org.
-   It takes 1-3 minutes. Then read all of `$d/summary.md`.
+   It takes 1-3 minutes.
+   It exits with an error or leaves no `$d/summary.md`: run `rm -rf "$d"`.
+   Then run it once more with a new `d=$(mktemp -d)` and another Python 3.8+, if there is one. Use only that new folder from then on.
+   Still failing: stop. Delete the folder, say the scan failed, show the error, and write no report.
+   Then read all of `$d/summary.md`.
    It may start with "Not fully checked". Say so in the report. Never call those parts clean.
    Off macOS, it lists the computer checks there. Say the computer wasn't checked, in the reply and in `scope`.
 2. **Readers:** if `$d/slices` has slice files, start one reader per GitHub repo. Use your own agent's small model:

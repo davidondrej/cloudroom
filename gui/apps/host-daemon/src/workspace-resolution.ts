@@ -24,6 +24,7 @@ interface WorkspaceResolutionFailureFromErrorArgs {
 interface ResolveWorkspaceForCommandArgs {
   environmentId: string;
   injectedSkillSources?: readonly HostDaemonInjectedSkillSource[];
+  providerId?: string;
   requireGit?: boolean;
   runtimeManager: RuntimeManager;
   targetThreadId?: string;
@@ -109,6 +110,9 @@ export async function resolveWorkspaceForCommand(
           : {}),
         ...(args.targetThreadId !== undefined
           ? { targetThreadId: args.targetThreadId }
+          : {}),
+        ...(args.providerId !== undefined
+          ? { providerId: args.providerId }
           : {}),
         workspaceContext: args.workspaceContext,
       },

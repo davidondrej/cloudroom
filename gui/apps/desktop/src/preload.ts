@@ -89,6 +89,7 @@ import {
   ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
   ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
   ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_TOP_RIGHT_DRAG_CHANNEL,
@@ -472,8 +473,11 @@ const roomDesktopApi: RoomDesktopApi = {
   reportRendererFreezes(freezeCount: number): void {
     ipcRenderer.send(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, freezeCount);
   },
-  openExternalUrl(url: string): void {
-    ipcRenderer.send(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
+  setVoiceActive(active: boolean): void {
+    ipcRenderer.send(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, active);
+  },
+  openExternalUrl(url: string): Promise<boolean> {
+    return ipcRenderer.invoke(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
   },
   async openComputer(handle: string | null): Promise<void> {
     await ipcRenderer.invoke(ROOM_DESKTOP_OPEN_COMPUTER_CHANNEL, handle);

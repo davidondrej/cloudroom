@@ -525,13 +525,13 @@ describe("RuntimeManager", () => {
     expect(entry.skillCatalogHash).toMatch(/^[a-f0-9]{64}$/u);
     expect(runtimeOptions.current?.skillRoots).toEqual([
       {
-        id: `global-skills:${entry.skillCatalogHash}`,
+        id: `project-skills:${entry.skillCatalogHash}`,
         path: path.join(
           dataDir,
           "runtime",
           "global-skills",
           entry.skillCatalogHash ?? "",
-          "skills",
+          "project-skills",
         ),
         skills: [
           {
@@ -700,6 +700,139 @@ describe("RuntimeManager", () => {
     expect(firstEntry.runtime.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  it("sends a busy runtime a newer skill catalog, retries a failed send, and keeps every stage while it runs (#4264)", async () => {
+    const dataDir = await makeTempDir("bb-runtime-manager-skills-resend-");
+    const source = await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "first-token",
+    });
+    const runtime = {
+      ...createFakeRuntime(),
+      configureSkillRoots: vi
+        .fn<NonNullable<AgentRuntime["configureSkillRoots"]>>()
+        .mockRejectedValueOnce(new Error("bridge refused"))
+        .mockRejectedValueOnce(new Error("bridge refused"))
+        .mockResolvedValue(undefined),
+    };
+    const createRuntime = vi
+      .fn<() => AgentRuntime>(() => createFakeRuntime())
+      .mockReturnValueOnce(runtime);
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const manager = new RuntimeManager({
+      dataDir,
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-1"),
+      createRuntime,
+      logger,
+    });
+    const request = {
+      environmentId: "env-skills",
+      injectedSkillSources: [source],
+      providerId: "claude-code",
+      targetThreadId: "thread-1",
+      workspacePath: "/tmp/env-1",
+    };
+    const entry = await manager.ensureEnvironment(request);
+    runtime.setActiveTurn("thread-1", "turn-1");
+    await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "second-token",
+    });
+
+    for (let turn = 0; turn < 4; turn += 1) {
+      expect(await manager.ensureEnvironment(request)).toBe(entry);
+    }
+    // Failed twice (warned once), sent on the third turn, then not again.
+    expect(runtime.configureSkillRoots).toHaveBeenCalledTimes(3);
+    expect(runtime.configureSkillRoots).toHaveBeenLastCalledWith(
+      expect.objectContaining({ providerId: "claude-code" }),
+    );
+    expect(
+      logger.warn.mock.calls.filter(
+        ([, message]) =>
+          message ===
+          "Failed to send a newer injected skill catalog to a busy runtime",
+      ),
+    ).toEqual([
+      [
+        expect.objectContaining({ reason: "bridge refused" }),
+        expect.any(String),
+      ],
+    ]);
+
+    // Both catalogs outlive a cleanup, even retired for over a week.
+    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
+    const stages = (await fs.readdir(stagingRoot)).sort();
+    expect(stages).toHaveLength(2);
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const stage of stages) {
+      await fs.utimes(
+        path.join(stagingRoot, stage, "catalog.json"),
+        weekAgo,
+        weekAgo,
+      );
+    }
+    await manager.ensureEnvironment({
+      environmentId: "env-other",
+      workspacePath: "/tmp/env-1",
+    });
+    await manager.forgetEnvironment("env-other");
+    expect((await fs.readdir(stagingRoot)).sort()).toEqual(stages);
+
+    // Once idle, the runtime is still replaced as before.
+    runtime.endActiveTurn("thread-1");
+    expect(await manager.ensureEnvironment(request)).not.toBe(entry);
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+    expect(runtime.configureSkillRoots).toHaveBeenCalledTimes(3);
+  });
+
+  it("sends a busy runtime's catalog change only to that provider, once (#4264)", async () => {
+    const dataDir = await makeTempDir("bb-runtime-manager-skills-provider-");
+    const shared = await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "shared",
+    });
+    const codexOnly = await writeInjectedSkillSource({
+      dataDir,
+      name: "codex-provider",
+      token: "codex",
+    });
+    const runtime = {
+      ...createFakeRuntime(),
+      configureSkillRoots: vi.fn<
+        NonNullable<AgentRuntime["configureSkillRoots"]>
+      >(async () => undefined),
+    };
+    const manager = new RuntimeManager({
+      dataDir,
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-1"),
+      createRuntime: vi.fn(() => runtime),
+    });
+    const turn = (providerId: string, threadId: string) =>
+      manager.ensureEnvironment({
+        environmentId: "env-skills",
+        injectedSkillSources:
+          providerId === "codex" ? [shared, codexOnly] : [shared],
+        providerId,
+        targetThreadId: threadId,
+        workspacePath: "/tmp/env-1",
+      });
+    const entry = await turn("codex", "codex-thread");
+    runtime.setActiveTurn("codex-thread", "turn-1");
+
+    // Alternating threads: Claude's own catalog goes to Claude's bridges once; Codex keeps its own.
+    for (let round = 0; round < 3; round += 1) {
+      expect(await turn("claude-code", "claude-thread")).toBe(entry);
+      expect(await turn("codex", "codex-thread")).toBe(entry);
+    }
+    expect(runtime.configureSkillRoots).toHaveBeenCalledTimes(1);
+    expect(runtime.configureSkillRoots).toHaveBeenCalledWith(
+      expect.objectContaining({ providerId: "claude-code" }),
+    );
+  });
+
   it("replaces an idle runtime that hosts the target thread and keeps the new staged catalog", async () => {
     const dataDir = await makeTempDir("bb-runtime-manager-skills-idle-host-");
     const source = await writeInjectedSkillSource({
@@ -745,9 +878,11 @@ describe("RuntimeManager", () => {
       path.join(stagingRoot, secondEntry.skillCatalogHash ?? ""),
     );
     expect(newCatalogStat.isDirectory()).toBe(true);
-    await expect(
-      fs.stat(path.join(stagingRoot, firstEntry.skillCatalogHash ?? "")),
-    ).rejects.toThrow();
+    // Its chats may still run a script from the old catalog's paths (#4187).
+    const oldCatalogStat = await fs.stat(
+      path.join(stagingRoot, firstEntry.skillCatalogHash ?? ""),
+    );
+    expect(oldCatalogStat.isDirectory()).toBe(true);
   });
 
   it("keeps the staged catalog of an environment still being created while another environment swaps catalogs", async () => {
@@ -797,6 +932,13 @@ describe("RuntimeManager", () => {
       name: "other-notes",
       token: "env-b-second",
     });
+    // A week unused (#4187): only the keep list holds a stage now.
+    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const hash of await fs.readdir(stagingRoot)) {
+      const catalogPath = path.join(stagingRoot, hash, "catalog.json");
+      await fs.utimes(catalogPath, weekAgo, weekAgo);
+    }
     const secondB = await manager.ensureEnvironment({
       environmentId: "env-b",
       injectedSkillSources: [sourceB],
@@ -808,7 +950,6 @@ describe("RuntimeManager", () => {
     releaseProvision.resolve();
     const entryA = await envA;
     expect(entryA.skillCatalogHash).toMatch(/^[a-f0-9]{64}$/u);
-    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
     const catalogAStat = await fs.stat(
       path.join(stagingRoot, entryA.skillCatalogHash ?? ""),
     );

@@ -73,6 +73,7 @@ interface CreateEntryArgs extends Omit<
 
 interface EnsureCompatibleEntryArgs {
   entry: RuntimeEntry;
+  providerId?: string;
   skillConfig: RuntimeSkillConfig | null;
   targetThreadId?: string;
 }
@@ -150,6 +151,13 @@ export interface RuntimeEntry {
   runtime: AgentRuntime;
   skillCatalogHash: string | null;
   lastWarnedStaleSkillCatalogHash: string | null;
+  /** Per provider (#4264): the newer catalog its bridges took, and the last one that failed to send (warned once). */
+  resentSkillCatalogs: Map<
+    string,
+    { sent: string | null; failed: string | null }
+  >;
+  /** Each catalog sent to it: its chats may still use them, so they stay on disk while it runs. */
+  resentSkillCatalogHashes: Set<string>;
   workspace: HostWorkspace;
   path: string;
   terminals: Set<string>;
@@ -170,6 +178,8 @@ export interface EnsureEnvironmentArgs {
   /** Where the hooks read for this environment are saved; the daemon's data folder by default. */
   hookDataDir?: string;
   targetThreadId?: string;
+  /** The target thread's provider: a newer skill catalog goes to its bridges only (#4264). */
+  providerId?: string;
   workspacePath?: string;
   provision?: ProvisionWorkspaceArgs;
   /** Aborted by a cancel that arrived before this provision registered (#2171). */
@@ -229,6 +239,7 @@ export interface RuntimeManagerReapIdleProviderSessionsArgs {
   idleForMs: number;
   nowMs: number;
   threadId?: string;
+  endBackgroundWork?: true;
 }
 
 interface RuntimeManagerReapedIdleProviderSession extends ReapedIdleProviderSession {
@@ -715,9 +726,12 @@ export class RuntimeManager {
         keepCatalogHashes: [
           ...pendingCatalogHashes,
           ...this.pendingCatalogHashes.values(),
-          ...[...this.entries.values()].flatMap((entry) =>
-            entry.skillCatalogHash === null ? [] : [entry.skillCatalogHash],
-          ),
+          ...[...this.entries.values()].flatMap((entry) => [
+            ...(entry.skillCatalogHash === null
+              ? []
+              : [entry.skillCatalogHash]),
+            ...entry.resentSkillCatalogHashes,
+          ]),
         ],
         logger: this.getInjectedSkillsLogger(),
       });
@@ -758,11 +772,16 @@ export class RuntimeManager {
   private async ensureCompatibleEntry(
     args: EnsureCompatibleEntryArgs,
   ): Promise<RuntimeEntry | null> {
+    const resent =
+      args.providerId === undefined
+        ? null
+        : (args.entry.resentSkillCatalogs.get(args.providerId)?.sent ?? null);
     if (
       args.skillConfig === null ||
-      args.entry.skillCatalogHash === args.skillConfig.catalogHash ||
-      (args.entry.skillCatalogHash === null &&
-        args.skillConfig.skillRoots.length === 0)
+      ((resent === null || resent === args.skillConfig.catalogHash) &&
+        (args.entry.skillCatalogHash === args.skillConfig.catalogHash ||
+          (args.entry.skillCatalogHash === null &&
+            args.skillConfig.skillRoots.length === 0)))
     ) {
       return args.entry;
     }
@@ -788,6 +807,16 @@ export class RuntimeManager {
           "Deferring injected skill catalog refresh for busy runtime",
         );
       }
+      if (
+        args.providerId !== undefined &&
+        (resent ?? args.entry.skillCatalogHash) !== args.skillConfig.catalogHash
+      ) {
+        await this.resendSkillCatalog(
+          args.entry,
+          args.providerId,
+          args.skillConfig,
+        );
+      }
       return args.entry;
     }
 
@@ -799,6 +828,42 @@ export class RuntimeManager {
         : {}),
     });
     return null;
+  }
+
+  /** Lets a busy runtime's chats use skills added since it started (#4264). */
+  private async resendSkillCatalog(
+    entry: RuntimeEntry,
+    providerId: string,
+    skillConfig: RuntimeSkillConfig,
+  ): Promise<void> {
+    if (entry.runtime.configureSkillRoots === undefined) return;
+    entry.resentSkillCatalogHashes.add(skillConfig.catalogHash);
+    const state = entry.resentSkillCatalogs.get(providerId) ?? {
+      sent: null,
+      failed: null,
+    };
+    entry.resentSkillCatalogs.set(providerId, state);
+    try {
+      await entry.runtime.configureSkillRoots({
+        providerId,
+        roots: skillConfig.skillRoots,
+      });
+      state.sent = skillConfig.catalogHash;
+      state.failed = null;
+    } catch (error) {
+      // Not recorded as sent, so the next turn sends it again.
+      if (state.failed === skillConfig.catalogHash) return;
+      state.failed = skillConfig.catalogHash;
+      this.options.logger?.warn(
+        {
+          environmentId: entry.environmentId,
+          providerId,
+          requestedCatalogHash: skillConfig.catalogHash,
+          reason: error instanceof Error ? error.message : String(error),
+        },
+        "Failed to send a newer injected skill catalog to a busy runtime",
+      );
+    }
   }
 
   /** After an install or update: the CLI changed, so saved answers go. */
@@ -950,6 +1015,9 @@ export class RuntimeManager {
         ...(args.targetThreadId !== undefined
           ? { targetThreadId: args.targetThreadId }
           : {}),
+        ...(args.providerId !== undefined
+          ? { providerId: args.providerId }
+          : {}),
       });
       if (compatible) {
         return compatible;
@@ -964,6 +1032,9 @@ export class RuntimeManager {
         skillConfig,
         ...(args.targetThreadId !== undefined
           ? { targetThreadId: args.targetThreadId }
+          : {}),
+        ...(args.providerId !== undefined
+          ? { providerId: args.providerId }
           : {}),
       });
       if (compatible) {
@@ -1365,6 +1436,8 @@ export class RuntimeManager {
       runtime,
       skillCatalogHash: args.skillConfig?.catalogHash ?? null,
       lastWarnedStaleSkillCatalogHash: null,
+      resentSkillCatalogs: new Map(),
+      resentSkillCatalogHashes: new Set<string>(),
       terminals: new Set<string>(),
       workspace,
       path: workspace.path,

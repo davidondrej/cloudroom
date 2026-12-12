@@ -51,10 +51,54 @@ describe("scopePluginUtilities", () => {
 
   it("keeps both arms when a sibling combinator precedes & so the subject stays on the element", () => {
     expect(scopeUtilities(".x{.a ~ &{color:red}}")).toBe(
-      `@layer utilities{${SCOPE} .x,${SCOPE}.x{.a ~ &{color:red}}}`,
+      `@layer utilities{${SCOPE} .x{.a ~ &{color:red}}${SCOPE}.x{.a ~ &{color:red}}}`,
     );
+  });
+
+  it("emits one rule per arm when the body nests rules so they never flatten to :is(a,b)", () => {
     expect(scopeUtilities(".x{&:hover{color:red}}")).toBe(
-      `@layer utilities{${SCOPE} .x,${SCOPE}.x{&:hover{color:red}}}`,
+      `@layer utilities{${SCOPE} .x{&:hover{color:red}}${SCOPE}.x{&:hover{color:red}}}`,
+    );
+    expect(scopeUtilities(".x{@media (hover:hover){&:hover{color:red}}}")).toBe(
+      `@layer utilities{${SCOPE} .x{@media (hover:hover){&:hover{color:red}}}${SCOPE}.x{@media (hover:hover){&:hover{color:red}}}}`,
+    );
+    expect(
+      scopeUtilities(".md-flex{@media (min-width:40rem){display:flex}}"),
+    ).toBe(
+      `@layer utilities{${SCOPE} .md-flex,${SCOPE}.md-flex{@media (min-width:40rem){display:flex}}}`,
+    );
+  });
+
+  it("splits a space-y style rule whose single & sits inside :where()", () => {
+    expect(scopeUtilities(".x{:where(&>:not(:last-child)){margin:0}}")).toBe(
+      `@layer utilities{${SCOPE} .x{:where(&>:not(:last-child)){margin:0}}${SCOPE}.x{:where(&>:not(:last-child)){margin:0}}}`,
+    );
+  });
+
+  it("keeps the joined list when a nested rule uses & twice or inside a pseudo-class", () => {
+    for (const nested of [
+      ".btn:not(&)",
+      ".a:is(&)",
+      ".a>:is(&)",
+      ":nth-child(2 of &)",
+      ":where(.a:is(&))",
+    ]) {
+      expect(scopeUtilities(`.x{${nested}{color:red}}`)).toBe(
+        `@layer utilities{${SCOPE} .x,${SCOPE}.x{${nested}{color:red}}}`,
+      );
+    }
+    expect(scopeUtilities(".x{&>&{padding:1px}}")).toBe(
+      `@layer utilities{${SCOPE} .x,${SCOPE}.x{&>&{padding:1px}}}`,
+    );
+    expect(scopeUtilities(".x{.flex:has(>&){display:flex}}")).toBe(
+      `@layer utilities{${SCOPE} .x,${SCOPE}.x{.flex:has(>&){display:flex}}}`,
+    );
+    expect(
+      scopeUtilities(
+        ".x{&:hover{color:red}@media (hover:hover){&>&{color:blue}}}",
+      ),
+    ).toBe(
+      `@layer utilities{${SCOPE} .x,${SCOPE}.x{&:hover{color:red}@media (hover:hover){&>&{color:blue}}}}`,
     );
   });
 

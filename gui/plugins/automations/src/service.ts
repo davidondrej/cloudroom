@@ -21,6 +21,7 @@ import {
   listAutomationRuns,
   listAutomationsForProject,
   listWebhookAttempts,
+  markRunReport,
   parseCachedScriptAgents,
   recoverFailedRun,
   setAutomationEnabled,
@@ -1322,9 +1323,14 @@ export function createAutomationService(args: {
           publishAutomationChange(bb, automation.projectId, "automations-changed");
         }
       }
+      // A running run its agent reports failed stays running, tagged, so its turn's end closes it failed and it
+      // counts toward the pause (#4299). Not a one-time loop's: it has no streak, and only a success cleans it up.
       // A failed run's thread that came back to report did the run's work, so the run gets no retry, unless it
       // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
       // report's outcome, so Review shows it (#2763).
+      const failure = `Reported failed: ${input.reason.trim()}`.slice(0, 500);
+      if (!upload.overlapped && automation.triggerType !== "once")
+        markRunReport(db, run.id, input.outcome === "failed" ? failure : null);
       if (
         // Its current status: the run can fail, as on thread.start, while the report uploads.
         (input.outcome !== "failed" &&
@@ -1336,7 +1342,10 @@ export function createAutomationService(args: {
           settleSkippedRun(
             db,
             run,
-            input.outcome === "failed" ? "failed" : "succeeded",
+            input.outcome === "failed"
+              ? { status: "failed", error: failure }
+              : { status: "succeeded" },
+            Date.now(),
           ))
       ) {
         onScheduleChange?.();
@@ -1344,6 +1353,12 @@ export function createAutomationService(args: {
           "automations-changed",
           "automation-runs-changed",
         ]);
+        // A failure that paused the loop drops its --next.
+        if (
+          pacedNextRunAt !== undefined &&
+          !getAutomation(db, automation.id)?.enabled
+        )
+          pacedNextRunAt = undefined;
       }
       if (run.status !== "running")
         publishAutomationChange(

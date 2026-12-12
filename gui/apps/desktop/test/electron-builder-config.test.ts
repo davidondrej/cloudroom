@@ -16,7 +16,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDesktopReleaseInfo } from "../src/desktop-update-provider.js";
 
 const desktopPackageRoot = process.cwd();
@@ -137,7 +137,17 @@ const workspacePackageJsonSchema = z
   })
   .passthrough();
 
+const azureSigningEnvironment = {
+  AZURE_TENANT_ID: "tenant-id",
+  AZURE_CLIENT_ID: "client-id",
+  AZURE_CLIENT_SECRET: "client-secret-value",
+  AZURE_SIGNING_ENDPOINT: "https://eus.codesigning.azure.net/",
+  AZURE_SIGNING_ACCOUNT: "cloudroom",
+  AZURE_SIGNING_PROFILE: "cloudroom-public",
+};
 const signingEnvironmentKeys = [
+  ...Object.keys(azureSigningEnvironment),
+  "CLOUDROOM_TRUSTED_SIGNING_MODULE",
   "APPLE_APP_SPECIFIC_PASSWORD",
   "APPLE_ID",
   "APPLE_TEAM_ID",
@@ -657,6 +667,64 @@ describe("electron-builder signing config", () => {
     expect(mac.stderr).toContain("Incomplete macOS signing/notarization environment");
   });
 
+  it("signs Windows with Azure only when all six Azure settings are set", async () => {
+    const signed = await runConfigScript(azureSigningEnvironment, ["--win", "--x64"]);
+    const partial = await runConfigScript({ ...azureSigningEnvironment, AZURE_CLIENT_SECRET: undefined }, ["--win", "--x64"]);
+    const unsigned = await runConfigScript({}, ["--win", "--x64"]);
+
+    expect(signed.exitCode).toBe(0);
+    expect(JSON.parse(signed.stdout).win.azureSignOptions).toEqual({
+      publisherName: "Cloudroom Inc.",
+      endpoint: "https://eus.codesigning.azure.net/",
+      codeSigningAccountName: "cloudroom",
+      certificateProfileName: "cloudroom-public",
+    });
+    expect(signed.stdout).not.toContain("client-secret-value");
+    expect(partial.exitCode).not.toBe(0);
+    expect(partial.stderr).toContain("Incomplete Azure signing environment. Missing: AZURE_CLIENT_SECRET.");
+    expect(unsigned.exitCode).toBe(0);
+    expect(JSON.parse(unsigned.stdout).win.azureSignOptions).toBeUndefined();
+  });
+
+  it("signs with Azure through the checked TrustedSigning module only, installing nothing", async () => {
+    const builderRequire = createRequire(require.resolve("electron-builder/package.json"));
+    const { WindowsSignAzureManager } = builderRequire("app-builder-lib/out/codeSign/windowsSignAzureManager.js");
+    const commands: string[] = [];
+    const vm = {
+      powershellCommand: { value: Promise.resolve("pwsh.exe") },
+      toVmFile: (file: string) => file,
+      exec: async (_file: string, args: string[]) => {
+        commands.push(args.at(-1) ?? "");
+        return "";
+      },
+    };
+    const azureSignOptions = {
+      publisherName: "Cloudroom Inc.",
+      endpoint: "https://eus.codesigning.azure.net/",
+      codeSigningAccountName: "cloudroom",
+      certificateProfileName: "cloudroom-public",
+    };
+    const manager = new WindowsSignAzureManager({ vm: { value: Promise.resolve(vm) }, platformSpecificBuildOptions: { azureSignOptions } });
+    const importModule = "Import-Module -Name 'C:\\Users\\o''brien\\TrustedSigning.psd1' -ErrorAction Stop";
+
+    try {
+      vi.stubEnv("CLOUDROOM_TRUSTED_SIGNING_MODULE", undefined);
+      await expect(manager.initialize()).rejects.toThrow("pinned TrustedSigning module");
+      expect(commands).toEqual([]);
+
+      vi.stubEnv("CLOUDROOM_TRUSTED_SIGNING_MODULE", "C:\\Users\\o'brien\\TrustedSigning.psd1");
+      await manager.initialize();
+      await manager.signFile({ path: "C:\\out\\Cloudroom.exe", options: { azureSignOptions } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(commands).toHaveLength(2);
+    expect(commands[0]).toBe(importModule);
+    expect(commands[1]).toMatch(/^Import-Module .+; Invoke-TrustedSigning .*-Files 'C:\\out\\Cloudroom\.exe'$/);
+    expect(commands[1].startsWith(`${importModule}; `)).toBe(true);
+    expect(commands.join("\n")).not.toContain("Install-");
+  });
+
   it("grants audio input, camera and Apple Events to the signed app and helper processes", async () => {
     const configText = await readFile(
       resolve(desktopPackageRoot, "electron-builder.config.json"),
@@ -706,7 +774,7 @@ describe("electron-builder signing config", () => {
     });
     const nightlyRelease = createDesktopReleaseInfo("nightly");
 
-    expect(config.appId).toBe("dev.cloudroom.gui.nightly");
+    expect(config.appId).toBe(nightlyRelease.appId);
     expect(config.productName).toBe(nightlyRelease.applicationName);
     expect(config.artifactName).toBe(
       "gui-cloudroom-nightly-${version}-${arch}.${ext}",

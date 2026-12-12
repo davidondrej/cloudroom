@@ -63,9 +63,15 @@ const COMMITS: &str = "500";
 const SQUASH_SCAN: &str = "1000";
 
 /// Read-only settings for every read, whatever the repository or user configures.
-const READ_ONLY: &str = "-c core.hooksPath=/dev/null -c hook.post-index-change.enabled=false -c color.ui=never \
+const READ_ONLY: &str = "-c hook.post-index-change.enabled=false -c color.ui=never \
     -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c core.splitIndex=false \
     -c core.untrackedCache=false -c core.fsmonitor=false -c diff.autoRefreshIndex=false";
+/// No hooks. Git LFS on Windows reads `/dev/null` as a folder in the checkout and writes its hooks there (#4283).
+const NO_HOOKS: &str = if cfg!(windows) {
+    "core.hooksPath=NUL"
+} else {
+    "core.hooksPath=/dev/null"
+};
 pub(crate) const READ_ENV: &[(&str, &str)] = &[
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_LITERAL_PATHSPECS", "1"),
@@ -370,6 +376,7 @@ impl Repo {
     fn git(&self) -> Command {
         let mut command = git_command();
         command
+            .args(["-c", NO_HOOKS])
             .args(READ_ONLY.split_whitespace())
             .envs(READ_ENV.iter().copied())
             .current_dir(&self.top);

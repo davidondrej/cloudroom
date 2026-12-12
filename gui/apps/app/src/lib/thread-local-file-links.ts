@@ -1,5 +1,6 @@
 import type { ThreadTimelineLocalFileLink } from "@/components/thread/timeline";
 import type { FilePreviewLineRange } from "@cloudroom/client-core";
+import type { HostPathsExistResponse } from "@cloudroom/server-contract";
 import {
   areHostPathsEqual,
   getRelativeHostPath,
@@ -9,6 +10,8 @@ import {
   isAbsoluteFilePathWithinRoot,
   normalizeAbsoluteFilePath,
 } from "./absolute-file-path";
+import { HttpError, request } from "./api";
+import { apiClient } from "./api-server";
 import { isRoutePath } from "./route-paths";
 
 const THREAD_LOCAL_FILE_LINK_UNAVAILABLE_DESCRIPTION =
@@ -213,4 +216,51 @@ function resolveThreadLocalFileOpen(
       path: normalizedPath,
     },
   };
+}
+
+// A click asks the host whether an extensionless file:// link is a folder only in a Local thread, for a
+// link that would open, and with no "Open with" viewer chosen. Everything else opens as before (#4190).
+export function asksHostIfFolder(
+  args: ResolveThreadLocalFileLinkArgs & {
+    cloud: boolean;
+    viewerChosen: boolean;
+  },
+): boolean {
+  return (
+    args.link.maybeFolder === true &&
+    !args.cloud &&
+    !args.viewerChosen &&
+    "request" in resolveThreadLocalFileLink(args)
+  );
+}
+
+// A Local thread's host has `path` and refuses it as not a file: a folder. Any other answer, or a failed
+// check, says no, so an extensionless file:// link opens its preview as before (#4190).
+export async function isThreadHostFolder(
+  threadId: string,
+  path: string,
+): Promise<boolean> {
+  const param = { id: threadId };
+  const notAFile = await request(
+    apiClient.threads[":id"]["host-files"].metadata.$get({
+      param,
+      query: { path },
+    }),
+  ).then(
+    () => false,
+    (error: unknown) =>
+      error instanceof HttpError && error.code === "invalid_path",
+  );
+  return (
+    notAFile &&
+    request<HostPathsExistResponse>(
+      apiClient.threads[":id"]["host-files"].exist.$post({
+        param,
+        json: { paths: [path] },
+      }),
+    ).then(
+      (result) => result.existence[path] === true,
+      () => false,
+    )
+  );
 }

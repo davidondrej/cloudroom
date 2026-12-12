@@ -76,11 +76,25 @@ export const scanItemSchema = z.object({
 });
 export type ScanItem = z.infer<typeof scanItemSchema>;
 
+/** David's starter pack (docs/scopes/director-lessons-pack.md): five lessons offered in the first card, while the
+ *  Director has learned nothing. They ride along as scan items, so saving and syncing them needs nothing new. */
+const packItem = (n: number, lesson: string, observation: string): ScanItem => ({ id: `pack${n}`, scope: "general", target: null, lesson, observation });
+export const STARTER_PACK: readonly ScanItem[] = [
+  packItem(1, "Read-only checks are always a yes", "When a thread asks to inspect, run read-only checks, or research before changing anything, say yes."),
+  packItem(2, "Test the fix once", "When a thread finished a fix and asks whether to test it, tell it to do one test run and report briefly."),
+  packItem(3, "Retry before any fallback", "When something failed or stalled hours ago, tell it to retry the normal way first. Give the fallback only if it fails again."),
+  packItem(4, "Too long? Ask for a rewrite", "When the last answer is too long to scan, send “rewrite your last message to be more concise & clear”."),
+  packItem(5, "Product decisions stay yours", "When the next step is a big product change, or the thread asks which ideas to build, send nothing. That decision stays with the user."),
+];
+export const isPackItem = (item: { id: string }): boolean => item.id.startsWith("pack");
+/** How many of the items are the user's own, not the pack's. */
+export const ownCount = (items: readonly { id: string }[]): number => items.filter((item) => !isPackItem(item)).length;
+
 export const scanRecordSchema = z.object({
   id: z.string().min(1).max(32),
   at: z.number(),
   scannedThreads: z.number().int().nonnegative(),
-  items: z.array(scanItemSchema).min(1).max(MAX_SCAN_LESSONS),
+  items: z.array(scanItemSchema).min(1).max(MAX_SCAN_LESSONS + STARTER_PACK.length),
   savedAt: z.number().nullable().default(null),
   keptIds: z.array(z.string()).default([]),
   savedMeter: z.object({ reviewed: z.number(), goal: z.number() }).nullable().default(null),
@@ -109,6 +123,8 @@ export interface PendingScan {
   digest?: string;
   firstOpen?: boolean;
   goal?: number | null;
+  /** The starter pack, when this scan's card offers it. */
+  pack?: readonly ScanItem[];
 }
 
 const cleanMessage = (raw: string): string =>
@@ -361,13 +377,20 @@ export const scanTrigger = (scannedThreads: number, firstOpen: boolean): string 
     ? `Introduce yourself, scan my ${scannedThreads} recent threads, and propose initial learnings. Follow the director-scan skill.`
     : `Scan my ${scannedThreads} recent threads and propose new learnings. Follow the director-scan skill.`;
 
-/** One-line-per-rule summary for `room-cli director lessons --compact`. Prefers distilled `meaning` over raw transcripts. */
-export function formatCompactLessons(lessons: readonly Lesson[]): string {
+/** One-line-per-rule summary for `room-cli director lessons --compact`. A taught lesson keeps its short rule in `meaning`
+ *  (`words` is the user's raw transcript); a scan-card or mini-scan lesson keeps it in `words` (`meaning` is the
+ *  Director's observation, #4367). Mirrored in web/lib/director.ts for Cloud. */
+export function formatCompactLessons(lessons: readonly Lesson[], scans: Record<string, ScanRecord> = {}): string {
+  const key = (scope: string, target: string | null, words: string) => `${scope}:${target ?? ""}:${words.trim().toLowerCase()}`;
+  const fromScan = new Set(
+    Object.values(scans).flatMap((s) => s.items.filter((i) => s.keptIds.includes(i.id)).map((i) => key(i.scope, i.target, i.lesson))),
+  );
   const lines = lessons
     .filter((l) => !l.disabled)
     .map((l) => {
       const place = l.scope === "general" ? "always" : `${l.scope} ${oneLine(l.target) || "unknown"}`;
-      const text = clip(oneLine(l.meaning || l.words), COMPACT_LESSON_CHAR_LIMIT);
+      const rule = l.auto || fromScan.has(key(l.scope, l.target, l.words)) ? l.words : l.meaning || l.words;
+      const text = clip(oneLine(rule), COMPACT_LESSON_CHAR_LIMIT);
       return `- (${place}) ${text}`;
     });
   return lines.length > 0 ? lines.join("\n") : "No active lessons yet.";

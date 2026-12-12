@@ -43,7 +43,10 @@ import { getRoomDesktopInfo } from "./lib/room-desktop";
 import { applyCachedAppThemeCss } from "./lib/themes";
 import { installPerfMonitor } from "./lib/perf";
 import { flushPendingPromptDraftPersists } from "./hooks/usePromptDraftStorage";
-import { hasActiveVoiceRecording } from "./lib/voice-recording-backup";
+import {
+  isVoiceInputBusy,
+  subscribeVoiceRecordingActive,
+} from "./lib/voice-recording-backup";
 import { installNewThreadKeyboardPrimer } from "./lib/new-thread-keyboard-primer";
 import { installTimeInApp } from "./lib/time-in-app";
 import "./app.css";
@@ -69,8 +72,11 @@ document.documentElement.toggleAttribute(
 // be wrong: the page loses focus to the in-app browser view, and Electron's state can
 // disagree with the page.
 const desktopApi = getRoomDesktopInfo();
+subscribeVoiceRecordingActive((active) => {
+  desktopApi?.setVoiceActive?.(active);
+});
 desktopApi?.onAutoReloadCheck?.(() => {
-  if (hasActiveVoiceRecording()) return false;
+  if (isVoiceInputBusy()) return false;
   if (
     document.querySelector(
       '[aria-modal="true"]:not([inert]):not([inert] *):not([data-state="closed"]), [role="dialog"][data-state="open"]:not([inert]):not([inert] *)',

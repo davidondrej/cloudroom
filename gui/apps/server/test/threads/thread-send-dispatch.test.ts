@@ -22,6 +22,7 @@ import {
 } from "@cloudroom/domain";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
 import { eq } from "drizzle-orm";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
@@ -1901,6 +1902,56 @@ describe("turn submit failure settlement", () => {
       }).map((event) => event.type);
       expect(eventTypes).not.toContain("client/turn/rejected");
       expect(eventTypes).not.toContain("system/error");
+    });
+  });
+
+  it("lists the agent's models again when it rejects the turn's model (#1236)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 11,
+      });
+      const refreshed = createDeferredPromise<unknown[]>();
+      vi.spyOn(
+        harness.deps.lifecycleDedupers.providerModelCatalogs,
+        "refreshRefusedModel",
+      ).mockImplementation(async (...args) => {
+        refreshed.resolve(args);
+      });
+      await sendThreadMessage(harness.deps, {
+        environment,
+        payload: {
+          input: textInput("hi"),
+          mode: "queue-if-active",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread,
+        trigger: "user",
+      });
+      const failed = await waitForQueuedCommand(
+        harness,
+        (candidate) =>
+          candidate.command.type === "turn.submit" &&
+          candidate.command.threadId === thread.id,
+      );
+      await reportQueuedCommandError(harness, failed, {
+        errorCode: "model_rejected",
+        errorMessage: 'Model "gpt-5" rejected: model not found: gpt-5.',
+      });
+
+      expect(await refreshed.promise).toEqual([
+        harness.deps,
+        {
+          hostId: environment.hostId,
+          provider: expect.objectContaining({ id: thread.providerId }),
+          model: "gpt-5",
+          cwd: environment.path,
+          fresh: true,
+        },
+      ]);
     });
   });
 

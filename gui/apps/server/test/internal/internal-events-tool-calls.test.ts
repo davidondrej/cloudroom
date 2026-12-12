@@ -427,6 +427,46 @@ describe("internal event and tool-call routes", () => {
     });
   }, 20_000);
 
+  it("drops an archived thread's stall warnings (#4186)", async () => {
+    await withTestHarness(async (harness) => {
+      const { session, thread } = seedThreadFixture(harness, {
+        thread: { status: "stopping" },
+      });
+      const post = () =>
+        postEventBatch({
+          harness,
+          sessionId: session.id,
+          events: ["provider_turn_silent", "provider_turn_start_timeout"].map(
+            (code) => ({
+              threadId: thread.id,
+              event: {
+                type: "system/error",
+                threadId: thread.id,
+                scope: threadScope(),
+                code,
+                message: "It may be stalled.",
+              },
+            }),
+          ),
+        });
+      const stored = () =>
+        harness.db
+          .select()
+          .from(events)
+          .where(eq(events.threadId, thread.id))
+          .all();
+      expect((await post()).status).toBe(200);
+      expect(stored()).toHaveLength(2);
+      harness.db
+        .update(threads)
+        .set({ archivedAt: Date.now() })
+        .where(eq(threads.id, thread.id))
+        .run();
+      expect((await post()).status).toBe(200);
+      expect(stored()).toHaveLength(2);
+    });
+  });
+
   it("serves a small event batch response over HTTP with an exact Content-Length", async () => {
     const server = await startTestServer();
     try {

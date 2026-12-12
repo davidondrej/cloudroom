@@ -39,6 +39,7 @@ import {
 } from "./provider-permissions.js";
 import {
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
+  AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
   DEFAULT_LOOP_PRIORITY,
   INTERVAL_SECONDS_MAX,
   INTERVAL_SECONDS_MIN,
@@ -561,15 +562,31 @@ function parseScriptInterpreter(
   );
 }
 
+/** A duration like 30s or 15m; a plain number stays milliseconds (#4325). Under a second means a lost unit, like
+ *  PowerShell passing an unquoted 30s as 30, so it fails instead of timing out at once. */
 function parseTimeoutMs(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  const trimmed = value.trim();
+  const plainMs = /^(\d+)(?:\s*ms)?$/iu.exec(trimmed)?.[1];
+  if (plainMs === undefined && !DURATION_PATTERN.test(trimmed)) {
     throw new Error(
-      "--timeout must be a positive integer number of milliseconds.",
+      "--timeout must be a duration like 30s or 5m, or milliseconds like 5000.",
     );
   }
-  return parsed;
+  const ms =
+    plainMs !== undefined
+      ? Number(plainMs)
+      : parseDurationMs(trimmed, "--timeout");
+  if (ms < 1_000) {
+    throw new Error(
+      `--timeout ${trimmed} is under a second. PowerShell turns an unquoted 30s into 30, so use minutes or quote it: --timeout 5m.`,
+    );
+  }
+  if (ms > AUTOMATION_SCRIPT_TIMEOUT_MAX_MS)
+    throw new Error(
+      `--timeout must be at most ${formatDurationShort(AUTOMATION_SCRIPT_TIMEOUT_MAX_MS)}.`,
+    );
+  return ms;
 }
 
 function parseScriptEnv(
@@ -1443,7 +1460,7 @@ room-cli wake <when> "<prompt>"            A timer or reminder: wakes this threa
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <ms>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
+room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
 room-cli loop pause <loopId> --project <id>
 room-cli loop resume <loopId> --project <id>
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
@@ -1881,7 +1898,8 @@ async function runReviewCommand(
 
 const scanProgressSchema = z
   .object({
-    stage: z.enum(["finding", "reading", "patterns"]),
+    // "done": the report is posted; the progress card stays Done in later turns (#4220).
+    stage: z.enum(["finding", "reading", "patterns", "done"]),
     chats: z.number().int().nonnegative(),
     days: z.array(z.number().int().nonnegative()).max(91),
     read: z.array(z.number().int().nonnegative()).max(91),

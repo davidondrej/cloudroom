@@ -15,7 +15,8 @@ export interface CloudroomStorage {
 /** Mac access levels (ADR 0186). */
 export type MacAccessLevel = "off" | "read-only" | "ask" | "full";
 
-export type CloudroomThreadStatus = { model: string; reasoning: string; error?: string | null; reconnecting?: boolean; waiting?: string | null };
+/** `undelivered`: messages an idle thread is still sending, while its sandbox wakes; its queue doesn't list them (#4202). */
+export type CloudroomThreadStatus = { model: string; reasoning: string; error?: string | null; reconnecting?: boolean; waiting?: string | null; undelivered?: number };
 /** A thread's Cloud Credits from the last 7 days, split by what used them (docs/scopes/thread-purpose.md). `credits` is
  *  null when they can't be known yet; `pending`: billed, but the split isn't ready; `partial`: the thread is older than 7 days. */
 export type CloudroomThreadCredits = { credits: number | null; pending: boolean; awakeMinutes: number; partial: boolean; rows: { name: string; credits: number; ms: number | null; rest?: true }[] };
@@ -249,6 +250,8 @@ export interface DetectedLocalModel {
   baseUrl: string;
   apiKey: string;
   contextWindow: number;
+  /** contextWindow is fixed when the server starts (llama.cpp -c, vLLM --max-model-len), not a guess or the trained size. */
+  runtimeContext?: boolean;
   maxTokens: number;
   reasoning: boolean;
   vision: boolean;
@@ -388,7 +391,7 @@ export interface CloudHookBatch {
   events: { id: number; kind: string | null; body: string; received_at: string }[];
 }
 export type CloudAutomationRequest =
-  | { action: "list"; thread?: string }
+  | { action: "list"; thread?: string; cached?: boolean }
   // A fresh-thread loop is made from its project; a loop that re-prompts a thread, from that thread.
   | ({ action: "create"; thread?: string; project?: string } & CloudAutomationFields)
   | ({ action: "update"; id: string } & CloudAutomationFields)

@@ -71,6 +71,7 @@ import { RECOVERY_WAIT_MS, sweepDueAutomations } from "./scheduler.js";
 import type { FallbackSdk } from "./fallback.js";
 import { createAutomationService } from "./service.js";
 import { buildReview } from "./review.js";
+import type { AutomationFailureKind } from "./rpc-types.js";
 import { buildFixLoopPrompt } from "../lib/paused.js";
 import { forgetCloud, loopThreads, pausedCloud } from "./paused.js";
 import { registerAutomationCli } from "./cli.js";
@@ -1027,7 +1028,10 @@ describe("automation data access", () => {
     const room = { ...base, sdk: { ...base.sdk, threads: { ...base.sdk.threads, spawn } } } as never;
     for (let now = 1; now <= 11; now += 1) {
       const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now });
-      const onFailure = (error: unknown, failureKind?: "refused" | "unavailable" | null) =>
+      const onFailure = (
+        error: unknown,
+        failureKind?: AutomationFailureKind | null,
+      ) =>
         closeAutomationRun(db, {
           runId: run.id,
           status: "failed",
@@ -1304,6 +1308,8 @@ describe("automation data access", () => {
       createScheduledAutomation(db, now - 3_600_000 + i, id),
     );
     createScheduledAutomation(db, now - 1_000, "auto_on_time");
+    // A missed wake runs at once, past the first 100 missed loops too, and takes no loop's minute (#4321).
+    createOnceAutomation(db, now - 1_800_000, "auto_wake");
     createScheduledAutomation(db, now - 600_000, "auto_slow");
     const slowRun = createManualRun(db, {
       automationId: "auto_slow",
@@ -1372,6 +1378,7 @@ describe("automation data access", () => {
 
     await sweep(now, 0);
     expect(runs("auto_on_time")).toBe(1);
+    expect(runs("auto_wake")).toBe(1);
     expect(runs("auto_slow")).toBe(2);
     expect(overdueStarted()).toBe(1);
     for (const [at, elapsed, started] of [
@@ -1398,6 +1405,13 @@ describe("automation data access", () => {
     ["error with a retry mid-send", "error+sending", 0, ["thr_1"]],
     ["error with a retry whose send failed", "error+retry+failed", 0, ["thr_1", "thr_2"]],
     ["archived with a queued retry", "error+retry+archived", 0, ["thr_1", "thr_2"]],
+    // A newer run skipped for sign-in hides nothing: once sign-in works, its next run still waits (#4167).
+    [
+      "error with a queued retry under a sign-in skip",
+      "error+retry+signin",
+      0,
+      ["thr_1", "thr_2"],
+    ],
     // Agents that take turns, or a limit retry the loop hands to the other provider: the next run goes, as before.
     ["error with a queued retry, agents taking turns", "error+retry+rotating", 0, ["thr_1", "thr_2"]],
     ["error with a limit retry", "error+retry+limit", 0, ["thr_1", "thr_2"]],
@@ -1421,6 +1435,17 @@ describe("automation data access", () => {
       "failed",
       "0 9 * * *",
       "failed",
+    ],
+    // A run whose agent reported failed, here with a --next before its slot: a website read that fails or finds none
+    // can't recover it (#4299).
+    [
+      "back after a run it reported failed, with no report from the website",
+      "active",
+      0,
+      ["thr_1"],
+      "idle",
+      "0 9 * * *",
+      "here",
     ],
   ] as const)(
     "a loop's next run when its last run's thread is %s (#887, #1279)",
@@ -1482,14 +1507,15 @@ describe("automation data access", () => {
           },
           cloudroom: {
             automations: async ({ runs }: { runs: string[] }) => ({
-              reports: reported
-                ? runs.map((request) => ({
-                    request,
-                    thread_id: "thr_1",
-                    outcome: reported,
-                    reason: null,
-                  }))
-                : [],
+              reports:
+                reported && reported !== "here"
+                  ? runs.map((request) => ({
+                      request,
+                      thread_id: "thr_1",
+                      outcome: reported,
+                      reason: null,
+                    }))
+                  : [],
             }),
           } as never,
         },
@@ -1500,11 +1526,29 @@ describe("automation data access", () => {
         sweepDueAutomations(room, db, { pluginDataDir: "/tmp", serverUrl: "http://127.0.0.1:38886", now });
 
       await sweep(1000);
+      if (reported === "here")
+        await createAutomationService({
+          ...{ bb: room as never, db, pluginDataDir: "/tmp", serverUrl: "" },
+        }).report({
+          ...{ threadId: "thr_1", outcome: "failed", confidence: "high" },
+          ...{ reason: "broke", actions: [], nextMs: 3_600_000 },
+        });
       await closeAutomationRunForSettledThread(room, db, {
         threadId: "thr_1",
         status: ended,
         error: "host daemon restarted",
       });
+      if (status.includes("signin")) {
+        threadStatus = "error";
+        await sweep(getAutomation(db, automation.id)!.nextRunAt!);
+        await closeAutomationRunForSettledThread(room, db, {
+          threadId: "thr_2",
+          status: "failed",
+          error: "OAuth session expired",
+          signIn: "codex",
+        });
+        releaseSignInHolds(db, "codex", Date.now());
+      }
       threadStatus = status;
       const retryAt = getAutomation(db, automation.id)!.nextRunAt! + wait;
       await sweep(retryAt);
@@ -1514,7 +1558,9 @@ describe("automation data access", () => {
       threadStatus = "idle";
       await sweep(retryAt + 10_000);
       expect(spawned).toEqual(
-        cron && !reported ? ["thr_1"] : ["thr_1", "thr_2"],
+        cron && !reported
+          ? ["thr_1"]
+          : ["thr_1", "thr_2", ...(status.includes("signin") ? ["thr_3"] : [])],
       );
     },
   );
@@ -2392,6 +2438,153 @@ describe("automation service", () => {
     saves[1]!();
     await failed;
     expect(getAutomationRun(db, run.id)?.status).toBe("failed");
+  });
+
+  // A scheduled loop whose runs' agents report through the website (#4299).
+  const reporting = (db: Db) => {
+    const base = createAutomationServiceRoom();
+    const cloudroom = {
+      automations: async () => ({ reports: [] }),
+      status: async () => ({ signedOut: false }),
+    };
+    const room = { ...base, sdk: { ...base.sdk, cloudroom } } as never;
+    const opts = { bb: room, db, pluginDataDir: "/tmp", serverUrl: "" };
+    const service = createAutomationService(opts);
+    const claim = (threadId: string) => {
+      const due = getAutomation(db, "auto_test")!.nextRunAt!;
+      const claimed = claimAutomationScheduledRun(db, {
+        automationId: "auto_test",
+        expectedNextRunAt: due,
+        newNextRunAt: due + 4 * 3_600_000,
+        now: due,
+      });
+      if (!claimed.advanced) throw new Error("claim failed");
+      setAutomationRunThread(db, { runId: claimed.run.id, threadId });
+      return claimed.run.id;
+    };
+    const report = (threadId: string, outcome = "failed", nextMs?: number) =>
+      service.report({
+        ...{ threadId, outcome, confidence: "high", reason: " broke " },
+        ...{ actions: [], ...(nextMs ? { nextMs } : {}) },
+      });
+    return { room, claim, report };
+  };
+
+  it("runs whose agent reports failed count toward the pause, after any run that did not (#4299)", async () => {
+    const db = createTestDb();
+    createScheduledAutomation(db, 1000, "auto_test", "0 */4 * * *");
+    const { room, claim, report } = reporting(db);
+    const outcomes = "failed done failed failed failed".split(" ");
+    for (const [i, outcome] of outcomes.entries()) {
+      const threadId = `thr_${i}`;
+      const runId = claim(threadId);
+      const slot = getAutomation(db, "auto_test")!.nextRunAt;
+      await report(threadId, outcome);
+      // Its turn's end closes it failed, not succeeded, with no retry.
+      const idle = { threadId, status: "idle" as const };
+      await closeAutomationRunForSettledThread(room, db, idle);
+      const done = outcome === "done";
+      expect(getAutomationRun(db, runId)).toMatchObject(
+        done
+          ? { status: "succeeded", failureKind: null }
+          : { status: "failed", failureKind: "reported" },
+      );
+      if (i < 4) expect(getAutomation(db, "auto_test")?.nextRunAt).toBe(slot);
+    }
+    expect(getAutomation(db, "auto_test")).toMatchObject({
+      enabled: false,
+      pauseReason: "failures",
+      consecutiveFailures: 3,
+      lastError: "Reported failed: broke",
+    });
+  });
+
+  it("a failed report with --next keeps that time once its turn ends (#4299)", async () => {
+    const db = createTestDb();
+    createScheduledAutomation(db, 1000, "auto_test", "0 9 * * *");
+    const { room, claim, report } = reporting(db);
+    claim("thr_1");
+    const result = await report("thr_1", "failed", 2 * 3_600_000);
+    const idle = { threadId: "thr_1", status: "idle" as const };
+    await closeAutomationRunForSettledThread(room, db, idle);
+    expect(getAutomation(db, "auto_test")).toMatchObject({
+      consecutiveFailures: 1,
+      nextRunAt: result.nextRunAt,
+    });
+  });
+
+  it("a run that reported failed runs until its turn ends: Run now finds it, and a Stop skips it (#4299)", async () => {
+    const db = createTestDb();
+    createScheduledAutomation(db, 1000, "auto_test", "0 */4 * * *");
+    const { claim, report } = reporting(db);
+    const runId = claim("thr_1");
+    const slot = getAutomation(db, "auto_test")!.nextRunAt;
+    await report("thr_1");
+    const runNow = { automationId: "auto_test", runMode: "agent" as const };
+    expect(createManualRun(db, { ...runNow, now: 2 })).toMatchObject({
+      run: { id: runId },
+      deduped: true,
+    });
+    closeAutomationRun(db, {
+      ...{ runId, status: "skipped", skipReason: "interrupted: manual-stop" },
+      ...{ keepFailureStreak: true, now: 3 },
+    });
+    expect(getAutomationRun(db, runId)).toMatchObject({
+      status: "skipped",
+      failureKind: null,
+    });
+    expect(getAutomation(db, "auto_test")).toMatchObject({
+      consecutiveFailures: 0,
+      nextRunAt: slot,
+    });
+  });
+
+  it("a one-time loop whose agent reports failed still finishes and is cleaned up, with no retry (#4299)", async () => {
+    const db = createTestDb();
+    createOnceAutomation(db, 1000, "auto_test");
+    const { room, report } = reporting(db);
+    const claimed = claimAutomationScheduledRun(db, {
+      automationId: "auto_test",
+      expectedNextRunAt: 1000,
+      newNextRunAt: null,
+      now: 1000,
+    });
+    if (!claimed.advanced) throw new Error("claim failed");
+    const runId = claimed.run.id;
+    setAutomationRunThread(db, { runId, threadId: "thr_1" });
+    await report("thr_1");
+    const idle = { threadId: "thr_1", status: "idle" as const };
+    await closeAutomationRunForSettledThread(room, db, idle);
+    expect(getAutomationRun(db, runId)?.status).toBe("succeeded");
+    expect(getAutomation(db, "auto_test")?.nextRunAt).toBeNull();
+    const finished = listFinishedOnceAutomations(db, Date.now());
+    expect(finished.map((row) => row.automationId)).toEqual(["auto_test"]);
+  });
+
+  it("a plan-limit run whose resumed turn reports failed counts toward the pause, without a retry (#4299)", async () => {
+    const db = createTestDb();
+    createScheduledAutomation(db, 1000, "auto_test", "0 */4 * * *");
+    const { room, claim, report } = reporting(db);
+    const runId = claim("thr_1");
+    const mark = { threadId: "thr_1", automationId: "auto_test", runId };
+    markAutomationThread(db, { ...mark, now: 1 });
+    await closeAutomationRunForSettledThread(room, db, {
+      threadId: "thr_1",
+      status: "failed",
+      rateLimited: true,
+    });
+    const slot = getAutomation(db, "auto_test")!.nextRunAt;
+    await report("thr_1");
+    expect(getAutomationRun(db, runId)).toMatchObject({
+      status: "failed",
+      error: "Reported failed: broke",
+    });
+    expect(getAutomation(db, "auto_test")).toMatchObject({
+      enabled: true,
+      consecutiveFailures: 1,
+      lastRunStatus: "failed",
+      nextRunAt: slot,
+    });
   });
 
   it("the scheduler's recovery leaves a failed run alone once its loop paused (#4020)", () => {
@@ -3418,6 +3611,36 @@ describe("automation CLI --script-file", () => {
       await t.cleanup();
     }
   });
+
+  it("reads --timeout units and rejects a lost or unknown unit (#4325)", async () => {
+    const t = await setup();
+    const base = ["--project", "proj_test", "--script", "echo hi", "--json"];
+    const timeoutOf = (result: { stdout?: string }) =>
+      JSON.parse(result.stdout ?? "").execution.timeoutMs;
+    try {
+      const created = await t.cli.run(
+        ["create", ...base, "--name", "t", "--in", "30m", "--timeout", "15m"],
+        {},
+      );
+      expect(timeoutOf(created)).toBe(900_000);
+      const id = JSON.parse(created.stdout ?? "").id;
+      const update = (timeout: string) =>
+        t.cli.run(["update", id, ...base, "--timeout", timeout], {});
+      expect(timeoutOf(await update("30s"))).toBe(30_000);
+      expect(timeoutOf(await update("5000"))).toBe(5_000);
+      expect((await update("30")).stderr).toContain(
+        "--timeout 30 is under a second.",
+      );
+      expect((await update("1h")).stderr).toContain(
+        "--timeout must be at most 15m.",
+      );
+      expect((await update("1.5")).stderr).toContain(
+        "--timeout must be a duration like 30s or 5m",
+      );
+    } finally {
+      await t.cleanup();
+    }
+  });
 });
 
 describe("room CLI injection for script runs", () => {
@@ -4404,6 +4627,12 @@ describe("scans_start on the Free plan (#2645)", () => {
       chats: 0,
       computerChecks: false,
     });
+    // report.py's "done" once the report is posted (#4220).
+    await cli!.run(
+      ["scan-progress", "--data", JSON.stringify({ stage: "done" })],
+      { threadId: "thr_scan" } as never,
+    );
+    expect(metadata.workflowScan).toMatchObject({ stage: "done", chats: 0 });
   });
 });
 
@@ -5088,10 +5317,17 @@ describe("cyber scan headline (#3144)", () => {
       "  with contextlib.redirect_stdout(io.StringIO()) as o: report.main(d)",
       "  return head(open(o.getvalue().split()[1]).read())",
       "head = lambda h: re.search(r'class=\"count\">(.*?)</span>', h).group(1)",
-      "print(json.dumps([scan(), scan(''), scan('fatal: clone failed | x'), scan('HIGH | app.py:3 | a finding | auth')] + [head(report.render({'checked': c})) for c in ({'computer': True, 'repos': 0}, None)]))",
+      "print(json.dumps([scan(), scan(''), scan('fatal: clone failed | x'), scan('HIGH | app.py:3 | a finding | auth')] + [head(report.render({'checked': c})) for c in ({'computer': True, 'repos': 0}, None)] + [collect.os.remove(d + '/findings.json'), scan(), 'SSLKEYLOGFILE' in collect.os.environ][1:]))",
     ].join("\n");
     const args = ["-B", "-c", script, join(import.meta.dirname, "../skills/cyber-scan"), join(dir, "out")];
-    const env = { ...process.env, HOME: dir, ROOM_THREAD_STORAGE: "", BB_THREAD_STORAGE: "" };
+    const env = {
+      ...process.env,
+      HOME: dir,
+      ROOM_THREAD_STORAGE: "",
+      BB_THREAD_STORAGE: "",
+      ROOM_THREAD_ID: "",
+      SSLKEYLOGFILE: join(dir, "keys.log"),
+    };
     const out = spawnSync("python3", args, { encoding: "utf8", env });
     expect(out.status, out.stderr).toBe(0);
     expect(JSON.parse(out.stdout)).toEqual([
@@ -5100,7 +5336,70 @@ describe("cyber scan headline (#3144)", () => {
       "Incomplete: nothing checked", // a clone error is never a read
       "No serious problems found in what was checked", // its reader read the GitHub-only repo
       "No serious problems found",
-      "No serious problems found", // no findings.json: as before
+      "No serious problems found", // no checked counts: as before
+      "Incomplete: nothing checked", // no findings.json: the collector crashed (#3429)
+      false, // SSLKEYLOGFILE makes the app's Windows Python exit inside OpenSSL (#3429)
+    ]);
+  });
+
+  it("never shows a clean headline when the collector fails after saving findings.json (#3429)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3429-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = [
+      "import contextlib, io, json, os, re, sys, types; sys.path.insert(0, sys.argv[1]); import collect, report",
+      "collect.mac, collect.shutil.which, collect.repo_packages = dict, lambda c: None, lambda p: []",
+      "collect.threats = lambda: {'kev': [], 'github_critical': []}",
+      "collect.active_repos = lambda *a: ([{'name': 'app', 'github': None, 'path': sys.argv[2], 'last': 0}], 0, [], set())",
+      "def crash(data): raise SystemExit(1)",
+      "def scan(name, progress, findings=[]):",
+      "  d = os.path.join(sys.argv[2], name); collect.progress = progress",
+      "  with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(SystemExit): collect.main(d)",
+      "  json.dump({'findings': findings}, open(d + '/report.json', 'w'))",
+      "  with contextlib.redirect_stdout(io.StringIO()) as o: report.main(d)",
+      "  return [os.path.isfile(d + '/findings.json'), re.sub('<.*?>', '', re.search(r'class=\"count\">(.*?)</span><span class=\"muted', open(o.getvalue().split()[1]).read()).group(1))]",
+      "collect.sys.platform = 'win32'",
+      "print(json.dumps([scan('ok', lambda data: None), scan('crashed', crash), scan('found', crash, [{'severity': 'CRITICAL'}])]))",
+    ].join("\n");
+    const args = ["-B", "-c", script, join(import.meta.dirname, "../skills/cyber-scan"), dir];
+    const env = { ...process.env, HOME: dir, ROOM_THREAD_STORAGE: "", BB_THREAD_STORAGE: "", ROOM_THREAD_ID: "" };
+    const out = spawnSync("python3", args, { encoding: "utf8", env });
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout)).toEqual([
+      [true, "No serious problems found in what was checked"],
+      [true, "Incomplete: nothing checked"],
+      [true, "1 critical"], // what was found still shows
+    ]);
+  });
+
+  it("marks the scan done once the report is posted, and a failed save never fails it (#4220)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-4220-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = [
+      "import json, subprocess, sys; sys.path.insert(0, sys.argv[1]); import report",
+      "d = sys.argv[2]; json.dump({'scope': 'x', 'findings': []}, open(d + '/report.json', 'w')); calls = []",
+      "report.cli = lambda *a, **k: calls.append(a); report.main(d)",
+      "def down(*a, **k): raise subprocess.TimeoutExpired(a, 30)",
+      "report.cli = down; report.main(d); print(json.dumps(calls))",
+    ].join("\n");
+    const args = [
+      "-B",
+      "-c",
+      script,
+      join(import.meta.dirname, "../skills/cyber-scan"),
+      dir,
+    ];
+    const env = {
+      ...process.env,
+      ROOM_THREAD_STORAGE: "",
+      BB_THREAD_STORAGE: "",
+      ROOM_THREAD_ID: "thr_scan",
+    };
+    const out = spawnSync("python3", args, { encoding: "utf8", env });
+    expect(out.status, out.stderr).toBe(0);
+    const lines = out.stdout.trim().split("\n");
+    expect(lines.filter((line) => line.startsWith("Saved "))).toHaveLength(2);
+    expect(JSON.parse(lines.at(-1)!)).toEqual([
+      ["loop", "scan-progress", '--data={"stage": "done"}'],
     ]);
   });
 });

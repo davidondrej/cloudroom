@@ -422,6 +422,181 @@ describe("PATCH /threads/:id execution override", () => {
     });
   });
 
+  it("runs the switch's model when the first send after a switch names the old agent's model (#3315)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session, thread } = seedProviderThread(harness);
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: thread.environmentId!,
+        model: "claude-opus-5-5[1m]",
+        reasoningLevel: "max",
+        providerThreadId: "claude-1",
+        threadId: thread.id,
+      });
+      const started: Array<{ model: string; reasoningLevel: string }> = [];
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "provider.health") return healthAnswer("ready");
+          if (command.type === "provider.list_models")
+            return catalogAnswer([
+              availableModelFixture({
+                model: "gemini-4-neon",
+                reasoningLevels: ["low", "high"],
+              }),
+            ]);
+          if (command.type === "host.list_files")
+            return { ok: true, result: { files: [], truncated: false } };
+          if (command.type === "thread.stop")
+            return { ok: true, result: { providerCheckpointId: null } };
+          if (command.type === "thread.start") {
+            started.push({
+              model: command.options.model,
+              reasoningLevel: command.options.reasoningLevel,
+            });
+            return { ok: true, result: { providerThreadId: "agy-1" } };
+          }
+          return { ok: false, errorCode: "ENOENT", errorMessage: "missing" };
+        },
+      });
+      const switched = await patchThread(harness, thread.id, {
+        providerId: "acp-antigravity",
+        model: "gemini-4-neon",
+      });
+      expect(switched.status).toBe(200);
+
+      // A composer or script still holding the old agent's model and effort: refused (400) or rejected by agy before.
+      const sent = await harness.app.request(
+        `/api/v1/threads/${thread.id}/send`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            mode: "steer-if-active",
+            input: [{ type: "text", text: "follow-up", mentions: [] }],
+            model: "claude-opus-5-5[1m]",
+            reasoningLevel: "max",
+          }),
+        },
+      );
+      expect(sent.status).toBe(200);
+      expect(started).toEqual([
+        { model: "gemini-4-neon", reasoningLevel: "high" },
+      ]);
+      expect(
+        getThreadExecutionOverride(harness.db, thread.id)?.modelOverride,
+      ).toBe("gemini-4-neon");
+    });
+  });
+
+  it("keeps a pick the new agent runs, and the message's speed, on the first send after a switch (#3315)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session, thread: first } = seedProviderThread(harness);
+      const levels = ["low", "high", "max"] as const;
+      const catalogs: Record<string, string[]> = {
+        // Antigravity also runs Claude's Opus; Claude's own list omits the [1m] ID its CLI still runs.
+        "acp-antigravity": ["gemini-4-neon", "claude-opus-5-5[1m]"],
+        "claude-code": ["claude-sonnet-5-5"],
+        codex: ["gpt-5.6-sol"],
+      };
+      const started: Array<Record<string, string>> = [];
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "provider.health") return healthAnswer("ready");
+          if (command.type === "provider.list_models")
+            return catalogAnswer(
+              (catalogs[command.providerId] ?? []).map((model) =>
+                availableModelFixture({ model, reasoningLevels: [...levels] }),
+              ),
+            );
+          if (command.type === "host.list_files")
+            return { ok: true, result: { files: [], truncated: false } };
+          if (command.type === "thread.stop")
+            return { ok: true, result: { providerCheckpointId: null } };
+          if (command.type === "thread.start") {
+            const { model, reasoningLevel, serviceTier } = command.options;
+            started.push({ model, reasoningLevel, serviceTier });
+            return { ok: true, result: { providerThreadId: "new-1" } };
+          }
+          return { ok: false, errorCode: "ENOENT", errorMessage: "missing" };
+        },
+      });
+      // A Claude thread whose last turn ran Opus [1m] at max, switched as given, then sent `body`.
+      const firstSend = async (
+        switches: Array<{ providerId: string; model: string }>,
+        body: Record<string, unknown>,
+      ) => {
+        const thread = seedThread(harness.deps, {
+          projectId: first.projectId,
+          environmentId: first.environmentId,
+          providerId: "claude-code",
+        });
+        seedThreadRuntimeState(harness.deps, {
+          environmentId: thread.environmentId!,
+          model: "claude-opus-5-5[1m]",
+          reasoningLevel: "max",
+          providerThreadId: `claude-${thread.id}`,
+          threadId: thread.id,
+        });
+        for (const target of switches)
+          expect((await patchThread(harness, thread.id, target)).status).toBe(
+            200,
+          );
+        const sent = await harness.app.request(
+          `/api/v1/threads/${thread.id}/send`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              mode: "steer-if-active",
+              input: [{ type: "text", text: "follow-up", mentions: [] }],
+              ...body,
+            }),
+          },
+        );
+        expect(sent.status).toBe(200);
+        return started.at(-1);
+      };
+      const gemini = { providerId: "acp-antigravity", model: "gemini-4-neon" };
+
+      // Back on Claude, the composer's pick of its last model runs again.
+      expect(
+        await firstSend(
+          [gemini, { providerId: "claude-code", model: "claude-sonnet-5-5" }],
+          {
+            model: "claude-opus-5-5[1m]",
+            executionInputSources: { model: "client-preference" },
+          },
+        ),
+      ).toMatchObject({ model: "claude-opus-5-5[1m]" });
+      // A model both agents run stays, with its effort.
+      expect(
+        await firstSend([gemini], {
+          model: "claude-opus-5-5[1m]",
+          reasoningLevel: "low",
+        }),
+      ).toMatchObject({ model: "claude-opus-5-5[1m]", reasoningLevel: "low" });
+      // Another model only the old agent lists yields too (Claude's list loaded on the switch back above).
+      expect(
+        await firstSend([gemini], { model: "claude-sonnet-5-5" }),
+      ).toMatchObject({ model: "gemini-4-neon" });
+      // The old model and its effort drop; the message's own speed runs.
+      expect(
+        await firstSend([{ providerId: "codex", model: "gpt-5.6-sol" }], {
+          model: "claude-opus-5-5[1m]",
+          reasoningLevel: "low",
+          serviceTier: "fast",
+        }),
+      ).toEqual({
+        model: "gpt-5.6-sol",
+        reasoningLevel: "max",
+        serviceTier: "fast",
+      });
+    });
+  });
+
   it("preserves explicit null, model-catalog levels, and saved effort on model-only sends (#2692)", async () => {
     await withTestHarness(async (harness) => {
       const { host, session, thread } = seedProviderThread(

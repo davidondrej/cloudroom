@@ -443,17 +443,19 @@ export function useLocalOpenTargets(
     ],
   );
 
-  const canRevealInFinder = fileOpenTargets.some(
-    (target) => target.id === "finder",
-  );
+  // Finder on macOS, File Explorer on Windows, the file manager on Linux.
+  const revealTargetId =
+    fileOpenTargets.find((target) => target.kind === "file-manager")?.id ??
+    null;
+  const canRevealInFinder = revealTargetId !== null;
   const revealPathInFinder = useCallback(
     (request: OpenLocalPathRequest) =>
       openPathInFileTarget({
         ...request,
         rememberTarget: false,
-        targetId: "finder",
+        targetId: revealTargetId ?? "file-manager",
       }),
-    [openPathInFileTarget],
+    [openPathInFileTarget, revealTargetId],
   );
 
   return {

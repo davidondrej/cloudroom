@@ -1,9 +1,11 @@
 import { connect } from "node:net";
 import {
   CALLER_TOKEN_HEADER,
+  createServerProofFetch,
   isLocalCallerProofTarget,
   proveLocalCaller,
   SERVER_CALLER_PROOF_PATH,
+  ServerProofError,
 } from "@cloudroom/config/caller-proof";
 import { z } from "zod";
 
@@ -15,7 +17,6 @@ const healthResponseSchema = z
 
 const systemConfigResponseSchema = z
   .object({
-    dataDir: z.string().min(1).optional(),
     hostDaemonPort: z.number().int().min(1).max(65_535),
     voiceTranscriptionEnabled: z.boolean(),
   })
@@ -25,7 +26,8 @@ export type ServerProbeResult =
   | BusyServerProbeResult
   | CompatibleServerProbeResult
   | IncompatibleServerProbeResult
-  | UnavailableServerProbeResult;
+  | UnavailableServerProbeResult
+  | UnverifiedServerProbeResult;
 
 export type ServerProbeFetch = (
   input: string,
@@ -33,7 +35,6 @@ export type ServerProbeFetch = (
 ) => Promise<Response>;
 
 export interface CompatibleServerProbeResult {
-  dataDir: string | null;
   kind: "compatible";
   serverUrl: string;
 }
@@ -57,13 +58,30 @@ interface UnavailableServerProbeResult {
   serverUrl: string;
 }
 
+// The port answers, but not as this user's Cloudroom: its reply lacks the server proof made with the key in the app's
+// own data folder (a sandboxed agent, another OS account, an older Cloudroom). Never attached to.
+interface UnverifiedServerProbeResult {
+  kind: "unverified";
+  reason: string;
+  serverUrl: string;
+}
+
 interface ProbeRoomServerArgs {
+  /** Only for this computer's own server: every reply must carry its server proof for this data folder. */
+  dataDir?: string;
   fetchImpl?: ServerProbeFetch;
   serverUrl: string;
   timeoutMs: number;
 }
 
+interface ProbeLocalServerArgs extends ProbeRoomServerArgs {
+  /** This app's own data folder, never one a server names. */
+  dataDir: string;
+}
+
 interface WaitForCompatibleServerArgs {
+  /** This app's own data folder, never one a server names. */
+  dataDir: string;
   fetchImpl?: ServerProbeFetch;
   intervalMs: number;
   serverUrl: string;
@@ -79,15 +97,14 @@ interface FetchJsonArgs<TValue> {
 }
 
 type FetchJsonResult<TValue> =
-  | FetchJsonHttpErrorResult
-  | FetchJsonNetworkErrorResult
-  | FetchJsonSchemaErrorResult
+  | FetchJsonFailureResult
   | FetchJsonSuccessResult<TValue>;
 
 type FetchJsonFailureResult =
   | FetchJsonHttpErrorResult
   | FetchJsonNetworkErrorResult
-  | FetchJsonSchemaErrorResult;
+  | FetchJsonSchemaErrorResult
+  | FetchJsonUnverifiedResult;
 
 interface FetchJsonSuccessResult<TValue> {
   kind: "success";
@@ -106,6 +123,11 @@ interface FetchJsonSchemaErrorResult {
 
 interface FetchJsonNetworkErrorResult {
   kind: "network-error";
+  message: string;
+}
+
+interface FetchJsonUnverifiedResult {
+  kind: "unverified";
   message: string;
 }
 
@@ -179,7 +201,7 @@ async function fetchJson<TValue>(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
-      kind: "network-error",
+      kind: error instanceof ServerProofError ? "unverified" : "network-error",
       message,
     };
   }
@@ -195,7 +217,13 @@ function formatFetchFailure(result: FetchJsonFailureResult): string {
 export async function probeRoomServer(
   args: ProbeRoomServerArgs,
 ): Promise<ServerProbeResult> {
-  const fetchImpl = args.fetchImpl ?? globalThis.fetch;
+  const { dataDir } = args;
+  const baseFetch = args.fetchImpl ?? globalThis.fetch;
+  // Before a caller proof or a read: the first reply already has to prove it.
+  const fetchImpl: ServerProbeFetch =
+    dataDir === undefined
+      ? baseFetch
+      : createServerProofFetch(() => dataDir, baseFetch as typeof fetch);
   const controller = new AbortController();
   const timeout = setTimeout(() => {
     controller.abort();
@@ -212,6 +240,14 @@ export async function probeRoomServer(
     if (healthResult.kind === "network-error") {
       return {
         kind: "unavailable",
+        reason: healthResult.message,
+        serverUrl: args.serverUrl,
+      };
+    }
+
+    if (healthResult.kind === "unverified") {
+      return {
+        kind: "unverified",
         reason: healthResult.message,
         serverUrl: args.serverUrl,
       };
@@ -235,10 +271,12 @@ export async function probeRoomServer(
 
     // Proving local caller identity skips the server's macOS lsof check on /api/v1/system/config.
     // Skip when a caller injected fetchImpl (remote/authenticated fetches and unit-test stubs).
+    // With `dataDir`, the proof's replies must carry the server proof too, so it writes no file for a lookalike.
     const callerToken =
       args.fetchImpl === undefined && isLocalCallerProofTarget(args.serverUrl)
         ? await proveLocalCaller({
             baseUrl: args.serverUrl,
+            fetch: fetchImpl as typeof fetch,
             proofPath: SERVER_CALLER_PROOF_PATH,
             signal: controller.signal,
           })
@@ -264,14 +302,13 @@ export async function probeRoomServer(
 
     if (configResult.kind !== "success") {
       return {
-        kind: "incompatible",
+        kind: configResult.kind === "unverified" ? "unverified" : "incompatible",
         reason: `/api/v1/system/config returned ${formatFetchFailure(configResult)}`,
         serverUrl: args.serverUrl,
       };
     }
 
     return {
-      dataDir: configResult.value.dataDir ?? null,
       kind: "compatible",
       serverUrl: args.serverUrl,
     };
@@ -282,7 +319,7 @@ export async function probeRoomServer(
 
 // For this computer's own server port, where "unavailable" must mean free: a server started there won't hit EADDRINUSE.
 export async function probeLocalServer(
-  args: ProbeRoomServerArgs,
+  args: ProbeLocalServerArgs,
 ): Promise<ServerProbeResult> {
   if (await isPortFree(args.serverUrl)) {
     return {
@@ -328,16 +365,17 @@ export async function waitForCompatibleServer(
 
   while (!timedOut()) {
     lastResult = await probeRoomServer({
+      dataDir: args.dataDir,
       ...(args.fetchImpl === undefined ? {} : { fetchImpl: args.fetchImpl }),
       serverUrl: args.serverUrl,
       timeoutMs: probeTimeoutMs,
     });
 
-    if (lastResult.kind === "compatible") {
-      return lastResult;
-    }
-
-    if (lastResult.kind === "incompatible") {
+    if (
+      lastResult.kind === "compatible" ||
+      lastResult.kind === "incompatible" ||
+      lastResult.kind === "unverified"
+    ) {
       return lastResult;
     }
 

@@ -40,6 +40,8 @@ import {
 export const PROVIDER_MODEL_CATALOG_PUSH_COALESCE_MS = 250;
 export const PROVIDER_MODEL_CATALOG_MEMORY_ENTRY_LIMIT = 256;
 const FRESH_MS = 10 * 60_000;
+// Pi lists this computer's local servers (Ollama, llama.cpp...), which can switch models at any time (#3978).
+const LOCAL_SERVERS_FRESH_MS = 5_000;
 const EMPTY_FRESH_MS = 60_000;
 const VALIDATION_MIN_AGE_MS = 60_000;
 const FAILURE_TTL_MS = 30_000;
@@ -85,10 +87,19 @@ export interface ProviderModelCatalogStore {
     deps: WorkSessionDeps,
     args: { hostId: string; provider: ProviderInfo },
   ): Promise<void>;
-  /** Lists the host's models again after the account refused `model` (#2009), unless they no longer offer it. */
+  /**
+   * Lists the host's models again after the account refused `model` (#2009), unless they no longer offer it.
+   * `fresh` (an ACP agent's refusal, #1236) lists the thread's folder at once, past the agent bridge's cache.
+   */
   refreshRefusedModel(
     deps: WorkSessionDeps,
-    args: { hostId: string; provider: ProviderInfo; model: string | null },
+    args: {
+      hostId: string;
+      provider: ProviderInfo;
+      model: string | null;
+      cwd?: string | null;
+      fresh?: boolean;
+    },
   ): Promise<void>;
   /** Models this host last listed, even under an older fingerprint (#1399). */
   lastListedModels(
@@ -137,6 +148,9 @@ interface CatalogRefresh {
   startedAt: number;
   markedStale: boolean;
   restart: boolean;
+  fresh: boolean;
+  /** An empty listing keeps the models already listed: a busy local server can answer too late to be listed (#3978). */
+  keepNonEmpty: boolean;
   authMtimeMs: number | null;
   /** Resolves to the machine's state when it was offline or suspended: told to those waiting, never cached (#3519). */
   promise: Promise<HostUnavailable | null>;
@@ -147,6 +161,11 @@ interface CatalogEntry {
   good: CatalogGood | null;
   failure: CatalogFailure | null;
   refresh: CatalogRefresh | null;
+  /**
+   * Refused models a listing still offered, as when the thread's account isn't the login Codex lists with (#2009).
+   * They stay offered, but never as the default (#4366).
+   */
+  refused: Set<string>;
 }
 
 type RefreshSettlement =
@@ -159,7 +178,7 @@ type CatalogDecision =
       result: ProviderModelCatalogReadResult;
       backgroundRefresh: boolean;
     }
-  | { kind: "wait" };
+  | { kind: "wait"; keepNonEmpty?: boolean };
 
 const storedModelListSchema = z.array(availableModelSchema);
 
@@ -295,17 +314,43 @@ function lacksRequiredModel(
   );
 }
 
+/** A model an account refused isn't the default: the first one no account refused is (#4366). */
+function withoutRefusedDefault(
+  models: AvailableModel[],
+  refused: ReadonlySet<string>,
+): AvailableModel[] {
+  if (!models.some((model) => model.isDefault && refused.has(model.model))) {
+    return models;
+  }
+  const next = models.find((model) => !refused.has(model.model));
+  return models.map((model) =>
+    model.isDefault || model === next
+      ? { ...model, isDefault: model === next }
+      : model,
+  );
+}
+
 function evaluate(
   entry: CatalogEntry,
   fingerprint: string,
   access: ProviderModelCatalogAccess,
   now: number,
   refreshed: boolean,
+  listsLocalServers: boolean,
 ): CatalogDecision {
   const { failure, servable } = currentState(entry, fingerprint);
   const active = failure !== null && now - failure.failedAt < FAILURE_TTL_MS;
   if (servable !== null) {
     const age = now - servable.fetchedAt;
+    if (
+      listsLocalServers &&
+      !refreshed &&
+      !active &&
+      age >= LOCAL_SERVERS_FRESH_MS
+    ) {
+      // Until the usual refresh is due, servers that all look gone keep their list; then it shows as on any refresh.
+      return { kind: "wait", keepNonEmpty: age < FRESH_MS };
+    }
     if (
       access.kind === "validation" &&
       !refreshed &&
@@ -319,7 +364,7 @@ function evaluate(
       kind: "serve",
       result: {
         kind: "catalog",
-        models: servable.models,
+        models: withoutRefusedDefault(servable.models, entry.refused),
         selectedOnlyModels: servable.selectedOnlyModels,
       },
       backgroundRefresh:
@@ -350,6 +395,7 @@ function evaluate(
 
 function markStale(entry: CatalogEntry): void {
   entry.failure = null;
+  entry.refused.clear();
   if (entry.good !== null) {
     entry.good.fetchedAt = 0;
   }
@@ -366,8 +412,6 @@ export function createProviderModelCatalogStore(options: {
   const entries = new Map<string, CatalogEntry>();
   const pendingPushByHost = new Map<string, ReturnType<typeof setTimeout>>();
   const startedAt = options.now();
-  // Refused models a listing still offered, as when the thread's account isn't the login Codex lists with (#2009).
-  const offeredRefusedModels = new WeakMap<CatalogGood, Set<string>>();
 
   function loadStoredGood(
     deps: Pick<WorkSessionDeps, "db">,
@@ -419,6 +463,7 @@ export function createProviderModelCatalogStore(options: {
       good: loadStoredGood(deps, key),
       failure: null,
       refresh: null,
+      refused: new Set(),
     };
     entries.set(mapKey, entry);
     for (const [victimKey, victim] of entries) {
@@ -530,6 +575,15 @@ export function createProviderModelCatalogStore(options: {
       return null;
     }
     entry.refresh = null;
+    if (
+      settlement.ok &&
+      refresh.keepNonEmpty &&
+      settlement.models.length === 0 &&
+      (currentState(entry, refresh.fingerprint).good?.models.length ?? 0) > 0
+    ) {
+      log("info", { outcome: "empty_kept", changed: false });
+      return null;
+    }
     const before = pickerView(entry, refresh.fingerprint);
     let level: "info" | "warn" | "error" = "info";
     let fields: Record<string, unknown>;
@@ -544,6 +598,9 @@ export function createProviderModelCatalogStore(options: {
         authMtimeMs: refresh.authMtimeMs,
       };
       entry.failure = null;
+      for (const model of entry.refused) {
+        if (lacksRequiredModel(entry.good, model)) entry.refused.delete(model);
+      }
       persistGood(deps, entry.key, entry.good);
       fields = {
         outcome: "success",
@@ -609,7 +666,7 @@ export function createProviderModelCatalogStore(options: {
     entry: CatalogEntry,
     fingerprint: string,
     bridgeLaunch: HostDaemonBridgeLaunch,
-    restart = false,
+    { restart = false, fresh = false, keepNonEmpty = false } = {},
   ): Promise<HostUnavailable | null> {
     const { hostId, providerId, scopeKey } = entry.key;
     const refresh: CatalogRefresh = {
@@ -618,6 +675,8 @@ export function createProviderModelCatalogStore(options: {
       startedAt: options.now(),
       markedStale: false,
       restart,
+      fresh,
+      keepNonEmpty,
       authMtimeMs: localCodexAuthMtimeMs(deps, hostId, providerId),
       promise: Promise.resolve(null),
     };
@@ -630,6 +689,7 @@ export function createProviderModelCatalogStore(options: {
         providerId,
         ...(scopeKey === "" ? {} : { cwd: scopeKey }),
         ...(restart ? { restart: true } : {}),
+        ...(fresh ? { fresh: true } : {}),
         bridgeLaunch,
       },
     }).then(
@@ -649,10 +709,11 @@ export function createProviderModelCatalogStore(options: {
     entry: CatalogEntry,
     fingerprint: string,
     bridgeLaunch: HostDaemonBridgeLaunch,
+    keepNonEmpty = false,
   ): Promise<HostUnavailable | null> {
     return entry.refresh?.fingerprint === fingerprint
       ? entry.refresh.promise
-      : startRefresh(deps, entry, fingerprint, bridgeLaunch);
+      : startRefresh(deps, entry, fingerprint, bridgeLaunch, { keepNonEmpty });
   }
 
   return {
@@ -685,7 +746,9 @@ export function createProviderModelCatalogStore(options: {
         const hostUnavailable = await (entry.refresh?.restart &&
         entry.refresh.fingerprint === fingerprint
           ? entry.refresh.promise
-          : startRefresh(deps, entry, fingerprint, bridgeLaunch, true));
+          : startRefresh(deps, entry, fingerprint, bridgeLaunch, {
+              restart: true,
+            }));
         if (
           entry.failure ||
           !entry.good ||
@@ -705,10 +768,17 @@ export function createProviderModelCatalogStore(options: {
         }
         return {
           kind: "catalog",
-          models: entry.good.models,
+          models: withoutRefusedDefault(entry.good.models, entry.refused),
           selectedOnlyModels: entry.good.selectedOnlyModels,
         };
       }
+      // A model list read (picker, `provider models`) of Pi here lists again, so a local model switch shows (#3978).
+      // Thread starts, other hosts and other providers keep the cached list.
+      const listsLocalServers =
+        args.access.kind === "picker" &&
+        args.provider.id === "pi" &&
+        readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ===
+          args.hostId;
       let hostUnavailable: HostUnavailable | null = null;
       for (let refreshed = false; ; refreshed = true) {
         const decision = evaluate(
@@ -717,6 +787,7 @@ export function createProviderModelCatalogStore(options: {
           args.access,
           options.now(),
           refreshed,
+          listsLocalServers,
         );
         if (decision.kind === "serve") {
           if (decision.backgroundRefresh) {
@@ -732,6 +803,7 @@ export function createProviderModelCatalogStore(options: {
           entry,
           fingerprint,
           bridgeLaunch,
+          decision.keepNonEmpty,
         );
       }
     },
@@ -773,48 +845,59 @@ export function createProviderModelCatalogStore(options: {
         return;
       }
       const fingerprint = catalogFingerprint(args.provider.id, bridgeLaunch);
-      const entry = loadEntry(deps, catalogKey({ ...args, cwd: null }));
-      const { model } = args;
-      // One listing at a time; its result stays fresh.
+      const entry = loadEntry(
+        deps,
+        catalogKey({ ...args, cwd: args.cwd ?? null }),
+      );
+      const { model, fresh = false } = args;
+      // One listing at a time; its result stays fresh. A fresh one only joins another fresh one.
       const running =
-        entry.refresh?.fingerprint === fingerprint
+        entry.refresh?.fingerprint === fingerprint &&
+        (!fresh || entry.refresh.fresh)
           ? entry.refresh.promise
           : null;
+      let answered = false;
       if (running === null) {
         const { good, failure } = currentState(entry, fingerprint);
         const now = options.now();
-        // A failed listing keeps its backoff. A fresh listing, one that dropped the model, or one that still offered
-        // it after a refusal answers until it's replaced or older than FRESH_MS.
-        if (
+        // A failed listing keeps its backoff. A recent listing (unless fresh), one that dropped the model, or one
+        // that still offered it after a refusal answers until it's older than FRESH_MS.
+        answered =
           (failure !== null && now - failure.failedAt < FAILURE_TTL_MS) ||
           (good !== null &&
-            (now - good.fetchedAt < VALIDATION_MIN_AGE_MS ||
+            ((!fresh && now - good.fetchedAt < VALIDATION_MIN_AGE_MS) ||
               (model !== null &&
                 (lacksRequiredModel(good, model) ||
                   (now - good.fetchedAt < FRESH_MS &&
-                    offeredRefusedModels.get(good)?.has(model) === true)))))
-        ) {
-          return;
-        }
+                    entry.refused.has(model))))));
       }
       const before = entry.good;
-      await (running ?? startRefresh(deps, entry, fingerprint, bridgeLaunch));
+      if (!answered) {
+        await (running ??
+          startRefresh(deps, entry, fingerprint, bridgeLaunch, { fresh }));
+      }
       const listed = currentState(entry, fingerprint).good;
-      if (
-        model !== null &&
-        listed !== null &&
+      if (model === null || listed === null) return;
+      if (!lacksRequiredModel(listed, model)) {
+        // Still offered, as by a listing seconds old: the picker and new threads must stop defaulting to it (#4366).
+        if (entry.refused.has(model)) return;
+        entry.refused.add(model);
+        if (listed.models.some((m) => m.isDefault && m.model === model)) {
+          schedulePush(deps, args.hostId);
+        }
+      } else if (
+        // The other folders' lists (a worktree, the new-thread picker) likely still offer it: list them on next read.
         listed !== before &&
-        !lacksRequiredModel(listed, model)
+        fresh &&
+        markProviderEntriesStale(args.hostId, args.provider.id, entry)
       ) {
-        offeredRefusedModels.set(
-          listed,
-          (offeredRefusedModels.get(listed) ?? new Set()).add(model),
-        );
+        schedulePush(deps, args.hostId);
       }
     },
 
     lastListedModels(deps, args) {
-      return loadEntry(deps, catalogKey(args)).good?.models ?? [];
+      const entry = loadEntry(deps, catalogKey(args));
+      return withoutRefusedDefault(entry.good?.models ?? [], entry.refused);
     },
 
     findKnownModel(deps, args) {

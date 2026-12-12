@@ -70,6 +70,14 @@ function requireSkillRoot(
   return root;
 }
 
+// Every stage gone, as cleanup leaves them once they are a week unused.
+async function removeStages(dataDir: string): Promise<void> {
+  await rm(path.join(dataDir, "runtime", "global-skills"), {
+    recursive: true,
+    force: true,
+  });
+}
+
 async function writeSkill(args: WriteSkillArgs): Promise<string> {
   const skillRootPath = path.join(args.rootPath, args.name);
   await mkdir(path.join(skillRootPath, "references"), { recursive: true });
@@ -272,7 +280,7 @@ describe("injected skill staging", () => {
       await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
       expect(countStoreReads(readSpy)).toBe(0);
 
-      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      await removeStages(dataDir);
       const rebuilt = await stageInjectedSkillSources(args);
       expect(countStoreReads(readSpy)).toBe(2);
       expect(rebuilt.catalogHash).not.toBe(first.catalogHash);
@@ -331,12 +339,12 @@ describe("injected skill staging", () => {
       expect(countSkillReads()).toBe(2);
       expect(changed.catalogHash).not.toBe(first.catalogHash);
 
-      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      await removeStages(dataDir);
       await expect(stageInjectedSkillSources(args)).resolves.toEqual(changed);
       expect(countSkillReads()).toBe(2);
 
       // Deleted after its stats matched, before the gone stage's reread.
-      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      await removeStages(dataDir);
       const realAccess = fs.access.bind(fs);
       access = vi
         .spyOn(fs, "access")
@@ -366,7 +374,7 @@ describe("injected skill staging", () => {
     const realAccess = fs.access.bind(fs);
     // The first stage check still sees the stage; it is gone by the write.
     const removeStageMidCall = async () => {
-      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      await removeStages(dataDir);
       let seen = false;
       return vi.spyOn(fs, "access").mockImplementation(async (target, mode) => {
         if (seen || !String(target).endsWith("catalog.json")) {
@@ -755,8 +763,8 @@ describe("injected skill staging", () => {
       staged.catalogHash,
     );
     expect(root).toEqual({
-      id: `global-skills:${staged.catalogHash}`,
-      path: path.join(stageRootPath, "skills"),
+      id: `project-skills:${staged.catalogHash}`,
+      path: path.join(stageRootPath, "project-skills"),
       skills: [
         {
           description: "Use release-notes when host staging tests run.",
@@ -775,7 +783,7 @@ describe("injected skill staging", () => {
     ).resolves.toBe("supporting notes\n");
     await expect(
       readdir(stageRootPath).then((entries) => entries.sort()),
-    ).resolves.toEqual(["catalog.json", "skills"]);
+    ).resolves.toEqual(["catalog.json", "project-skills", "skills"]);
   });
 
   it("stages workspace-path skill sources into the shared catalog", async () => {
@@ -847,6 +855,56 @@ describe("injected skill staging", () => {
     await expect(
       readFile(path.join(root.path, "shared-review", "SKILL.md"), "utf8"),
     ).resolves.toContain("name: shared-review");
+  });
+
+  it("stages a repo's skills in their own root, but not the user's skills when the workspace is home (#4258)", async () => {
+    const dataDir = await makeTempDir();
+    const home = await makeTempDir();
+    vi.stubEnv("HOME", home);
+    try {
+      const repo = await writeSkill({
+        rootPath: path.join(dataDir, "repo", ".agents", "skills"),
+        name: "repo-skill",
+      });
+      const user = await writeSkill({
+        rootPath: path.join(home, ".cloudroom", "skills"),
+        name: "home-skill",
+      });
+      const staged = await stageInjectedSkillSources({
+        dataDir,
+        injectedSkillSources: [
+          {
+            kind: "host-path",
+            sourceType: "shared-project",
+            name: "repo-skill",
+            description: "Repo skill.",
+            sourceRootPath: repo,
+            skillFilePath: path.join(repo, "SKILL.md"),
+          },
+          createDataDirSource({
+            dataDir,
+            skillName: "home-skill",
+            skillRootPath: user,
+          }),
+        ],
+      });
+      expect(
+        staged.skillRoots.map((root) => [
+          root.id,
+          path.basename(root.path),
+          root.skills.map((skill) => skill.name),
+        ]),
+      ).toEqual([
+        [`global-skills:${staged.catalogHash}`, "skills", ["home-skill"]],
+        [
+          `project-skills:${staged.catalogHash}`,
+          "project-skills",
+          ["repo-skill"],
+        ],
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("changes the catalog hash when skill content changes", async () => {
@@ -924,7 +982,7 @@ describe("injected skill staging", () => {
             "runtime",
             "global-skills",
             entry.catalogHash,
-            "skills",
+            "project-skills",
           ),
         );
       }
@@ -935,7 +993,7 @@ describe("injected skill staging", () => {
             "runtime",
             "global-skills",
             firstStaged.catalogHash,
-            "skills",
+            "project-skills",
             "release-notes",
             "SKILL.md",
           ),
@@ -1043,6 +1101,57 @@ describe("cleanupInjectedSkillStagingDirs", () => {
 
     expect(await exists(keptPath)).toBe(true);
     expect(await exists(unkeptPath)).toBe(false);
+  });
+
+  it("keeps an unused catalog for a week after its last use, the newest 16 at most (#4187)", async () => {
+    const { dataDir, stagingRootPath } = await makeStagingRoot();
+    const makeStage = async (name: string, ageMs: number) => {
+      const catalogPath = path.join(stagingRootPath, name, "catalog.json");
+      await mkdir(path.dirname(catalogPath));
+      await writeFile(catalogPath, "{}\n");
+      const usedAt = new Date(Date.now() - ageMs);
+      await utimes(catalogPath, usedAt, usedAt);
+      return path.dirname(catalogPath);
+    };
+    const recent = await makeStage("hash-recent", 60_000);
+    const stale = await makeStage("hash-stale", 8 * 24 * 60 * 60 * 1000);
+    await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+    expect(await exists(recent)).toBe(true);
+    expect(await exists(stale)).toBe(false);
+
+    for (let index = 0; index < 16; index += 1) {
+      await makeStage(`hash-newer-${index}`, 1_000);
+    }
+    await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+    expect(await exists(recent)).toBe(false);
+  });
+
+  it("counts a staged-again catalog as used again (#4187)", async () => {
+    const dataDir = await makeTempDir();
+    const skillRootPath = await writeSkill({
+      rootPath: path.join(dataDir, "source-skills"),
+      name: "reused",
+    });
+    const args = {
+      dataDir,
+      injectedSkillSources: [
+        createDataDirSource({ dataDir, skillName: "reused", skillRootPath }),
+      ],
+    };
+    const { catalogHash } = await stageInjectedSkillSources(args);
+    const catalogPath = path.join(
+      dataDir,
+      "runtime",
+      "global-skills",
+      catalogHash,
+      "catalog.json",
+    );
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    await utimes(catalogPath, weekAgo, weekAgo);
+
+    await stageInjectedSkillSources(args);
+    await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+    expect(await exists(catalogPath)).toBe(true);
   });
 });
 

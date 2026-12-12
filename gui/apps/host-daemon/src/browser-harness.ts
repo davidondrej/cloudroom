@@ -54,7 +54,57 @@ if ! ready; then
     export UV_PYTHON_INSTALL_DIR="$home/python" UV_CACHE_DIR="$home/cache" UV_PYTHON_PREFERENCE=only-managed UV_NO_CONFIG=1
     rm -rf "$venv"
     "$tmp/uv-$target/uv" venv --quiet --python 3.12 "$venv"
-    "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" "browser-harness==$version"
+    if ! "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" "browser-harness==$version"; then
+      # uv's own connection can fail where curl's works (#4330): uv also reads the proxy set in macOS System Settings,
+      # and a firewall can hold a new program. Retry with every PyPI download through curl: uv still resolves and checks
+      # hashes, against a mirror on loopback that this Python serves only while uv runs.
+      echo 'browser-harness: uv could not install from PyPI directly; retrying with downloads through curl...' >&2
+      "$venv/bin/python" -I - "$tmp/uv-$target/uv" "$venv/bin/python" "browser-harness==$version" <<'PY'
+import os, subprocess, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+uv, python, spec = sys.argv[1:4]
+nl, errors = chr(10), []
+class Mirror(BaseHTTPRequestHandler):
+    def do_GET(self):
+        simple = self.path.startswith("/simple/")
+        if not simple and not self.path.startswith("/files/"):
+            return self.send_error(404)
+        url = "https://pypi.org" + self.path if simple else "https://files.pythonhosted.org" + self.path[6:]
+        accept = ["-H", "Accept: " + self.headers["Accept"]] if self.headers["Accept"] else []
+        run = subprocess.run(["curl", "-sSL", "--globoff", "--proto", "=https", "--connect-timeout", "15", "--speed-limit", "1",
+                              "--speed-time", "60", *accept, "-w", "%{stderr}" + nl + "mirror %{http_code} %{content_type}" + nl, url],
+                             stdin=subprocess.DEVNULL, capture_output=True)
+        lines = run.stderr.decode(errors="replace").splitlines()
+        code, _, kind = next((l[7:] for l in lines if l.startswith("mirror ")), "000 ").partition(" ")
+        if run.returncode or code == "000":
+            errors.append(next((l for l in lines if l.startswith("curl:")), "curl exit code %d" % run.returncode))
+            return self.send_error(502)
+        body = run.stdout.replace(b"https://files.pythonhosted.org/", base + b"/files/") if simple else run.stdout
+        self.send_response(int(code))
+        self.send_header("Content-Type", kind or "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = ThreadingHTTPServer(("127.0.0.1", 0), Mirror)
+# uv drops its other downloads when one fails; a reply that then meets a closed socket is no error worth a traceback.
+server.handle_error = lambda request, address, show=server.handle_error: isinstance(sys.exc_info()[1], ConnectionError) or show(request, address)
+base = b"http://127.0.0.1:%d" % server.server_port
+threading.Thread(target=server.serve_forever, daemon=True).start()
+# A proxy uv reads must not carry the loopback mirror. uv waits while curl fetches a whole file before answering.
+no_proxy = ",".join(filter(None, ("127.0.0.1", os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))))
+env = dict(os.environ, NO_PROXY=no_proxy, no_proxy=no_proxy, UV_HTTP_TIMEOUT="300")
+code = subprocess.run([uv, "pip", "install", "--quiet", "--python", python, "--index-url", base.decode() + "/simple/", spec],
+                      env=env, stdin=subprocess.DEVNULL).returncode
+if code and errors:
+    print(f"browser-harness: installing {spec} failed: uv could not download it, and curl could not either ({errors[0]}). "
+          "Check that this computer can open https://pypi.org and https://files.pythonhosted.org, then retry.", file=sys.stderr)
+elif code:
+    print(f"browser-harness: installing {spec} failed, directly and with downloads through curl; uv's error is above.", file=sys.stderr)
+sys.exit(code)
+PY
+    fi
     for old in "$home"/0.*; do [ "$old" = "$venv" ] || rm -rf "$old"; done
     touch "$venv/.ready"
   fi
@@ -414,10 +464,16 @@ new='                    "On a Cloudroom browser lease (ws://127.0.0.1:PORT/cdp/
 if grep -qs "$old" "$py"; then
   sed "s|$old|$new|" "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
 fi
+# Commands that never attach to a browser. Every other one may start the shared daemon, so it gets the default
+# browser too: only bare runs and -c did, so a daemon started by another command kept driving Chrome (#4281).
+case "$1" in
+  skill | --help | -h | --version | -V | --reload | --doctor | doctor | stop | auth | telemetry | recordings | video | --update | feedback | mac-approve) browser_cmd= ;;
+  *) browser_cmd=1 ;;
+esac
 # Use the user's default browser: tell the daemon its profile folder, so it wins over other open
 # browsers, and when it is Chromium-based and closed, open it in the background. Prints
 # "profile|bundle id to open". Safari and Firefox have no DevTools protocol.
-if [ "$(uname -s)" = Darwin ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
+if [ "$(uname -s)" = Darwin ] && [ -n "$browser_cmd" ] && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
   browser=$(osascript -l JavaScript -e '
     ObjC.import("AppKit");
     const url = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://example.com"));
@@ -430,7 +486,7 @@ if [ "$(uname -s)" = Darwin ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU
   [ -z "$app" ] || open -g -b "$app" 2>/dev/null || true
   BH_CLOUDROOM_PREFER_PROFILE=$(printf %s "$browser" | cut -s -d'|' -f1)
   export BH_CLOUDROOM_PREFER_PROFILE
-elif [ "$(uname -s)" = Linux ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
+elif [ "$(uname -s)" = Linux ] && [ -n "$browser_cmd" ] && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
   # Prefer the browser the setup card names (browser-control.ts): the xdg default when the card knows it, else the
   # first one installed in the card's order (#3130). Each of its folders (native, Flatpak, Snap) ends in this name.
   case $(timeout 5 xdg-settings get default-web-browser 2>/dev/null | tr A-Z a-z) in
@@ -468,8 +524,8 @@ if [ -n "$ROOM_THREAD_ID" ]; then
 fi
 # Light up this thread's blue computer-use indicator in Cloudroom's sidebar without delaying or holding pipes open.
 if [ -n "$ROOM_THREAD_ID" ] && [ -n "$ROOM_SERVER_URL" ]; then
-  case "$1" in
-    skill | --help | -h | --version | -V | --reload | --doctor | doctor | stop | auth | telemetry | recordings | video | --update) ;;
+  case "$browser_cmd" in
+    "") ;;
     *)
       bh_endpoint=$BU_CDP_WS; [ -n "$bh_endpoint" ] || bh_endpoint=$BU_CDP_URL
       case "$bh_endpoint" in

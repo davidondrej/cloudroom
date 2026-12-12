@@ -193,6 +193,74 @@ it("raises authRequired on a terminal 401 and rebuilds the child before the next
   ).toHaveLength(1);
 }, 30_000);
 
+it("restarts Codex once before the next turn when its code-mode host is missing (#4331)", async () => {
+  const missingHostTurn = (id: string) => [
+    {
+      method: "turn/started",
+      params: { threadId: "x", turn: { id, status: "inProgress" } },
+    },
+    {
+      method: "warning",
+      params: {
+        threadId: "x",
+        message:
+          "Code Mode is unavailable because failed to spawn code-mode host /opt/homebrew/Caskroom/codex/0.177.1/bin/codex-code-mode-host: host executable was not found. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.",
+      },
+    },
+    {
+      method: "turn/completed",
+      params: { threadId: "x", turn: { id, status: "completed" } },
+    },
+  ];
+  stubFakeAppServer({
+    turns: [missingHostTurn("turn-1"), missingHostTurn("turn-2"), OK_TURN],
+    turnCursorPath: join(workspaceDir, "turn-cursor"),
+  });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  harness.sendRequest(1, "thread/resume", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(1)).error).toBeUndefined();
+  const completedTurns = () =>
+    threadDeltas().filter(
+      (delta) =>
+        (delta as { kind?: string }).kind === "turn.boundary" &&
+        (delta as { status?: string }).status === "completed",
+    ).length;
+  for (const [id, turn] of [2, 3, 4].entries()) {
+    harness.sendRequest(turn, "turn/start", {
+      threadId: THREAD_ID,
+      providerThreadId: PROVIDER_THREAD_ID,
+      clientRequestId: `creq_cdxhstmis${turn}`,
+      input: [{ type: "text", text: "pwd", mentions: [] }],
+      options: { ...FULL_ACCESS_SESSION_OPTIONS },
+    });
+    expect((await harness.waitForResponse(turn)).error).toBeUndefined();
+    await vi.waitFor(() => expect(completedTurns()).toBe(id + 1), {
+      timeout: 10_000,
+    });
+  }
+
+  // The second Codex still missed it, so it has none to find: no restart loop.
+  expect(notifications(BRIDGE_NOTIFICATION_METHODS.sessionReplaced)).toEqual([
+    expect.objectContaining({
+      threadId: THREAD_ID,
+      reason: expect.stringContaining("code-mode host"),
+    }),
+  ]);
+  const warnings = threadDeltas()
+    .filter((delta) => (delta as { kind?: string }).kind === "provider.warning")
+    .map((delta) => (delta as { summary?: string }).summary);
+  expect(warnings).toEqual([
+    expect.stringContaining("Cloudroom starts a fresh Codex"),
+    expect.stringMatching(/^Code Mode is unavailable/u),
+  ]);
+}, 30_000);
+
 it("retries a resume on the same app-server while another Codex app holds the thread", async () => {
   const processLogPath = join(workspaceDir, "app-server-processes.log");
   stubFakeAppServer({ resumeActiveWriterFailures: 2, processLogPath });

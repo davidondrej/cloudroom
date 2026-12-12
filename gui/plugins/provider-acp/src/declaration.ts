@@ -116,6 +116,11 @@ export function acpProviderDeclaration(
                       : {
                           powershellArgs: [...agent.installer.powershellArgs],
                         }),
+                    ...(agent.installer.windowsNpmPackage === undefined
+                      ? {}
+                      : {
+                          windowsNpmPackage: agent.installer.windowsNpmPackage,
+                        }),
                   },
           }),
       ...(agent.minimumVersion === undefined

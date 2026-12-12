@@ -90,7 +90,10 @@ const HTML_DOCUMENT_PATTERN = /<!doctype html|<html[\s>]/i;
 const offeredRecordingIds = new Set<number>();
 // Recordings with a live Retry. Retry sends to their own thread, so a new composer must not re-offer them.
 const retryRecordingIds = new Set<number>();
-const recordingToastId = (id: number) => `voice-recording-backup-${id}`;
+const recordingToastId = (id: number, generation = toastGenerations.get(id) ?? 1) =>
+  generation <= 1
+    ? `voice-recording-backup-${id}`
+    : `voice-recording-backup-${id}-${generation}`;
 // The audio behind each live toast. Toasts keep their callbacks after closing, so they hold only the ID.
 const savedAudio = new Map<number, File>();
 // Recordings kept after backup text, with the text each last put in. Only a main-service result or Discard ends them (#2896).
@@ -103,6 +106,8 @@ let recovery: Promise<SavedVoiceRecording[]> | null = null;
 const savedMeta = new Map<number, VoiceRecordingMeta>();
 // Recordings currently waiting in a recovery toast; closing that toast without acting surfaces the inline bar.
 const unsettledIds = new Set<number>();
+// Per-recording toast generation so a dismissed toast's delayed onDismiss never clears a newer toast's audio.
+const toastGenerations = new Map<number, number>();
 
 export interface DismissedVoiceRecording {
   id: number;
@@ -142,6 +147,7 @@ function subscribeDismissedRecordings(listener: () => void): () => void {
 }
 
 function forgetRecording(id: number): void {
+  toastGenerations.delete(id);
   unsettledIds.delete(id);
   removeDismissedRecording(id);
   retryRecordingIds.delete(id);
@@ -153,7 +159,8 @@ function forgetRecording(id: number): void {
 }
 
 // Closing a toast with X or a swipe lets go of its audio; IndexedDB keeps it and the inline bar keeps it reachable.
-const releaseSavedAudio = (id: number) => () => {
+const releaseSavedAudio = (id: number, generation: number) => () => {
+  if (toastGenerations.get(id) !== generation) return;
   savedAudio.delete(id);
   if (unsettledIds.has(id)) addDismissedRecording(id);
 };
@@ -327,8 +334,14 @@ function downloadSavedRecording(
   id: number,
 ) {
   event.preventDefault();
-  const file = savedAudio.get(id);
-  if (file) downloadVoiceRecording(file, id);
+  const live = savedAudio.get(id);
+  if (live) {
+    downloadVoiceRecording(live, id);
+    return;
+  }
+  void resolveSavedFile(id).then((file) => {
+    if (file) downloadVoiceRecording(file, id);
+  });
 }
 
 interface TranscriptionAttempt {
@@ -343,7 +356,7 @@ type TranscribeRecording = (
   attempt: TranscriptionAttempt,
 ) => Promise<void>;
 
-/** Runs again from the saved audio. Built out here so the closure can't capture a transcription's audio. */
+/** Runs again from the saved audio (falling back to IndexedDB if memory was released). Built out here so the closure can't capture a transcription's audio. */
 function retryFromSaved(
   transcribe: TranscribeRecording,
   id: number,
@@ -351,8 +364,14 @@ function retryFromSaved(
   attempt: TranscriptionAttempt,
 ): () => void {
   return () => {
-    const file = savedAudio.get(id);
-    if (file) void transcribe(id, file, deliver, attempt);
+    const live = savedAudio.get(id);
+    if (live) {
+      void transcribe(id, live, deliver, attempt);
+      return;
+    }
+    void resolveSavedFile(id).then((file) => {
+      if (file) void transcribe(id, file, deliver, attempt);
+    });
   };
 }
 
@@ -362,8 +381,16 @@ function recoveryToast(
   onAction: () => void,
   actionLabel = "Retry",
 ): AppToastOptions {
+  // An open toast updates in place; a dismissed one gets a fresh ID, since Sonner's exit timer would remove a reused one.
+  const existing = toastGenerations.get(id);
+  const generation =
+    existing !== undefined && appToast.isOpen(recordingToastId(id, existing))
+      ? existing
+      : (existing ?? 0) + 1;
+  toastGenerations.set(id, generation);
+  const release = releaseSavedAudio(id, generation);
   return {
-    id: recordingToastId(id),
+    id: recordingToastId(id, generation),
     action: { label: actionLabel, onClick: onAction },
     extraActions: [
       {
@@ -372,8 +399,8 @@ function recoveryToast(
       },
     ],
     cancel: { label: "Discard", onClick: () => forgetRecording(id) },
-    onClose: releaseSavedAudio(id),
-    onDismiss: releaseSavedAudio(id),
+    onClose: release,
+    onDismiss: release,
   };
 }
 
@@ -470,7 +497,12 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   const [stream, setStream] = useState<MediaStream | null>(null);
 
   const showError = useCallback(
-    (message: string, recordingId?: number, retry?: () => void) => {
+    (
+      message: string,
+      recordingId?: number,
+      retry?: () => void,
+      actionLabel = "Retry",
+    ) => {
       // A recording that finishes in the background must not flag the composer the user moved to.
       if (recordingId === undefined || shownIdRef.current === recordingId) {
         setState("error");
@@ -482,7 +514,10 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       appToast.error("Voice input failed", {
         description: message,
         ...(retry && recordingId !== undefined
-          ? { ...recoveryToast(recordingId, retry), duration: Infinity }
+          ? {
+              ...recoveryToast(recordingId, retry, actionLabel),
+              duration: Infinity,
+            }
           : {}),
       });
     },
@@ -602,24 +637,35 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
 
   const showUnsentRecordingToast = useCallback(
     (id: number) => {
-      showUnsentRecordingNotice(id, () => {
-        // Show progress here only if this composer is free; otherwise transcribe in the background.
-        if (
-          !openingRef.current &&
-          !recordingRef.current &&
-          !transcriptionRef.current
-        ) {
-          shownIdRef.current = id;
-        }
-        const file = savedAudio.get(id);
-        if (!file) return;
-        void transcribeRef.current(
-          id,
-          file,
-          (text, how) => onTranscriptRef.current(text, how),
-          { submit: false },
-        );
-      });
+      showUnsentRecordingNotice(
+        id,
+        () => {
+          const run = (file: File) => {
+            // Show progress here only if this composer is free; otherwise transcribe in the background.
+            if (
+              !openingRef.current &&
+              !recordingRef.current &&
+              !transcriptionRef.current
+            ) {
+              shownIdRef.current = id;
+            }
+            void transcribeRef.current(
+              id,
+              file,
+              (text, how) => onTranscriptRef.current(text, how),
+              { submit: false },
+            );
+          };
+          const live = savedAudio.get(id);
+          if (live) {
+            run(live);
+            return;
+          }
+          void resolveSavedFile(id).then((file) => {
+            if (file) run(file);
+          });
+        },
+      );
     },
     [onTranscriptRef, transcribeRef],
   );
@@ -794,6 +840,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       const chunks: Blob[] = [];
       const startedAtMs = Date.now();
       let chunkSeq = 0;
+      let recorderErrored = false;
+      let stopped = false;
 
       recorder.onstart = () => {
         if (shownIdRef.current === id) setState("recording");
@@ -806,11 +854,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         }
       };
 
-      recorder.onerror = () => {
-        showError("Voice recording failed", id);
-      };
-
-      recorder.onstop = async () => {
+      const handleStop = async () => {
+        if (stopped) return;
+        stopped = true;
         if (shownIdRef.current === id) releaseRecordingWakeLock();
         stopMediaStream(stream);
         if (recordingRef.current === recording) recordingRef.current = null;
@@ -822,6 +868,30 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         if (!recording.transcribe) {
           discardRecording();
           if (shownIdRef.current === id) setState("idle");
+          return;
+        }
+        if (recorderErrored) {
+          if (chunks.length > 0) {
+            const recordedMimeType =
+              recorder.mimeType || preferredMimeType || "audio/webm";
+            const audioFile = createRecordingFile(chunks, recordedMimeType);
+            savedAudio.set(id, audioFile);
+            offeredRecordingIds.add(id);
+            retryRecordingIds.add(id);
+            showError(
+              "Voice recording was interrupted. Your partial audio was saved.",
+              id,
+              retryFromSaved(transcribe, id, recording.deliver, {
+                submit: false,
+                promptContext,
+              }),
+              "Transcribe",
+            );
+            releaseVoiceRecording(id);
+          } else {
+            showError("Voice recording failed", id);
+            discardRecording();
+          }
           return;
         }
         if (Date.now() - startedAtMs < MIN_RECORDING_DURATION_MS) {
@@ -843,6 +913,19 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           promptContext,
         });
       };
+
+      recorder.onerror = () => {
+        recorderErrored = true;
+        if (recorder.state === "recording") {
+          try {
+            recorder.stop();
+            return;
+          } catch {}
+        }
+        void handleStop();
+      };
+
+      recorder.onstop = handleStop;
 
       recorder.start(CHUNK_TIMESLICE_MS);
     } catch (error) {

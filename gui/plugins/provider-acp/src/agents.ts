@@ -45,6 +45,7 @@ export interface AcpAgentDefinition {
         powershellSha256?: string;
         args?: readonly string[];
         powershellArgs?: readonly string[];
+        windowsNpmPackage?: string;
       }
     | { npmPackage: string };
   /** Older versions cannot run the ACP launch; thread start asks for an update. */

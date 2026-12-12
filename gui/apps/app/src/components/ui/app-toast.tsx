@@ -3,6 +3,7 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import {
@@ -77,6 +78,7 @@ interface AppToastOverflowTextProps {
 }
 
 interface ShowAppToastParams {
+  content?: ReactElement;
   options?: AppToastOptions;
   title: ReactNode;
   tone: AppToastTone;
@@ -340,7 +342,27 @@ export function AppToastContent({
   );
 }
 
+export const copiedToast = {
+  tone: "success",
+  title: "Copied",
+  options: { id: "clipboard-copied", duration: 2200 },
+  content: (
+    <div className="room-copied-pill flex h-[34px] w-[98px] items-center gap-[7px] overflow-hidden rounded-full bg-primary pl-[9px] font-sans text-[13px] font-[640] tracking-[-0.15px] text-primary-foreground shadow-[0_5px_16px_-6px_#000c]">
+      <span className="grid size-5 shrink-0 place-items-center rounded-full bg-primary-foreground text-primary">
+        <Icon
+          name="Check"
+          className="size-4 [&_path]:stroke-[2.8]"
+          style={{ margin: 0 }}
+          aria-hidden
+        />
+      </span>
+      <span data-testid="app-toast-title">Copied</span>
+    </div>
+  ),
+} as const;
+
 function showAppToast({
+  content,
   options,
   title,
   tone,
@@ -376,7 +398,7 @@ function showAppToast({
         });
 
   return sonnerToast.custom(
-    (id) => (
+    (id) => content ?? (
       <AppToastContent
         action={action}
         cancel={cancel}
@@ -423,6 +445,7 @@ const showLoadingToast: AppToastMethod = (title, options) =>
   showAppToast({ options, title, tone: "loading" });
 
 export const appToast = {
+  copied: () => showAppToast(copiedToast),
   dismiss: sonnerToast.dismiss,
   isOpen: (id: number | string) =>
     sonnerToast.getToasts().some((toast) => toast.id === id),

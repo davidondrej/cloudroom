@@ -61,8 +61,8 @@ export const OFFLINE_HEADER = "x-cloudroom-offline";
 export function offlinePage(lastSeenAt: number | null): Response {
   const lastSeen = lastSeenAt === null ? "" : ` It was last online ${ago(lastSeenAt)}.`;
   const response = page(
-    `<h1>Your Mac is offline</h1>
-     <p>Open Cloudroom on your Mac and keep it awake.${escapeHtml(lastSeen)}</p>
+    `<h1>Your computer is offline</h1>
+     <p>Open Cloudroom on your computer and keep it awake.${escapeHtml(lastSeen)}</p>
      <p class="note">This page retries by itself.</p>
      <button type="button" onclick="location.reload()">Retry now</button>`,
     503,
@@ -75,10 +75,10 @@ export function offlinePage(lastSeenAt: number | null): Response {
 /** A page load the tunnel dropped. Reloads itself up to 3 times within 5 minutes (each try can wait 30 s), then waits for a tap. */
 export function reconnectingPage(status: number): Response {
   return page(
-    `<h1>Reconnecting to your Mac…</h1>
+    `<h1>Reconnecting to your computer…</h1>
      <p id="wait">This takes a few seconds.</p>
      <button type="button" onclick="location.reload()">Try again</button>
-     <script>try{var s=sessionStorage,t=Date.now(),n=t-(+s.crAt||0)<300000?+(s.crN||0):0;if(n<3){s.crN=n+1;s.crAt=t;setTimeout(function(){location.reload()},2000)}else{s.crN=0;document.getElementById("wait").textContent="Your Mac isn't answering. Check that it's awake and online."}}catch(e){}</script>`,
+     <script>try{var s=sessionStorage,t=Date.now(),n=t-(+s.crAt||0)<300000?+(s.crN||0):0;if(n<3){s.crN=n+1;s.crAt=t;setTimeout(function(){location.reload()},2000)}else{s.crN=0;document.getElementById("wait").textContent="Your computer isn't answering. Check that it's awake and online."}}catch(e){}</script>`,
     status,
   );
 }

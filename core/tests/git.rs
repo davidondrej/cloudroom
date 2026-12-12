@@ -277,6 +277,30 @@ fn reads_never_change_the_repository() {
     assert!(patch[0]["error"].is_string());
 }
 
+/// Git LFS installs its hooks where `core.hooksPath` points, and on Windows it read `/dev/null` as a folder in the
+/// checkout (#4283). Git for Windows ships Git LFS; a machine without it skips this.
+#[test]
+fn reads_leave_no_git_lfs_hooks_in_the_checkout() {
+    let lfs = git_command("git").args(["lfs", "version"]).output();
+    if !lfs.is_ok_and(|output| output.status.success()) {
+        return;
+    }
+    let repo = Repo::new("lfs-hooks");
+    repo.git(&["config", "filter.lfs.process", "git-lfs filter-process"]);
+    repo.git(&["config", "filter.lfs.required", "true"]);
+    repo.write(".gitattributes", "*.bin filter=lfs -text\n");
+    repo.write("a.bin", "one\n");
+    repo.commit("one");
+    // Same size, so Git reads it through Git LFS to see whether it changed.
+    repo.write("a.bin", "two\n");
+    repo.json(&["status"]);
+    repo.json(&["diff", "uncommitted"]);
+    assert_eq!(
+        repo.git(&["status", "--porcelain", "--untracked-files=all"]),
+        "M a.bin"
+    );
+}
+
 #[test]
 fn a_branch_compares_against_its_base() {
     let repo = Repo::new("branch");

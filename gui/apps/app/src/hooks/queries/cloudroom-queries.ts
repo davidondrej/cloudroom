@@ -1,3 +1,4 @@
+import { useCallback, useRef, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE, deriveProjectNameFromPath, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
@@ -243,10 +244,26 @@ export function useThreadCreditBurn(threadId: string, enabled: boolean) {
     select: (status: CloudroomStatus) => status.burning?.[threadId] ?? null }).data ?? null;
 }
 
+/** Opens a sign-in link in the system browser. `unopened` is the link when it didn't open, so the screen can offer it
+ *  to copy (#4251). Each sign-in has its own link, and only the latest one counts. */
+export function useSignInLinkOpener() {
+  const [unopened, setUnopened] = useState<string | null>(null);
+  const latest = useRef<string | null>(null);
+  const open = useCallback((url: string) => {
+    latest.current = url;
+    setUnopened(null);
+    void openUrlInExternalBrowser(url).then((opened) => {
+      if (!opened && latest.current === url) setUnopened(url);
+    });
+  }, []);
+  return { unopened, open };
+}
+
 /** Starts browser sign-in, or cancels the one in progress. GitHub and Google skip the website's login page. */
 export function useCloudroomSignIn() {
   const client = useQueryClient();
-  return useMutation({
+  const browser = useSignInLinkOpener();
+  const mutation = useMutation({
     // Returns the sign-in link, so setup can offer it for a browser other than the default.
     mutationFn: async (action: "signIn" | "cancel") => {
       if (action === "cancel") {
@@ -254,12 +271,14 @@ export function useCloudroomSignIn() {
         return null;
       }
       const { url } = await sdk.cloudroom.signIn({});
-      openUrlInExternalBrowser(url);
+      browser.open(url);
       return url;
     },
     onSuccess: () => client.invalidateQueries({ queryKey: ["cloudroom-account"] }),
     onError: (error) => appToast.error(error.message),
   });
+  // Cancel or a new attempt changes `data`, which hides an older failure.
+  return { ...mutation, unopened: browser.unopened !== null && browser.unopened === mutation.data ? browser.unopened : null };
 }
 
 export const cloudroomConnectionQuery = { queryKey: ["cloudroom-connection"], queryFn: async ({ signal }: { signal: AbortSignal }) => cloudroomStatusSchema.parse(await (await fetchWithAppSurface("/api/v1/cloudroom", { signal })).json()) };

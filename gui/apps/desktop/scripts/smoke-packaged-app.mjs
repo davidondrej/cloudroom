@@ -1,8 +1,9 @@
 import { sleep, waitForChildExit } from "./child-process-helpers.mjs";
 import { appendOutput, formatProcessOutput } from "./smoke-output.mjs";
 import { spawn } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -132,7 +133,22 @@ async function startSmokeServer({
   const preloadReady = new Promise((resolvePromise) => {
     resolvePreloadReady = resolvePromise;
   });
+  // The app trusts only replies signed with the key in its data folder, like the real server's (isServerProofValid in
+  // @cloudroom/config/caller-proof): HMAC-SHA256 of "<challenge> <local address> <local port>", base64url.
+  const proofDir = join(dataDir, "caller-proofs");
+  const serverKey = randomBytes(32).toString("hex");
+  await mkdir(proofDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(proofDir, "server-key"), serverKey, { mode: 0o600 });
   const server = createServer((request, response) => {
+    const challenge = request.headers["x-cloudroom-server-challenge"];
+    if (typeof challenge === "string") {
+      response.setHeader(
+        "x-cloudroom-server-proof",
+        createHmac("sha256", Buffer.from(serverKey, "hex"))
+          .update(`${challenge} ${request.socket.localAddress} ${request.socket.localPort}`)
+          .digest("base64url"),
+      );
+    }
     if (request.url === "/health") {
       writeJson(response, { ok: true });
       return;

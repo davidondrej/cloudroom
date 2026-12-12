@@ -151,6 +151,9 @@ export class PiRpcSession {
   private child: PiRpcChild | undefined;
   private isProcessing = false;
   private isCompacting = false;
+  private autoCompaction: ReturnType<typeof createDeferred> | undefined;
+  /** Only the pending turn/start request needs deadline updates. */
+  onAutoCompaction?: (active: boolean) => void;
   private manualCompactionCompletionCount = 0;
   private lastCompactionEndDelivery: Promise<void> = Promise.resolve();
   private deliveryChain: Promise<void> = Promise.resolve();
@@ -192,6 +195,10 @@ export class PiRpcSession {
 
   getIsCompacting(): boolean {
     return this.isCompacting;
+  }
+
+  get compacting(): Promise<void> | undefined {
+    return this.autoCompaction?.promise;
   }
 
   respondToExtensionUi(
@@ -476,6 +483,7 @@ export class PiRpcSession {
 
   async closeGracefully(timeoutMs: number): Promise<string | undefined> {
     const child = this.child;
+    this.autoCompaction?.reject(new Error("Pi session closed"));
     this.rejectPendingInputConsumptions(
       "Pi session closed before input was consumed",
     );
@@ -917,6 +925,7 @@ export class PiRpcSession {
   }
 
   private handleExit(info: PiRpcChildExitInfo): void {
+    this.autoCompaction?.reject(new PiRpcChildExitedError(info));
     if (this.heldOverflowEnd?.timer) {
       clearTimeout(this.heldOverflowEnd.timer);
     }
@@ -943,6 +952,14 @@ export class PiRpcSession {
   }
 
   private trackProcessingState(event: PiRpcEvent): void {
+    if (event.type === "compaction_start" && event.reason !== "manual") {
+      this.autoCompaction ??= createDeferred();
+      this.onAutoCompaction?.(true);
+    } else if (event.type === "compaction_end" && this.autoCompaction) {
+      this.autoCompaction.resolve();
+      this.autoCompaction = undefined;
+      this.onAutoCompaction?.(false);
+    }
     if (
       event.type === "agent_start" ||
       (event.type === "compaction_start" && event.reason === "manual")

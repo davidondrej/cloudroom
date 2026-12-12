@@ -13,7 +13,7 @@ import {
   stampRequested,
 } from "./cloudroom-version.mjs";
 
-import { prepareCore, preparePi, prepareRuntimes } from "./prepare-runtimes.mjs";
+import { prepareCore, preparePi, prepareRuntimes, prepareWindowsSigning } from "./prepare-runtimes.mjs";
 import { unregisterBundle } from "./macos-bundle.mjs";
 import notarizeHook from "./notarize.cjs";
 
@@ -291,10 +291,13 @@ function resolveElectronBuilderConfig(
   };
 }
 
-function createElectronBuilderEnv(signingPlan) {
+function createElectronBuilderEnv(signingPlan, trustedSigningModule) {
   const childEnv = {
     ...process.env,
   };
+  // Azure signing in app-builder-lib imports only this checked module (patches/app-builder-lib@26.15.7.patch).
+  delete childEnv.CLOUDROOM_TRUSTED_SIGNING_MODULE;
+  if (trustedSigningModule) childEnv.CLOUDROOM_TRUSTED_SIGNING_MODULE = trustedSigningModule;
   if (signingPlan.mode === "windows") {
     return childEnv;
   }
@@ -334,14 +337,14 @@ async function removeGeneratedConfig() {
   await rm(generatedConfigPath, { force: true });
 }
 
-async function runElectronBuilder(args, signingPlan) {
+async function runElectronBuilder(args, signingPlan, trustedSigningModule) {
   const builderArgs = ["--config", generatedConfigPath, ...args];
   const child = spawn(
     process.platform === "win32" ? process.execPath : electronBuilderBin,
     process.platform === "win32" ? [electronBuilderCli, ...builderArgs] : builderArgs,
     {
       cwd: desktopPackageRoot,
-      env: createElectronBuilderEnv(signingPlan),
+      env: createElectronBuilderEnv(signingPlan, trustedSigningModule),
       stdio: "inherit",
     },
   );
@@ -407,6 +410,8 @@ async function main() {
   } else {
     logSigningPlan(signingPlan);
   }
+  // Fail before the long build if the signing tools don't check out.
+  const trustedSigningModule = config.win?.azureSignOptions ? await prepareWindowsSigning() : undefined;
   if (!prepackaged) {
     // Linux bundles Core + Pi; macOS and Windows also bundle Python (and macOS Git).
     if (electronBuilderArgs.includes("--linux")) {
@@ -420,7 +425,7 @@ async function main() {
   await writeGeneratedConfig(config);
   const buildStartedMs = Date.now();
   try {
-    await runElectronBuilder(electronBuilderArgs, signingPlan);
+    await runElectronBuilder(electronBuilderArgs, signingPlan, trustedSigningModule);
     if (process.exitCode === 0 && signingPlan.notarizationEnabled && !notarizeLater(process.env) && !electronBuilderArgs.includes("--dir")) {
       await notarizeDmgs(resolve(desktopPackageRoot, config.directories.output), buildStartedMs);
     }

@@ -1164,7 +1164,7 @@ export function listDueAutomations(
           SELECT 1 FROM automation_runs r
            WHERE r.automation_id = automations.id AND r.status = 'running'
         )
-      ORDER BY MAX(next_run_at, COALESCE(last_finished_at, 0)) < ? ASC,
+      ORDER BY trigger_type != 'once' AND MAX(next_run_at, COALESCE(last_finished_at, 0)) < ? ASC,
                priority ASC, next_run_at ASC, created_at ASC, id ASC
       LIMIT ? OFFSET ?`,
   );
@@ -1402,6 +1402,16 @@ export function closeAutomationRun(
   return db.transaction(() => {
     const existing = getAutomationRun(db, args.runId);
     if (!existing || existing.status !== "running") return null;
+    // Its agent reported it failed (#4299): its turn's end closes it failed, with no retry. A Stop still skips it.
+    const reported =
+      args.status === "succeeded" && existing.failureKind === "reported";
+    if (reported)
+      args = {
+        ...args,
+        status: "failed",
+        error: existing.error,
+        failureKind: "reported",
+      };
     const settled = stmt(
       db,
       `UPDATE automation_runs SET
@@ -1430,7 +1440,7 @@ export function closeAutomationRun(
     if (args.status === "failed") {
       recordAutomationFailure(db, {
         automationId: existing.automationId,
-        retrySchedule: existing.trigger === "schedule",
+        retrySchedule: existing.trigger === "schedule" && !reported,
         error: args.error ?? "Automation run failed",
         failureKind: args.failureKind ?? null,
         now: args.now,
@@ -1766,25 +1776,57 @@ export function recoverFailedRun(
   })();
 }
 
-/** A skipped agent run whose thread came back and reported takes the report's outcome (#2763). */
+/** A running run's `loop report` (#4299): `failed` tags it, so its turn's end closes it failed; another outcome clears
+ *  that tag. */
+export function markRunReport(
+  db: Db,
+  runId: string,
+  failure: string | null,
+): void {
+  stmt(
+    db,
+    `UPDATE automation_runs SET failure_kind = @kind, error = @failure
+      WHERE id = @runId AND status = 'running' AND (@kind IS NOT NULL OR failure_kind = 'reported')`,
+  ).run({ runId, failure, kind: failure === null ? null : "reported" });
+}
+
+/** A skipped agent run whose thread came back and reported takes the report's outcome (#2763). As the loop's latest
+ *  run, a failed one counts toward the pause, with no retry: its slot ran (#4299). */
 export function settleSkippedRun(
   db: Db,
   run: AutomationRunRow,
-  status: "succeeded" | "failed",
+  outcome: { status: "succeeded" } | { status: "failed"; error: string },
+  now: number,
 ): boolean {
   if (run.runMode !== "agent") return false;
   return db.transaction(() => {
     const settled = stmt(
       db,
-      `UPDATE automation_runs SET status = ?, skip_reason = NULL WHERE id = ? AND status = 'skipped'`,
-    ).run(status, run.id);
+      `UPDATE automation_runs SET status = @status, skip_reason = NULL, error = @error, failure_kind = @kind
+        WHERE id = @id AND status = 'skipped'`,
+    ).run({
+      status: outcome.status,
+      error: outcome.status === "failed" ? outcome.error : null,
+      kind: outcome.status === "failed" ? "reported" : null,
+      id: run.id,
+    });
     if (settled.changes !== 1) return false;
     if (
       listAutomationRuns(db, { automationId: run.automationId, limit: 1 })[0]
-        ?.id === run.id
+        ?.id !== run.id
     )
+      return true;
+    if (outcome.status === "failed")
+      recordAutomationFailure(db, {
+        automationId: run.automationId,
+        retrySchedule: false,
+        error: outcome.error,
+        failureKind: "reported",
+        now,
+      });
+    else
       stmt(db, `UPDATE automations SET last_run_status = ? WHERE id = ?`).run(
-        status,
+        outcome.status,
         run.automationId,
       );
     return true;
@@ -2133,6 +2175,7 @@ export function listAutomationRuns(
     automationId: string;
     limit: number;
     cursor?: { startedAt: number; id: string } | null;
+    unskipped?: boolean;
   },
 ): AutomationRunRow[] {
   const rows = args.cursor
@@ -2140,7 +2183,7 @@ export function listAutomationRuns(
         db,
         `SELECT ${AUTOMATION_RUN_COLUMNS}
            FROM automation_runs
-          WHERE automation_id = ?
+          WHERE automation_id = ?${args.unskipped ? " AND status != 'skipped'" : ""}
             AND (started_at < ? OR (started_at = ? AND id < ?))
           ORDER BY started_at DESC, id DESC
           LIMIT ?`,
@@ -2155,7 +2198,7 @@ export function listAutomationRuns(
         db,
         `SELECT ${AUTOMATION_RUN_COLUMNS}
            FROM automation_runs
-          WHERE automation_id = ?
+          WHERE automation_id = ?${args.unskipped ? " AND status != 'skipped'" : ""}
           ORDER BY started_at DESC, id DESC
           LIMIT ?`,
       ).all(args.automationId, args.limit);

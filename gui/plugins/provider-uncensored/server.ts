@@ -235,28 +235,6 @@ export default function plugin(room: RoomPluginApi): void {
           isDefault: false,
         },
         {
-          id: "uncensored/hy4-abliterated",
-          displayName: "Tencent HY4 Abliterated",
-          parameterCount: "770B",
-          modelInfo: {
-            creator: "Tencent",
-            parameters: "770B",
-            contextWindow: 256_000,
-            vision: true,
-            zeroDataRetention: true,
-            creditsPer1M: { input: 2_960, output: 5_920, cachedInput: 555 },
-          },
-          description: "770B abliterated reasoning & coding model (256k ctx, vision, ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "none", description: "Off" },
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: false,
-        },
-        {
           id: "uncensored/glm-5-3-abliterated",
           displayName: "GLM 5.3 Abliterated",
           parameterCount: "744B",

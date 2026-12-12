@@ -299,7 +299,7 @@ export function describeThreadTellOutcome(
     return `${prefix}; it dispatches on its own when that clears, so don't resend it. Run ${sendCmd} only if \`room-cli thread queue list ${threadId}\` shows it paused by Stop.`;
   }
   // Clarify that delivery succeeded at the server, not yet confirmed by the agent runtime (#1536).
-  return `Thread ${threadId} message sent; the agent has not confirmed it yet. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
+  return `Thread ${threadId} message sent; the agent has not confirmed it yet. Don't resend it: a sleeping sandbox can take a minute to wake. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
 }
 
 function formatRetrySummary(threadId: string, res: ThreadRetryResult): string {

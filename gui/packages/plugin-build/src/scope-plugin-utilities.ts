@@ -128,6 +128,50 @@ function bodyHasNestedSibling(body: string): boolean {
   });
 }
 
+// Splitting is only safe when & appears once, outside any function but :where().
+// `&>&`, `:not(&)`, `:has(>&)`, `.a:is(&)` or `:nth-child(2 of &)` would match differently.
+function selectorCrossesParent(sel: string): boolean {
+  const open: boolean[] = [];
+  let refs = 0;
+  for (let i = 0; i < sel.length; i += 1) {
+    const ch = sel[i];
+    if (ch === "\\") i += 1;
+    else if (ch === '"' || ch === "'") i = scanQuoted(sel, i);
+    else if (ch === "(" || ch === "[")
+      open.push(ch === "(" && !/:where$/i.test(sel.slice(0, i)));
+    else if (ch === ")" || ch === "]") open.pop();
+    else if (ch === "&") {
+      refs += 1;
+      if (refs > 1 || open.includes(true)) return true;
+    }
+  }
+  return false;
+}
+
+// "split": nested rules that can be emitted once per arm; "join": keep the list.
+function nestedRuleMode(body: string): "none" | "split" | "join" {
+  let mode: "none" | "split" | "join" = "none";
+  for (const node of parseCssNodes(body)) {
+    if (node.body === null) continue;
+    const trimmed = node.head.trim();
+    let child: "none" | "split" | "join";
+    if (!trimmed.startsWith("@")) {
+      child =
+        splitSelectors(trimmed).some(selectorCrossesParent) ||
+        nestedRuleMode(node.body) === "join"
+          ? "join"
+          : "split";
+    } else if (RECURSIVE_AT_RULES.has(atRuleName(trimmed))) {
+      child = nestedRuleMode(node.body);
+    } else {
+      child = "none";
+    }
+    if (child === "join") return "join";
+    if (child === "split") mode = "split";
+  }
+  return mode;
+}
+
 function ensureNoLeakedClassRule(node: CssNode): void {
   if (node.body === null) return;
   const trimmed = node.head.trim();
@@ -153,14 +197,15 @@ function rewriteScopedBlock(css: string, scopePrefix: string): string {
         return `${node.head}{${inner}}`;
       }
       const nestedSib = bodyHasNestedSibling(node.body);
-      const scoped = splitSelectors(trimmed)
-        .flatMap((sel) =>
-          nestedSib || selectorHasSibling(sel)
-            ? [`${scopePrefix} ${sel}`]
-            : [`${scopePrefix} ${sel}`, `${scopePrefix}${sel}`],
-        )
-        .join(",");
-      return `${scoped}{${node.body}}`;
+      const scoped = splitSelectors(trimmed).flatMap((sel) =>
+        nestedSib || selectorHasSibling(sel)
+          ? [`${scopePrefix} ${sel}`]
+          : [`${scopePrefix} ${sel}`, `${scopePrefix}${sel}`],
+      );
+      // Nesting a list flattens to :is(a,b):hover, which Chromium can't bucket by class.
+      return nestedRuleMode(node.body) === "split"
+        ? scoped.map((sel) => `${sel}{${node.body}}`).join("")
+        : `${scoped.join(",")}{${node.body}}`;
     })
     .join("");
 }

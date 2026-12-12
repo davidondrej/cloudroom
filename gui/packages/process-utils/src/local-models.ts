@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
-import { homedir, totalmem } from "node:os";
+import { homedir, networkInterfaces, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -54,6 +54,8 @@ export interface DetectedLocalModel {
   baseUrl: string;
   apiKey: string;
   contextWindow: number;
+  /** contextWindow is fixed when the server starts (llama.cpp -c, vLLM --max-model-len), not a guess or the trained size. */
+  runtimeContext?: boolean;
   maxTokens: number;
   reasoning: boolean;
   vision: boolean;
@@ -125,8 +127,10 @@ const STARTER_CATALOG_CACHE_MS = 10 * 60_000;
 const LLAMACPP_PORT = 9931;
 const MANAGED_LLAMACPP_CTX = 32768;
 const LLAMACPP_RELEASE = "b13019";
-const HERMES_LOCAL_START = "  # cloudroom-local-start";
-const HERMES_LOCAL_END = "  # cloudroom-local-end";
+const HERMES_LOCAL_START = "# cloudroom-local-start";
+const HERMES_LOCAL_END = "# cloudroom-local-end";
+// Hermes refuses a smaller window (MINIMUM_CONTEXT_LENGTH in its agent/model_metadata.py).
+const HERMES_MIN_CONTEXT = 64_000;
 
 const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/u;
 const SAFE_GGUF_RE = /^[A-Za-z0-9._-]+\.gguf$/iu;
@@ -360,6 +364,35 @@ export function resolveLocalModelDisplayName(
   const trimmedFallback = fallbackName?.trim();
   if (trimmedFallback) return trimmedFallback;
   return cleanDisplayName(id);
+}
+
+/**
+ * LM Studio gives every quantization of a model one display_name. Models that share a name
+ * within an engine get their id's `@4bit` suffix, or their id when that is not enough.
+ */
+function withDistinctLocalModelNames(
+  models: readonly DetectedLocalModel[],
+): DetectedLocalModel[] {
+  const sharedNames = (names: readonly string[]) => {
+    const counts = new Map<string, number>();
+    names.forEach((name, i) => {
+      const key = `${models[i]!.engine}\n${name}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    });
+    return (i: number) =>
+      (counts.get(`${models[i]!.engine}\n${names[i]}`) ?? 0) > 1;
+  };
+  const shared = sharedNames(models.map((m) => m.name));
+  const tagged = models.map((m, i) => {
+    const at = m.id.lastIndexOf("@");
+    if (!shared(i)) return m.name;
+    return at > 0 ? `${m.name} ${m.id.slice(at)}` : `${m.name} (${m.id})`;
+  });
+  const stillShared = sharedNames(tagged);
+  return models.map((m, i) => {
+    if (!shared(i)) return m;
+    return { ...m, name: stillShared(i) ? `${m.name} (${m.id})` : tagged[i]! };
+  });
 }
 
 function findOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
@@ -1184,6 +1217,21 @@ async function ensureOllamaContext(
   }
 }
 
+/** A remote `OLLAMA_HOST`, as over a VPN, can take seconds to answer: one deadline per probe. */
+const REMOTE_OLLAMA_TIMEOUT_MS = 3_000;
+/** After a remote Ollama misses that deadline, probes answer from its last list for this long. */
+const REMOTE_OLLAMA_RETRY_MS = 30_000;
+/**
+ * The remote Ollama: its last good list (never set from a failure), its one probe in flight, and
+ * until when probes skip it because the last one missed the deadline.
+ */
+let remoteOllama: {
+  origin: string;
+  models: DetectedLocalModel[] | null;
+  missedUntil: number;
+  inFlight: Promise<DetectedLocalModel[] | null> | null;
+} | null = null;
+
 async function probeOllama(
   timeoutMs: number,
   unusable: UnusableLocalRecord = { models: {}, lmStudioFormats: {} },
@@ -1194,26 +1242,89 @@ async function probeOllama(
 }> {
   const origin = ollamaOrigin();
   const baseUrl = `${origin}/v1`;
-  const tags = await fetchJson<{ models?: Array<{ name?: string; model?: string }> }>(
-    `${origin}/api/tags`,
-    { timeoutMs },
-  );
-  if (!tags || !Array.isArray(tags.models)) {
-    let models: DetectedLocalModel[] = [];
-    if (canStartOllama()) {
-      const seen = new Set<string>();
-      for (const folder of ["manifests-v2", "manifests"]) {
-        for (const model of listOllamaManifestModels(join(ollamaModelsDir(), folder), baseUrl, unusable)) {
-          if (seen.has(model.id)) continue;
-          seen.add(model.id);
-          models.push(model);
-          if (models.length >= 24) break;
-        }
+  if (!isLocalOrigin(origin)) {
+    if (remoteOllama?.origin !== origin) {
+      remoteOllama = { origin, models: null, missedUntil: 0, inFlight: null };
+    }
+    const remote = remoteOllama;
+    if (!remote.inFlight && Date.now() >= remote.missedUntil) {
+      const deadline = AbortSignal.timeout(REMOTE_OLLAMA_TIMEOUT_MS);
+      const previous = remote.models ?? [];
+      remote.inFlight = listOllamaModels(
+        origin,
+        REMOTE_OLLAMA_TIMEOUT_MS,
+        unusable,
+        deadline,
+        previous,
+      )
+        .then((listed) => {
+          if (listed) remote.models = listed;
+          if (deadline.aborted)
+            remote.missedUntil = Date.now() + REMOTE_OLLAMA_RETRY_MS;
+          return listed;
+        })
+        .finally(() => {
+          remote.inFlight = null;
+        });
+    }
+    const listed = remote.inFlight ? await remote.inFlight : null;
+    // This disk's manifests are not the remote Ollama's models.
+    const models = (listed ?? remote.models ?? []).filter(
+      (m) => !unusable.models[unusableModelKey("ollama", m.id)],
+    );
+    return { running: listed !== null, baseUrl, models };
+  }
+  const listed = await listOllamaModels(origin, timeoutMs, unusable);
+  if (listed) return { running: true, baseUrl, models: listed };
+  const models: DetectedLocalModel[] = [];
+  if (canStartOllama()) {
+    const seen = new Set<string>();
+    for (const folder of ["manifests-v2", "manifests"]) {
+      for (const model of listOllamaManifestModels(
+        join(ollamaModelsDir(), folder),
+        baseUrl,
+        unusable,
+      )) {
+        if (seen.has(model.id)) continue;
+        seen.add(model.id);
+        models.push(model);
         if (models.length >= 24) break;
       }
+      if (models.length >= 24) break;
     }
-    return { running: false, baseUrl, models };
   }
+  return { running: false, baseUrl, models };
+}
+
+/**
+ * A running Ollama's models, or null when it does not list them. `signal` ends every request; a
+ * model it gives no details for keeps the ones in `previous`.
+ */
+async function listOllamaModels(
+  origin: string,
+  timeoutMs: number,
+  unusable: UnusableLocalRecord,
+  signal?: AbortSignal,
+  previous: readonly DetectedLocalModel[] = [],
+): Promise<DetectedLocalModel[] | null> {
+  const baseUrl = `${origin}/v1`;
+  const [tags, ps] = await Promise.all([
+    fetchJson<{ models?: Array<{ name?: string; model?: string }> }>(
+      `${origin}/api/tags`,
+      {
+        timeoutMs,
+        ...(signal ? { signal } : {}),
+      },
+    ),
+    fetchJson<{
+      models?: Array<{
+        name?: string;
+        model?: string;
+        context_length?: number;
+      }>;
+    }>(`${origin}/api/ps`, { timeoutMs, ...(signal ? { signal } : {}) }),
+  ]);
+  if (!tags || !Array.isArray(tags.models)) return null;
   const names = tags.models
     .map((m) => (typeof m.name === "string" ? m.name : typeof m.model === "string" ? m.model : ""))
     .filter(
@@ -1224,10 +1335,6 @@ async function probeOllama(
     )
     .slice(0, 24);
 
-  const ps = await fetchJson<{ models?: Array<{ name?: string; model?: string; context_length?: number }> }>(
-    `${origin}/api/ps`,
-    { timeoutMs },
-  );
   const liveCtxByName = new Map<string, number>();
   for (const m of ps?.models ?? []) {
     const key = m.name ?? m.model;
@@ -1247,7 +1354,10 @@ async function probeOllama(
         method: "POST",
         body: { name },
         timeoutMs: Math.max(timeoutMs, 450),
+        ...(signal ? { signal } : {}),
       });
+      const kept = info ? undefined : previous.find((m) => m.id === name);
+      if (kept) return kept;
       const caps = Array.isArray(info?.capabilities)
         ? info.capabilities.map((c) => c.toLowerCase())
         : [];
@@ -1274,11 +1384,7 @@ async function probeOllama(
       };
     }),
   );
-  return {
-    running: true,
-    baseUrl,
-    models: inspected.filter((m): m is DetectedLocalModel => m !== null),
-  };
+  return inspected.filter((m): m is DetectedLocalModel => m !== null);
 }
 
 interface ProbedLmStudioModel {
@@ -1437,12 +1543,8 @@ async function probeOpenAiLocal(
         ? "mlx"
         : engine;
     // The context the server runs with (llama.cpp -c, vLLM --max-model-len), not the trained one.
-    const rawCtx =
-      item.meta?.n_ctx ??
-      item.max_model_len ??
-      propsCtx ??
-      item.meta?.n_ctx_train ??
-      item.context_length;
+    const runtimeCtx = item.meta?.n_ctx ?? item.max_model_len ?? propsCtx;
+    const rawCtx = runtimeCtx ?? item.meta?.n_ctx_train ?? item.context_length;
     const isManagedLlama = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
     const serverCtx =
       typeof rawCtx === "number" && rawCtx >= 2048
@@ -1460,6 +1562,10 @@ async function probeOpenAiLocal(
       baseUrl,
       apiKey,
       contextWindow,
+      // Cloudroom starts its own server with --ctx-size, so its window is known without a report.
+      ...(isManagedLlama || (typeof runtimeCtx === "number" && runtimeCtx >= 2048)
+        ? { runtimeContext: true }
+        : {}),
       maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
       reasoning: REASONING_NAME_RE.test(id),
       vision: hasVisionModality || /vl|vision/iu.test(id),
@@ -1613,12 +1719,12 @@ export async function detectLocalInference(options?: {
     });
   }
 
-  const models = [
+  const models = withDistinctLocalModelNames([
     ...ollama.models,
     ...lmstudio.models,
     ...llamaModels,
     ...vllm8000.models,
-  ];
+  ]);
   const preferredDownloadEngine: DownloadableLocalEngineId =
     ollama.running || ollamaCli !== null
       ? "ollama"
@@ -1874,6 +1980,14 @@ async function startLocalEngineUncached(
 ): Promise<boolean> {
   if (engine === "ollama") {
     const origin = ollamaOrigin();
+    // An Ollama on another computer is never started here, and needs no Ollama on this one.
+    if (!isLocalOrigin(origin)) {
+      const options = {
+        timeoutMs: REMOTE_OLLAMA_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      };
+      return (await fetchJson(`${origin}/api/tags`, options)) !== null;
+    }
     if (await waitForUrlOk(`${origin}/api/tags`, 500, signal)) return true;
     const bin = findOnPath("ollama");
     if (bin) {
@@ -2412,11 +2526,20 @@ export async function ensurePinnedManagedGguf(
 const OLLAMA_MODEL_LAYER = "application/vnd.ollama.image.model";
 const OLLAMA_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json";
 
-/** True for an Ollama on this computer: only there can Cloudroom read the files a pull stored. */
-function isLoopbackOrigin(origin: string): boolean {
+/**
+ * True for an Ollama on this computer, by loopback or one of its own IP addresses: only there can
+ * Cloudroom read the files a pull stored. Host names are not resolved.
+ */
+function isLocalOrigin(origin: string): boolean {
   try {
     const host = new URL(origin).hostname.replace(/^\[(.*)\]$/u, "$1");
-    return ["localhost", "::1", "::", "0.0.0.0"].includes(host) || /^127\./u.test(host);
+    return (
+      ["localhost", "::1", "::", "0.0.0.0"].includes(host) ||
+      /^127\./u.test(host) ||
+      Object.values(networkInterfaces()).some((list) =>
+        list?.some((a) => a.address === host),
+      )
+    );
   } catch {
     return false;
   }
@@ -2708,7 +2831,7 @@ async function downloadWithEngine(
     // Hugging Face serves Ollama the repo's main branch, so Cloudroom checks the files a pull
     // stored. It can read them only for an Ollama on this computer. It never pulls over a model
     // the user has, so a pull that fails the check can be deleted without touching their models.
-    if (!isLoopbackOrigin(origin)) {
+    if (!isLocalOrigin(origin)) {
       throw new Error("Ollama runs on another computer, so Cloudroom cannot check the model's files.");
     }
     const listed = await fetchJson<{ models?: Array<{ name?: string; model?: string }> }>(
@@ -2856,7 +2979,9 @@ function yamlScalar(value: string): string {
 function buildManagedHermesEntries(
   detection: LocalInferenceState,
   existingKeys: ReadonlySet<string>,
+  indent: number,
 ): string {
+  const pad = " ".repeat(indent);
   const byEngine = new Map<LocalEngineId, DetectedLocalModel[]>();
   for (const model of detection.models) {
     const list = byEngine.get(model.engine) ?? [];
@@ -2867,18 +2992,31 @@ function buildManagedHermesEntries(
   for (const [engine, models] of byEngine) {
     if (models.length === 0 || existingKeys.has(engine)) continue;
     const first = models[0]!;
-    lines.push(`  ${engine}:`);
-    lines.push(`    name: ${engine}`);
-    lines.push(`    base_url: ${yamlScalar(first.baseUrl)}`);
-    lines.push(`    api_key: ${yamlScalar(first.apiKey)}`);
-    lines.push(`    discover_models: true`);
-    lines.push(`    models:`);
+    lines.push(`${pad}${engine}:`);
+    lines.push(`${pad}${pad}name: ${engine}`);
+    lines.push(`${pad}${pad}base_url: ${yamlScalar(first.baseUrl)}`);
+    lines.push(`${pad}${pad}api_key: ${yamlScalar(first.apiKey)}`);
+    lines.push(`${pad}${pad}discover_models: true`);
+    lines.push(`${pad}${pad}models:`);
     for (const m of models.slice(0, 50)) {
-      lines.push(`      - ${yamlScalar(m.id)}`);
+      // Hermes otherwise trusts /v1/models' context_length, which llama.cpp sets to the trained size (#4279).
+      // Ollama and LM Studio windows change per load, and Hermes reads those live. Below Hermes' floor,
+      // only a server the user runs gets it: Hermes then says how to restart it, which ours can't be.
+      const managed = m.baseUrl === `http://127.0.0.1:${LLAMACPP_PORT}/v1`;
+      if (m.runtimeContext && (!managed || m.contextWindow >= HERMES_MIN_CONTEXT)) {
+        lines.push(`${pad}${pad}${pad}- id: ${yamlScalar(m.id)}`);
+        lines.push(`${pad}${pad}${pad}  context_length: ${m.contextWindow}`);
+      } else {
+        lines.push(`${pad}${pad}${pad}- ${yamlScalar(m.id)}`);
+      }
     }
   }
   if (lines.length === 0) return "";
-  return [HERMES_LOCAL_START, ...lines, HERMES_LOCAL_END].join("\n");
+  return [
+    `${pad}${HERMES_LOCAL_START}`,
+    ...lines,
+    `${pad}${HERMES_LOCAL_END}`,
+  ].join("\n");
 }
 
 function removeManagedBlock(yaml: string): string {
@@ -2886,12 +3024,12 @@ function removeManagedBlock(yaml: string): string {
   const out: string[] = [];
   let skipping = false;
   for (const line of lines) {
-    if (line.trim() === HERMES_LOCAL_START.trim()) {
+    if (line.trim() === HERMES_LOCAL_START) {
       skipping = true;
       continue;
     }
     if (skipping) {
-      if (line.trim() === HERMES_LOCAL_END.trim()) skipping = false;
+      if (line.trim() === HERMES_LOCAL_END) skipping = false;
       continue;
     }
     out.push(line);
@@ -2899,9 +3037,23 @@ function removeManagedBlock(yaml: string): string {
   return out.join("\n");
 }
 
+/** Indent of the keys under top-level `providers:` (YAML fixes it at the first key), or 2 when it has none. */
+function providersChildIndent(lines: readonly string[]): number {
+  let inProviders = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) inProviders = /^providers\s*:/u.test(trimmed);
+    else if (inProviders) return indent;
+  }
+  return 2;
+}
+
 function findExistingProviderKeys(yaml: string): Set<string> {
   const keys = new Set<string>();
   const lines = yaml.split(/\r?\n/u);
+  const childIndent = providersChildIndent(lines);
   let inProviders = false;
   for (const line of lines) {
     const trimmed = line.trim();
@@ -2911,9 +3063,9 @@ function findExistingProviderKeys(yaml: string): Set<string> {
       inProviders = /^providers\s*:/u.test(trimmed);
       continue;
     }
-    if (inProviders && indent === 2) {
-      const m = trimmed.match(/^([a-zA-Z0-9_.-]+)\s*:/u);
-      if (m?.[1]) keys.add(m[1].toLowerCase());
+    if (inProviders && indent === childIndent) {
+      const m = trimmed.match(/^(["']?)([a-zA-Z0-9_.-]+)\1\s*:/u);
+      if (m?.[2]) keys.add(m[2].toLowerCase());
     }
   }
   return keys;
@@ -2941,7 +3093,11 @@ export async function syncHermesLocalProvidersConfig(
     : "";
   const cleaned = removeManagedBlock(existing);
   const userKeys = findExistingProviderKeys(cleaned);
-  const block = buildManagedHermesEntries(detection, userKeys);
+  const block = buildManagedHermesEntries(
+    detection,
+    userKeys,
+    providersChildIndent(cleaned.split(/\r?\n/u)),
+  );
 
   let next: string;
   if (!block) {
@@ -2988,6 +3144,7 @@ export async function syncHermesLocalProvidersConfig(
 export function stripLocalHermesConfigYaml(yaml: string): string {
   const withoutManaged = removeManagedBlock(yaml);
   const lines = withoutManaged.split(/\r?\n/u);
+  const childIndent = providersChildIndent(lines);
   const out: string[] = [];
   let section: "root" | "providers" | "model" = "root";
   let skipProviderBlock = false;
@@ -3016,7 +3173,11 @@ export function stripLocalHermesConfigYaml(yaml: string): string {
     }
 
     if (section === "providers") {
-      if (indent === 2 && !trimmed.startsWith("#") && trimmed.includes(":")) {
+      if (
+        indent === childIndent &&
+        !trimmed.startsWith("#") &&
+        trimmed.includes(":")
+      ) {
         flushProviderBuffer();
         const key = trimmed.split(":")[0]?.trim().replace(/^['"]|['"]$/gu, "") ?? "";
         skipProviderBlock = isLocalProviderId(key);

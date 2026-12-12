@@ -109,6 +109,8 @@ export type HostFileReadResponse = Exclude<
   HostDaemonOnlineRpcResultByType["host.read_file"],
   { notModified: true }
 >;
+export type HostFileMetadataResponse =
+  HostDaemonOnlineRpcResultByType["host.file_metadata"];
 export type HostFileWriteResponse =
   HostDaemonOnlineRpcResultByType["host.write_file"];
 export type HostFileListResponse =

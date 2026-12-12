@@ -11,6 +11,8 @@ import { isWindowsNetworkOrDevicePath } from "@cloudroom/domain";
 export interface MarkdownPreviewLocalFileLink {
   // A folder, or an extensionless name a trusted host can't tell from one: reveal it, don't preview it.
   folder?: true;
+  // An extensionless file:// URL: a file, unless a Local thread's host says it's a folder (#4190).
+  maybeFolder?: true;
   lineRange: FilePreviewLineRange | null;
   path: string;
 }
@@ -277,7 +279,13 @@ export function parseLocalFileHref({
     absoluteLinks.kind === "trusted-host" && !isFileUrl;
   const link = parseAbsoluteHref(targetHref, requireFileBasename, folders);
   if (link === null || absoluteLinks.kind === "trusted-host") {
-    return link;
+    return link !== null &&
+      isFileUrl &&
+      folders &&
+      link.folder === undefined &&
+      parseAbsoluteFolderPath(safeDecode(targetHref), true) !== null
+      ? { ...link, maybeFolder: true }
+      : link;
   }
 
   const normalizedPath = normalizeAbsoluteFilePath({ path: link.path });

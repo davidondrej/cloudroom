@@ -232,6 +232,7 @@ async function resolveThreadStartRuntime(
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     injectedSkillSources: command.injectedSkillSources,
+    providerId: command.providerId,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: command.workspaceContext,
@@ -318,6 +319,8 @@ async function resumeBeforeTurn(
   const retryUntil = Date.now() + RESUME_RETRY_FOR_MS;
   const stopped = () =>
     options.isThreadStopPending?.(threadId) === true ||
+    (command.resumeContext.providerId === "pi" &&
+      options.isThreadEnded?.(threadId)) ||
     options.sessionSignal?.aborted === true;
   const stoppedBeforeSend = (cause?: unknown) =>
     options.sessionSignal?.aborted === true
@@ -559,6 +562,7 @@ export async function ensureThreadRuntime(
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     injectedSkillSources: resumeContext.injectedSkillSources,
+    providerId: resumeContext.providerId,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: resumeContext.workspaceContext,

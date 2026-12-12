@@ -96,7 +96,8 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
 - Pass `--visibility hidden` for background/plugin workers that should remain
   out of sidebar organization without contributing unread/pending favicon
   attention. `room-cli thread list` excludes them by
-  default; pass `--include-hidden` when a hidden worker must be discovered.
+  default; pass `--include-hidden` when a hidden worker must be discovered, or
+  `--source-thread <id>` for a thread's side chats and other forks.
   Direct-ID lifecycle and messaging operations remain available. A root thread
   is visible by default; a child thread inherits its parent's visibility, so a
   hidden thread's subagents are hidden too. Pass `--visibility` to override the

@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { COMPUTER } from "@cloudroom/domain";
 import type { PluginPendingInteractionProps } from "@cloudroom/plugin-sdk/app";
 import { z } from "zod";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -11,6 +12,7 @@ import { OsLogo } from "@cloudroom/shared-ui/os-logo";
 // One click runs. No lime: it's a choice, not an approval (David, 2026-11-28). Inline styles: the app's Tailwind build
 // doesn't scan plugins, so only its shared classes are safe here.
 export const COMPUTER_PICK_RENDERER_ID = "computer-pick";
+export const MAC_ACCESS_RENDERER_ID = "mac-access";
 
 const payloadSchema = z.object({
   agent: z.string(),
@@ -27,6 +29,71 @@ function Command({ text }: { text: string }) {
     <code style={{ borderRadius: 4, background: "color-mix(in oklab, var(--foreground) 6%, transparent)", padding: "2px 6px", fontSize: 12, color: "var(--foreground)" }} className="font-mono">
       {text}
     </code>
+  );
+}
+
+const macAccessPayloadSchema = z.object({
+  agent: z.string(),
+  kind: z.string(),
+  command: z.string(),
+  write: z.boolean(),
+});
+
+function ActionText({ agent, kind, command }: { agent: string; kind: string; command: string }) {
+  return kind === "push" ? (
+    <>{agent} wants to copy <Command text={command} />.</>
+  ) : kind === "computer_use" ? (
+    <>{agent} wants to control apps on this {COMPUTER}.</>
+  ) : (
+    <>{agent} wants to run <Command text={command} />.</>
+  );
+}
+
+export function MacAccessCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
+  const parsed = useMemo(() => macAccessPayloadSchema.safeParse(interaction.payload), [interaction.payload]);
+  const [busy, setBusy] = useState(false);
+  if (!parsed.success)
+    return (
+      <Button variant="outline" onClick={() => void cancel().catch(() => undefined)}>
+        Dismiss invalid request
+      </Button>
+    );
+  const { agent, kind, command } = parsed.data;
+  const answer = async (allowed: boolean) => {
+    setBusy(true);
+    try {
+      await submit({ allowed });
+    } catch {
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div style={{ padding: "0 10px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <Icon name="Laptop" aria-hidden style={{ width: 22, height: 22, flexShrink: 0, color: "var(--foreground)" }} />
+        <p style={{ fontSize: 20, fontWeight: 600, letterSpacing: "-0.01em", lineHeight: 1.25, color: "var(--foreground)" }}>
+          Allow {agent} to access this {COMPUTER}?
+        </p>
+      </div>
+      <p style={{ marginLeft: INDENT, marginTop: 6, fontSize: 14, lineHeight: 1.6, color: "var(--muted-foreground)" }}>
+        This Cloud loop starts without {COMPUTER} access. <ActionText agent={agent} kind={kind} command={command} /> Allowing gives this thread {COMPUTER} access using your current {COMPUTER} access setting.
+      </p>
+      <div style={{ marginLeft: INDENT, marginTop: 12, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy}
+          onClick={() => void answer(true)}
+          style={{ background: "var(--foreground)", color: "var(--background)" }}
+        >
+          Allow for this thread
+        </Button>
+        <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void answer(false)} style={{ color: "var(--muted-foreground)" }}>
+          Deny
+        </Button>
+      </div>
+    </div>
   );
 }
 

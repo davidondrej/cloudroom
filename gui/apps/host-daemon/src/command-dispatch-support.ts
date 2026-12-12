@@ -284,6 +284,7 @@ export async function requireWorkspaceEnvironment(
   args: {
     environmentId: string;
     injectedSkillSources?: readonly HostDaemonInjectedSkillSource[];
+    providerId?: string;
     targetThreadId?: string;
     workspaceContext: WorkspaceContext;
   },
@@ -311,6 +312,7 @@ export async function requireWorkspaceEnvironment(
     ...(args.targetThreadId !== undefined
       ? { targetThreadId: args.targetThreadId }
       : {}),
+    ...(args.providerId !== undefined ? { providerId: args.providerId } : {}),
     workspacePath: args.workspaceContext.workspacePath,
   });
 }

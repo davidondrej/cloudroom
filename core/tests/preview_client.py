@@ -384,7 +384,8 @@ class WindowsPathTests(unittest.TestCase):
                    'chat-file-copies/a.png', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
                    'plugins/accounts/antigravity-local-backup.json', 'plugins/accounts/antigravity-mac-cloud-1/token',
                    'plugins/accounts/profiles/p1/.credentials.json', 'plugins/snapshots/s.json', 'plugins/github/secrets/.http-token',
-                   'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519']
+                   'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519',
+                   'desktop/Network/Cookies']  # A Dev build's desktop profile (run-electron-dev.mjs).
         with tempfile.TemporaryDirectory() as home:
             data = Path(home).resolve() / 'data'
             shared = ['bin/room-cli', 'browser-harness/python.exe', 'worktrees/w/a.txt', 'attachments/p/a.png', 'AGENTS.md',
@@ -429,6 +430,17 @@ class WindowsPathTests(unittest.TestCase):
                 fail(PermissionError(5, 'Access is denied'), 'accounts')
             fail(FileNotFoundError(2, 'gone'))
             fail(PermissionError(5, 'Access is denied'), '.cloudroom-machines')
+            # Security fix: the Windows desktop profile (%APPDATA%\Cloudroom) holds plain-text cookies and a copy of the relay
+            # key. It is hidden too, and one that can't be labeled stops the command.
+            appdata = Path(home).resolve() / 'AppData' / 'Roaming'
+            (appdata / 'Cloudroom' / 'Network').mkdir(parents=True)
+            with mock.patch.object(preview, 'WINDOWS', True), mock.patch.dict(os.environ, {'APPDATA': str(appdata)}):
+                with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.__setitem__(Path(path), (sddl, propagate))):
+                    preview.windows_protect_data(data)
+                self.assertEqual(labels[appdata / 'Cloudroom'], (preview.WINDOWS_HIDDEN, True))
+                with self.assertRaisesRegex(PermissionError, "couldn't hide Cloudroom"):
+                    fail(PermissionError(5, 'Access is denied'), 'Cloudroom')
             # A plugin snapshot restore deletes a plugin's secrets and copies them back while the helper runs: a new folder.
             secrets, calls = data / 'plugins/github/secrets', []
             with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
@@ -441,6 +453,55 @@ class WindowsPathTests(unittest.TestCase):
                 secrets.mkdir()
                 preview.windows_protect_data(data)
                 self.assertIn(secrets, calls)
+
+    def test_windows_self_check_reads_every_profile_and_needs_each_answer(self):
+        """Security fix: the Windows self-check passed nothing to cmd.exe it could read (list2cmdline's \\"), read only the
+        first desktop profile, and took a read that never ran as hidden. Each read must answer BLOCKED, and a profile made
+        later gets its own check."""
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, appdata = home / '.gui-cloudroom', home / 'AppData' / 'Roaming'
+            states = [appdata / name / 'Local State' for name in preview.DESKTOP_APPS] + [data / 'desktop' / 'Local State']
+            for state in states:
+                state.parent.mkdir(parents=True)
+                state.write_text('{}')
+            (data / 'cloudroom-preview').mkdir()
+            seen = []
+
+            def run(answer):
+                def start(command, cwd=None, env=None, sandboxed=False):
+                    seen.append(command)
+                    self.assertTrue(sandboxed)
+                    self.assertIn(' /d /s /c "', command)  # One command line as is, plain quotes.
+                    Path(command.split('echo ok>"')[1].split('"')[0]).write_text('ok')
+                    for n, target in enumerate(part.split('"')[0] for part in command.split('echo BLOCKED>"')[1:]):
+                        if answer(n) is not None:
+                            Path(target).write_text(answer(n))
+                    pipe = lambda: io.BytesIO(b'')
+                    return SimpleNamespace(stdin=pipe(), stdout=pipe(), stderr=pipe(), wait=lambda: 0), None
+                low = Path(tempfile.mkdtemp(dir=home))
+                with mock.patch.object(preview, 'WINDOWS', True), mock.patch.dict(os.environ, {'APPDATA': str(appdata)}), \
+                        mock.patch.object(preview.Path, 'home', return_value=home), \
+                        mock.patch.object(preview, 'windows_protect_data'), mock.patch.object(preview, 'windows_stop'), \
+                        mock.patch.object(preview, 'windows_private_temp', return_value=low), \
+                        mock.patch.object(preview, 'windows_start', side_effect=start):
+                    return preview.windows_containable(data / 'cloudroom-preview', data)
+
+            self.assertTrue(run(lambda n: 'BLOCKED'))
+            self.assertTrue(all(str(state) in seen[-1] for state in states))  # Every channel's profile and the Dev build's.
+            self.assertFalse(run(lambda n: 'READ' if n == 4 else 'BLOCKED'))  # A profile a Low command can read.
+            self.assertFalse(run(lambda n: None if n == 5 else 'BLOCKED'))  # A read that never answered.
+
+            # The result is kept until the profiles change: a new one is checked first.
+            jobs, profiles = preview.MacJobs(data / 'cloudroom-preview'), [states[:1]]
+            with mock.patch.object(preview, 'WINDOWS', True), \
+                    mock.patch.object(preview, 'windows_profile_states', side_effect=lambda data: tuple(profiles[0])), \
+                    mock.patch.object(preview, 'windows_containable', return_value=True) as check:
+                self.assertTrue(jobs.containable(data) and jobs.containable(data))
+                self.assertEqual(check.call_count, 1)
+                profiles[0] = states[:2]
+                self.assertTrue(jobs.containable(data))
+                self.assertEqual(check.call_count, 2)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows helper lifecycle')

@@ -71,6 +71,7 @@ import type {
   AgentRuntimeBridgeLaunch,
   AgentRuntimeExecutionOptions,
   AgentRuntimeOptions,
+  AgentRuntimeSkillRoot,
   ReapedIdleProviderSession,
 } from "./types.js";
 import {
@@ -244,6 +245,11 @@ const SILENT_WORK_ITEM_TYPES: ReadonlySet<ThreadEventItemType> = new Set([
 ]);
 /** A `thread/delta` with no deltas: the bridge's heartbeat (#3600). */
 const heartbeatParamsSchema = z.object({ deltas: z.tuple([]) });
+const piCompactionSchema = z.object({
+  threadId: z.string(),
+  requestId: z.number(),
+  active: z.boolean(),
+});
 
 interface RuntimeParsedMessageArgs {
   parsed: JsonRpcObject;
@@ -318,10 +324,9 @@ function resolveThreadStoragePath(
   return path.join(rootPath, args.threadId);
 }
 
-export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
-  const additionalWorkspaceWriteRoots =
-    options.additionalWorkspaceWriteRoots ?? [];
-  const skillRoots = options.skillRoots ?? [];
+function assertAbsoluteSkillRoots(
+  skillRoots: readonly AgentRuntimeSkillRoot[],
+): void {
   for (const skillRoot of skillRoots) {
     if (!path.isAbsolute(skillRoot.path)) {
       throw new Error(
@@ -329,6 +334,13 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       );
     }
   }
+}
+
+export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+  const additionalWorkspaceWriteRoots =
+    options.additionalWorkspaceWriteRoots ?? [];
+  const skillRoots = options.skillRoots ?? [];
+  assertAbsoluteSkillRoots(skillRoots);
   let nextRequestId = 1;
   const threadIdentityRegistry = new RuntimeThreadIdentityRegistry();
   const threadRuntimeConfigs = new Map<string, ThreadRuntimeConfig>();
@@ -353,6 +365,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     string,
     {
       sinceMs: number;
+      warnAtMs?: number;
       watchdogFired: boolean;
       stopping: boolean;
       accepted: boolean;
@@ -386,7 +399,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         void stopStalledTurnStart(threadId, entry);
         continue;
       }
-      if (entry.watchdogFired || waitedMs < turnStartWatchdogThresholdMs) {
+      if (
+        entry.watchdogFired ||
+        nowMs < (entry.warnAtMs ?? entry.sinceMs + turnStartWatchdogThresholdMs)
+      ) {
         continue;
       }
       entry.watchdogFired = true;
@@ -1550,6 +1566,29 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     ) {
       return;
     }
+    // Pi may be summarizing the previous turn or preparing this one (#4196).
+    // Only the outstanding RPC can extend its deadline. The hard stop stays fixed.
+    if (
+      args.proc.providerId === "pi" &&
+      args.parsed.method === "pi/compaction"
+    ) {
+      const progress = piCompactionSchema.safeParse(args.parsed.params);
+      if (!progress.success) return;
+      const { threadId, requestId, active } = progress.data;
+      const start = pendingTurnStarts.get(threadId);
+      const rpc = args.proc.pending.get(requestId);
+      if (
+        !start ||
+        start.stopping ||
+        !rpc ||
+        !args.proc.identity.threadIds.has(threadId)
+      )
+        return;
+      rpc.resetTimeout?.(active ? turnStartStopAfterMs + 30_000 : undefined);
+      start.warnAtMs =
+        Date.now() + (active ? 5 * 60_000 : turnStartWatchdogThresholdMs);
+      return;
+    }
     // An empty batch is the bridge's heartbeat: a tool still runs (#3600).
     if (
       args.parsed.method === THREAD_DELTA_NOTIFICATION_METHOD &&
@@ -2219,7 +2258,12 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 
           let resolved: string;
           try {
-            const resumeTimeoutMs = providerRpcTimeoutMs(providerId);
+            // Codex's bridge waits 60 s for thread/resume alone, so the 30 s
+            // default cut it off first, with no reason given (#4370).
+            const resumeTimeoutMs =
+              providerId === "codex"
+                ? threadCreationRequestTimeoutMs
+                : providerRpcTimeoutMs(providerId);
             const result = await sendCommand({
               proc,
               message: plan,
@@ -2700,7 +2744,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       });
     },
 
-    async listModels({ providerId, bridgeLaunch, cwd, restart }) {
+    async listModels({ providerId, bridgeLaunch, cwd, restart, fresh }) {
       if (restart) {
         const processKey = resolveProviderProcessKey({
           bridgeLaunch,
@@ -2727,6 +2771,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         plan: proc.adapter.buildCommandPlan({
           type: "model/list",
           ...(cwd !== undefined ? { cwd } : {}),
+          ...(fresh ? { fresh: true } : {}),
         }),
         providerId,
       });
@@ -2835,6 +2880,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       return providerProcesses.listRunningProviders();
     },
 
+    async configureSkillRoots(args) {
+      assertAbsoluteSkillRoots(args.roots);
+      await providerProcesses.configureSkillRoots(args);
+    },
+
     getActiveTurnId(threadId) {
       return turnState.getActiveTurnId(threadId);
     },
@@ -2851,6 +2901,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     },
 
     async reapIdleProviderSessions({
+      endBackgroundWork,
       idleForMs,
       nowMs,
       runThreadExclusive,
@@ -2877,7 +2928,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           } catch {
             return null;
           }
-          if (backgroundWorkState.hasOpenThreadWork(candidate.threadId)) {
+          if (
+            endBackgroundWork !== true &&
+            backgroundWorkState.hasOpenThreadWork(candidate.threadId)
+          ) {
             return null;
           }
 

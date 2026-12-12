@@ -714,6 +714,7 @@ export async function editThreadMessage(
         ],
         mode: "start",
       },
+      resolvedExecution: execution,
       thread: editableThread,
       trigger: "user",
     });

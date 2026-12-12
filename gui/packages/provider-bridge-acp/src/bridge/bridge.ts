@@ -190,9 +190,9 @@ interface AcpThreadSession {
   steerCancelWaiting: boolean;
   /** The agent replied in this provider session, replayed a reply while it was restored, or it forks an earlier chat (#3107). */
   replied: boolean;
-  // The turn's first reply, held while it may still be the dialect's limit notice (`limitNotices`). `decided` once
+  // The turn's first reply, held while it may still be a failure or limit notice. `decided` once
   // the turn showed anything else.
-  limitReply: { text: string; updates: unknown[] } | "decided" | null;
+  heldReply: { text: string; updates: unknown[] } | "decided" | null;
   construction: AcpSessionParams;
   providerThreadId: string;
   cwd: string;
@@ -337,6 +337,8 @@ function sendRuntimeRequest(
 }
 
 let configuredSkillRoots: AcpSkillRoot[] | null = null;
+// Every skill folder this bridge was given: a session from before a newer catalog (#4264) still reads its own.
+let readableSkillRootPaths: string[] = [];
 
 function sendThreadDeltas(
   threadId: string,
@@ -984,6 +986,13 @@ let cachedSessionDiscoveredModels: {
   models: AvailableModel[];
   fetchedAt: number;
 } | null = null;
+// Bumped when a list must be fresh; a discovery that began before it caches nothing (#1236).
+let sessionDiscoveryGeneration = 0;
+
+function invalidateSessionDiscoveredModels(): void {
+  sessionDiscoveryGeneration += 1;
+  cachedSessionDiscoveredModels = null;
+}
 
 function resolveAcpAuthMethodId(
   authMethods: readonly { id: string }[] | undefined,
@@ -1095,6 +1104,12 @@ async function loadSessionDiscoveredModels(
   ) {
     return { models: cachedSessionDiscoveredModels.models };
   }
+  const generation = sessionDiscoveryGeneration;
+  const cache = (models: AvailableModel[]): void => {
+    if (generation === sessionDiscoveryGeneration) {
+      cachedSessionDiscoveredModels = { key, models, fetchedAt: Date.now() };
+    }
+  };
 
   const childEnv = {
     ...withoutBridgeRuntimeEnv(process.env),
@@ -1174,11 +1189,7 @@ async function loadSessionDiscoveredModels(
     }
 
     if (configOptionModels.length === 0) {
-      cachedSessionDiscoveredModels = {
-        key,
-        models: sessionModels,
-        fetchedAt: Date.now(),
-      };
+      cache(sessionModels);
       return { models: sessionModels };
     }
 
@@ -1213,11 +1224,7 @@ async function loadSessionDiscoveredModels(
       reasoningByModel === null
         ? configOptionModels
         : buildModelCatalogFromConfigOptions(modelOption, reasoningByModel);
-    cachedSessionDiscoveredModels = {
-      key,
-      models,
-      fetchedAt: Date.now(),
-    };
+    cache(models);
     return { models };
   } catch (error) {
     if (discovery.stopped) {
@@ -2012,9 +2019,7 @@ async function handleFsReadTextFile(
     session.policy.permissionMode === "accept-edits" &&
     !(await isPathInsideRoots(parsed.data.path, [
       ...session.policy.workspaceWriteRoots,
-      ...(configuredSkillRoots ?? []).map(
-        (root) => root.skillDirectoryRootPath,
-      ),
+      ...readableSkillRootPaths,
     ]))
   ) {
     responder.error(
@@ -2281,7 +2286,7 @@ async function startAgentSession(
     steerCancelWaiting: false,
     // A fork's replayed history arrives before its session ID, so it never marks a reply itself.
     replied: request.kind === "fork",
-    limitReply: null,
+    heldReply: null,
     construction: params,
     providerThreadId: "",
     cwd: params.cwd,
@@ -2772,6 +2777,7 @@ async function stopSession(
       }
     }
     settleInterruptedPrompt(session);
+    sendEndedBackgroundCommands(session);
 
     const exited = session.connection.kill(
       session.dialect.stopEndsCommands
@@ -2801,6 +2807,17 @@ function settleInterruptedPrompt(session: AcpThreadSession): void {
   }
 }
 
+/**
+ * A stopped agent's background commands end with it, and the next agent
+ * can't see them, so nothing else would close their rows (#4194).
+ */
+function sendEndedBackgroundCommands(session: AcpThreadSession): void {
+  sendThreadDeltas(
+    session.bbThreadId,
+    session.translator.closeBackgroundCommands(session.bbThreadId, "stopped"),
+  );
+}
+
 async function releaseSession(session: AcpThreadSession): Promise<void> {
   if (session.stopPromise) {
     return session.stopPromise;
@@ -2814,6 +2831,7 @@ async function releaseSession(session: AcpThreadSession): Promise<void> {
     );
     cancelPendingPermissions(session);
     settleInterruptedPrompt(session);
+    sendEndedBackgroundCommands(session);
     const exited = session.connection.kill();
     try {
       await Promise.all([exited, releaseCursorMcpApproval(session)]);
@@ -3038,7 +3056,7 @@ function runPrompts(
       // cancel must not borrow the earlier reply's (#1721).
       session.turnOutput = false;
       // Typed wide: chunks fill it while the prompt below is awaited.
-      session.limitReply = null as AcpThreadSession["limitReply"];
+      session.heldReply = null as AcpThreadSession["heldReply"];
       try {
         session.promptRequestPending = true;
         const prompt = buildPromptContentBlocks(
@@ -3068,10 +3086,17 @@ function runPrompts(
           stopReason = (await joined) ?? stopReason;
         }
       } catch (error) {
-        // A failed prompt never loses reply text held back as a possible limit notice.
-        const heldReply = session.limitReply;
-        session.limitReply = null;
-        if (heldReply !== null && heldReply !== "decided") releaseHeld(session, heldReply.updates);
+        const held = session.heldReply;
+        session.heldReply = null;
+        const notice = held && held !== "decided" ? held : null;
+        const failure = !session.stopping && !session.cancelRequested && error instanceof AcpAgentResponseError
+          ? session.dialect.failureNotice?.(notice?.text ?? "", {
+              code: error.code,
+              message: error.message,
+              httpStatus: agentErrorHttpStatus(error.data),
+            })
+          : undefined;
+        if (!failure && notice) releaseHeld(session, notice.updates);
         if (session.stopping || session.connection.exited) {
           session.wake.disarm();
         } else {
@@ -3121,7 +3146,7 @@ function runPrompts(
               /not found: (.*)$/i.exec(message)?.[1] === id ||
               (/not found/i.test(message) && dataNamesSession));
           const formattedError =
-            session.dialect.formatTurnError?.(message) ?? message;
+            failure ?? session.dialect.formatTurnError?.(message) ?? message;
           emitSessionError(
             session,
             session.providerStreamClosed
@@ -3144,8 +3169,8 @@ function runPrompts(
 
       // A reply that is only the plan's limit fails the turn as a 429 (delta-translation), so the Accounts plugin notes
       // it, and drops queued steers: they'd hit the same limit. Anything else held back shows as it came.
-      const held = session.limitReply;
-      session.limitReply = null;
+      const held = session.heldReply;
+      session.heldReply = null;
       if (held !== null && held !== "decided") {
         const notice = limitNotice(session.dialect, held.text);
         if (stopReason === "end_turn" && !session.stopping && notice !== null && isFullNotice(session.dialect, notice)) {
@@ -3365,22 +3390,27 @@ function handleAgentNotification(
       requestSteerCancel(session);
     }
   }
-  // The turn's first reply is held while it may be the limit notice, so the limit shows once, as the turn's error.
+  // Hold a possible failure notice until the prompt settles so it appears only once.
   if (
     session.activePromptKind === "turn" &&
     session.promptRequestPending &&
-    session.dialect.limitNotices &&
-    session.limitReply !== "decided" &&
+    (session.dialect.limitNotices || session.dialect.failureNotice) &&
+    session.heldReply !== "decided" &&
     TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)
   ) {
     const chunk = acpAgentMessageChunkUpdateSchema.safeParse(parsed.data.update);
     const text = chunk.success ? extractAcpContentText(chunk.data.content) : undefined;
-    const held = session.limitReply ?? { text: "", updates: [] };
-    if (text !== undefined && limitNotice(session.dialect, held.text + text) !== null) {
-      session.limitReply = { text: held.text + text, updates: [...held.updates, parsed.data.update] };
+    const held = session.heldReply ?? { text: "", updates: [] };
+    const reply = held.text + (text ?? "");
+    if (
+      text !== undefined &&
+      (limitNotice(session.dialect, reply) !== null ||
+        (reply.length <= 4096 && session.dialect.failureNotice?.(reply) !== undefined))
+    ) {
+      session.heldReply = { text: reply, updates: [...held.updates, parsed.data.update] };
       return;
     }
-    session.limitReply = "decided";
+    session.heldReply = "decided";
     releaseHeld(session, held.updates);
   }
   if (session.activePromptKind === "compaction") {
@@ -3528,7 +3558,7 @@ async function handleModelList(
     const local = await detectLocalInference({ autoStartManaged: true }).catch(() => null);
     if (local) {
       const changed = await syncHermesLocalProvidersConfig(local).catch(() => false);
-      if (changed) cachedSessionDiscoveredModels = null;
+      if (changed) invalidateSessionDiscoveredModels();
     }
   }
   const discovery =
@@ -3698,7 +3728,9 @@ async function handleRequest(
         request.params.providerOptions,
       );
       const launchSpec = decodeLaunchSpec(request.params.providerOptions);
-      const { cwd } = request.params;
+      const { cwd, fresh } = request.params;
+      // The agent refused a listed model, so its list changed (OpenCode's opencode/ ids became opencode-go/).
+      if (fresh) invalidateSessionDiscoveredModels();
       await handleModelList(
         request.id,
         buildAcpModelListParams(
@@ -4078,6 +4110,12 @@ async function handleRequest(
       return;
 
     case "skills/configure":
+      readableSkillRootPaths = [
+        ...new Set([
+          ...readableSkillRootPaths,
+          ...request.params.roots.map((root) => root.path),
+        ]),
+      ];
       configuredSkillRoots = request.params.roots.map((root) => ({
         id: root.id,
         skillDirectoryRootPath: root.path,
@@ -4141,7 +4179,13 @@ function handleParsedMessage(parsed: unknown): void {
     request: decoded.request,
     handleRequest: (request) =>
       handleRequest(request).catch((error: unknown) => {
-        throw withAcpAuthRequiredRecovery(error);
+        const recovered = withAcpAuthRequiredRecovery(error);
+        // The code reaches the server, which lists the agent's models again (#1236).
+        throw recovered instanceof AcpModelRejectedError
+          ? Object.assign(new Error(recovered.message), {
+              code: "model_rejected",
+            })
+          : recovered;
       }),
     sendError,
   });

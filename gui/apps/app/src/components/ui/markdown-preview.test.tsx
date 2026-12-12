@@ -61,16 +61,37 @@ describe("MarkdownPreview", () => {
         content={"1. One\n\nText\n\n20. Twenty\n\nText\n\n9. Nine\n10. Ten"}
       />,
     );
-    const paddings = Array.from(
-      container.querySelectorAll("ol"),
-      (list) => list.style.paddingLeft,
+    // The same width pads LTR items and becomes the margin of RTL items.
+    const paddings = Array.from(container.querySelectorAll("ol"), (list) =>
+      list.style.getPropertyValue("--md-list-gutter"),
     );
 
     expect(paddings).toEqual([
       "",
-      "calc(1ch + 1.25rem)",
-      "calc(1ch + 1.25rem)",
+      "calc(1.25rem + 1ch)",
+      "calc(1.25rem + 1ch)",
     ]);
+  });
+
+  it("lets text blocks pick their direction, and a list item or quote decides for its paragraphs", () => {
+    const { container } = render(
+      <MarkdownPreview
+        content={
+          "# כותרת\n\nשלום `x`\n\n- פריט\n\n  שני\n\n> ציטוט\n\n```ts\ny\n```"
+        }
+      />,
+    );
+    const dirOf = (selector: string) =>
+      Array.from(container.querySelectorAll(selector), (el) =>
+        el.getAttribute("dir"),
+      );
+
+    expect(dirOf("h1, li, blockquote")).toEqual(["auto", "auto", "auto"]);
+    expect(dirOf("p")).toEqual(["auto", null, null, null]);
+    expect(dirOf("code")).toEqual(["ltr", null]);
+    expect(
+      container.querySelector("pre")?.closest("[dir]")?.getAttribute("dir"),
+    ).toBe("ltr");
   });
 
   it("HTML-escapes fenced code so it cannot inject markup", () => {

@@ -123,7 +123,6 @@ const FIRST: Omit<Grant, "token"> = {
   parameterCounts: {
     "kimi-k3-1-pro-abliterated": "2.8T",
     "amazon-ergo-abliterated": "1.1T",
-    "hy4-abliterated": "770B",
     "glm-5-3-abliterated": "744B",
     "deepseek-v4-1-flash-1017-uncensored": "552B",
     "glm-5-3-flash-uncensored": "320B",
@@ -145,14 +144,6 @@ const FIRST: Omit<Grant, "token"> = {
       vision: true,
       zeroDataRetention: true,
       creditsPer1M: { input: 2_220, output: 6_660, cachedInput: 67 },
-    },
-    "hy4-abliterated": {
-      creator: "Tencent",
-      parameters: "770B",
-      contextWindow: 256_000,
-      vision: true,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 2_960, output: 5_920, cachedInput: 555 },
     },
     "glm-5-3-abliterated": {
       creator: "Z.ai (Zhipu)",
@@ -202,17 +193,6 @@ const FIRST: Omit<Grant, "token"> = {
     {
       id: "amazon-ergo-abliterated",
       name: "Amazon Ergo Abliterated",
-      reasoning: true,
-      input: ["text", "image"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
-      id: "hy4-abliterated",
-      name: "Tencent HY4 Abliterated",
       reasoning: true,
       input: ["text", "image"],
       contextWindow: 256_000,

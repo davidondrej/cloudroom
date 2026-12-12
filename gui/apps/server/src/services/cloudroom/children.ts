@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, threads } from "@cloudroom/db";
 import {
   COMPUTER,
   DIRECTOR_PLUGIN_ID,
@@ -515,7 +515,11 @@ export class CloudChildren {
         const text = input.action === "tell" ? input.text : undefined;
         if (child && text && await this.servable(child.id)) {
           await this.outsideRefusal(parent, "tell", child)
-            .then((refusal) => { if (refusal) throw new ApiError(403, "thread_access", refusal); return this.tellOther(parentThread.id, child, text, once("tell")); })
+            .then((refusal) => {
+              if (refusal) throw new ApiError(403, "thread_access", refusal);
+              this.requireActiveSender(parentThread.id);
+              return this.tellOther(parentThread.id, child, text, once("tell"));
+            })
             .catch((error: unknown) => this.rt.host.warn("A message to another thread was not sent", error, { threadId: parentThread.id }));
         }
         return;
@@ -652,8 +656,9 @@ export class CloudChildren {
       // it: that one's own check decides, so a refusal here never beats it (#3124).
       const refusal = !held && request.action !== "search" ? null : await this.outsideRefusal(parent, request.action, held);
       if (refusal) throw new ApiError(403, "thread_access", refusal);
-      // A slow check can outlast Core's wait: nothing is read or sent for a request it gave up on.
+      // The sender can be archived during authorization, even while its shared sandbox stays awake.
       if (!await live()) return;
+      this.requireActiveSender(parent.threadId);
       if (request.action === "search") answer = { output: searchAnswer(this.rt.host.localThreads(request.search, request.archived, SEARCH_LIMIT + 1)) };
       else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
       else if (request.action === "read") {
@@ -672,6 +677,24 @@ export class CloudChildren {
       }
     } catch (error) { answer = { error: publicError(error) }; }
     if (await live()) await this.answerChild(client, parent, request.id, answer);
+  }
+
+  private requireActiveSender(threadId: string): void {
+    const sender = this.rt.host.db
+      .select({
+        archivedAt: threads.archivedAt,
+        deletedAt: threads.deletedAt,
+      })
+      .from(threads)
+      .where(eq(threads.id, threadId))
+      .get();
+    if (!sender || sender.archivedAt !== null || sender.deletedAt !== null) {
+      throw new ApiError(
+        409,
+        "thread_inactive",
+        "The sending thread is no longer active.",
+      );
+    }
   }
 
   /** Why `caller` may not reach `target` (or search) through this computer, or null (`accessRefusal`): the account's

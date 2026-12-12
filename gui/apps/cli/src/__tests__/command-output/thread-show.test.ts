@@ -91,6 +91,16 @@ describe("room-cli thread show command output", () => {
     expect(collectLogLines(vi.mocked(console.log))).toContain(`  Cloud: ${error}`);
   });
 
+  it("room-cli thread show keeps the saved-message count next to a restore notice (#4202)", async () => {
+    const thread = fixtures.makeThread({ id: "thread-cloud-3", projectId: "proj-1", providerId: "codex", status: "idle", executionTarget: "cloud" });
+    stubServerApi({ "v1.threads.:id.$get": vi.fn(async () => thread), "v1.threads.:id.timeline.$get": fixtures.makeEmptyTimelineGetMock() });
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ model: "m", reasoning: "low", waiting: "Restoring this thread's sandbox.", undelivered: 1 }), { headers: { "Content-Type": "application/json" } }));
+
+    await runCommand(["thread", "show", "thread-cloud-3", "--no-pr"], register);
+
+    expect(collectLogLines(vi.mocked(console.log))).toContain("  Cloud: Restoring this thread's sandbox. 1 message is saved and on the way to the agent; don't resend");
+  });
+
   it.each([{ error: null, reconnecting: false }, {}])("room-cli thread show --json adds no cloud key to a healthy Cloud thread (%j)", async (fields) => {
     const thread = fixtures.makeThread({ id: "thread-cloud-2", projectId: "proj-1", providerId: "codex", status: "idle", executionTarget: "cloud" });
     stubServerApi({ "v1.threads.:id.$get": vi.fn(async () => thread), "v1.threads.:id.timeline.$get": fixtures.makeEmptyTimelineGetMock() });

@@ -24,7 +24,7 @@ import { EMPTY_SYNC_LOGS, EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs,
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, focusThreads, pruneSeen } from "./src/pick.js";
 import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
-import { MAX_AUTO_SCAN_LESSONS, MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, parseScanProposal, recordUpskillMessages, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
+import { MAX_AUTO_SCAN_LESSONS, MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, ownCount, parseScanProposal, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
 import { createTokenUsageCache, directorTokenUsageSchema } from "./src/token-usage.js";
 import {
@@ -170,6 +170,8 @@ const stateSchema = z.object({
     digest: z.string().optional(),
     firstOpen: z.boolean().optional(),
     goal: z.number().int().positive().nullable().optional(),
+    /** The starter pack, when the card this scan proposes offers it. */
+    pack: z.array(scanItemSchema).max(STARTER_PACK.length).optional(),
   }).nullable().default(null),
   /** Tracks auto-compaction checks, in-flight compactions, and failures so compaction never loops or wedges. */
   compact: compactStateSchema.nullable().default(null),
@@ -242,7 +244,7 @@ export const directorRpc = defineRpcContract({
   resetChat: { input: z.null(), output: z.object({ threadId: z.string() }) },
   /** Save the user's kept learnings from an inline scan card. */
   saveScan: {
-    input: z.object({ id: z.string().min(1).max(32), keptIds: z.array(z.string().min(1).max(16)).min(1).max(MAX_SCAN_LESSONS) }),
+    input: z.object({ id: z.string().min(1).max(32), keptIds: z.array(z.string().min(1).max(16)).min(1).max(MAX_SCAN_LESSONS + STARTER_PACK.length) }),
     output: viewSchema,
   },
   /** Graduate out of dry-run mode early while keeping lessons and future corrections active. */
@@ -1775,6 +1777,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (after !== null && after.id === sent && after.executionTarget === "cloud") void pushToCloud({ markSpentTurn: true, state: { seen } });
     });
 
+  /** David's starter pack is offered in a card while the Director has learned nothing (docs/scopes/director-lessons-pack.md). */
+  const offersPack = (known: Learned | null) => known !== null && known.lessons.length === 0;
   /** Fast 1-turn scan of recent threads; must run inside `inTurn`. Returns null when fewer than 5 recent threads have the user's own messages. */
   async function startScan(firstOpen: boolean): Promise<{ threadId: string; scannedThreads: number } | null> {
     const live = await director();
@@ -1791,6 +1795,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       digest: digest.text,
       firstOpen,
       goal: known?.goal ?? null,
+      ...(offersPack(known) ? { pack: [...STARTER_PACK] } : {}),
     };
     await setState({ scanPending: pending });
     await pushToCloud({ state: { scanPending: pending } });
@@ -1810,6 +1815,18 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const known = await learned();
     if (known === null || known.reviewed !== 0 || known.lessons.length !== 0) return null;
     return (await startScan(true).catch(() => null))?.threadId ?? null;
+  }
+  /** Too few threads to scan: the first message still ends with a card, holding the starter pack alone. "" when the
+   *  pack is not on offer. Call inside `inTurn`. */
+  async function packCard(): Promise<string> {
+    if (!offersPack(await learned())) return "";
+    const id = `scan_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const record: ScanRecord = { id, at: Date.now(), scannedThreads: 0, items: [...STARTER_PACK], savedAt: null, keptIds: [], savedMeter: null };
+    await saveScans({ ...scans, [id]: record });
+    // The website saves a card it knows, and the user's other computers show it.
+    void pushToCloud({ state: { scans: { [id]: record } } });
+    track.event("scan", { step: "proposed", found: 0, pack: record.items.length });
+    return `\n\nEnd your reply with "You don't have enough threads for me to scan yet, so here are five lessons to start with." and then this line on its own line: ::director-scan{id="${id}"}`;
   }
   const scanNow = () =>
     inTurn(async () => {
@@ -1914,10 +1931,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const before = await learned();
       const finishSave = async (after: Learned) => {
         const graduated = await maybeAutoGraduate(before, after);
-        track.event("scan", { step: "saved", found: record.items.length, kept: chosen.length, meter: after.reviewed });
+        track.event("scan", { step: "saved", found: ownCount(record.items), kept: ownCount(chosen), pack: chosen.length - ownCount(chosen), meter: after.reviewed });
         // When the post-scan Autonomous modal will fire, record the reached milestone so declining doesn't immediately re-offer on the next turn.
         const reached =
-          !graduated && directorState(config, after) !== "autonomous" && qualifiesForPostScanAutonomous(chosen.length, record.items.length)
+          !graduated && directorState(config, after) !== "autonomous" && qualifiesForPostScanAutonomous(ownCount(chosen), ownCount(record.items))
             ? nextMilestone(after.reviewed, after.goal, state.offeredMilestones)
             : null;
         const offeredMilestones = reached !== null ? [...new Set([...state.offeredMilestones, reached])].sort((a, b) => a - b).slice(0, 10) : null;
@@ -1962,7 +1979,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const raw = flag(args, "items");
       if (!raw) throw new Error('Pass the proposed learnings as JSON: --items \'[{"scope":"general","lesson":"...","observation":"..."}]\'.');
       const projectNames = (await projects().catch(() => [])).map(({ name }) => name);
-      const items = parseScanProposal(raw, projectNames);
+      const items = [...parseScanProposal(raw, projectNames), ...(pending?.pack ?? [])];
       const id = `scan_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
       const record: ScanRecord = {
         id,
@@ -1974,7 +1991,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         savedMeter: null,
       };
       await saveScans({ ...scans, [id]: record });
-      track.event("scan", { step: "proposed", found: items.length });
+      track.event("scan", { step: "proposed", found: ownCount(items), pack: items.length - ownCount(items) });
       if (pending !== null) {
         await setState({ scanPending: null });
         void pushToCloud({ state: { scanPending: null } });
@@ -2033,7 +2050,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       // A first-time user gets the initial thread scan (or plain intro if they have <5 threads), unless the Director is busy.
       const intro = live === null || live.status === "idle" || live.status === "error" ? await welcomeText(live?.id ?? null) : null;
       if (intro === null) return { threadId: live?.id ?? (await say(INTRO)) };
-      const threadId = (await firstScan()) ?? (await say(intro + WELCOME_ONLY));
+      const threadId = (await firstScan()) ?? (await say(intro + (await packCard()) + WELCOME_ONLY));
       await markWelcomed(threadId);
       return { threadId };
     });
@@ -2422,7 +2439,7 @@ Settings:
         const known = await learned();
         if (asJson) return { exitCode: 0, stdout: `${JSON.stringify(known, null, 2)}\n` };
         if (known === null) return { exitCode: 0, stdout: config.learning ? "Sign in to Cloudroom to teach the Director.\n" : "Learning is off.\n" };
-        if (compact) return { exitCode: 0, stdout: `${formatCompactLessons(known.lessons)}\n` };
+        if (compact) return { exitCode: 0, stdout: `${formatCompactLessons(known.lessons, scans)}\n` };
         const lines = known.lessons.map((lesson) => `${lesson.id}  ${lesson.disabled ? "[off] " : ""}${lesson.scope}${lesson.target ? ` ${lesson.target}` : ""}  "${lesson.words}"`);
         return { exitCode: 0, stdout: `${formatLearnings(config, known)}\n${lines.join("\n") || "No lessons yet."}\n` };
       }

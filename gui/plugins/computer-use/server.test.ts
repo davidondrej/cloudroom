@@ -13,6 +13,7 @@ import { Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
 import { inspectBrowserControl } from "./browser-control.js";
+import { detectWindowsDefaultBrowser } from "./browser-control-windows.js";
 import {
   createHostEntry,
   driverEnv,
@@ -1719,6 +1720,38 @@ describe("browser control detection and setup", () => {
         probeCdpHttp: async () => false,
       });
       expect(windows.browserName).toBe(browserName);
+    }
+  });
+
+  it("Windows reads UserChoiceLatest only once HashVersion says Windows uses it (#4204)", async () => {
+    const values: Record<string, string> = {
+      "\\UserChoiceLatest\\ProgId": "MSEdgeHTM",
+      "\\UserChoice": "ChromeHTML",
+    };
+    const appDefaults = "\\S-1-5-21-1-2-3-1001\\AnyoneRead\\AppDefaults";
+    proc.execFile = async (file, args) => {
+      if (file.endsWith("whoami.exe"))
+        return { stdout: '"pc\\tester","S-1-5-21-1-2-3-1001"\r\n', stderr: "" };
+      const key = String(args[1]);
+      const hit = Object.keys(values).find((k) => key.endsWith(k));
+      if (!hit) throw new Error("ERROR: registry key or value not found");
+      return {
+        stdout: `\r\n${key}\r\n    ${args[3]}    REG_SZ    ${values[hit]}\r\n`,
+        stderr: "",
+      };
+    };
+    try {
+      // A leftover UserChoiceLatest loses to UserChoice; a migrated one (HashVersion 1) wins.
+      for (const [hashVersion, bundleId] of [
+        [undefined, "com.google.chrome"],
+        ["0x0", "com.google.chrome"],
+        ["0x1", "com.microsoft.edgemac"],
+      ]) {
+        if (hashVersion) values[appDefaults] = hashVersion;
+        expect((await detectWindowsDefaultBrowser())?.bundleId).toBe(bundleId);
+      }
+    } finally {
+      proc.execFile = null;
     }
   });
 

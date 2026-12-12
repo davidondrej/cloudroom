@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { getInstalledPlugin, type DbConnection } from "@cloudroom/db";
+import type { DownloadableLocalEngineId } from "@cloudroom/process-utils/local-models";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppSurface, RequestAppSurface } from "@cloudroom/config/app-surface";
 import type { ServerLogger } from "../../types.js";
@@ -177,6 +178,9 @@ export type TelemetryEvent =
         execution: TelemetryExecution; is_child_thread: boolean; provider: string; error_category: string; error_message: string | null; first_agent?: true;
         /** The provider's HTTP status and code, when it gave them. */
         http_status?: number; provider_code?: string;
+        /** Local Hermes failures, measured from the latest request. */
+        hermes_stage?: "before_accept" | "before_output" | "after_output";
+        ms?: number; attempt?: number; model?: string | null; local_engine?: DownloadableLocalEngineId | null;
         /** `person` (typed in the app), `script` (API or CLI), `agent`, or `system`; absent when the request didn't record it. */
         started_by?: string;
         /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, step, this computer's logins, and the default agent. */

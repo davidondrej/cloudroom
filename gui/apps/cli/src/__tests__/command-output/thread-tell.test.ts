@@ -104,7 +104,7 @@ describe("room-cli thread tell command output", () => {
     await runCommand(["thread", "tell", "thread-legacy", "hello"], register);
 
     expect(vi.mocked(console.log).mock.calls[0]?.[0]).toBe(
-      "Thread thread-legacy message sent; the agent has not confirmed it yet. If it fails, `room-cli thread show thread-legacy` shows status error and why.",
+      "Thread thread-legacy message sent; the agent has not confirmed it yet. Don't resend it: a sleeping sandbox can take a minute to wake. If it fails, `room-cli thread show thread-legacy` shows status error and why.",
     );
   });
 

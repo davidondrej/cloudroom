@@ -97,7 +97,10 @@ export async function acceptThreadSendRequest(
     return { ok: true, delivery: "sent" };
   }
 
-  await requireOfferedMessageModel(deps, args.thread, args.payload);
+  args = {
+    ...args,
+    payload: await requireOfferedMessageModel(deps, args.thread, args.payload),
+  };
   // The last attempt's request: a rolled-back one never reaches a turn.
   let requestId: string | undefined;
   const outcome = await attemptDispatch(deps, {

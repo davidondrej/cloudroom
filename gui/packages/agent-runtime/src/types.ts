@@ -261,6 +261,8 @@ export interface ReapIdleProviderSessionsArgs {
   idleForMs: number;
   nowMs: number;
   threadId?: string;
+  /** Archive's cleanup: free the session even while its background commands run, ending them (#4194). */
+  endBackgroundWork?: true;
   runThreadExclusive?: (
     threadId: string,
     work: () => Promise<ReapedIdleProviderSession | null>,
@@ -312,6 +314,8 @@ export interface ListModelsArgs {
   bridgeLaunch: AgentRuntimeBridgeLaunch;
   cwd?: string;
   restart?: boolean;
+  /** Skips the bridge's own cached list (#1236). */
+  fresh?: boolean;
 }
 
 interface ProviderMaintenanceArgs {
@@ -371,6 +375,12 @@ export interface AgentRuntime {
   ): Promise<ProviderInstallationRunResult>;
 
   listRunningProviders(): string[];
+
+  /** Sends a provider's newer skill catalog to its running bridges and to later ones (#4264). */
+  configureSkillRoots?(args: {
+    providerId: string;
+    roots: readonly AgentRuntimeSkillRoot[];
+  }): Promise<void>;
 
   getActiveTurnId(threadId: string): string | null;
 

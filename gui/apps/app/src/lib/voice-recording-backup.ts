@@ -4,8 +4,24 @@ const LEGACY_KEY = "pending";
 const META_SEQ = -1;
 const VOICE_RELOAD_GRACE_MS = 2_000;
 const activeIds = new Set<number>();
+const activeListeners = new Set<(active: boolean) => void>();
 let reloadBlockedUntil = 0;
 let dbPromise: Promise<IDBDatabase> | null = null;
+
+function notifyActiveChange(wasActive: boolean): void {
+  const isActive = activeIds.size > 0;
+  if (wasActive === isActive) return;
+  for (const listener of activeListeners) listener(isActive);
+}
+
+export function subscribeVoiceRecordingActive(
+  listener: (active: boolean) => void,
+): () => void {
+  activeListeners.add(listener);
+  return () => {
+    activeListeners.delete(listener);
+  };
+}
 
 export interface VoiceRecordingMeta {
   draftScope?: PromptDraftScope;
@@ -56,18 +72,24 @@ async function withStore<T>(
 const recordingRange = (id: number) => IDBKeyRange.bound([id, META_SEQ], [id, Infinity]);
 
 export function startVoiceRecording(): number {
+  const wasActive = activeIds.size > 0;
   const id = Date.now();
   activeIds.add(id);
+  notifyActiveChange(wasActive);
   return id;
 }
 
 export const markVoiceRecordingActive = (id: number) => {
+  const wasActive = activeIds.size > 0;
   activeIds.add(id);
+  notifyActiveChange(wasActive);
 };
 
 export const releaseVoiceRecording = (id: number) => {
+  const wasActive = activeIds.size > 0;
   if (activeIds.delete(id)) {
     reloadBlockedUntil = Date.now() + VOICE_RELOAD_GRACE_MS;
+    notifyActiveChange(wasActive);
   }
 };
 
@@ -175,12 +197,13 @@ export async function loadVoiceRecording(id: number): Promise<SavedVoiceRecordin
 }
 
 export function createRecordingFile(chunks: Blob[], mimeType: string): File {
-  const extension = mimeType.includes("ogg")
+  const baseType = mimeType.split(";", 1)[0]?.trim().toLowerCase() || "audio/webm";
+  const extension = baseType.includes("ogg")
     ? "ogg"
-    : mimeType.includes("mp4")
+    : baseType.includes("mp4")
       ? "mp4"
       : "webm";
-  return new File(chunks, `recording.${extension}`, { type: mimeType });
+  return new File(chunks, `recording.${extension}`, { type: baseType });
 }
 
 export function downloadVoiceRecording(file: File, recordingId?: number): void {

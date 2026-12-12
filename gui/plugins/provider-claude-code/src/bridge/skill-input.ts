@@ -28,6 +28,8 @@ type Root = {
   file?: boolean;
   name?: string;
   spare?: boolean;
+  /** In the bridge's newer catalog, not this session's own (#4264). */
+  newer?: boolean;
   /** How errors name the root. Failed-turn telemetry exports them, so never a path outside home. */
   label: string;
 };
@@ -56,7 +58,10 @@ async function projectRoots(cwd: string): Promise<Root[]> {
   }
 }
 
-async function skillRoots(options: SdkSessionOptions): Promise<Root[]> {
+async function skillRoots(
+  options: SdkSessionOptions,
+  newerPlugins: readonly string[],
+): Promise<Root[]> {
   const env = options.env ?? process.env;
   const home = env.HOME ?? homedir();
   const native = await resolveClaudeNativeRoots({
@@ -79,6 +84,12 @@ async function skillRoots(options: SdkSessionOptions): Promise<Root[]> {
   for (const plugin of options.plugins ?? []) {
     const path = join(plugin.path, "skills");
     roots.push({ path, prefix: "", label: homeLabel(path, home) });
+  }
+  const own = new Set((options.plugins ?? []).map((plugin) => plugin.path));
+  for (const plugin of newerPlugins) {
+    if (own.has(plugin)) continue;
+    const path = join(plugin, "skills");
+    roots.push({ path, prefix: "", newer: true, label: homeLabel(path, home) });
   }
   // The picker always lists ~/.claude/skills, even when CLAUDE_CONFIG_DIR (an account folder) lacks them.
   roots.push({
@@ -158,6 +169,7 @@ async function findSkill(
   checked: Set<string>,
 ) {
   const injected = new Map<string, string>();
+  const newer = new Map<string, string>();
   const native = new Map<string, string>();
   const spare = new Map<string, string>();
   for (const root of roots) {
@@ -170,15 +182,19 @@ async function findSkill(
     const file = root.file ? root.path : join(root.path, name, "SKILL.md");
     checked.add(root.label);
     try {
-      (root.origin === undefined ? injected : root.spare ? spare : native).set(
-        await realpath(file),
-        root.label,
-      );
+      (root.newer
+        ? newer
+        : root.origin === undefined
+          ? injected
+          : root.spare
+            ? spare
+            : native
+      ).set(await realpath(file), root.label);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  return { injected, native, spare };
+  return { injected, newer, native, spare };
 }
 
 async function loadSkill(
@@ -192,13 +208,26 @@ async function loadSkill(
   // name an origin with no copy here. Then load the copy this folder's menu lists: project first, then user.
   let found = await findSkill(skill, roots, checked);
   for (const origin of ["project", "user"] as const) {
-    if (found.injected.size || found.native.size || found.spare.size) break;
+    if (
+      found.injected.size ||
+      found.newer.size ||
+      found.native.size ||
+      found.spare.size
+    )
+      break;
     if (origin !== skill.origin)
       found = await findSkill({ ...skill, origin }, roots, checked);
   }
-  const { injected, native, spare } = found;
+  const { injected, newer, native, spare } = found;
   // The skill picker keeps Cloudroom's injected copy over a same-named native skill.
-  const candidates = injected.size ? injected : native.size ? native : spare;
+  // A skill added after the session started is only in the newer catalog.
+  const candidates = injected.size
+    ? injected
+    : newer.size
+      ? newer
+      : native.size
+        ? native
+        : spare;
   if (candidates.size !== 1)
     throw new Error(
       `Skill /${skill.name} (${skill.origin}) is ${candidates.size ? `ambiguous, in ${[...new Set(candidates.values())].join(", ")}` : `missing on this machine. Checked: ${[...checked].join(", ") || "no folders"}`}. Check its installation and select it again.`,
@@ -210,12 +239,14 @@ async function loadSkill(
     throw new Error(
       `Skill /${skill.name} is in ~/.claude/skills but not in this Claude account's skills folder ($CLAUDE_CONFIG_DIR/skills). Link the account's skills folder to ~/.claude/skills, or select the skill again.`,
     );
-  return { file, body, native: !injected.size };
+  return { file, body, native: candidates === native || candidates === spare };
 }
 
+/** `newerPlugins`: the bridge's latest skill wrappers, newer than a live session's own. */
 export async function expandClaudeSkillInput(
   input: readonly PromptInput[],
   options: SdkSessionOptions,
+  newerPlugins: readonly string[] = [],
 ): Promise<PromptInput[]> {
   const selected = input.flatMap((part) =>
     part.type === "text"
@@ -227,7 +258,7 @@ export async function expandClaudeSkillInput(
       : [],
   );
   if (selected.length === 0) return [...input];
-  const roots = await skillRoots(options);
+  const roots = await skillRoots(options, newerPlugins);
   const loaded = new Map<string, string>();
   const resolved = new Map<string, Awaited<ReturnType<typeof loadSkill>>>();
   // A leading skill with Claude Code settings goes to Claude Code as typed, so it runs with them.

@@ -1035,6 +1035,22 @@ function dropInteractionLifecycleEvents(entries: PostableEventBatchEntry[]): {
 }
 
 /**
+ * The runtime's "may be stalled" warnings (#977, #3202) are noise once the thread is archived: archive stops its turn,
+ * a parent never hears of an archived child, and a self-archived loop run got 17 of them while it stayed open (#4186).
+ */
+function isStallWarningOnArchivedThread(
+  db: AppDeps["db"],
+  { event, threadId }: HostDaemonEventEnvelope,
+): boolean {
+  return (
+    event.type === "system/error" &&
+    (event.code === "provider_turn_silent" ||
+      event.code === "provider_turn_start_timeout") &&
+    (getThread(db, threadId)?.archivedAt ?? null) !== null
+  );
+}
+
+/**
  * The bridge marks a message it may have lost at any stop of a turn. The mark
  * stands only for a Stop someone chose; an edit, move, or harness switch plans
  * the turn's messages itself. A turn stops once and the bridge sends all its
@@ -1121,7 +1137,8 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
       const entries = daemonEntries.filter(
         ({ envelope }) =>
           envelope.event.type !== "system/operation" &&
-          isWarningForChosenStop(deps.db, envelope),
+          isWarningForChosenStop(deps.db, envelope) &&
+          !isStallWarningOnArchivedThread(deps.db, envelope),
       );
       if (droppedLifecycleEvents.length > 0) {
         deps.logger.warn(

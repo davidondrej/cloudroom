@@ -12,10 +12,15 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   const allCommands = commands(rt.host.db, threadId);
   const prompts: Command[] = [];
   let transfer: Command | undefined;
-  let pendingDelivery = 0;
+  let pendingDelivery = 0, undelivered = 0;
+  // An idle thread's queue hides prompts still being sent, e.g. while a stopped thread's sandbox wakes (#4202).
+  const idle = !["active", "pending", "starting"].includes(rt.host.getThread(threadId)?.status ?? "");
   for (const item of allCommands) {
     if (item.state === "sending") pendingDelivery++;
-    if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) prompts.push(item);
+    if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) {
+      prompts.push(item);
+      if (idle && item.state === "sending") undelivered++;
+    }
     else if (transfer === undefined && item.command === "teleport") transfer = item;
   }
   const latestPrompt = prompts.at(-1);
@@ -51,5 +56,6 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
     fromCopy: rt.sandboxes.copyChoice(sandbox ?? ""),
     outOfMemory: Boolean(entry?.outOfMemory),
     pendingDelivery,
+    undelivered,
   };
 }

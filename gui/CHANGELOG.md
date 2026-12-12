@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 201
+
+Voice Recordings Survive Interruptions (2026-12-12)
+
+### Changes
+
+- You can retry interrupted voice recordings, and long clips get more time to transcribe.
+- Grant Mac access to a single Cloud loop thread from chat without changing future runs.
+- New skills work in running Local threads without a restart.
+- The sidebar uses curved branches to show which subagents belong to each thread.
+- Hebrew and Arabic messages now read from right to left.
+- Press ⌘E or Ctrl+E while renaming a thread to open the emoji picker without moving the cursor.
+- Pi queues messages during compaction and cancels them when you press Stop.
+- Security fixes.
+
 ## 200
 
 GPT 6.3 Astra in Cloudroom (2026-12-11)

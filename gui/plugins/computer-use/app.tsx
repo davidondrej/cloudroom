@@ -445,6 +445,7 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
               fontSize: 13,
               lineHeight: "20px",
               overflow: "hidden",
+              overflowWrap: "anywhere",
               display: "-webkit-box",
               WebkitBoxOrient: "vertical",
               WebkitLineClamp: 2,

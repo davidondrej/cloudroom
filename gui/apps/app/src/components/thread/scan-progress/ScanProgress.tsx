@@ -14,7 +14,8 @@ const COLLAPSE_SCROLL_PX = 140;
 
 const counts = z.array(z.number()).catch([]);
 const scanSchema = z.object({
-  stage: z.enum(["finding", "reading", "patterns"]).catch("finding"),
+  // "done": the scan posted its report, so later turns in its thread aren't the scan (#4220).
+  stage: z.enum(["finding", "reading", "patterns", "done"]).catch("finding"),
   chats: z.number().catch(0),
   days: counts,
   read: counts,
@@ -34,11 +35,13 @@ const STAGE_LABEL: Record<Scan["kind"], Record<Scan["stage"], string>> = {
     finding: "finding your chats",
     reading: "reading your chats",
     patterns: "finding patterns",
+    done: "done",
   },
   cyber: {
     finding: "checking your computer and repos",
     reading: "reviewing your repos",
     patterns: "writing your report",
+    done: "done",
   },
 };
 const WAITING_TEXT: Record<Scan["kind"], [string, string, string]> = {
@@ -159,7 +162,9 @@ function ScanProgressCard({
 }) {
   const { ref, collapse } = useScrollCollapse();
   const read = scan.read.reduce((sum, n) => sum + n, 0);
-  const finished = scan.stage === "patterns";
+  // A follow-up turn after the report keeps the card Done (#4220).
+  const running = busy && scan.stage !== "done";
+  const finished = scan.stage === "patterns" || scan.stage === "done";
   const cyber = scan.kind === "cyber";
   const stageLabel =
     cyber && !computerChecks && scan.stage === "finding"
@@ -169,10 +174,10 @@ function ScanProgressCard({
     cyber && !computerChecks
       ? CYBER_REPOS_ONLY_WAITING_TEXT
       : WAITING_TEXT[scan.kind];
-  const waiting = busy && scan.chats === 0 && scan.stage === "finding";
+  const waiting = running && scan.chats === 0 && scan.stage === "finding";
   const status = waiting
     ? ""
-    : busy
+    : running
       ? `${scan.readers ? Math.round((scan.readersDone / scan.readers) * 100) : 0}%`
       : finished
         ? "Done"
@@ -194,15 +199,15 @@ function ScanProgressCard({
           <span
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              busy || finished ? "bg-primary" : "bg-muted-foreground",
-              busy && "animate-pulse",
+              running || finished ? "bg-primary" : "bg-muted-foreground",
+              running && "animate-pulse",
             )}
           />
           <span className="font-semibold text-foreground">
             {cyber ? "Cyber scan" : "Workflow scan"}
           </span>
           <span className="truncate text-muted-foreground">
-            · {busy ? stageLabel : finished ? "done" : "stopped"}
+            · {running ? stageLabel : finished ? "done" : "stopped"}
           </span>
           <span className="ml-auto flex items-center gap-3">
             <span

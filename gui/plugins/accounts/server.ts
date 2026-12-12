@@ -49,6 +49,7 @@ import {
   AGY_TOKEN,
   AntigravityLogin,
   agyUsage,
+  assertAgyLoginSupported,
   isAgyCode,
   placeAgyLogin,
   readAgyLogin,
@@ -2107,6 +2108,8 @@ export default async function plugin(room: RoomPluginApi) {
         }
       },
       "antigravity.start": async (input) => {
+        // Before the local probe, so Approve for Cloud on Windows never asks for an `agy` sign-in it can't use (#3437).
+        assertAgyLoginSupported();
         if (input?.mac && input?.cloud) {
           await refreshAntigravityLocal(true);
           if (!antigravityLocal.connected || !antigravityLocal.email)

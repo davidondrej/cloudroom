@@ -7,9 +7,15 @@ import { join } from "node:path";
 import {
   CALLER_PROOF_STATUS_HEADER,
   CALLER_TOKEN_HEADER,
+  createServerProofFetch,
+  isServerProofValid,
+  newServerChallenge,
+  SERVER_CHALLENGE_HEADER,
+  SERVER_PROOF_HEADER,
 } from "@cloudroom/config/caller-proof";
 import { createNodeRoomSdk } from "@cloudroom/sdk/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import { upsertHost } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import { loopbackPeer } from "../../src/caller-access.js";
@@ -327,5 +333,69 @@ describe("local caller proof", () => {
         })
       ).status,
     ).toBe(200);
+  });
+});
+
+describe("server proof", () => {
+  it("signs every reply and WebSocket handshake for the desktop app", async () => {
+    server = await startTestServer();
+    const { baseUrl } = server;
+    const dataDir = server.config.dataDir;
+    const verified = createServerProofFetch(() => dataDir);
+
+    expect((await verified(`${baseUrl}/health`)).status).toBe(200);
+    // Errors too: a request without a caller token, a refused cross-site write.
+    expect((await verified(`${baseUrl}/api/v1/no-such-route`)).status).toBe(
+      401,
+    );
+    expect(
+      (
+        await verified(`${baseUrl}/api/v1/projects`, {
+          headers: { origin: "https://evil.example" },
+          method: "POST",
+        })
+      ).status,
+    ).toBe(403);
+
+    // ws writes the handshake itself: an accepted one and a refused one.
+    const handshake = (origin: string, token?: string) => {
+      const challenge = newServerChallenge();
+      const socket = new WebSocket(`${baseUrl.replace("http:", "ws:")}/ws`, {
+        headers: {
+          [SERVER_CHALLENGE_HEADER]: challenge,
+          ...(token === undefined ? {} : { [CALLER_TOKEN_HEADER]: token }),
+        },
+        origin,
+      });
+      return new Promise<{ proof: unknown; status: number | undefined }>(
+        (resolve) => {
+          const done = (response: http.IncomingMessage) => {
+            socket.terminate();
+            resolve({
+              proof: isServerProofValid({
+                challenge,
+                dataDir,
+                proof: response.headers[SERVER_PROOF_HEADER] as string,
+                serverUrl: baseUrl,
+              }),
+              status: response.statusCode,
+            });
+          };
+          socket.once("upgrade", done);
+          socket.once("unexpected-response", (_request, response) =>
+            done(response),
+          );
+          socket.once("error", () => {});
+        },
+      );
+    };
+    expect(await handshake(baseUrl, server.callerToken)).toEqual({
+      proof: true,
+      status: 101,
+    });
+    expect(await handshake("https://evil.example")).toEqual({
+      proof: true,
+      status: 403,
+    });
   });
 });

@@ -154,6 +154,8 @@ export interface AcpMaintenanceDialect {
   installer(installedExecutable: string | null): ProviderInstallationCommand;
   /** The newest released version, when the agent publishes one. */
   latestVersion?(): Promise<string | null>;
+  /** The lowest version that counts as having `latestVersion`; that version itself by default. */
+  updateTarget?(latestVersion: string): string;
   /** `command` is the agent's resolved executable, for agents asked through their own CLI. */
   readAccount(command: string): Promise<{ email: string | null } | null>;
   readUsage(command: string): Promise<ProviderUsageResult>;
@@ -171,6 +173,10 @@ const installerArgSchema = z
 /** The script's SHA-256: other bytes never run (#3823). */
 const installerSha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
 
+const npmPackageSchema = z
+  .string()
+  .regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u);
+
 const acpScriptInstallerSchema = z.object({
   scriptUrl: installerUrlSchema,
   scriptSha256: installerSha256Schema.optional(),
@@ -180,13 +186,11 @@ const acpScriptInstallerSchema = z.object({
   args: z.array(installerArgSchema).max(8).default([]),
   /** Script-level flags for the Windows PowerShell installer (#2715). */
   powershellArgs: z.array(installerArgSchema).max(8).optional(),
+  /** Windows installs this npm package instead when Git Bash has no unzip (#3441). */
+  windowsNpmPackage: npmPackageSchema.optional(),
 });
 
-const acpNpmInstallerSchema = z.object({
-  npmPackage: z
-    .string()
-    .regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u),
-});
+const acpNpmInstallerSchema = z.object({ npmPackage: npmPackageSchema });
 
 export const acpInstallerSchema = z.union([
   acpScriptInstallerSchema,
@@ -264,6 +268,16 @@ export function acpInstallerCommand(
         ]),
     ['bash "$tmp"', ...installer.args, "</dev/null"].join(" "),
   ].join(" && ");
+  if (platform === "win32" && installer.windowsNpmPackage !== undefined) {
+    // OpenCode's script needs unzip, which MinGit lacks (#3441). Git's sh runs
+    // in POSIX mode, where `command -v` skips npm.cmd, so cmd.exe finds and
+    // runs npm. MSYS2_ARG_CONV_EXCL keeps /d and /c from becoming paths.
+    // cmd.exe would look for bare names in its working directory (maybe a
+    // checkout) before PATH: the variable turns that off, and $HOME is safe.
+    const cmd = `cd "$HOME" && NoDefaultCurrentDirectoryInExePath=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c`;
+    const fallback = `if ! command -v unzip >/dev/null 2>&1 && (${cmd} where npm) >/dev/null 2>&1; then (${cmd} npm install -g ${installer.windowsNpmPackage}@latest </dev/null); else ${script}; fi`;
+    return { command: "sh", args: ["-c", fallback], displayCommand: fallback };
+  }
   return { command: "sh", args: ["-c", script], displayCommand: script };
 }
 
@@ -433,7 +447,10 @@ export async function getAcpProviderInstallationStatus(
   const needsUpdate =
     currentVersion !== null &&
     latestVersion !== null &&
-    compareVersions(latestVersion, currentVersion) > 0;
+    compareVersions(
+      args.maintenance?.updateTarget?.(latestVersion) ?? latestVersion,
+      currentVersion,
+    ) > 0;
   // A too-old or outdated CLI gets its installer again as an Update (#1156).
   const installAction =
     args.installer === undefined || (installed && !unsupported && !needsUpdate)
@@ -474,12 +491,10 @@ export async function getAcpProviderInstallationRun(
 
 function buildAcpProviderInstallationRun(
   status: ProviderInstallationStatus,
-  args: Pick<
-    AcpMaintenanceTarget,
-    "command" | "installer" | "minimumVersion"
-  > & {
-    action: "install" | "update";
-  },
+  args: Pick<AcpMaintenanceTarget, "command" | "installer" | "minimumVersion"> &
+    Partial<Pick<AcpMaintenanceTarget, "maintenance">> & {
+      action: "install" | "update";
+    },
 ): ProviderInstallationRunResult {
   if (
     status.installAction?.kind !== args.action ||
@@ -496,7 +511,12 @@ function buildAcpProviderInstallationRun(
     command: args.installer(status.executablePath),
     verification:
       args.action === "update" && status.needsUpdate && status.latestVersion
-        ? { kind: "version_at_least", version: status.latestVersion }
+        ? {
+            kind: "version_at_least",
+            version:
+              args.maintenance?.updateTarget?.(status.latestVersion) ??
+              status.latestVersion,
+          }
         : args.action === "update" && args.minimumVersion !== undefined
           ? { kind: "version_at_least", version: args.minimumVersion }
           : { kind: "installed" },
@@ -691,6 +711,14 @@ export const CURSOR_ACP_MAINTENANCE: AcpMaintenanceDialect = {
           powershellUrl: CURSOR_WINDOWS_INSTALL_SCRIPT_URL,
         }),
   latestVersion: readCursorLatestVersion,
+  // Cursor's Windows launcher runs the newest day's build whatever its commit,
+  // so there any build of that day is the update: YYYY.M.D-0 sorts below them (#4235).
+  updateTarget: (latestVersion) => {
+    const day = /^(\d+\.\d+\.\d+)-/u.exec(latestVersion)?.[1];
+    return process.platform === "win32" && day !== undefined
+      ? `${day}-0`
+      : latestVersion;
+  },
   readAccount: async () => {
     const accessToken = await readAccessToken();
     return accessToken === null ? null : { email: readAccountEmail() };
@@ -952,9 +980,13 @@ async function probeAntigravityTier(
             newline = buffer.indexOf("\n");
             if (!line) continue;
             try {
-              const parsed = antigravityAcpTierSchema.safeParse(JSON.parse(line));
+              const parsed = antigravityAcpTierSchema.safeParse(
+                JSON.parse(line),
+              );
               if (parsed.success && parsed.data.id === 2) {
-                finish(parsed.data.result?._meta?.antigravity?.tier?.name ?? null);
+                finish(
+                  parsed.data.result?._meta?.antigravity?.tier?.name ?? null,
+                );
                 return;
               }
             } catch {}
@@ -1055,7 +1087,9 @@ async function readAntigravityAccount(
     const signedIn = await runAgyModels(command).then(
       () => true,
       (error: { stdout?: string; stderr?: string }) => {
-        if (/please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`))
+        if (
+          /please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`)
+        )
           return false;
         throw error;
       },
@@ -1083,20 +1117,12 @@ async function readAntigravityAccount(
 async function collectAntigravityUsage(
   command: string,
 ): Promise<ProviderUsageResult> {
-  let account: { email: string | null } | null;
-  try {
-    account = await readAntigravityAccount(command);
-  } catch (error) {
-    return {
-      supported: true,
-      usage: {
-        status: "error",
-        message: error instanceof Error ? error.message : String(error),
-        planLabel: null,
-        accountEmail: null,
-      },
-    };
-  }
+  // Any failure other than "Please sign in" (such as agy's location check) still lets the status line answer (#4188),
+  // but only with usable quota: an email alone (offline, or before the quota arrives) would replace good saved bars.
+  const account = await readAntigravityAccount(command).catch(
+    (error: unknown) =>
+      error instanceof Error ? error : new Error(String(error)),
+  );
   if (account === null) {
     antigravityTierCache = null;
     return { supported: true, usage: { status: "unauthenticated" } };
@@ -1104,7 +1130,17 @@ async function collectAntigravityUsage(
   const raw = await probeAntigravityStatusLine(command).catch(() => null);
   const parsed =
     raw === null ? null : antigravityStatusLineSchema.safeParse(raw);
+  const accountError = (error: Error): ProviderUsageResult => ({
+    supported: true,
+    usage: {
+      status: "error",
+      message: error.message,
+      planLabel: null,
+      accountEmail: null,
+    },
+  });
   if (!parsed?.success) {
+    if (account instanceof Error) return accountError(account);
     const tier = await probeAntigravityTier(command, account.email);
     return {
       supported: true,
@@ -1118,14 +1154,17 @@ async function collectAntigravityUsage(
   }
   const email = parsed.data.email?.trim() || null;
   const planTier = parsed.data.plan_tier?.trim() || null;
+  if (account instanceof Error) {
+    const usage = normalizeAntigravityUsage(raw);
+    if (usage.status !== "ok" || usage.windows.length === 0)
+      return accountError(account);
+  }
   const tier = planTier ?? (await probeAntigravityTier(command, email));
+  const usage = normalizeAntigravityUsage(raw, tier);
   if (email && antigravityAccount?.command === command) {
     antigravityAccount = { ...antigravityAccount, email };
   }
-  return {
-    supported: true,
-    usage: normalizeAntigravityUsage(raw, tier),
-  };
+  return { supported: true, usage };
 }
 
 async function readAntigravityUsage(

@@ -54,7 +54,8 @@ export function gitSafetyArgs(hooks = false): string[] {
       ? []
       : [
           "-c",
-          "core.hooksPath=/dev/null",
+          // Git LFS on Windows reads `/dev/null` as a folder in the checkout and writes its hooks there (#4283).
+          `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
           ...[
             "post-checkout",
             "post-commit",

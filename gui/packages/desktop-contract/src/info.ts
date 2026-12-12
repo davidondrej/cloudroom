@@ -57,7 +57,7 @@ export const roomDesktopInfoSchema = z.object({
   autoUpdateEnabled: z.boolean().optional(),
   computers: roomDesktopComputersSchema.optional(),
   downloadState: roomDesktopDownloadStateSchema.optional(),
-  /** The last Restart to update left this version installed. */
+  /** The last install (Restart to update, or ShipIt after a quit) left this version installed. */
   installFailed: z.boolean().optional(),
   /** Mac: opened from the disk image or Downloads, so it can't update itself until it's moved to Applications. */
   installNeedsMove: z.boolean().optional(),
@@ -128,7 +128,9 @@ export interface RoomDesktopApi extends RoomDesktopInfo {
   ): RoomDesktopInfoUnsubscribe;
   onAutoReloadCheck?(listener: () => boolean): RoomDesktopInfoUnsubscribe;
   reportRendererFreezes?(freezeCount: number): void;
-  openExternalUrl(url: string): void;
+  setVoiceActive?(active: boolean): void;
+  /** Resolves false when the system browser didn't open, such as a removed default browser (#4251). Older desktop apps return nothing. */
+  openExternalUrl(url: string): Promise<boolean> | void;
   /** Opens one of your Macs in this window; null means this Mac. */
   openComputer?(handle: string | null): Promise<void>;
   /** "Use this Mac" while the Mac on screen can't be reached: shows this Mac, and the other Mac stays your pick. */

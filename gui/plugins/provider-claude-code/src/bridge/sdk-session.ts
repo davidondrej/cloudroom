@@ -10,6 +10,7 @@ import {
   type OnElicitation,
   type Options,
   type Query,
+  type SdkPluginConfig,
   type SDKMessage,
   type SDKUserMessage,
   type SpawnedProcess,
@@ -56,7 +57,8 @@ export interface SdkSessionOptions {
   onElicitation?: OnElicitation;
   env?: NodeJS.ProcessEnv;
   pathToClaudeCodeExecutable?: Options["pathToClaudeCodeExecutable"];
-  plugins?: Options["plugins"];
+  /** `project`: the repo's own skills, loaded only with `projectSettings` (#4258). */
+  plugins?: (SdkPluginConfig & { project?: true })[];
   thinking?: Options["thinking"];
   settings?: Options["settings"];
   extraArgs?: Options["extraArgs"];
@@ -627,10 +629,15 @@ export class SdkSession {
         ]
           .filter(Boolean)
           .join("\n\n");
+    // A repo's own skills can run `!` shell commands as the user, before any
+    // approval, so like its settings they load only in Full access (#4258).
+    const plugins = this.options.plugins?.flatMap(({ project, ...plugin }) =>
+      project && !projectSettings ? [] : [plugin],
+    );
     const sdkOptions: Options = {
       abortController: this.abortController,
       cwd: this.options.cwd,
-      // Without the folder's settings Claude skips its CLAUDE.md and .claude/skills/ too,
+      // Without the folder's settings Claude skips its CLAUDE.md and skills too,
       // so it gets them as plain text (without hooks, helper commands, or MCP servers).
       systemPrompt: projectSettings
         ? this.options.systemPrompt
@@ -693,7 +700,7 @@ export class SdkSession {
             pathToClaudeCodeExecutable: this.options.pathToClaudeCodeExecutable,
           }
         : {}),
-      ...(this.options.plugins ? { plugins: this.options.plugins } : {}),
+      ...(plugins ? { plugins } : {}),
       ...(this.options.thinking ? { thinking: this.options.thinking } : {}),
       ...(this.options.settings ? { settings: this.options.settings } : {}),
       ...(this.options.extraArgs ? { extraArgs: this.options.extraArgs } : {}),

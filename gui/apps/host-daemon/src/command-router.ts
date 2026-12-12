@@ -216,12 +216,22 @@ export class CommandRouter {
       this.threadEnds.set(ends, (this.threadEnds.get(ends) ?? 0) + 1);
     }
     const endsAtReceipt = this.threadEnds.get(ends) ?? 0;
-    if (command.type === "thread.archive" || interruptingStop) {
+    if (
+      command.type === "thread.archive" ||
+      command.type === "thread.storage.delete" ||
+      interruptingStop
+    ) {
       // Stop and Archive queue behind the thread's running command. Tell its
       // bridge now, so a resume still retrying gives up instead (#104).
       for (const entry of this.options.runtimeManager.listThreadOwnerEntries(
         command.threadId,
       )) {
+        if (
+          command.type === "thread.storage.delete" &&
+          entry.runtime.getProviderSession(command.threadId)?.providerId !==
+            "pi"
+        )
+          continue;
         entry.runtime.notifyThreadStopRequested?.(
           command.threadId,
           interruptingStop,

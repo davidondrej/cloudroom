@@ -15,6 +15,7 @@ import {
 } from "../../src/services/system/execution-options.js";
 import { resolveBridgeLaunchForProviderId } from "../../src/services/system/provider-bridge-launch.js";
 import { applyThreadExecutionOverride } from "../../src/services/threads/thread-execution-override.js";
+import { availableModelFixture } from "../helpers/available-models.js";
 import {
   registerHostRpcResponder,
   type HostRpcHandlerResult,
@@ -33,6 +34,7 @@ import {
 import {
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedSession,
   seedThread,
@@ -286,6 +288,74 @@ describe("provider model catalog store", () => {
         modelCount: 1,
         durationMs: expect.any(Number),
       });
+    });
+  });
+
+  it("lists Pi on this computer again after 5 s, so a local server's model switch shows on the next read (#3978)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-local-pi" });
+      let answer = () => catalogAnswer(modelList("qwen-a"));
+      host.setAnswer(() => answer());
+      expect(modelIds(await host.read("pi"))).toEqual(["qwen-a"]);
+
+      answer = () => catalogAnswer(modelList("gemma-b"));
+      host.clock.now += 5 * SECOND;
+      // Another machine's Pi, and a thread start here, keep the cached list.
+      expect(modelIds(await host.read("pi"))).toEqual(["qwen-a"]);
+      seedPrimaryHost(harness.deps, host.hostId);
+      expect(
+        modelIds(
+          await resolveSystemProviderModels(harness.deps, {
+            hostId: host.hostId,
+            providerId: "pi",
+          }),
+        ),
+      ).toEqual(["qwen-a"]);
+      expect(host.listRequests("pi")).toHaveLength(1);
+
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(host.listRequests("pi")).toHaveLength(2);
+
+      // A failed listing keeps the last list and its 30 s backoff.
+      answer = () => errorAnswer("command_failed");
+      host.clock.now += 5 * SECOND;
+      const failed = await host.read("pi");
+      expect(modelIds(failed)).toEqual(["gemma-b"]);
+      expect(failed.modelLoadError).toBeNull();
+      host.clock.now += 5 * SECOND;
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(host.listRequests("pi")).toHaveLength(3);
+    });
+  });
+
+  it("keeps Pi's models when a 5 s relisting finds none, until the usual 10 minute refresh (#3978)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-local-pi-empty",
+      });
+      const rowKey = { hostId: host.hostId, providerId: "pi", scopeKey: "" };
+      seedPrimaryHost(harness.deps, host.hostId);
+      host.setAnswer(() => catalogAnswer(modelList("gemma-b")));
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      const row = getStoredProviderModelCatalog(harness.db, rowKey);
+
+      // A busy llama.cpp answers its probe too late, so Pi lists nothing.
+      host.setAnswer(() => catalogAnswer([]));
+      host.clock.now += 5 * SECOND;
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      const threadStart = await resolveSystemProviderModels(harness.deps, {
+        hostId: host.hostId,
+        providerId: "pi",
+      });
+      expect(modelIds(threadStart)).toEqual(["gemma-b"]);
+      expect(threadStart.modelLoadError).toBeNull();
+      expect(getStoredProviderModelCatalog(harness.db, rowKey)).toEqual(row);
+      expect(host.listRequests("pi")).toHaveLength(2);
+
+      // Servers that are really gone show by the usual refresh, as on main.
+      host.clock.now += 10 * MINUTE;
+      expect(modelIds(await host.read("pi"))).toEqual([]);
     });
   });
 
@@ -556,6 +626,118 @@ describe("provider model catalog store", () => {
         "/tmp/catalog-pi-b",
         undefined,
       ]);
+    });
+  });
+
+  it("lists a refusing agent's folder at once past its cache, in one probe, and relists its other folders (#1236)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-rejected" });
+      const [worktree, checkout] = ["/tmp/rejected-a", "/tmp/rejected-b"].map(
+        (path) => seedEnvironmentPath(harness, host.hostId, path),
+      );
+      host.setAnswer(() => catalogAnswer(modelList("opencode/x")));
+      await host.read("pi", worktree);
+      await host.read("pi", checkout);
+      host.setAnswer(() => catalogAnswer(modelList("opencode-go/x")));
+      const refusal = {
+        hostId: host.hostId,
+        provider: requireRegistration(harness, "pi").info,
+        model: "opencode/x",
+        cwd: "/tmp/rejected-a",
+        fresh: true,
+      };
+
+      // The listing is seconds old, so a plain refresh would wait a minute.
+      await Promise.all([
+        host.store.refreshRefusedModel(harness.deps, refusal),
+        host.store.refreshRefusedModel(harness.deps, refusal),
+      ]);
+      expect(host.listRequests().slice(2)).toEqual([
+        expect.objectContaining({ cwd: "/tmp/rejected-a", fresh: true }),
+      ]);
+      expect(modelIds(await host.read("pi", worktree))).toEqual([
+        "opencode-go/x",
+      ]);
+      await vi.waitFor(async () => {
+        expect(modelIds(await host.read("pi", checkout))).toEqual([
+          "opencode-go/x",
+        ]);
+      });
+
+      // A plain listing already running may be the bridge's cached list, so a refusal doesn't join it.
+      const plain = createDeferredPromise<HostRpcHandlerResult>();
+      host.setAnswer(() => plain.promise);
+      host.store.markProviderStale(host.hostId, "pi");
+      await host.read("pi", worktree);
+      host.setAnswer(() => catalogAnswer(modelList("opencode-zen/x")));
+      const refused = host.store.refreshRefusedModel(harness.deps, {
+        ...refusal,
+        model: "opencode-go/x",
+      });
+      plain.resolve(catalogAnswer(modelList("opencode-go/x")));
+      await refused;
+      expect(modelIds(await host.read("pi", worktree))).toEqual([
+        "opencode-zen/x",
+      ]);
+    });
+  });
+
+  it("keeps offering a model the account refused, but not as the default, until a login or a listing without it (#4366)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-refused" });
+      const pushes = capturePushes(harness);
+      const listing = (...ids: string[]) =>
+        catalogAnswer(
+          ids.map((model, index) =>
+            availableModelFixture({ model, isDefault: index === 0 }),
+          ),
+        );
+      host.setAnswer(() => listing("gpt-sol", "gpt-luna"));
+      const defaults = async () =>
+        (await host.read("codex")).models.flatMap((model) =>
+          model.isDefault ? [model.model] : [],
+        );
+      const refuse = () =>
+        host.store.refreshRefusedModel(harness.deps, {
+          hostId: host.hostId,
+          provider: requireRegistration(harness, "codex").info,
+          model: "gpt-sol",
+        });
+      expect(await defaults()).toEqual(["gpt-sol"]);
+
+      // Refused seconds after the listing: no new listing, but the next model is the default and the picker hears.
+      await refuse();
+      await refuse();
+      expect(host.listRequests()).toHaveLength(1);
+      expect(modelIds(await host.read("codex"))).toEqual([
+        "gpt-sol",
+        "gpt-luna",
+      ]);
+      expect(await defaults()).toEqual(["gpt-luna"]);
+      await vi.waitFor(() => expect(pushes).toEqual([host.hostId]));
+
+      // The 10-minute relisting keeps it off the default; a Codex login forgets the refusal.
+      host.clock.now += 11 * MINUTE;
+      await host.read("codex");
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(2));
+      expect(await defaults()).toEqual(["gpt-luna"]);
+      host.store.markProviderStale(host.hostId, "codex");
+      expect(await defaults()).toEqual(["gpt-sol"]);
+
+      // A listing that drops the model forgets it too, so it's the default again when it comes back.
+      await refuse();
+      host.setAnswer(() => listing("gpt-luna"));
+      host.clock.now += 11 * MINUTE;
+      await host.read("codex");
+      await vi.waitFor(async () =>
+        expect(await defaults()).toEqual(["gpt-luna"]),
+      );
+      host.setAnswer(() => listing("gpt-sol", "gpt-luna"));
+      host.clock.now += 11 * MINUTE;
+      await host.read("codex");
+      await vi.waitFor(async () =>
+        expect(await defaults()).toEqual(["gpt-sol"]),
+      );
     });
   });
 

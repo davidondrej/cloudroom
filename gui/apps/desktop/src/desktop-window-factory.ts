@@ -233,7 +233,8 @@ async function loadUrlIntoWindow(args: LoadUrlIntoWindowArgs): Promise<void> {
     await args.browserWindow.loadURL(args.url);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (message.includes("ERR_ABORTED")) {
+    // ERR_BLOCKED_BY_CLIENT: the app's server proof check refused the page and shows its own error (main.ts).
+    if (message.includes("ERR_ABORTED") || message.includes("ERR_BLOCKED_BY_CLIENT")) {
       return;
     }
     throw error;

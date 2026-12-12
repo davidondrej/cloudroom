@@ -978,6 +978,133 @@ async fn attach(
         }
     }
 }
+fn is_loop_no_mac(result: &Value) -> bool {
+    result["state"] == "done"
+        && result["code"] == 126
+        && result["stdout"].as_str().is_some_and(str::is_empty)
+        && result["stderr"]
+            .as_str()
+            .and_then(unhex)
+            .is_some_and(|bytes| {
+                let text = String::from_utf8_lossy(&bytes);
+                text.starts_with("Mac access is turned off for this Cloud loop.")
+                    || text.starts_with(
+                        "This sandbox has only the API keys picked for its Cloud loop,",
+                    )
+            })
+}
+
+async fn dispatch_job(
+    m: &Arc<Manager>,
+    run: &Run,
+    stdin: &[u8],
+    started: Instant,
+    picked: Duration,
+) -> Result<Value> {
+    let mac = &m.mac;
+    let mut changed = mac.changed.subscribe();
+    let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
+        return Err(refused(m, started));
+    };
+    let id = mac.job_id();
+    {
+        let mut jobs = mac.jobs.lock().unwrap();
+        jobs.retain(|_, j| j.at.elapsed() < if j.result.is_some() { KEEP } else { 24 * KEEP });
+        jobs.insert(
+            id.clone(),
+            Job {
+                device,
+                boot,
+                acked: false,
+                result: None,
+                at: Instant::now(),
+                parts: Default::default(),
+                stdin: if fetch {
+                    Bytes::copy_from_slice(stdin)
+                } else {
+                    Bytes::new()
+                },
+            },
+        );
+    }
+    let mut data = json!({"id":id,"command":run.command,"cwd":run.cwd,"write":run.write});
+    if let Some(copy) = &run.copy {
+        data["copy"] = json!(copy);
+    }
+    if fetch {
+        data["stdin_bytes"] = json!(run.stdin.len() / 2);
+    } else {
+        data["stdin"] = json!(run.stdin);
+    }
+    let data = data.to_string();
+    if events
+        .send(Ok(Event::default().event("job").data(data)))
+        .await
+        .is_err()
+    {
+        mac.jobs.lock().unwrap().remove(&id);
+        return Err(refused(m, started));
+    }
+    let mut cancel = Cancel {
+        id: id.clone(),
+        events,
+        armed: true,
+    };
+    let slow = if fetch {
+        0
+    } else {
+        run.stdin.len() / SLOW_LINK
+    };
+    let deadline = Instant::now() + ACK + Duration::from_secs(slow as u64);
+    loop {
+        let connected = mac.connected(generation);
+        {
+            let mut jobs = mac.jobs.lock().unwrap();
+            let job = jobs.get(&id).ok_or_else(|| refused(m, started))?;
+            if let Some(result) = &job.result {
+                cancel.armed = false;
+                let mut result = result.clone();
+                result["job"] = json!(id);
+                // Named only on the first command after the Mac changed; `mac status` and errors always name it.
+                if let Some(name) = mac.moved_to(&job.device) {
+                    result["mac"] = json!(name);
+                }
+                return Ok(result);
+            }
+            if !job.acked && (!connected || Instant::now() >= deadline) {
+                let device = job.device.clone();
+                jobs.remove(&id);
+                if let Some(s) = (mac.devices.lock().unwrap())
+                    .get_mut(&device)
+                    .and_then(|d| d.stream.as_mut())
+                    .filter(|s| s.paired && s.generation == generation)
+                {
+                    s.stale = true;
+                }
+                return Err(if connected {
+                    mac.check.store(true, Ordering::Relaxed);
+                    record_refusal(m, "not_responding", started);
+                    Failure(StatusCode::CONFLICT, naming(m, NOT_RESPONDING.into()))
+                } else {
+                    refused(m, started)
+                });
+            }
+            // In-flight work keeps running on the Mac; its helper reports the result after reconnecting.
+            if !connected {
+                cancel.armed = false;
+                return Ok(
+                    json!({"job":id,"state":"unknown","mac":mac.name_of(&job.device),
+                    "message":format!("The Mac disconnected while this command was running. It may still finish; check later with: room-cli mac result {id}")}),
+                );
+            }
+        }
+        tokio::select! {
+            _ = changed.changed() => {},
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+}
+
 async fn local_run(
     State(m): State<Arc<Manager>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -996,103 +1123,26 @@ async fn local_run(
     };
     // Two or more computers could run it: the user picks one in the chat (#232).
     let picked = pick::choose(&m, peer, &run).await?.unwrap_or_default();
-    let mut changed = mac.changed.subscribe();
-    let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
-        return Err(refused(&m, started));
+    let result = dispatch_job(&m, &run, &stdin, started, picked).await?;
+    if !is_loop_no_mac(&result) {
+        return Ok(Json(result));
+    }
+    let denied_at = Instant::now();
+    let Some(asked) = pick::ask_mac_access(&m, peer, &run).await else {
+        return Ok(Json(result));
     };
-    let id = mac.job_id();
+    asked?;
+    let retry = dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?;
+    // If approved from another Mac or phone within the paired helper's 2 s NO_MAC cooldown, wait it out once.
+    if is_loop_no_mac(&retry)
+        && let Some(wait) = Duration::from_millis(2200).checked_sub(denied_at.elapsed())
     {
-        let mut jobs = mac.jobs.lock().unwrap();
-        jobs.retain(|_, j| j.at.elapsed() < if j.result.is_some() { KEEP } else { 24 * KEEP });
-        jobs.insert(
-            id.clone(),
-            Job {
-                device,
-                boot,
-                acked: false,
-                result: None,
-                at: Instant::now(),
-                parts: Default::default(),
-                stdin: if fetch { stdin.into() } else { Bytes::new() },
-            },
-        );
+        tokio::time::sleep(wait).await;
+        return Ok(Json(
+            dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?,
+        ));
     }
-    let mut data = json!({"id":id,"command":run.command,"cwd":run.cwd,"write":run.write});
-    if let Some(copy) = run.copy {
-        data["copy"] = json!(copy);
-    }
-    if fetch {
-        data["stdin_bytes"] = json!(run.stdin.len() / 2);
-    } else {
-        data["stdin"] = json!(run.stdin);
-    }
-    let data = data.to_string();
-    if events
-        .send(Ok(Event::default().event("job").data(data)))
-        .await
-        .is_err()
-    {
-        mac.jobs.lock().unwrap().remove(&id);
-        return Err(refused(&m, started));
-    }
-    let mut cancel = Cancel {
-        id: id.clone(),
-        events,
-        armed: true,
-    };
-    let slow = if fetch {
-        0
-    } else {
-        run.stdin.len() / SLOW_LINK
-    };
-    let deadline = Instant::now() + ACK + Duration::from_secs(slow as u64);
-    loop {
-        let connected = mac.connected(generation);
-        {
-            let mut jobs = mac.jobs.lock().unwrap();
-            let job = jobs.get(&id).ok_or_else(|| refused(&m, started))?;
-            if let Some(result) = &job.result {
-                cancel.armed = false;
-                let mut result = result.clone();
-                result["job"] = json!(id);
-                // Named only on the first command after the Mac changed; `mac status` and errors always name it.
-                if let Some(name) = mac.moved_to(&job.device) {
-                    result["mac"] = json!(name);
-                }
-                return Ok(Json(result));
-            }
-            if !job.acked && (!connected || Instant::now() >= deadline) {
-                let device = job.device.clone();
-                jobs.remove(&id);
-                if let Some(s) = (mac.devices.lock().unwrap())
-                    .get_mut(&device)
-                    .and_then(|d| d.stream.as_mut())
-                    .filter(|s| s.paired && s.generation == generation)
-                {
-                    s.stale = true;
-                }
-                return Err(if connected {
-                    mac.check.store(true, Ordering::Relaxed);
-                    record_refusal(&m, "not_responding", started);
-                    Failure(StatusCode::CONFLICT, naming(&m, NOT_RESPONDING.into()))
-                } else {
-                    refused(&m, started)
-                });
-            }
-            // In-flight work keeps running on the Mac; its helper reports the result after reconnecting.
-            if !connected {
-                cancel.armed = false;
-                return Ok(Json(
-                    json!({"job":id,"state":"unknown","mac":mac.name_of(&job.device),
-                    "message":format!("The Mac disconnected while this command was running. It may still finish; check later with: room-cli mac result {id}")}),
-                ));
-            }
-        }
-        tokio::select! {
-            _ = changed.changed() => {},
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-        }
-    }
+    Ok(Json(retry))
 }
 
 async fn local_result(
@@ -1389,11 +1439,47 @@ pub(crate) async fn request_within(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| io::Error::other("invalid Mac access response"))?;
-    let value: Value = serde_json::from_slice(&response[split + 4..])?;
+    let body = &response[split + 4..];
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| unreadable(&response[..split], body))?;
     if let Some(message) = value.get("error").and_then(Value::as_str) {
         return Err(io::Error::other(message.to_owned()));
     }
     Ok(value)
+}
+
+/// #4089: names Core's status for a reply that isn't JSON. Only a complete 4xx/5xx `text/plain`
+/// reply (an Axum rejection) shows its text, so a cut-off success reply never prints secrets.
+fn unreadable(head: &[u8], body: &[u8]) -> io::Error {
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_once(' '))
+        .map_or("", |(_, s)| s.trim());
+    let header = |name: &str| {
+        lines.clone().find_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    let failed = matches!(status.as_bytes().first(), Some(b'4' | b'5'));
+    let plain =
+        header("content-type").is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain"));
+    let complete = header("content-length").is_none_or(|n| n.parse() == Ok(body.len()));
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim();
+    let detail = if text.is_empty() {
+        " with no message".to_owned()
+    } else if failed && plain && complete {
+        format!(": {}", text.chars().take(500).collect::<String>())
+    } else {
+        " with a reply room-cli couldn't read".to_owned()
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Cloudroom Core answered {status}{detail}"),
+    )
 }
 
 /// Returns the finished command's stdout, or an error with its output.
@@ -1940,5 +2026,45 @@ mod tests {
         let error = answer.await.unwrap_err();
         let _ = std::fs::remove_file(&socket);
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    }
+
+    /// #4089: a plain-text or empty error from Core shows its status and text, not a JSON parse error.
+    #[tokio::test]
+    async fn non_json_error_shows_status_and_text() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket =
+            std::env::temp_dir().join(format!("cloudroom-text-{}.sock", std::process::id()));
+        for (response, want) in [
+            (
+                "HTTP/1.1 422 Unprocessable Entity\r\ncontent-type: text/plain\r\n\r\nunknown field `x`",
+                "422 Unprocessable Entity: unknown field `x`",
+            ),
+            (
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n",
+                "502 Bad Gateway with no message",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"FAKE_KEY\":\"fake-secret-value",
+                "200 OK with a reply room-cli couldn't read",
+            ),
+        ] {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let error = super::request(socket.to_str().unwrap(), "POST", "/automation", None)
+                .await
+                .unwrap_err()
+                .to_string();
+            server.await.unwrap();
+            assert!(
+                error.contains(want) && !error.contains("fake-secret"),
+                "{error}"
+            );
+        }
+        let _ = std::fs::remove_file(&socket);
     }
 }

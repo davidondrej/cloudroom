@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveUserSkillsRootPath } from "@cloudroom/config/skill-storage-paths";
@@ -32,6 +33,11 @@ const RECENT_CHANGE_WINDOW_MS = 2_000;
 const PUBLISH_RENAME_ATTEMPTS = 5;
 const PUBLISH_RENAME_RETRY_DELAY_MS = 50;
 const STALE_TEMP_STAGING_DIR_AGE_MS = 60 * 60 * 1000;
+// A chat keeps the skill paths of the catalog it ran with, and a later turn may
+// still run a script there after the catalog changed (#4187): a stage no
+// runtime uses is kept for a week after its last use, the newest 16 at most.
+const RETIRED_STAGE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_RETIRED_STAGES = 16;
 const SKILL_NAME_PATTERN = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
 export const EMPTY_SKILL_CATALOG_HASH = createHash("sha256")
   .update("room-global-skills-v1-empty")
@@ -214,6 +220,21 @@ function createNoopLogger(): InjectedSkillsLogger {
     debug: () => undefined,
     warn: () => undefined,
   };
+}
+
+// A repo's own skills (its .cloudroom/skills and .bb/skills, and shared
+// project roots) get a root of their own: Claude loads them only with the
+// folder's own settings, in Full access (#4258). The user's ~/.cloudroom/skills
+// stays theirs when the workspace is their home folder.
+function stagedSkillsDirName(source: HostDaemonInjectedSkillSource): string {
+  return (source.sourceType === "project" ||
+    source.sourceType === "shared-project") &&
+    !isPathWithinDirectory(
+      resolveUserSkillsRootPath(homedir()),
+      path.resolve(source.sourceRootPath),
+    )
+    ? "project-skills"
+    : "skills";
 }
 
 function resolveStagingRootPath(dataDir: string): string {
@@ -524,6 +545,9 @@ function hashCollectedTrees(trees: readonly CollectedSkillTree[]): string {
     hash.update("\0");
     hash.update(tree.source.sourceType);
     hash.update("\0");
+    // Names the layout too, so a stage from before #4258 is never reused.
+    hash.update(stagedSkillsDirName(tree.source));
+    hash.update("\0");
     hash.update(
       tree.source.kind === "tree"
         ? tree.source.treeHash
@@ -640,6 +664,12 @@ async function writeStageRoot(args: WriteStageRootArgs): Promise<string> {
   const stagingRootPath = resolveStagingRootPath(args.dataDir);
   const stageRootPath = resolveStageRootPath(args.dataDir, args.catalogHash);
   if (await hasStageRoot(stageRootPath)) {
+    // catalog.json's mtime is the stage's last use for cleanup. Best effort:
+    // a stage in use is kept anyway.
+    const now = Date.now() / 1000;
+    await fs
+      .utimes(path.join(stageRootPath, "catalog.json"), now, now)
+      .catch(() => {});
     return stageRootPath;
   }
 
@@ -654,7 +684,11 @@ async function writeStageRoot(args: WriteStageRootArgs): Promise<string> {
   try {
     for (const tree of args.trees) {
       await copyCollectedTree({
-        skillDirectoryPath: path.join(tempRootPath, "skills", tree.source.name),
+        skillDirectoryPath: path.join(
+          tempRootPath,
+          stagedSkillsDirName(tree.source),
+          tree.source.name,
+        ),
         tree: await readTreeFiles(tree),
       });
     }
@@ -702,16 +736,28 @@ async function writeStageRootOnce(args: WriteStageRootArgs): Promise<string> {
 }
 
 function buildSkillRoots(args: BuildSkillRootsArgs): AgentRuntimeSkillRoot[] {
-  return [
-    {
-      id: `global-skills:${args.catalogHash}`,
-      path: path.join(args.stageRootPath, "skills"),
-      skills: args.trees.map((tree) => ({
-        name: tree.source.name,
-        description: tree.source.description,
-      })),
-    },
-  ];
+  return (
+    [
+      ["global-skills", "skills"],
+      ["project-skills", "project-skills"],
+    ] as const
+  ).flatMap(([idPrefix, dirName]) => {
+    const trees = args.trees.filter(
+      (tree) => stagedSkillsDirName(tree.source) === dirName,
+    );
+    return trees.length === 0
+      ? []
+      : [
+          {
+            id: `${idPrefix}:${args.catalogHash}`,
+            path: path.join(args.stageRootPath, dirName),
+            skills: trees.map((tree) => ({
+              name: tree.source.name,
+              description: tree.source.description,
+            })),
+          },
+        ];
+  });
 }
 
 function resolveSkillStoreRootPath(dataDir: string): string {
@@ -1126,6 +1172,7 @@ export async function cleanupInjectedSkillStagingDirs(
   }
 
   const logger = args.logger ?? createNoopLogger();
+  const retired: { name: string; usedAt: number }[] = [];
   await Promise.all(
     entries.map(async (entry) => {
       const entryPath = path.join(stagingRootPath, entry.name);
@@ -1152,17 +1199,41 @@ export async function cleanupInjectedSkillStagingDirs(
       if (keep.has(entry.name)) {
         return;
       }
-      logger.debug(
-        {
-          catalogHash: entry.name,
-          stagingRootPath,
-        },
-        "Removing unused injected skill staging directory",
-      );
-      await fs.rm(entryPath, {
-        recursive: true,
-        force: true,
-      });
+      let usedAt = 0;
+      try {
+        usedAt = (await fs.stat(path.join(entryPath, "catalog.json"))).mtimeMs;
+      } catch {
+        // No readable catalog.json: never a complete stage, removed as before.
+      }
+      retired.push({ name: entry.name, usedAt });
     }),
+  );
+
+  const now = Date.now();
+  retired.sort(
+    (left, right) =>
+      right.usedAt - left.usedAt ||
+      compareStringsByCodePoint(left.name, right.name),
+  );
+  await Promise.all(
+    retired
+      .filter(
+        (stage, index) =>
+          index >= MAX_RETIRED_STAGES ||
+          now - stage.usedAt >= RETIRED_STAGE_KEEP_MS,
+      )
+      .map(async (stage) => {
+        logger.debug(
+          {
+            catalogHash: stage.name,
+            stagingRootPath,
+          },
+          "Removing unused injected skill staging directory",
+        );
+        await fs.rm(path.join(stagingRootPath, stage.name), {
+          recursive: true,
+          force: true,
+        });
+      }),
   );
 }

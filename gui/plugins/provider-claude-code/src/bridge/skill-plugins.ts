@@ -46,11 +46,15 @@ function pluginNameFor(
   takenBy: ReadonlyMap<string, string>,
 ): string {
   const directory = pluginDirectoryName(root);
-  const owner = takenBy.get(CLAUDE_SKILL_PLUGIN_NAME);
+  // A repo's own skills, a root of their own (#4258), keep one name too.
+  const name = root.id.startsWith("project-skills:")
+    ? `${CLAUDE_SKILL_PLUGIN_NAME}-project`
+    : CLAUDE_SKILL_PLUGIN_NAME;
+  const owner = takenBy.get(name);
   if (owner === undefined || owner === directory) {
-    return CLAUDE_SKILL_PLUGIN_NAME;
+    return name;
   }
-  return `${CLAUDE_SKILL_PLUGIN_NAME}-${directory.slice(0, 8)}`;
+  return `${name}-${directory.slice(0, 8)}`;
 }
 
 export function ensureClaudeSkillPlugin(args: {

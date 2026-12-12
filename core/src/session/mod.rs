@@ -1274,6 +1274,11 @@ impl Manager {
 
     /// Account checks shared by new sessions and Teleport's preflight.
     async fn harness_ready(self: &Arc<Self>, kind: runtime::Kind) -> Result<()> {
+        if kind == runtime::Kind::Hermes
+            && let Some(profile) = self.config.harnesses.get(&kind)
+        {
+            runtime::hermes::check_setup(&self.config, profile).map_err(Error::Conflict)?;
+        }
         if kind == runtime::Kind::Antigravity && runtime::antigravity::needs_login(&self.config) {
             return Err(Error::Conflict(runtime::antigravity::SIGN_IN));
         }

@@ -111,7 +111,12 @@ export const automationRunStatusSchema = z.enum([
   "skipped",
 ]);
 export type AutomationRunStatus = z.infer<typeof automationRunStatusSchema>;
-export const automationFailureKindSchema = z.enum(["refused", "unavailable"]);
+// "reported": its agent ran `room-cli loop report --outcome failed` (#4299).
+export const automationFailureKindSchema = z.enum([
+  "refused",
+  "unavailable",
+  "reported",
+]);
 export type AutomationFailureKind = z.infer<typeof automationFailureKindSchema>;
 export const automationPauseReasonSchema = z.enum([
   "failures",

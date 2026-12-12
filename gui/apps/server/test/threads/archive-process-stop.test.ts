@@ -1,5 +1,5 @@
 import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
-import { listEvents, threads } from "@cloudroom/db";
+import { getThread, listEvents, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { scheduleArchivedThreadProcessStop } from "../../src/services/threads/thread-commands.js";
@@ -7,6 +7,8 @@ import { reconcileDaemonReportedThreads } from "../../src/services/threads/threa
 import {
   listQueuedThreadCommands,
   registerTestHostRpcCapture,
+  reportQueuedCommandError,
+  reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
@@ -122,7 +124,7 @@ it("lets a thread that archives itself finish its turn, then stops it (#2880)", 
       ({ command }) =>
         command.type === "thread.processes.stop" && command.threadId === ends.id,
     );
-    await waitForQueuedCommand(
+    const interrupt = await waitForQueuedCommand(
       harness,
       ({ command }) => command.type === "thread.stop" && command.threadId === lingers.id,
     );
@@ -135,6 +137,24 @@ it("lets a thread that archives itself finish its turn, then stops it (#2880)", 
       (event) => event.type === "system/thread/interrupted",
     );
     expect(JSON.parse(stopEvent!.data)).toMatchObject({ archived: true });
+    // A stop the host fails is confirmed with an immediate one, so the thread settles and its loop goes on (#4186).
+    await reportQueuedCommandError(harness, interrupt, {
+      errorCode: "rpc_timeout",
+      errorMessage: "The agent did not answer.",
+    });
+    const confirm = await waitForQueuedCommand(
+      harness,
+      ({ command }) =>
+        command.type === "thread.stop" &&
+        command.threadId === lingers.id &&
+        command.immediate === true,
+    );
+    await reportQueuedCommandSuccess(harness, confirm, {
+      providerCheckpointId: null,
+    });
+    await expect
+      .poll(() => getThread(harness.db, lingers.id)?.status)
+      .toBe("idle");
 
     // A restart loses the wait. The daemon reconnects with its session first, its socket after; meanwhile the
     // turn may have failed. Once the socket is registered, an archived thread still at work is stopped.

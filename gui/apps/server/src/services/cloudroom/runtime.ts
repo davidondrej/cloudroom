@@ -230,7 +230,7 @@ export class CloudRuntime implements SyncHost {
       return skip;
     };
     this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body));
-    this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId);
+    this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes);
     this.codexAccounts = new CodexAccounts(
       (body, account) => this.sandboxes.codexAccounts(body, account),
       () => this.sandboxes.account(),

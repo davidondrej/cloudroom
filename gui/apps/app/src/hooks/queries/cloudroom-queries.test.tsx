@@ -6,7 +6,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { isCloudGithubLoginError } from "@cloudroom/domain";
 import { sdk } from "@/lib/sdk";
 import { isCloudGithubLoginMissing } from "@/components/thread/timeline/CloudLoginRow";
-import { clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace } from "./cloudroom-queries";
+import { createRoomDesktopApi } from "@/test/room-desktop-test-utils";
+import { clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace, useSignInLinkOpener } from "./cloudroom-queries";
 
 vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { threadWorkspace: vi.fn() } } }));
 const clients: QueryClient[] = [];
@@ -97,4 +98,25 @@ it("gives overlapping identical Cloud sends distinct IDs while reusing the ID on
   expect(retry.requestId).toBe(second.requestId);
   first.release();
   clearCloudroomRequestId("thread-1", retry.requestId);
+});
+
+it("keeps only the latest sign-in link the system browser failed to open, and trusts older desktop apps", async () => {
+  const answers: ((opened: boolean) => void)[] = [];
+  const desktop = { ...createRoomDesktopApi({ lastCheckedAt: null, latestVersion: null, pendingVersion: null, platform: "windows", updateAvailable: false, updateDownloaded: false, version: "199.0.0" }), openExternalUrl: (): Promise<boolean> | void => new Promise<boolean>((resolve) => answers.push(resolve)) };
+  window.roomDesktop = desktop;
+  try {
+    const { result } = renderHook(() => useSignInLinkOpener());
+    act(() => result.current.open("https://www.cloudroom.dev/desktop?state=old"));
+    act(() => result.current.open("https://www.cloudroom.dev/desktop?state=new"));
+    await act(async () => { answers[1]!(true); answers[0]!(false); });
+    expect(result.current.unopened).toBeNull();
+    act(() => result.current.open("https://www.cloudroom.dev/desktop?state=new"));
+    await act(async () => answers[2]!(false));
+    expect(result.current.unopened).toBe("https://www.cloudroom.dev/desktop?state=new");
+    desktop.openExternalUrl = () => undefined;
+    await act(async () => result.current.open("https://www.cloudroom.dev/desktop?state=next"));
+    expect(result.current.unopened).toBeNull();
+  } finally {
+    delete window.roomDesktop;
+  }
 });

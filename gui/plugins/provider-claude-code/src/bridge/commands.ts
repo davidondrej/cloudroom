@@ -32,6 +32,7 @@ const bridgeAdditionalWorkspaceWriteRootsSchema = z
 const bridgeClaudeLocalPluginSchema = z.object({
   type: z.literal("local"),
   path: z.string(),
+  project: z.literal(true).optional(),
 });
 const bridgeClaudePluginsSchema = z
   .array(bridgeClaudeLocalPluginSchema)

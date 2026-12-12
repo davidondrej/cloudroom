@@ -100,6 +100,8 @@ interface ResolveThreadDefaultPermissionModeArgs {
 }
 
 interface ResolveThreadExecutionPermissionModeArgs {
+  /** Whether the thread is still in Codex's Plan mode; read only before a saved mode narrows (#4368). */
+  isInPlanMode?: () => boolean;
   lastExecutionPermissionMode?: RecordedPermissionMode;
   parentThread?: ParentThread | null;
   parentThreadExecutionPermissionMode?: RecordedPermissionMode;
@@ -607,7 +609,11 @@ function resolvePreferredThreadExecutionPermissionMode(
     return args.requestedPermissionMode;
   }
   if (args.lastExecutionPermissionMode) {
-    return normalizeRecordedPermissionMode(args.lastExecutionPermissionMode);
+    return narrowToSupportedPermissionMode(
+      registry,
+      args,
+      normalizeRecordedPermissionMode(args.lastExecutionPermissionMode),
+    );
   }
 
   if (
@@ -625,7 +631,39 @@ function resolvePreferredThreadExecutionPermissionMode(
   const defaultPermissionMode = resolveThreadDefaultPermissionMode(registry, {
     thread: args.thread,
   });
-  return args.projectExecutionPermissionMode ?? defaultPermissionMode;
+  return narrowToSupportedPermissionMode(
+    registry,
+    args,
+    args.projectExecutionPermissionMode ?? defaultPermissionMode,
+  );
+}
+
+/** A saved mode the thread's agent doesn't offer, like Auto after a switch to Antigravity (#4368): the widest mode it
+ *  offers that is no wider. It never widens: with none, the mode stays and the send refuses it. Nor does it run a
+ *  thread still in Plan mode, or one that can't tell, without Plan: no other agent keeps it, and edits would run
+ *  before the plan is approved. */
+function narrowToSupportedPermissionMode(
+  registry: ProviderRegistryService,
+  args: ResolveThreadExecutionPermissionModeArgs,
+  permissionMode: PermissionMode,
+): PermissionMode {
+  const supported = registry.getSupportedPermissionModes(
+    args.thread.providerId,
+  );
+  if (
+    !supported ||
+    supported.includes(permissionMode) ||
+    args.isInPlanMode?.() !== false
+  ) {
+    return permissionMode;
+  }
+  return (
+    clampPermissionModeToCeiling({
+      ceiling: permissionMode,
+      permissionMode: "full",
+      permissionModes: supported,
+    }) ?? permissionMode
+  );
 }
 
 function normalizeRecordedPermissionMode(

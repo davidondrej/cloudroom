@@ -659,6 +659,75 @@
   }
 }
 
+/* Keep the pill anchored as it opens, without widening the other toasts. */
+.room-app-toast:has(> .room-copied-pill) {
+  right: 0;
+
+  &[data-x-position="center"] {
+    left: 0;
+  }
+
+  /* The pill handles its own entrance and exit. Leave swipes to Sonner. */
+  &[data-front="true"][data-swipe-out="false"][data-swiping="false"] {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+
+  /* A narrow pill can't cover a collapsed card. Keep those cards readable. */
+  &[data-front="true"] ~ [data-sonner-toast][data-expanded="false"] {
+    height: var(--initial-height);
+    --y: translateY(calc(var(--lift) * var(--offset)));
+  }
+}
+
+.room-copied-pill {
+  margin-inline: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .room-copied-pill {
+    animation: copied-open 535ms cubic-bezier(0.16, 1, 0.3, 1);
+
+    path {
+      stroke-dasharray: 24;
+      animation: copied-check 250ms 80ms both;
+    }
+
+    > span:last-child {
+      animation: copied-label 220ms 215ms backwards;
+      transition: opacity 90ms;
+    }
+  }
+
+  /* Sonner keeps a dismissed toast mounted for 200ms. */
+  [data-removed="true"] > .room-copied-pill {
+    animation: copied-close 200ms ease-in-out forwards;
+
+    > span:last-child {
+      opacity: 0;
+    }
+  }
+}
+
+@keyframes copied-open {
+  from { width: 34px; padding-left: 7px; opacity: 0; scale: 0.46; }
+  29% { width: 34px; padding-left: 7px; opacity: 1; scale: 1; }
+}
+
+@keyframes copied-close {
+  65% { width: 34px; padding-left: 7px; opacity: 1; scale: 1; }
+  to { width: 34px; padding-left: 7px; opacity: 0; scale: 0.46; }
+}
+
+@keyframes copied-check {
+  from { stroke-dashoffset: 24; }
+}
+
+@keyframes copied-label {
+  from { opacity: 0; translate: -4px 0; }
+}
+
 @layer base {
   /*
    * Sonner clips collapsed native toasts on the toast node. Our custom card

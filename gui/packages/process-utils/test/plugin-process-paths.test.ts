@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   CACHE_DIR_NAME,
+  CALLER_PROOF_DIR_NAME,
   createPluginProcessTempDir,
   ensureDataTempDir,
   privateDataPaths,
@@ -173,6 +174,7 @@ it("lists the data folder's secret files, including ones found by scanning", asy
         "cloudroom.db-shm",
         "cloudroom.db-journal",
         "bb.db",
+        "caller-proofs",
         join("plugins", "snapshots"),
         join("plugins", "github", "secrets"),
         join("plugins", "accounts", "profiles", "p1", ".credentials.json"),
@@ -263,12 +265,13 @@ it("denies the Pi homes that hold Cloudroom Agent's and Uncensored's inference t
   expect(new Set(paths).size).toBe(paths.length);
 });
 
-it("denies chat history and the search index, and makes their folders first", async () => {
+it("denies chat history, the search index and caller proofs, and makes their folders first", async () => {
   const dataDir = await makeRoot(tmpdir());
   const folders = [
     THREAD_HISTORY_DIR_NAME,
     CACHE_DIR_NAME,
     SEARCH_INDEX_DIR_NAME,
+    CALLER_PROOF_DIR_NAME,
   ].map((name) => join(dataDir, name));
 
   // Made, owner-only, before the list reaches a sandbox: on Linux, a command
@@ -279,6 +282,20 @@ it("denies chat history and the search index, and makes their folders first", as
     expect(info.isDirectory()).toBe(true);
     if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o700);
   }
+});
+
+it("leaves a symlinked caller-proofs off the list, and keeps a missing one (#2192)", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const project = await makeRoot(tmpdir());
+  const proofs = join(dataDir, CALLER_PROOF_DIR_NAME);
+  await symlink(project, proofs, "dir");
+  // Listing its target would hide the project folder from the sandboxes.
+  expect(privateDataPaths(dataDir)).not.toContain(proofs);
+
+  const missing = join(dataDir, "missing");
+  expect(privateDataPaths(missing)).toContain(
+    join(missing, CALLER_PROOF_DIR_NAME),
+  );
 });
 
 it("makes each Pi home on its own, and never the data folder", async () => {
@@ -306,4 +323,34 @@ it("makes each Pi home on its own, and never the data folder", async () => {
     join(missing, "plugins", "provider-uncensored", "bridge-data", "pi-home"),
   );
   await expect(stat(missing)).rejects.toThrow();
+});
+
+it("denies the desktop app's profiles and other machine installs, never this data folder's own", async () => {
+  const home = await realpath(await makeRoot(tmpdir()));
+  for (const name of ["HOME", "USERPROFILE"]) vi.stubEnv(name, home);
+  vi.stubEnv("APPDATA", join(home, "AppData", "Roaming"));
+  vi.stubEnv("XDG_CONFIG_HOME", join(home, ".config"));
+  vi.stubEnv("ROOM_DESKTOP_USER_DATA_DIR", join(home, "custom-profile"));
+  const profiles =
+    process.platform === "darwin"
+      ? join(home, "Library", "Application Support")
+      : process.platform === "win32"
+        ? join(home, "AppData", "Roaming")
+        : join(home, ".config");
+  // A joined machine's own data folder, as on a remote host.
+  const own = join(home, ".cloudroom-machines", "mine.cloudroom.run");
+  const denied = [
+    join(profiles, "Cloudroom"),
+    join(own, "desktop"), // A Dev build's profile (run-electron-dev.mjs).
+    join(home, "custom-profile"),
+    join(home, ".cloudroom-machines", "other.cloudroom.run"),
+    join(home, ".bb-machines", "legacy.cloudroom.run"),
+  ];
+  for (const dir of [...denied, own]) await mkdir(dir, { recursive: true });
+
+  const paths = privateDataPaths(own);
+  expect(paths).toEqual(expect.arrayContaining(denied));
+  expect(paths).not.toContain(own);
+  // Only profiles that exist: no sandbox leaves a placeholder where a later one would go.
+  expect(paths.some((path) => path.includes("Cloudroom Nightly"))).toBe(false);
 });

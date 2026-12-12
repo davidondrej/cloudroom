@@ -6,8 +6,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { COMPUTER } from "@cloudroom/domain";
 import { SettingsRow, SettingsRowList, SettingsSection } from "@/components/ui/settings-section";
 import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { useClipboardCopy } from "@/lib/clipboard";
+import { useCloudroomAccount, useSignInLinkOpener } from "@/hooks/queries/cloudroom-queries";
 import { MacAccessMenuItems, useMacAccessLevel, MAC_ACCESS_TITLE } from "@/components/sidebar/MacAccessChip";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { ConfirmDeleteDialog, ConfirmDeleteDialogContent } from "@/components/dialogs/ConfirmDeleteDialog";
@@ -26,6 +26,9 @@ function useRefreshCloudroom() {
 export function CloudroomAccountSettings() {
   const queryClient = useQueryClient();
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
+  const browser = useSignInLinkOpener();
+  const copyLink = useClipboardCopy({ text: signInUrl ?? "" });
+  const unopened = signInUrl !== null && browser.unopened === signInUrl;
   const [signOutOpen, setSignOutOpen] = useState(false);
   const status = useCloudroomAccount();
   const refresh = useRefreshCloudroom();
@@ -34,7 +37,7 @@ export function CloudroomAccountSettings() {
       if (kind === "sign-in") {
         const { url } = await sdk.cloudroom.signIn();
         setSignInUrl(url);
-        openUrlInExternalBrowser(url);
+        browser.open(url);
       } else {
         await sdk.cloudroom[kind]();
         setSignInUrl(null);
@@ -94,7 +97,8 @@ export function CloudroomAccountSettings() {
         {error && <p role="alert">{error}</p>}
         {status.data?.signingIn ? <>
           <p role="status">Finish signing in and confirm your account in the browser.</p>
-          <div className="flex gap-2">{signInUrl && <Button variant="outline" onClick={() => openUrlInExternalBrowser(signInUrl)}>Open browser again</Button>}<Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button></div>
+          {unopened && <p role="alert" className="break-all">Your browser didn't open. Copy this link into any browser:<span className="mt-1 block text-muted-foreground select-all">{signInUrl}</span></p>}
+          <div className="flex gap-2">{signInUrl && <Button variant="outline" onClick={() => browser.open(signInUrl)}>Open browser again</Button>}{unopened && <Button variant="outline" onClick={() => void copyLink.copy()}>{copyLink.copied ? "Copied" : "Copy link"}</Button>}<Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button></div>
         </> : !status.data?.selfHosted && <div className="flex gap-2"><Button disabled={action.isPending || status.isPending || status.isError} onClick={() => action.mutate("sign-in")}>Sign in to Cloudroom</Button></div>}
         {status.data && !account && !status.data.signingIn && <SelfHostedCoreForm connected={status.data.selfHosted === true} ready={status.data.ready} error={status.data.error} />}
       </div>

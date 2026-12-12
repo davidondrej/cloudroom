@@ -9,9 +9,12 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
+  renameSync,
+  rmSync,
   type Stats,
   unlinkSync,
   writeFileSync,
@@ -45,6 +48,15 @@ export const CALLER_PROOF_DIRECTORY_NAME = "caller-proofs";
 export const SERVER_CALLER_PROOF_PATH = "/api/v1/caller-proofs";
 export const SERVER_READ_PROOF_PATH = "/api/v1/caller-proofs/reads";
 export const DAEMON_CALLER_PROOF_PATH = "/caller-proofs";
+// The other way round: the server proves to the desktop app that it is this
+// OS user's Cloudroom, not another program on its port. The app sends a fresh
+// challenge with each request, and the server signs it with the key in its
+// proof folder (isServerProofValid).
+export const SERVER_CHALLENGE_HEADER = "x-cloudroom-server-challenge";
+export const SERVER_PROOF_HEADER = "x-cloudroom-server-proof";
+const SERVER_KEY_FILE_NAME = "server-key";
+const SERVER_KEY_PATTERN = /^[0-9a-f]{64}$/u;
+const SERVER_CHALLENGE_PATTERN = /^[0-9a-f]{64}$/u;
 
 const PROOF_MAX_AGE_MS = 30_000;
 const STALE_PROOF_FILE_MS = 2 * PROOF_MAX_AGE_MS;
@@ -524,6 +536,15 @@ export interface CallerProofIssuer {
    */
   startRead(): StartedReadProof | null;
   finishRead(id: string, secret: string): string | null;
+  /**
+   * The answer to the desktop app's server challenge on a request that came in
+   * on `socket` (isServerProofValid). Null for a missing or bad challenge, or
+   * when there is no socket or no key.
+   */
+  serverProof(
+    challenge: string | undefined,
+    socket: Pick<CallerPeer, "localAddress" | "localPort"> | undefined,
+  ): string | null;
   /** A full token: any request. Read tokens never pass. */
   verify(token: string | undefined): boolean;
   /** A read token or a full one: the open reads. */
@@ -567,13 +588,65 @@ async function prepareProofDirectory(dataDir: string): Promise<string> {
   await chmod(directory, 0o700);
   const staleBefore = Date.now() - STALE_PROOF_FILE_MS;
   for (const entry of await readdir(directory)) {
+    if (entry === SERVER_KEY_FILE_NAME) continue;
     const path = join(directory, entry);
     const stats = await lstat(path).catch(() => null);
     if (stats !== null && stats.mtimeMs < staleBefore) {
       await rm(path, { force: true, recursive: true });
     }
   }
+  ensureServerKey(directory);
   return directory;
+}
+
+function readServerKey(directory: string): Buffer | null {
+  const text = readProofFile(join(directory, SERVER_KEY_FILE_NAME));
+  return text !== null && SERVER_KEY_PATTERN.test(text)
+    ? Buffer.from(text, "hex")
+    : null;
+}
+
+// One key for every Cloudroom process of this data folder, made once. Both
+// sides read the file each time, so a key made by another process just wins.
+// Best effort: without a key the server can't sign, and the app refuses it.
+function ensureServerKey(directory: string): void {
+  if (readServerKey(directory) !== null) return;
+  const path = join(directory, SERVER_KEY_FILE_NAME);
+  try {
+    // Only when there is no file yet, so two processes starting at once never replace each other's key.
+    writeFileSync(path, randomBytes(32).toString("hex"), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    return;
+  } catch {
+    // A file is there: another process's key, or a bad one that is replaced below.
+  }
+  if (readServerKey(directory) !== null) return;
+  const fresh = `${path}-${randomBytes(8).toString("hex")}`;
+  try {
+    writeFileSync(fresh, randomBytes(32).toString("hex"), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    rmSync(path, { force: true, recursive: true });
+    renameSync(fresh, path);
+  } catch {
+    rmSync(fresh, { force: true });
+  }
+}
+
+// Names the local end of the connection, so a program on another address or
+// port can't pass the app's request on to a real Cloudroom and reuse the answer.
+function signServerChallenge(
+  key: Buffer,
+  challenge: string,
+  address: string,
+  port: number,
+): string {
+  return createHmac("sha256", key)
+    .update(`${challenge} ${address} ${port}`)
+    .digest("base64url");
 }
 
 // Sync on purpose: microseconds on a tiny local file. Async calls wait in
@@ -731,6 +804,24 @@ export async function createCallerProofIssuer(
         return null;
       }
       return issue(readTokens);
+    },
+    serverProof(challenge, socket) {
+      const address =
+        socket?.localAddress === undefined
+          ? null
+          : comparableAddress(socket.localAddress);
+      if (
+        challenge === undefined ||
+        !SERVER_CHALLENGE_PATTERN.test(challenge) ||
+        address === null ||
+        socket?.localPort === undefined
+      ) {
+        return null;
+      }
+      const key = readServerKey(directory);
+      return key === null
+        ? null
+        : signServerChallenge(key, challenge, address, socket.localPort);
     },
     verify,
     verifyRead(token) {
@@ -908,6 +999,103 @@ export async function proveLocalCaller(
 ): Promise<string | null> {
   const attempt = await attemptProof(args);
   return attempt !== null && "token" in attempt ? attempt.token : null;
+}
+
+// What a connection to this host can reach: `localhost` is either loopback.
+function connectableAddresses(hostname: string): string[] {
+  const host = hostname.toLowerCase();
+  return host === "localhost" ? ["127.0.0.1", "::1"] : [host];
+}
+
+export function newServerChallenge(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/**
+ * True when `proof` answers `challenge` for the server at `serverUrl` with the
+ * key in this app's own data folder: the server is this OS user's Cloudroom.
+ * Sandboxed agents and other OS accounts can't read that folder, so a program
+ * of theirs that holds the port can't answer.
+ */
+export function isServerProofValid(args: {
+  challenge: string;
+  /** This app's own data folder, never one a server names. */
+  dataDir: string;
+  proof: string | null | undefined;
+  serverUrl: string;
+}): boolean {
+  const { proof } = args;
+  if (typeof proof !== "string" || !isLocalCallerProofTarget(args.serverUrl)) {
+    return false;
+  }
+  const directory = join(args.dataDir, CALLER_PROOF_DIRECTORY_NAME);
+  let folder: Stats;
+  try {
+    folder = lstatSync(directory);
+  } catch {
+    return false;
+  }
+  if (!folder.isDirectory() || !ownedByThisUser(folder)) return false;
+  const key = readServerKey(directory);
+  if (key === null) return false;
+  const url = new URL(args.serverUrl);
+  const port = Number(url.port || 80);
+  return connectableAddresses(url.hostname).some((candidate) => {
+    const address = comparableAddress(candidate);
+    return (
+      address !== null &&
+      sameText(proof, signServerChallenge(key, args.challenge, address, port))
+    );
+  });
+}
+
+/** The server answered, but not as this user's Cloudroom. */
+export class ServerProofError extends Error {
+  override name = "ServerProofError";
+}
+
+/**
+ * `fetchImpl` for this computer's own server: each loopback request carries a
+ * fresh server challenge, and a reply without the right answer is dropped with
+ * a ServerProofError. Other addresses pass as they are.
+ */
+export function createServerProofFetch(
+  dataDir: () => string,
+  fetchImpl: typeof fetch = fetch,
+): typeof fetch {
+  const wrapped = async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const url = requestUrl(input);
+    if (url === null || !isLocalCallerProofTarget(url.origin)) {
+      return fetchImpl(input, init);
+    }
+    const challenge = newServerChallenge();
+    const headers = new Headers(
+      input instanceof Request ? input.headers : undefined,
+    );
+    new Headers(init?.headers).forEach((value, name) => {
+      headers.set(name, value);
+    });
+    headers.set(SERVER_CHALLENGE_HEADER, challenge);
+    const response = await fetchImpl(input, { ...init, headers });
+    if (
+      isServerProofValid({
+        challenge,
+        dataDir: dataDir(),
+        proof: response.headers.get(SERVER_PROOF_HEADER),
+        serverUrl: url.origin,
+      })
+    ) {
+      return response;
+    }
+    await response.body?.cancel().catch(() => {});
+    throw new ServerProofError(
+      `${url.origin} answered, but could not prove it is this user's Cloudroom`,
+    );
+  };
+  return wrapped as typeof fetch;
 }
 
 export const CALLER_PROOF_WAIT_MS = 50_000;
@@ -1298,17 +1486,27 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
   return wrapped as typeof fetch;
 }
 
+/**
+ * `fetch` sends the proof's requests: the desktop app passes a server proof
+ * fetch (createServerProofFetch) for its own server, so it writes no proof file
+ * for a program that took the port and passes on another service's challenge.
+ */
 export function callerTokenFor(
   baseUrl: string,
-  options: { force?: boolean; proofPath?: string } = {},
+  options: { fetch?: typeof fetch; force?: boolean; proofPath?: string } = {},
 ): Promise<string | null> {
-  return provenToken(new URL(baseUrl).origin, fetch, options);
+  const { fetch: fetchImpl = fetch, ...tokenOptions } = options;
+  return provenToken(new URL(baseUrl).origin, fetchImpl, tokenOptions);
 }
 
 export function renewCallerToken(
   baseUrl: string,
   rejected: string | null,
   proofPath: string = SERVER_CALLER_PROOF_PATH,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<string | null> {
-  return provenToken(new URL(baseUrl).origin, fetch, { proofPath, rejected });
+  return provenToken(new URL(baseUrl).origin, fetchImpl, {
+    proofPath,
+    rejected,
+  });
 }

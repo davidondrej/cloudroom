@@ -53,14 +53,19 @@ export function clearPendingBillingReturn(): void {
   openedBillingAt = 0;
 }
 
-export function openUrlInExternalBrowser(url: string): void {
+/** Resolves false only when the desktop app says the system browser didn't open (#4251). Older desktop apps and
+ *  browser tabs can't tell, so they count as opened. Opens before the first await, inside the click. */
+export async function openUrlInExternalBrowser(url: string): Promise<boolean> {
   noteBillingOpened(url);
   const desktopInfo = getRoomDesktopInfo();
   if (desktopInfo !== null) {
-    desktopInfo.openExternalUrl(url);
-    return;
+    try {
+      return (await desktopInfo.openExternalUrl(url)) !== false;
+    } catch {
+      return false;
+    }
   }
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined") return true;
   const open = () => window.open(url, "_blank", "noopener,noreferrer");
   if (isPhoneRelay() && isCloudPreviewUrl(url)) {
     appToast.warning("Cloud previews open only on your computer", {
@@ -68,9 +73,10 @@ export function openUrlInExternalBrowser(url: string): void {
         "Open this link in Cloudroom on the computer paired with this sandbox.",
       action: { label: "Open anyway", onClick: open },
     });
-    return;
+    return true;
   }
   open();
+  return true;
 }
 
 export function UrlOpenRoutingProvider({

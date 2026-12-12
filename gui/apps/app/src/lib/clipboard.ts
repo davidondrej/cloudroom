@@ -198,7 +198,7 @@ async function copyTextAndImageToClipboard(
 export async function copyToClipboardWithToast(
   text: string,
   {
-    successMessage = "Copied",
+    successMessage,
     errorMessage = "Failed to copy",
     imageUrl,
     html,
@@ -212,7 +212,8 @@ export async function copyToClipboardWithToast(
       : await copyTextToClipboard(text);
   if (copied) {
     if (chatMessage) document.dispatchEvent(new CustomEvent("cloudroom:chat-copied", { detail: text }));
-    if (successMessage) appToast.success(successMessage);
+    if (successMessage === undefined) appToast.copied();
+    else if (successMessage) appToast.success(successMessage);
     return true;
   }
   if (errorMessage) appToast.error(errorMessage);

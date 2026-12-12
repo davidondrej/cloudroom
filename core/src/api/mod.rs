@@ -671,6 +671,8 @@ impl IntoResponse for session::Error {
             "Codex account could not be verified" => "codex_auth_unavailable",
             "connect Cursor before starting cloud work" => "cursor_auth_required",
             crate::runtime::antigravity::SIGN_IN => "antigravity_auth_required",
+            crate::runtime::hermes::SIGN_IN => "hermes_auth_required",
+            crate::runtime::hermes::LOCAL_PROVIDER => "hermes_local_provider",
             "Cursor account could not be verified" => "cursor_auth_unavailable",
             "close Cursor sessions before changing the cloud login" => "cursor_auth_busy",
             "finish active Codex work before signing in" => "codex_auth_busy",
@@ -1877,11 +1879,16 @@ async fn stream(
     let (sender, receiver) = tokio::sync::mpsc::channel(32);
     let shown = manager.clone();
     let open = forms.then(|| crate::secrets::Stream::open(manager.clone(), id.clone()));
-    // Newer apps also show the card that asks which computer runs a Mac command (#232).
+    // Newer apps also show the computer-pick (#232) and thread Mac-access approval cards.
     let picks = forms
         .then(|| crate::mac::PickStream::open(manager.clone(), id.clone(), &headers))
         .flatten();
-    let shows_picks = picks.is_some();
+    let shows_picks = picks
+        .as_ref()
+        .is_some_and(crate::mac::PickStream::shows_picks);
+    let shows_mac_ask = picks
+        .as_ref()
+        .is_some_and(crate::mac::PickStream::shows_mac_ask);
     tokio::spawn(async move {
         loop {
             if manager.is_stopping() {
@@ -1891,14 +1898,18 @@ async fn stream(
                 Ok(records) if !records.is_empty() => {
                     for record in records {
                         let sequence = record.sequence;
-                        let secret = ((forms && record.kind == "secret_request")
-                            || (shows_picks && record.kind == "computer_pick"))
-                            .then(|| {
-                                record.data["id"]
-                                    .as_str()
-                                    .map(|id| (record.kind == "computer_pick", id.to_owned()))
-                            })
-                            .flatten();
+                        let card_kind = if forms && record.kind == "secret_request" {
+                            Some(0u8)
+                        } else if shows_picks && record.kind == "computer_pick" {
+                            Some(1u8)
+                        } else if shows_mac_ask && record.kind == "mac_access_request" {
+                            Some(2u8)
+                        } else {
+                            None
+                        };
+                        let secret = card_kind.and_then(|kind| {
+                            record.data["id"].as_str().map(|id| (kind, id.to_owned()))
+                        });
                         let event = Event::default()
                             .id(sequence.to_string())
                             .event("record")
@@ -1918,17 +1929,17 @@ async fn stream(
             }
         }
     });
-    // A secret request or computer pick counts as sent once the connection takes its record, not when it is queued.
-    let events = ReceiverStream::new(receiver).map(
-        move |(event, secret): (Event, Option<(bool, String)>)| {
+    // A secret request, computer pick, or Mac-access card counts as sent once the connection takes its record.
+    let events =
+        ReceiverStream::new(receiver).map(move |(event, secret): (Event, Option<(u8, String)>)| {
             let _ = (&open, &picks); // Counted as open until the connection drops this stream.
             match secret {
-                Some((true, id)) => shown.mac.pick.sent(&id),
-                Some((false, id)) => shown.secrets.sent(&id),
-                None => {}
+                Some((0, id)) => shown.secrets.sent(&id),
+                Some((1, id)) => shown.mac.pick.sent(&id),
+                Some((2, id)) => shown.mac.pick.ask_sent(&id),
+                _ => {}
             }
             Ok::<_, Infallible>(event)
-        },
-    );
+        });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

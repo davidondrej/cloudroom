@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { gitSafetyArgs } from "room-environment-provider-host/git";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   detectGitRepo,
@@ -420,6 +421,21 @@ describe("command timeouts", () => {
     });
 
     await expect(fs.access(marker)).rejects.toThrow();
+  });
+
+  it("turns hooks off with NUL on Windows, where Git LFS reads /dev/null as a checkout folder (#4283)", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const hooksPath = (value: string) => {
+      Object.defineProperty(process, "platform", { ...platform, value });
+      return gitSafetyArgs().filter((arg) => arg.startsWith("core.hooksPath="));
+    };
+    try {
+      expect(hooksPath("win32")).toEqual(["core.hooksPath=NUL"]);
+      expect(hooksPath("darwin")).toEqual(["core.hooksPath=/dev/null"]);
+      expect(hooksPath("linux")).toEqual(["core.hooksPath=/dev/null"]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 });
 

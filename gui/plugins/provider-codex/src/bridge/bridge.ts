@@ -342,7 +342,7 @@ const CHILD_REQUEST_TIMEOUT_MS = 60_000;
 const THREAD_CREATION_BUDGET_MS = 110_000;
 const MANAGED_REQUIREMENTS_TIMEOUT_MS = 3_000;
 // Optional startup reads (rate limits) go to the network. When it is slow they
-// must not hold thread/resume past the runtime's 30 s timeout (#1816).
+// must not hold thread/resume past the runtime's timeout (#1816).
 const OPTIONAL_POST_INITIALIZE_WAIT_MS = 5_000;
 // A broken MCP server slows each retry, so retry it at most once a minute.
 const MCP_RELOAD_INTERVAL_MS = 60_000;
@@ -380,6 +380,13 @@ const CODEX_AUTH_REQUIRED_TEXT_PATTERN =
   /\b(?:40[13]|auth(?:entication|orization)?|unauthori[sz]ed)\b/i;
 const CODEX_RATE_LIMITED_TEXT_PATTERN =
   /\b(?:429|credits?|quota|rate[-\s]?limit(?:ed)?|usage limit)\b/i;
+// A Codex keeps the code-mode host path it found at startup. An update that deletes
+// that install (brew upgrade, the installer's prune) fails every tool call of each
+// session it opens after, turn after turn. A fresh Codex finds the current one (#4331).
+const CODEX_CODE_MODE_HOST_MISSING_PATTERN =
+  /\bfailed to spawn code-mode host .+: host executable was not found\b/i;
+const CODEX_CODE_MODE_HOST_RESTART_REASON =
+  "codex session restarted because Codex could not find its code-mode host, usually after a Codex update.";
 
 function classifyTerminalAccountError(
   delta: Extract<ThreadDelta, { kind: "provider.error" }>,
@@ -543,6 +550,8 @@ interface CodexBridgeSession {
   identityAnnounced: boolean;
   pendingPreIdentityDeltas: ThreadDelta[];
   rebuildBeforeNextTurnReason: string | null;
+  /** Rebuilt because its code-mode host was missing: it is not rebuilt for that again. */
+  codeModeHostRestarted: boolean;
   collaboration: CodexCollaborationState;
   /** Failed MCP servers and the reason last shown for each (#1045). */
   mcpFailures: Map<string, string>;
@@ -609,6 +618,15 @@ function releaseSession(session: CodexBridgeSession): Promise<void> {
     "stopped",
     "Cloudroom ended this Codex session, which stopped the command.",
   );
+  // Its subagents end with it, and the next Codex can't see them (#4194).
+  if (session.codexThreadId !== null) {
+    sendThreadDeltas(
+      session,
+      session.translator.clearExitedChildThreadState({
+        providerThreadId: session.codexThreadId,
+      }),
+    );
+  }
   if (sessionsByRoomThreadId.get(session.bbThreadId) === session) {
     sessionsByRoomThreadId.delete(session.bbThreadId);
   }
@@ -981,6 +999,19 @@ function handleChildNotification(
     return;
   }
   const execDeltas = trackCodexExecs(session, method, params);
+  if (
+    method === "warning" &&
+    !session.codeModeHostRestarted &&
+    isRecord(params) &&
+    typeof params.message === "string" &&
+    CODEX_CODE_MODE_HOST_MISSING_PATTERN.test(params.message)
+  ) {
+    session.rebuildBeforeNextTurnReason = CODEX_CODE_MODE_HOST_RESTART_REASON;
+    params = {
+      ...params,
+      message: `Codex can't find its code-mode host, usually because Codex was updated while this thread ran, so tools fail in this turn. Cloudroom starts a fresh Codex for the next message. ${params.message}`,
+    };
+  }
   if (method === "thread/started") {
     const parsed = codexThreadStartedNotificationSchema.safeParse(params);
     if (parsed.success) {
@@ -1449,7 +1480,7 @@ async function constructThreadSession(
   const creationDeadline = Date.now() + THREAD_CREATION_BUDGET_MS;
   // Seconds per startup step, appended to a new thread's startup timeout so a
   // report shows which step stalled (#2881). Timings only: this text reaches
-  // telemetry. Resume is left out: the runtime gives up after 30 s, first.
+  // telemetry. Resume is left out: the privacy policy names new threads only.
   const steps: string[] = [];
   let step = "spawn";
   let stepStartedAt = Date.now();
@@ -1495,6 +1526,7 @@ async function constructThreadSession(
     identityAnnounced: false,
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
+    codeModeHostRestarted: false,
     collaboration: unknownCollaboration(),
     mcpFailures: new Map(),
     mcpRetryPending: false,
@@ -1582,7 +1614,7 @@ async function constructThreadSession(
         method: "configRequirements/read",
         params: undefined,
         resultSchema: codexConfigRequirementsReadResultSchema,
-        // Optional check: stay well under the caller's 30 s resume deadline.
+        // Optional check: stay well under the caller's resume deadline.
         timeoutMs: MANAGED_REQUIREMENTS_TIMEOUT_MS,
       })
       .catch(() => null);
@@ -1817,6 +1849,7 @@ function registerResumableSession(session: CodexBridgeSession): void {
     identityAnnounced: session.identityAnnounced,
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
+    codeModeHostRestarted: false,
     collaboration: unknownCollaboration(),
     mcpFailures: new Map(),
     mcpRetryPending: false,
@@ -2020,11 +2053,11 @@ async function requireLiveSessionForTurn(
       "codex app-server exited; the session was restored from its rollout.",
     );
   } else if (session.rebuildBeforeNextTurnReason !== null) {
-    session = await rebuildThreadSession(
-      session,
-      params.options,
-      session.rebuildBeforeNextTurnReason,
-    );
+    const reason = session.rebuildBeforeNextTurnReason;
+    session = await rebuildThreadSession(session, params.options, reason);
+    // A fresh Codex that still can't find it has none installed: restart once.
+    session.codeModeHostRestarted =
+      reason === CODEX_CODE_MODE_HOST_RESTART_REASON;
   } else if (signature !== session.constructionSignature) {
     session = await rebuildThreadSession(
       session,

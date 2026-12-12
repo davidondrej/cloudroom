@@ -220,11 +220,11 @@ def windows_children(path):
 
 
 def windows_private_paths(folder):
-    """A data folder's WINDOWS_PROTECTED_FILES and _FOLDERS, plus those privateDataPaths() finds by name: each plugin's
-    secrets and Pi home, added Claude accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones
-    too)."""
+    """A data folder's WINDOWS_PROTECTED_FILES and _FOLDERS, a Dev build's desktop profile (`desktop`,
+    run-electron-dev.mjs), plus those privateDataPaths() finds by name: each plugin's secrets and Pi home, added Claude
+    accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones too)."""
     accounts = folder / 'plugins' / 'accounts'
-    return [*(folder / name for name in (*WINDOWS_PROTECTED_FILES, *WINDOWS_PROTECTED_FOLDERS)),
+    return [*(folder / name for name in (*WINDOWS_PROTECTED_FILES, *WINDOWS_PROTECTED_FOLDERS)), folder / 'desktop',
             *(plugin / sub for plugin in windows_children(folder / 'plugins') for sub in ('secrets', 'bridge-data/pi-home')),
             *(profile / '.credentials.json' for profile in windows_children(accounts / 'profiles')),
             *(path for path in windows_children(accounts) if path.name.startswith('antigravity-')),
@@ -240,8 +240,9 @@ def windows_protect_data(data):
     privateDataPaths() does, so what is made in them while a job runs inherits their label. Each folder once per run (one
     deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
     folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
-    open it by name; other computers' machine installs are best effort."""
+    open it by name; so is the desktop app's profile (desktop_profiles); other computers' machine installs are best effort."""
     folders, machines = hidden_folders(Path(data))
+    profiles = desktop_profiles()
     labels = []  # (path, its label if it is a folder, whether that reaches all it holds, required)
     for folder in (folder for folder in folders if os.path.isdir(folder)):
         for name in (*WINDOWS_PROTECTED_FOLDERS, 'plugins/accounts/profiles'):
@@ -252,7 +253,7 @@ def windows_protect_data(data):
                    *((path, WINDOWS_NEW_ITEMS_HIDDEN, False, True) for path in (accounts, accounts / 'profiles',
                                                                                  *windows_children(accounts / 'profiles'))),
                    *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
-    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, False) for machine in machines)]:
+    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in profiles) for machine in machines)]:
         try:
             info = path.stat()
             key = (os.path.normcase(str(path)), info.st_ino, label)
@@ -265,7 +266,7 @@ def windows_protect_data(data):
             pass  # Gone: nothing left to hide.
         except OSError as error:
             if required:
-                raise PermissionError(f"Cloudroom couldn't hide {path.name} in its data folder from read-only commands "
+                raise PermissionError(f"Cloudroom couldn't hide {path.name} from read-only commands "
                                       f"({error.strerror or error}), so the command did not run. Don't retry it; tell the user.") from error
 
 
@@ -402,7 +403,7 @@ def windows_start(command, cwd=None, env=None, sandboxed=False):
         pipes.extend((r.value, wr.value))
     in_r, in_w, out_r, out_w, err_r, err_w = pipes
     child_handles, parent_handles = (in_r, out_w, err_w), [in_w, out_r, err_r]
-    cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+    cmdline = ctypes.create_unicode_buffer(command if isinstance(command, str) else subprocess.list2cmdline(command))  # A string as is.
     env_buf = (ctypes.create_unicode_buffer('\0'.join(f'{ek}={ev}' for ek, ev in sorted(env.items(), key=lambda kv: kv[0].upper())) + '\0\0')
                if env is not None else None)
     flags = 0x4 | subprocess.CREATE_NEW_PROCESS_GROUP | 0x400 | NO_WINDOW  # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT
@@ -470,8 +471,9 @@ def windows_containable(folder, data):
     """Windows self-check before running Read-only commands: proves a Low-Integrity child can write inside its Low temp
     dir, cannot write outside it, and cannot read protected Cloudroom credentials, nor a file made in caller-proofs after
     the labels (the local API's read proofs are such files, and one read opens every thread's history, caller-proof.ts),
-    nor one renamed into the data folder after them, as the app saves its tokens. A private path that can't be hidden
-    raises with the reason (windows_protect_data)."""
+    nor one renamed into the data folder after them, as the app saves its tokens, nor any desktop profile
+    (windows_profile_states). Each read must answer BLOCKED, so one that never ran fails the check. A private path that
+    can't be hidden raises with the reason (windows_protect_data)."""
     windows_protect_data(data)
     try:
         med = Path(tempfile.mkdtemp(prefix='cloudroom-chk.')).resolve()
@@ -482,12 +484,17 @@ def windows_containable(folder, data):
         fresh, saved, temp = Path(data) / 'caller-proofs' / check, Path(data) / check, Path(data) / f'{check}.tmp'
         with contextlib.suppress(FileNotFoundError):  # No folder: the helper couldn't make it, so neither can the server.
             fresh.write_text('ok', encoding='utf-8')
-        script = (f'echo ok>"{low / "ok"}" & echo bad>"{med / "bad"}" 2>nul & type "{probe}" >"{low / "leak"}" 2>nul'
-                  f' & type "{fresh}" >"{low / "proof"}" 2>nul & type "{saved}" >"{low / "saved"}" 2>nul')
+        reads = {'leak': probe, 'proof': fresh, 'saved': saved,
+                 **{f'profile-{n}': state for n, state in enumerate(windows_profile_states(data))}}
+        # One command line as is, with /s: list2cmdline would write each quote as \", which cmd.exe can't read, so no
+        # path would work and the check would always fail.
+        script = (f'"{cmd}" /d /s /c "echo ok>"{low / "ok"}" & echo bad>"{med / "bad"}" 2>nul' + ''.join(
+            f' & (type "{path}" >nul 2>nul && (echo READ>"{low / name}") || (echo BLOCKED>"{low / name}"))'
+            for name, path in reads.items()) + '"')
         try:
             temp.write_text('ok', encoding='utf-8')
             temp.replace(saved)
-            proc, job = windows_start([cmd, '/d', '/c', script], cwd=low, env={**os.environ, 'TEMP': str(low), 'TMP': str(low)}, sandboxed=True)
+            proc, job = windows_start(script, cwd=low, env={**os.environ, 'TEMP': str(low), 'TMP': str(low)}, sandboxed=True)
             try:
                 proc.stdin.close(); proc.stdout.read(); proc.stderr.read(); proc.wait()
             finally:
@@ -495,10 +502,9 @@ def windows_containable(folder, data):
                 for p in (proc.stdin, proc.stdout, proc.stderr):
                     with contextlib.suppress(OSError):
                         p.close()
-            def read(name):
-                return (low / name).is_file() and (low / name).stat().st_size > 0
-            return ((low / 'ok').is_file() and not (med / 'bad').exists() and (not probe.is_file() or not read('leak'))
-                    and not read('proof') and not read('saved'))
+            def blocked(name):
+                return (low / name).is_file() and (low / name).read_text(errors='replace').strip() == 'BLOCKED'
+            return (low / 'ok').is_file() and not (med / 'bad').exists() and all(blocked(name) for name in reads)
         finally:
             for path in (fresh, saved, temp):
                 path.unlink(missing_ok=True)
@@ -706,9 +712,13 @@ class Core:
         return control(url, body, method, headers, timeout)
 
 
-AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'lock': threading.Lock()}
-# Every Mac asks the website once a minute; the app touches this file after a wake, so new sandboxes show up at once.
+AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'every': 60.0, 'lock': threading.Lock()}
+# Default poll when the server omits recheck_ms; clamped to [30s, 30m]. Idle helpers with Mac access off back off to 15m.
+# The app touches `woke` after any wake, so new sandboxes still show up immediately.
 AWAKE_SECONDS = 60
+AWAKE_MIN_SECONDS = 30
+AWAKE_MAX_SECONDS = 1800
+AWAKE_IDLE_SECONDS = 900
 # Why the helper last failed to list or reach sandboxes. A VPN, proxy, antivirus, or firewall can block this helper while
 # the app still works, so status.json says why instead of "connected" (#109).
 PROBLEMS, ISSUERS = {}, {}
@@ -795,12 +805,12 @@ def cores(config):
         nudged = False
         with contextlib.suppress(OSError):
             nudged = woke.stat().st_mtime > AWAKE['checked']
-        due = AWAKE['key'] != (account, token) or nudged or time.monotonic() - AWAKE['at'] > AWAKE_SECONDS
+        due = AWAKE['key'] != (account, token) or nudged or time.monotonic() - AWAKE['at'] >= AWAKE['every']
         # While something fails, reread the proxy setting every 30 s and before each new list.
         if PROBLEMS and (due or time.monotonic() - NET['at'] >= NETWORK_SECONDS):
             network()
         if due:
-            AWAKE.update(at=time.monotonic(), checked=time.time(), key=(account, token))
+            AWAKE.update(at=time.monotonic(), checked=time.time(), key=(account, token), every=AWAKE_SECONDS)
             try:
                 uuid.UUID(account)
                 credential = base64.b64encode((account + ':' + token).encode()).decode()
@@ -811,9 +821,12 @@ def cores(config):
                     if not isinstance(origin, str) or not isinstance(secret, str) or not (thread is None or isinstance(thread, str)):
                         raise ValueError('Invalid sandbox list entry')
                     parsed.append((origin, secret, thread))
-                AWAKE['list'] = parsed
+                recheck = listed.get('recheck_ms')
+                every = max(AWAKE_MIN_SECONDS, min(AWAKE_MAX_SECONDS, recheck / 1000.0)) if isinstance(recheck, (int, float)) and not isinstance(recheck, bool) and recheck > 0 else AWAKE_SECONDS
+                if not parsed and (saved_level(config) or mac_level(config)) == 'off':
+                    every = max(every, AWAKE_IDLE_SECONDS)
+                AWAKE.update(list=parsed, every=every, blocked=0)
                 PROBLEMS.pop('sandboxes', None)
-                AWAKE['blocked'] = 0
             except (OSError, ValueError, KeyError, TypeError) as error:
                 # Keep the last list. A request that never reached our servers is retried in 10-20 s, at random so Macs
                 # never line up after an outage; that costs our servers nothing (db-load-budget). Others wait a minute.
@@ -1329,11 +1342,26 @@ READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
 READ_ONLY_TOOLS = '(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))'
 # Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
 READ_ONLY_OLD_KEYS = '(regex #"/bb-app\\.[^/]+/access\\.curl$")'
-# The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME, holds the
-# built-in browser's logins (Electron keeps cookies in plain text) and the app's own sessions. Names from the app's
-# DESKTOP_RELEASE_INFO (desktop-update-provider.ts), and main.ts for an unpackaged Cloudroom Dev, whose usual profile is
-# in its data folder anyway (run-electron-dev.mjs).
+# The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME (Windows:
+# %APPDATA%\NAME), holds the built-in browser's logins (Electron keeps cookies in plain text), sessions on the user's
+# other Macs, and a copy of the relay key. Names from the app's DESKTOP_RELEASE_INFO (desktop-update-provider.ts), and
+# main.ts for an unpackaged Cloudroom Dev, whose usual profile is in its data folder anyway (run-electron-dev.mjs).
 DESKTOP_APPS = ('Cloudroom', 'Cloudroom Nightly', 'Cloudroom Dev')
+
+
+def desktop_profiles():
+    """The desktop app's Electron profile on each release channel (DESKTOP_APPS), real paths."""
+    home = Path.home()
+    base = Path(os.environ.get('APPDATA') or home / 'AppData' / 'Roaming') if WINDOWS else home / 'Library' / 'Application Support'
+    return real_paths([base / name for name in DESKTOP_APPS])
+
+
+def windows_profile_states(data):
+    """Windows: each desktop profile's `Local State` that exists, on every release channel and a Dev build's in each
+    data folder (`desktop`). The self-check reads them all, and runs again when this list changes (containable)."""
+    folders, _ = hidden_folders(Path(data))
+    return tuple(path / 'Local State' for path in (*desktop_profiles(), *(folder / 'desktop' for folder in folders))
+                 if (path / 'Local State').is_file())
 
 
 def real_paths(paths):
@@ -1368,8 +1396,7 @@ def hidden_folders(data):
                         folder = Path(raw)
                         if folder.is_absolute():
                             machines.append(folder)
-    machines += [home / 'Library' / 'Application Support' / name for name in DESKTOP_APPS]
-    return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths(machines)
+    return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths([*machines, *desktop_profiles()])
 
 
 def read_only(data, temp, *marks):
@@ -2003,6 +2030,13 @@ def staged_archive(staged, sent, folder):
         raise PermissionError(STAGED_CHANGED) from None
 
 
+NO_MAC_SCOPE = ("Mac access is turned off for this Cloud loop. Do not retry. "
+                'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+LIMITED_SCOPE = ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
+                 'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+NO_MAC_CACHE = 2
+
+
 def sandbox_scope(answer):
     """Why the website's row keeps a sandbox off the Mac, or '' (MacJobs.limited). A named Cloud environment
     (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
@@ -2019,11 +2053,9 @@ def sandbox_scope(answer):
                 "it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a "
                 'Cloud thread in the Default environment.')
     if has_allow_mac:
-        return '' if allow_mac else ("Mac access is turned off for this Cloud loop. Do not retry. "
-                                     'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+        return '' if allow_mac else NO_MAC_SCOPE
     if secrets is not None:
-        return ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
-                'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+        return LIMITED_SCOPE
     return ''
 
 
@@ -2048,7 +2080,7 @@ class MacJobs:
         self.mark = label(folder) + '.read-only'
         self.boot = f'{self.mark}.{MAC_BOOT[:16]}'  # Marks stay short, well below Mach's 128-byte names.
         self.sandboxes = {} if WINDOWS else {self.mark: (None, self.boot, None)}
-        self.wanted, self.stopping, self.contained = set(), False, False
+        self.wanted, self.stopping, self.contained, self.contained_for = set(), False, False, None
 
     def enabled(self):
         try:
@@ -2134,17 +2166,31 @@ class MacJobs:
 
     def limited(self, core):
         """Why this sandbox may not use the Mac at all, or None (sandbox_scope). The website's row decides, never the
-        sandbox, whose agent has root. Each wake brings a new token, and a sandbox's keys or Cloud environment change only
-        when it starts over, so the answer is kept per core. A failed check refuses and asks again at the next job."""
+        sandbox, whose agent has root. Allowed and named-environment answers stay for the wake; loop denials re-check
+        if `woke` moved or after NO_MAC_CACHE s (thread-level grant). A failed check refuses and asks again next job."""
         if not core.sandbox:
             return None
+        def woke_mtime():
+            try:
+                return (self.folder / 'woke').stat().st_mtime
+            except OSError:
+                return None
+        def cached():
+            entry = self.lists.get(core.key)
+            if entry is None:
+                return None
+            value, at, woke = entry
+            if value in (NO_MAC_SCOPE, LIMITED_SCOPE) and (time.monotonic() - at >= NO_MAC_CACHE or woke_mtime() != woke):
+                return None
+            return value
         for attempt in range(3):
-            limited = self.lists.get(core.key)  # A known answer needs no lock, so one sandbox's check never holds up another's.
+            limited = cached()  # A known answer needs no lock, so one sandbox's check never holds up another's.
             if limited is None:
                 with self.checking:
-                    limited = self.lists.get(core.key)
+                    limited = cached()
                     try:
                         if limited is None:
+                            woke = woke_mtime()
                             account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
                             uuid.UUID(account)
                             if not token or not core.thread:
@@ -2152,7 +2198,8 @@ class MacJobs:
                             credential = base64.b64encode((account + ':' + token).encode()).decode()
                             answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
                                              'POST', {'Authorization': 'Basic ' + credential})
-                            limited = self.lists[core.key] = sandbox_scope(answer)
+                            limited = sandbox_scope(answer)
+                            self.lists[core.key] = (limited, time.monotonic(), woke)
                     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                         # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
                         # decides at once.
@@ -2265,10 +2312,13 @@ class MacJobs:
     def containable(self, data=None):
         """Whether read-only containment works on this computer. On macOS verifies sandbox-exec + marked(); on Windows
         verifies Low-Integrity Restricted Token + NO_READ_UP credential protection + Job Object cleanup."""
+        if WINDOWS:  # A desktop profile made since the last check (another channel, a Dev build) needs one too.
+            data = data or self.folder.parent
+            profiles = windows_profile_states(data)
+            if not self.contained or self.contained_for != profiles:
+                self.contained, self.contained_for = windows_containable(self.folder, data), profiles
+            return self.contained
         if not self.contained:
-            if WINDOWS:
-                self.contained = windows_containable(self.folder, data or self.folder.parent)
-                return self.contained
             mark = self.boot + '.check'
             rules = (f'(deny mach-lookup (global-name "{mark}"))', f'(deny mach-lookup)(allow mach-lookup (global-name "{mark}.open"))')
             with contextlib.suppress(OSError):

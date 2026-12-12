@@ -297,6 +297,12 @@ const signInLink = (output: string): string | null => {
 /** What Google shows after sign-in: one line of printable text. */
 export const isAgyCode = (code: string) => /^[!-~]{1,4096}$/.test(code.trim());
 
+// agy's sign-in needs a Unix terminal (`script`), which Windows lacks (#3437).
+export function assertAgyLoginSupported(): void {
+  if (process.platform === "win32")
+    throw new Error("Adding Antigravity accounts works on macOS and Linux for now.");
+}
+
 /** Google's sign-in for an added account: agy prints a link, the user pastes back the code Google shows, and agy
  *  saves the login in the account's own HOME. The same terminal flow Cloud uses (web/antigravity-login.py).
  *  `mac` signs in this computer's own login instead: the real HOME, saved where agy keeps it (the Keychain). */
@@ -304,10 +310,10 @@ export class AntigravityLogin {
   private readonly runs = new Map<string, Run>();
 
   async start(home: string, mac = false): Promise<{ sessionId: string; authorizeUrl: string }> {
+    // Checked first: an agy that is installed but not found must not ask Windows users to install it again (#3437).
+    assertAgyLoginSupported();
     const agy = findCliExecutable("agy");
     if (!agy) throw new Error("Install Antigravity on this computer, then try again.");
-    if (process.platform === "win32")
-      throw new Error("Adding Antigravity accounts works on macOS and Linux for now.");
     const command = 'stty cols 4000 2>/dev/null; exec "$AGY_BIN" acp --login --disable-telemetry';
     // `script` gives agy the terminal its sign-in needs. It takes the code from a pipe (`cat`; macOS `script` refuses
     // Node's socket), and the whole group ends with it, as in spawnInTerminal.

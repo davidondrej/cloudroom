@@ -83,6 +83,12 @@ function forwardableHeaders(headers: Headers): HeaderPair[] {
   return pairs;
 }
 
+function declaredLength(headers: HeaderPair[]): number | null {
+  const values = headers.filter(([name]) => name.toLowerCase() === "content-length").map(([, value]) => value.trim());
+  if (values.length !== 1 || !/^\d{1,15}$/.test(values[0])) return null;
+  return Number(values[0]);
+}
+
 function isStaticAppRequest(request: Request, url: URL, target: string | undefined): boolean {
   if (target !== undefined) return false;
   if (request.method !== "GET" && request.method !== "HEAD") return false;
@@ -131,6 +137,8 @@ interface PendingHttp {
   /** A bodyless GET or HEAD can be sent once more on the next tunnel, if the Mac hadn't answered when the tunnel dropped. */
   resend: OpenHttp | null;
   held: boolean;
+  /** A HEAD answer carries the GET's content-length but no body, so it can't be held to that length. */
+  isHead: boolean;
 }
 
 export class TunnelDO {
@@ -598,6 +606,7 @@ export class TunnelDO {
         deadline,
         resend: !hasBody && (request.method === "GET" || request.method === "HEAD") ? open : null,
         held: false,
+        isHead: request.method === "HEAD",
       });
     });
 
@@ -804,10 +813,12 @@ export class TunnelDO {
           entry.resolve(new Response(null, { status: frame.status, headers }));
           return;
         }
-        const { readable, writable } = new TransformStream<
-          Uint8Array,
-          Uint8Array
-        >();
+        // A known length rides along, so a body cut short mid-relay fails at the visitor instead of ending as a clean 200 (#4103).
+        const length = entry.isHead ? null : declaredLength(headers);
+        const { readable, writable } =
+          length === null
+            ? new TransformStream<Uint8Array, Uint8Array>()
+            : new FixedLengthStream(length);
         let response: Response;
         try {
           response = relayedResponse(readable, frame.status, headers);

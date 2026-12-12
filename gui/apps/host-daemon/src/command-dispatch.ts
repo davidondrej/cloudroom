@@ -667,6 +667,8 @@ const commandHandlers: CommandHandlerMap = {
     const endAgentTree = await listAgentTree(command.threadId, serverUrl);
     await options.runtimeManager
       .reapIdleProviderSessions({
+        // Archived or stopped, the agent must not wake for a finished job (#4194).
+        endBackgroundWork: true,
         idleForMs: 0,
         nowMs: Date.now(),
         threadId: command.threadId,
@@ -677,8 +679,8 @@ const commandHandlers: CommandHandlerMap = {
           "Freeing an archived thread's agent session failed",
         ),
       );
-    // A session kept for its background work or a running command still runs,
-    // and so does a message edit's staged rewind until it is discarded.
+    // A session kept for a running command still runs, and so does a message
+    // edit's staged rewind until it is discarded.
     const freed = !options.runtimeManager.holdsThreadAgent(command.threadId);
     const stopped =
       (freed ? await endAgentTree() : 0) +
@@ -837,6 +839,7 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
       options.listModels({
         ...args,
         ...(command.restart ? { restart: true } : {}),
+        ...(command.fresh ? { fresh: true } : {}),
       }),
     ),
   "provider.health": (command, options) =>

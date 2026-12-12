@@ -98,6 +98,12 @@ function serveMac(ws: ClientWebSocket): void {
     if (frame.path === "/hang-html") {
       return;
     }
+    if (frame.path === "/install/room-runtime.tgz?cut") {
+      send({ type: "resp-head", streamId: frame.streamId, status: 200, headers: [["content-length", "1000"]] });
+      send({ type: "body-chunk", streamId: frame.streamId, data: new Uint8Array(400) });
+      send({ type: "close-stream", streamId: frame.streamId, code: 1011, reason: "origin reset" });
+      return;
+    }
     if (frame.path === "/assets/edge-only-bundle.js" || frame.path === "/assets/missing.js") {
       send({ type: "resp-head", streamId: frame.streamId, status: 404, headers: [["content-type", "text/plain"]] });
       send({ type: "body-end", streamId: frame.streamId });
@@ -276,6 +282,13 @@ describe("Cloudroom Connect relay", () => {
     const unchanged = await fetchRelay(`${mac}/install/room-runtime.tgz`, { headers: { "if-none-match": '"sha256-1"' } });
     expect(unchanged.status).toBe(304);
     expect(unchanged.headers.get("etag")).toBe('"sha256-1"');
+  });
+
+  it("keeps the Mac's content-length on a download, so a body cut short mid-relay fails instead of ending as a clean 200 (#4103)", async () => {
+    const download = await fetchRelay(`https://${handle}.${BASE}/install/room-runtime.tgz?cut`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-length")).toBe("1000");
+    await expect(download.arrayBuffer()).rejects.toThrow();
   });
 
   it("lets no other cloudroom.run address frame the app, a Mac, or a relay page", async () => {
@@ -1449,7 +1462,9 @@ describe("Cloudroom Connect relay", () => {
     const page = await read;
     expect(page.status).toBe(502);
     expect(page.headers.get("cache-control")).toBe("no-store");
-    expect(await page.text()).toContain("Reconnecting to your Mac");
+    const html = await page.text();
+    expect(html).toContain("Reconnecting to your computer");
+    expect(html).not.toContain("Mac"); // Windows and Linux hosts use this page too (#3959).
   });
 
   it("shows the offline page when the Mac is not connected", async () => {
@@ -1462,7 +1477,9 @@ describe("Cloudroom Connect relay", () => {
     });
     expect(page.status).toBe(503);
     expect(page.headers.get(OFFLINE_HEADER)).toBe("1");
-    expect(await page.text()).toContain("Your Mac is offline");
+    const html = await page.text();
+    expect(html).toContain("Your computer is offline");
+    expect(html).not.toContain("Mac");
     const fromOtherAddress = await fetchRelay(`https://${handle}.${BASE}/`, {
       headers: { ...HTML, cookie, "mf-sec-fetch-mode": "navigate", "sec-fetch-site": "same-site" },
     });

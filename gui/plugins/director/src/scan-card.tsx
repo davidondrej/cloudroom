@@ -4,7 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroo
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { DEFAULT_GOAL, directorState, isAutonomous, qualifiesForPostScanAutonomous } from "./learn.js";
 import { Glyph, message, useDirector } from "./parts.js";
-import type { ScanItem } from "./scan.js";
+import { isPackItem, ownCount, type ScanItem } from "./scan.js";
 
 const DEFAULT_TINT = "#a78bfa";
 const EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
@@ -302,6 +302,7 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [offerOpen, setOfferOpen] = useState(false);
+  const [packOpen, setPackOpen] = useState(false);
   const offerTimer = useRef<number | null>(null);
 
   useEffect(
@@ -311,7 +312,9 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
     [],
   );
 
-  const groups = useMemo(() => (scan ? groupItems(scan.items) : []), [scan]);
+  const groups = useMemo(() => (scan ? groupItems(scan.items.filter((item) => !isPackItem(item))) : []), [scan]);
+  /** David's starter pack, when this card offers it (docs/scopes/director-lessons-pack.md). */
+  const pack = useMemo(() => (scan ? scan.items.filter(isPackItem) : []), [scan]);
 
   if (view === null) {
     return (
@@ -357,17 +360,67 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
     });
   };
 
+  const packKept = pack.filter((item) => isKept(item.id)).length;
+  /** The pack's own row ticks or drops all of it. */
+  const togglePack = () => {
+    if (saved || saving) return;
+    setError(null);
+    setDropped((prev) => {
+      const next = new Set(prev);
+      for (const item of pack) {
+        if (packKept > 0) next.add(item.id);
+        else next.delete(item.id);
+      }
+      return next;
+    });
+  };
+  const rowStyle = (on: boolean): CSSProperties =>
+    on
+      ? { background: `linear-gradient(90deg, ${wash(15)} 0%, ${wash(6)} 60%, transparent 100%)`, borderColor: wash(30) }
+      : { background: "transparent", borderColor: "var(--border)", opacity: 0.52 };
+  const tick = (on: boolean) => (
+    <span
+      className="flex size-4.5 shrink-0 items-center justify-center rounded-full transition-colors"
+      style={on ? { background: tint, color: "#141414" } : { background: "var(--state-hover)", color: "var(--muted-foreground)" }}
+    >
+      <Icon name={on ? "Check" : "X"} className="size-3 stroke-[2.75]" />
+    </span>
+  );
+  const title = (on: boolean) => `block text-[13px] font-medium leading-tight ${on ? "text-foreground" : "text-muted-foreground line-through"}`;
+  /** One learning: the rule with what the Director noticed, or the rule alone on one line. */
+  const row = (item: ScanItem, slim = false) => {
+    const on = isKept(item.id);
+    return (
+      <button
+        key={item.id}
+        type="button"
+        disabled={saved || saving}
+        aria-pressed={on}
+        onClick={() => toggle(item.id)}
+        className={`flex w-full items-center gap-3 rounded-xl border px-3.5 text-left transition-colors ${slim ? "py-1.5" : "py-2"} ${saved ? "cursor-default" : "cursor-pointer"}`}
+        style={rowStyle(on)}
+      >
+        {tick(on)}
+        <span className="min-w-0 flex-1">
+          <span className={title(on)}>{item.lesson}</span>
+          {slim ? null : <span className="mt-0.5 block text-[12px] leading-snug text-muted-foreground">{item.observation}</span>}
+        </span>
+      </button>
+    );
+  };
+
   const onSave = () => {
     if (saved || saving || keptCount === 0) return;
     setSaving(true);
     setError(null);
-    const totalCount = scan.items.length;
+    const keptOwn = ownCount(keptIds.map((id) => ({ id })));
+    const totalOwn = ownCount(scan.items);
     rpc
       .call("saveScan", { id: scan.id, keptIds })
       .then((nextView) => {
         setView(nextView);
         if (
-          qualifiesForPostScanAutonomous(keptCount, totalCount) &&
+          qualifiesForPostScanAutonomous(keptOwn, totalOwn) &&
           directorState(nextView.config, nextView.learned) !== "autonomous"
         ) {
           offerTimer.current = window.setTimeout(() => {
@@ -430,58 +483,43 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
                 <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
                   {group.label}
                 </div>
-                <div className="space-y-1.5">
-                  {group.items.map((item) => {
-                    const on = isKept(item.id);
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        disabled={saved || saving}
-                        aria-pressed={on}
-                        onClick={() => toggle(item.id)}
-                        className={`flex w-full items-center gap-3 rounded-xl border px-3.5 py-2 text-left transition-colors ${saved ? "cursor-default" : "cursor-pointer"}`}
-                        style={
-                          on
-                            ? {
-                                background: `linear-gradient(90deg, ${wash(15)} 0%, ${wash(6)} 60%, transparent 100%)`,
-                                borderColor: wash(30),
-                              }
-                            : {
-                                background: "transparent",
-                                borderColor: "var(--border)",
-                                opacity: 0.52,
-                              }
-                        }
-                      >
-                        <span
-                          className="flex size-4.5 shrink-0 items-center justify-center rounded-full transition-colors"
-                          style={
-                            on
-                              ? { background: tint, color: "#141414" }
-                              : { background: "var(--state-hover)", color: "var(--muted-foreground)" }
-                          }
-                        >
-                          <Icon name={on ? "Check" : "X"} className="size-3 stroke-[2.75]" />
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span
-                            className={`block text-[13px] font-medium leading-tight ${
-                              on ? "text-foreground" : "text-muted-foreground line-through"
-                            }`}
-                          >
-                            {item.lesson}
-                          </span>
-                          <span className="mt-0.5 block text-[12px] leading-snug text-muted-foreground">
-                            {item.observation}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <div className="space-y-1.5">{group.items.map((item) => row(item))}</div>
               </div>
             ))}
+
+            {pack.length > 0 ? (
+              <div>
+                <div className="mb-1.5 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                  <span>David’s starter pack</span>
+                  <span className="font-normal normal-case tracking-normal text-subtle-foreground">· what Cloudroom’s founder taught his Director</span>
+                </div>
+                <div className="flex items-center rounded-xl border transition-colors" style={rowStyle(packKept > 0)}>
+                  <button
+                    type="button"
+                    disabled={saved || saving}
+                    aria-pressed={packKept > 0}
+                    onClick={togglePack}
+                    className={`flex min-w-0 flex-1 items-center gap-3 py-1.5 pl-3.5 text-left ${saved ? "cursor-default" : "cursor-pointer"}`}
+                  >
+                    {tick(packKept > 0)}
+                    <span className={`min-w-0 flex-1 truncate ${title(packKept > 0)}`}>
+                      {packKept === 0 || packKept === pack.length ? pack.length : `${packKept} of ${pack.length}`} lessons to start with
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-expanded={packOpen}
+                    onClick={() => setPackOpen((open) => !open)}
+                    className="mr-1.5 h-7 shrink-0 cursor-pointer rounded-lg px-2.5 text-[12.5px] font-medium text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+                  >
+                    {packOpen ? "Hide" : "Show"}
+                  </button>
+                </div>
+                <div style={foldStyle(packOpen)} inert={!packOpen}>
+                  <div className="min-h-0 space-y-1.5 overflow-hidden pl-7 pt-1.5">{pack.map((item) => row(item, true))}</div>
+                </div>
+              </div>
+            ) : null}
 
             {error ? (
               <p className="text-xs text-destructive" role="alert">

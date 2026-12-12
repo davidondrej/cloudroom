@@ -26,6 +26,7 @@ import { CopyButton } from "@/components/ui/copy-button.js";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
 import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
 import { TruncateStart } from "@/components/ui/truncate-start.js";
+import { useFileManagerName } from "@/hooks/useHostDaemon";
 import { HttpError } from "@/lib/api";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
 import {
@@ -118,6 +119,31 @@ function toAbsoluteUrl(url: string): string {
   return typeof window === "undefined"
     ? url
     : new URL(url, window.location.href).toString();
+}
+
+// Only a preview that can reveal asks this computer's platform, to name its file manager.
+function RevealButton({ onClick }: { onClick: () => void }) {
+  const label = `Open in ${useFileManagerName()}`;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className={cn(
+            HEADER_ICON_BTN_CLASS,
+            "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
+          )}
+          onClick={onClick}
+          aria-label={label}
+        >
+          <Icon name="FolderOpen" aria-hidden />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
+  );
 }
 
 function FilePreviewHeader({
@@ -317,24 +343,7 @@ function FilePreviewHeader({
             ) : null}
 
             {onRevealInFinder && copyPath ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      HEADER_ICON_BTN_CLASS,
-                      "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-                    )}
-                    onClick={() => onRevealInFinder(copyPath)}
-                    aria-label="Open in Finder"
-                  >
-                    <Icon name="FolderOpen" aria-hidden />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">Open in Finder</TooltipContent>
-              </Tooltip>
+              <RevealButton onClick={() => onRevealInFinder(copyPath)} />
             ) : null}
           </div>
 

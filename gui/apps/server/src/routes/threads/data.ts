@@ -59,6 +59,7 @@ import {
 import { callHostRetryableOnlineRpc } from "../../services/hosts/online-rpc.js";
 import {
   createDaemonFileContentResponse,
+  remapDaemonFileRouteError,
   setUntrustedFileHeaders,
   type DaemonFileReadResult,
   serveDaemonFileContent,
@@ -1036,6 +1037,22 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         command: { type: "host.paths_exist", paths: payload.paths },
       }),
     );
+  });
+
+  get(routes.hostFileMetadata, async (context, query) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (isCloudThread(thread) || !thread.environmentId) {
+      throwThreadEnvironmentUnavailable(
+        threadEnvironmentUnavailableDetails("never_attached", null),
+      );
+    }
+    const environment = requireEnvironment(deps.db, thread.environmentId);
+    const metadata = await callHostRetryableOnlineRpc(deps, {
+      hostId: environment.hostId,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      command: { type: "host.file_metadata", path: query.path },
+    }).catch(remapDaemonFileRouteError);
+    return context.json(metadata);
   });
 
   get(routes.hostFileContent, async (context, query) => {

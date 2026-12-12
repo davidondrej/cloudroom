@@ -324,6 +324,7 @@ async function stopThread(providerThreadId: string): Promise<void> {
 
 async function startThreadResponse(
   envVars: Record<string, string>,
+  model?: string,
 ): Promise<BridgeJsonRpcOutputMessage> {
   nextThreadSerial += 1;
   const id = sendRequest("thread/start", {
@@ -331,6 +332,7 @@ async function startThreadResponse(
     cwd: workspaceDir,
     instructionMode: "append",
     options: executionOptions({
+      ...(model === undefined ? {} : { model }),
       providerOptions: { acpLaunchSpec: acpLaunchSpec({ envVars }) },
     }),
   });
@@ -389,10 +391,11 @@ function contextWindowDeltasFor(
 }
 
 function sendModelList(
-  args: AgentLaunchArgs & { modelLines?: string } = {},
+  args: AgentLaunchArgs & { modelLines?: string; fresh?: boolean } = {},
 ): number {
-  const { modelLines, ...launch } = args;
+  const { modelLines, fresh, ...launch } = args;
   return sendRequest("model/list", {
+    ...(fresh ? { fresh: true } : {}),
     providerOptions: {
       ...(launch.dialectId ? { acpDialect: launch.dialectId } : {}),
       ...(launch.parameterizedModelPicker === true
@@ -1328,6 +1331,59 @@ describe("acp bridge", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("lists the agent's models past its 60 s cache when asked for a fresh list (#1236)", async () => {
+    // OpenCode's list changed (opencode/ ids became opencode-go/): the cached list still offers the refused id.
+    const modelsFile = join(workspaceDir, "models.txt");
+    const envVars = {
+      FAKE_ACP_MODEL_CONFIG: "1",
+      FAKE_ACP_MODELS_FILE: modelsFile,
+    };
+    const listed = async (fresh?: boolean) =>
+      JSON.stringify(
+        (await waitForResponse(sendModelList({ envVars, fresh }))).result,
+      );
+    expect(await listed()).toContain('"fake/strong"');
+
+    writeFileSync(modelsFile, "fake/default,fake/new");
+    expect((await startThreadResponse(envVars, "fake/strong")).error).toEqual({
+      code: -32000,
+      message:
+        'Model "fake/strong" rejected: model not found: fake/strong. This session offers: fake/default, fake/new.',
+      data: { reason: "model_rejected" },
+    });
+    expect(await listed()).toContain('"fake/strong"');
+    const relisted = await listed(true);
+    expect(relisted).toContain('"fake/new"');
+    expect(relisted).not.toContain('"fake/strong"');
+  });
+
+  it("caches no list from a discovery that began before a fresh one (#1236)", async () => {
+    const launchLog = join(workspaceDir, "discovery-launches.txt");
+    const envVars = {
+      FAKE_ACP_MODEL_CONFIG: "1",
+      FAKE_ACP_LAUNCH_LOG: launchLog,
+      FAKE_ACP_SESSION_NEW_DELAY_MS: "1000",
+    };
+    const launches = () =>
+      existsSync(launchLog)
+        ? readFileSync(launchLog, "utf8").trim().split("\n").length
+        : 0;
+
+    const older = sendModelList({ envVars });
+    await waitFor(
+      () => (launches() === 1 ? true : undefined),
+      "the older discovery to start",
+    );
+    await new Promise((resolveTick) => realSetTimeout(resolveTick, 400));
+    const fresh = sendModelList({ envVars, fresh: true });
+    await waitForResponse(older);
+    // While the fresh one still runs, the older list must not answer the next read.
+    expect(findResponse(fresh)).toBeUndefined();
+    await waitForResponse(sendModelList({ envVars }));
+    expect(launches()).toBe(3);
+    await waitForResponse(fresh);
   });
 
   // A list the stop cut short fails, so the server keeps its last good one rather than "Agent default".
@@ -3629,6 +3685,38 @@ describe("acp bridge", () => {
     }
   });
 
+  it("keeps an older skill folder readable in accept-edits after a newer catalog (#4264)", async () => {
+    const stage = mkdtempSync(join(tmpdir(), "bb-acp-skill-stage-"));
+    const skillFile = join(stage, "old", "demo", "SKILL.md");
+    mkdirSync(dirname(skillFile), { recursive: true });
+    writeFileSync(skillFile, "demo skill\n");
+    const configure = async (name: string) => {
+      const id = sendRequest("skills/configure", {
+        roots: [{ id: name, path: join(stage, name), skills: [] }],
+      });
+      expect((await waitForResponse(id)).error).toBeUndefined();
+    };
+    try {
+      await configure("old");
+      const { providerThreadId } = await startThread({
+        permissionMode: "accept-edits",
+        permissionEscalation: "ask",
+        envVars: { FAKE_ACP_READ_PATH: skillFile },
+      });
+      await configure("new");
+      const turnId = sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "read-file", mentions: [] }],
+      });
+      await waitForResponse(turnId);
+      await waitForTurnCompleted();
+
+      expect(agentMessageTexts()).toContain("read:demo skill\n");
+    } finally {
+      await waitForResponse(sendRequest("skills/configure", { roots: [] }));
+      rmSync(stage, { recursive: true, force: true });
+    }
+  });
+
   it("denies accept-edits writes through a workspace symlink that points outside", async () => {
     const outsideDir = mkdtempSync(join(tmpdir(), "bb-acp-outside-"));
     const outsideFile = join(outsideDir, "outside.txt");
@@ -4273,6 +4361,33 @@ describe("acp bridge", () => {
     await waitForTurnCompleted();
 
     expect(threadEventsOfType("turn/input/accepted")).toHaveLength(1);
+    startedProviderThreadIds.pop();
+  });
+
+  it("closes Antigravity's background command when the session is released (#4194)", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      envVars: { HOME: workspaceDir },
+    });
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "background-command", mentions: [] }],
+    });
+    await waitForTurnCompleted();
+    const taskStatuses = () =>
+      threadEvents().flatMap((event) => {
+        const item = event.item as { type?: string; taskStatus?: string };
+        return item?.type === "backgroundTask" ? [item.taskStatus] : [];
+      });
+    expect(taskStatuses()).toEqual(["running"]);
+
+    const stopId = sendRequest("thread/stop", {
+      threadId: roomThreadIdFor(providerThreadId),
+      providerThreadId,
+      intent: "release",
+      activeTurnId: null,
+    });
+    await waitForResponse(stopId);
+    expect(taskStatuses()).toEqual(["running", "stopped"]);
     startedProviderThreadIds.pop();
   });
 

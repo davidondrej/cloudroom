@@ -115,6 +115,12 @@ export interface AcpDialect {
   mayBeLimitNotice?(reply: string): boolean;
   // A clearer error when the agent fails to start; `command` is the launched executable.
   startError?(message: string, command: string): string | undefined;
+  // Hold a recognized diagnostic until the prompt settles. Only replace it on a matching RPC failure.
+  failureNotice?(text: string, error?: {
+    code: number | undefined;
+    message: string;
+    httpStatus: number | undefined;
+  }): string | undefined;
   // A clearer error when a turn fails with an opaque JSON-RPC error response.
   formatTurnError?(message: string): string | undefined;
   // Switch model/reasoning in place via session/set_model without tearing down the session.
@@ -725,11 +731,37 @@ function hermesStartError(message: string): string | undefined {
   return undefined;
 }
 
+// Hermes sends the explanation as an assistant message before a generic JSON-RPC failure.
+// Only fixed copy can enter the error path. The message can include arbitrary provider or chat text.
+const HERMES_TURN_FAILED = /\badmitted_turn_failed\b/i;
+const hermesFailureNotice: AcpDialect["failureNotice"] = (text, error) => {
+  if (error && (error.code !== -32603 || !HERMES_TURN_FAILED.test(error.message))) return undefined;
+  const reply = text.trimStart();
+  const status = error?.httpStatus;
+  if (status === 401 || (status === undefined && /^.{1,100} rejected your (?:API key|sign-in), so the model can't be reached\./u.test(reply))) {
+    return "Hermes's provider rejected your login. Run 'hermes model' to sign in again or update your API key.";
+  }
+  if (status === 402 || (status === undefined && reply.startsWith("Billing or credits exhausted:"))) {
+    return "Hermes's provider reported a billing or credit limit. Check your provider balance or switch models.";
+  }
+  if (status !== undefined && status >= 500) {
+    return "The Hermes model server failed to answer. Retry or check the server logs.";
+  }
+  if (reply.startsWith("The model server rejected this request as too large")) {
+    return "The model server rejected the request as too large. Retry or check the server's context window.";
+  }
+  if (/^Model '[^'\n]+' isn't available on .+?\. Pick a different model/u.test(reply)) {
+    return "This model is unavailable on your Hermes provider. Choose another model with 'hermes model'.";
+  }
+  if (/^.{1,100} rejected this request as malformed, so the model didn't answer\./u.test(reply)) {
+    return "The model server rejected the request. Check 'hermes logs errors' for the cause or switch models.";
+  }
+  return undefined;
+};
+
 function hermesTurnError(message: string): string | undefined {
-  // Hermes's gateway sends only this code when a turn raises; the reason (such as the provider's
-  // insufficient_credits_for_paid_model) goes only to its errors.log, which `hermes logs errors` reads on every OS (#3181).
-  if (/\badmitted_turn_failed\b/i.test(message)) {
-    return `Hermes's gateway failed the turn and kept the reason in its own log (${message}). Run 'hermes logs errors' in a terminal to see why.`;
+  if (HERMES_TURN_FAILED.test(message)) {
+    return `Hermes's gateway failed the turn (${message}). Run 'hermes logs errors' in a terminal to see why.`;
   }
   if (/Gateway draining:\s*update_paused|\bGateway draining\b/i.test(message)) {
     return `Hermes's gateway paused for an update (${message}). Wait a few seconds and send your message again.`;
@@ -772,6 +804,7 @@ export const HERMES_ACP_DIALECT: AcpDialect = {
   isBusySession: (message) =>
     /Session is busy|Gateway draining:\s*update_paused/i.test(message),
   startError: hermesStartError,
+  failureNotice: hermesFailureNotice,
   formatTurnError: hermesTurnError,
   switchesModelInPlace: true,
 };

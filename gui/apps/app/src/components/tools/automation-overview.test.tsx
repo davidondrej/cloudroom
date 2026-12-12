@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -18,6 +19,7 @@ import type {
 } from "room-plugin-automations/rpc-types";
 
 vi.mock("@cloudroom/plugin-sdk/app", () => ({
+  useRpc: () => ({ call: () => new Promise(() => {}) }),
   experimental_ProviderIcon: ({ provider }: { provider: { id: string } }) => (
     <span data-provider-icon={provider.id} />
   ),
@@ -517,6 +519,33 @@ describe("AutomationOverviewView", () => {
     expect(row("Plain script").textContent).toContain("Script");
     expect(screen.getAllByText("bb")).toHaveLength(1);
     expect(screen.getByText("3 loops running")).toBeTruthy();
+  });
+
+  it("waits for Cloud before showing Local loops, but at most a few seconds", () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <AutomationOverviewView
+          entries={INSTALLED_AUTOMATIONS}
+          error={null}
+          onRetry={() => {}}
+          onOpenDetail={() => {}}
+          onEnabledChange={async () => {}}
+          onPriorityChange={async () => {}}
+          onCreateViaChat={() => {}}
+          activeMode="installed"
+          onModeChange={() => {}}
+          cloud={{ rows: [], status: "loading", actions: {} as never }}
+        />,
+      );
+      expect(screen.queryByText("Nightly digest")).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      expect(screen.getByText("Nightly digest")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows Personal as project membership and keeps it searchable", async () => {

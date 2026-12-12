@@ -79,7 +79,7 @@ async function localActiveRecurringLoops(plugins: PluginService): Promise<number
 /** Active recurring Cloud loops (ignoring one-time wake/CI timers), cached 15 minutes per account. */
 async function cloudActiveRecurringLoops(deps: AppDeps, userId: string, now: number): Promise<number | null> {
   if (cloudCache?.userId === userId && now - cloudCache.at < CLOUD_CACHE_MS) return cloudCache.count;
-  const listed = await cloudroom(deps).sandboxes.automations({ action: "list" }).catch(() => null);
+  const listed = await cloudroom(deps).sandboxes.automations({ action: "list" }, { cached: true }).catch(() => null);
   if (!listed || typeof listed !== "object") return null;
   const rows = ((listed as { automations?: unknown }).automations ?? []) as CloudLoop[];
   const count = rows.filter((loop) => loop.enabled !== false && !(loop.run_at && !loop.cron)).length;

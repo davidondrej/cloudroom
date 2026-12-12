@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -7,6 +7,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
+import type { AppShortcutPresentation } from "../../lib/app-keybindings";
 import type { EMOJI_GROUPS } from "../../lib/emoji-data";
 
 type EmojiGroups = typeof EMOJI_GROUPS;
@@ -42,20 +43,28 @@ function searchEmojis(groups: EmojiGroups, query: string): Emoji[] {
 }
 
 interface EmojiPickerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  searchRef: RefObject<HTMLInputElement | null>;
+  shortcut: AppShortcutPresentation;
   onPick: (emoji: string) => void;
-  /** Runs as the popup opens, before focus moves to its search field. */
-  onOpen?: () => void;
   disabled?: boolean;
 }
 
-export function EmojiPicker({ onPick, onOpen, disabled }: EmojiPickerProps) {
-  const [open, setOpen] = useState(false);
+export function EmojiPicker({
+  open,
+  onOpenChange,
+  searchRef,
+  shortcut,
+  onPick,
+  disabled,
+}: EmojiPickerProps) {
   const [groups, setGroups] = useState<EmojiGroups | null>(null);
   const [query, setQuery] = useState("");
   const [hovered, setHovered] = useState<Emoji | null>(null);
   const [activeGroup, setActiveGroup] = useState(0);
-  const searchRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (open && !groups) void loadEmojiGroups().then(setGroups);
@@ -66,12 +75,11 @@ export function EmojiPicker({ onPick, onOpen, disabled }: EmojiPickerProps) {
 
   const pick = (emoji: string) => {
     onPick(emoji);
-    setOpen(false);
+    handleOpenChange(false);
   };
 
   const handleOpenChange = (next: boolean) => {
-    if (next) onOpen?.();
-    setOpen(next);
+    onOpenChange(next);
     if (next) return;
     setQuery("");
     setHovered(null);
@@ -115,14 +123,19 @@ export function EmojiPicker({ onPick, onOpen, disabled }: EmojiPickerProps) {
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
-      <PopoverTrigger asChild>
+      <PopoverTrigger asChild onMouseDown={(event) => event.preventDefault()}>
         <button
+          ref={triggerRef}
           type="button"
           aria-label="Insert emoji"
+          aria-keyshortcuts={shortcut.ariaKeyshortcuts}
           disabled={disabled}
-          className="flex size-8 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground disabled:opacity-50 data-[state=open]:bg-state-hover data-[state=open]:text-foreground"
+          className="flex h-8 items-center justify-center gap-1.5 rounded-full px-2 text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground disabled:opacity-50 data-[state=open]:bg-state-hover data-[state=open]:text-foreground"
         >
           <Icon name="Smile" className="size-4" />
+          <kbd className="hidden whitespace-nowrap rounded border border-foreground/25 px-1.5 py-0.5 font-sans text-xs sm:inline">
+            {shortcut.label}
+          </kbd>
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -131,8 +144,15 @@ export function EmojiPicker({ onPick, onOpen, disabled }: EmojiPickerProps) {
         sideOffset={8}
         collisionPadding={16}
         mobileTitle="Insert emoji"
-        autoFocusRef={searchRef}
-        className="flex w-[348px] flex-col overflow-hidden rounded-xl p-0"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          // Mouse and shortcut opens keep the cursor in the name; a keyboard
+          // open from the focused button moves to search so Tab can't close it.
+          if (document.activeElement === triggerRef.current) {
+            searchRef.current?.focus();
+          }
+        }}
+        className="flex w-[348px] flex-col overflow-hidden rounded-xl p-0 sm:max-h-[max(12rem,50dvh-6rem)]"
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         <div className="relative border-b border-border p-1.5">
@@ -214,7 +234,7 @@ export function EmojiPicker({ onPick, onOpen, disabled }: EmojiPickerProps) {
             ))
           )}
         </div>
-        <div className="flex h-11 items-center gap-2 border-t border-border px-3">
+        <div className="flex h-11 shrink-0 items-center gap-2 border-t border-border px-3">
           {preview ? (
             <>
               <span className="text-2xl leading-none">{preview[0]}</span>

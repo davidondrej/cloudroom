@@ -172,6 +172,8 @@ interface PendingInteractiveRequestBase {
   itemId: string;
   resolve: (value: PermissionResult) => void;
   payload: PendingInteractionPayload;
+  /** Sends it to the host; null once sent. The host takes one interaction per thread, so parallel tool calls wait here in order (#4192). */
+  sendToHost: (() => void) | null;
 }
 
 interface PendingPermissionRequest extends PendingInteractiveRequestBase {
@@ -1903,6 +1905,28 @@ function sendInteractiveRequestCancelled(requestId: string | number): void {
   });
 }
 
+/** Sends the oldest waiting request once the one the host has is done. */
+function sendNextInteractiveRequest(threadSession: ThreadSession): void {
+  const [next] = threadSession.pendingInteractiveRequests.values();
+  const sendToHost = next?.sendToHost;
+  if (!next || !sendToHost) return;
+  next.sendToHost = null;
+  sendToHost();
+}
+
+/** Drops a request Claude stopped waiting for. Only a sent one is cancelled on the host. */
+function dropPendingInteractiveRequest(
+  threadSession: ThreadSession,
+  requestId: string | number,
+): boolean {
+  const pending = threadSession.pendingInteractiveRequests.get(requestId);
+  if (!pending) return false;
+  threadSession.pendingInteractiveRequests.delete(requestId);
+  if (pending.sendToHost === null) sendInteractiveRequestCancelled(requestId);
+  sendNextInteractiveRequest(threadSession);
+  return true;
+}
+
 function resolvePendingInteractiveRequests(
   threadSession: ThreadSession,
   message: string,
@@ -1914,7 +1938,7 @@ function resolvePendingInteractiveRequests(
   const interrupt = !threadSession.closing;
   for (const [requestId, pending] of threadSession.pendingInteractiveRequests) {
     threadSession.pendingInteractiveRequests.delete(requestId);
-    if (notifyHost) {
+    if (notifyHost && pending.sendToHost === null) {
       sendInteractiveRequestCancelled(requestId);
     }
     pending.resolve({
@@ -2217,10 +2241,9 @@ function createForwardInteractiveRequest(
       };
 
       const onAbort = (): void => {
-        if (!threadSession.pendingInteractiveRequests.delete(requestId)) {
+        if (!dropPendingInteractiveRequest(threadSession, requestId)) {
           return;
         }
-        sendInteractiveRequestCancelled(requestId);
         finish({
           behavior: "deny",
           message: "Interactive request cancelled",
@@ -2237,21 +2260,22 @@ function createForwardInteractiveRequest(
         payload,
         originalInput: args.input,
         resolve: finish,
+        sendToHost: () =>
+          send({
+            jsonrpc: "2.0",
+            id: requestId,
+            method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
+            params: {
+              threadId: args.threadId,
+              providerThreadId: args.providerThreadId,
+              turnId: null,
+              providerNativeIds: true,
+              payload,
+            },
+          }),
         toolName: args.toolName,
       });
-
-      send({
-        jsonrpc: "2.0",
-        id: requestId,
-        method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
-        params: {
-          threadId: args.threadId,
-          providerThreadId: args.providerThreadId,
-          turnId: null,
-          providerNativeIds: true,
-          payload,
-        },
-      });
+      sendNextInteractiveRequest(threadSession);
     });
 }
 
@@ -2290,10 +2314,9 @@ function createForwardUserQuestionRequest(
       };
 
       const onAbort = (): void => {
-        if (!threadSession.pendingInteractiveRequests.delete(requestId)) {
+        if (!dropPendingInteractiveRequest(threadSession, requestId)) {
           return;
         }
-        sendInteractiveRequestCancelled(requestId);
         finish({
           behavior: "deny",
           message: "User question request cancelled",
@@ -2309,20 +2332,21 @@ function createForwardUserQuestionRequest(
         kind: "user_question",
         payload,
         resolve: finish,
+        sendToHost: () =>
+          send({
+            jsonrpc: "2.0",
+            id: requestId,
+            method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
+            params: {
+              threadId: args.threadId,
+              providerThreadId: args.providerThreadId,
+              turnId: null,
+              providerNativeIds: true,
+              payload,
+            },
+          }),
       });
-
-      send({
-        jsonrpc: "2.0",
-        id: requestId,
-        method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
-        params: {
-          threadId: args.threadId,
-          providerThreadId: args.providerThreadId,
-          turnId: null,
-          providerNativeIds: true,
-          payload,
-        },
-      });
+      sendNextInteractiveRequest(threadSession);
     });
 }
 
@@ -2707,10 +2731,24 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
     case "thread/discard":
       sendResult(request.id, await closeThreadForStop(request.params.threadId));
       break;
-    case "skills/configure":
-      configuredSkillRoots = assembleSkillPlugins(request.params.roots);
+    case "skills/configure": {
+      const roots = assembleSkillPlugins(request.params.roots);
+      // A newer catalog sent later (#4264) replaces working roots only when every wrapper was built.
+      if (
+        configuredSkillRoots !== null &&
+        roots.length < request.params.roots.length
+      ) {
+        sendError(
+          request.id,
+          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+          "Could not assemble every skill root; keeping the previous ones",
+        );
+        break;
+      }
+      configuredSkillRoots = roots;
       sendResult(request.id, { ok: true });
       break;
+    }
   }
 }
 
@@ -2951,10 +2989,13 @@ async function runTurnInput(
   const hardInterruptSteer =
     intent === "steer" && "interrupt" in params && params.interrupt === true;
   const setup = threadSession.turnSetup.then(async () => {
-    const text = buildPromptText(await expandClaudeSkillInput(
-      params.input,
-      threadSession.attachment.sessionOptions,
-    ))!;
+    const text = buildPromptText(
+      await expandClaudeSkillInput(
+        params.input,
+        threadSession.attachment.sessionOptions,
+        (configuredSkillRoots ?? []).map((root) => root.localPluginPath),
+      ),
+    )!;
     await applyLiveSessionSettings(
       threadSession,
       params.threadId,
@@ -3311,9 +3352,11 @@ function handleParsedMessage(parsed: unknown): void {
   const stopRequested = threadStopRequestedNotificationSchema.safeParse(parsed);
   if (stopRequested.success) {
     const { threadId, stop } = stopRequested.data.params;
-    if (stop !== true) return;
-    const cancelTurnSetup =
-      threadAttachments.get(threadId)?.residentSession?.cancelTurnSetup;
+    const attachment = threadAttachments.get(threadId);
+    // A Claude that is closing or gone has nothing to stop. No thread/stop
+    // clears a mark made now, so it would end the next session's first turn (#4168).
+    if (stop !== true || !attachment || attachment.closing) return;
+    const cancelTurnSetup = attachment.residentSession?.cancelTurnSetup;
     if (cancelTurnSetup) cancelTurnSetup();
     else stopRequestedThreadIds.add(threadId);
     return;
@@ -3329,6 +3372,7 @@ function handleParsedMessage(parsed: unknown): void {
   if (response && threadSession) {
     const pending = threadSession.pendingInteractiveRequests.get(response.id)!;
     threadSession.pendingInteractiveRequests.delete(response.id);
+    sendNextInteractiveRequest(threadSession);
     if ("error" in response) {
       pending.resolve({
         behavior: "deny",

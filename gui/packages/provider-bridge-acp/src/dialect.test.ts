@@ -619,4 +619,21 @@ describe("hermes dialect", () => {
       HERMES_ACP_DIALECT.formatTurnError?.("Internal error: acp_content_invalid"),
     ).toContain("attachment format or size");
   });
+
+  it("replaces a held Hermes diagnostic only on its matching turn failure", () => {
+    const notice = HERMES_ACP_DIALECT.failureNotice!;
+    const turnFailed = { code: -32603, message: "Internal error: admitted_turn_failed", httpStatus: undefined };
+    const billing = "Billing or credits exhausted: add credits at your provider.";
+    // While streaming (no error yet), a recognized diagnostic is held.
+    expect(notice(billing)).toBeDefined();
+    expect(notice("Here is the billing summary you asked for.")).toBeUndefined();
+    expect(notice(billing, turnFailed)).toContain("billing or credit limit");
+    // A different RPC failure never swaps in the diagnostic.
+    expect(notice(billing, { code: -32000, message: "Internal error: admitted_turn_failed", httpStatus: undefined })).toBeUndefined();
+    expect(notice(billing, { ...turnFailed, message: "Internal error: other" })).toBeUndefined();
+    // The provider's HTTP status wins over reply text.
+    expect(notice("", { ...turnFailed, httpStatus: 401 })).toContain("rejected your login");
+    expect(notice("", { ...turnFailed, httpStatus: 503 })).toContain("failed to answer");
+    expect(notice("", turnFailed)).toBeUndefined();
+  });
 });

@@ -154,18 +154,22 @@ const lastLoaded: {
   stopAtLimit: boolean | null;
 } = { rows: null, stopAtLimit: null };
 
-export function useCloudAutomations(): {
+export type CloudAutomationList = {
   rows: CloudAutomation[];
-  loaded: boolean;
+  status: "loading" | "loaded" | "error";
+};
+
+export function useCloudAutomations(): CloudAutomationList & {
   actions: CloudAutomationActions;
   reload: () => Promise<void>;
 } {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
   const navigate = useRoomNavigate();
-  const [rows, setRows] = useState(() => lastLoaded.rows ?? []);
-  // True once the last list request succeeded, so an empty list means no Cloud loops.
-  const [loaded, setLoaded] = useState(() => lastLoaded.rows !== null);
+  const [list, setList] = useState<CloudAutomationList>(() => ({
+    rows: lastLoaded.rows ?? [],
+    status: lastLoaded.rows === null ? "loading" : "loaded",
+  }));
   const call = useCallback(
     (request: Request) => rpc.call("cloud_automations", request),
     [rpc],
@@ -176,13 +180,11 @@ export function useCloudAutomations(): {
         (value) => {
           lastLoaded.rows =
             (value as { automations?: CloudAutomation[] }).automations ?? [];
-          setRows(lastLoaded.rows);
-          setLoaded(true);
+          setList({ rows: lastLoaded.rows, status: "loaded" });
         },
         () => {
           lastLoaded.rows = null;
-          setRows([]);
-          setLoaded(false);
+          setList({ rows: [], status: "error" });
         },
       ),
     [call],
@@ -263,7 +265,7 @@ export function useCloudAutomations(): {
     }),
     [act, call, load, navigate, onUpgrade, sdk],
   );
-  return { rows, loaded, actions, reload: load };
+  return { ...list, actions, reload: load };
 }
 
 export type LimitSetting = { stop_at_limit: boolean };

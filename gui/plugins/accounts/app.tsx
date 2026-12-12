@@ -859,6 +859,7 @@ function AccountsSection({
   provider,
   name,
   computer,
+  windows,
   hideWhenEmpty = false,
   style,
   lifted,
@@ -867,6 +868,8 @@ function AccountsSection({
   provider: Provider;
   name: string;
   computer: Computer;
+  // Cloudroom runs on Windows, where agy's sign-in for added Antigravity accounts can't run yet (#3437).
+  windows: boolean;
   hideWhenEmpty?: boolean;
   // Dragging the grip next to the name moves the section: where it is drawn, whether it is the one held, and the grab.
   style: CSSProperties | undefined;
@@ -1042,15 +1045,19 @@ function AccountsSection({
             </>
           ) : null}
         </p>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label={`Add ${name} account`}
-          disabled={adding !== null || count >= MAX_ACCOUNTS}
-          onClick={() => setAdding({ mac: false, id: null })}
-        >
-          <Icon name="Plus" /> Add
-        </Button>
+        {windows && provider === "acp-antigravity" ? (
+          <span className="flex h-8 items-center text-xs text-muted-foreground">Adding works on macOS and Linux</span>
+        ) : (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`Add ${name} account`}
+            disabled={adding !== null || count >= MAX_ACCOUNTS}
+            onClick={() => setAdding({ mac: false, id: null })}
+          >
+            <Icon name="Plus" /> Add
+          </Button>
+        )}
       </div>
       {accounts === null ? (
         <p className="py-2.5 text-xs text-muted-foreground">Loading…</p>
@@ -1250,11 +1257,12 @@ function AccountsPage() {
   // Rows name the computer Cloudroom runs on by its own OS, not this browser's: a Mac can show a Windows PC's page.
   // A failed read keeps this browser's guess; the next visit asks again.
   const sdk = useSdk();
-  const [computer, setComputer] = useState(() => computerName(null));
+  const [host, setHost] = useState<Parameters<typeof computerName>[0]>(null);
+  const computer = computerName(host);
   useEffect(() => {
     const abort = new AbortController();
     sdk.system.config({ signal: abort.signal }).then(
-      (config) => setComputer(computerName(config.primaryHostPlatform)),
+      (config) => setHost(config.primaryHostPlatform),
       () => {},
     );
     return () => abort.abort();
@@ -1328,6 +1336,7 @@ function AccountsPage() {
             key={agent.provider}
             {...agent}
             computer={computer}
+            windows={host === "win32"}
             style={
               drag
                 ? {

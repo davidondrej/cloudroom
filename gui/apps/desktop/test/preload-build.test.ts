@@ -18,6 +18,11 @@ import { describe, expect, it } from "vitest";
 const execFileAsync = promisify(execFile);
 const require = createRequire(__filename);
 const electronBinary = require("electron") as string;
+const { createServerProofSigner } = require("./fixtures/server-proof-signer.cjs") as {
+  createServerProofSigner(
+    dataDir: string,
+  ): (request: IncomingMessage, response: ServerResponse) => void;
+};
 const desktopPackageRoot = process.cwd();
 const ELECTRON_STARTUP_TIMEOUT_MS = 15_000;
 const ELECTRON_EXIT_TIMEOUT_MS = 5_000;
@@ -106,8 +111,10 @@ async function startDesktopSmokeServer(
   const preloadReady = new Promise<PreloadReadyResult>((resolvePromise) => {
     resolvePreloadReady = resolvePromise;
   });
+  const signServerProof = createServerProofSigner(args.dataDir);
   const server = createServer(
     (request: IncomingMessage, response: ServerResponse) => {
+      signServerProof(request, response);
       if (request.url === "/health") {
         writeJson(response, { ok: true });
         return;

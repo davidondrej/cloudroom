@@ -141,7 +141,10 @@ Without Azure Artifact Signing settings the installer is unsigned, and
 SmartScreen warns before it runs. The release workflow signs as "Cloudroom Inc."
 when the `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` secrets
 and the `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, and
-`AZURE_SIGNING_PROFILE` repository variables exist.
+`AZURE_SIGNING_PROFILE` repository variables exist. Signing runs only the
+TrustedSigning PowerShell module and the 3 NuGet packages it uses, pinned by
+version and SHA-256 in `scripts/prepare-runtimes.mjs`. Our electron-builder
+patch removes its own `Install-Module` and `Install-PackageProvider` calls.
 
 `afterPack` copies `@parcel/watcher-win32-x64` into the package, because
 electron-builder leaves it out, and loads it with the packaged Electron.
@@ -343,7 +346,10 @@ When the desktop app spawns `room-runtime`, server and daemon logs land under
 `~/.bb/logs/` or `$ROOM_DATA_DIR/logs/` when `ROOM_DATA_DIR` is set.
 
 To verify attach-if-found manually, start a compatible bb first, then launch the
-desktop app:
+desktop app. The app attaches only to a server that signs its replies with the
+key in the app's own data folder (`caller-proofs/server-key`), so both must use
+the same `ROOM_DATA_DIR`. Any other program on the port gets "Could not verify
+Cloudroom":
 
 ```bash
 npx room-runtime@latest

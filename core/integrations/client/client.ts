@@ -95,6 +95,8 @@ export type SessionSummary = {
 export const antigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud. Your prompt is saved.";
 const rejectionMessages: Record<string, string> = {
   antigravity_auth_required: antigravitySignInRequired,
+  hermes_auth_required: "Hermes has no API key or login in Cloud. Sign in to Hermes or add a provider API key in Settings → Cloud environment. Your prompt is saved.",
+  hermes_local_provider: "Cloud cannot reach your local Hermes provider. Start a Local thread or switch Hermes to a cloud provider and retry. Your prompt is saved.",
   cursor_auth_required: "Connect your Cursor account to use Cursor in Cloud. Your prompt is saved.",
   cursor_auth_unavailable: "Cursor in Cloud didn't answer the login check. Cloudroom tries again by itself.",
   cursor_auth_busy: "Close Cursor sessions before changing the cloud login. Existing threads were not changed.",
@@ -987,6 +989,11 @@ export class CloudroomClient {
     await this.#json(`${sessionPath(sessionId)}/computer/${encodeURIComponent(id)}`, { computer, remember });
   }
 
+  /** Answers the card that asks to allow Mac access for one restricted Cloud loop thread. */
+  async answerMacAccess(sessionId: string, id: string, allowed: boolean): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/mac-access/${encodeURIComponent(id)}`, { allowed });
+  }
+
   /** Answers an agent's request for a child in its own sandbox: the child thread started, or why it could not. A
    *  thread request (ADR 0286) gets its `output`. */
   async answerChild(sessionId: string, id: string, answer: { thread: string } | { error: string } | { output: unknown }): Promise<void> {
@@ -1108,8 +1115,10 @@ export class CloudroomClient {
       undefined,
       options.signal,
       undefined,
-      // Apps that show forms also show the card that asks which computer runs a Mac command (core/src/mac/pick.rs).
-      options.noForms ? { "X-Cloudroom-No-Forms": "1" } : { "X-Cloudroom-Computer-Pick": "1" },
+      // Apps that show forms also show the computer-pick and thread Mac-access cards (core/src/mac/pick.rs).
+      options.noForms
+        ? { "X-Cloudroom-No-Forms": "1" }
+        : { "X-Cloudroom-Computer-Pick": "1", "X-Cloudroom-Mac-Access-Ask": "1" },
     );
     if (!response.headers.get("content-type")?.includes("text/event-stream")) {
       await response.body?.cancel();

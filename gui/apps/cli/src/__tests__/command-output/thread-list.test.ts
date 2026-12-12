@@ -55,6 +55,25 @@ describe("room-cli thread list command output", () => {
     });
   });
 
+  it("room-cli thread list --source-thread includes hidden side-chat forks", async () => {
+    const list = vi.fn(async () => []);
+    stubServerApi({ "v1.threads.$get": list });
+
+    await runCommand(
+      ["thread", "list", "--source-thread", "thread-main-1"],
+      register,
+    );
+
+    expect(list).toHaveBeenCalledWith({
+      query: {
+        sourceThreadId: "thread-main-1",
+        archived: "false",
+        includeHidden: "true",
+        ...tableQuery,
+      },
+    });
+  });
+
   it("room-cli thread list shows only archived threads with --archived", async () => {
     const list = vi.fn(async () => []);
     stubServerApi({ "v1.threads.$get": list });

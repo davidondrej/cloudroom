@@ -1,12 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { unlinkSync } from "node:fs";
+import { symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
   chmod,
   mkdtemp,
   readdir,
   readFile,
   rm,
+  stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { endianness, tmpdir } from "node:os";
@@ -20,10 +24,14 @@ import {
   checkOpenWithoutCallerProof,
   createCallerProofFetch,
   createCallerProofIssuer,
+  createServerProofFetch,
   lsofListsCaller,
   proveLocalCaller,
   SERVER_CALLER_PROOF_PATH,
+  SERVER_CHALLENGE_HEADER,
+  SERVER_PROOF_HEADER,
   SERVER_READ_PROOF_PATH,
+  ServerProofError,
   tcpConnectionOwner,
   type CallerProofIssuer,
 } from "../src/caller-proof.js";
@@ -80,7 +88,7 @@ describe("caller proof", () => {
     expect(token).toEqual(expect.any(String));
     expect(issuer.verify(token!)).toBe(true);
     expect(issuer.verify("not-a-token")).toBe(false);
-    expect(await readdir(issuer.directory)).toEqual([]);
+    expect(await readdir(issuer.directory)).toEqual(["server-key"]);
   });
 
   it("refuses a caller that only knows the proof file name", async () => {
@@ -380,7 +388,7 @@ describe("caller proof", () => {
       expect(warn).toHaveBeenCalledWith(
         `Cloudroom caller proof ${reason}; retrying in 1 s`,
       );
-      expect(await readdir(issuer.directory)).toEqual([]);
+      expect(await readdir(issuer.directory)).toEqual(["server-key"]);
     },
   );
 
@@ -494,7 +502,7 @@ describe("read proof", () => {
     expect(issuer.finishRead(started.id, startedSecret)).toBeNull();
     expect(issuer.verifyRead(token!)).toBe(true);
     expect(issuer.verify(token!)).toBe(false);
-    expect(await readdir(issuer.directory)).toEqual([]);
+    expect(await readdir(issuer.directory)).toEqual(["server-key"]);
   });
 
   it("on Windows, opens the reads of user data only with a read token", async () => {
@@ -601,6 +609,183 @@ describe("read proof", () => {
     const authed = createCallerProofFetch(issuerFetch(issuer, origin));
     expect((await authed(`${origin}/api/v1/threads`)).status).toBe(200);
   });
+});
+
+describe("server proof", () => {
+  const servers: Server[] = [];
+
+  afterEach(async () => {
+    for (const server of servers.splice(0)) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  // A server on 127.0.0.1 that answers every request with `sign`'s proof, if any.
+  async function startServer(
+    sign: (
+      challenge: string | undefined,
+      socket: { localAddress?: string; localPort?: number },
+    ) => string | null,
+  ): Promise<string> {
+    const server = createServer((request, response) => {
+      const challenge = request.headers[SERVER_CHALLENGE_HEADER];
+      const proof = sign(
+        typeof challenge === "string" ? challenge : undefined,
+        {
+          localAddress: request.socket.localAddress,
+          localPort: request.socket.localPort,
+        },
+      );
+      if (proof !== null) response.setHeader(SERVER_PROOF_HEADER, proof);
+      response.writeHead(200).end("{}");
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  const realServer = (issuer: CallerProofIssuer) =>
+    startServer((challenge, socket) => issuer.serverProof(challenge, socket));
+
+  it("passes a real server's replies and drops a lookalike's", async () => {
+    const dataDir = await tempDataDir();
+    const issuer = await createCallerProofIssuer({ dataDir });
+    const verified = createServerProofFetch(() => dataDir);
+
+    const real = await realServer(issuer);
+    expect((await verified(`${real}/health`)).status).toBe(200);
+
+    // Answers like Cloudroom, but has no key: a sandboxed agent, another OS account, an older Cloudroom.
+    const lookalike = await startServer(() => null);
+    await expect(verified(`${lookalike}/health`)).rejects.toThrow(
+      ServerProofError,
+    );
+    const guessing = await startServer(() => "A".repeat(43));
+    await expect(verified(`${guessing}/health`)).rejects.toThrow(
+      ServerProofError,
+    );
+
+    // Another data folder has another key.
+    const otherDataDir = await tempDataDir();
+    await createCallerProofIssuer({ dataDir: otherDataDir });
+    await expect(
+      createServerProofFetch(() => otherDataDir)(`${real}/health`),
+    ).rejects.toThrow(ServerProofError);
+  });
+
+  it("keeps the key across restarts and the stale file sweep", async () => {
+    const dataDir = await tempDataDir();
+    const first = await createCallerProofIssuer({ dataDir });
+    const keyPath = join(first.directory, "server-key");
+    const key = await readFile(keyPath, "utf8");
+    expect((await stat(keyPath)).mode & 0o777).toBe(0o600);
+    const old = new Date(Date.now() - 10 * 60_000);
+    await utimes(keyPath, old, old);
+
+    const second = await createCallerProofIssuer({ dataDir });
+    expect(await readFile(keyPath, "utf8")).toBe(key);
+    const real = await realServer(second);
+    expect(
+      (await createServerProofFetch(() => dataDir)(`${real}/health`)).status,
+    ).toBe(200);
+
+    // A broken key is replaced.
+    await writeFile(keyPath, "broken");
+    await createCallerProofIssuer({ dataDir });
+    expect(await readFile(keyPath, "utf8")).toMatch(/^[0-9a-f]{64}$/u);
+    expect(await readdir(first.directory)).toEqual(["server-key"]);
+  });
+
+  it("drops an answer made for another address or port", async () => {
+    const dataDir = await tempDataDir();
+    const issuer = await createCallerProofIssuer({ dataDir });
+    const verified = createServerProofFetch(() => dataDir);
+    // A program on the port passing the request on to a real Cloudroom that
+    // listens somewhere else: the answer names where that one was reached.
+    for (const elsewhere of [
+      { localPort: 1 },
+      { localAddress: "::1" },
+      { localAddress: "192.168.1.20" },
+    ]) {
+      const relay = await startServer((challenge, socket) =>
+        issuer.serverProof(challenge, { ...socket, ...elsewhere }),
+      );
+      await expect(verified(`${relay}/health`)).rejects.toThrow(
+        ServerProofError,
+      );
+    }
+
+    const mapped = await startServer((challenge, socket) =>
+      issuer.serverProof(challenge, {
+        ...socket,
+        localAddress: `::ffff:${socket.localAddress}`,
+      }),
+    );
+    expect((await verified(`${mapped}/health`)).status).toBe(200);
+    // localhost may reach either loopback address.
+    const viaV6 = await startServer((challenge, socket) =>
+      issuer.serverProof(challenge, { ...socket, localAddress: "::1" }),
+    );
+    const port = new URL(viaV6).port;
+    expect((await verified(`http://localhost:${port}/health`)).status).toBe(200);
+  });
+
+  it("answers only a well-formed challenge on a known socket", async () => {
+    const dataDir = await tempDataDir();
+    const issuer = await createCallerProofIssuer({ dataDir });
+    const socket = { localAddress: "127.0.0.1", localPort: 39_886 };
+    for (const challenge of [
+      undefined,
+      "",
+      "a".repeat(63),
+      "A".repeat(64),
+      issuer.start().id,
+    ]) {
+      expect(issuer.serverProof(challenge, socket)).toBeNull();
+    }
+    expect(issuer.serverProof("a".repeat(64), undefined)).toBeNull();
+    expect(issuer.serverProof("a".repeat(64), socket)).toEqual(
+      expect.any(String),
+    );
+  });
+
+  it("leaves other addresses alone", async () => {
+    const seen: Headers[] = [];
+    const verified = createServerProofFetch(
+      () => "/nowhere",
+      async (_input, init) => {
+        seen.push(new Headers(init?.headers));
+        return new Response("{}");
+      },
+    );
+    expect((await verified("https://cloudroom.run/api")).status).toBe(200);
+    expect(seen[0]?.has(SERVER_CHALLENGE_HEADER)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses a key in a symlinked file or folder",
+    async () => {
+      const dataDir = await tempDataDir();
+      const issuer = await createCallerProofIssuer({ dataDir });
+      const real = await realServer(issuer);
+      const keyPath = join(issuer.directory, "server-key");
+      const elsewhere = join(dataDir, "elsewhere");
+      writeFileSync(elsewhere, await readFile(keyPath, "utf8"));
+      unlinkSync(keyPath);
+      symlinkSync(elsewhere, keyPath);
+      await expect(
+        createServerProofFetch(() => dataDir)(`${real}/health`),
+      ).rejects.toThrow(ServerProofError);
+
+      const linkedDataDir = await tempDataDir();
+      await symlink(issuer.directory, join(linkedDataDir, "caller-proofs"));
+      await expect(
+        createServerProofFetch(() => linkedDataDir)(`${real}/health`),
+      ).rejects.toThrow(ServerProofError);
+    },
+  );
 });
 
 describe("lsofListsCaller", () => {

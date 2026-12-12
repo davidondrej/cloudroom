@@ -3,8 +3,10 @@ import { readFileSync } from "node:fs";
 import { uptime } from "node:os";
 import { join } from "node:path";
 import { HOST_DAEMON_EXIT_FILE } from "@cloudroom/config/child-process-exit";
+import { localEngineForModel } from "@cloudroom/process-utils/local-models";
 import { z } from "zod";
 import { firstAgentTag } from "./first-agent.js";
+import { hasOutputAfter } from "./first-response-telemetry.js";
 import { countThreads, getAppSettings, getLatestStoredThreadEventOfTypes, getThread, type DbConnection } from "@cloudroom/db";
 import type { ServerLogger } from "../../types.js";
 import { localLogins, reportCloudFailure, scrub } from "../cloudroom/setup-telemetry.js";
@@ -129,14 +131,28 @@ export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
     const info = failed?.errorInfo;
     const providerCode = known(info?.providerCode);
     const facts = turnFailureFacts(current.db, threadId);
+    const turn = loadFailedTurn(current.db, threadId);
+    const errorCategory = known(category) ?? known(cloudCategory) ?? facts.code ?? "unknown";
+    // Hermes can report only admitted_turn_failed. Keep the phase and timing even when it withholds the cause.
+    const hermes = execution === "local" && thread.providerId === "acp-hermes-agent" && failed && turn
+      ? {
+          hermes_stage: !failed.inputAccepted ? "before_accept"
+            : hasOutputAfter(current.db, threadId, turn.requestSequence) ? "after_output" : "before_output",
+          ms: Math.max(0, Date.now() - turn.requestedAt),
+          attempt: failed.attemptNumber,
+          local_engine: localEngineForModel(turn.request.execution.model),
+        } as const
+      : undefined;
+    if (hermes) current.logger.warn({ threadId, ...hermes, errorCategory }, "Local Hermes turn failed");
     current.telemetry.capture({
       name: "turn_failed",
       properties: {
         execution,
         is_child_thread: thread.parentThreadId !== null,
         provider: thread.providerId,
-        error_category: known(category) ?? known(cloudCategory) ?? facts.code ?? "unknown",
-        error_message: failureText(current.db, threadId, failed?.interruptionReason, cloud?.message),
+        error_category: errorCategory,
+        error_message: failureText(current.db, threadId, turn?.requestSequence ?? 0, failed?.interruptionReason, cloud?.message),
+        ...(hermes ? { ...hermes, model: turn?.request.execution.model ?? null } : {}),
         ...(info?.httpStatusCode ? { http_status: info.httpStatusCode } : {}),
         ...(providerCode ? { provider_code: providerCode } : {}),
         ...(facts.startedBy ? { started_by: facts.startedBy } : {}),
@@ -216,9 +232,9 @@ function known(value: string | null | undefined): string | null {
   return value && value !== "unknown" ? value : null;
 }
 
-function failureText(db: DbConnection, threadId: string, interruption: string | null | undefined, cloud: string | null | undefined): string | null {
+function failureText(db: DbConnection, threadId: string, afterSequence: number, interruption: string | null | undefined, cloud: string | null | undefined): string | null {
   try {
-    const row = getLatestStoredThreadEventOfTypes(db, { threadId, types: ["provider/error", "system/error"], afterSequence: loadFailedTurn(db, threadId)?.requestSequence ?? 0 });
+    const row = getLatestStoredThreadEventOfTypes(db, { threadId, types: ["provider/error", "system/error"], afterSequence });
     const data = row ? (JSON.parse(row.data) as { cause?: unknown; message?: unknown; detail?: unknown }) : {};
     // Its detail names the folder and branch: only the code leaves the device (#2876).
     if (data.cause === WORKTREE_CHECKOUT_MISSING) return WORKTREE_CHECKOUT_MISSING;

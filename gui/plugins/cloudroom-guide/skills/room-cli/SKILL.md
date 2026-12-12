@@ -34,6 +34,8 @@ room-cli thread output THREAD   # its last reply
 
 Keep `thread list` small. Filter first: `--project`, `--status`, `--provider`, `--machine local|cloud`, `--pinned`. The table shows the 50 most recently updated threads and `--json` shows 1000; `--limit N` or `--all` changes either. `--json` prints full records, about 1.5 KB per thread: pipe it to `jq`, never read it. To read JSON, pick keys with `--fields id,title,status`.
 
+Side chats are hidden forks, not children: `--parent-thread` never finds them. `room-cli thread list --source-thread "$ROOM_THREAD_ID"` lists this thread's side chats and forks; read one with `room-cli thread output ID`.
+
 "Open" or "active" threads means threads with `archivedAt: null`. An archived thread is never open or active, whatever its `status` says. `thread list` shows open threads only; `--archived` shows only archived ones, and `--include-archived` shows both.
 
 ### Run subagents: fan out, collect, archive

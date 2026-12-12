@@ -38,6 +38,7 @@ interface ListFlags {
   provider?: string;
   section?: string;
   sort: string;
+  sourceThread?: string;
   status?: string;
   unsectioned?: boolean;
 }
@@ -127,6 +128,10 @@ export function registerListCommand(
     .option("--pinned", "Show only pinned threads")
     .option("--environment <id>", "Filter by environment ID")
     .option("--parent-thread <id>", "Filter by parent thread ID")
+    .option(
+      "--source-thread <id>",
+      "Show threads forked from this thread, hidden side chats included",
+    )
     .option("--section <id>", "Filter by thread section ID")
     .option("--unsectioned", "Show only threads outside sections")
     .option("--archived", "Show only archived threads")
@@ -153,6 +158,10 @@ export function registerListCommand(
         const parentThreadId = resolveExplicitIdFlag({
           flagName: "--parent-thread",
           value: opts.parentThread,
+        });
+        const sourceThreadId = resolveExplicitIdFlag({
+          flagName: "--source-thread",
+          value: opts.sourceThread,
         });
         const environmentId = resolveExplicitIdFlag({
           flagName: "--environment",
@@ -184,10 +193,14 @@ export function registerListCommand(
           ...(projectId ? { projectId } : {}),
           ...(environmentId ? { environmentId } : {}),
           ...(parentThreadId ? { parentThreadId } : {}),
+          ...(sourceThreadId ? { sourceThreadId } : {}),
           ...(opts.includeArchived ? {} : { archived: opts.archived === true }),
           ...(sectionId ? { sectionId } : {}),
           ...(opts.unsectioned ? { unsectioned: true } : {}),
-          ...(opts.includeHidden ? { includeHidden: true } : {}),
+          // Side chats are hidden forks, so a thread's forks include them (#4095).
+          ...(opts.includeHidden || sourceThreadId
+            ? { includeHidden: true }
+            : {}),
           ...(opts.status ? { status: parseStatus(opts.status) } : {}),
           ...(opts.provider ? { providerId: opts.provider } : {}),
           ...(opts.machine

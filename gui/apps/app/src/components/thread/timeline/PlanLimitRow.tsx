@@ -498,6 +498,12 @@ export function PlanLimitRow({
           }}
         />
       ) : null}
+      {/* Uncensored's own 429 says what to do next ("pick another model"), and it has no accounts to switch (#3960). */}
+      {!refusal && thread.providerId === "uncensored" && detail ? (
+        <p className="max-w-[620px] whitespace-pre-wrap pl-7 text-sm text-muted-foreground">
+          {detail}
+        </p>
+      ) : null}
       {refusal && detail ? (
         <div className="pl-7 text-sm text-muted-foreground">
           <button

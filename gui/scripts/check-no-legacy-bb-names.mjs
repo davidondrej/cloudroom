@@ -353,6 +353,11 @@ const ALLOWED = new Map([
   ],
 
   // Plugin SDK, plugin-build, plugin-registry, shared-ui, templates compat shims
+  // Sandboxed agents can't read legacy machine installs' keys (privateDataPaths), as Read-only hides them (client.py)
+  [
+    "gui/packages/process-utils/src/plugin-process-paths.ts",
+    new Set([".bb-machines"]),
+  ],
   [
     "gui/packages/plugin-build/scripts/generate-runtime-export-manifest.mjs",
     new Set(["__bbPluginRuntime"]),

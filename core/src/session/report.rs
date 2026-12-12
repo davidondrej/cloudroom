@@ -2,7 +2,7 @@
 //! Credits (#610). Core asks the website itself (ADR 0234), so both work even while the user's Mac is offline.
 use super::{
     Manager,
-    thread::{Failure, caller, fail},
+    thread::{Failure, agent, caller, fail},
 };
 use crate::preview::Peer;
 use axum::{
@@ -43,13 +43,14 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
         .route("/usage", post(usage))
 }
 
-/// One website read per call, never polled.
+/// One website read per call, never polled. Any agent-account process may ask, not just a harness's: a loop's pre-check
+/// script runs with no harness above it and gates on these credits (#3958).
 async fn usage(
     State(m): State<Arc<Manager>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     Query(input): Query<UsageView>,
 ) -> Result<Json<Value>, Failure> {
-    caller(&m, peer, "usage")?;
+    agent(&m, peer, "usage")?;
     let Some(api) = &m.history.api else {
         return Err(fail(
             StatusCode::CONFLICT,

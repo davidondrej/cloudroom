@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
   type ComponentPropsWithoutRef,
+  type CSSProperties,
   type Dispatch,
   type JSX,
   type MouseEvent as ReactMouseEvent,
@@ -239,6 +240,9 @@ const RuntimeContext = createContext<RuntimeContextValue>({
 });
 
 const TableExpandedContext = createContext(false);
+// dir="auto" skips children with their own dir, so a paragraph in a list item
+// or quote leaves the direction to that block, and bullets and rails follow it.
+const DirectionBlockContext = createContext(false);
 
 // ---------------------------------------------------------------------------
 // Prop equality for React.memo
@@ -806,6 +810,7 @@ function MarkdownInlineCode({
   return (
     <code
       {...props}
+      dir="ltr"
       className="group/code relative cursor-pointer rounded bg-muted/70 px-1.5 py-0.5 font-mono text-xs hover:bg-muted"
       onClick={(event) => {
         if (
@@ -1049,7 +1054,10 @@ function MarkdownCode({
       );
     }
     return (
-      <div className="group/codeblock my-2 overflow-clip rounded-md border border-border bg-surface-recessed">
+      <div
+        dir="ltr"
+        className="group/codeblock my-2 overflow-clip rounded-md border border-border bg-surface-recessed"
+      >
         <div className="sticky top-2 z-[2] mt-2 h-0">
           <MarkdownCodeCopyButton codeText={codeText} />
         </div>
@@ -1102,55 +1110,87 @@ function MarkdownCode({
 
 const MarkdownPre = ({ children }: TagProps<"pre">) => <>{children}</>;
 const MarkdownH1 = ({ children }: TagProps<"h1">) => (
-  <h1 className="mb-2 mt-4 text-lg font-semibold text-foreground first:mt-0">
+  <h1
+    dir="auto"
+    className="mb-2 mt-4 text-lg font-semibold text-foreground first:mt-0"
+  >
     {children}
   </h1>
 );
 const MarkdownH2 = ({ children }: TagProps<"h2">) => (
-  <h2 className="mb-2 mt-4 text-base font-semibold text-foreground first:mt-0">
+  <h2
+    dir="auto"
+    className="mb-2 mt-4 text-base font-semibold text-foreground first:mt-0"
+  >
     {children}
   </h2>
 );
 const MarkdownH3 = ({ children }: TagProps<"h3">) => (
-  <h3 className="mb-2 mt-3 text-sm font-semibold text-foreground first:mt-0">
+  <h3
+    dir="auto"
+    className="mb-2 mt-3 text-sm font-semibold text-foreground first:mt-0"
+  >
     {children}
   </h3>
 );
 const MarkdownH4 = ({ children }: TagProps<"h4">) => (
-  <h4 className="mb-1 mt-3 text-sm font-medium text-foreground first:mt-0">
+  <h4
+    dir="auto"
+    className="mb-1 mt-3 text-sm font-medium text-foreground first:mt-0"
+  >
     {children}
   </h4>
 );
 const MarkdownH5 = ({ children }: TagProps<"h5">) => (
-  <h5 className="mb-1 mt-2 text-sm font-semibold uppercase text-muted-foreground first:mt-0">
+  <h5
+    dir="auto"
+    className="mb-1 mt-2 text-sm font-semibold uppercase text-muted-foreground first:mt-0"
+  >
     {children}
   </h5>
 );
 const MarkdownH6 = ({ children }: TagProps<"h6">) => (
-  <h6 className="mb-1 mt-2 text-xs font-semibold uppercase text-muted-foreground first:mt-0">
+  <h6
+    dir="auto"
+    className="mb-1 mt-2 text-xs font-semibold uppercase text-muted-foreground first:mt-0"
+  >
     {children}
   </h6>
 );
-const MarkdownParagraph = ({
+function MarkdownParagraph({
   children,
   className: _className,
   node: _node,
   ...rest
-}: TagProps<"p">) => (
-  <p {...rest} className="mb-2 text-foreground last:mb-0">
-    {children}
-  </p>
-);
+}: TagProps<"p">) {
+  const inDirectionBlock = useContext(DirectionBlockContext);
+  return (
+    <p
+      {...rest}
+      dir={inDirectionBlock ? undefined : "auto"}
+      className="mb-2 text-foreground last:mb-0"
+    >
+      {children}
+    </p>
+  );
+}
 const MarkdownBlockquote = ({ children }: TagProps<"blockquote">) => (
-  <blockquote className="my-2 border-l-2 border-surface-selected-border pl-3 text-muted-foreground">
-    {children}
+  <blockquote
+    dir="auto"
+    className="my-2 border-s-2 border-surface-selected-border ps-3 text-muted-foreground"
+  >
+    <DirectionBlockContext.Provider value={true}>
+      {children}
+    </DirectionBlockContext.Provider>
   </blockquote>
 );
 const MarkdownHr = (_props: TagProps<"hr">) => (
   <hr className="my-6 border-t border-[color-mix(in_oklch,var(--ink)_22%,var(--canvas))]" />
 );
 const MarkdownUnorderedList = ({ children }: TagProps<"ul">) => (
-  <ul className="mb-2 list-disc pl-5 text-foreground">{children}</ul>
+  <ul className="mb-2 list-disc pl-(--md-list-gutter) text-foreground [--md-list-gutter:1.25rem]">
+    {children}
+  </ul>
 );
 
 function isTaskListItem(node: HastNode | undefined): boolean {
@@ -1176,10 +1216,12 @@ function MarkdownOrderedList({
   return (
     <ol
       {...rest}
-      className="mb-2 list-decimal pl-5 text-foreground"
+      className="mb-2 list-decimal pl-(--md-list-gutter) text-foreground [--md-list-gutter:1.25rem]"
       style={
         extraDigits > 0
-          ? { paddingLeft: `calc(1.25rem + ${extraDigits}ch)` }
+          ? ({
+              "--md-list-gutter": `calc(1.25rem + ${extraDigits}ch)`,
+            } as CSSProperties)
           : undefined
       }
     >
@@ -1191,12 +1233,18 @@ function MarkdownOrderedList({
 function MarkdownListItem({ children, node }: TagProps<"li">) {
   return (
     <li
+      dir="auto"
       className={cn(
         "mb-1 text-foreground",
-        isTaskListItem(node) && "-ml-5 list-none pl-6 -indent-6",
+        // The list gutter is on the left; an RTL item moves it to the right.
+        isTaskListItem(node)
+          ? "-ml-5 list-none ps-6 -indent-6"
+          : "rtl:-ml-(--md-list-gutter) rtl:mr-(--md-list-gutter)",
       )}
     >
-      {children}
+      <DirectionBlockContext.Provider value={true}>
+        {children}
+      </DirectionBlockContext.Provider>
     </li>
   );
 }

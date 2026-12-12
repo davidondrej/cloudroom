@@ -74,6 +74,7 @@ import {
   LoopLimitSwitch,
   type CloudAutomation,
   type CloudAutomationActions,
+  type CloudAutomationList,
 } from "./cloud-view.js";
 import {
   CloudLoopDialog,
@@ -1596,6 +1597,8 @@ function NewLoopMenu({
 
 type LoopScope = "all" | "off" | `repo:${string}`;
 
+const CLOUD_WAIT_MS = 3_000;
+
 const repoScope = (projectId: string | null | undefined): LoopScope =>
   `repo:${projectId ?? "none"}`;
 
@@ -1637,11 +1640,7 @@ export function AutomationOverviewView({
   onCreateViaChat: (prompt?: string) => void;
   activeMode: AutomationCollectionMode;
   onModeChange: (mode: AutomationCollectionMode) => void;
-  cloud?: {
-    rows: readonly CloudAutomation[];
-    loaded?: boolean;
-    actions: CloudAutomationActions;
-  };
+  cloud?: CloudAutomationList & { actions: CloudAutomationActions };
   review?: LoopReviewState;
   templates?: LoopTemplatesState;
   localDialog?: {
@@ -1892,12 +1891,23 @@ export function AutomationOverviewView({
     activeScope === "off" ||
     activeScope === repoScope(projectId);
 
+  // Waits briefly for Cloud so both lists show together, but a slow website never hides Local loops for long.
+  const cloudPending = cloud?.status === "loading";
+  const [cloudWaitOver, setCloudWaitOver] = useState(false);
+  useEffect(() => {
+    if (!cloudPending || cloudWaitOver) return;
+    const timer = setTimeout(() => setCloudWaitOver(true), CLOUD_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [cloudPending, cloudWaitOver]);
+  const loading =
+    entries === null ||
+    (cloudPending && (!cloudWaitOver || entries.length === 0));
   let body: ReactNode;
   if (error !== null) {
     body = (
       <ResourceListState state="error" message={error} onRetry={onRetry} />
     );
-  } else if (entries === null) {
+  } else if (loading) {
     body = (
       <DelayedLoading>
         <ResourceListState state="loading" message="Loading loops" />
@@ -2311,7 +2321,7 @@ export function AutomationOverviewView({
     error === null &&
     entries !== null &&
     entries.length === 0 &&
-    cloud?.loaded === true &&
+    cloud?.status === "loaded" &&
     cloudRows.length === 0;
   return (
     <ResourceCollectionPage
@@ -2321,8 +2331,7 @@ export function AutomationOverviewView({
         {
           id: "installed",
           label: "Overview",
-          count:
-            entries === null ? undefined : entries.length + cloudRows.length,
+          count: loading ? undefined : entries.length + cloudRows.length,
         },
         {
           id: "review",

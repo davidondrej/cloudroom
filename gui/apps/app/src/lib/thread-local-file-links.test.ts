@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { resolveThreadLocalFileLink } from "./thread-local-file-links";
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  asksHostIfFolder,
+  isThreadHostFolder,
+  resolveThreadLocalFileLink,
+} from "./thread-local-file-links";
 
 describe("resolveThreadLocalFileLink", () => {
   it("leaves app routes as normal navigation", () => {
@@ -194,5 +200,69 @@ describe("resolveThreadLocalFileLink", () => {
         threadStorageRootPath: "/Users/me/.bb/thread-storage/thr_one",
       },
     });
+  });
+});
+
+describe("asksHostIfFolder", () => {
+  it("asks only for an extensionless file:// link a Local thread would open", () => {
+    const click = (
+      path: string,
+      change: { cloud?: boolean; maybeFolder?: true; viewerChosen?: boolean },
+    ) =>
+      asksHostIfFolder({
+        cloud: change.cloud ?? false,
+        hostFileLinksAvailable: true,
+        link: { lineRange: null, maybeFolder: change.maybeFolder, path },
+        threadStorageRootPath: null,
+        viewerChosen: change.viewerChosen ?? false,
+        workspaceRootPath: "/w",
+      });
+    expect(click("C:/Users/me/exports", { maybeFolder: true })).toBe(true);
+    expect(click("/w/Dockerfile", { maybeFolder: true, cloud: true })).toBe(
+      false,
+    );
+    expect(
+      click("/w/Dockerfile", { maybeFolder: true, viewerChosen: true }),
+    ).toBe(false);
+    expect(click("/projects/p/threads/t", { maybeFolder: true })).toBe(false);
+    expect(click("/w/app.ts", {})).toBe(false);
+  });
+});
+
+describe("isThreadHostFolder", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // The host's answers: Dockerfile is a file, exports a folder, gone is missing.
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const host = (url: string) => {
+    if (url.includes("/host-files/exist")) {
+      return json(200, { existence: { "/w/exports": true, "/w/gone": false } });
+    }
+    if (url.includes("Dockerfile")) {
+      return json(200, {
+        path: "/w/Dockerfile",
+        modifiedAtMs: 1,
+        sizeBytes: 1,
+      });
+    }
+    return url.includes("exports") || url.includes("gone")
+      ? json(400, { code: "invalid_path", message: "Path is a directory" })
+      : json(502, { code: "host_unavailable", message: "Host is offline" });
+  };
+
+  it("says folder only when the host refuses it as a file and has it", async () => {
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) =>
+      Promise.resolve(host(String(input))),
+    );
+    expect(await isThreadHostFolder("thr_1", "/w/Dockerfile")).toBe(false);
+    expect(await isThreadHostFolder("thr_1", "/w/exports")).toBe(true);
+    expect(await isThreadHostFolder("thr_1", "/w/gone")).toBe(false);
+    expect(await isThreadHostFolder("thr_1", "/w/offline")).toBe(false);
   });
 });

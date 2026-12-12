@@ -655,6 +655,11 @@ async function sendThreadMessageWithoutContextClear(
     mode === "auto" || mode === "steer"
       ? getActiveTurnId(deps, thread.id)
       : null;
+  const execution =
+    args.resolvedExecution ??
+    (await buildExecutionOptions(deps, payload, {
+      threadId: thread.id,
+    }));
   // A retry's model is provenance — the failed attempt's tuple, replayed —
   // not a fresh model choice, so it must not rewrite the thread's sticky
   // override the way an explicit user send's model does.
@@ -669,6 +674,7 @@ async function sendThreadMessageWithoutContextClear(
         payload.executionInputSources === undefined
           ? "explicit"
           : payload.executionInputSources.model,
+      resolvedModel: execution.model,
       reasoningLevel: payload.reasoningLevel,
       reasoningLevelSource:
         payload.executionInputSources === undefined
@@ -677,11 +683,6 @@ async function sendThreadMessageWithoutContextClear(
       thread,
     });
   }
-  const execution =
-    args.resolvedExecution ??
-    (await buildExecutionOptions(deps, payload, {
-      threadId: thread.id,
-    }));
   const captureSent = () => {
     const isChildThread = thread.parentThreadId !== null;
     if (startsImport && !countedImports.has(thread.id)) {

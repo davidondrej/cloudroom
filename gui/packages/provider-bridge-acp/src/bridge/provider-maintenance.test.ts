@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -41,6 +42,38 @@ function cursorMissingInstallationStatus() {
     needsUpdate: false,
     versionUnsupported: false,
   };
+}
+
+/** Cursor at `current` while the install script names 2026.12.10-bbb5732 (#4235). */
+async function cursorUpdateCheck(
+  current: string,
+  updateTarget = CURSOR_ACP_MAINTENANCE.updateTarget!,
+) {
+  const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-cursor-"));
+  try {
+    const command = path.join(dir, "cursor-agent");
+    await writeFile(command, `#!/bin/sh\necho "${current}"\n`);
+    await chmod(command, 0o755);
+    const target = {
+      maintenance: {
+        ...CURSOR_ACP_MAINTENANCE,
+        latestVersion: async () => "2026.12.10-bbb5732",
+        updateTarget,
+      },
+      installer: CURSOR_ACP_MAINTENANCE.installer,
+      command,
+    };
+    const status = await getAcpProviderInstallationStatus(target);
+    return {
+      needsUpdate: status.needsUpdate,
+      run: __testing.buildProviderInstallationRun(status, {
+        ...target,
+        action: "update",
+      }),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 describe("ACP provider maintenance", () => {
@@ -169,6 +202,52 @@ describe("ACP provider maintenance", () => {
     },
   );
 
+  // Cursor's Unix installer points the launcher at the exact build it installs.
+  it.skipIf(process.platform === "win32")(
+    "offers a same-day Cursor build on Unix and verifies that exact build (#4235)",
+    async () => {
+      expect(await cursorUpdateCheck("2026.12.10-878bda3")).toMatchObject({
+        needsUpdate: true,
+        run: {
+          verification: {
+            kind: "version_at_least",
+            version: "2026.12.10-bbb5732",
+          },
+        },
+      });
+    },
+  );
+
+  // Cursor's Windows launcher runs the newest day's build, whatever its commit.
+  it.skipIf(process.platform === "win32")(
+    "treats any build of the latest day as Cursor's update on Windows (#4235)",
+    async () => {
+      const onWindows = (latestVersion: string) => {
+        const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        try {
+          return CURSOR_ACP_MAINTENANCE.updateTarget!(latestVersion);
+        } finally {
+          Object.defineProperty(process, "platform", platform);
+        }
+      };
+      expect(
+        await cursorUpdateCheck("2026.12.10-878bda3", onWindows),
+      ).toMatchObject({ needsUpdate: false, run: { available: false } });
+      expect(
+        await cursorUpdateCheck("2026.12.9-aaa1111", onWindows),
+      ).toMatchObject({
+        needsUpdate: true,
+        run: {
+          verification: { kind: "version_at_least", version: "2026.12.10-0" },
+        },
+      });
+    },
+  );
+
   // #1823: cmux ships a `grok` wrapper that only forwards to the real CLI.
   it.skipIf(process.platform === "win32")(
     "treats a wrapper whose CLI is missing as not installed",
@@ -293,7 +372,9 @@ exit 0
         expect(health1).toMatchObject({ health: { status: "ready" } });
         expect(health2).toMatchObject({ health: { status: "ready" } });
         expect(existsSync(path.join(dir, "overlap"))).toBe(false);
-        const modelsCalls = (await readFile(path.join(dir, "models-count"), "utf8"))
+        const modelsCalls = (
+          await readFile(path.join(dir, "models-count"), "utf8")
+        )
           .trim()
           .split("\n");
         expect(modelsCalls).toHaveLength(1);
@@ -342,6 +423,59 @@ read _
             }),
           )
           .toEqual([]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #4188: `agy models` can fail for other reasons, such as Google's location check, while the status line still works.
+  it.skipIf(process.platform === "win32")(
+    "reads Antigravity usage from the status line when agy models fails without a sign-in error",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-region-"));
+      try {
+        const readUsage = async (name: string, status: string | null) => {
+          const command = path.join(dir, name);
+          await writeFile(
+            command,
+            `#!/bin/sh\n[ "$1" = models ] && { echo "Eligibility check failed: not available in your location" >&2; exit 1; }\n${
+              status === null
+                ? "exit 0"
+                : `[ "$1" = --settings ] || exit 0\necho '${status}' | sh -c "$(printf %s "$2" | sed 's/.*"command": "//; s/"}}$//; s/\\\\"/"/g')"\nsleep 3`
+            }\n`,
+            { mode: 0o755 },
+          );
+          return ANTIGRAVITY_ACP_MAINTENANCE.readUsage(command);
+        };
+        await expect(
+          readUsage(
+            "agy",
+            '{"email":"a@example.com","plan_tier":"Google AI Pro","quota":{"gemini-5h":{"remaining_fraction":0.75}}}',
+          ),
+        ).resolves.toMatchObject({
+          usage: {
+            status: "ok",
+            accountEmail: "a@example.com",
+            planLabel: "Google AI Pro",
+            windows: [{ label: "Five-hour limit", usedPercent: 25 }],
+          },
+        });
+        // An email without usable quota (offline, disabled, or before the quota arrives) keeps agy's error, not empty bars.
+        for (const [name, status] of [
+          ["agy-email", '{"email":"a@example.com"}'],
+          [
+            "agy-disabled",
+            '{"email":"a@example.com","quota":{"gemini-5h":{"disabled":true}}}',
+          ],
+          ["agy-silent", null],
+        ] as const)
+          await expect(readUsage(name, status)).resolves.toMatchObject({
+            usage: {
+              status: "error",
+              message: expect.stringContaining("Eligibility check failed"),
+            },
+          });
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -496,6 +630,72 @@ exit 1
         expect(await readFile(path.join(dir, "ran"), "utf8")).toBe(
           `--commit ${pinnedCommit}\n`,
         );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "installs OpenCode with npm on Windows only when Git Bash has no unzip (#3441)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-unzip-"));
+      const bin = (name: string, body: string) =>
+        writeFile(path.join(dir, name), `#!/bin/sh\n${body}\n`, {
+          mode: 0o755,
+        });
+      try {
+        for (const tool of ["sh", "bash", "mktemp", "rm"]) {
+          await symlink(
+            ["/bin", "/usr/bin"]
+              .map((d) => path.join(d, tool))
+              .find(existsSync)!,
+            path.join(dir, tool),
+          );
+        }
+        await bin(
+          "curl",
+          `while [ "$1" != -o ]; do shift; done; echo 'echo script > ${dir}/ran' > "$2"`,
+        );
+        // Fake cmd.exe: `where npm` finds a plain, non-executable npm.cmd file,
+        // in the working directory first unless the Windows variable is set.
+        await bin(
+          "cmd.exe",
+          `shift 2; if [ "$1" = where ]; then { [ -z "$NoDefaultCurrentDirectoryInExePath" ] && [ -e npm.cmd ]; } || [ -e ${dir}/npm.cmd ]; else echo "$MSYS2_ARG_CONV_EXCL $NoDefaultCurrentDirectoryInExePath $PWD $*" > ${dir}/ran; fi`,
+        );
+        const home = path.join(dir, "home");
+        const checkout = path.join(dir, "checkout");
+        await mkdir(home);
+        await mkdir(checkout);
+        await writeFile(path.join(dir, "npm.cmd"), "");
+        const { command, args } = acpInstallerCommand(
+          acpInstallerSchema.parse({
+            scriptUrl: "https://example.test/install.sh",
+            windowsNpmPackage: "opencode-ai",
+          }),
+          "win32",
+        );
+        const run = async () => {
+          await rm(path.join(dir, "ran"), { force: true });
+          spawnSync(command, args, {
+            cwd: checkout,
+            env: { PATH: dir, HOME: home },
+          });
+          return readFile(path.join(dir, "ran"), "utf8");
+        };
+        // No unzip: npm runs through cmd.exe, which `command -v` can't skip.
+        expect(await run()).toBe(
+          `* 1 ${home} npm install -g opencode-ai@latest\n`,
+        );
+        // With unzip, or without npm, the install script runs as before.
+        await bin("unzip", "");
+        expect(await run()).toBe("script\n");
+        await rm(path.join(dir, "unzip"));
+        await rm(path.join(dir, "npm.cmd"));
+        expect(await run()).toBe("script\n");
+        // An npm.cmd in the working directory (a checkout) is never used.
+        await writeFile(path.join(checkout, "npm.cmd"), "");
+        expect(await run()).toBe("script\n");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

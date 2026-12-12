@@ -490,6 +490,7 @@ export class CloudStream {
     if (teleportLocal) this.rt.host.hooks.teleportLocalRequest?.(saved.threadId, { expired: teleportLocalExpired });
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
+    if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
     this.rt.setConnectionIssue(saved.threadId, "replay");
     if (record.kind === "rewind" || record.kind === "context_cleared") this.rt.host.notifyThread(saved.threadId, ["history-rewritten"]);

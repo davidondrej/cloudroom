@@ -107,9 +107,12 @@ it("searches the emoji picker and inserts the pick after the name", async () => 
     name: "Thread name",
   })) as HTMLInputElement;
 
-  fireEvent.click(screen.getByRole("button", { name: "Insert emoji" }));
+  const trigger = screen.getByRole("button", { name: "Insert emoji" });
+  fireEvent.mouseDown(trigger);
+  fireEvent.click(trigger);
   const search = await screen.findByRole("textbox", { name: "Search emoji" });
-  await waitFor(() => expect(document.activeElement).toBe(search));
+  expect(document.activeElement).toBe(input);
+  search.focus();
   fireEvent.change(search, { target: { value: "fire" } });
   fireEvent.click(await screen.findByRole("button", { name: "fire" }));
 
@@ -119,7 +122,8 @@ it("searches the emoji picker and inserts the pick after the name", async () => 
   expect(onRename).toHaveBeenCalledWith("Current title 🔥");
 });
 
-it("inserts the emoji where the cursor was when the picker opened", async () => {
+it("opens the picker with the shortcut and keeps the cursor in the name", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   render(<RenameDialogHarness open />);
   const input = (await screen.findByRole("textbox", {
     name: "Thread name",
@@ -127,11 +131,27 @@ it("inserts the emoji where the cursor was when the picker opened", async () => 
   input.focus();
   input.setSelectionRange("Current".length, "Current".length);
 
-  fireEvent.click(screen.getByRole("button", { name: "Insert emoji" }));
+  fireEvent.keyDown(input, { key: "e", metaKey: true });
   const search = await screen.findByRole("textbox", { name: "Search emoji" });
+  expect(document.activeElement).toBe(input);
+  expect(input.selectionStart).toBe("Current".length);
+  expect(input.selectionEnd).toBe("Current".length);
+  fireEvent.keyDown(input, { key: "Tab" });
+  expect(document.activeElement).toBe(search);
   fireEvent.change(search, { target: { value: "rocket" } });
   fireEvent.click(await screen.findByRole("button", { name: "rocket" }));
 
   await waitFor(() => expect(input.value).toBe("Current🚀 title"));
   await waitFor(() => expect(input.selectionStart).toBe("Current🚀".length));
+});
+
+it("moves to emoji search when the focused button opens the picker", async () => {
+  render(<RenameDialogHarness open />);
+  await screen.findByRole("textbox", { name: "Thread name" });
+  const trigger = screen.getByRole("button", { name: "Insert emoji" });
+  trigger.focus();
+
+  fireEvent.click(trigger);
+  const search = await screen.findByRole("textbox", { name: "Search emoji" });
+  await waitFor(() => expect(document.activeElement).toBe(search));
 });

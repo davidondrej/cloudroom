@@ -135,6 +135,7 @@ import type {
   HostCloneDefaultPathResponse,
   HostFileListRequest,
   HostFileListResponse,
+  HostFileMetadataResponse,
   HostFileReadRequest,
   HostFileReadResponse,
   HostFileWriteRequest,
@@ -1640,6 +1641,15 @@ export const publicApiRoutes = {
         threadHostFileContentQuerySchema,
       ),
       response: binaryResponse<Uint8Array>(),
+    }),
+    // Size and time of a file on a Local thread's host; a folder is refused as not a file.
+    hostFileMetadata: defineRoute({
+      path: "/threads/:id/host-files/metadata",
+      method: "get",
+      request: queryRequest<PathId, ThreadHostFileContentQuery>(
+        threadHostFileContentQuerySchema,
+      ),
+      response: jsonResponse<HostFileMetadataResponse>(),
     }),
     hostFilesExist: defineRoute({
       path: "/threads/:id/host-files/exist",

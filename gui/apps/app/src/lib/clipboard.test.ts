@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const toastMocks = vi.hoisted(() => ({
+  copied: vi.fn(),
   error: vi.fn(),
   success: vi.fn(),
 }));
@@ -38,6 +39,7 @@ function installEditingCommand(implementation: (command: string) => boolean) {
 
 afterEach(() => {
   document.body.replaceChildren();
+  toastMocks.copied.mockReset();
   toastMocks.error.mockReset();
   toastMocks.success.mockReset();
   vi.restoreAllMocks();
@@ -131,6 +133,7 @@ describe("copyToClipboardWithToast", () => {
     ).resolves.toBe(true);
 
     expect(write).toHaveBeenCalledOnce();
+    expect(toastMocks.copied).toHaveBeenCalledOnce();
     expect(writeText).not.toHaveBeenCalled();
     const copiedImageBlob = await Promise.resolve(
       clipboardData[0]?.["image/png"],

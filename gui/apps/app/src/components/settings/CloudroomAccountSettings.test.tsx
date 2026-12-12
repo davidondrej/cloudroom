@@ -10,7 +10,7 @@ import { CloudroomAccountSettings } from "./CloudroomAccountSettings";
 import { SettingsAccountMenu } from "./SettingsAccountMenu";
 
 vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
-vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser: vi.fn() }));
+vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser: vi.fn(async () => true) }));
 const clients: QueryClient[] = [];
 afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.resetAllMocks(); });
 const signedOut = { ready: false, account: null, projectId: null, repository: null, model: null, error: "Sign in to Cloudroom", signingIn: false, signInError: null };
@@ -33,6 +33,20 @@ it("opens system-browser sign-in without a project and exposes cancellation", as
   await waitFor(() => expect(openUrlInExternalBrowser).toHaveBeenCalledWith("https://www.cloudroom.dev/desktop?challenge=public"));
   fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
   await waitFor(() => expect(sdk.cloudroom.cancel).toHaveBeenCalledOnce());
+});
+it("shows the sign-in link to copy when the system browser didn't open", async () => {
+  vi.mocked(sdk.projects.list).mockResolvedValue([]);
+  vi.mocked(sdk.cloudroom.status).mockResolvedValue(signedOut);
+  vi.mocked(openUrlInExternalBrowser).mockResolvedValue(false);
+  vi.mocked(sdk.cloudroom.signIn).mockImplementation(async () => {
+    vi.mocked(sdk.cloudroom.status).mockResolvedValue({ ...signedOut, signingIn: true });
+    return { url: "https://www.cloudroom.dev/desktop?state=broken-browser" };
+  });
+  mount();
+  await waitFor(() => expect((screen.getByRole("button", { name: "Sign in to Cloudroom" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole("button", { name: "Sign in to Cloudroom" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("https://www.cloudroom.dev/desktop?state=broken-browser");
+  expect(screen.getByRole("button", { name: "Copy link" })).toBeDefined();
 });
 it("shows identity/offline status and signs out locally without a machine creation action", async () => {
   vi.mocked(sdk.projects.list).mockResolvedValue([]);

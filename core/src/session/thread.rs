@@ -1271,12 +1271,17 @@ async fn output(
         if let Some(at) = &query.input {
             let offset = query.offset.unwrap_or(0).to_string();
             let ask = [("thread", id.as_str()), ("input", at), ("offset", &offset)];
-            return (api.get("chat", &ask).await.map(Json))
-                .map_err(|error| website_failure(error, "read the child's tool input"));
+            return (api.get("chat", &ask).await.map(Json)).map_err(|error| {
+                website_failure(
+                    beside(&m, &parent, &id, error),
+                    "read the child's tool input",
+                )
+            });
         }
         let all = if query.all { "1" } else { "0" };
         let failed = start_error(&m, &parent, &id);
-        let read = api.get("chat", &[("thread", &id), ("all", all)]).await;
+        let read = (api.get("chat", &[("thread", &id), ("all", all)]).await)
+            .map_err(|error| beside(&m, &parent, &id, error));
         // A row with no agent may be a Local thread's (`NO_SESSION`).
         let unstarted =
             matches!(&read, Err(super::history::ApiError::Status(409, said)) if said == NO_SESSION);
@@ -1721,6 +1726,29 @@ fn never_started(m: &Manager, id: &str, error: super::Error) -> Failure {
         _ => session_failure(error),
     }
 }
+
+/// The website names a side chat's calls by its sandbox's own thread, so its "That is this thread" means that thread
+/// (`target`), whose chat a side chat never has (#3968).
+pub(super) fn beside(
+    m: &Manager,
+    caller: &str,
+    target: &str,
+    error: super::history::ApiError,
+) -> super::history::ApiError {
+    let side = || {
+        (m.local.lock().unwrap().sessions.get(caller))
+            .is_some_and(|s| super::children::runs_beside(s, target))
+    };
+    match error {
+        super::history::ApiError::Status(409, said) if said == SELF_REFUSAL && side() => {
+            super::history::ApiError::Status(409, BESIDE_REFUSAL.into())
+        }
+        error => error,
+    }
+}
+
+pub(super) const SELF_REFUSAL: &str = "That is this thread: its chat is already in your context.";
+const BESIDE_REFUSAL: &str = "That is the main thread this side chat runs beside, not this side chat: its chat is not in your context. Cloudroom files this side chat's Cloud commands under it, so it can't read or message it from here.";
 
 /// A website call failed: its own refusal as is, or why it could not be reached.
 pub(super) fn website_failure(error: super::history::ApiError, what: &str) -> Failure {

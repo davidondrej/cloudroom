@@ -261,7 +261,7 @@ function MessageMarkdown({
     [mentions],
   );
   if (!parseAsMarkdown) {
-    return <span>{text}</span>;
+    return <div dir="auto">{text}</div>;
   }
   return (
     <MarkdownPreview

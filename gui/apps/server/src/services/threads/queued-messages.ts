@@ -61,6 +61,7 @@ import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import {
   getLastProviderThreadId,
   isManualCompactionActive,
+  switchedProviderSince,
 } from "./thread-events.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
 import {
@@ -84,7 +85,6 @@ import {
   tellSendersOfArchivedThreadQueue,
 } from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
-import { switchedProviderSince } from "./turn-retry.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import {
   captureUserMessageSentTelemetry,
@@ -274,10 +274,11 @@ export async function createQueuedMessageForThread(
     input: payload.input,
     projectId: thread.projectId,
   });
-  await requireOfferedMessageModel(deps, thread, payload);
-  const execution = await buildExecutionOptions(deps, payload, {
-    threadId: thread.id,
-  });
+  const execution = await buildExecutionOptions(
+    deps,
+    await requireOfferedMessageModel(deps, thread, payload),
+    { threadId: thread.id },
+  );
   const senderThreadId = resolveMessageSenderThreadId(deps, {
     senderThreadId: payload.senderThreadId,
     targetThread: thread,

@@ -11,6 +11,7 @@ import {
   accessSync,
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -24,7 +25,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import type {
@@ -44,7 +53,7 @@ export interface BuildSessionOptionsArgs {
   model?: string;
   permissionMode: ClaudePermissionMode;
   permissionScope: RuntimePermissionScope;
-  plugins?: Options["plugins"];
+  plugins?: SdkSessionOptions["plugins"];
   reasoningLevel?: ReasoningLevel;
   workflowsEnabled: boolean;
   chromeEnabled: boolean;
@@ -107,7 +116,7 @@ function buildFlagSettings(
   params: BuildSessionOptionsArgs,
   env: NodeJS.ProcessEnv,
 ): Settings {
-  const deny = privateDataReadDenyRules(env);
+  const deny = privateDataDenyRules(env);
   return {
     autoMemoryEnabled: params.memoryEnabled ?? true,
     disableClaudeAiConnectors: params.claudeAiConnectorsEnabled !== true,
@@ -118,15 +127,32 @@ function buildFlagSettings(
   };
 }
 
+// CALLER_PROOF_DIRECTORY_NAME in @cloudroom/config, on the private list.
+const CALLER_PROOF_DIR_NAME = "caller-proofs";
+
 /**
  * `Read(//path)` deny rules for Cloudroom's credential files (#2191). Claude
  * applies them to its Read, Grep, and Glob tools in every mode, and adds them
  * to the sandbox's denyRead, so sandboxed shell commands can't read them.
+ *
+ * Plus one `Edit(//path)` rule for the caller-proof folder (#2192): a file
+ * written there proves a caller runs outside any sandbox. Claude applies it to
+ * its Edit and Write tools and adds it to the sandbox's denyWrite. Only that
+ * folder, and only once it exists: on Linux, to block a missing denyWrite path
+ * in a writable folder, the sandbox mounts over it, which leaves an empty file
+ * or folder there that breaks Cloudroom (`auth.json`, `plugins/snapshots`).
  */
-export function privateDataReadDenyRules(env: NodeJS.ProcessEnv): string[] {
-  return privateDataPaths(env.ROOM_DATA_DIR)
-    .filter((path) => path.startsWith("/"))
-    .map((path) => `Read(/${path})`);
+export function privateDataDenyRules(env: NodeJS.ProcessEnv): string[] {
+  const paths = privateDataPaths(env.ROOM_DATA_DIR).filter((path) =>
+    path.startsWith("/"),
+  );
+  const proofs = paths.find(
+    (path) => basename(path) === CALLER_PROOF_DIR_NAME && existsSync(path),
+  );
+  return [
+    ...paths.map((path) => `Read(/${path})`),
+    ...(proofs === undefined ? [] : [`Edit(/${proofs})`]),
+  ];
 }
 
 export function buildChromeExtraArgs(
@@ -804,13 +830,16 @@ function projectSkillDirs(cwd: string): string[] {
  * `.claude/settings.json`, hooks, `allowed-tools`, `!` shell commands, or MCP servers (#4149).
  * Walks `cwd` up to the `.git` root (or `cwd` alone outside Git), skips user skill roots
  * already loaded by Claude, and enforces the same intra-folder containment, single-link,
- * and private-data checks as `readProjectInstructions`.
+ * and private-data checks as `readProjectInstructions`. The repo's `.cloudroom/skills/` and
+ * `.bb/skills/` in `cwd`, whose plugin loads only in Full access, are listed the same way (#4258).
  */
 export function readProjectSkills(cwd: string, env: NodeJS.ProcessEnv): string {
   const userSkillDirs = new Set<string>();
   for (const candidate of [
     join(claudeConfigDir(env), "skills"),
     join(env.HOME || homedir(), ".claude", "skills"),
+    // Cloudroom's user skills, still a plugin when the folder is home.
+    join(env.HOME || homedir(), ".cloudroom", "skills"),
   ]) {
     const resolved = resolve(candidate);
     userSkillDirs.add(resolved);
@@ -831,17 +860,31 @@ export function readProjectSkills(cwd: string, env: NodeJS.ProcessEnv): string {
   };
   const isDeniedPath = buildPrivateDataPathChecker(env);
 
-  const seenNames = new Set<string>();
   const seenRealFiles = new Set<string>();
   const lines: string[] = [];
   let totalChars = 0;
   let capped = false;
 
-  for (const dir of projectSkillDirs(cwd)) {
+  // Claude takes the nearest .claude/skills copy of a name, and the server
+  // takes .cloudroom's over .bb's.
+  const claudeNames = new Set<string>();
+  const cloudroomNames = new Set<string>();
+  const folders = [
+    ...projectSkillDirs(cwd).map((dir) => ({
+      dir,
+      skillsDir: join(dir, ".claude", "skills"),
+      seenNames: claudeNames,
+    })),
+    ...[".cloudroom", ".bb"].map((name) => ({
+      dir: resolve(cwd),
+      skillsDir: join(resolve(cwd), name, "skills"),
+      seenNames: cloudroomNames,
+    })),
+  ];
+  for (const { dir, skillsDir, seenNames } of folders) {
     if (capped || lines.length >= MAX_PROJECT_SKILLS) break;
     const realDir = safeRealpath(dir);
     if (realDir === null) continue;
-    const skillsDir = join(dir, ".claude", "skills");
     const realSkillsDir = safeRealpath(skillsDir);
     if (
       realSkillsDir === null ||
@@ -933,7 +976,7 @@ export function readProjectSkills(cwd: string, env: NodeJS.ProcessEnv): string {
 
   if (lines.length === 0) return "";
   return [
-    "Project skills in .claude/skills/ are listed below (read-only metadata; project settings, hooks, and MCP servers are not loaded outside Full access). When the current task matches a listed skill, read its SKILL.md at the given path with the Read tool before proceeding instead of calling the Skill tool, and resolve relative paths from that skill's directory.",
+    "Project skills in .claude/skills/, .cloudroom/skills/ and .bb/skills/ are listed below (read-only metadata; project settings, hooks, and MCP servers are not loaded outside Full access). When the current task matches a listed skill, read its SKILL.md at the given path with the Read tool before proceeding instead of calling the Skill tool, and resolve relative paths from that skill's directory.",
     ...lines,
   ].join("\n");
 }

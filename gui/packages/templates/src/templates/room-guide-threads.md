@@ -172,6 +172,7 @@ Listing:
     --fields <keys>                        Print only these comma-separated JSON keys, one thread per line
     --environment <id>                     Filter by environment
     --parent-thread <id>                   Filter by parent thread
+    --source-thread <id>                   Show threads forked from this thread, hidden side chats included
     --archived                             Show only archived threads
     --include-archived                     Include archived threads with open ones
     --section <id>                         Filter by section

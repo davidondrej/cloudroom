@@ -108,7 +108,7 @@ async function fetchCloud(
   now: number,
 ): Promise<CloudRead | null> {
   const result = await cloudroom
-    .automations({ action: "list" })
+    .automations({ action: "list", cached: true })
     .catch(() => null);
   if (!result) return null;
   const all = result.automations ?? [];

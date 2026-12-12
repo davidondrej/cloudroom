@@ -21,6 +21,8 @@ interface AdditionalWorkspaceWriteRootsParams {
 interface ClaudeLocalPluginConfig {
   type: "local";
   path: string;
+  /** The repo's own skills: loaded only with the folder's settings (#4258). */
+  project?: true;
 }
 
 interface ClaudeSkillConfigParams {
@@ -48,12 +50,12 @@ function buildClaudeSkillConfigParams(
   }
 
   return {
-    plugins: skillRoots.map(
-      (skillRoot): ClaudeLocalPluginConfig => ({
-        type: "local",
-        path: skillRoot.localPluginPath,
-      }),
-    ),
+    plugins: skillRoots.map((skillRoot): ClaudeLocalPluginConfig => ({
+      type: "local",
+      path: skillRoot.localPluginPath,
+      // The host daemon stages a repo's .cloudroom/skills and .bb/skills here.
+      ...(skillRoot.id.startsWith("project-skills:") ? { project: true } : {}),
+    })),
   };
 }
 

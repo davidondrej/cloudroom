@@ -955,6 +955,8 @@ const providerListModelsCommandSchema = z.object({
   bridgeLaunch: hostDaemonBridgeLaunchSchema,
   cwd: z.string().min(1).optional(),
   restart: z.boolean().optional(),
+  /** Skips the bridge's own cached list, as after the agent refused a listed model (#1236). Older hosts ignore it. */
+  fresh: z.boolean().optional(),
 });
 
 const providerHealthCommandSchema = z

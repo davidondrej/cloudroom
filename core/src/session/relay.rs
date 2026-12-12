@@ -9,8 +9,8 @@ use super::{
     },
     history::ApiError,
     thread::{
-        Failure, NO_PARENT, archive_under, compact_note, deliver, fail, random_key, record, retire,
-        revive, session_failure, start_error, starting, website_failure,
+        Failure, NO_PARENT, archive_under, beside, compact_note, deliver, fail, random_key, record,
+        retire, revive, session_failure, start_error, starting, website_failure,
     },
 };
 use axum::{
@@ -322,7 +322,8 @@ pub(super) async fn command(
             let _ = record(m, caller, "parent_tell", data)?;
             return Ok(Json(json!({"id":id,"state":"queued","note":FOR_APP_NOTE})));
         }
-        answer => answer.map_err(|error| website_failure(error, "reach the child"))?,
+        answer => answer
+            .map_err(|error| website_failure(beside(m, caller, id, error), "reach the child"))?,
     };
     let state = match action {
         "tell" => "running",
@@ -773,17 +774,25 @@ pub(super) async fn own_children(
             Value::Null
         }
     };
-    let own = (thread.is_some() && found["thread"].as_str() == thread.as_deref()).then(|| {
-        let keep = |(k, _): &(&String, &Value)| ["parent", "title", "pinned"].contains(&k.as_str());
-        Value::Object(
-            found
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(keep)
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        )
+    // A side chat has its own thread ID: the website's names the thread whose sandbox it runs in (#3968).
+    let main = found["thread"].as_str().filter(|t| {
+        (m.local.lock().unwrap().sessions.get(caller))
+            .is_some_and(|s| super::children::runs_beside(s, t))
+    });
+    let own = main.map(|main| json!({"sandboxThread":main})).or_else(|| {
+        (thread.is_some() && found["thread"].as_str() == thread.as_deref()).then(|| {
+            let keep =
+                |(k, _): &(&String, &Value)| ["parent", "title", "pinned"].contains(&k.as_str());
+            Value::Object(
+                found
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(keep)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        })
     });
     let Some(list) = answer["children"].as_array_mut() else {
         return own;
@@ -1456,6 +1465,7 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
+    use super::super::thread::SELF_REFUSAL;
     use super::*;
 
     /// ADR 20261128-121637: ten minutes into a start, its parent hears once of every start that waited 8 minutes or
@@ -1586,7 +1596,13 @@ mod tests {
     async fn a_tell_for_a_parent_on_the_users_computer_waits_for_the_app() {
         let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", site.local_addr().unwrap());
-        let gone = || async { (StatusCode::GONE, Json(json!({"error":PARENT_ON_COMPUTER}))) };
+        // The website names every call by the sandbox's thread, so a tell to it is "this thread" (#3968).
+        let gone = |Json(body): Json<Value>| async move {
+            match body["thread"].as_str() {
+                Some("thr_own") => (StatusCode::CONFLICT, Json(json!({"error":SELF_REFUSAL}))),
+                _ => (StatusCode::GONE, Json(json!({"error":PARENT_ON_COMPUTER}))),
+            }
+        };
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = hits.clone();
         let top = move || {
@@ -1624,6 +1640,10 @@ mod tests {
             ),
             ("kid", json!({"parent_session":"own"})),
             ("side", json!({"fork":{"session":"own"}})),
+            (
+                "chat",
+                json!({"fork":{"session":"own"},"thread_id":"thr_chat"}),
+            ),
             (
                 "plain",
                 json!({"thread_id":"thr_side","parent_thread":"thr_boss"}),
@@ -1683,7 +1703,42 @@ mod tests {
             (&json!("thr_own"), &json!(null))
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // #3968: a side chat keeps its own ID and names the thread the website files its calls under, also one a
+        // project move restarted without its fork ("plain").
+        for (id, thread) in [("chat", "thr_chat"), ("plain", "thr_side")] {
+            let chat = shown(id).await["thread"].take();
+            assert_eq!(
+                (&chat["id"], &chat["sandboxThread"]),
+                (&json!(thread), &json!("thr_own"))
+            );
+            assert!(
+                chat["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("report their turns to it")
+            );
+        }
         assert_eq!(shown("plain").await["thread"]["parent"], "thr_boss");
+        assert!(own.get("sandboxThread").is_none());
+        for (id, side) in [
+            ("chat", true),
+            ("plain", true),
+            ("side", true),
+            ("own", false),
+            ("kid", false),
+        ] {
+            let refused = command(&m, id, "thr_own", "tell", Some("hi"), false, None).await;
+            let said = refused.unwrap_err().1.0["error"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let want = if side {
+                "That is the main thread"
+            } else {
+                SELF_REFUSAL
+            };
+            assert!(said.starts_with(want), "{id}: {said}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

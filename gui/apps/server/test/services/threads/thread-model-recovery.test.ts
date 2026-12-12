@@ -68,6 +68,7 @@ describe("stale model recovery", () => {
       await recoverThreadModelOverride(harness.deps, {
         model: "claude-opus-4-8[1m]",
         modelSource: "explicit",
+        resolvedModel: "claude-opus-4-8[1m]",
         reasoningLevel: "high",
         reasoningLevelSource: "explicit",
         thread,
@@ -124,6 +125,7 @@ describe("stale model recovery", () => {
       const recovery = {
         model: "claude-opus-4-8[1m]",
         modelSource: "explicit" as const,
+        resolvedModel: "claude-opus-4-8[1m]",
         reasoningLevel: undefined,
         reasoningLevelSource: undefined,
         thread,
@@ -223,7 +225,9 @@ describe("stale model recovery", () => {
       });
       const opencode = seed("acp-opencode");
       const check = (thread: typeof opencode, model: string) =>
-        requireOfferedMessageModel(harness.deps, thread, { model });
+        requireOfferedMessageModel(harness.deps, thread, { model }).then(
+          () => undefined,
+        );
 
       await expect(check(opencode, "opencode/flash")).rejects.toMatchObject({
         status: 400,
@@ -261,7 +265,10 @@ describe("stale model recovery", () => {
           model: "opencode/other",
           executionInputSources: {},
         }),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({
+        model: "opencode/other",
+        executionInputSources: {},
+      });
       expect(responder.requests).toHaveLength(reads);
     });
   });

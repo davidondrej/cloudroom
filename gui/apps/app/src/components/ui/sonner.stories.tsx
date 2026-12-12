@@ -1,4 +1,9 @@
-import { appToast, AppToastContent, type AppToastTone } from "./app-toast";
+import {
+  appToast,
+  AppToastContent,
+  copiedToast,
+  type AppToastTone,
+} from "./app-toast";
 import { AppToastCommitDescription } from "./app-toast-descriptions";
 import { ArchivedThreadToastDescription } from "../thread/ArchivedThreadToastDescription";
 import { pluginNotificationDescription } from "../plugin/PluginNotificationDescription";
@@ -23,6 +28,7 @@ interface ToastExample {
 }
 
 interface CurrentToast {
+  content?: ReactNode;
   title: ReactNode;
   description?: ReactNode;
   dismissible?: boolean;
@@ -320,10 +326,7 @@ const TOAST_EXAMPLES: readonly ToastExample[] = [
     label: "copy success",
     source: "copyToClipboardWithToast",
     usage: ["Default helper success", "Often overridden or suppressed"],
-    current: {
-      tone: "success",
-      title: "Copied",
-    },
+    current: copiedToast,
   },
   {
     id: "clipboard-error",
@@ -409,6 +412,7 @@ function CurrentToastPreview({ onDismiss, toast }: CurrentToastPreviewProps) {
   if (!visible) {
     return null;
   }
+  if (toast.content) return toast.content;
 
   const dismiss = () => {
     setVisible(false);

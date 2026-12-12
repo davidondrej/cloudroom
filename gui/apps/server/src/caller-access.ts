@@ -4,11 +4,13 @@ import {
   CALLER_PROOF_STATUS_HEADER,
   CALLER_PROOF_TIMED_OUT_MESSAGE,
   CALLER_TOKEN_HEADER,
+  SERVER_CHALLENGE_HEADER,
+  SERVER_PROOF_HEADER,
   type CallerPeer,
   type CallerProofIssuer,
 } from "@cloudroom/config/caller-proof";
 import { isLoopbackAddress } from "@cloudroom/config/loopback";
-import type { Context, Hono } from "hono";
+import type { Context, Hono, MiddlewareHandler } from "hono";
 import { networkInterfaces } from "node:os";
 import { z } from "zod";
 import { ApiError } from "./errors.js";
@@ -216,4 +218,27 @@ export function registerCallerProofRoutes(
     }
     return context.json({ token });
   });
+}
+
+/**
+ * Answers the desktop app's server challenge on every reply, so the app knows
+ * it talks to this user's Cloudroom and not another program on its port
+ * (isServerProofValid). WebSocket handshakes copy it (node-websocket.ts).
+ */
+export function signServerProof(
+  issuer: CallerProofIssuer,
+): MiddlewareHandler {
+  return async (context, next) => {
+    await next();
+    const proof = issuer.serverProof(
+      context.req.header(SERVER_CHALLENGE_HEADER),
+      incomingSocket(context),
+    );
+    if (proof === null) return;
+    try {
+      context.header(SERVER_PROOF_HEADER, proof);
+    } catch {
+      // A reply whose headers can't change goes out unsigned; the app drops it.
+    }
+  };
 }

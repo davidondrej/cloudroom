@@ -48,6 +48,13 @@ export function useThisComputer(): string {
   return status?.platform === "win32" ? "this PC" : `this ${COMPUTER}`;
 }
 
+// The app that "Open in ..." reveals local paths in: Finder until the platform is known.
+export function useFileManagerName(): string {
+  const platform = useAsyncAtomValue(localHostStatusAtom, null)?.platform;
+  if (platform === "win32") return "File Explorer";
+  return platform === "linux" || platform === "wsl" ? "File Manager" : "Finder";
+}
+
 export function useLocalHostDaemonAccess() {
   const accessState = useAsyncAtomValue(
     localHostDaemonAccessStateAtom,

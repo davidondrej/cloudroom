@@ -39,7 +39,11 @@ const sessionConstructionFields = {
 };
 
 export const modelListParamsSchema = z
-  .object({ cwd: z.string().min(1).optional() })
+  .object({
+    cwd: z.string().min(1).optional(),
+    /** Skip the bridge's own cached list (#1236). */
+    fresh: z.boolean().optional(),
+  })
   .passthrough();
 
 export const threadStartParamsSchema = z

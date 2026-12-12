@@ -5,6 +5,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { isMacKeyboardPlatform, matchesAppShortcut } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
@@ -16,7 +17,17 @@ import {
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { browserPlatform, presentAppShortcut } from "@/lib/app-keybindings";
 import { EmojiPicker } from "../ui/emoji-picker";
+
+const EMOJI_SHORTCUT = {
+  key: "e",
+  mod: true,
+  meta: false,
+  control: false,
+  alt: false,
+  shift: false,
+};
 
 // Dark mode: a lighter neutral card with a black drop shadow instead of the
 // lime-tinted theme border, so the dialog's edge reads without an outline.
@@ -120,36 +131,29 @@ export function RenameDialogContent({
   );
   const capitalizedLabel = capitalize(entityLabel);
   const inputRef = useRef<HTMLInputElement | null>(null);
-
-  // Where the emoji goes: the cursor or selection when the emoji popup opened.
-  const emojiRangeRef = useRef<[number, number] | null>(null);
-
-  const saveEmojiRange = () => {
-    const input = inputRef.current;
-    const length = nextName.length;
-    const start = input?.selectionStart ?? length;
-    const end = input?.selectionEnd ?? length;
-    // The dialog opens with the whole name selected; append instead of replacing it.
-    emojiRangeRef.current =
-      start === 0 && end === length ? [length, length] : [start, end];
-  };
+  const emojiSearchRef = useRef<HTMLInputElement | null>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const platform = browserPlatform();
+  const isMac = isMacKeyboardPlatform(platform);
 
   const insertEmoji = (emoji: string) => {
     const input = inputRef.current;
-    const [start, end] = emojiRangeRef.current ?? [
-      nextName.length,
-      nextName.length,
-    ];
+    if (!input || pending) return;
+    const end = input.selectionEnd ?? nextName.length;
+    // The dialog opens with the whole name selected; append instead of replacing it.
+    const start =
+      input.selectionStart === 0 && end === nextName.length
+        ? end
+        : (input.selectionStart ?? end);
     const before = nextName.slice(0, start);
     const atEnd = end === nextName.length;
     const text = atEnd && before && !before.endsWith(" ") ? ` ${emoji}` : emoji;
     setNextName(before + text + nextName.slice(end));
     setValidationMessage(null);
     const cursor = start + text.length;
-    emojiRangeRef.current = [cursor, cursor];
     requestAnimationFrame(() => {
-      input?.focus();
-      input?.setSelectionRange(cursor, cursor);
+      input.focus();
+      input.setSelectionRange(cursor, cursor);
     });
   };
 
@@ -177,6 +181,24 @@ export function RenameDialogContent({
       <form
         className={compact ? "space-y-3" : "space-y-4"}
         onSubmit={handleSubmit}
+        onKeyDown={(event) => {
+          if (pending || event.nativeEvent.isComposing) return;
+          if (
+            event.key === "Tab" &&
+            !event.shiftKey &&
+            event.target === inputRef.current &&
+            emojiOpen &&
+            emojiSearchRef.current
+          ) {
+            event.preventDefault();
+            emojiSearchRef.current.focus();
+            return;
+          }
+          if (!matchesAppShortcut(event, EMOJI_SHORTCUT, isMac)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setEmojiOpen(true);
+        }}
       >
         <div className={compact ? "space-y-1.5" : "space-y-2"}>
           <Input
@@ -206,7 +228,18 @@ export function RenameDialogContent({
           </span>
           <div className="mr-auto">
             <EmojiPicker
-              onOpen={saveEmojiRange}
+              open={emojiOpen}
+              onOpenChange={(open) => {
+                setEmojiOpen(open);
+                if (
+                  !open &&
+                  document.activeElement === emojiSearchRef.current
+                ) {
+                  inputRef.current?.focus({ preventScroll: true });
+                }
+              }}
+              searchRef={emojiSearchRef}
+              shortcut={presentAppShortcut(EMOJI_SHORTCUT, platform)}
               onPick={insertEmoji}
               disabled={pending}
             />

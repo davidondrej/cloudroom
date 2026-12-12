@@ -586,6 +586,16 @@ pub(super) fn fork_of(session: &Session) -> Option<&str> {
     start.input["fork"]["session"].as_str()
 }
 
+/// Whether a session runs in `sandbox`'s sandbox under a thread ID of its own, as a side chat does, even one a project
+/// move restarted without its fork. The website names every Core call there by `sandbox` (#3968).
+pub(super) fn runs_beside(session: &Session, sandbox: &str) -> bool {
+    !session.shared_child()
+        && (session.thread_id()).map_or(fork_of(session).is_some(), |own| own != sandbox)
+}
+
+/// What such a session's `thread show --self` and `status` say about the thread the website files its calls under.
+const BESIDE_NOTE: &str = "This chat runs in the sandbox of thread `sandboxThread`, and Cloudroom files its Cloud commands under that thread's ID: loops and wakes you create are made under it, and children you start without --shared-sandbox name it as their parent and report their turns to it.";
+
 /// Whether `child` was started by `ancestor` or by a thread under it.
 fn under(local: &Local, ancestor: &str, child: &Session) -> bool {
     below(local, ancestor, child.parent_session.as_deref())
@@ -1586,6 +1596,10 @@ impl Manager {
             .filter(|p| p.is_string() || p.is_null());
         let mut thread = this_thread(&local, id, parent.cloned(), missing)?;
         labelled(&mut thread, local.sessions.get(id)?, own, before);
+        if let Some(main) = own.and_then(|o| o.get("sandboxThread")) {
+            thread["sandboxThread"] = main.clone();
+            thread["note"] = json!(BESIDE_NOTE);
+        }
         Some(thread)
     }
 

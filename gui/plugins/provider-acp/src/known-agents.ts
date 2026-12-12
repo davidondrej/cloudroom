@@ -145,7 +145,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     iconTint: { light: "#2563EB", dark: "#2563EB" },
     signInCommand: "opencode auth login",
     installUrl: "https://opencode.ai/docs",
-    installer: { scriptUrl: "https://opencode.ai/install" },
+    installer: {
+      scriptUrl: "https://opencode.ai/install",
+      windowsNpmPackage: "opencode-ai",
+    },
     visibility: "installed",
     dialect: "opencode",
     // A repo's opencode.json and plugins outrank any ceiling we set, so Manual

@@ -43,6 +43,6 @@ Script mode flags:
 --script-file <path>           Copy script content from a file on a host
 --host <name-or-id>            Host that owns --script-file (default: thread host or server)
 --interpreter <name>           bash, sh, node, or python3
---timeout <ms>                 Timeout in milliseconds, default 120000, max 900000
+--timeout <duration>           Like 30s or 5m, or plain milliseconds; 1s to 15m, default 2m
 --env-json <json>              Script variables as a string-to-string JSON object
 ```

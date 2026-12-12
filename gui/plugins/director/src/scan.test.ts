@@ -64,6 +64,20 @@ describe("director scan digest and formatting", () => {
       `- (always) ${"a".repeat(118)}…`,
     ]);
   });
+
+  it("prints the short rule, not the observation, for scan-card and mini-scan lessons (#4367)", () => {
+    const item = (id: string, rule: string) => ({ id, scope: "general" as const, target: null, lesson: rule, observation: `I saw you ask: ${rule}` });
+    const scan = { id: "scan_a", at: 1, scannedThreads: 6, items: [item("s1", "Keep answers short"), item("s2", "Dropped rule")], savedAt: 2, keptIds: ["s1"], savedMeter: null };
+    const out = formatCompactLessons(
+      [
+        lesson(1, "Keep answers short", "I saw you ask: Keep answers short"),
+        { ...lesson(2, "Run one test", "I saw you ask for one test run."), auto: true },
+        lesson(3, "Dropped rule", "Taught meaning wins"),
+      ],
+      { scan_a: scan },
+    );
+    expect(out.split("\n")).toEqual(["- (always) Keep answers short", "- (always) Run one test", "- (always) Taught meaning wins"]);
+  });
 });
 
 const turnEvent = (seq: number, text: string, overrides: Record<string, unknown> = {}, createdAt = 2_000): TurnEventLike => ({

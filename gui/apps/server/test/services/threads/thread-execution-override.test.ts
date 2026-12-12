@@ -43,6 +43,27 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toThrow(/not available in this thread's claude-code model catalog/);
   });
 
+  it("names the models the check accepts, default first, so an agent can pick one at once (#4366)", () => {
+    const reject = (models: typeof CATALOG) => () =>
+      resolveThreadExecutionOverrideUpdate(registry, {
+        existing: EMPTY,
+        patch: { model: "gpt-5.5" },
+        models,
+        providerId: "codex",
+        fallbackModel: null,
+      });
+    const many = Array.from({ length: 14 }, (_, index) =>
+      availableModelFixture({ model: `m${index}`, isDefault: index === 3 }),
+    );
+    expect(reject(CATALOG)).toThrow(
+      "Choose one of: claude-opus-4-8, claude-haiku-4-5.",
+    );
+    expect(reject(many)).toThrow(
+      "Choose one of: m3 (default), m0, m1, m2, m4, m5, m6, m7, m8, m9, m10, m11, or 2 more (room-cli provider models codex).",
+    );
+    expect(reject([])).toThrow("Choose a model offered by codex.");
+  });
+
   it("accepts an explicit reasoning level supported by the target model", () => {
     expect(
       resolveThreadExecutionOverrideUpdate(registry, {

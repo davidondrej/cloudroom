@@ -1507,3 +1507,31 @@ exit 0
     vi.unstubAllEnvs();
   }
 });
+
+// Windows can't run agy's terminal sign-in, so Add and Approve for Cloud say so, even when the agy lookup misses an
+// installed agy or This Computer's probe has no email (#3437).
+it("Antigravity Add on Windows says it is macOS and Linux only, never to install agy", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: {
+      system: {
+        usageLimits: async () => ({
+          "acp-antigravity": { status: "ok", accountEmail: null, planLabel: null, windows: [] },
+        }),
+      },
+    },
+  });
+  await plugin(bb);
+  const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+  try {
+    await expect(new AntigravityLogin().start(os.tmpdir())).rejects.toThrow("works on macOS and Linux");
+    await expect(harness.callRpc("antigravity.start", { mac: true, cloud: true })).rejects.toThrow(
+      "works on macOS and Linux",
+    );
+  } finally {
+    platform.mockRestore();
+  }
+});

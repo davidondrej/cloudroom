@@ -320,12 +320,35 @@ retryable }`. The runtime acts on the kind and never matches error text.
 is one shape for every provider: `path` is an absolute skills directory, one
 subdirectory per listed skill (`<path>/<name>/SKILL.md`). The bridge maps it
 to its provider's own layout. The runtime sends it **only to a bridge whose
-handshake declares `skills: { configure: true }`**, once per process, before
+handshake declares `skills: { configure: true }`**, once per process before
 the first thread command; a bridge that declares nothing never receives it
 and runs without injected skills, so a bridge that answers unknown methods
 with `METHOD_NOT_FOUND` still starts threads. The runtime never probes.
 Conformance rule `skills/configure-declared` pins both directions: declared →
 the request must succeed; undeclared → the request must be refused.
+
+**Re-send (#4264).** The catalog can differ by provider (Codex adds its own
+provider skill). When a thread's catalog differs from what its provider's
+bridges have while the runtime is busy, the host daemon keeps the runtime and
+the runtime sends that provider's new roots to that provider's bridges only:
+running ones now, one re-send at a time, and later ones at start. Other
+providers' bridges keep theirs, and an unchanged catalog sends nothing. An idle
+runtime is still replaced instead. The host daemon keeps every catalog it sent
+on disk while the runtime runs, since older chats still use them. A failed
+re-send is not recorded as sent: the host daemon logs it once per catalog and
+sends it again on the next turn. What each bridge does with a re-send:
+
+- **Claude Code:** new threads load the new roots as plugins. Running threads
+  keep the plugins they started with, and a selected skill found only in the
+  new roots is loaded from there. A re-send whose plugin wrappers cannot all
+  be built fails, and new threads keep the previous roots.
+- **Codex:** saves the new roots for new threads first, then sets them on each
+  running thread in turn (`skills/extraRoots/set`). If one fails, the re-send
+  fails there: new threads and the running threads before it have the new
+  roots, and that thread and the ones after it keep their old roots.
+- **ACP and Pi:** store the new roots for new threads and never fail a
+  re-send; running threads keep theirs. ACP keeps every skill folder it was
+  given readable in accept-edits.
 
 ### Recovery hints
 

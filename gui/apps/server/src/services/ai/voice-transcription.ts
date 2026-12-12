@@ -37,11 +37,16 @@ const VOICE_TRANSCRIPTION_MAX_BYTES = 25 * 1024 * 1024;
 // Above 5 MB, base64-encoded JSON nears the 8 MiB host RPC cap, so larger clips pull over a one-time internal URL.
 const AI_SERVICE_INLINE_AUDIO_MAX_BYTES = 5 * 1024 * 1024;
 const BACKUP_VOICE_MAX_BYTES = VOICE_TRANSCRIPTION_MAX_BYTES;
-// Per attempt: 10 s plus 30 s per MB, at most 3 minutes. A 7-minute (3.7 MB) recording gets about 2 minutes (#1338).
+// Per attempt: 10 s plus 90 s per MB, at most 3 minutes. At 24 kbps, a 7-minute (~1.2 MB) recording gets ~2 minutes (#1338).
 // Relayed requests keep 10 s per attempt, as before, so a fast backup still answers inside the relay's 30 s.
-const VOICE_TIMEOUT_MS_PER_MB = 30_000;
+const VOICE_TIMEOUT_MS_PER_MB = 90_000;
 const VOICE_MAX_TIMEOUT_MS = 180_000;
 const voiceTranscriptionSchema = Type.Object({ text: Type.String() });
+
+function baseAudioMimeType(raw: string | undefined, fallback: string): string {
+  const base = raw?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return base.length > 0 ? base : fallback;
+}
 
 function voiceTimeoutMs(args: TranscribeVoiceInputArgs): number {
   const baseMs = INFERENCE_POLICY.voiceTranscription.timeoutMs;
@@ -152,7 +157,7 @@ async function transcribeWithAiService(
 ): Promise<string> {
   const hostId = requireConnectedPrimaryHostId(deps);
   const audioBytes = Buffer.from(await args.file.arrayBuffer());
-  const mimeType = args.file.type || "application/octet-stream";
+  const mimeType = baseAudioMimeType(args.file.type, "application/octet-stream");
   const filename = args.file.name || "voice-input";
   const inlineBase64 =
     audioBytes.byteLength <= AI_SERVICE_INLINE_AUDIO_MAX_BYTES
@@ -242,7 +247,14 @@ async function transcribeWithOpenAi(
 
   const formData = new FormData();
   formData.set("model", modelInfo.modelId);
-  formData.set("file", args.file, args.file.name);
+  const cleanType = baseAudioMimeType(args.file.type, "");
+  const uploadFile =
+    cleanType && cleanType !== args.file.type
+      ? new File([args.file], args.file.name || "recording.webm", {
+          type: cleanType,
+        })
+      : args.file;
+  formData.set("file", uploadFile, uploadFile.name);
   const prompt = trimPrompt(args.prompt);
   if (prompt) {
     formData.set("prompt", prompt);

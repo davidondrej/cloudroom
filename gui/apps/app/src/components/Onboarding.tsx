@@ -449,6 +449,16 @@ function CopyLink({ url }: { url: string }) {
   return <button type="button" className={LINK} onClick={() => void copy()}>{copied ? "Copied" : "Copy link"}</button>;
 }
 
+/** The system browser didn't open, e.g. its default browser was uninstalled (#4251): paste the link into any browser. */
+function UnopenedLink({ url }: { url: string }) {
+  return (
+    <p role="alert" className="text-[13px] text-(--ob-error)">
+      Your browser didn't open. <CopyLink key={url} url={url} /> and paste it into any browser:
+      <span className="mt-1 block break-all text-(--ob-muted) select-all">{url}</span>
+    </p>
+  );
+}
+
 const SIGN_IN_COUNTDOWN = 3;
 /** `skip` closes setup with no account: the app works without sign-in (ADR 20261116-210853). */
 function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: string | null; signingIn: boolean; error: string | null; next: () => void; fresh: boolean; skip: (() => void) | null }) {
@@ -478,9 +488,9 @@ function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: st
       ) : busy ? (
         <div className="mt-8 flex max-w-[420px] flex-col gap-3">
           <Cta disabled className="w-full"><Icon name="Loading" className="animate-spin" aria-hidden />Waiting for your browser…</Cta>
+          {signIn.unopened && <UnopenedLink url={signIn.unopened} />}
           <Note>
-            Finish in your browser.{" "}
-            {signIn.data && <>Wrong browser? <CopyLink key={signIn.data} url={signIn.data} /> · </>}
+            {!signIn.unopened && <>Finish in your browser.{" "}{signIn.data && <>Wrong browser? <CopyLink key={signIn.data} url={signIn.data} /> · </>}</>}
             <button type="button" className={LINK} onClick={() => signIn.mutate("cancel")}>Cancel</button>
           </Note>
         </div>
@@ -718,6 +728,7 @@ function CloudOffline() {
         Your cloud isn't responding.{" "}
         <button type="button" className={LINK} disabled={signIn.isPending || signingIn} onClick={() => signIn.mutate("signIn")}>{signingIn ? "Finish in your browser…" : "Sign in again"}</button>
       </Note>
+      {signingIn && signIn.unopened && <UnopenedLink url={signIn.unopened} />}
     </div>
   );
 }

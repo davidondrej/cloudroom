@@ -575,6 +575,16 @@ export class PendingInteractionLifecycle {
         tx,
         interaction.threadId,
       );
+      if (pendingForThread?.status === "resolving") {
+        // Answered, and the answer is still reaching the host: a provider's
+        // queued next request (#4192) can register once it lands.
+        throw new ApiError(
+          503,
+          "interaction_resolution_pending",
+          `Thread ${interaction.threadId}'s answered interaction is still being delivered; retry interactive request registration`,
+          true,
+        );
+      }
       if (pendingForThread) {
         return {
           outcome: "rejected" as const,

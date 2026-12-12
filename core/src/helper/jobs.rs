@@ -10,7 +10,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const LEVELS: [&str; 4] = ["off", "read-only", "ask", "full"];
@@ -163,6 +163,8 @@ const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with t
 const OFF: &str = "Mac access is off.";
 const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
 const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
+/// Loop denials can flip mid-wake after the user approves an inline chat card; re-check if `woke` moved or after 2 s.
+const NO_MAC_CACHE: Duration = Duration::from_secs(2);
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
@@ -179,6 +181,7 @@ const UNCONTAINED: &str =
     "This Mac can't make sure a read-only command leaves nothing running, so it did not run.";
 
 type Key = (String, String);
+type CachedScope = (Option<&'static str>, Instant, Option<SystemTime>);
 
 /// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). A named Cloud environment
 /// (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
@@ -228,7 +231,7 @@ fn rank(level: &str) -> usize {
 }
 
 /// The level the app saved, which setup may not have applied yet, or None without an app. Unreadable means off.
-fn saved_level(config: &Value) -> Option<&'static str> {
+pub(super) fn saved_level(config: &Value) -> Option<&'static str> {
     let file =
         Path::new(text(config, "connectionFile")?).with_file_name("cloudroom-mac-access.json");
     let raw = match std::fs::read_to_string(file) {
@@ -1169,8 +1172,9 @@ pub(super) struct Jobs {
     /// "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no thread), until the helper
     /// restarts or the access level changes; with the level it was given at.
     trust: Mutex<(HashSet<Key>, Option<&'static str>)>,
-    /// Why each sandbox core may not use the Mac (`scope`), or None, asked once per wake, one question at a time.
-    lists: Mutex<HashMap<Key, Option<&'static str>>>,
+    /// Why each sandbox core may not use the Mac (`scope`), or None, asked once per wake (`NO_MAC` / `LIMITED` re-check
+    /// once `woke` is touched or after `NO_MAC_CACHE`), one question at a time.
+    lists: Mutex<HashMap<Key, CachedScope>>,
     checking: tokio::sync::Mutex<()>,
     pub(super) wanted: Mutex<HashSet<Key>>,
     /// Each Mac command also goes to the website's Jev check (ADR 0224). It never delays the job: at most four reports
@@ -1610,16 +1614,28 @@ impl Jobs {
         if !core.sandbox {
             return None;
         }
+        let woke_mtime = || {
+            std::fs::metadata(self.shared.folder.join("woke"))
+                .and_then(|info| info.modified())
+                .ok()
+        };
+        let cached = || {
+            let entry = *self.lists.lock().unwrap().get(&core.key)?;
+            let recheck = matches!(entry.0, Some(NO_MAC | LIMITED));
+            (!recheck || (entry.1.elapsed() < NO_MAC_CACHE && woke_mtime() == entry.2))
+                .then_some(entry.0)
+        };
         let mut tries = 0;
         loop {
             // A known answer needs no lock, so one sandbox's check never holds up another's.
-            if let Some(limited) = self.lists.lock().unwrap().get(&core.key).copied() {
+            if let Some(limited) = cached() {
                 return limited.map(Into::into);
             }
             let one = self.checking.lock().await;
-            if self.lists.lock().unwrap().contains_key(&core.key) {
-                continue;
+            if let Some(limited) = cached() {
+                return limited.map(Into::into);
             }
+            let woke = woke_mtime();
             let answer: Result<Option<&'static str>> = async {
                 let token = text(&core.connection, "sandboxToken")
                     .ok_or_else(|| Error::value("No sign-in to check"))?;
@@ -1646,7 +1662,11 @@ impl Jobs {
             tries += 1;
             match answer {
                 Ok(limited) => {
-                    self.lists.lock().unwrap().insert(core.key.clone(), limited);
+                    self.lists
+                        .lock()
+                        .unwrap()
+                        .insert(core.key.clone(), (limited, Instant::now(), woke));
+                    return limited.map(Into::into);
                 }
                 // A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
                 // decides at once.

@@ -4,12 +4,18 @@ import {
   CALLER_TOKEN_HEADER,
   callerTokenFor,
   createCallerProofFetch,
+  createServerProofFetch,
   DAEMON_CALLER_PROOF_PATH,
+  isServerProofValid,
+  newServerChallenge,
   renewCallerToken,
+  SERVER_CHALLENGE_HEADER,
+  SERVER_PROOF_HEADER,
 } from "@cloudroom/config/caller-proof";
 import { HUMAN_CLICK_HEADER } from "@cloudroom/config/human-click";
 import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import { DEFAULT_HOST_DAEMON_LOCAL_BIND_HOST } from "@cloudroom/host-daemon-contract";
+import { appDataDir } from "./app-paths.js";
 
 const CONFIG_TIMEOUT_MS = 5_000;
 const RELOAD_COOLDOWN_MS = 10_000;
@@ -42,9 +48,17 @@ interface CompletedDetails {
   webContentsId?: number;
 }
 
-export const localServerFetch = createCallerProofFetch((input, init) =>
+// Every reply from this computer's server must prove it is this user's Cloudroom. Caller proofs to it go through
+// this too, so the app writes no proof file for a program that took the port and passes on another service's challenge.
+export const serverProofFetch = createServerProofFetch(appDataDir, (input, init) =>
   fetch(input, init),
 );
+export const localServerFetch = createCallerProofFetch(serverProofFetch);
+
+// The helper daemons don't sign their replies, so only the server's proofs check them.
+function proofFetch(target: CallerTokenTarget): typeof fetch {
+  return target.proofPath === undefined ? serverProofFetch : fetch;
+}
 
 function httpOrigin(url: string): string | null {
   try {
@@ -161,7 +175,11 @@ export function createLocalCallerAuth(args: {
     force = false,
   ): Promise<string | null> {
     return withTimeout(
-      callerTokenFor(target.origin, { force, proofPath: target.proofPath }),
+      callerTokenFor(target.origin, {
+        fetch: proofFetch(target),
+        force,
+        proofPath: target.proofPath,
+      }),
       null,
     );
   }
@@ -255,7 +273,12 @@ export function createLocalCallerAuth(args: {
         const previous = await tokenFor(target);
         if (status === "required" && previous !== null) return;
         const renewed = await withTimeout(
-          renewCallerToken(target.origin, previous, target.proofPath),
+          renewCallerToken(
+            target.origin,
+            previous,
+            target.proofPath,
+            proofFetch(target),
+          ),
           null,
         );
         if (
@@ -268,6 +291,95 @@ export function createLocalCallerAuth(args: {
           args.reloadAppWindows();
         }
       })();
+    },
+  };
+}
+
+interface GatedRequest {
+  id: number;
+  requestHeaders: Record<string, string>;
+  url: string;
+}
+
+interface GatedReply {
+  id: number;
+  responseHeaders?: Record<string, string[]>;
+  url: string;
+}
+
+// Requests whose reply never came stay at most this many.
+const MAX_OPEN_CHALLENGES = 2_000;
+// Set again on each request to the server, so no reply comes from a cache unchecked.
+const GATE_HEADERS = new Set([SERVER_CHALLENGE_HEADER, "cache-control", "pragma"]);
+
+/**
+ * The app session's check on this computer's own server: each request to it
+ * carries a fresh server challenge, and a reply without the right answer is
+ * refused (isServerProofValid). That covers pages, scripts, plugin bundles,
+ * API calls, WebSocket handshakes and redirects alike, so a program that takes
+ * the port after the app checked it, such as while the server restarts,
+ * can't feed the privileged window anything.
+ *
+ * A refused reply also blocks the port: from then on every request to it is
+ * cancelled (`blocks`), so that program reads no more prompts or secrets, until
+ * a check with a server proof passes (`unblock`).
+ */
+export function createLocalServerGate(args: {
+  dataDir(): string;
+  serverUrl(): string;
+}) {
+  const challenges = new Map<number, string>();
+  let blocked = false;
+  const isLocal = (url: string) => {
+    const origin = httpOrigin(url);
+    return origin !== null && origin === httpOrigin(args.serverUrl());
+  };
+  return {
+    get blocked(): boolean {
+      return blocked;
+    },
+    /** True: cancel this request, as a reply from its server failed its proof. */
+    blocks(url: string): boolean {
+      return blocked && isLocal(url);
+    },
+    unblock(): void {
+      blocked = false;
+    },
+    beforeSendHeaders(details: GatedRequest): void {
+      if (!isLocal(details.url)) return;
+      for (const name of Object.keys(details.requestHeaders)) {
+        if (GATE_HEADERS.has(name.toLowerCase())) delete details.requestHeaders[name];
+      }
+      const challenge = newServerChallenge();
+      details.requestHeaders[SERVER_CHALLENGE_HEADER] = challenge;
+      details.requestHeaders["cache-control"] = "no-cache";
+      details.requestHeaders.pragma = "no-cache";
+      challenges.delete(details.id);
+      challenges.set(details.id, challenge);
+      if (challenges.size > MAX_OPEN_CHALLENGES) {
+        const oldest = challenges.keys().next().value;
+        if (oldest !== undefined) challenges.delete(oldest);
+      }
+    },
+    /** False: refuse this reply. */
+    headersReceived(details: GatedReply): boolean {
+      if (!isLocal(details.url)) return true;
+      const challenge = challenges.get(details.id);
+      // A redirect asks again with a new challenge.
+      challenges.delete(details.id);
+      const proven =
+        challenge !== undefined &&
+        isServerProofValid({
+          challenge,
+          dataDir: args.dataDir(),
+          proof: headerValue(details.responseHeaders, SERVER_PROOF_HEADER),
+          serverUrl: args.serverUrl(),
+        });
+      if (!proven) blocked = true;
+      return proven;
+    },
+    finished(id: number): void {
+      challenges.delete(id);
     },
   };
 }

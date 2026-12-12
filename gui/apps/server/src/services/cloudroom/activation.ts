@@ -208,7 +208,7 @@ export async function activation(deps: AppDeps, plugins: PluginService): Promise
     if (run) found.push("loop");
     else if (Date.now() - state.loopCheckedAt >= CHECK_MS) {
       state.loopCheckedAt = Date.now();
-      void cloudroom(deps).sandboxes.automations({ action: "list" })
+      void cloudroom(deps).sandboxes.automations({ action: "list" }, { cached: true })
         .then((listed) => (listed as { automations?: unknown[] } | null)?.automations?.length ? markDone(deps, state, ["loop"]) : undefined)
         .catch(() => {});
     }

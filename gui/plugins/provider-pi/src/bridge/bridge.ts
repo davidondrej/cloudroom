@@ -60,7 +60,10 @@ import {
   createExtensionUiCoordinator,
   type ExtensionUiCoordinator,
 } from "./extension-ui.js";
-import { type InteractionUiRequest } from "../extension-ui-contract.js";
+import {
+  PI_PLUGIN_ID,
+  type InteractionUiRequest,
+} from "../extension-ui-contract.js";
 import {
   getPiInstallGate,
   getPiProviderInstallationRun,
@@ -211,6 +214,7 @@ interface ThreadSession {
 }
 
 let sessionSerialCounter = 0;
+let nativePi = true;
 const THREAD_STOP_CLOSE_TIMEOUT_MS = 8_000;
 
 const { send, sendResult, sendError } = createBridgeIo<
@@ -557,7 +561,7 @@ async function handleRequest(
           approvalEnforcedBy: "runtime",
           grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
           steerMode: "inject",
-          stopsUnopenedTurns: false,
+          stopsUnopenedTurns: nativePi,
           skills: { configure: true },
         },
       };
@@ -1176,43 +1180,71 @@ async function handleTurnStart(
     sendError(id, -32000, "No active pi session");
     return;
   }
-  let threadSession: ThreadSession;
+  const { threadId } = params;
+  // Only a new send to an already dead Pi is safe for the host to reopen.
+  if (nativePi && liveSession.session.exited) {
+    sendError(id, -32000, "Pi exited", { reason: "no_active_session" });
+    return;
+  }
+  if (liveSession.session.onAutoCompaction) {
+    sendError(id, -32000, "Pi is still starting a turn.", {
+      reason: "turn_busy",
+    });
+    return;
+  }
+  const progress = (active: boolean) =>
+    send({
+      jsonrpc: "2.0",
+      method: "pi/compaction",
+      params: { threadId, requestId: id, active },
+    });
+  let current = liveSession;
+  if (nativePi) current.session.onAutoCompaction = progress;
   try {
-    threadSession = await reconcileTurnOptions(
-      params.threadId,
-      liveSession,
-      params.options,
-    );
+    // Keep the request in Cloudroom's existing lane until Pi finishes the
+    // previous turn. Pi's follow-up queue can run it after Stop (#4196).
+    if (nativePi && current.session.compacting) {
+      progress(true);
+      await current.session.compacting;
+      if (current.closing) throw new Error("Pi session stopped");
+    }
+    current = await reconcileTurnOptions(threadId, liveSession, params.options);
+    if (nativePi && (current.closing || sessions.get(threadId) !== current)) {
+      throw new Error("Pi session stopped");
+    }
+    if (isStandaloneBuiltinCompactCommand(params.input)) {
+      recordAcceptedTurnInput(params);
+      startPiCompaction(current, threadId);
+    } else {
+      const input = extractPiPromptInput(params.input);
+      if (input === null) {
+        sendError(
+          id,
+          BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
+          "Missing input text",
+        );
+        return;
+      }
+      if (nativePi) current.session.onAutoCompaction = progress;
+      await startPiPrompt(current, threadId, input.text, input.images);
+      recordAcceptedTurnInput(params);
+    }
+    sendResult(id, { threadId });
   } catch (error) {
-    sendError(
-      id,
-      -32000,
-      error instanceof Error ? error.message : String(error),
-    );
-    return;
-  }
-  if (isStandaloneBuiltinCompactCommand(params.input)) {
-    recordAcceptedTurnInput(params);
-    startPiCompaction(threadSession, params.threadId);
-    sendResult(id, { threadId: params.threadId });
-    return;
-  }
-  const input = extractPiPromptInput(params.input);
-  if (input === null) {
-    sendError(id, BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS, "Missing input text");
-    return;
-  }
-  const { text, images } = input;
-  try {
-    await startPiPrompt(threadSession, params.threadId, text, images);
-    recordAcceptedTurnInput(params);
-    sendResult(id, { threadId: params.threadId });
-  } catch (error) {
-    sendError(
-      id,
-      -32000,
-      error instanceof Error ? error.message : String(error),
-    );
+    if (nativePi && current.closing) {
+      sendError(id, -32000, "Stopped before message was sent.", {
+        reason: "stopped_before_send",
+      });
+    } else {
+      sendError(
+        id,
+        -32000,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  } finally {
+    delete liveSession.session.onAutoCompaction;
+    delete current.session.onAutoCompaction;
   }
 }
 
@@ -1292,7 +1324,22 @@ async function handleThreadDiscard(
   return { ok: true };
 }
 
+const stopRequested = z.object({
+  method: z.literal("thread/stopRequested"),
+  params: z.object({ threadId: z.string() }),
+});
+
 function handleParsedMessage(parsed: unknown): void {
+  // The actual Stop runs behind turn.submit. Interrupt an unaccepted prompt now.
+  const stop = stopRequested.safeParse(parsed);
+  if (stop.success) {
+    const thread = sessions.get(stop.data.params.threadId);
+    if (thread?.session.onAutoCompaction && !thread.closing) {
+      thread.closing = true;
+      thread.session.kill();
+    }
+    return;
+  }
   const response = decodeBridgeJsonRpcResponse(parsed);
   if (response) {
     if (extensionUi.handleRuntimeResponse(response)) {
@@ -1358,6 +1405,7 @@ export const piProviderBridgeDefinition: Parameters<
 >[0] = {
   handleLine,
   start: (context) => {
+    nativePi = context.pluginId === PI_PLUGIN_ID;
     scratchDir = join(context.tempDir, "pi");
     scratchDirIsPrivate = false;
     mkdirSync(scratchDir, { recursive: true });

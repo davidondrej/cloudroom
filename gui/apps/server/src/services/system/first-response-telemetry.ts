@@ -246,7 +246,7 @@ function latestTurnExecution(db: DbConnection, threadId: string): { model: strin
     .get();
 }
 
-function hasOutputAfter(db: DbConnection, threadId: string, afterSequence: number): boolean {
+export function hasOutputAfter(db: DbConnection, threadId: string, afterSequence: number): boolean {
   return db
     .select({ sequence: events.sequence })
     .from(events)

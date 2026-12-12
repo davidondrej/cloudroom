@@ -158,6 +158,30 @@ describe("cloud terminal connection", () => {
     expect(state.exitCode).toBe(3);
   });
 
+  it("rejects a malformed hello without throwing from the socket", async () => {
+    const core = await fakeCore([
+      (attach) => attach.socket.write(frame(2, "{")),
+    ]);
+
+    await expect(core.open()).rejects.toThrow(
+      "The cloud terminal closed before it started",
+    );
+  });
+
+  it("reconnects when an exit frame has malformed JSON", async () => {
+    const core = await fakeCore([
+      (attach) => attach.socket.write(Buffer.concat([hello(0), frame(1, "{")])),
+      (attach) => attach.socket.write(Buffer.concat([hello(0), exit(0)])),
+    ]);
+    const cloud = await core.open();
+    const state = watch(cloud);
+    while (state.exitCode === undefined) await wait(10);
+
+    expect(state.exitCode).toBe(0);
+    expect(core.upgrades()).toBe(2);
+    cloud.pty.dispose();
+  });
+
   it("runs one reconnect loop when a reconnect closes before its hello", async () => {
     const core = await fakeCore([
       (attach) => attach.socket.write(hello(0)),

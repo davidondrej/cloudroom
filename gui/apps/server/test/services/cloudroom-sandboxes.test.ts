@@ -1439,6 +1439,8 @@ it("a saved message that meets a sandbox already gone (404) wakes it again inste
     harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium", queuePaused: true }).run();
     const sent = await harness.app.request(`/api/v1/threads/${thread.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: "after-unarchive", mode: "auto", input: [{ type: "text", text: "Continue", mentions: [] }] }) });
     expect(sent.status, await sent.clone().text()).toBeLessThan(300);
+    // While the sandbox wakes the thread is idle with an empty queue: status says the message is on its way (#4202).
+    expect([getThread(harness.deps.db, thread.id)?.status, service.threadStatus(thread.id)?.undelivered]).toEqual(["idle", 1]);
     await waitFor(() => core.some(path => path.startsWith("/v1/sessions/cr_0/resume")), "prompt and resume on the woken sandbox");
     expect(core.map(path => path.split("/").at(-1)!.split("?")[0])).toEqual(["prompts", "resume"]);
     expect(harness.deps.db.select().from(cloudroomCommands).all().find(row => row.id.endsWith("_after-unarchive"))?.state).toBe("accepted");

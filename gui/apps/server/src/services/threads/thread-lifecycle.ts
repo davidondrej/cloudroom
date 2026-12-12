@@ -115,6 +115,7 @@ import {
   runLiveHostCommand,
 } from "../hosts/live-command.js";
 import { createAsyncDeduper } from "../lib/async-deduper.js";
+import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import {
   isSuspendedHostUnavailableError,
@@ -894,14 +895,55 @@ function vanishedWorktreeMessage(
   return `This thread's worktree folder is missing or can't be reached: ${row.path}. Its committed work is on branch ${row.branchName}. If the folder was moved, put it back; if it was deleted, its uncommitted changes are gone. To continue in a new thread, use New Thread → Worktree → Branch from ${row.branchName}.`;
 }
 
+/**
+ * An ACP agent refused the model it listed, so its list changed: list the
+ * thread's folder again now, past every cache. The push makes the picker drop
+ * the model (#1236).
+ */
+function refreshRejectedModelCatalog(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  args: { environmentId: string; providerId: string; model: string | null },
+): void {
+  const environment = getEnvironment(deps.db, args.environmentId);
+  const provider = deps.providerRegistry.get(args.providerId)?.info;
+  if (environment === null || provider === undefined) return;
+  const { hostId } = environment;
+  void deps.lifecycleDedupers.providerModelCatalogs
+    .refreshRefusedModel(deps, {
+      hostId,
+      provider,
+      model: args.model,
+      cwd: environment.path,
+      fresh: true,
+    })
+    .catch((error: unknown) =>
+      deps.logger.warn(
+        { hostId, ...runtimeErrorLogFields(deps.config, error) },
+        "Provider model catalog refresh after a rejected model failed",
+      ),
+    );
+}
+
 function settleThreadCommandFailure(
   args: SettleThreadCommandFailureArgs,
 ): CommandResultSideEffectsResult {
-  const postCommitActions: CommandResultPostCommitAction[] = [];
   const thread = getThread(args.deps.db, args.command.threadId);
   if (!thread || thread.deletedAt !== null) {
     return emptyCommandResultSideEffects();
   }
+  // Runs on every return below, so an early one never drops the refresh.
+  const modelRefresh: CommandResultPostCommitAction[] = [];
+  if (args.report.errorCode === "model_rejected") {
+    const rejected = {
+      environmentId: args.command.environmentId,
+      providerId: thread.providerId,
+      model: args.command.options.model ?? null,
+    };
+    modelRefresh.push({
+      run: (deps) => refreshRejectedModelCatalog(deps, rejected),
+    });
+  }
+  const postCommitActions: CommandResultPostCommitAction[] = [...modelRefresh];
   const vanished =
     args.report.errorCode === "path_not_found"
       ? vanishedWorktreeMessage(args.deps, thread.environmentId)
@@ -917,10 +959,10 @@ function settleThreadCommandFailure(
     args.command.type === "turn.submit" &&
     args.report.errorCode === "command_timeout"
   ) {
-    return emptyCommandResultSideEffects();
+    return { postCommitActions: modelRefresh };
   }
   if (hasTerminalClientTurnRequestEvent(args.deps, args.command)) {
-    return emptyCommandResultSideEffects();
+    return { postCommitActions: modelRefresh };
   }
   if (args.command.type === "turn.submit") {
     appendThreadEventInTransaction(args.deps.db, {
@@ -943,7 +985,7 @@ function settleThreadCommandFailure(
     }
   }
   if (hasExpectedTurnCompletedEvent(args.deps, args.command)) {
-    return emptyCommandResultSideEffects();
+    return { postCommitActions: modelRefresh };
   }
   appendSystemErrorEventInTransaction(args.deps, {
     threadId: thread.id,
@@ -1613,6 +1655,21 @@ function requestThreadStop(
   args: RequestThreadStopArgs,
 ): void {
   if (!markThreadStopRequested(deps, args)) {
+    return;
+  }
+  if (args.archived) {
+    // Nobody presses Stop on an archived thread, so its stop is confirmed as Stop's is: an interrupt the host fails
+    // or doesn't answer in 60 s becomes an immediate stop. Otherwise it stays stopping for hours, blocking a loop (#4186).
+    void runAwaitedThreadStopCommand(deps, {
+      command: buildThreadStopCommand({ ...args, intent: "interrupt" }),
+      hostId: args.hostId,
+      threadId: args.threadId,
+    }).catch((error: unknown) =>
+      deps.logger.warn(
+        { err: error, threadId: args.threadId },
+        "Archived thread stop failed",
+      ),
+    );
     return;
   }
   if (!inFlightThreadRpcGuard.claim(args.threadId, "thread.stop")) {

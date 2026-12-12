@@ -48,7 +48,8 @@ Script execution:
 
   --script <inline> | --script-file <path> [--host <name-or-id>]
   [--interpreter <bash|sh|node|python3>]
-  [--timeout <milliseconds>] [--env-json '{"KEY":"value"}']
+  [--timeout <duration>]          For example: 30s or 5m (1s to 15m)
+  [--env-json '{"KEY":"value"}']
 
 `--script-file` reads the file relative to your current directory from the
 thread's environment host, or from the server host outside a thread. Pass

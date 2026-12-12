@@ -184,7 +184,7 @@ async function lastThreadHolds(
   if (
     last.status === "failed" &&
     idleThreadSchema.safeParse(thread).success &&
-    (await recovered(room, db, automation, last.id, now))
+    (await recovered(room, db, automation, last, now))
   )
     return true;
   return (
@@ -193,19 +193,21 @@ async function lastThreadHolds(
   );
 }
 
-/** Recovers a failed run whose thread did its work (#1443), unless its saved report says it failed. */
+/** Recovers a failed run whose thread did its work (#1443), unless its report says it failed: a report its run took
+ *  here (#4299), so a failed website read can't undo it, or one saved on the website. */
 async function recovered(
   room: SchedulerApi,
   db: Db,
   automation: AutomationRow,
-  runId: string,
+  run: AutomationRunRow,
   now: number,
 ): Promise<boolean> {
   if (
-    recoverableRun(db, runId) === null ||
-    (await savedReports(room, [runId], [])).runs.get(runId)?.status ===
+    run.failureKind === "reported" ||
+    recoverableRun(db, run.id) === null ||
+    (await savedReports(room, [run.id], [])).runs.get(run.id)?.status ===
       "failed" ||
-    !recoverFailedRun(db, runId, now, { onlyRetry: true })
+    !recoverFailedRun(db, run.id, now, { onlyRetry: true })
   )
     return false;
   publishAutomationChange(room, automation.projectId, [
@@ -246,7 +248,7 @@ async function targetThreadHolds(
   const mine = turns.filter((turn) => turn.ids.includes(sentId));
   if (
     mine.some((turn) => turn.ended === "completed") &&
-    (await recovered(room, db, automation, last.id, now))
+    (await recovered(room, db, automation, last, now))
   )
     return true;
   // Its newest turn took the message, and the thread still runs it or sends its retry.
@@ -272,7 +274,8 @@ async function targetThreadHolds(
   );
 }
 
-/** A failed run's thread can still be retrying via internet-watch or provider-retry (#2454). */
+/** A failed run's thread can still be retrying via internet-watch or provider-retry (#2454), even under a newer skipped
+ *  run, such as one skipped for sign-in, which keeps the streak (#4167). */
 async function failedStreakWorksOn(
   room: SchedulerApi,
   db: Db,
@@ -282,6 +285,7 @@ async function failedStreakWorksOn(
   const runs = listAutomationRuns(db, {
     automationId: automation.id,
     limit: Math.max(automation.consecutiveFailures, 1),
+    unskipped: true,
   }).filter(
     (run) =>
       run.status === "failed" &&
@@ -561,7 +565,9 @@ export async function sweepDueAutomations(
 
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
+    // A one-time loop (a wake) has no later slot: it runs at once, never queued behind missed loops (#4321).
     const overdue =
+      automation.triggerType !== "once" &&
       now - nextRunAt > OVERDUE_MS &&
       now - Math.max(nextRunAt, automation.lastFinishedAt ?? 0) > OVERDUE_MS;
     if (overdue && overdueStarted) {

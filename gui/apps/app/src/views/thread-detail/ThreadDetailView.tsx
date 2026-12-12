@@ -300,6 +300,8 @@ import {
   resolveThreadWorkspaceOpenPath,
 } from "./threadWorkspaceOpenPath";
 import {
+  asksHostIfFolder,
+  isThreadHostFolder,
   resolveThreadLocalFileLink,
   type ThreadLocalFileLinkResolution,
 } from "@/lib/thread-local-file-links";
@@ -2435,7 +2437,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       openWorkspaceFile,
     ],
   );
-  const handleOpenTimelineLocalFileLink = useCallback(
+  const openTimelineLocalFileLink = useCallback(
     (
       link: ThreadTimelineLocalFileLink,
       options?: ThreadSecondaryPanelFileOpenOptions,
@@ -2487,6 +2489,39 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       hostFileLinksAvailable,
       isCloudThread,
       refetchThreadStorageFiles,
+      threadStorageRootPath,
+      workspacePreviewRootPath,
+    ],
+  );
+  // A click on an extensionless file:// link previews the file, unless this Local thread's host says
+  // it's a folder: then it reveals it (#4190).
+  const handleOpenTimelineLocalFileLink = useCallback(
+    (
+      link: ThreadTimelineLocalFileLink,
+      options?: ThreadSecondaryPanelFileOpenOptions,
+    ) => {
+      if (
+        !asksHostIfFolder({
+          cloud: isCloudThread,
+          hostFileLinksAvailable,
+          link,
+          threadStorageRootPath,
+          viewerChosen: options !== undefined,
+          workspaceRootPath: workspacePreviewRootPath,
+        })
+      ) {
+        return openTimelineLocalFileLink(link, options);
+      }
+      void isThreadHostFolder(threadId, link.path).then((folder) =>
+        openTimelineLocalFileLink(folder ? { ...link, folder: true } : link),
+      );
+      return true;
+    },
+    [
+      hostFileLinksAvailable,
+      isCloudThread,
+      openTimelineLocalFileLink,
+      threadId,
       threadStorageRootPath,
       workspacePreviewRootPath,
     ],

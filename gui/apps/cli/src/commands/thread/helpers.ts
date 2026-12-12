@@ -216,6 +216,7 @@ export interface CloudIssue {
   error: string | null;
   reconnecting: boolean;
   waiting?: string;
+  undelivered?: number;
 }
 
 // Normalize Cloud delivery errors, waiting notes, and reconnect state for CLI display (#1273).
@@ -224,24 +225,29 @@ export function cloudIssue(
     error?: string | null;
     reconnecting?: boolean;
     waiting?: string | null;
+    undelivered?: number;
   } | null,
 ): CloudIssue | null {
-  if (!status || (!status.error && !status.reconnecting && !status.waiting)) {
+  if (!status || (!status.error && !status.reconnecting && !status.waiting && !status.undelivered)) {
     return null;
   }
   return {
     error: status.error ?? null,
     reconnecting: status.reconnecting === true,
     ...(status.waiting ? { waiting: status.waiting } : {}),
+    ...(status.undelivered ? { undelivered: status.undelivered } : {}),
   };
 }
 
 export function cloudIssueText(issue: CloudIssue | null): string | null {
   if (!issue) return null;
-  if (issue.error) return issue.error;
-  if (issue.waiting) return issue.waiting;
-  if (issue.reconnecting) {
-    return "Cloudroom can't reach this thread's cloud right now and retries by itself";
-  }
-  return null;
+  const note =
+    issue.error ||
+    issue.waiting ||
+    (issue.reconnecting ? "Cloudroom can't reach this thread's cloud right now and retries by itself" : null);
+  // The thread shows idle and its queue empty while its sandbox wakes to take these, so say so even mid-restore (#4202).
+  const saved = issue.undelivered
+    ? `${issue.undelivered === 1 ? "1 message is" : `${issue.undelivered} messages are`} saved and on the way to the agent; don't resend`
+    : null;
+  return note && saved ? `${note.replace(/[.\s]+$/, "")}. ${saved}` : note || saved;
 }

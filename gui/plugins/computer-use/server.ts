@@ -9,6 +9,7 @@ import {
   ACTIVE_CHANGED_CHANNEL,
   APPROVAL_RENDERER_ID,
   BROWSER_SETUP_RENDERER_ID,
+  appIconSchema,
   approvalResponseSchema,
   browserSetupResponseSchema,
   hostContract,
@@ -580,8 +581,10 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     if (await isThreadGranted(threadId)) return null;
     // Fetched before the pending check, so nothing awaits between that check and pending.set.
     const icon = pending.has(threadId)
-      ? null
-      : await host.call("appIcon", { key: app.key }, { hostId: args.hostId, timeoutMs: 5_000 }).catch(() => null);
+      ? undefined
+      : appIconSchema.parse(
+          await host.call("appIcon", { key: app.key }, { hostId: args.hostId, timeoutMs: 5_000 }).catch(() => null),
+        );
     let entry = pending.get(threadId);
     if (!entry) {
       const startedAt = Date.now();
@@ -593,7 +596,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
           app,
           ...(icon ? { icon } : {}),
           tool: args.tool,
-          purpose: args.purpose,
+          purpose: args.purpose?.slice(0, 300) ?? null,
           platform: args.status.platform,
           permissions: args.status.permissions,
         },

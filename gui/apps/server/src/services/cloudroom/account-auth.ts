@@ -330,6 +330,7 @@ export class CloudAccountAuth {
   /** Codex works in Cloud again: waiting starts continue, and the banner asks the website about paused loops again. */
   private codexFixed(): void {
     this.loopLogins = null;
+    this.rt.sandboxes.invalidateAutomations();
     this.resumeStarts("codex");
   }
 
@@ -346,7 +347,7 @@ export class CloudAccountAuth {
         last_run_at: z.string().nullable().catch(null),
         created_at: z.string().catch(""),
       }).passthrough()),
-    }).safeParse(await this.rt.sandboxes.automations({ action: "list" }).catch(() => null));
+    }).safeParse(await this.rt.sandboxes.automations({ action: "list" }, { cached: true }).catch(() => null));
     if (!listed.success) return last;
     const counts: Partial<Record<CloudLoginProvider, number>> = {};
     for (const loop of listed.data.automations) {

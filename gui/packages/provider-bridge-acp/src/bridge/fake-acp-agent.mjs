@@ -61,6 +61,8 @@
  * - FAKE_ACP_REQUEST_LOG     → append each client request as JSON
  * - FAKE_ACP_MODEL_COUNT=<n> → pad the catalog to n reasoning-capable models
  *                              (exercises large-catalog reasoning discovery)
+ * - FAKE_ACP_MODELS_FILE     → once written, its comma-separated model ids are
+ *                              the catalog, as when OpenCode's list changes
  * - FAKE_ACP_AUTH_METHODS    → comma-separated auth method ids to advertise;
  *                              session creation requires authenticate first
  * - FAKE_ACP_AUTH_OPTIONAL=1 → advertise the auth methods but never require
@@ -212,6 +214,16 @@ for (let i = fakeModels.length; i < modelCount; i += 1) {
   const value = `fake/gen-${i}`;
   fakeModels.push({ value, name: `Fake Gen ${i}` });
   effortsByModel.set(value, ["low", "medium", "high"]);
+}
+const modelsFile = process.env.FAKE_ACP_MODELS_FILE;
+if (modelsFile !== undefined && existsSync(modelsFile)) {
+  const ids = readFileSync(modelsFile, "utf8").trim().split(",");
+  fakeModels.splice(
+    0,
+    fakeModels.length,
+    ...ids.map((value) => ({ value, name: value })),
+  );
+  selectedModel = ids[0];
 }
 
 process.on("SIGTERM", () => {
@@ -808,6 +820,15 @@ async function handlePrompt(message) {
   } else if (text.includes("reply:")) {
     // Replies with the prompt's rest, verbatim, then end_turn.
     notifyUpdate(messageChunk(text.slice(text.indexOf("reply:") + 6)));
+  } else if (text.includes("background-command")) {
+    // Ends the turn with its command still running, as agy does.
+    notifyUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg-cmd-1",
+      title: "sleep 60",
+      kind: "execute",
+      status: "in_progress",
+    });
   } else if (text.includes("no-reply")) {
     // Ends the turn without output, as Kimi does when its model request fails.
   } else if (text.includes("die")) {

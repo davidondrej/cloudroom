@@ -410,10 +410,33 @@ describe("useVoiceInput", () => {
     expect(wanted?.(3_708)).toBe(false);
     expect(wanted?.(9_999)).toBe(true);
     // An open notice that let go of its audio reads it again; a closed one never does.
-    vi.mocked(appToast.warning).mock.calls[0]?.[1]?.onDismiss?.({} as never);
+    vi.mocked(appToast.warning).mock.calls.at(-1)?.[1]?.onDismiss?.({} as never);
     expect(wanted?.(3_708)).toBe(true);
     vi.mocked(appToast.isOpen).mockImplementation(() => false);
     expect(wanted?.(3_708)).toBe(false);
+  });
+
+  it("app-level recovery and a composer offering the same recording share one open toast", async () => {
+    const open = new Set<string | number>();
+    vi.mocked(appToast.warning).mockImplementation((_title, options) => {
+      if (options?.id !== undefined) open.add(options.id);
+      return options?.id ?? "";
+    });
+    vi.mocked(appToast.isOpen).mockImplementation((id) => open.has(id));
+    let finishLoad: (saved: SavedVoiceRecording[]) => void = () => {};
+    vi.mocked(loadVoiceRecordings).mockImplementationOnce(
+      () => new Promise((resolve) => (finishLoad = resolve)),
+    );
+    renderHook(() => useGlobalVoiceRecordingRecovery());
+    renderHook(() =>
+      useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
+    );
+    await act(async () =>
+      finishLoad([{ id: 5_150, file: new File(["x"], "r.webm") }]),
+    );
+    const ids = vi.mocked(appToast.warning).mock.calls.map((call) => call[1]?.id);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(new Set(ids)).toEqual(new Set(["voice-recording-backup-5150"]));
   });
 
   it("finishes a recording in the background without touching the next thread's recording", async () => {
@@ -592,6 +615,51 @@ describe("useVoiceInput", () => {
     );
     expect(dismissed.result.current.recordings.map((r) => r.id)).not.toContain(9_001);
     expect(deleteVoiceRecording).toHaveBeenCalledWith(9_001);
+  });
+
+  it("keeps Retry and Download working when a fast retry fails before the old toast finishes dismissing", async () => {
+    vi.mocked(startVoiceRecording).mockReturnValueOnce(8_001);
+    let attempt = 0;
+    const onTranscribe = vi.fn(async () => {
+      attempt += 1;
+      if (attempt <= 2) {
+        throw Object.assign(new Error("Timed out"), { retryable: false });
+      }
+      return { text: "recovered on third try", source: "primary" as const };
+    });
+    const onTranscript = vi.fn();
+    const { result } = renderHook(() =>
+      useVoiceInput({ onTranscript, onTranscribe }),
+    );
+    await act(() => result.current.start());
+    vi.advanceTimersByTime(1_500);
+    await act(async () => {
+      result.current.stop();
+      await vi.runAllTimersAsync();
+    });
+    const firstToast = vi.mocked(appToast.error).mock.calls.at(-1)?.[1];
+    // Retry fails immediately, opening a new toast before the old toast's onDismiss fires.
+    await act(async () => {
+      firstToast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+      await vi.runAllTimersAsync();
+    });
+    firstToast?.onDismiss?.({} as never);
+
+    const secondToast = vi.mocked(appToast.error).mock.calls.at(-1)?.[1];
+    expect(secondToast?.id).not.toBe(firstToast?.id);
+    secondToast?.extraActions?.[0]?.onClick({
+      preventDefault: vi.fn(),
+    } as unknown as React.MouseEvent<HTMLButtonElement>);
+    expect(downloadVoiceRecording).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      secondToast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+      await vi.runAllTimersAsync();
+    });
+    expect(onTranscript).toHaveBeenCalledWith(
+      "recovered on third try",
+      expect.objectContaining({ submit: false }),
+    );
   });
 });
 

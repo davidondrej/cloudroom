@@ -63,6 +63,7 @@ export class JsonRpcResponseError extends Error {
 }
 
 export interface PendingJsonRpcRequest {
+  resetTimeout?: (ms?: number) => void;
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
 }
@@ -305,11 +306,22 @@ export function sendJsonRpcRequest<TResult>(
   const message = toJsonRpcMessage(args.message);
   const withId: JsonRpcMessage = { ...message, id };
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const expire = () => {
       args.pending.delete(id);
-      reject(Object.assign(new Error(`JSON-RPC request timed out: ${message.method}`), { code: "rpc_timeout" }));
-    }, args.timeoutMs ?? 30_000);
+      reject(
+        Object.assign(
+          new Error(`JSON-RPC request timed out: ${message.method}`),
+          { code: "rpc_timeout" },
+        ),
+      );
+    };
+    const timeoutMs = args.timeoutMs ?? 30_000;
+    let timer = setTimeout(expire, timeoutMs);
     args.pending.set(id, {
+      resetTimeout: (ms = timeoutMs) => {
+        clearTimeout(timer);
+        timer = setTimeout(expire, ms);
+      },
       resolve: (result) => {
         clearTimeout(timer);
         const parsedResult = args.resultSchema.safeParse(result);

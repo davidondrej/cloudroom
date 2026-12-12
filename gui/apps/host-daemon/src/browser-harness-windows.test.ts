@@ -131,7 +131,7 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     );
     const check = [
       "import runpy, sys",
-      'spawn = {"_process_start_time": {1: "t"}.get}',
+      'spawn = {"_process_start_time": {1: "t"}.get, "sys": sys}',
       'exec(runpy.run_path(sys.argv[1])["SPAWN"], spawn)',
       'alive, gone = spawn["_CloudroomDaemon"](1), spawn["_CloudroomDaemon"](2)',
       'print(alive.poll(), gone.poll(), spawn["_cloudroom_spawn"]({"ROOM_HOST_DAEMON_PORT": "1"}))',
@@ -140,6 +140,65 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       encoding: "utf8",
     });
     expect(run.stdout.trim()).toBe("None 1 None");
+    // #4221: the retry here says why.
+    expect(run.stderr).toContain("can't see the one it started, process 2,");
+  },
+);
+
+// #4221: a fallback to starting the daemon in the command says why, once, and an admin.py patched before (silent) gets
+// that too. Runs patch() and _cloudroom_spawn on any OS with the host daemon's replies faked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "a daemon started in the command says why Cloudroom didn't start it (#4221)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    writeFileSync(
+      join(root, "admin.py"),
+      "import json, re, sys, urllib.request\nfrom pathlib import Path\n_process_start_time = lambda pid: 't'\n" +
+        "def _cloudroom_spawn(env): return None\n\ndef ensure_daemon(wait=None, name=None, env=None):\n" +
+        "    p = (local and _cloudroom_spawn(e)) or subprocess.Popen(\n    )\n",
+    );
+    const code = String.raw`
+import io, json, runpy, sys, urllib.error, urllib.request
+from pathlib import Path
+root = Path(sys.argv[2])
+runpy.run_path(sys.argv[1])["patch"](root)
+sys.executable = str(root / "browser-harness" / "0.1.16" / "Scripts" / "python.exe")
+mine, other = root / "caller-proofs", root / "other" / "caller-proofs"
+mine.mkdir(); other.mkdir(parents=True)
+g = runpy.run_path(str(root / "admin.py"))
+replies, proof = {}, {"id": "0" * 12 + "-" + "0" * 32, "claim": "c"}
+class Opener:
+    def open(self, request, timeout):
+        reply = replies[request.full_url.split("/", 3)[3]]
+        if type(reply) is int:
+            raise urllib.error.HTTPError(request.full_url, reply, "", {}, io.BytesIO(b'{"error": "Not browser-harness\'s own Python"}'))
+        return io.BytesIO(json.dumps(reply).encode())
+urllib.request.build_opener = lambda *a: Opener()
+replies.update({"caller-proofs": {**proof, "directory": str(other)}, "caller-proofs/" + proof["id"]: {"token": "t"}})
+for directory, started in [(other, 400), (mine, 400), (mine, 400), (mine, {"pid": 5})]:
+    replies.update({"caller-proofs": {**proof, "directory": str(directory)}, "browser-harness/daemon": started})
+    print(getattr(g["_cloudroom_spawn"]({"ROOM_HOST_DAEMON_PORT": "1"}), "pid", None), file=sys.stderr)
+    if directory == other: g["_CloudroomDaemon"].told = False  # Each reason once: the next one may say its own.
+`;
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+      { encoding: "utf8" },
+    );
+    const lines = run.stderr.trim().split(/\r?\n/);
+    expect(lines).toHaveLength(6);
+    expect(lines[0]).toMatch(
+      /\(its caller proof .*other.* is not in .*\), so it starts here/,
+    );
+    expect(lines.slice(1)).toEqual([
+      "None",
+      expect.stringContaining("(HTTP 400: Not browser-harness's own Python)"),
+      "None",
+      "None",
+      "5",
+    ]);
   },
 );
 
@@ -284,6 +343,42 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   },
 );
 
+// #4281: every command that may start the shared daemon gets the default browser, not only bare runs and -c.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "every browser command prefers the default browser (#4281)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "m.lock, m.unlock, m.patch = (lambda: None), (lambda held: None), (lambda pkg: None)",
+      "m.default_profile = lambda: 'Brave'",
+      "m.subprocess.call = lambda argv, env: print(env.get('BH_CLOUDROOM_PREFER_PROFILE', '-')) or 0",
+      "scripts = m.VENV / 'Scripts'",
+      "scripts.mkdir(parents=True); (m.VENV / '.ready').touch()",
+      "for name in ['browser-harness.exe', 'python.exe']: (scripts / name).touch()",
+      "for args in [[], ['-c', 'x'], ['--debug-clicks'], ['--doctor']]: m.main(args)",
+    ];
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !/^(ROOM_|BU_)/i.test(key)),
+    );
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      { encoding: "utf8", env },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "Brave",
+      "Brave",
+      "Brave",
+      "-",
+    ]);
+  },
+);
+
 // #3763: the launcher adds select_option to helpers.py once, as the macOS and Linux shim does. Runs patch() on any OS.
 it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   "adds select_option to helpers.py once (#3763)",
@@ -307,5 +402,43 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     const src = readFileSync(helpers, "utf8");
     expect(src.split("def select_option(")).toHaveLength(2);
     expect(src).toMatch(/def select_option\([\s\S]*\n_CREDENTIAL_HEADERS = /);
+  },
+);
+
+// #4204: Windows uses UserChoiceLatest only once it sets HashVersion, so a leftover one never beats UserChoice.
+// Runs default_profile() on any OS with winreg and whoami faked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "the default browser comes from UserChoiceLatest only with HashVersion set (#4204)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const code = String.raw`
+import runpy, subprocess, sys, types
+g = runpy.run_path(sys.argv[1])['default_profile'].__globals__
+values = {r'Latest\ProgId': 'MSEdgeHTM', r'\UserChoice': 'ChromeHTML'}
+class Key(str):
+    __enter__ = lambda self: self
+    __exit__ = lambda self, *a: None
+def query(key, name):
+    value = next((v for k, v in values.items() if key.endswith(k)), None)
+    if value is None: raise OSError(2, 'missing')
+    return value, 1
+sys.modules['winreg'] = types.SimpleNamespace(HKEY_CURRENT_USER=0, HKEY_LOCAL_MACHINE=1, OpenKey=lambda root, key: Key(key), QueryValueEx=query)
+g['subprocess'].run = lambda args, **kw: subprocess.CompletedProcess(args, 0, '"pc\\tester","S-1-5-21-1-2-3"', '')
+for version in (None, 0, 1):
+    if version is not None: values[r'S-1-5-21-1-2-3\AnyoneRead\AppDefaults'] = version
+    print(g['default_profile']())
+`;
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py")],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "Google/Chrome/User Data",
+      "Google/Chrome/User Data",
+      "Microsoft/Edge/User Data",
+    ]);
   },
 );

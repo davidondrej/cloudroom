@@ -192,6 +192,57 @@ describe.skipIf(process.platform !== "linux")(
       },
       TEST_TIMEOUT_MS,
     );
+
+    it(
+      "does not watch a home folder or one that holds it, but keeps a Git home's metadata (#4280)",
+      async () => {
+        const gitHome = fsSync.realpathSync(
+          (await buildUmbrellaRoot({ gitRoot: true, nestedRepos: 0 })).root,
+        );
+        const plainRoot = fsSync.realpathSync(
+          (await buildUmbrellaRoot({ gitRoot: false, nestedRepos: 0 })).root,
+        );
+        await fs.mkdir(path.join(plainRoot, "user"));
+        const subscribedDirs: string[] = [];
+        let gitMetadataWatched!: () => void;
+        const gitMetadataWatchedPromise = new Promise<void>((resolve) => {
+          gitMetadataWatched = resolve;
+        });
+        vi.spyOn(parcelWatcher, "subscribe").mockImplementation(
+          async (dir, cb, opts) => {
+            subscribedDirs.push(dir);
+            if (dir === path.join(gitHome, ".git")) {
+              gitMetadataWatched();
+            }
+            return realParcelSubscribe(dir, cb, opts);
+          },
+        );
+        for (const [root, home] of [
+          [gitHome, gitHome],
+          [plainRoot, path.join(plainRoot, "user")],
+        ] as const) {
+          vi.spyOn(os, "homedir").mockReturnValue(home);
+          let watchError!: (message: string) => void;
+          const watchErrorPromise = new Promise<string>((resolve) => {
+            watchError = resolve;
+          });
+          const stop = watchWorkspaceStatus(root, {
+            onChange: () => undefined,
+            onWatchError: (error) => watchError(error.message),
+          });
+          try {
+            expect(await watchErrorPromise).toContain("home folder");
+            if (root === gitHome) {
+              await gitMetadataWatchedPromise;
+            }
+          } finally {
+            await stop();
+          }
+          expect(subscribedDirs).not.toContain(root);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
   },
 );
 

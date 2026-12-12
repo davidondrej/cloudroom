@@ -126,6 +126,7 @@ import {
   loopbackPeer,
   PLUGIN_WIRE_HTTP_PATH,
   registerCallerProofRoutes,
+  signServerProof,
 } from "./caller-access.js";
 import {
   callPluginHostRpc,
@@ -461,6 +462,8 @@ export function createApp(
       serverEntryUrl: import.meta.url,
     });
 
+  // First, so every reply is signed, errors included.
+  app.use("*", signServerProof(deps.callerProofs));
   app.use("*", async (context, next) => {
     captureTrustedRemoteAddress(context);
     captureCallerTrust(context, deps.callerProofs);

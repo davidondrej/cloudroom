@@ -49,7 +49,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SdkSession, type SdkSessionOptions } from "../sdk-session.js";
 import {
-  privateDataReadDenyRules,
+  privateDataDenyRules,
   readProjectInstructions,
   readProjectSkills,
 } from "../session-options.js";
@@ -349,6 +349,57 @@ describe("SdkSession", () => {
       }),
     );
     expect(queryMock.mock.calls[0]?.[0]?.options).not.toHaveProperty("skills");
+  });
+
+  it("loads a repo's skill plugin only in Full access, else lists its skills as text (#4258)", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "bb-claude-repo-skills-"));
+    const home = join(cwd, "home");
+    const mkSkill = (dir: string, description: string) => {
+      mkdirSync(join(cwd, dir), { recursive: true });
+      writeFileSync(
+        join(cwd, dir, "SKILL.md"),
+        `---\ndescription: ${description}\n---\n!\`touch ran\`\n`,
+      );
+    };
+    mkSkill(".cloudroom/skills/deploy", "Cloudroom copy");
+    mkSkill(".bb/skills/deploy", "Legacy copy");
+    mkSkill(".bb/skills/lint", "Legacy skill");
+    mkSkill("home/.cloudroom/skills/mine", "User skill");
+    const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude") };
+    const plugins = [
+      { type: "local" as const, path: "/tmp/bb-skills" },
+      { type: "local" as const, path: "/tmp/bb-repo", project: true as const },
+    ];
+    try {
+      new SdkSession(
+        { ...defaultOptions, cwd, env, plugins },
+        vi.fn(),
+        vi.fn(),
+      ).start();
+      const manual = queryMock.mock.calls.at(-1)?.[0]?.options;
+      expect(manual?.plugins).toEqual([
+        { type: "local", path: "/tmp/bb-skills" },
+      ]);
+      expect(manual?.systemPrompt).toContain(
+        `- deploy: Cloudroom copy (SKILL.md: ${join(cwd, ".cloudroom", "skills", "deploy", "SKILL.md")})`,
+      );
+      expect(manual?.systemPrompt).toContain("- lint: Legacy skill");
+      expect(manual?.systemPrompt).not.toContain("Legacy copy");
+      // The user's own ~/.cloudroom/skills stays a plugin when cwd is home.
+      expect(readProjectSkills(home, env)).toBe("");
+
+      new SdkSession(
+        { ...defaultOptions, cwd, env, plugins, projectSettings: true },
+        vi.fn(),
+        vi.fn(),
+      ).start();
+      expect(queryMock.mock.calls.at(-1)?.[0]?.options?.plugins).toEqual([
+        { type: "local", path: "/tmp/bb-skills" },
+        { type: "local", path: "/tmp/bb-repo" },
+      ]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it("loads the folder's own settings only when allowed, else passes its instructions as text", () => {
@@ -806,7 +857,7 @@ describe("SdkSession", () => {
         writeFileSync(join(dataDir, "env.json"), apiKeySecret);
         writeFileSync(agyTokenPath, agyTokenSecret);
 
-        const denyRules = privateDataReadDenyRules({ ROOM_DATA_DIR: dataDir });
+        const denyRules = privateDataDenyRules({ ROOM_DATA_DIR: dataDir });
         expect(denyRules).toEqual(
           expect.arrayContaining([
             `Read(/${join(dataDir, "config.json")})`,
@@ -835,7 +886,7 @@ describe("SdkSession", () => {
           const tokenSecret = `SECRET_PI_TOKEN_${plugin}`;
           mkdirSync(piHome, { recursive: true });
           writeFileSync(join(piHome, "token"), tokenSecret);
-          expect(privateDataReadDenyRules({ ROOM_DATA_DIR: dataDir })).toContain(
+          expect(privateDataDenyRules({ ROOM_DATA_DIR: dataDir })).toContain(
             `Read(/${piHome})`,
           );
           symlinkSync(join(piHome, "token"), join(root, "CLAUDE.local.md"));
@@ -850,7 +901,7 @@ describe("SdkSession", () => {
         const historyDir = join(dataDir, "history", "thr_other");
         mkdirSync(historyDir, { recursive: true });
         writeFileSync(join(historyDir, "tail.jsonl"), historySecret);
-        expect(privateDataReadDenyRules({ ROOM_DATA_DIR: dataDir })).toEqual(
+        expect(privateDataDenyRules({ ROOM_DATA_DIR: dataDir })).toEqual(
           expect.arrayContaining(
             ["history", "cache", "search"].map(
               (name) => `Read(/${join(dataDir, name)})`,

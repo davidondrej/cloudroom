@@ -3,6 +3,7 @@ const { createServer } = require("node:http");
 const { writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { app, ipcMain } = require("electron");
+const { createServerProofSigner } = require("./server-proof-signer.cjs");
 
 const desktopRoot = process.env.ROOM_STARTUP_SMOKE_APP_PATH ?? process.env.BB_STARTUP_SMOKE_APP_PATH;
 const scenario = process.env.ROOM_STARTUP_SMOKE_SCENARIO ?? process.env.BB_STARTUP_SMOKE_SCENARIO ?? "custom";
@@ -19,7 +20,11 @@ async function until(check) {
 }
 
 async function run() {
+  // Its own data folder, so its key never replaces the one the other smoke app checks.
+  process.env.ROOM_DATA_DIR = join(app.getPath("userData"), "data");
+  const signServerProof = createServerProofSigner(process.env.ROOM_DATA_DIR);
   const server = createServer((request, response) => {
+    signServerProof(request, response);
     if (scenario === "fatal") {
       response.writeHead(503);
       response.end();

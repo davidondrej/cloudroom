@@ -147,9 +147,82 @@ export class RuntimeProviderProcessManager {
   private readonly providerRetiring = new Map<string, Promise<void>>();
   private readonly currentProcessKeyByProviderId = new Map<string, string>();
   private shuttingDown = false;
+  /** Each provider's own newer skill catalog; the runtime's start roots otherwise. */
+  private readonly providerSkillRoots = new Map<
+    string,
+    readonly AgentRuntimeSkillRoot[]
+  >();
+  private skillRootsResend: Promise<void> = Promise.resolve();
 
   constructor(args: RuntimeProviderProcessManagerArgs) {
     this.args = args;
+  }
+
+  /**
+   * A provider's newer skill catalog for a busy runtime (#4264): only that
+   * provider's bridges get it, running ones now and later ones at start, one
+   * re-send at a time so the newest wins. Rejects when a bridge did not take it.
+   */
+  configureSkillRoots(args: {
+    providerId: string;
+    roots: readonly AgentRuntimeSkillRoot[];
+  }): Promise<void> {
+    this.providerSkillRoots.set(args.providerId, args.roots);
+    const resend = this.skillRootsResend.then(() =>
+      this.resendSkillRoots(args.providerId),
+    );
+    this.skillRootsResend = resend.catch(() => undefined);
+    return resend;
+  }
+
+  private skillRootsFor(providerId: string): readonly AgentRuntimeSkillRoot[] {
+    return this.providerSkillRoots.get(providerId) ?? this.args.skillRoots;
+  }
+
+  private async resendSkillRoots(providerId: string): Promise<void> {
+    const failures: string[] = [];
+    for (const providerProcess of [...this.processes.values()]) {
+      if (providerProcess.providerId !== providerId) continue;
+      // A bridge still starting may have read the older roots: send after it is up.
+      await this.providerStarting
+        .get(providerProcess.processKey)
+        ?.catch(() => undefined);
+      if (
+        this.shuttingDown ||
+        this.processes.get(providerProcess.processKey) !== providerProcess ||
+        this.providerRetiring.has(providerProcess.processKey) ||
+        hasChildProcessExited(providerProcess.child)
+      ) {
+        continue;
+      }
+      try {
+        await this.sendSkillRoots(providerProcess);
+      } catch (error) {
+        failures.push(
+          `${providerProcess.providerId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(`Skill catalog not re-sent to ${failures.join("; ")}`);
+    }
+  }
+
+  private async sendSkillRoots(
+    providerProcess: RuntimeProviderProcess,
+  ): Promise<void> {
+    const plan = providerProcess.adapter.buildCommandPlan({
+      type: "skills/configure",
+      skillRoots: this.skillRootsFor(providerProcess.providerId),
+    });
+    if (plan.kind !== "request") return;
+    await sendJsonRpcRequest({
+      child: providerProcess.child,
+      message: plan,
+      pending: providerProcess.pending,
+      getNextId: this.args.getNextRequestId,
+      resultSchema: ignoredJsonRpcResultSchema,
+    });
   }
 
   async ensureProvider(args: EnsureRuntimeProviderArgs): Promise<void> {
@@ -236,20 +309,8 @@ export class RuntimeProviderProcessManager {
           }
         }
 
-        if (this.args.skillRoots.length > 0) {
-          const skillRootsCmd = adapter.buildCommandPlan({
-            type: "skills/configure",
-            skillRoots: this.args.skillRoots,
-          });
-          if (skillRootsCmd.kind === "request") {
-            await sendJsonRpcRequest({
-              child: providerProcess.child,
-              message: skillRootsCmd,
-              pending: providerProcess.pending,
-              getNextId: this.args.getNextRequestId,
-              resultSchema: ignoredJsonRpcResultSchema,
-            });
-          }
+        if (this.skillRootsFor(args.providerId).length > 0) {
+          await this.sendSkillRoots(providerProcess);
         }
       } catch (startupError) {
         if (this.shuttingDown) return;

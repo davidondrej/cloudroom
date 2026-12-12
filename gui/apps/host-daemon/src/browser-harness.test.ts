@@ -202,6 +202,95 @@ it.skipIf(!supported).each(["browser-harness", "python"])(
   },
 );
 
+// #4330: uv's own connection can fail to reach PyPI where curl's works, so the install retries with every download
+// through curl, served to uv on loopback (past any proxy uv reads). When curl fails too, the error names curl's.
+it.skipIf(!supported).each([
+  ["", true, "0.1.16 from the mirror|127.0.0.1,example.com"],
+  ["1", false, "curl could not either (curl: (7) Failed to connect"],
+])(
+  "retries a uv install with downloads through curl (curl fails: %j)",
+  async (curlFails, ok, expected) => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const shim = join(
+      (await installBrowserHarnessShim(join(root, "data"))) ?? "",
+      "browser-harness",
+    );
+    // The shim's own uv target and checksum for this machine.
+    const machine = spawnSync("uname", ["-sm"], { encoding: "utf8" });
+    const [, target, sum] =
+      new RegExp(
+        `${machine.stdout.trim().replace(" ", "-")}[^)]*\\) target=(\\S+) sum=(\\w+)`,
+      ).exec(readFileSync(shim, "utf8")) ?? [];
+    const fake = join(root, "fake-bin");
+    mkdirSync(join(root, "uv", `uv-${target}`), { recursive: true });
+    mkdirSync(fake);
+    // A uv that can't reach PyPI itself, but installs a "wheel" from the index it is given.
+    writeFileSync(
+      join(root, "uv", `uv-${target}`, "uv"),
+      [
+        "#!/usr/bin/env python3",
+        "import os, sys, urllib.request",
+        "a = sys.argv[1:]",
+        'if a[0] == "venv":',
+        '    os.makedirs(a[-1] + "/bin")',
+        '    open(a[-1] + "/bin/python", "w").write(\'#!/bin/sh\\nexec python3 "$@"\\n\')',
+        '    os.chmod(a[-1] + "/bin/python", 0o755)',
+        'elif "--index-url" not in a:',
+        '    sys.exit("error: Failed to fetch: https://pypi.org/simple/browser-harness/")',
+        "else:",
+        '    index = a[a.index("--index-url") + 1]',
+        '    page = urllib.request.urlopen(index + "browser-harness/").read().decode()',
+        '    wheel = page.split(\'href="\')[1].split("#")[0]',
+        '    assert wheel.startswith(index.replace("/simple/", "/files/")), wheel',
+        '    out = os.path.dirname(a[a.index("--python") + 1]) + "/browser-harness"',
+        '    open(out, "w").write("#!/bin/sh\\nprintf %s \'" + urllib.request.urlopen(wheel).read().decode() + "|" + os.environ["NO_PROXY"] + "\'\\n")',
+        "    os.chmod(out, 0o755)",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    spawnSync("tar", [
+      "-czf",
+      join(root, "uv.tgz"),
+      "-C",
+      join(root, "uv"),
+      `uv-${target}`,
+    ]);
+    writeFileSync(join(fake, "sha256sum"), `#!/bin/sh\necho ${sum}\n`, {
+      mode: 0o755,
+    });
+    // curl hands over the uv download, then serves PyPI's index and file, filling in its -w template.
+    writeFileSync(
+      join(fake, "curl"),
+      [
+        "#!/bin/sh",
+        'while [ $# -gt 1 ]; do case "$1" in -o) out=$2 ;; -w) w=$2 ;; esac; shift; done',
+        `[ -z "$out" ] || exec cp "${join(root, "uv.tgz")}" "$out"`,
+        'code=404; case "$1" in',
+        `  https://pypi.org/simple/browser-harness/) printf '<a href="https://files.pythonhosted.org/p/bh.whl#sha256=0">bh</a>'; code=200 ;;`,
+        "  https://files.pythonhosted.org/p/bh.whl) printf '0.1.16 from the mirror'; code=200 ;;",
+        "esac",
+        `[ -z "${curlFails}" ] || { echo "curl: (7) Failed to connect to pypi.org port 443: Couldn't connect to server" >&2; code=000; }`,
+        `printf %s "$w" | sed -e 's/%{stderr}//' -e "s/%{http_code}/$code/" -e 's|%{content_type}|text/html|' >&2`,
+        '[ "$code" != 000 ] || exit 7',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const result = spawnSync(shim, ["--version"], {
+      encoding: "utf8",
+      env: shimEnv({
+        NO_PROXY: "example.com",
+        PATH: `${fake}:${process.env.PATH ?? ""}`,
+      }),
+    });
+
+    expect(result.stderr).toContain("retrying with downloads through curl");
+    expect(ok ? result.stdout : result.stderr).toContain(expected);
+    expect(result.status === 0).toBe(ok);
+  },
+);
+
 // #1335: a lease's ws:// endpoint in BU_CDP_URL made browser-harness poll /json/version for 30 s and fail.
 it.skipIf(!supported).each([
   ["ws://127.0.0.1:1/cdp/a", "", "ws://127.0.0.1:1/cdp/a|"],
@@ -325,13 +414,13 @@ it.skipIf(!supported || process.platform !== "linux")(
     });
     const fakeBin = join(root, "fake-bin");
     mkdirSync(fakeBin);
-    const prefer = (desktop: string) => {
+    const prefer = (desktop: string, args: string[] = []) => {
       writeFileSync(
         join(fakeBin, "xdg-settings"),
         `#!/bin/sh\necho ${desktop}\n`,
       );
       chmodSync(join(fakeBin, "xdg-settings"), 0o755);
-      return spawnSync(join(bin ?? "", "browser-harness"), [], {
+      return spawnSync(join(bin ?? "", "browser-harness"), args, {
         encoding: "utf8",
         env: { HOME: home, PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
       }).stdout;
@@ -341,6 +430,11 @@ it.skipIf(!supported || process.platform !== "linux")(
     expect(prefer("com.brave.Browser.desktop")).toBe("Brave-Browser");
     // No Chromium default: the card's order, Chromium before Brave.
     expect(prefer("firefox_firefox.desktop")).toBe("chromium");
+    // #4281: every command that may start the daemon gets it, not only bare runs and -c; --version needs no browser.
+    expect(prefer("com.brave.Browser.desktop", ["--debug-clicks"])).toBe(
+      "Brave-Browser",
+    );
+    expect(prefer("com.brave.Browser.desktop", ["--version"])).toBe("");
     expect(readFileSync(join(pkg, "daemon.py"), "utf8")).toContain(
       '"snap/chromium/common/chromium", ".config/google-chrome-unstable",',
     );

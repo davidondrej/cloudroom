@@ -276,10 +276,6 @@ function getItemProjectId(item: ProjectThreadItem): string {
   }
 }
 
-interface ThreadTreeGroupLineProps {
-  parentRowDepth: number;
-}
-
 function getThreadRowOptions({
   childActivity,
   childCount,
@@ -333,16 +329,6 @@ interface GetThreadRowOptionsArgs {
 
 function getThreadNodeStickyLevel(node: ProjectThreadNode): number | undefined {
   return node.depth < SIDEBAR_STICKY_PARENT_DEPTH_CAP ? node.depth : undefined;
-}
-
-function ThreadTreeGroupLine({ parentRowDepth }: ThreadTreeGroupLineProps) {
-  return (
-    <span
-      className="pointer-events-none absolute bottom-0 top-0 z-30 w-px bg-border-hairline opacity-70"
-      style={{ left: getSidebarThreadGroupLineLeft(parentRowDepth) }}
-      aria-hidden="true"
-    />
-  );
 }
 
 function ProjectThreadTreeGroup({
@@ -853,8 +839,15 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
     <SidebarStickyGroup style={sortableStyle} className="space-y-0.5">
       {row}
       {showChildren ? (
-        <div className="relative space-y-px">
-          <ThreadTreeGroupLine parentRowDepth={node.depth} />
+        <div
+          className="room-sidebar-children space-y-px"
+          style={
+            {
+              "--branch-x": `${getSidebarThreadGroupLineLeft(node.depth)}px`,
+              "--branch-depth": node.depth + 1,
+            } as CSSProperties
+          }
+        >
           <SidebarWindowedItems
             itemKeys={itemKeys}
             estimateRows={estimateRows}

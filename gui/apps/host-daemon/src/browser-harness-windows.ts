@@ -447,6 +447,12 @@ def select_option(target, value):
         ("\ndef ensure_daemon(wait=None, name=None, env=None):\n", "\n" + SPAWN + "\n\ndef ensure_daemon(wait=None, name=None, env=None):\n"),
         (spawn + "subprocess.Popen(\n", spawn + "(local and _cloudroom_spawn(e)) or subprocess.Popen(\n"),
     ], "_cloudroom_spawn")
+    # #4221: a file patched before kept a silent fallback. Its hook stays; these later definitions replace the old ones.
+    hook = "(local and _cloudroom_spawn(e)) or subprocess.Popen(\n"
+    swap(admin, [
+        ("\ndef ensure_daemon(wait=None, name=None, env=None):\n", "\n" + SPAWN + "\n\ndef ensure_daemon(wait=None, name=None, env=None):\n"),
+        (hook, hook),
+    ], "_cloudroom_here")
 
 
 HINTS = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
@@ -498,7 +504,8 @@ _CLOUDROOM_ENV = ("BU_NAME", "BH_HOME", "BROWSER_HARNESS_HOME", "XDG_CONFIG_HOME
 class _CloudroomDaemon:
     """Popen stand-in: poll() is None while that same process runs. A start time that can't be read means it exited,
     as browser-harness's own PID checks read it, so ensure_daemon cleans up and retries at once."""
-    died = False
+    died = 0  # Once this process saw one exit, its PID.
+    told = False
 
     def __init__(self, pid):
         self.pid, self.started = pid, _process_start_time(pid)
@@ -507,15 +514,37 @@ class _CloudroomDaemon:
         if self.started is not None and _process_start_time(self.pid) == self.started:
             return None
         # Its stderr went nowhere, so the retries start here, as before, and a crash shows in the daemon's log.
-        _CloudroomDaemon.died = True
+        _CloudroomDaemon.died = self.pid
         return 1
+
+
+def _cloudroom_here(why):
+    """None, so the daemon starts here, as before: inside this command, which can end it. Says why once (#4221)."""
+    if not _CloudroomDaemon.told:
+        _CloudroomDaemon.told = True
+        print(f"browser-harness: Cloudroom couldn't start the daemon outside this command ({why}), so it starts here "
+              "and may stop when the command ends; Chrome then asks to Allow again.", file=sys.stderr)
+
+
+def _cloudroom_why(error):
+    """A refusal's status and Cloudroom's own reason, else the error."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return f"{type(error).__name__}: {error}"
+    try:
+        said = json.loads(error.read(4096))
+        said = said.get("error") or said.get("message")
+    except Exception:
+        said = None
+    return f"HTTP {error.code}" + (f": {said}" if isinstance(said, str) else "")
 
 
 def _cloudroom_spawn(env):
     """The daemon Cloudroom's host daemon started, or None to start it here, as before."""
     port = env.get("ROOM_HOST_DAEMON_PORT", "")
-    if _CloudroomDaemon.died or not port.isdigit():
-        return None
+    if not port.isdigit():
+        return None  # No host daemon to ask (a loop's script, the user's own terminal): the usual start, no failure.
+    if _CloudroomDaemon.died:
+        return _cloudroom_here(f"this command can't see the one it started, process {_CloudroomDaemon.died}, running")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def post(path, body, token=None):
@@ -528,9 +557,9 @@ def _cloudroom_spawn(env):
         proof = post("/caller-proofs", {})
         folder, name = Path(proof["directory"]), proof["id"]
         # Only a new file, named as Cloudroom names proofs, in this data folder's caller-proofs folder.
-        if not (re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{32}", name)
-                and folder.samefile(Path(sys.executable).parents[3] / "caller-proofs")):
-            return None
+        mine = Path(sys.executable).parents[3] / "caller-proofs"
+        if not (re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{32}", name) and folder.samefile(mine)):
+            return _cloudroom_here(f"its caller proof {folder / name} is not in {mine}")
         f = open(folder / name, "x")
         try:
             with f:
@@ -538,13 +567,13 @@ def _cloudroom_spawn(env):
             token = post("/caller-proofs/" + name, {"claim": proof["claim"]})["token"]
         finally:
             (folder / name).unlink(missing_ok=True)
-    except Exception:
-        return None
+    except Exception as error:
+        return _cloudroom_here(_cloudroom_why(error))
     try:
         env = {k: v for k, v in env.items() if k.upper() in _CLOUDROOM_ENV}
         pid = post("/browser-harness/daemon", {"python": sys.executable, "env": env}, token)["pid"]
-    except urllib.error.HTTPError:
-        return None  # Refused, so nothing started (an older Cloudroom too).
+    except urllib.error.HTTPError as error:
+        return _cloudroom_here(_cloudroom_why(error))  # Refused, so nothing started (an older Cloudroom too).
     except Exception as error:
         # It may have started one; a second would raise a second popup.
         raise RuntimeError(f"Cloudroom did not confirm it started the browser-harness daemon ({error}). Retry once.") from None
@@ -559,16 +588,31 @@ def default_profile():
         import winreg
     except ImportError:
         return ""
-    base = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https" + "\\"
-    # Newer Windows 11 keeps the choice in UserChoiceLatest\ProgId. Per-user installs add ".<hash>" (ChromeHTML.ABC).
-    for key in ("UserChoiceLatest\\ProgId", "UserChoiceLatest", "UserChoice"):
+    def read(root, key, name):
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + key) as k:
-                prog = str(winreg.QueryValueEx(k, "ProgId")[0])
+            with winreg.OpenKey(root, key) as k:
+                return str(winreg.QueryValueEx(k, name)[0])
         except OSError:
-            continue
-        return PROFILES.get(prog.lower().split(".", 1)[0], "")
-    return ""
+            return ""
+    user = winreg.HKEY_CURRENT_USER
+    base = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https" + "\\"
+    # Per-user installs add ".<hash>" (ChromeHTML.ABC). Newer Windows 11 keeps the choice in UserChoiceLatest\ProgId,
+    # but uses it only once it sets HashVersion; until then UserChoice counts and UserChoiceLatest is a leftover (#4204).
+    newer = read(user, base + "UserChoiceLatest\\ProgId", "ProgId") or read(user, base + "UserChoiceLatest", "ProgId")
+    prog = read(user, base + "UserChoice", "ProgId") or newer
+    if newer and prog.lower() != newer.lower():
+        try:
+            out = subprocess.run([str(Path(os.environ.get("SystemRoot", "C:/Windows"), "System32", "whoami.exe")), "/user", "/fo", "csv", "/nh"],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=5,
+                                 creationflags=NO_WINDOW).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        sid = re.search(r'"(S-1-[\d-]+)"', out)
+        key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SystemProtectedUserData\\%s\\AnyoneRead\\AppDefaults"
+        version = sid and read(winreg.HKEY_LOCAL_MACHINE, key % sid[1], "HashVersion")
+        if version and version.isdigit() and int(version) > 0:
+            prog = newer
+    return PROFILES.get(prog.lower().split(".", 1)[0], "")
 
 
 # 0.1.16's answers to skill, --help and --version, served before the lock so reading them installs nothing (#3120).
@@ -643,7 +687,10 @@ def main(args):
     if env.get("BU_CDP_URL", "").startswith(("ws://", "wss://")):
         env["BU_CDP_WS"] = env.get("BU_CDP_WS") or env["BU_CDP_URL"]
         del env["BU_CDP_URL"]
-    if (not args or args[0] == "-c") and not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or env.get("BU_NAME")):
+    # Every command that may start the shared daemon gets the default browser, not only bare runs and -c (#4281).
+    browser = not args or args[0] not in {"skill", "--help", "-h", "--version", "-V", "--reload", "--doctor", "doctor", "stop", "auth",
+                                          "telemetry", "recordings", "video", "--update", "feedback", "mac-approve"}
+    if browser and not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or env.get("BU_NAME")):
         env["BH_CLOUDROOM_PREFER_PROFILE"] = default_profile()
     # One shared daemon for the user's local browser, with BH_OWNER per thread so parallel agents never act
     # in each other's tab and Chrome asks to Allow once per browser run instead of once per thread.
@@ -655,7 +702,7 @@ def main(args):
         if not env.get("BU_NAME") and endpoint:
             env["BU_NAME"] = f"{thread_key[:53]}-{zlib.crc32(endpoint.encode())}"
             env.setdefault("BH_IDLE_EXIT", "7200")
-        elif (not args or args[0] == "-c") and not (endpoint or env.get("BU_NAME")):
+        elif browser and not (endpoint or env.get("BU_NAME")):
             pref = env.get("BH_CLOUDROOM_PREFER_PROFILE", "")
             app = "Brave" if "Brave" in pref else "Edge" if "Edge" in pref else "Chromium" if "Chromium" in pref else "Chrome" if "Chrome" in pref else ""
             cli = env.get("ROOM_CLI") or shutil.which("room-cli")

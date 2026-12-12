@@ -15,8 +15,6 @@ import {
   permissionModeSchema,
   providerErrorCategorySchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
-  THREAD_HARNESS_SWITCH_OPERATION,
-  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
 } from "@cloudroom/domain";
 import type {
@@ -37,7 +35,7 @@ import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { queueChildThreadContinuedNotificationBestEffort } from "./child-thread-notifications.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
 import { threadOutputText } from "./thread-data.js";
-import { appendThreadEvent } from "./thread-events.js";
+import { appendThreadEvent, switchedProviderSince } from "./thread-events.js";
 import { toThreadQueuedMessage } from "./thread-queued-messages.js";
 import {
   loadFailedTurn,
@@ -241,34 +239,6 @@ function retryInput(
       ? {}
       : { inputGroups: groups.map((group) => group.map(agentOnly)) }),
   };
-}
-
-/**
- * Whether the thread moved to another provider after a request's sequence, or after a time in ms (ADR 0211). An
- * unstarted side chat's switch writes a model pick naming both providers instead (#4018).
- */
-export function switchedProviderSince(
-  deps: Pick<TurnRetryDeps, "db">,
-  threadId: string,
-  since: { sequence: number } | { at: number },
-): boolean {
-  const row = deps.db
-    .select({ sequence: events.sequence })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, threadId),
-        eq(events.type, "system/operation"),
-        "sequence" in since
-          ? gt(events.sequence, since.sequence)
-          : gt(events.createdAt, since.at),
-        sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
-        sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
-      ),
-    )
-    .limit(1)
-    .get();
-  return row !== undefined;
 }
 
 /** How agents say they don't know a model: Claude Code, then Codex. Others send no code for it. */

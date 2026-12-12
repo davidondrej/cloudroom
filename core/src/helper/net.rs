@@ -12,8 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Proxies such as Cloudflare refuse unnamed clients, so the helper names itself on every request.
 const USER_AGENT: &str = "Cloudroom-Helper";
 const WEBSITE: &str = "https://www.cloudroom.dev";
-// Every Mac asks the website once a minute; the app touches `woke` after a wake, so new sandboxes show up at once.
+// Default poll when the server omits recheck_ms; clamped to [30s, 30m]. Idle helpers with Mac access off back off to 15m.
+// The app touches `woke` after any wake, so new sandboxes still show up immediately.
 const AWAKE: Duration = Duration::from_secs(60);
+const AWAKE_MIN: Duration = Duration::from_secs(30);
+const AWAKE_MAX: Duration = Duration::from_secs(1800);
+const AWAKE_IDLE: Duration = Duration::from_secs(900);
 // While something fails, the helper rereads the Mac's proxy setting this often.
 const NETWORK: Duration = Duration::from_secs(30);
 const LIMIT: usize = 256 * 1024;
@@ -595,7 +599,7 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
         if due {
             (awake.next, awake.checked, awake.key) =
                 (Instant::now() + AWAKE, SystemTime::now(), Some(key));
-            let listed = async {
+            let listed: Result<(Vec<Entry>, Option<u64>)> = async {
                 let headers =
                     basic(&connection, token).ok_or_else(|| Error::value("Invalid account"))?;
                 let url = format!("{}/api/desktop/sandboxes", website(config, &connection)?);
@@ -608,7 +612,7 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
                         Duration::from_secs(5),
                     )
                     .await?;
-                answer["sandboxes"]
+                let list = answer["sandboxes"]
                     .as_array()
                     .ok_or_else(|| Error::value("Invalid sandbox list"))?
                     .iter()
@@ -622,11 +626,24 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
                             _ => Err(Error::value("Invalid sandbox list")),
                         },
                     )
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((list, answer["recheck_ms"].as_u64()))
             }
             .await;
             match listed {
-                Ok(list) => {
+                Ok((list, recheck_ms)) => {
+                    let mut every = recheck_ms
+                        .filter(|&ms| ms > 0)
+                        .map(|ms| Duration::from_millis(ms).clamp(AWAKE_MIN, AWAKE_MAX))
+                        .unwrap_or(AWAKE);
+                    if list.is_empty()
+                        && super::jobs::saved_level(config)
+                            .unwrap_or_else(|| super::jobs::level(config))
+                            == "off"
+                    {
+                        every = every.max(AWAKE_IDLE);
+                    }
+                    awake.next = Instant::now() + every;
                     (awake.list, awake.blocked) = (list, 0);
                     shared.problems.lock().unwrap().remove("sandboxes");
                 }

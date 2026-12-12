@@ -129,10 +129,11 @@ export const hostContract = defineRpcContract({
   restart: { input: z.object({}).strict(), output: hostStatusSchema },
 });
 
-// The app's own icon as a small PNG, shown on the approval card. A bad icon is dropped, never the card.
-const appIconSchema = z
+// The app's own icon as a small PNG, shown on the approval card. A bad or oversized icon is dropped, never
+// the card: 40,000 characters keeps the request well under its 64 KiB limit.
+export const appIconSchema = z
   .string()
-  .max(200_000)
+  .max(40_000)
   .regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/)
   .optional()
   .catch(undefined);
