@@ -127,6 +127,38 @@ describe("updater cleanup", () => {
     expect(existsSync(join(tempRoot, `${SHIPIT_STAGING_PREFIX}current`))).toBe(true);
   });
 
+  it('scope "cache" leaves Squirrel staging and state alone after a failed install', async () => {
+    const { cacheRoot, tempRoot } = await roots();
+    const startedAt = Date.now();
+    const old = startedAt - 60_000;
+
+    await file(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "update.zip"), old);
+    await file(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "pending", "old.zip"), old);
+    await utimes(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "pending"), startedAt + 1, startedAt + 1);
+    await dir(join(tempRoot, `${SHIPIT_STAGING_PREFIX}old`), old);
+    await file(join(cacheRoot, "dev.cloudroom.gui.ShipIt", "ShipItState.plist"), old);
+
+    const removed = await cleanupUpdaterLeftovers({
+      cacheRoot,
+      logger: logger(),
+      platform: "darwin",
+      scope: "cache",
+      startedAt,
+      tempRoot,
+    });
+
+    expect(removed.sort()).toEqual(
+      [
+        join(cacheRoot, UPDATER_CACHE_DIR_NAME, "update.zip"),
+        join(cacheRoot, UPDATER_CACHE_DIR_NAME, "pending", "old.zip"),
+      ].sort(),
+    );
+    expect(existsSync(join(cacheRoot, UPDATER_CACHE_DIR_NAME, "update.zip"))).toBe(false);
+    // Squirrel.Mac may need these to put the old bundle back after a failed install.
+    expect(existsSync(join(tempRoot, `${SHIPIT_STAGING_PREFIX}old`))).toBe(true);
+    expect(existsSync(join(cacheRoot, "dev.cloudroom.gui.ShipIt", "ShipItState.plist"))).toBe(true);
+  });
+
   it("does nothing on other platforms", async () => {
     const { cacheRoot, tempRoot } = await roots();
     const startedAt = Date.now();
