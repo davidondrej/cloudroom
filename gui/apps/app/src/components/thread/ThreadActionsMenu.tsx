@@ -3,6 +3,7 @@ import {
   ActionMenuSeparator,
 } from "@/components/ui/action-menu-items";
 import { isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
+import { useAtomValue } from "jotai";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   ContextMenu,
@@ -45,6 +46,7 @@ import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { appToast } from "@/components/ui/app-toast";
 import { useSidebarProjects } from "@/hooks/queries/sidebar-navigation-query";
 import { SIDEBAR_CONTENT_SELECTOR } from "@/components/ui/sidebar";
+import { focusedPaneThreadIdAtom } from "@/lib/split-layout/atoms";
 
 interface ThreadActionsMenuBaseProps {
   thread: Thread;
@@ -343,6 +345,8 @@ function ThreadActionsMenuItems({
   const isCompactViewport = useIsCompactViewport();
   const isDrawer = surface === "dropdown" && isCompactViewport;
   const showSeparators = !isDrawer;
+  // Hidden for the focused pane's thread: selecting it would only re-focus that pane.
+  const isInFocusedPane = useAtomValue(focusedPaneThreadIdAtom) === thread.id;
   const isRead = isThreadRead(thread);
   const isArchived = thread.archivedAt != null;
   const isPinned = thread.pinnedAt !== null;
@@ -413,7 +417,7 @@ function ThreadActionsMenuItems({
           {showSeparators ? <ActionMenuSeparator surface={surface} /> : null}
         </>
       ) : null}
-      {onOpenInSplit ? (
+      {onOpenInSplit && !isInFocusedPane ? (
         <>
           <ActionMenuItem
             surface={surface}
