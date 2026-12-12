@@ -7,7 +7,7 @@ import { createLocalCallerAuth, localServerFetch } from "./local-caller-auth.js"
 import { randomUUID } from "node:crypto";
 import { accessSync, appendFileSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
-import { arch, homedir, release, type as osType } from "node:os";
+import { arch, homedir, release, tmpdir, type as osType } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   app,
@@ -216,6 +216,7 @@ import {
   startIdleInstall,
   takeAppOwnership,
 } from "./desktop-update-install.js";
+import { cleanupUpdaterLeftovers } from "./desktop-updater-cleanup.js";
 import {
   ROOM_DESKTOP_CHECK_FOR_UPDATES_CHANNEL,
   ROOM_DESKTOP_GET_INFO_CHANNEL,
@@ -3493,6 +3494,17 @@ async function runDesktopApp(): Promise<void> {
       `Restart to update didn't install ${updateAttempt.to}; offering it again.`,
     );
     desktopAutoUpdateService.markInstallFailed(updateAttempt.to);
+  } else if (process.platform === "darwin" && app.isPackaged && updateAttempt !== null) {
+    // The app runs the version the last Restart to update meant to install: drop what Squirrel.Mac
+    // and electron-updater left behind. Only older entries, so a download starting now is safe.
+    void cleanupUpdaterLeftovers({
+      cacheRoot: join(homedir(), "Library", "Caches"),
+      logger: desktopLogger,
+      platform: process.platform,
+      // Process start, not now: a download that began during startup is not a leftover.
+      startedAt: Date.now() - process.uptime() * 1000,
+      tempRoot: tmpdir(),
+    }).catch(() => undefined);
   }
   if (process.platform === "win32") {
     void takeFailedWindowsUpdate(userDataPath, desktopVersion)
