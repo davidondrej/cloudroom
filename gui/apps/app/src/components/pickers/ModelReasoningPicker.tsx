@@ -76,6 +76,7 @@ import {
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
 import { type PickerOption } from "./OptionPicker";
+import { formatInlinePrice } from "./modelPricing";
 import { ModelPickerHarnessStrip, useEdgeFade } from "./ModelPickerHarnessStrip";
 import {
   UncensoredGateDialog,
@@ -1794,6 +1795,9 @@ function MenuRowButton({
   const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   const { base, tag } = splitModelLabelTag(label);
+  const inlinePrice = modelInfo?.creditsPer1M
+    ? formatInlinePrice(modelInfo.creditsPer1M)
+    : null;
   const checkIcon = (
     <Icon
       name="Check"
@@ -1846,6 +1850,14 @@ function MenuRowButton({
       </span>
       {parameterCount || modelInfo ? (
         <span className="flex shrink-0 items-center gap-1.5">
+          {inlinePrice ? (
+            <span
+              className="tabular-nums text-[11px] text-subtle-foreground/80"
+              title={`${inlinePrice} (input/output, Cloud Credits per 1M tokens)`}
+            >
+              {inlinePrice}
+            </span>
+          ) : null}
           {parameterCount ? (
             <span className="tabular-nums text-[11px] text-subtle-foreground/80">
               {parameterCount}

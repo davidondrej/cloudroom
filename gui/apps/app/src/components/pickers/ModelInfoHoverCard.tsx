@@ -7,9 +7,7 @@ import {
 } from "@cloudroom/shared-ui/hover-card";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-
-const formatCredits = (credits: number) =>
-  `${Math.round(credits).toLocaleString("en-US")} cr`;
+import { formatCredits, typicalTurnEstimate } from "./modelPricing";
 
 const formatUsd = (credits: number) =>
   `$${(Math.round(credits / 10) / 100).toFixed(2)}`;
@@ -20,43 +18,6 @@ function formatContextWindow(tokens: number): string {
     return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M tokens`;
   }
   return `${Math.round(tokens / 1_000)}k tokens`;
-}
-
-function roundTurnCredits(value: number): number {
-  if (value < 1.5) return 1;
-  if (value < 9) return Math.round(value);
-  if (value < 20) return Math.round(value / 2) * 2;
-  return Math.round(value / 5) * 5;
-}
-
-function formatCents(credits: number): string {
-  const cents = credits / 10;
-  if (cents >= 100) return `$${(cents / 100).toFixed(2)}`;
-  return Number.isInteger(cents) ? `${cents}` : cents.toFixed(1);
-}
-
-/** Rough typical coding turn (~1.8k–5.4k new input, ~0.75k–2.25k output, ~5k–15k cached input). */
-function typicalTurnEstimate(
-  creditsPer1M: NonNullable<ModelInfo["creditsPer1M"]>,
-): { credits: string; cost: string } {
-  const rawLow =
-    creditsPer1M.input * 0.0018 +
-    creditsPer1M.output * 0.00075 +
-    (creditsPer1M.cachedInput ?? 0) * 0.005;
-  const low = roundTurnCredits(rawLow);
-  const rawHigh = rawLow * 3;
-  const high = Math.max(
-    low + 1,
-    rawLow < 1 ? Math.round(rawLow * 2.5) : rawLow < 1.5 ? Math.round(rawLow * 2.7) : roundTurnCredits(rawHigh),
-  );
-  const cost =
-    high >= 1_000
-      ? `$${(low / 1_000).toFixed(2)}–$${(high / 1_000).toFixed(2)}`
-      : `${formatCents(low)}–${formatCents(high)}¢`;
-  return {
-    credits: `~${low.toLocaleString("en-US")}–${high.toLocaleString("en-US")} cr`,
-    cost,
-  };
 }
 
 function SpecRow({ label, value }: { label: string; value: string }) {
