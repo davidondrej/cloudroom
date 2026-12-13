@@ -75,7 +75,7 @@ describe("desktop shell PATH loading", () => {
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
     const shellPath = "/Users/sawyerhood/.bun/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
-      result: createSpawnResult({ stdout: shellPath }),
+      result: createSpawnResult({ stdout: `\0${shellPath}\0\0\0\0` }),
     });
     const warningLogger = createWarningLogger();
 
@@ -95,7 +95,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
+          'printf "\\0%s\\0%s\\0%s\\0%s\\0" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/bin/zsh",
         timeoutMs: 4_000,
@@ -111,7 +111,7 @@ describe("desktop shell PATH loading", () => {
     const shellPath = "/opt/homebrew/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
       result: createSpawnResult({
-        stdout: [shellPath, "1", "false", "false"].join("\0"),
+        stdout: ["", shellPath, "1", "false", "false", ""].join("\0"),
       }),
     });
 
@@ -199,7 +199,7 @@ describe("desktop shell PATH loading", () => {
     };
     const shellPath = "/home/user/.local/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
-      result: createSpawnResult({ stdout: shellPath }),
+      result: createSpawnResult({ stdout: `\0${shellPath}\0\0\0\0` }),
     });
 
     const result = await ensurePackagedUserShellPath({
@@ -216,7 +216,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
+          'printf "\\0%s\\0%s\\0%s\\0%s\\0" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/usr/bin/fish",
         timeoutMs: 4_000,
@@ -227,7 +227,9 @@ describe("desktop shell PATH loading", () => {
   it("falls back to bash when Linux SHELL is unset", async () => {
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
     const fakeSpawn = createFakeSpawn({
-      result: createSpawnResult({ stdout: "/home/user/bin:/usr/bin:/bin" }),
+      result: createSpawnResult({
+        stdout: "\0/home/user/bin:/usr/bin:/bin\0\0\0\0",
+      }),
     });
 
     await ensurePackagedUserShellPath({

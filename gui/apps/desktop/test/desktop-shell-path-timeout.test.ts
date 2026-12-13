@@ -56,9 +56,26 @@ async function probeWithShell(script: string) {
 }
 
 it.skipIf(process.platform === "win32")(
+  "ignores login and logout output around the PATH and telemetry values",
+  async () => {
+    const { env } = await probeWithShell(`
+      printf 'welcome\\n'
+      PATH=/opt/bin:/bin DO_NOT_TRACK=1 CLOUDROOM_TELEMETRY=false ROOM_TELEMETRY= /bin/sh -c "$2"
+      printf '\\033[H\\033[2J\\033[3J'
+    `);
+    expect(env.PATH).toBe("/opt/bin:/bin");
+    expect(env.DO_NOT_TRACK).toBe("1");
+    expect(env.CLOUDROOM_TELEMETRY).toBe("false");
+    expect(env.ROOM_TELEMETRY).toBeUndefined();
+  },
+);
+
+it.skipIf(process.platform === "win32")(
   "returns at shell exit when a background job keeps the output pipe open",
   async () => {
-    const { env, result, ms } = await probeWithShell("sleep 5 &\nprintf '%s' /held/bin");
+    const { env, result, ms } = await probeWithShell(
+      'sleep 5 &\nPATH=/held/bin /bin/sh -c "$2"',
+    );
     expect(ms).toBeLessThan(2_000);
     expect(result).toEqual({ kind: "updated", path: "/held/bin" });
     expect(env.PATH).toBe("/held/bin");

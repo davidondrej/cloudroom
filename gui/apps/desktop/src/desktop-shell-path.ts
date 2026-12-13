@@ -8,8 +8,9 @@ const TELEMETRY_OPT_OUT_VARS = [
   "CLOUDROOM_TELEMETRY",
   "ROOM_TELEMETRY",
 ] as const;
+// Login and logout scripts can print to stdout before and after the probe.
 const SHELL_PATH_COMMAND =
-  'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"';
+  'printf "\\0%s\\0%s\\0%s\\0%s\\0" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"';
 const SHELL_PATH_TIMEOUT_MS = 4_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const EXIT_DRAIN_MS = 250;
@@ -241,7 +242,7 @@ export async function ensurePackagedUserShellPath(
     return { kind: "unchanged", reason: "non-zero-status" };
   }
 
-  const [rawPath = "", ...optOutValues] = result.stdout.split("\0");
+  const [, rawPath = "", ...optOutValues] = result.stdout.split("\0");
   const shellPath = rawPath.trim();
   if (shellPath.length === 0) {
     warnShellPathFallback(args, "shell returned an empty PATH");
