@@ -7,7 +7,7 @@ import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount, type CloudDisk, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { sdk } from "@/lib/sdk";
-import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { limitDay } from "@/components/CloudQueue";
 
 async function askForMoreUsage() {
@@ -35,7 +35,9 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
   const ask = useMutation({ mutationFn: askForMoreUsage });
   const account = useCloudroomAccount().data;
   const plan = account?.plan ?? null;
-  const upgrade = plan ? UPGRADES[plan] : undefined;
+  // The native app shows no plans or prices (App Review 3.1.3(f)); asking the team for more stays.
+  const native = inNativeApp();
+  const upgrade = plan && !native ? UPGRADES[plan] : undefined;
   const day = limitDay(account?.planUsage?.resetsAt);
   useUpgradePromptViewed(upgrade ? "limit_notice" : null);
   return (
@@ -61,11 +63,13 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
               <Icon name="Laptop" aria-hidden />Run it on Local<span className="font-normal opacity-70">free</span>
             </Button>
           )}
-          <span className="px-1 text-sm text-muted-foreground">{upgrade ? "or add" : "Add credits"}</span>
-          {AMOUNTS.map((usd) => (
-            <Button key={usd} type="button" size="sm" variant="outline" aria-label={`Add $${usd} of credits`} onClick={() => openUpgrade("limit_notice_pack", usd * 1000)}>${usd}</Button>
-          ))}
-          <Button type="button" size="sm" variant="outline" onClick={() => openUpgrade("limit_notice_pack")}>Other</Button>
+          {!native && <>
+            <span className="px-1 text-sm text-muted-foreground">{upgrade ? "or add" : "Add credits"}</span>
+            {AMOUNTS.map((usd) => (
+              <Button key={usd} type="button" size="sm" variant="outline" aria-label={`Add $${usd} of credits`} onClick={() => openUpgrade("limit_notice_pack", usd * 1000)}>${usd}</Button>
+            ))}
+            <Button type="button" size="sm" variant="outline" onClick={() => openUpgrade("limit_notice_pack")}>Other</Button>
+          </>}
           {plan !== "free" && !upgrade && (ask.isSuccess
             ? <p role="status" className="text-sm text-muted-foreground">Sent. The Cloudroom team will reach out to set up a quick call.</p>
             : <Button type="button" size="sm" variant="outline" disabled={ask.isPending} onClick={() => ask.mutate()}>Ask for more usage</Button>)}

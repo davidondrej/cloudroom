@@ -554,12 +554,17 @@ export function ModelReasoningPicker({
     ...providerRouting,
     providerId: isPreviewing ? previewProviderId : undefined,
   });
+  const activeProvider = providerOptions.find((p) => p.value === activeProviderId);
+  const previewError = previewQuery.data?.modelLoadError;
+  const cloudModels = !isPreviewing || (previewError?.providerId === activeProviderId && previewError.code === "missing_executable")
+    ? activeProvider?.cloudFallbackModels
+    : undefined;
   const previewCatalogIsVerified =
     isPreviewing &&
     previewQuery.data !== undefined &&
     !previewQuery.isPlaceholderData &&
     !previewQuery.isError &&
-    previewQuery.data.modelLoadError === null;
+    (previewError === null || cloudModels !== undefined);
   const previewSelectionBlocked =
     requireVerifiedProviderPreview && isPreviewing && !previewCatalogIsVerified;
 
@@ -576,9 +581,9 @@ export function ModelReasoningPicker({
     () =>
       isPreviewing
         ? resolveModelCatalogSelection({
-            models: hideLocalOnly
+            models: cloudModels ?? (hideLocalOnly
               ? (previewQuery.data?.models ?? []).filter((model) => !model.localOnly)
-              : (previewQuery.data?.models ?? []),
+              : previewQuery.data?.models ?? []),
             selectedOnlyModels: hideLocalOnly
               ? (previewQuery.data?.selectedOnlyModels ?? []).filter((model) => !model.localOnly)
               : (previewQuery.data?.selectedOnlyModels ?? []),
@@ -591,6 +596,7 @@ export function ModelReasoningPicker({
         : null,
     [
       formatModelLabel,
+      cloudModels,
       hideLocalOnly,
       isPreviewing,
       previewCatalogIsVerified,
@@ -626,12 +632,7 @@ export function ModelReasoningPicker({
     previewQuery.data?.providers,
     previewSelection,
   ]);
-  const activeModelLoadError = isPreviewing
-    ? (previewQuery.data?.modelLoadError ?? null)
-    : (modelLoadError ?? null);
-  const activeProvider = providerOptions.find(
-    (p) => p.value === activeProviderId,
-  );
+  const activeModelLoadError = cloudModels ? null : (isPreviewing ? previewError : modelLoadError) ?? null;
   const activeProviderLabel = activeProvider?.label ?? activeProviderId;
   const activeModelLoadErrorMatches =
     activeModelLoadError?.providerId === activeProviderId;
@@ -654,6 +655,13 @@ export function ModelReasoningPicker({
       ? EMPTY_MODEL_OPTIONS
       : previewMoreModelOptions;
   const hasActiveModelOptions = activeModelOptions.length > 0;
+  const allowLocalDownloads = !hideLocalOnly && !cloudModels && isLocalCapableProvider(activeProviderId);
+  const hermesDefaultOnly =
+    activeProviderId === "acp-hermes-agent" &&
+    activeModelOptions.length === 1 &&
+    activeMoreModelOptions.length === 0 &&
+    activeModelOptions[0]?.value === "acp-default" &&
+    activeModelOptions[0]?.label === "Agent default";
   const isShowingModelError =
     !activeModelIsLoading && !hasActiveModelOptions && activeModelLoadFailed;
   const showProviderTabs =
@@ -1475,13 +1483,7 @@ export function ModelReasoningPicker({
                         label="Loading models"
                         rowDataAttribute="data-model-loading-row"
                       />
-                    ) : showLocalInstaller ||
-                      (activeProviderId === "acp-hermes-agent" &&
-                        !isSearching &&
-                        activeModelOptions.length === 1 &&
-                        activeMoreModelOptions.length === 0 &&
-                        activeModelOptions[0]?.value === "acp-default" &&
-                        activeModelOptions[0]?.label === "Agent default") ? (
+                    ) : allowLocalDownloads && (showLocalInstaller || (hermesDefaultOnly && !isSearching)) ? (
                       <LocalModelInstaller
                         providerId={activeProviderId}
                         providerLabel={activeProviderLabel}
@@ -1617,19 +1619,12 @@ export function ModelReasoningPicker({
                   </div>
                 )}
 
-                {!hideLocalOnly &&
+                {allowLocalDownloads &&
                 !lockModelSelection &&
                 !activeModelIsLoading &&
                 hasActiveModelOptions &&
                 !showLocalInstaller &&
-                isLocalCapableProvider(activeProviderId) &&
-                !(
-                  activeProviderId === "acp-hermes-agent" &&
-                  activeModelOptions.length === 1 &&
-                  activeMoreModelOptions.length === 0 &&
-                  activeModelOptions[0]?.value === "acp-default" &&
-                  activeModelOptions[0]?.label === "Agent default"
-                ) ? (
+                !hermesDefaultOnly ? (
                   <button
                     type="button"
                     onClick={() => setShowLocalInstaller(true)}

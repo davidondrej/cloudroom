@@ -17,6 +17,7 @@ import {
   withGitRefMutationLock,
 } from "@cloudroom/host-workspace";
 import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
+import { repoConfigSafety } from "room-environment-provider-host/git";
 import { CommandDispatchError } from "../command-dispatch-support.js";
 import type {
   CommandDispatchOptions,
@@ -245,6 +246,17 @@ export async function listHostBranchOptions(
   return readBranchOptions({ ...command, ...gitProcessOptions });
 }
 
+/**
+ * This automatic status runs with the checkout's own filters off, so files they read as clean (nbstripout, git-crypt)
+ * can show as changed. The picker then leaves the call to the switch the user starts, which runs them (#3721).
+ */
+function readsWithFiltersOff(cwd: string): Promise<boolean> {
+  return repoConfigSafety(cwd, { env: process.env }).then(
+    ({ filtersOff }) => filtersOff,
+    () => false,
+  );
+}
+
 export async function inspectHostGitSource(
   command: CommandOf<"host.inspect_git_source">,
   options?: Pick<CommandDispatchOptions, "runtimeManager">,
@@ -297,7 +309,8 @@ export async function inspectHostGitSource(
     defaultBranch: defaultBranch ?? null,
     defaultBranchRelation: defaultRefs.defaultBranchRelation ?? null,
     isWorktree,
-    hasUncommittedChanges: state.hasUncommittedChanges,
+    hasUncommittedChanges:
+      state.hasUncommittedChanges && !(await readsWithFiltersOff(command.path)),
     operation: state.operation,
     originDefaultBranch: originDefaultBranch ?? null,
   };

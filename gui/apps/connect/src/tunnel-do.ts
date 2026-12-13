@@ -9,7 +9,7 @@ import {
 } from "@cloudroom/tunnel-contract";
 import { relayedResponse } from "./response-encoding.js";
 import { RELAY_SIGNAL_HEADER, SESSION_REVOKED_HEADER, TUNNEL_MACHINE_HEADER, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER, TUNNEL_VPS_HEADER } from "./protocol-headers.js";
-import { machineOwner, markServerSeen, markSessionSeenByHash, sessionLookup } from "./store.js";
+import { machineOwner, markServerSeen, markSessionSeenByHash, sessionLookup, sha256Hex } from "./store.js";
 import { timedDb } from "./timeout.js";
 
 export interface Env {
@@ -20,6 +20,8 @@ export interface Env {
   ASSETS?: Fetcher;
   /** Shared with the website (Vercel), which alone tells the relay an account's Cloud threads changed (#237). */
   CONNECT_SIGNAL_SECRET?: string;
+  /** Ed25519 private key (PKCS8, base64) the relay signs phone proofs with; the website holds only the public key. */
+  PHONE_PROOF_KEY?: string;
 }
 
 const TUNNEL_TAG = "tunnel";
@@ -137,6 +139,8 @@ interface PendingHttp {
   /** A bodyless GET or HEAD can be sent once more on the next tunnel, if the Mac hadn't answered when the tunnel dropped. */
   resend: OpenHttp | null;
   held: boolean;
+  /** The sign-in that opened it (SHA-256 of its token), so revoking that sign-in ends it. */
+  tokenHash?: string;
   /** A HEAD answer carries the GET's content-length but no body, so it can't be held to that length. */
   isHead: boolean;
 }
@@ -232,7 +236,8 @@ export class TunnelDO {
       url.pathname === "/__control/revoke-session"
     ) {
       return request.json().then((body) => {
-        const parsed = body as { sessionId?: unknown; sessionIds?: unknown } | null;
+        const parsed = body as { sessionId?: unknown; sessionIds?: unknown; tokenHashes?: unknown } | null;
+        const hashes = new Set(Array.isArray(parsed?.tokenHashes) ? parsed.tokenHashes : []);
         const ids = Array.isArray(parsed?.sessionIds)
           ? parsed.sessionIds.filter((value): value is string => typeof value === "string" && value.length > 0)
           : typeof parsed?.sessionId === "string" && parsed.sessionId
@@ -241,6 +246,13 @@ export class TunnelDO {
         if (ids.length === 0) return new Response(null, { status: 204 });
         return this.state.blockConcurrencyWhile(async () => {
           for (const id of ids) this.revokeSessionVisitors(id);
+          // Its open HTTP streams too, such as a shared port's event stream.
+          const tunnel = this.tunnelSocket();
+          for (const [streamId, entry] of [...this.pendingHttp]) {
+            if (!entry.tokenHash || !hashes.has(entry.tokenHash)) continue;
+            if (tunnel) this.trySend(tunnel, encodeFrame({ type: "close-stream", streamId, code: 1000, reason: "session revoked" }));
+            this.failHttpStream(streamId, 401, "session revoked");
+          }
           return new Response(null, { status: 204 });
         });
       }, () => new Response(null, { status: 400 }));
@@ -264,7 +276,7 @@ export class TunnelDO {
 
     const tunnel = this.tunnelSocket();
     if (!tunnel) {
-      return this.waitForTunnel().then((next) => (next ? this.relay(request, url, next) : this.offlineResponse()));
+      return this.waitForTunnel().then((next) => (next ? this.relay(request, url, next, true) : this.offlineResponse()));
     }
     return this.relay(request, url, tunnel);
   }
@@ -288,7 +300,7 @@ export class TunnelDO {
     for (const waiter of [...this.gapWaiters]) waiter(tunnel);
   }
 
-  private relay(request: Request, url: URL, tunnel: WebSocket): Response | Promise<Response> {
+  private relay(request: Request, url: URL, tunnel: WebSocket, waited = false): Response | Promise<Response> {
     const target = readTunnelTarget(request.headers);
     if (target !== undefined && (tunnelInfo(tunnel).protocolVersion ?? 0) < 1) {
       return new Response(`cloudroom: ${PORT_SHARE_TOO_OLD}\n`, {
@@ -342,7 +354,7 @@ export class TunnelDO {
         }
       });
     }
-    return this.proxyHttp(request, url, tunnel, target);
+    return this.proxyHttp(request, url, tunnel, target, waited);
   }
 
   private tunnelSocket(): WebSocket | null {
@@ -580,7 +592,19 @@ export class TunnelDO {
     url: URL,
     tunnel: WebSocket,
     target: string | undefined,
+    waited = false,
   ): Promise<Response> {
+    const token = request.headers.get(TUNNEL_SESSION_HEADER);
+    const tokenHash = token ? await sha256Hex(token) : undefined;
+    // A request that waited for the Mac: its sign-in may have ended meanwhile, when there was no stream to close yet.
+    // Checked right before the stream is listed, so a later revoke finds it.
+    if (waited && token) {
+      const lookup = await sessionLookup(this.env.DB, token).catch(() => null);
+      if (!lookup) return new Response("Could not verify phone sign-in\n", { status: 503 });
+      if (lookup.status !== "active") {
+        return new Response("Sign in required\n", { status: 401, headers: lookup.status === "revoked" ? { [SESSION_REVOKED_HEADER]: "1" } : {} });
+      }
+    }
     const streamId = this.nextStreamId++;
     const hasBody = request.body !== null;
     const open: OpenHttp = {
@@ -606,6 +630,7 @@ export class TunnelDO {
         deadline,
         resend: !hasBody && (request.method === "GET" || request.method === "HEAD") ? open : null,
         held: false,
+        tokenHash,
         isHead: request.method === "HEAD",
       });
     });

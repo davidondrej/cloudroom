@@ -1,0 +1,6 @@
+# Its own pnpm root, outside the GUI workspace (gui/pnpm-workspace.yaml excludes this folder).
+packages: []
+# Same supply-chain rule as the GUI (ADR 20261101-000509): resolve only versions at least 48 hours old.
+minimumReleaseAge: 2880
+# React Native's autolinking expects a flat node_modules.
+nodeLinker: hoisted

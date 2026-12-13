@@ -124,7 +124,14 @@ function switchContinuation(db: DbQueryConnection, threadId: string, provider: s
 
 function promptRequestedEvent(db: DbQueryConnection, saved: Binding, request: Command, steeredTurnId?: string, hidden = false): ThreadEvent {
   const stored = effectivePrompt(db, saved.threadId, request.id);
-  const input = Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }];
+  const content = Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }];
+  // A phone with the Mac off names its photos and files only in `attachments` (Core would read them twice from both):
+  // they show from there when the content has none.
+  const local = content.some((part: { type?: unknown }) => part?.type === "localImage" || part?.type === "localFile");
+  const attached = local || !Array.isArray(stored.attachments) ? [] : (stored.attachments as { kind?: unknown; path?: unknown }[])
+    .filter(item => typeof item?.path === "string" && item.path)
+    .map(item => ({ type: item.kind === "image" ? "localImage" : "localFile", path: item.path as string }));
+  const input = [...content, ...attached];
   const initial = request.id === `first_${saved.threadId}`;
   const sender = typeof stored.sender_thread_id === "string" ? stored.sender_thread_id : null;
   return threadEventSchema.parse({

@@ -167,6 +167,7 @@ export const capabilitiesSchema = z.object({
   compact_after_turn: z.boolean().default(false),
   clear_context: z.boolean().default(false),
   auto_compact_window: z.boolean().default(false),
+  codex_context_window: z.boolean().default(false),
   goal: z.boolean().default(false),
   usage: z.boolean().default(false),
   credits_usage: z.boolean().default(false),

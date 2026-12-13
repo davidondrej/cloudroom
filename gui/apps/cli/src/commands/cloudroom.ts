@@ -338,7 +338,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.email ? ` · ${result.email}` : ""}${result.message ? `\n${result.message}` : ""}`);
   }));
-  codex.command("login").requiredOption("--request-id <id>", "Reuse this ID after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
+  codex.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.state === "waiting" ? `Open ${result.verification_url}\nEnter code: ${result.user_code}\nRun room-cli cloud codex status to verify.` : result.message ?? result.state);
   }));
@@ -364,7 +364,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.githubAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.state === "waiting" ? `\n${githubNext(result)}` : ""}${result.message ? `\n${result.message}` : ""}`);
   }));
-  github.command("login").requiredOption("--request-id <id>", "Reuse this ID after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
+  github.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.githubLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.state === "waiting" ? `${githubNext(result)}\nRun room-cli cloud github status to verify.` : result.message ?? result.state);
   }));
@@ -377,7 +377,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.cursorAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.email ? ` · ${result.email}` : ""}${result.verification_url ? `\nOpen ${result.verification_url}` : result.message ? `\n${result.message}` : ""}`);
   }));
-  cursor.command("login").requiredOption("--request-id <id>", "Reuse this ID after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
+  cursor.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.cursorLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.verification_url ? `Open ${result.verification_url}` : `${result.message ?? result.state}\nRun room-cli cloud cursor status for the sign-in link.`);
   }));

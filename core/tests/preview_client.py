@@ -454,10 +454,150 @@ class WindowsPathTests(unittest.TestCase):
                 preview.windows_protect_data(data)
                 self.assertIn(secrets, calls)
 
+    def test_read_only_hides_pi_bridge_sessions(self):
+        """Security fix (#4488): Windows Read-only and Ask first hide pi-bridge-sessions (Cloudroom Agent, Uncensored,
+        and Pi transcripts) in each existing data folder, pre-create it before transcripts are written, fail closed if
+        it can't be labeled, and label legacy ~/.bb/pi-bridge-sessions best-effort when it exists."""
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data = home / '.gui-cloudroom-dev'
+            default_data = home / '.gui-cloudroom'
+            legacy_sessions = home / '.bb' / 'pi-bridge-sessions'
+            transcript = default_data / 'pi-bridge-sessions' / 'thr_private_uncensored.jsonl'
+            legacy_transcript = legacy_sessions / 'thr_legacy.jsonl'
+            data.mkdir(parents=True)
+            for file in (transcript, legacy_transcript):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('{"secret":"transcript"}\n')
+            labels = {}
+            with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.setdefault(Path(path), (sddl, propagate))):
+                preview.windows_protect_data(data)
+            hidden = lambda path: any('NR' in labels.get(p, ('', 0))[0] and (p == path or labels[p][1]) for p in (path, *path.parents))
+            self.assertTrue((data / 'pi-bridge-sessions').is_dir())
+            self.assertEqual(labels.get(data / 'pi-bridge-sessions'), (preview.WINDOWS_HIDDEN, True))
+            self.assertTrue(hidden(transcript))
+            self.assertTrue(hidden(legacy_transcript))
+            self.assertEqual(labels.get(legacy_sessions), (preview.WINDOWS_HIDDEN, True))
+            # A data folder's pi-bridge-sessions that can't be labeled stops the command; legacy ~/.bb is best-effort.
+            def fail_on(target):
+                def label(path, sddl, propagate=True):
+                    if Path(path) == target:
+                        raise PermissionError(5, 'Access is denied')
+                with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=label):
+                    preview.windows_protect_data(data)
+            with self.assertRaisesRegex(PermissionError, "couldn't hide pi-bridge-sessions"):
+                fail_on(default_data / 'pi-bridge-sessions')
+            fail_on(legacy_sessions)
+            # Missing legacy ~/.bb/pi-bridge-sessions is skipped without creating it.
+            shutil.rmtree(home / '.bb')
+            with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                    mock.patch.object(preview, 'windows_set_integrity'):
+                preview.windows_protect_data(data)
+            self.assertFalse((home / '.bb').exists())
+
+    def test_read_only_hides_browser_harness_tokens(self):
+        """Security fix: on Windows, browser-harness's daemon takes requests on loopback with the token in its
+        bu-<name>.port file, and with it drives the browser the user allowed. Read-only and Ask first hide its runtime
+        folder, made first so a port file written later inherits the label, and stop when they can't. Daemons from before
+        stop there, and in the folder this computer's env vars gave browser-harness before the launcher pinned it."""
+        with tempfile.TemporaryDirectory() as home:
+            home, labels = Path(home), {}
+            data, harness, old = home / 'data', home / '.config' / 'browser-harness', home / 'xdg' / 'browser-harness' / 'runtime'
+            runtime = harness / 'runtime'
+            for name in ('tmp/bu-default.log', 'agent-workspace/agent_helpers.py'):  # No tokens: they stay readable.
+                (harness / name).parent.mkdir(parents=True)
+                (harness / name).write_text('x')
+            (data / 'browser-harness').mkdir(parents=True)
+            old.mkdir(parents=True)
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ('BH_RUNTIME_DIR', 'BH_TMP_DIR', 'BH_HOME', 'BROWSER_HARNESS_HOME')}
+
+            def protect(home, label=lambda path, sddl, propagate=True: labels.__setitem__(Path(path), (sddl, propagate))):
+                with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=label), \
+                        mock.patch.dict(os.environ, {**env, 'XDG_CONFIG_HOME': str(home / 'xdg')}, clear=True):
+                    preview.windows_protect_data(data)
+
+            protect(home)
+            self.assertTrue(runtime.is_dir())  # Made before any daemon writes in it.
+            self.assertEqual(preview.browser_harness_runtime().relative_to(Path.home()), runtime.relative_to(home))
+            self.assertEqual(labels[runtime], (preview.WINDOWS_HIDDEN, True))  # The folder, and all it holds or gets.
+            self.assertEqual([path for path in labels if harness in path.parents and path != runtime], [])
+            self.assertNotIn(data / 'browser-harness', labels)  # Cloudroom's install stays readable, as its other tools.
+            # Both had their daemons stopped (browser_harness_rotate). The old one is the user's own folder: no label.
+            self.assertEqual([(folder / preview.BROWSER_HARNESS_MARK).exists() for folder in (runtime, old)], [True, True])
+            self.assertNotIn(old, labels)
+            # A folder that can't be labeled or made stops the command: a daemon could make one later, unlabeled.
+            def refuse(path, sddl, propagate=True):
+                if Path(path) == runtime:
+                    raise PermissionError(5, 'Access is denied')
+            with self.assertRaisesRegex(PermissionError, "couldn't hide browser-harness's folder .*runtime"):
+                protect(home, refuse)
+            other = home / 'other'
+            (other / '.config').mkdir(parents=True)
+            (other / '.config' / 'browser-harness').write_text('x')  # Not a folder, so runtime can't be made.
+            with self.assertRaisesRegex(PermissionError, "couldn't hide browser-harness's folder"):
+                protect(other)
+
+    def test_hiding_browser_harness_stops_its_daemons_from_before(self):
+        """Security fix: a daemon started before its runtime folder was hidden wrote a token that a Read-only command
+        may have kept. Each one there is stopped with that token, whatever browser it drives, once, and a remote
+        browser's name stays its own. One that still takes its token, or doesn't answer in time, is asked again later."""
+        def daemon(kind, stops=True, answers=True):
+            """browser-harness's daemon on Windows: one JSON line in, one out, only with its token (daemon.py handler)."""
+            server, asked = socket.create_server(('127.0.0.1', 0)), []
+
+            def serve():
+                with server:
+                    while True:
+                        conn, _ = server.accept()
+                        with conn:
+                            request = json.loads(conn.makefile().readline())
+                            asked.append(request['meta'])
+                            if not answers:
+                                conn.recv(1)  # Until the helper gives up.
+                                continue
+                            reply = ({'error': 'unauthorized'} if request['token'] != 't' else {'ok': True}
+                                     if request['meta'] == 'shutdown' else {'pong': True, 'browser_kind': kind})
+                            conn.sendall((json.dumps(reply) + '\n').encode())
+                        if reply.get('ok') and stops:
+                            return
+            threading.Thread(target=serve, daemon=True).start()
+            return server.getsockname()[1], asked
+
+        with tempfile.TemporaryDirectory() as runtime:
+            runtime = Path(runtime)
+            mark = runtime / preview.BROWSER_HARNESS_MARK
+            with socket.create_server(('127.0.0.1', 0)) as closed:
+                (runtime / 'bu-gone.port').write_text(json.dumps({'port': closed.getsockname()[1], 'token': 't'}))
+            (runtime / 'bu-junk.port').write_text('not JSON')
+            daemons = {kind: daemon(kind) for kind in ('local', 'cdp', 'cloud', 'other')}
+            for kind, (port, _) in daemons.items():  # 'other' has the port now, with another token than the file's.
+                (runtime / f'bu-{kind}.port').write_text(json.dumps({'port': port, 'token': 'old' if kind == 'other' else 't'}))
+            for _ in range(2):  # Once: then the mark says no daemon from before is left.
+                preview.browser_harness_rotate(runtime, timeout=0.5)
+            self.assertEqual({kind: asked for kind, (_, asked) in daemons.items()},
+                             {'local': ['ping', 'shutdown'], 'cdp': ['ping', 'shutdown'], 'cloud': ['ping', 'shutdown'], 'other': ['ping']})
+            self.assertTrue(mark.exists())
+            # As after browser-harness's own restart, a remote browser's name never falls back to the local browser.
+            self.assertEqual({path.name: json.loads(path.read_text())['kind'] for path in runtime.glob('*.remote')},
+                             {'bu-cdp.remote': 'cdp', 'bu-cloud.remote': 'cloud'})
+            mark.unlink()
+            for answers, stops in ((True, 2), (False, 0)):  # One that doesn't answer may not be browser-harness: no stop.
+                port, asked = daemon('local', stops=False, answers=answers)
+                (runtime / 'bu-local.port').write_text(json.dumps({'port': port, 'token': 't'}))
+                for _ in range(2):
+                    preview.browser_harness_rotate(runtime, timeout=0.5)
+                self.assertFalse(mark.exists())
+                self.assertEqual(asked.count('shutdown'), stops)
+
     def test_windows_self_check_reads_every_profile_and_needs_each_answer(self):
         """Security fix: the Windows self-check passed nothing to cmd.exe it could read (list2cmdline's \\"), read only the
         first desktop profile, and took a read that never ran as hidden. Each read must answer BLOCKED, and a profile made
-        later gets its own check."""
+        later gets its own check. It also reads a file renamed into browser-harness's runtime folder, as its daemon writes
+        the port file with its token."""
         with tempfile.TemporaryDirectory() as home:
             home = Path(home).resolve()
             data, appdata = home / '.gui-cloudroom', home / 'AppData' / 'Roaming'
@@ -466,6 +606,8 @@ class WindowsPathTests(unittest.TestCase):
                 state.parent.mkdir(parents=True)
                 state.write_text('{}')
             (data / 'cloudroom-preview').mkdir()
+            runtime = home / '.config' / 'browser-harness' / 'runtime'
+            runtime.mkdir(parents=True)  # windows_protect_data makes it.
             seen = []
 
             def run(answer):
@@ -474,9 +616,12 @@ class WindowsPathTests(unittest.TestCase):
                     self.assertTrue(sandboxed)
                     self.assertIn(' /d /s /c "', command)  # One command line as is, plain quotes.
                     Path(command.split('echo ok>"')[1].split('"')[0]).write_text('ok')
-                    for n, target in enumerate(part.split('"')[0] for part in command.split('echo BLOCKED>"')[1:]):
-                        if answer(n) is not None:
-                            Path(target).write_text(answer(n))
+                    # Only the probe, renamed over its final name: never a bu-*.port file browser-harness would list.
+                    self.assertEqual([path.name for path in runtime.iterdir()], [command.split(f'type "{runtime}{os.sep}')[1].split('"')[0]])
+                    self.assertTrue(next(runtime.iterdir()).name.startswith('containment-check-'))
+                    for target in (part.split('"')[0] for part in command.split('echo BLOCKED>"')[1:]):
+                        if answer(Path(target).name) is not None:
+                            Path(target).write_text(answer(Path(target).name))
                     pipe = lambda: io.BytesIO(b'')
                     return SimpleNamespace(stdin=pipe(), stdout=pipe(), stderr=pipe(), wait=lambda: 0), None
                 low = Path(tempfile.mkdtemp(dir=home))
@@ -487,10 +632,12 @@ class WindowsPathTests(unittest.TestCase):
                         mock.patch.object(preview, 'windows_start', side_effect=start):
                     return preview.windows_containable(data / 'cloudroom-preview', data)
 
-            self.assertTrue(run(lambda n: 'BLOCKED'))
+            self.assertTrue(run(lambda name: 'BLOCKED'))
             self.assertTrue(all(str(state) in seen[-1] for state in states))  # Every channel's profile and the Dev build's.
-            self.assertFalse(run(lambda n: 'READ' if n == 4 else 'BLOCKED'))  # A profile a Low command can read.
-            self.assertFalse(run(lambda n: None if n == 5 else 'BLOCKED'))  # A read that never answered.
+            self.assertFalse(run(lambda name: 'READ' if name == 'profile-1' else 'BLOCKED'))  # A profile a Low command can read.
+            self.assertFalse(run(lambda name: None if name == 'profile-2' else 'BLOCKED'))  # A read that never answered.
+            self.assertFalse(run(lambda name: 'READ' if name == 'browser' else 'BLOCKED'))  # A port file a Low command can read.
+            self.assertEqual(list(runtime.iterdir()), [])  # The probe is gone.
 
             # The result is kept until the profiles change: a new one is checked first.
             jobs, profiles = preview.MacJobs(data / 'cloudroom-preview'), [states[:1]]

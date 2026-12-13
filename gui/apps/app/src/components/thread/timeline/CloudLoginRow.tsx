@@ -35,9 +35,27 @@ import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
 /** The last failed Cloud start that Cloud refused for an agent's login. It replaces the "Provisioning thread failed" log. */
 export const LatestCloudLoginRowIdContext = createContext<string | null>(null);
 
+/** The thread is running again (a retry or a new send is starting it). An older failed start then isn't news: it would
+ *  sit open at the bottom and read as the current state for the ~20 s a start takes, so it waits until the run ends. */
+export const ThreadRunningContext = createContext(false);
+
 // A failed Cloud start: its provisioning operation (or an error row with the same title), with the start's log as detail.
-const failedStart = (row: ThreadTimelineViewRow) =>
+export const failedStart = (row: ThreadTimelineViewRow) =>
   row.kind === "system" && (row.systemKind === "operation" || row.systemKind === "error") && row.title === "Provisioning thread failed";
+
+/** A newer start is under way: its newest provisioning row still says "Provisioning thread". A Retry leaves the thread
+ *  pending, not running, so an older failed start hides on this too. */
+export const NewerStartContext = createContext(false);
+export function hasNewerStart(rows: readonly ThreadTimelineViewRow[]): boolean | undefined {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    const nested = row.kind === "turn" && row.children ? hasNewerStart(row.children) : undefined;
+    if (nested !== undefined) return nested;
+    if (row.kind === "system" && row.systemKind === "operation" && typeof row.title === "string" && /^Provision(?:ing|ed) thread/.test(row.title))
+      return row.title === "Provisioning thread";
+  }
+  return undefined;
+}
 
 export function cloudLoginRowProvider(row: ThreadTimelineViewRow): CloudLoginProvider | null {
   return failedStart(row) && row.kind === "system" ? cloudLoginProvider(row.detail) : null;

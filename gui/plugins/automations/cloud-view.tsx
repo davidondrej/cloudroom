@@ -146,7 +146,8 @@ export function showLoopError(message: string, onUpgrade: () => void): void {
   }
   BILLING_URL.lastIndex = 0;
   const clean = message.replace(BILLING_URL, "").replace(/\s+([.,;:])/g, "$1").trim();
-  toast.error(clean, { action: { label: "Upgrade", onClick: onUpgrade } });
+  // The iOS and Android app never points at buying (App Review 3.1.3(f)): the message alone.
+  toast.error(clean, "cloudroomNative" in window ? undefined : { action: { label: "Upgrade", onClick: onUpgrade } });
 }
 
 const lastLoaded: {

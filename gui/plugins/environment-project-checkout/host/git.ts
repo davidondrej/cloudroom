@@ -93,21 +93,23 @@ const GIT_OPERATION_MARKERS: ReadonlyArray<{
   { kind: "revert", markerNames: ["REVERT_HEAD"] },
 ];
 
-async function readPorcelainStatus(cwd: string): Promise<string> {
+async function readPorcelainStatus(
+  cwd: string,
+  trustCheckoutConfig = false,
+): Promise<string> {
   const status = await runGit(
-    [
-      "--no-optional-locks",
-      "status",
-      "--porcelain=v1",
-      "--untracked-files=no",
-    ],
-    { cwd },
+    ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=no"],
+    { cwd, trustCheckoutConfig },
   );
   return status.stdout;
 }
 
+/**
+ * Only for the branch switch the user starts, which runs Git with the checkout's own filters: files they read as clean
+ * (nbstripout, git-crypt) don't block it (#3721).
+ */
 export async function hasUncommittedChanges(cwd: string): Promise<boolean> {
-  return (await readPorcelainStatus(cwd)).trim().length > 0;
+  return (await readPorcelainStatus(cwd, true)).trim().length > 0;
 }
 
 export async function getWorkspaceGitOperation(

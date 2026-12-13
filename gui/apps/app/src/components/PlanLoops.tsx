@@ -9,6 +9,7 @@ import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { getAppSurface } from "@/lib/app-surface";
+import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 import { callPluginRpc, useProviders, useRoomContext } from "@/lib/plugin-sdk-hooks";
 import { usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
 import { getPluginPanelRoutePath } from "@/lib/route-paths";
@@ -60,23 +61,26 @@ export function PlanLoops() {
     prevPlan.current = next;
   }, [user, plan, refresh]);
   const offerMatchesPlan = offer !== null && (offer.mode === "free") === (plan === "free");
-  const { data } = useQuery<PlanLoops | null>({
+  const onboarding = useOnboardingOpen();
+  const { data, refetch, isFetching } = useQuery<PlanLoops | null>({
     queryKey: ["cloudroom-plan-loops", user, plan, offer?.mode, offer?.day, offer?.zeroOnly],
-    enabled: getAppSurface() === "desktop" && user !== null && plan !== null && Boolean(NAMES[plan]) && offerMatchesPlan,
+    enabled: !onboarding && getAppSurface() === "desktop" && user !== null && plan !== null && Boolean(NAMES[plan]) && offerMatchesPlan,
     retry: 3,
     staleTime: 10 * 60_000,
     queryFn: async () => (await rpc("plan_loops", offer)) as PlanLoops | null,
   });
   const [answered, setAnswered] = useState<string | null>(null);
-  const onboarding = useOnboardingOpen();
   const id = data ? `${data.account}:${data.plan}:${data.mode}` : null;
   const wants = Boolean(data && data.account === user && NAMES[data.plan] && data.loops.length > 0 && data.projects.length > 0 && id !== answered && !onboarding);
   const open = usePopupSlot("plan", wants);
   if (!open || !data) return null;
-  return <Tickets key={id} data={data} save={save} done={() => setAnswered(id)} />;
+  return <Tickets key={id} data={data} save={save} done={() => setAnswered(id)} refetch={refetch} checking={isFetching} />;
 }
 
-function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled" | "skipped") => Promise<void>; done: () => void }) {
+function Tickets({ data, save, done, refetch, checking }: {
+  data: PlanLoops; save: (event: "enabled" | "skipped") => Promise<void>; done: () => void;
+  refetch: () => Promise<unknown>; checking: boolean;
+}) {
   const navigate = useNavigate();
   const { providers } = useProviders();
   const here = useRoomContext().projectId;
@@ -91,21 +95,33 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
   });
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    const refresh = () => { void refetch(); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener(CLOUD_LOGIN_FIXED_EVENT, refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener(CLOUD_LOGIN_FIXED_EVENT, refresh);
+    };
+  }, [refetch]);
+  useEffect(() => {
     void rpc("plan_loops_event", { event: "viewed", mode: data.mode }).catch(() => {});
     tellLoopsPage();
   }, [data.mode]);
   const enable = useMutation({
-    mutationFn: async (input: { projectId: string; templates: string[]; execution: "cloud" | "local" }) =>
-      (await rpc("plan_loops_enable", { ...input, mode: data.mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })) as Enabled,
+    mutationFn: async (input: { projectId: string; templates: string[]; execution: "cloud" | "local" }) => {
+      const shown = Object.fromEntries(input.templates.map(id => [id, project.agents[id]?.providerId]));
+      return await rpc("plan_loops_enable", { ...input, providers: shown, mode: data.mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }) as Enabled;
+    },
     onMutate: () => setError(null),
+    onSettled: result => { if (!result || (!result.added && result.failed)) void refetch(); },
     onError: (failure) => setError(failure instanceof Error ? failure.message : "The loops could not be turned on."),
     onSuccess: (result, input) => {
       const lost = result.failed === 1 ? "One loop" : `${result.failed} loops`;
-      if (result.failed > 0) setError(`${lost} could not be turned on: ${result.error ?? "try again"}`);
+      if (result.failed > 0) setError(result.error ?? `${lost} could not be turned on. Try again.`);
       if (result.added === 0 && result.failed > 0) return;
       const name = data.projects.find((project) => project.id === input.projectId)?.name;
       const place = input.execution === "cloud" ? "in the Cloud" : "on this computer";
-      if (result.failed > 0) appToast.error(`${lost} could not be turned on. Add ${result.failed === 1 ? "it" : "them"} from Loops → Templates.`);
+      if (result.failed > 0) appToast.error(result.error ?? `${lost} could not be turned on. Check Loops → Overview.`);
       if (result.added > 0) appToast.success(`${result.added} loop${result.added === 1 ? " is" : "s are"} on${name ? ` for ${name}` : ""}, ${place} — first run starting now.`);
       void save("enabled");
       done();
@@ -168,7 +184,7 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
                   <span className="absolute inset-x-0 top-0 h-[8px]" style={{ background: ink }} />
                   <p className="flex items-center justify-between tracking-[0.2em] text-[#29251e]">
                     <span className="font-bold">LOOP 0{index + 1}</span>
-                    {on ? <span className="font-bold text-[#3d7a00]">ON</span> : (
+                    {on ? <span className="font-bold text-[#3d7a00]">ADDED</span> : (
                       <button type="button" role="checkbox" aria-checked={ticked} aria-label={loop.name} disabled={busy || agent === null} onClick={() => toggle(loop.id)}
                         className={cn("flex size-[22px] cursor-pointer items-center justify-center border-2 border-[#29251e] disabled:cursor-default", ticked && "bg-[#bfff00]")}>
                         {ticked && <Icon name="Check" className="size-4 text-[#29251e]" aria-hidden="true" />}
@@ -189,7 +205,7 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
                   <p className={cn("flex items-center gap-1.5 pt-1", !agent && "font-bold text-[#a23b1c]")}>
                     {agent
                       ? <><ProviderIcon providerKind="agent" provider={providers.find((candidate) => candidate.id === agent.providerId) ?? { id: agent.providerId }} className="size-3 !text-[#5f584a]" aria-hidden />{agent.model} · {agent.level}</>
-                      : `Needs ${loop.needs}`}
+                      : "Connect an agent in Settings → Agents"}
                   </p>
                 </div>
               </div>
@@ -198,9 +214,9 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
         </div>
         <div className="mt-7 flex items-center justify-between gap-6">
           <div className="flex items-center gap-[22px]">
-            <button type="button" disabled={todo.length === 0 || busy} onClick={() => enable.mutate({ projectId: project.id, templates: todo.map((loop) => loop.id), execution: runsInCloud ? "cloud" : "local" })}
+            <button type="button" disabled={todo.length === 0 || busy || checking} onClick={() => enable.mutate({ projectId: project.id, templates: todo.map((loop) => loop.id), execution: runsInCloud ? "cloud" : "local" })}
               className="inline-flex h-[52px] cursor-pointer items-center gap-2.5 bg-[#29251e] px-7 text-[16px] font-semibold text-[#f7f3e8] transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-40">
-              {busy ? "Turning on…" : todo.length === 0 ? "Pick a loop" : `Enable ${todo.length} loop${todo.length === 1 ? "" : "s"}`}
+              {busy ? "Turning on…" : checking ? "Checking agents…" : todo.length === 0 ? "Pick a loop" : `Enable ${todo.length} loop${todo.length === 1 ? "" : "s"}`}
               <Icon name="ArrowRight" className="size-4" aria-hidden="true" />
             </button>
             <button type="button" disabled={busy} onClick={() => close("later")} className="cursor-pointer text-[14px] text-[#7d735f] underline underline-offset-4 hover:text-[#29251e]">Maybe later</button>

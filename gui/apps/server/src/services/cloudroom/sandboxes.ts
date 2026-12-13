@@ -93,6 +93,7 @@ const CLOUD_LOGINS_RECHECK_MS = 15 * 60_000;
 const AUTOMATIONS_LIST_CACHE_MS = 15 * 60_000;
 const DEEPAPI_RECHECK_MS = 30 * 60_000;
 const recheckMsSchema = z.number().int().min(30_000).max(3_600_000).optional().catch(undefined);
+const renewalPlanSchema = z.enum(["pro", "super", "ultra", "business", "subscription"]);
 const AUTOMATION_MUTATIONS = new Set(["create", "update", "delete", "run", "archived", "hook", "unhook", "env"]);
 const DEEPAPI_FOLDER = () => join(homedir(), ".deepapi");
 const DEEPAPI_MARK = "# Added by Cloudroom.";
@@ -1235,6 +1236,7 @@ export function revokeDesktopToken(account: SandboxAccount): void {
 }
 
 const AGENT_GRANT_RENEW_MS = 86_400_000, AGENT_GRANT_RETRY_MS = 5_000, AGENT_GRANT_RETRY_MAX_MS = 300_000;
+const UNCENSORED_DENIED_MS = 600_000;
 
 /** Each cloud thread's own sandbox, managed by the website (docs/scopes/sandboxes.md). Lookups never wake it. */
 export class SandboxDirectory {
@@ -1783,6 +1785,10 @@ export class SandboxDirectory {
   }
 
   private mode: { on: boolean; at: number } | null = null;
+  private modeRequest = 0;
+  private modeApplied = 0;
+  private renewal: z.infer<typeof renewalPlanSchema> | null = null;
+  failedRenewal() { return this.renewal; }
   /** Whether the account's new cloud threads get sandboxes. Unknown (website unreachable) keeps the last answer. */
   async forNewThreads(): Promise<boolean> {
     const every = this.pausedAnswers ? RECHECK_MS : this.modeEvery;
@@ -1792,15 +1798,21 @@ export class SandboxDirectory {
   }
 
   private async checkMode(): Promise<boolean> {
+    const request = ++this.modeRequest;
     const value = z.object({
       sandboxes: z.boolean(), limited: z.boolean().default(false),
       queue: z.object({ position: z.number(), total: z.number() }).nullable().default(null), region_blocked: z.boolean().default(false),
       capacity: z.enum(["paid", "priority"]).nullable().default(null),
       plan: z.string().nullable().default(null), preload: z.boolean().default(false),
+      failed_renewal: renewalPlanSchema.or(z.literal("unknown")).nullable().catch(null),
       recheck_ms: recheckMsSchema,
     }).parse(await this.call({ action: "mode" }));
+    // A check started before the customer returned from billing must not undo the newer answer.
+    if (request < this.modeApplied) return this.mode?.on ?? value.sandboxes;
+    this.modeApplied = request;
     const planChanged = Boolean(this.plan && value.plan !== this.plan), usageChanged = Boolean((this.limit?.on && !value.limited) || planChanged);
     this.plan = value.plan;
+    this.renewal = value.plan !== "free" ? null : value.failed_renewal === "unknown" ? this.renewal : value.failed_renewal;
     this.modeEvery = value.recheck_ms ?? (value.limited || value.queue || value.capacity || value.region_blocked ? RECHECK_MS : MODE_RECHECK_MS);
     // An upgrade lifts a new-thread or concurrent cap at once; capacity clearing lifts reserved-slot waits.
     const cleared = (code?: string | null) => (code === USAGE_LIMIT && !value.limited) || (code === THREAD_LIMIT && planChanged) || (code === CONCURRENT_LIMIT && planChanged) || (code === CAPACITY_LIMIT && (!value.capacity || planChanged)) || (code === CLOUD_QUEUE && !value.queue) || (code === CLOUD_REGION && !value.region_blocked);
@@ -2143,7 +2155,9 @@ export class SandboxDirectory {
     this.stopTimers();
     this.pausedAnswers = 0;
     this.uploaded.clear();
+    this.modeApplied = ++this.modeRequest;
     this.mode = null;
+    this.renewal = null;
     this.modeEvery = MODE_RECHECK_MS;
     this.limit = null;
     this.plan = null;
@@ -2487,19 +2501,18 @@ export class SandboxDirectory {
     const mutates = AUTOMATION_MUTATIONS.has(String(body.action));
     if (mutates) this.invalidateAutomations();
     const gen = this.automationsGen;
-    const run = this.call(body, "automations").then((value) => {
+    const run = this.call(body, "automations");
+    if (isList) this.automationsListInFlight ??= run;
+    try {
+      const value = await run;
       if (isList && this.automationsGen === gen) this.automationsList = { at: Date.now(), value };
+      // The website starts the run at once, so its thread shows within seconds, not at the next check.
+      if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
+      if (mutates) this.invalidateAutomations();
       return value;
-    });
-    if (isList && !this.automationsListInFlight) {
-      this.automationsListInFlight = run;
-      void run.finally(() => { if (this.automationsListInFlight === run) this.automationsListInFlight = null; });
+    } finally {
+      if (this.automationsListInFlight === run) this.automationsListInFlight = null;
     }
-    const value = await run;
-    // The website starts the run at once, so its thread shows within seconds, not at the next check.
-    if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
-    if (mutates) this.invalidateAutomations();
-    return value;
   }
 
   /** Lazy project catalog sync for Mac-off PWA listing and instant Cloud thread starts. */
@@ -2542,6 +2555,16 @@ export class SandboxDirectory {
     return this.call(body, "gpu");
   }
 
+  /** Hosting V1 lives on the website (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage`. */
+  async hosting(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "hosting");
+  }
+
+  /** A Local thread's notification for the account's phones (ADR 20261119-190200), from the push-notifications plugin. */
+  async push(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "push");
+  }
+
   private agentGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token that can only buy inference, tied to this sign-in. Its
    *  plugin asks every few seconds, so an account change is seen at once. The website is asked once a day per sign-in,
@@ -2575,7 +2598,8 @@ export class SandboxDirectory {
 
   private uncensoredGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
   /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token. Cached in
-   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache. */
+   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache.
+   *  An answer without a token (not eligible yet, notice not accepted) is kept 10 minutes, so bought credits unlock it soon (#4164). */
   async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<unknown> {
     const account = await this.account();
     if (!account) {
@@ -2591,7 +2615,8 @@ export class SandboxDirectory {
     try {
       const body = action === "accept" ? { action: "accept" } : {};
       const value = await this.call(body, "uncensored", { account, signal: this.session.signal });
-      this.uncensoredGrant = { key, value, until: now + AGENT_GRANT_RENEW_MS, delay: 0, error: null };
+      const ttl = typeof (value as { token?: unknown } | null)?.token === "string" ? AGENT_GRANT_RENEW_MS : UNCENSORED_DENIED_MS;
+      this.uncensoredGrant = { key, value, until: now + ttl, delay: 0, error: null };
       return value;
     } catch (error) {
       if (action !== "status") throw error;

@@ -43,6 +43,7 @@ import {
   usePluginId,
 } from "@/components/plugin/plugin-context";
 import { usePluginThreadPanelOpenHandler } from "@/components/plugin/plugin-thread-panel-navigation";
+import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import {
   PluginComposerViewContext,
   usePluginComposerHost,
@@ -338,6 +339,10 @@ export function useRoomNavigate(): RoomNavigate {
   });
   const toThread = useCallback(
     (threadId: string, options?: { split?: boolean; replace?: boolean }) => {
+      const collapsedAtom = getThreadConversationCollapsedAtom(threadId);
+      if (store.get(collapsedAtom)) {
+        store.set(collapsedAtom, false);
+      }
       const navOptions = options?.replace ? { replace: true } : undefined;
       const open = (projectId: string) => {
         if (!options?.split) {

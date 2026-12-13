@@ -374,6 +374,7 @@ function computeTimelineRowRenderSignature(row: ThreadTimelineViewRow): string {
         row.title,
         row.detail,
         row.planLimit,
+        row.planLimitProvider,
         row.refusal,
         row.outage,
         row.planLimitSwitch?.from,

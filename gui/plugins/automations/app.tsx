@@ -1,5 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { buildAutomationEditThreadPrompt } from "@cloudroom/shared-ui/resource-edit-prompt";
 import {
@@ -51,14 +51,12 @@ import {
   type LoopReviewState,
 } from "./overview-view";
 import { PERSONAL_PROJECT_ID } from "./lib/format-schedule";
-import { loopsChanged, PausedLoopsLabel, usePlanLoopsChanged } from "./paused-notice";
+import { loopsChanged, PausedLoopsLabel, useCloudLoginFixed, usePlanLoopsChanged } from "./paused-notice";
 import { ScanCard } from "./scan-card";
 import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
   offeredAgent,
-  parseBackoffMaxMs,
-  templateIfChanged,
   type LoopTemplate,
   type LoopTemplatesCatalog,
 } from "./templates";
@@ -79,6 +77,7 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { ResourceListState } from "@cloudroom/shared-ui/resource-list";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { agentFor, batchModels, cloudLoopId, firstRun, localTemplateInput, readyAgents, templateAgents, templatePermission } from "./lib/template-agents";
 import type { TemplateUsage } from "./src/usage.js";
 
 const PANEL_PATH = "automations";
@@ -481,7 +480,7 @@ function DeleteAutomationDialog({
 }
 
 // Templates tab: the repos to pick from, and one Cloud (or Local by default on Free) loop per picked repo.
-function useTemplates(onAdded: () => void): LoopTemplatesState {
+function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: boolean): LoopTemplatesState {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
   const navigate = useRoomNavigate();
@@ -571,161 +570,134 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       cancelled = true;
     };
   }, [sdk]);
-  const createTemplateLoop = useCallback(
-    async (template: LoopTemplate, projectId: string, target: LoopTarget) => {
-      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      // The template's agent when it is set up here, else each project's default agent.
-      const ownAgent = providers.some(
-        (provider) => provider.id === template.providerId && provider.available,
-      );
-      const defaults = await sdk.projects.defaultExecutionOptions({
-        projectId,
-      });
-      const models = (providerId: string) =>
-        sdk.providers.models({ providerId, projectId });
-      const availableTurns =
-        template.agents &&
-        (await Promise.all(
-          template.agents
-            .filter((candidate) =>
-              providers.some(
-                (provider) =>
-                  provider.id === candidate.providerId && provider.available,
-              ),
-            )
-            .map((candidate) => offeredAgent(candidate, models)),
-        ));
-      const turns =
-        availableTurns && availableTurns.length >= 2
-          ? availableTurns
-          : defaults === null && template.agents && template.agents.length >= 2
-            ? template.agents
-            : undefined;
-      const single =
-        availableTurns?.length === 1
-          ? {
-              providerId: availableTurns[0]!.providerId,
-              model: availableTurns[0]!.model,
-              reasoningLevel:
-                availableTurns[0]!.reasoningLevel ?? template.reasoningLevel,
-            }
-          : ownAgent
-            ? await offeredAgent(template, models)
-            : (defaults ?? template);
-      const agent = turns
-        ? {
-            providerId: turns[0]!.providerId,
-            model: turns[0]!.model,
-            reasoningLevel: turns[0]!.reasoningLevel ?? template.reasoningLevel,
+  const [loginVersion, refreshAgents] = useReducer(n => n + 1, 0);
+  useCloudLoginFixed(refreshAgents, 0);
+  useEffect(() => {
+    window.addEventListener("focus", refreshAgents);
+    return () => window.removeEventListener("focus", refreshAgents);
+  }, []);
+  const check = useCallback((cloud: boolean) => readyAgents(sdk, cloud, {}, () =>
+    rpc.call("cloud_automations", { action: "experimental_agents" }) as Promise<{ connected: string[] }>), [rpc, sdk]);
+  const [available, setAvailable] = useState<{ cloud?: Set<string>; local?: Set<string> }>({});
+  useEffect(() => {
+    let stale = false;
+    void Promise.all([
+      pausedCloud ? check(true).catch(() => undefined) : undefined,
+      pausedLocal ? check(false).catch(() => undefined) : undefined,
+    ]).then(([cloud, local]) => { if (!stale) setAvailable({ cloud, local }); });
+    return () => { stale = true; };
+  }, [pausedCloud, pausedLocal, check, planAsked, loginVersion]);
+
+  const repair: LoopTemplatesState["repair"] = loop => {
+    const cloud = "thread_id" in loop;
+    const saved = cloud ? loop.agent : loop.execution.mode === "agent" ? loop.execution : null;
+    const ready = cloud ? available.cloud : available.local;
+    if (!ready || !saved?.providerId || loop.enabled) return;
+    if (cloud ? !loop.new_thread || !loop.cron || loop.agents?.length || !loop.last_error?.includes("disconnected in Cloud")
+      : loop.pause?.reason !== "sign_in" || loop.execution.mode !== "agent" || loop.execution.agents ||
+        loop.execution.targetThreadId || loop.execution.environment.type !== "project-default" || loop.trigger.triggerType !== "schedule") return;
+    // The failed login may still appear in the host's saved accounts.
+    const alternatives = new Set(ready);
+    alternatives.delete(saved.providerId);
+    const pick = agentFor({ providerId: saved.providerId, model: saved.model ?? "", reasoningLevel: "high" }, alternatives, null);
+    if (!pick) return;
+    const projectId = cloud ? loop.project_id ?? loop.thread_id : loop.projectId;
+    return {
+      label: `Use ${providers.find(p => p.id === pick.providerId)?.displayName ?? pick.providerId}`,
+      switchAgent: async () => {
+        try {
+          const agent = await offeredAgent(pick, providerId => sdk.providers.models({ providerId, projectId }));
+          if (!(await check(cloud)).has(agent.providerId)) throw new Error("Agent disconnected. Check Settings → Agents.");
+          if (cloud) {
+            await rpc.call("cloud_automations", { action: "update", id: loop.id, enabled: true, experimental_template: true,
+              harness: agent.providerId, model: agent.model, reasoning: agent.reasoningLevel });
+            await firstRun(rpc.call("cloud_automations", { action: "run", id: loop.id }));
+          } else {
+            const route = { projectId, automationId: loop.id };
+            const current = await rpc.call("automations_get", route);
+            if ("problem" in current || current.enabled || current.pause?.reason !== "sign_in" || current.execution.mode !== "agent" ||
+                JSON.stringify(current.execution) !== JSON.stringify(loop.execution))
+              throw new Error("This loop changed. Check it before switching agents.");
+            const permissionMode = templatePermission(providers, agent, current.execution.permissionMode);
+            await rpc.call("automations_update", { ...route, agent: { ...agent, permissionMode, serviceTier: null } });
+            await rpc.call("automations_resume", route);
+            await firstRun(rpc.call("automations_run", route));
           }
-        : single;
-      if (target === "cloud" && !template.localOnly) {
-        await rpc.call("cloud_template_add", {
-          projectId,
-          name: template.name,
-          prompt: template.prompt,
-          cron: template.cron,
-          timezone,
-          providerId: agent.providerId,
-          model: agent.model,
-          reasoningLevel: agent.reasoningLevel,
-          priority: template.priority,
-          ...(template.secrets !== undefined
-            ? { secrets: [...template.secrets] }
-            : {}),
-          ...(turns ? { agents: [...turns] } : {}),
-          ...(template.ifChanged !== undefined
-            ? { ifChanged: template.ifChanged }
-            : {}),
-          ...(template.backoff ? { backoff: true as const } : {}),
-          ...(template.backoff && template.maxInterval
-            ? { maxInterval: template.maxInterval }
-            : {}),
-        });
-        return;
-      }
-      const ifChanged = templateIfChanged(template);
-      await rpc.call("automations_create", {
-        projectId,
-        name: template.name,
-        origin: "human",
-        priority: template.priority,
-        trigger: { triggerType: "schedule", cron: template.cron, timezone },
-        execution: {
-          mode: "agent",
-          prompt: template.prompt,
-          providerId: agent.providerId,
-          model: agent.model,
-          reasoningLevel: agent.reasoningLevel,
-          permissionMode: defaults?.permissionMode ?? "full",
-          environment: { type: "project-default" },
-          ...(turns ? { agents: [...turns] } : {}),
-          ...(ifChanged ? { ifChanged } : {}),
-          ...(template.backoff
-            ? { backoff: { maxMs: parseBackoffMaxMs(template.maxInterval) } }
-            : {}),
-        },
-      });
-    },
-    [providers, rpc, sdk],
+          loopsChanged();
+        } catch (error) {
+          refreshAgents();
+          toast.error(errorText(error));
+        } finally {
+          onAdded();
+        }
+      },
+    };
+  };
+
+  const preview = useCallback<NonNullable<LoopTemplatesState["preview"]>>(
+    async (batch, projectIds, target) => {
+      const checks = new Map<boolean, Promise<Set<string>>>();
+      const selections = await Promise.all(projectIds.map(async projectId => {
+        const defaults = await sdk.projects.defaultExecutionOptions({ projectId });
+        const models = batchModels(providerId => sdk.providers.models({ providerId, projectId }));
+        const rows = await Promise.all(batch.map(async template => {
+          const cloud = target === "cloud" && !template.localOnly;
+          const ready = checks.get(cloud) ?? check(cloud);
+          checks.set(cloud, ready);
+          const agent = await templateAgents(template, await ready, defaults, models);
+          const label = providers.find(p => p.id === agent.providerId)?.displayName ?? agent.providerId;
+          const permissionMode = cloud ? "full" : templatePermission(providers, agent, defaults?.permissionMode);
+          return [template.id, { agent, label, permissionMode }] as const;
+        }));
+        return [projectId, new Map(rows)] as const;
+      }));
+      const byProject = new Map(selections);
+      return (template, project) => byProject.get(project)!.get(template.id)!;
+    }, [check, sdk, providers],
   );
-  const onAdd = useCallback(
-    async (template: LoopTemplate, projectIds: string[], target: LoopTarget) => {
-      const results = await Promise.allSettled(
-        projectIds.map((projectId) =>
-          createTemplateLoop(template, projectId, target),
-        ),
-      );
-      const failed = results.filter((result) => result.status === "rejected");
+
+  const add = useCallback(async (
+    batch: readonly LoopTemplate[], ids: string[], target: LoopTarget, shown?: Awaited<ReturnType<typeof preview>>,
+  ) => {
+    let saved = false;
+    try {
+      const choices = await preview(batch, ids, target);
+
+      if (shown && ids.some(id => batch.some(t =>
+        JSON.stringify(shown(t, id)) !== JSON.stringify(choices(t, id))))) {
+        throw new Error("Connected agents changed. Check the selection and try again.");
+      }
+      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const create = async (template: LoopTemplate, projectId: string) => {
+        const { agent, permissionMode } = choices(template, projectId);
+        if (target === "cloud" && !template.localOnly) {
+          const { name, prompt, cron, priority, ifChanged, backoff, maxInterval, secrets } = template;
+          const created = await rpc.call("cloud_template_add", {
+            projectId, name, prompt, cron, priority, timezone, ...agent, ifChanged, backoff, maxInterval,
+            ...(secrets ? { secrets: [...secrets] } : {}),
+          });
+          const id = cloudLoopId(created);
+          saved = true;
+          return firstRun(rpc.call("cloud_automations", { action: "run", id }));
+        }
+        const loop = localTemplateInput(template, agent, projectId, permissionMode, timezone);
+        const created = await rpc.call("automations_create", loop);
+        saved = true;
+        return firstRun(rpc.call("automations_run", { projectId, automationId: created.id }));
+      };
+      const results = await Promise.allSettled(ids.flatMap(id => batch.map(template => create(template, id))));
+      const failed = results.filter(r => r.status === "rejected");
       const added = results.length - failed.length;
-      if (added > 0) {
-        const where =
-          target === "cloud" && !template.localOnly
-            ? " in the Cloud"
-            : `, on this ${COMPUTER}`;
-        toast.success(
-          `${template.name} is on for ${added} repo${added === 1 ? "" : "s"}${where}.`,
-        );
-      }
-      if (failed[0]?.status === "rejected") {
-        showLoopError(
-          `Couldn't add ${template.name} to ${failed.length} repo${failed.length === 1 ? "" : "s"}: ${errorText(failed[0].reason)}`,
-          () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"),
-        );
-      }
+      if (added) toast.success(added === 1 ? "Loop enabled. First run requested." : `Enabled ${added} loops. First runs requested.`);
+      if (failed.length) throw new Error(`Couldn't start ${failed.length} loop${failed.length === 1 ? "" : "s"}. ${errorText(failed[0]!.reason)}`);
+    } catch (error) {
+      refreshAgents();
+      showLoopError(errorText(error), () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"));
+      if (!saved) return false as const;
+    } finally {
       onAdded();
-    },
-    [createTemplateLoop, navigate, onAdded],
-  );
-  const onAddMany = useCallback(
-    async (
-      batch: readonly LoopTemplate[],
-      projectId: string,
-      target: LoopTarget,
-    ) => {
-      const results = await Promise.allSettled(
-        batch.map((template) => createTemplateLoop(template, projectId, target)),
-      );
-      const failed = results.filter((result) => result.status === "rejected");
-      const added = results.length - failed.length;
-      const projectName = projects?.find((p) => p.id === projectId)?.name;
-      if (added > 0) {
-        const where =
-          target === "cloud" ? " in the Cloud" : `, on this ${COMPUTER}`;
-        toast.success(
-          `${added} ${added === 1 ? "loop is" : "loops are"} on${projectName ? ` for ${projectName}` : ""}${where}.`,
-        );
-      }
-      if (failed[0]?.status === "rejected") {
-        showLoopError(
-          `Couldn't add ${failed.length} ${failed.length === 1 ? "loop" : "loops"}: ${errorText(failed[0].reason)}`,
-          () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"),
-        );
-      }
-      onAdded();
-    },
-    [createTemplateLoop, navigate, onAdded, projects],
-  );
+    }
+  }, [preview, rpc, navigate, onAdded]);
   const onAddProject = useCallback(() => {
     // Older apps (SDK < 0.6.55) lack this method.
     if (typeof navigate.experimental_openAddProject !== "function")
@@ -736,8 +708,11 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
   return {
     projects,
     catalog,
-    onAdd,
-    onAddMany,
+    preview,
+    loginVersion,
+    repair,
+    onAdd: (template, ids, target, shown) => add([template], ids, target, shown),
+    onAddMany: (batch, id, target, shown) => add(batch, [id], target, shown),
     freePlan: plan === "free",
     usage,
     onAddProject,
@@ -770,6 +745,8 @@ function OverviewView({
       refetch();
       void reloadCloud();
     }, [refetch, reloadCloud]),
+    cloud.rows.some(loop => !loop.enabled && loop.last_error?.includes("disconnected in Cloud")),
+    entries?.some(({ automation }) => !("problem" in automation) && automation.pause?.reason === "sign_in") ?? false,
   );
 
   const fixLoop = useCallback(
@@ -953,6 +930,7 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
       },
       Date.now(),
     ),
+    ...(automation.waitingReason ? { waiting: automation.waitingReason } : {}),
   };
 }
 

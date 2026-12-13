@@ -11,7 +11,7 @@ import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
-import { macSkills } from "../../src/services/cloudroom/sandboxes.js";
+import { macSkills, SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import {
   reportQueuedCommandSuccess,
@@ -660,6 +660,13 @@ it("a login copy started under one Cloudroom account never finishes under the ne
     website.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it("listing Cloud Loops while signed out returns 401 without an unhandled rejection", async () => {
+  const directory = new SandboxDirectory(async () => null);
+  await expect(directory.automations({ action: "list" }, { cached: true })).rejects.toMatchObject({ status: 401 });
+  // Give Vitest one event loop turn to catch a rejection from request cleanup.
+  await new Promise(resolve => setImmediate(resolve));
 });
 
 it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", async () => {
@@ -2392,3 +2399,32 @@ it("out of credits, a transfer to Local survives an overlapping thread view wake
     await rm(dir, { recursive: true, force: true });
   }
 }, 20_000);
+
+it("Uncensored re-asks 10 minutes after a 'not eligible' answer, so bought credits unlock it the same day (#4164)", async () => {
+  const harness = await createTestAppHarness();
+  const service = cloudroom(harness.deps);
+  let eligible = false, calls = 0;
+  const websiteServer = createServer(async (req, res) => {
+    await body(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url !== "/api/desktop/uncensored") return res.end("{}");
+    calls++;
+    res.end(JSON.stringify(eligible ? { eligible, accepted: true, token: "fake-token", expiresAt: Date.now() + 86_400_000 } : { eligible }));
+  });
+  const nowSpy = vi.spyOn(Date, "now");
+  let fakeNow = Date.now();
+  nowSpy.mockImplementation(() => fakeNow);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, await listen(websiteServer), "a".repeat(64));
+    service.stop();
+    expect(await service.sandboxes.uncensored()).toEqual({ eligible: false });
+    eligible = true; // Credits bought.
+    fakeNow += 599_000;
+    expect(await service.sandboxes.uncensored()).toEqual({ eligible: false });
+    fakeNow += 2_000;
+    expect(await service.sandboxes.uncensored()).toMatchObject({ token: "fake-token" });
+    fakeNow += 3_600_000;
+    expect(await service.sandboxes.uncensored()).toMatchObject({ token: "fake-token" });
+    expect(calls).toBe(2);
+  } finally { nowSpy.mockRestore(); service.stop(); websiteServer.close(); await harness.cleanup(); }
+});

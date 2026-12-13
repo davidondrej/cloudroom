@@ -100,7 +100,9 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
       scanning = true;
       try {
         const ts = now();
-        const dismissed = Object.fromEntries(Object.entries(state.dismissed).filter(([, at]) => ts - at < DISMISS_TTL_MS));
+        // Re-read live: a dismiss can land while this scan awaits.
+        const liveDismissed = () => Object.fromEntries(Object.entries(state.dismissed).filter(([, at]) => ts - at < DISMISS_TTL_MS));
+        const dismissed = liveDismissed();
         const { unusedDays, rewriteBloated, mode, notifyThread } = state.config;
         const usageRes = await room.sdk.system.skillUsage({ days: unusedDays === 30 ? "30" : "90" });
         const usageByName = new Map(
@@ -123,6 +125,7 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
         const pending: Proposal[] = [];
         for (const proposal of [...freshArchives, ...rewriteProposals]) {
           const auto = mode === "autonomous" || (mode === "hybrid" && proposal.kind !== "rewrite-bloated");
+          if (liveDismissed()[proposalKey(proposal.kind, proposal.path)]) continue;
           if (!auto) {
             pending.push(proposal);
             continue;
@@ -139,7 +142,7 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
           ...state,
           proposals: pending,
           history: [...autoApplied, ...state.history],
-          dismissed,
+          dismissed: liveDismissed(),
           lastScanAt: ts,
           lastScheduledScanAt: scheduled ? ts : state.lastScheduledScanAt,
           lastSummary: scanned.summary,
@@ -229,6 +232,7 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
         { name: "status", summary: "Show settings, pending proposals, and recent history", usage: "room-cli skill-cleanup status [--json]" },
         { name: "scan", summary: "Run a global skill scan now", usage: "room-cli skill-cleanup scan [--json]" },
         { name: "apply", summary: "Apply one proposal ID or all pending proposals", usage: "room-cli skill-cleanup apply <id|all>" },
+        { name: "dismiss", summary: "Dismiss a pending proposal by ID", usage: "room-cli skill-cleanup dismiss <id>" },
         { name: "restore", summary: "Restore an archived or rewritten skill by history ID", usage: "room-cli skill-cleanup restore <id>" },
       ],
       async run(argv) {
@@ -256,10 +260,14 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
             const next = arg === "all" ? await applyAllProposals() : await applyById(arg);
             return ok(next, `Applied. Remaining proposals: ${next.proposals.length}.`);
           }
+          if (cmd === "dismiss" && arg) {
+            if (!state.proposals.some((p) => p.id === arg)) throw new Error(`Proposal not found: ${arg}`);
+            return ok(await dismissById(arg), `Dismissed ${arg}.`);
+          }
           if (cmd === "restore" && arg) {
             return ok(await restoreById(arg), `Restored ${arg}.`);
           }
-          return { exitCode: 2, stderr: "Usage: room-cli skill-cleanup <status|scan|apply <id|all>|restore <id>>\n" };
+          return { exitCode: 2, stderr: "Usage: room-cli skill-cleanup <status|scan|apply <id|all>|dismiss <id>|restore <id>>\n" };
         } catch (error) {
           return { exitCode: 1, stderr: `${errMsg(error)}\n` };
         }

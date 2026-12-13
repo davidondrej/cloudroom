@@ -195,7 +195,8 @@ VENV = HOME / VERSION
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 # The default browser's https handler, to its profile folder under %LOCALAPPDATA%, as browser-harness names it.
 PROFILES = {"chromehtml": "Google/Chrome/User Data", "msedgehtm": "Microsoft/Edge/User Data",
-            "bravehtml": "BraveSoftware/Brave-Browser/User Data", "chromiumhtm": "Chromium/User Data"}
+            "bravehtml": "BraveSoftware/Brave-Browser/User Data", "chromiumhtm": "Chromium/User Data",
+            "vivaldihtm": "Vivaldi/User Data"}
 
 
 def lock():
@@ -327,6 +328,23 @@ def swap(path, pairs, marker=None):
 def patch(pkg):
     # #981: check the default browser's profile folder (BH_CLOUDROOM_PREFER_PROFILE) first; unchanged without it.
     swap(pkg / "daemon.py", [("\nPROFILES = profile_dirs()\n", '\nPROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))\n')])
+    # #4426: 0.1.16 can't start Vivaldi (start vivaldi resolves through App Paths), never sees vivaldi.exe running, and never
+    # looks in its folder, so a default Vivaldi lost to Edge. All or none: its folder alone made recovery start Chrome.
+    admin, daemon = pkg / "admin.py", pkg / "daemon.py"
+    def has(path, text):
+        try:
+            return text in path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+    comet = '\n    ("comet", "Comet", (), None),\n'
+    doctor = '\n            names = ("chrome.exe", "msedge.exe", "helium.exe")\n'
+    swap(admin, [(comet, '\n    ("vivaldi", "Vivaldi", ("vivaldi",), "vivaldi"),' + comet),
+                 (doctor, doctor[:-2] + ', "vivaldi.exe")\n')], '"vivaldi.exe"')
+    if has(admin, '"vivaldi.exe"'):
+        # The folder goes last, so the others keep their order. A file that already has it (an earlier patch) gets the rest.
+        brave = '\n    "BraveSoftware/Brave-Browser/User Data",\n'
+        folder = [] if has(daemon, '"Vivaldi/User Data"') else [(brave + ")\n", brave + '    "Vivaldi/User Data",\n)\n')]
+        swap(daemon, [('"brave.exe", "helium.exe"))', '"brave.exe", "helium.exe", "vivaldi.exe"))'), *folder], '"vivaldi.exe"')
     # #1962: hidden tabs stay unfocused, so Chromium pauses frames and times out screenshots and input. Emulate focus,
     # and omit Runtime.enable (nothing listens to Runtime.* events, Runtime.evaluate works without it, and it leaks to bot detectors).
     swap(pkg / "daemon.py", [
@@ -447,6 +465,13 @@ def select_option(target, value):
         ("\ndef ensure_daemon(wait=None, name=None, env=None):\n", "\n" + SPAWN + "\n\ndef ensure_daemon(wait=None, name=None, env=None):\n"),
         (spawn + "subprocess.Popen(\n", spawn + "(local and _cloudroom_spawn(e)) or subprocess.Popen(\n"),
     ], "_cloudroom_spawn")
+    # Read-only: every daemon's port file, with the token that drives the browser, goes in the one folder Windows Read-only
+    # hides (browser_harness_runtime in client.py), however browser-harness was started and whatever env it got. Required:
+    # without it, a run fails and says to retry, as a failed install does.
+    ipc, pin = pkg / "_ipc.py", '\nBH_RUNTIME_DIR = str(Path.home() / ".config" / "browser-harness" / "runtime")  # Cloudroom: Read-only hides it.\n'
+    swap(ipc, [('\nBH_RUNTIME_DIR = os.environ.get("BH_RUNTIME_DIR") or BH_TMP_DIR\n', pin)])
+    if ipc.is_file() and pin not in ipc.read_text(encoding="utf-8"):
+        raise RuntimeError(f"couldn't pin browser-harness's runtime folder in {ipc}")
     # #4221: a file patched before kept a silent fallback. Its hook stays; these later definitions replace the old ones.
     hook = "(local and _cloudroom_spawn(e)) or subprocess.Popen(\n"
     swap(admin, [
@@ -458,7 +483,7 @@ def select_option(target, value):
 HINTS = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
 _CLOUDROOM_HINTS = (
     ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, Edge, or Brave, then retry."),
+    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, Edge, Brave, or Vivaldi, then retry."),
 )
 
 
@@ -582,6 +607,23 @@ def _cloudroom_spawn(env):
     return _CloudroomDaemon(pid)'''
 
 
+def caller_runtime(environ):
+    """The runtime folder 0.1.16 would use from these settings (_ipc.py, paths.py), or None for its own default."""
+    raw = environ.get("BH_RUNTIME_DIR") or environ.get("BH_TMP_DIR")
+    home = environ.get("BH_HOME") or environ.get("BROWSER_HARNESS_HOME")
+    base = environ.get("XDG_CONFIG_HOME")
+    try:
+        if raw:
+            return Path(raw).expanduser().resolve()
+        if home:
+            return Path(home).expanduser().resolve() / "runtime"
+        if base:
+            return (Path(base).expanduser() / "browser-harness").resolve() / "runtime"
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def default_profile():
     """The default browser's profile folder, so it wins over other open browsers; "" when unknown."""
     try:
@@ -683,6 +725,22 @@ def main(args):
     env.setdefault("BROWSER_USE_OFFLINE", "1")
     env.setdefault("BH_TAB_MARKER", "0")
     env.setdefault("PYTHONUTF8", "1")
+    # Each daemon's port file holds the token that drives the user's browser, and Windows can't keep Read-only commands
+    # off loopback. So it always goes in the one folder Read-only hides (browser_harness_runtime in client.py), 0.1.16's
+    # default, whatever runtime folder the caller set; patch() pins it in _ipc.py too. The daemon gets this env as well.
+    # A remote browser's name (bu-*.remote, so it never falls back to the local browser) and a BH_CDP_DENY mode (bu-*.deny)
+    # move there from the caller's own folder, copied so each copy takes that folder's label. A remote browser started
+    # before then starts again, as after its timeout.
+    runtime, old = Path.home() / ".config" / "browser-harness" / "runtime", caller_runtime(os.environ)
+    try:
+        for kept in [*old.glob("bu-*.remote"), *old.glob("bu-*.deny")] if old and old != runtime.resolve() else []:
+            if not (runtime / kept.name).exists():
+                runtime.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(kept, runtime / kept.name)
+            kept.unlink()
+    except OSError:
+        pass  # The next run moves the rest.
+    env["BH_RUNTIME_DIR"] = str(runtime)
     # #1335: BU_CDP_URL is an HTTP address. Pass a ws:// or wss:// one on as BU_CDP_WS.
     if env.get("BU_CDP_URL", "").startswith(("ws://", "wss://")):
         env["BU_CDP_WS"] = env.get("BU_CDP_WS") or env["BU_CDP_URL"]
@@ -704,7 +762,7 @@ def main(args):
             env.setdefault("BH_IDLE_EXIT", "7200")
         elif browser and not (endpoint or env.get("BU_NAME")):
             pref = env.get("BH_CLOUDROOM_PREFER_PROFILE", "")
-            app = "Brave" if "Brave" in pref else "Edge" if "Edge" in pref else "Chromium" if "Chromium" in pref else "Chrome" if "Chrome" in pref else ""
+            app = next((name for name in ("Brave", "Edge", "Vivaldi", "Chromium", "Chrome") if name in pref), "")
             cli = env.get("ROOM_CLI") or shutil.which("room-cli")
             if cli:
                 cmd = [cli, "computer-use", "browser-active", *(["--app", app] if app else [])]

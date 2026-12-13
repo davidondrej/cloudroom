@@ -204,6 +204,7 @@ const fitLocalSystemPrompt = (${fitLocalSystemPrompt.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
+import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -373,10 +374,62 @@ export default function bbExtension(pi) {
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
   const tools = config.tools;
   const guardEnabled = config.commandGuardEnabled !== false;
-  if (guardEnabled) pi.on("tool_call", event => {
-    if (event.toolName !== "bash") return;
+  // Pi repairs partial JSON as it streams. Never execute a local tool on a guessed argument.
+  const argumentsByIndex = new Map();
+  const incompleteCalls = new Set();
+  pi.on("message_start", ({ message }) => {
+    if (message.role === "assistant") {
+      argumentsByIndex.clear();
+      incompleteCalls.clear();
+    }
+  });
+  pi.on("message_update", ({ assistantMessageEvent: part }, ctx) => {
+    if (part.type !== "toolcall_delta" && part.type !== "toolcall_end") return;
+    if (!isLocalPiModel(ctx.model)) return;
+    if (part.type === "toolcall_delta") {
+      argumentsByIndex.set(part.contentIndex, (argumentsByIndex.get(part.contentIndex) ?? "") + part.delta);
+    } else {
+      const raw = argumentsByIndex.get(part.contentIndex);
+      argumentsByIndex.delete(part.contentIndex);
+      if (!raw) return;
+      try {
+        const args = JSON.parse(raw);
+        if (!args || typeof args !== "object" || Array.isArray(args)) incompleteCalls.add(part.toolCall.id);
+      } catch {
+        incompleteCalls.add(part.toolCall.id);
+      }
+    }
+  });
+  pi.on("tool_call", event => {
+    if (incompleteCalls.has(event.toolCallId)) {
+      return { block: true, reason: "The tool arguments were incomplete. This call did not run. Send a smaller, complete JSON object." };
+    }
+    if (!guardEnabled || event.toolName !== "bash") return;
     const reason = inspectCloudroomCommand(event.input.command);
     if (reason) return { block: true, reason };
+  });
+  // Pi decides whether to retry from the final error text. Classify permanent
+  // local failures before the generic HTTP 500 retry policy sees them.
+  pi.on("message_end", ({ message }, ctx) => {
+    if (message.role !== "assistant" || message.stopReason !== "error" || !isLocalPiModel(ctx.model)) return;
+    const error = message.errorMessage ?? "";
+    let errorMessage;
+    const overflow = /request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/i.exec(error);
+    if (overflow) {
+      // Preserve Pi's overflow marker so it can still compact and retry once.
+      errorMessage = "The input (" + overflow[1] + " tokens) exceeds the available context size (" + overflow[2] + " tokens). Shorten the message or remove large attachments.";
+    } else if (/invalid tool call arguments|error parsing tool call|failed to parse tool call/i.test(error)) {
+      errorMessage = "The local model returned invalid tool call arguments. Try a smaller operation or a different model.";
+    } else if (/out of (?:device )?memory|outofdevicememory|cannot allocate memory|bad allocation|requires more system memory|insufficient memory/i.test(error)) {
+      errorMessage = "The local model ran out of memory. Close other models or choose a smaller model.";
+    } else if (/model name=.* failed to load|(?:failed|unable) to load (?:the )?model/i.test(error)) {
+      errorMessage = "The local model failed to load. Check the model file and available memory.";
+    } else if (/runner process has terminated|signal: killed/i.test(error)) {
+      errorMessage = "The local model process stopped. Check available memory or choose a smaller model.";
+    } else if (message.content?.length && isRetryableAssistantError(message) && !isContextOverflow(message, ctx.model.contextWindow)) {
+      errorMessage = "The local model stopped mid-reply. Check the partial output before continuing.";
+    }
+    if (errorMessage) return { message: { ...message, errorMessage } };
   });
   pi.on("before_agent_start", (event, ctx) => {
     if (isLocalPiModel(ctx?.model)) {

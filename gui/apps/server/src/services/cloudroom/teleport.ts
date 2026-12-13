@@ -1240,6 +1240,13 @@ class Teleport {
                   .stripAiCoAuthorsEnabled,
               }
             : {}),
+          ...(capability.codex_context_window === true &&
+          getAppSettings(this.deps.db).codexContextWindow !== null
+            ? {
+                codex_context_window: getAppSettings(this.deps.db)
+                  .codexContextWindow!,
+              }
+            : {}),
           ...(capability.system_prompt === true
             ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud", { ownCore: !cloudroom(this.deps).teleportUrl(state.threadId).startsWith(SANDBOX_PREFIX) }) }
             : {}),

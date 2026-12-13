@@ -34,9 +34,11 @@ export function SidebarTopReserveRow({ testId }: { testId: string }) {
       {controlsLiveInWindowCapsule ? null : (
         <SidebarHistoryNavigationControls
           onNavigate={closeOnMobile}
-          className={
-            usesDesktopChrome ? MACOS_CHROME_CONTROL_NO_DRAG_CLASS : undefined
-          }
+          // Phones go back with the system's swipe; the drawer has no room for browser arrows.
+          className={cn(
+            "max-md:hidden",
+            usesDesktopChrome && MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
+          )}
         />
       )}
     </div>

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -379,6 +380,87 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   },
 );
 
+// Security fix: each daemon's port file holds the token that drives the user's browser. It always lands in the one
+// runtime folder Windows Read-only hides (browser_harness_runtime in client.py), whatever runtime env the caller set,
+// and _ipc.py pins it too, or the run fails. A remote browser's name and a BH_CDP_DENY mode in the caller's own folder
+// move there. Runs main() on any OS.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "pins the runtime folder Windows Read-only hides, over the caller's env",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import importlib.util, sys",
+      "from pathlib import Path",
+      "spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "m.lock, m.unlock = (lambda: None), (lambda held: None)",
+      "m.default_profile = lambda: ''",
+      "m.subprocess.call = lambda argv, env: print(env['BH_RUNTIME_DIR']) or 0",
+      "scripts = m.VENV / 'Scripts'",
+      "scripts.mkdir(parents=True); (m.VENV / '.ready').touch()",
+      "for name in ['browser-harness.exe', 'python.exe']: (scripts / name).touch()",
+      "ipc = m.VENV.joinpath(*m.SITE, 'browser_harness', '_ipc.py')",
+      "ipc.parent.mkdir(parents=True)",
+      `ipc.write_text('import os\\nfrom pathlib import Path\\nBH_TMP_DIR = os.environ.get("BH_TMP_DIR")\\nBH_RUNTIME_DIR = os.environ.get("BH_RUNTIME_DIR") or BH_TMP_DIR\\n')`,
+      "for args in [['-c', 'x'], ['--doctor']]: m.main(args)",
+      "ns = {}; exec(ipc.read_text(), ns); print(ns['BH_RUNTIME_DIR'])",
+      "old, runtime = Path(sys.argv[2]), Path.home() / '.config' / 'browser-harness' / 'runtime'",
+      "old.mkdir()",
+      "for name in ['bu-work.remote', 'bu-work.deny', 'bu-work.port']: (old / name).write_text(name)",
+      "m.main(['-c', 'x'])",
+      "print(sorted(p.name for p in old.iterdir()), sorted(p.read_text() for p in runtime.iterdir()))",
+      "ipc.write_text('BH_RUNTIME_DIR = None\\n')  # Another version's line: the pin can't go in.",
+      "print(m.main(['-c', 'x']))",
+    ];
+    const elsewhere = join(root, "elsewhere");
+    const moved = [
+      "BH_RUNTIME_DIR",
+      "BH_TMP_DIR",
+      "BH_HOME",
+      "BROWSER_HARNESS_HOME",
+      "XDG_CONFIG_HOME",
+    ];
+    const env = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([key]) =>
+            !/^(ROOM_|BU_|BH_)/i.test(key) &&
+            ![...moved, "HOME", "USERPROFILE"].includes(key.toUpperCase()),
+        ),
+      ),
+      ...Object.fromEntries(moved.map((key) => [key, elsewhere])),
+      // Python's home: HOME on macOS and Linux, USERPROFILE on Windows.
+      HOME: root,
+      USERPROFILE: root,
+    };
+    const run = spawnSync(
+      anyPython,
+      [
+        "-I",
+        "-c",
+        driver.join("\n"),
+        join(bin, "browser-harness.py"),
+        elsewhere,
+      ],
+      { encoding: "utf8", env },
+    );
+    const runtime = join(root, ".config", "browser-harness", "runtime");
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      runtime,
+      runtime,
+      runtime,
+      runtime,
+      "['bu-work.port'] ['bu-work.deny', 'bu-work.remote']",
+      "1",
+    ]);
+    expect(run.stderr).toContain(
+      "couldn't pin browser-harness's runtime folder",
+    );
+  },
+);
+
 // #3763: the launcher adds select_option to helpers.py once, as the macOS and Linux shim does. Runs patch() on any OS.
 it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   "adds select_option to helpers.py once (#3763)",
@@ -439,6 +521,57 @@ for version in (None, 0, 1):
       "Google/Chrome/User Data",
       "Google/Chrome/User Data",
       "Microsoft/Edge/User Data",
+    ]);
+  },
+);
+
+// #4426: a default Vivaldi (VivaldiHTM.<hash>) maps to its folder. patch() adds that folder last to 0.1.16's list, with
+// vivaldi.exe to its running checks and a way to start Vivaldi, once, and only all together: without admin.py's lines, a
+// folder alone made recovery start Chrome. Runs default_profile() and patch() on any OS with winreg faked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "a default Vivaldi gets its folder, running check and launch, all or none (#4426)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const admin =
+      '_BROWSER_LAUNCH = (\n    ("comet", "Comet", (), None),\n)\n            names = ("chrome.exe", "msedge.exe", "helium.exe")\n';
+    for (const [dir, text] of [
+      ["full", admin],
+      ["gone", admin.replace("comet", "other")],
+    ]) {
+      mkdirSync(join(root, dir));
+      writeFileSync(join(root, dir, "admin.py"), text);
+      writeFileSync(
+        join(root, dir, "daemon.py"),
+        '_WINDOWS_PROFILES = (\n    "BraveSoftware/Brave-Browser/User Data",\n)\n    return any(n in out for n in ("brave.exe", "helium.exe"))\n',
+      );
+    }
+    const code = String.raw`
+import runpy, sys, types
+from pathlib import Path
+class Key(str):
+    __enter__ = lambda self: self
+    __exit__ = lambda self, *a: None
+def query(key, name):
+    if not key.endswith(r'\UserChoice'): raise OSError(2, 'missing')
+    return 'VivaldiHTM.7U2CDF7PWTQ7STPC7JS74YBEP4', 1
+sys.modules['winreg'] = types.SimpleNamespace(HKEY_CURRENT_USER=0, HKEY_LOCAL_MACHINE=1, OpenKey=lambda root, key: Key(key), QueryValueEx=query)
+g = runpy.run_path(sys.argv[1])
+print(g['default_profile']())
+for name in ('full', 'gone'):
+    for _ in range(2): g['patch'](Path(sys.argv[2], name))
+    print(name, [l.strip() for f in ('admin.py', 'daemon.py') for l in Path(sys.argv[2], name, f).read_text().splitlines() if 'ivaldi' in l])
+`;
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "Vivaldi/User Data",
+      `full ['("vivaldi", "Vivaldi", ("vivaldi",), "vivaldi"),', 'names = ("chrome.exe", "msedge.exe", "helium.exe", "vivaldi.exe")', '"Vivaldi/User Data",', 'return any(n in out for n in ("brave.exe", "helium.exe", "vivaldi.exe"))']`,
+      "gone []",
     ]);
   },
 );

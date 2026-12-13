@@ -247,6 +247,8 @@ export type LoopDialogLoop = {
   backoff?: { maxMs: number; streak: number } | null;
   /** Its own failures paused it (not turned off by hand). */
   paused?: FailurePause | null;
+  /** Why a due Local loop hasn't started yet (#4321). */
+  waiting?: string;
   /** Only on a loop that can run Jev instead of an agent (a scheduled fresh-thread Cloud loop): its script, and with
    *  an `action`, a Jev loop's questions and action script. */
   jev?: { questions: string; script: string; action: string | null };
@@ -569,6 +571,12 @@ function nextRunText(loop: LoopDialogLoop, schedule: string, now: number) {
     };
   if (loop.nextRunAt === null)
     return { label: "Next run", big: "Starts soon", small: schedule };
+  if (loop.waiting)
+    return {
+      label: "Next run",
+      big: "Waiting",
+      small: `Due ${formatScheduleRunTime(loop.nextRunAt)}: ${loop.waiting}`,
+    };
   return {
     label: "Next run",
     big: formatTimeUntil(loop.nextRunAt, now),

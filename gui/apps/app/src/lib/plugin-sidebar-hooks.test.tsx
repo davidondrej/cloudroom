@@ -4,6 +4,8 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@cloudroom/domain";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
+import { getDefaultStore } from "jotai";
+import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import {
   useSidebarThreadActions,
   useSidebarThreads,
@@ -148,6 +150,24 @@ describe("useSidebarThreadActions", () => {
     expect(actions.navigate).toHaveBeenCalledWith("/", {
       state: { focusPrompt: true },
     });
+  });
+
+  it("expands a collapsed conversation when it opens a thread", () => {
+    const entry = makeThreadListEntry({
+      id: "thr_open",
+      projectId: "proj_app",
+    });
+    state.data = payload([entry]);
+    const collapsed = getThreadConversationCollapsedAtom("thr_open");
+    getDefaultStore().set(collapsed, true);
+    const { result } = renderHook(() => useSidebarThreadActions());
+
+    act(() => result.current.open("thr_open"));
+
+    expect(actions.navigate).toHaveBeenCalledWith(
+      "/projects/proj_app/threads/thr_open",
+    );
+    expect(getDefaultStore().get(collapsed)).toBe(false);
   });
 
   it("passes the plugin's section and environment to the composer (#995)", () => {

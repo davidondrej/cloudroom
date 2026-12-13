@@ -1,8 +1,11 @@
 import { expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { cloudroomThreads, threads } from "@cloudroom/db";
+import { cloudroomThreads, projectSources, threads } from "@cloudroom/db";
+import { ApiError } from "../../src/errors.js";
+import { CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { saveTeleportProgress } from "../../src/services/cloudroom/store.js";
-import { seedEnvironment, seedHost, seedPrimaryHost, seedThreadFixture } from "../helpers/seed.js";
+import { seedEnvironment, seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
 
 vi.mock("../../src/services/cloudroom/teleport-local.js", async (importOriginal) => ({
@@ -56,5 +59,43 @@ it("Teleport to Local names the real blocker: a move in progress, already here, 
     harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://core", startRequestId: "start", sessionId: "cr_1974", nativeId: "native", model: "m", reasoning: "medium" }).run();
     progress("running");
     expect(await toLocal()).toMatchObject(refused("A Teleport for this thread is still in progress (running). Try again once it finishes."));
+  });
+});
+
+it("Teleport to Local refuses with a clear 409 only when Core confirms an older thread's session is gone (#4278)", async () => {
+  const gone = () => new CloudroomError("Cloudroom rejected the request (HTTP 404): session not found", 404);
+  await withTestHarness(async (harness) => {
+    const folder = harness.deps.config.dataDir;
+    const { host, project, thread } = seedThreadFixture(harness, { environment: { path: folder } });
+    seedPrimaryHost(harness.deps, host.id);
+    harness.db.update(projectSources).set({ path: folder }).where(eq(projectSources.projectId, project.id)).run();
+    harness.db.update(threads).set({ executionTarget: "cloud", environmentId: null }).where(eq(threads.id, thread.id)).run();
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, startRequestId: "start", sessionId: "cr_gone", nativeId: "native", model: "m", reasoning: "medium" }).run();
+    seedTurnStarted(harness.deps, { threadId: thread.id, turnId: "turn", providerThreadId: "native_4278" });
+    const client = {
+      session: vi.fn().mockRejectedValue(gone()),
+      runOnVm: vi.fn().mockResolvedValue({ code: 0, truncated: false, stdout: Buffer.from("/home/cloud/session.jsonl").toString("hex"), stderr: "" }),
+      sessionWorkspace: vi.fn().mockRejectedValue(gone()),
+    };
+    vi.spyOn(cloudroom(harness.deps), "teleportClient").mockResolvedValue(client as unknown as CloudroomClient);
+    const freeze = vi.spyOn(cloudroom(harness.deps), "freezeForTeleport").mockRejectedValue(gone());
+    const stop = vi.spyOn(cloudroom(harness.deps), "control");
+    const teleport = async () => {
+      const response = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "local" }) });
+      return { status: response.status, ...await response.json() as { code: string; message: string } };
+    };
+    const lost = { status: 409, code: "teleport_unavailable", message: expect.stringContaining("send it a message to start a new Cloud session") };
+
+    expect(await teleport()).toMatchObject(lost);
+    // An older Core skips the freeze, so Stop is the first call to hit the missing session; delivery wraps Core's 404.
+    freeze.mockResolvedValue(null);
+    stop.mockRejectedValue(Object.assign(new ApiError(400, "cloudroom_unavailable", "session not found"), { cause: gone() }));
+    expect(await teleport()).toMatchObject(lost);
+    // The session is there but has no workspace: Core's 404 is the same, the conversation isn't lost.
+    stop.mockResolvedValue(undefined);
+    client.session.mockResolvedValue({ current_request: null });
+    expect(await teleport()).not.toMatchObject({ message: expect.stringContaining("session is gone") });
+    expect(client.sessionWorkspace).toHaveBeenCalled();
+    expect(harness.db.select().from(threads).where(eq(threads.id, thread.id)).get()?.executionTarget).toBe("cloud");
   });
 });

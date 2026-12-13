@@ -966,6 +966,7 @@ export type FixLoopTarget = {
 };
 
 type PausedCardActions = FailurePause & {
+  repair?: ReturnType<NonNullable<LoopTemplatesState["repair"]>>;
   onResume: () => void;
   onFix?: () => void;
   fixing?: boolean;
@@ -1100,6 +1101,7 @@ function PausedLoopCard({
 }) {
   const login = loginOf({ kind: cloud ? "cloud" : "local", reason: paused.reason });
   const { waiting, code, error } = useReconnectState(login);
+  const [switching, setSwitching] = useState(false);
   // The line under the name: a device code to enter, why the last Reconnect failed, or why the loop paused.
   const line = waiting && code ? `Enter code ${code} on OpenAI's page` : error ?? (login ? cloudLoginTitle(login) : paused.reason);
   const button =
@@ -1132,8 +1134,17 @@ function PausedLoopCard({
         {line}
       </p>
       <div className="mt-auto flex items-center justify-end gap-2 pt-3">
+        {paused.repair && (
+          <button type="button" disabled={switching || waiting} className={quietButton}
+            onClick={() => {
+              setSwitching(true);
+              void paused.repair!.switchAgent().finally(() => setSwitching(false));
+            }}>
+            {switching ? "Starting…" : paused.repair.label}
+          </button>
+        )}
         {login ? (
-          <button type="button" disabled={waiting} onClick={() => reconnect(login)} className={button}>
+          <button type="button" disabled={waiting || switching} onClick={() => reconnect(login)} className={button}>
             {waiting ? (
               <>
                 <Icon name="Spinner" className="size-3 animate-spin" aria-hidden />
@@ -1186,7 +1197,7 @@ export function OverviewRow({
   repo?: ReactNode;
   runs?: readonly RunTick[];
   report?: string | null;
-  paused?: FailurePause | null;
+  paused?: (FailurePause & Pick<PausedCardActions, "repair">) | null;
   onFix?: () => void;
   fixing?: boolean;
   onNavigate: (route: AutomationDetailRoute) => void;
@@ -1234,8 +1245,14 @@ export function OverviewRow({
       }
       badges={
         <LoopBadges
-          status={automation.lastRunStatus}
-          lastError={automation.lastError}
+          status={
+            automation.waitingReason ? "skipped" : automation.lastRunStatus
+          }
+          lastError={
+            automation.waitingReason
+              ? `Waiting: ${automation.waitingReason}`
+              : automation.lastError
+          }
           needsYou={needsYou}
         />
       }
@@ -1289,7 +1306,7 @@ export function CloudAutomationRow({
   repo?: ReactNode;
   runs?: readonly RunTick[];
   report?: string | null;
-  paused?: FailurePause | null;
+  paused?: (FailurePause & Pick<PausedCardActions, "repair">) | null;
   onFix?: () => void;
   fixing?: boolean;
   actions: CloudAutomationActions;
@@ -1976,7 +1993,7 @@ export function AutomationOverviewView({
           needsYou={needsYou.get(automation.id) ?? 0}
           runs={history.get(automation.id)}
           report={reports.get(automation.id) ?? null}
-          paused={pause}
+          paused={pause && { ...pause, repair: templates?.repair?.(automation) }}
           {...(pause && onFixLoop
             ? {
                 onFix: () =>
@@ -2046,7 +2063,7 @@ export function AutomationOverviewView({
             needsYou={needsYou.get(cloudKey(automation)) ?? 0}
             runs={history.get(cloudKey(automation))}
             report={reports.get(cloudKey(automation)) ?? null}
-            paused={pause}
+            paused={pause && { ...pause, repair: templates?.repair?.(automation) }}
             {...(pause && onFixLoop
               ? {
                   onFix: () =>

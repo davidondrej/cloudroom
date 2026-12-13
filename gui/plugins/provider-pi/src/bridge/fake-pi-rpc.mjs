@@ -17,7 +17,7 @@
  * - FAKE_PI_TOOLS_DUMP records every registered tool (name, description,
  *   parameters as JSON Schema) for the schema-conversion test.
  * - `--extension <path>` loads the module through a resolve hook that maps
- *   `@earendil-works/pi-coding-agent` and `typebox` onto this package's
+ *   the Pi packages and `typebox` onto this package's
  *   copies (pi's loader aliases them the same way); under runtimes without
  *   `module.registerHooks` (Bun) a staged copy beside this package's
  *   node_modules resolves the same bare imports natively. It hands a minimal
@@ -276,6 +276,7 @@ async function emitExtensionEvent(type, payload = {}) {
 
 async function loadExtension(path) {
   const aliases = new Map([
+    ["@earendil-works/pi-ai", import.meta.resolve("@earendil-works/pi-ai/compat")],
     ["@earendil-works/pi-coding-agent", import.meta.resolve("@earendil-works/pi-coding-agent")],
     ["typebox", import.meta.resolve("typebox")],
   ]);
@@ -300,7 +301,7 @@ async function loadExtension(path) {
   if (!hooksRegistered) {
     // Bun has no registerHooks: stage the extension copy inside this
     // package's (gitignored) node_modules so its bare imports
-    // (@earendil-works/pi-coding-agent, typebox) resolve natively.
+    // resolve natively.
     const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
     const staging = mkdtempSync(join(pkgRoot, "node_modules", ".fake-pi-ext-"));
     copyFileSync(path, staging + "/extension.mjs");

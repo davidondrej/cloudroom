@@ -321,8 +321,9 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
         <span className="min-w-0 flex-1 truncate text-subtle-foreground">
           {plan.plan}
         </span>
-        {/* Every plan can buy extra credits or upgrade on the billing page (ADR 20261112-235440). */}
-        <UrlLink
+        {/* Every plan can buy extra credits or upgrade on the billing page (ADR 20261112-235440), except in the native
+            app, which shows no purchase links (App Review 3.1.3(f), phone roadmap Phase 5). */}
+        {!("cloudroomNative" in window) && <UrlLink
           href={BILLING_URL}
           target="_blank"
           rel="noreferrer"
@@ -330,7 +331,7 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
           className="ml-auto shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
         >
           + buy more
-        </UrlLink>
+        </UrlLink>}
       </h2>
       {plan.meters.map((meter, index) => (
         <p

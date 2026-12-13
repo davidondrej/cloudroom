@@ -8,7 +8,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { UpgradeTip } from "@/components/UpgradeTip";
-import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { useCreditsCohort, useHiddenUntil, usePopup } from "@/lib/popups";
 
 // The cloud queue (docs/scopes/public-launch.md): Free accounts wait in line to start Cloud threads. Everything else,
@@ -33,17 +33,17 @@ export function CloudCapacityCard({ capacity, onUseLocal }: { capacity: CloudCap
             : "Cloud servers are near full capacity right now, so remaining VM slots are reserved for paid plans. Your existing Cloud threads keep working, and Local threads work right now."}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => openUpgrade("capacity_card")}>
+          {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("capacity_card")}>
             <Icon name="Zap" aria-hidden />
             {priority ? "Upgrade to Super" : "Upgrade to Pro"}
-          </Button>
+          </Button>}
           <Button type="button" size="sm" variant="outline" onClick={onUseLocal}>
             <Icon name="Laptop" aria-hidden />
             Run it on Local
           </Button>
-          <span className="text-xs text-muted-foreground">
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">
             {priority ? "Super includes priority Cloud capacity" : "Pro is $50/month"}
-          </span>
+          </span>}
         </div>
       </div>
     </section>
@@ -72,10 +72,10 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
           {day ? `Cloud starts again on ${day}.` : "Cloud starts again when your credits refill."} Local threads are free and unlimited, so you can keep going right now.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
+          {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
             <Icon name="Zap" aria-hidden />
             Upgrade to Pro
-          </Button>
+          </Button>}
           <Button type="button" size="sm" variant="outline" onClick={onUseLocal}>
             <Icon name="Laptop" aria-hidden />
             Run it on Local
@@ -118,9 +118,9 @@ export function CloudQueueCard({ queue, onUseLocal }: { queue: CloudQueue; onUse
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">We let people into the cloud in small batches so it stays fast. We'll tell you here when it's your turn. Local threads work right now.</p>
         <div className="mt-3 h-1 overflow-hidden rounded-full bg-foreground/10"><div className="h-full rounded-full bg-primary" style={{ width: `${behind}%` }} /></div>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => openUpgrade("queue")}><Icon name="Zap" aria-hidden />Skip the queue with Pro</Button>
+          {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("queue")}><Icon name="Zap" aria-hidden />Skip the queue with Pro</Button>}
           {local}
-          <span className="text-xs text-muted-foreground">Pro is $50/month</span>
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">Pro is $50/month</span>}
         </div>
       </div>
     </section>
@@ -194,9 +194,9 @@ export function PlanCard() {
           ? <CreditsBar className="h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName="bg-primary" edgeClassName="border-surface-raised-solid" />
           : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${share(planLeft, limit) * 100}%` }} /></div>}
       </div>
-      <div className="mt-3 flex justify-end">
+      {!inNativeApp() && <div className="mt-3 flex justify-end">
         <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Get more credits<Icon name="ArrowRight" aria-hidden /></Button>
-      </div>
+      </div>}
     </section>
   );
 }
@@ -216,7 +216,7 @@ function PlanMeter({ plan, used, limit, extra, extraTotal, onExpand }: { plan: s
         {onExpand
           ? <button type="button" title="Show the full card" className="flex min-w-0 items-center gap-1 truncate text-muted-foreground hover:text-foreground" onClick={onExpand}>{label}<Icon name="ChevronUp" className="size-3 shrink-0" aria-hidden /></button>
           : <span className="min-w-0 truncate text-muted-foreground">{label}</span>}
-        <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>
+        {!inNativeApp() && <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>}
       </p>
       {extra > 0
         ? <CreditsBar className="mt-1.5 h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName={calm ? "bg-primary" : "bg-warning"} edgeClassName="border-sidebar" />

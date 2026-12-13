@@ -5,6 +5,7 @@ import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSkillCleanupPlugin, skillCleanupRpcContract } from "./server.js";
 import type { AiCompleteFn } from "./src/rewriter.js";
+import { archiveProposal } from "./src/scanner.js";
 import type { CleanupState } from "./src/types.js";
 
 const DAY_MS = 86_400_000;
@@ -83,6 +84,7 @@ describe("skill-cleanup plugin", () => {
     const oldDir = await createSkill(agentsRoot, "old-unused", "---\nname: old-unused\n---\nOld skill\n", 120);
     await createSkill(agentsRoot, "brand-new", "---\nname: brand-new\n---\nNew skill\n", 5);
     await createSkill(agentsRoot, "active-skill", "---\nname: active-skill\n---\nUsed skill\n", 150);
+    // Claude Code's synced/ folder (reached via the ~/.claude/skills symlink below) re-syncs, so it's never proposed.
     await createSkill(agentsRoot, "synced/uuid_1/dup", "---\nname: dup\n---\nDup\n", 10);
     await createSkill(join(homeDir, ".hermes/skills"), "cat/hermes-dead", "---\nname: hermes-dead\n---\nDead\n", 140);
 
@@ -95,11 +97,19 @@ describe("skill-cleanup plugin", () => {
     const cursorLink = join(homeDir, ".cursor/skills/old-unused");
     await symlink(oldDir, cursorLink);
 
-    const { call } = await boot({ homeDir, archiveDir, usedSkills: { "active-skill": 12 } });
+    const { call, host } = await boot({ homeDir, archiveDir, usedSkills: { "active-skill": 12 } });
     const scanned = await call("runScan", {});
 
-    expect(scanned.lastSummary).toMatchObject({ scanned: 4, used: 1, unused: 2, duplicates: 1 });
-    expect(scanned.proposals.map((p) => p.skillName).sort()).toEqual(["hermes-dead", "old-unused", "synced/"]);
+    expect(scanned.lastSummary).toMatchObject({ scanned: 4, used: 1, unused: 2, duplicates: 0 });
+    expect(scanned.proposals.map((p) => p.skillName).sort()).toEqual(["hermes-dead", "old-unused"]);
+
+    // Even a saved or late proposal for that folder is refused at archive time.
+    const synced = { ...scanned.proposals[0]!, path: join(homeDir, ".claude/skills/synced") };
+    await expect(archiveProposal({ proposal: synced, homeDir, archiveRoot: archiveDir, now: NOW })).rejects.toThrow(/synced/);
+    expect(await exists(join(agentsRoot, "synced/uuid_1/dup"))).toBe(true);
+    // ...also while synced/ is missing, so Claude recreating it mid-archive can't slip past the guard.
+    await rm(join(agentsRoot, "synced"), { recursive: true });
+    await expect(archiveProposal({ proposal: synced, homeDir, archiveRoot: archiveDir, now: NOW })).rejects.toThrow(/Refused to archive Claude/);
 
     // Default mode is propose: nothing touched on disk yet.
     expect(await exists(oldDir)).toBe(true);
@@ -118,6 +128,11 @@ describe("skill-cleanup plugin", () => {
     expect(await exists(oldDir)).toBe(true);
     expect(await exists(cursorLink)).toBe(true);
     expect(afterRestore.history[0]!.restoredAt).toBe(NOW);
+
+    // CLI dismiss drops the proposal and keeps it out of the next scan.
+    const hermesId = scanned.proposals.find((p) => p.skillName === "hermes-dead")!.id;
+    expect((await host.harness.runCli(["dismiss", hermesId])).exitCode).toBe(0);
+    expect((await call("runScan", {})).proposals.map((p) => p.skillName)).toEqual(["old-unused"]);
   });
 
   it("supports hybrid mode (auto-archive dead, ask to rewrite) and autonomous rewrite + restore", async () => {

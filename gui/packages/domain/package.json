@@ -9,6 +9,16 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./permission-modes": {
+      "source": "./src/permission-modes.ts",
+      "types": "./src/permission-modes.ts",
+      "default": "./src/permission-modes.ts"
+    },
+    "./model-levels": {
+      "source": "./src/model-levels.ts",
+      "types": "./src/model-levels.ts",
+      "default": "./src/model-levels.ts"
+    },
     "./thread-status": {
       "source": "./src/thread-status.ts",
       "types": "./src/thread-status.ts",

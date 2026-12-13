@@ -712,6 +712,52 @@ fn next_report(local: &Local, now: u64) -> Option<(String, String, Value, Option
         })
 }
 
+/// A turn that ended longer ago than this is old news on the phone: its sandbox slept before it could send.
+const PUSH_FRESH_MS: u64 = 10 * 60 * 1000;
+
+/// The first non-empty line of `text`, at most `max` characters.
+pub(super) fn first_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.chars().take(max).collect()
+}
+
+/// The phone push a top-level thread owes (ADR 20261119-190200): its newest finished turn (a prompt's, or one the agent
+/// began itself that replied), once it is idle with
+/// nothing queued and not archived, so a loop run that archives itself stays quiet. Older turns count as covered by it.
+/// Gives the session, when that turn ended (saved either way), and the report, or none when it shouldn't buzz: Stop
+/// ended it, it predates this Core, or it is old news.
+fn next_push(local: &Local, now: u64) -> Option<(String, u64, Option<Value>)> {
+    local.sessions.values().find_map(|s| {
+        // Busy covers a compaction or a start still running with no prompt of its own; a rewind replaces the reply.
+        let rewinding = s.rewind_request.is_some()
+            || matches!(s.state, SessionState::Rewinding | SessionState::Interrupting);
+        if s.busy() || rewinding || !s.queue.is_empty() || s.archived || s.parent_session.is_some() {
+            return None;
+        }
+        let (r, ended) = (s.receipts.values())
+            // Prompts, and turns the agent began itself only when they replied, so an empty one covers nothing.
+            .filter(|r| r.command == "prompt" || (r.command == "auto" && r.input.get("push").is_some()))
+            .filter(|r| super::children::FINISHED.contains(&r.state.as_str()))
+            .filter_map(|r| Some((r, r.input["ended"].as_u64()?)))
+            .max_by_key(|(_, ended)| *ended)?;
+        if ended <= s.pushed_until || s.parent_thread().is_some() {
+            return None;
+        }
+        let fresh = r.input["push"].is_string() && now.saturating_sub(ended) < PUSH_FRESH_MS;
+        // The website takes `completed` or `failed`: a turn lost with an error (its agent died, `unknown_after_restart`)
+        // is a failure to the user.
+        let state = if r.state == "completed" { "completed" } else { "failed" };
+        let body = fresh.then(|| {
+            json!({"request_id":r.request_id,"session":s.session_id,"state":state,"line":r.input["push"]})
+        });
+        Some((s.session_id.clone(), ended, body))
+    })
+}
+
 /// When the next owed turn falls due: a held one once its child is quiet, `u64::MAX` while it runs a turn.
 fn next_due(local: &Local) -> Option<u64> {
     let parented = local
@@ -1407,6 +1453,49 @@ impl Manager {
         });
     }
 
+    /// Tells the website each time a top-level thread finishes and goes idle, so it can push to the user's phone
+    /// (`next_push`). Retried with backoff, but it never keeps the sandbox awake: a later wake drops it as old news.
+    pub(super) fn watch_pushes(self: &Arc<Self>, local: &Local) {
+        let Some(api) = self.history.api.clone() else {
+            return;
+        };
+        let manager = self.clone();
+        let mut changed = local.changed.subscribe();
+        tokio::spawn(async move {
+            let mut wait = Duration::from_secs(5);
+            while !manager.is_stopping() {
+                let due = next_push(
+                    &manager.local.lock().unwrap(),
+                    crate::observability::now_ms(),
+                );
+                let Some((session, ended, body)) = due else {
+                    if changed.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                };
+                // Taken, or refused for good (no such thread or session now): never sent again.
+                let sent = match body {
+                    None => true,
+                    Some(body) => matches!(
+                        api.post("push", &body).await,
+                        Ok(_) | Err(ApiError::Status(400 | 403 | 404 | 409 | 410, _))
+                    ),
+                };
+                if sent
+                    && manager
+                        .note(&session, "push_report", json!({"ended":ended}))
+                        .is_ok()
+                {
+                    wait = Duration::from_secs(5);
+                    continue;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(300));
+            }
+        });
+    }
+
     /// Reports each finished turn of a child whose parent runs in another sandbox, until the website takes it.
     /// One task for this Core's life: a report that fails waits and retries, so later ones keep their order.
     pub(super) fn watch_reports(self: &Arc<Self>, local: &Local) {
@@ -1892,6 +1981,179 @@ mod tests {
             .append("self", "parent_report", json!({"request_id":"p2"}), None)
             .unwrap();
         assert!(next_report(&local, u64::MAX).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A top-level thread pushes its newest finished turn once, when idle: never a child's, an archived one's, one
+    /// Stop ended, one from an older Core, or old news.
+    #[test]
+    fn a_thread_pushes_its_newest_turn_once_when_idle() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let turn = |local: &mut Local, id: &str, request: &str, state: &str, input: Value| {
+            let receipt =
+                json!({"request_id":request,"command":"prompt","state":state,"input":input});
+            local.append(id, "receipt", receipt, None).unwrap();
+            let idle = json!({"state":SessionState::Idle});
+            local.append(id, "state", idle, None).unwrap();
+        };
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_thread":"thr_p"}});
+        local.append("kid", "receipt", start, None).unwrap();
+        turn(
+            &mut local,
+            "kid",
+            "k1",
+            "completed",
+            json!({"ended":1,"push":"Done"}),
+        );
+        turn(&mut local, "old", "o1", "completed", json!({"ended":1}));
+        let none = |local: &Local, now| next_push(local, now).filter(|(s, ..)| s != "old");
+        assert!(none(&local, 2).is_none());
+        // An older Core's turn is covered without a push.
+        let (session, ended, body) = next_push(&local, 2).unwrap();
+        assert_eq!((session.as_str(), ended, body), ("old", 1, None));
+        local
+            .append("old", "push_report", json!({"ended":1}), None)
+            .unwrap();
+        assert!(next_push(&local, 2).is_none());
+        // Two turns: only the newest, and only once.
+        turn(
+            &mut local,
+            "t",
+            "p1",
+            "completed",
+            json!({"ended":10,"push":"First"}),
+        );
+        turn(
+            &mut local,
+            "t",
+            "p2",
+            "failed",
+            json!({"ended":11,"push":"Boom"}),
+        );
+        let (_, ended, body) = next_push(&local, 12).unwrap();
+        assert_eq!(ended, 11);
+        assert_eq!(
+            body.unwrap(),
+            json!({"request_id":"p2","session":"t","state":"failed","line":"Boom"})
+        );
+        local
+            .append("t", "push_report", json!({"ended":11}), None)
+            .unwrap();
+        assert!(next_push(&local, 12).is_none());
+        // A turn lost when its agent died is reported as failed: the website takes only `completed` or `failed`
+        // (web/lib/push.ts cloudReport, whose test parses this same report).
+        turn(
+            &mut local,
+            "t",
+            "p2b",
+            "unknown_after_restart",
+            json!({"ended":15,"push":"Agent exited"}),
+        );
+        assert_eq!(
+            next_push(&local, 16).unwrap().2.unwrap(),
+            json!({"request_id":"p2b","session":"t","state":"failed","line":"Agent exited"})
+        );
+        local
+            .append("t", "push_report", json!({"ended":15}), None)
+            .unwrap();
+        // A turn Stop ended, and one that is old news, are covered quietly.
+        turn(&mut local, "t", "p3", "interrupted", json!({"ended":20}));
+        assert_eq!(next_push(&local, 21).unwrap().2, None);
+        local
+            .append("t", "push_report", json!({"ended":20}), None)
+            .unwrap();
+        turn(
+            &mut local,
+            "t",
+            "p4",
+            "completed",
+            json!({"ended":30,"push":"Late"}),
+        );
+        assert_eq!(next_push(&local, 30 + PUSH_FRESH_MS).unwrap().2, None);
+        local
+            .append("t", "push_report", json!({"ended":30}), None)
+            .unwrap();
+        // Compacting: busy, so nothing yet.
+        turn(
+            &mut local,
+            "t",
+            "p5",
+            "completed",
+            json!({"ended":35,"push":"Compacted"}),
+        );
+        let running = json!({"state":SessionState::Running});
+        local.append("t", "state", running, None).unwrap();
+        assert!(next_push(&local, 36).is_none());
+        local
+            .append("t", "push_report", json!({"ended":35}), None)
+            .unwrap();
+        // A prompt Core failed itself, before the harness started it, still tells the phone.
+        let queued = json!({"request_id":"p6","command":"prompt","state":"accepted","input":{}});
+        local.append("t", "receipt", queued, None).unwrap();
+        local
+            .finish_receipt_with(
+                "t",
+                "p6",
+                "failed",
+                Some("Agent login expired\nmore".into()),
+            )
+            .unwrap();
+        local
+            .append("t", "state", json!({"state":SessionState::Idle}), None)
+            .unwrap();
+        let body = next_push(&local, crate::observability::now_ms())
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(body["line"], "Agent login expired");
+        let ended = local.sessions["t"].receipts["p6"].input["ended"]
+            .as_u64()
+            .unwrap();
+        local
+            .append("t", "push_report", json!({"ended":ended}), None)
+            .unwrap();
+        // A turn lost with an error (its agent died) tells the phone; a self-started one only when it replied.
+        let queued = json!({"request_id":"p8","command":"prompt","state":"accepted","input":{}});
+        local.append("t", "receipt", queued, None).unwrap();
+        local
+            .finish_receipt_with(
+                "t",
+                "p8",
+                "unknown_after_restart",
+                Some("Agent exited (signal 9)".into()),
+            )
+            .unwrap();
+        let empty = json!({"request_id":"auto_1","command":"auto","state":"completed","input":{"ended":u64::MAX - 3}});
+        local.append("t", "receipt", empty, None).unwrap();
+        local
+            .append("t", "state", json!({"state":SessionState::Idle}), None)
+            .unwrap();
+        let body = next_push(&local, crate::observability::now_ms())
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(body["line"], "Agent exited (signal 9)");
+        let said = json!({"request_id":"auto_2","command":"auto","state":"completed","input":{"ended":u64::MAX - 2,"push":"Build passed"}});
+        local.append("t", "receipt", said, None).unwrap();
+        let body = next_push(&local, u64::MAX - 2).unwrap().2.unwrap();
+        assert_eq!(body["request_id"], "auto_2");
+        local
+            .append("t", "push_report", json!({"ended":u64::MAX - 2}), None)
+            .unwrap();
+        // Archived: nothing.
+        turn(
+            &mut local,
+            "t",
+            "p7",
+            "completed",
+            json!({"ended":u64::MAX - 1,"push":"Quiet run"}),
+        );
+        local
+            .append("t", "archive", json!({"archived":true,"self":true}), None)
+            .unwrap();
+        assert!(next_push(&local, u64::MAX - 1).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

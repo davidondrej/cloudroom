@@ -336,6 +336,24 @@ describe("room-cli thread list command output", () => {
     expect(ids[0]).toBe("thr_0005");
   });
 
+  it("room-cli thread list --fields knows asleepSince even when no thread sleeps (#4458)", async () => {
+    const awake = fixtures.makeThread({
+      id: "thr_awake",
+      projectId: "proj-1",
+      providerId: "codex",
+    });
+    stubServerApi({ "v1.threads.$get": vi.fn(async () => [awake]) });
+
+    await runCommand(
+      ["thread", "list", "--fields", "id,asleepSince"],
+      register,
+    );
+
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0] ?? ""),
+    ).toEqual([{ id: "thr_awake", asleepSince: null }]);
+  });
+
   it("room-cli thread list ignores ROOM_PROJECT_ID when --project is omitted", async () => {
     const list = vi.fn(async () => []);
     stubServerApi({ "v1.threads.$get": list });

@@ -12,6 +12,8 @@ pub mod gpu;
 #[cfg(unix)]
 pub mod helper;
 #[cfg(unix)]
+pub mod hosting;
+#[cfg(unix)]
 pub mod mac;
 #[cfg(unix)]
 mod observability;
@@ -54,6 +56,7 @@ pub const FEATURES: &[&str] = &[
     "system_prompt",
     "computer_use",
     "gpu",
+    "hosting",
     "codex_auth",
     "codex_auth_import",
     "cursor_auth",
@@ -79,6 +82,7 @@ pub const FEATURES: &[&str] = &[
     "compact_after_turn",
     "clear_context",
     "auto_compact_window",
+    "codex_context_window",
     "goal",
     "usage",
     "subagents",
@@ -104,6 +108,8 @@ pub const FEATURES: &[&str] = &[
     "fs",
     "local_terminal",
     "director_scan",
+    // A running `/v1/vm/run` keeps the sandbox awake (dashboard `vm`, drain): the Compute API's exec needs it.
+    "vm_busy",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the

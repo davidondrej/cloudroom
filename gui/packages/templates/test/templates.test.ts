@@ -132,6 +132,14 @@ describe("@cloudroom/templates", () => {
     expect(cloud).toContain("a quiet wait (polling, `sleep`, a background watcher) stops after 10 minutes.");
     expect(cloud).toContain("Wait for GitHub CI with `room-cli wait ci");
     expect(cloud).not.toContain("awake for 2 hours, then stop");
+    // #4443: only Cloud threads have an MCP Sign in button; Local ones sign in with `/mcp` in that account's `claude`,
+    // started in the thread's folder (project-scoped servers) on the machine it runs on (SSH, paired).
+    expect(cloud).toContain("click Sign in above the message box.");
+    expect(local).not.toContain("above the message box");
+    expect(local).toContain(
+      "run `claude` in this thread's folder on the computer it runs on, with this thread's exact `CLAUDE_CONFIG_DIR` (if set), then `/mcp` and send the next message.",
+    );
+    expect(cloud).not.toContain("then `/mcp`");
   });
 
   it("offers Mac access and Local computer use on every platform", () => {

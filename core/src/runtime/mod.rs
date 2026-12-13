@@ -539,6 +539,8 @@ pub struct Handle {
     live_model: Arc<Mutex<String>>,
     /// Last `CLAUDE_CODE_AUTO_COMPACT_WINDOW` applied to Claude via `apply_flag_settings`, to clear/log only changes.
     auto_compact_window: Arc<Mutex<Option<u64>>>,
+    /// Optional Codex CLI `model_context_window` override (100k–872k) passed to `thread/start|resume|fork`.
+    codex_context_window: Option<u64>,
     /// ACP agent capabilities from `initialize`; empty for other harnesses.
     acp: Arc<Mutex<Value>>,
     /// The ACP session's latest config options (model, effort); only fx and Antigravity keep them.
@@ -837,6 +839,7 @@ impl Handle {
                 baseline: Arc::new(Mutex::new(None)),
                 live_model,
                 auto_compact_window: Arc::new(Mutex::new(None)),
+                codex_context_window: None,
                 acp: Arc::new(Mutex::new(Value::Null)),
                 acp_config: Arc::new(Mutex::new(Value::Null)),
                 rpc_timeout: config.rpc_timeout,
@@ -857,6 +860,10 @@ impl Handle {
     }
     pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+    pub fn with_codex_context_window(mut self, window: Option<u64>) -> Self {
+        self.codex_context_window = window;
         self
     }
     pub fn with_start_note(mut self, note: Option<String>) -> Self {

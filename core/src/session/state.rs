@@ -360,6 +360,19 @@ impl Local {
         if error.is_some() {
             receipt.error = error;
         }
+        // A top-level thread's failed prompt tells the phone its error (relay.rs `next_push`), whether the harness
+        // reported it or Core failed it before it started. So does a turn lost with an error (its agent died).
+        let session = &self.sessions[id];
+        let lost = state.starts_with("unknown") && receipt.error.is_some();
+        if (state == "failed" || lost)
+            && receipt.command == "prompt"
+            && receipt.input.get("push").is_none()
+            && session.parent_session.is_none()
+            && session.parent_thread().is_none()
+        {
+            let error = receipt.error.as_deref().unwrap_or("");
+            receipt.input["push"] = json!(super::relay::first_line(error, 180));
+        }
         // A turn its parent hears of keeps when it ended, after any other of its turns, also within a millisecond: the
         // parent's reports keep the order the turns ended in, and a self-started one says when the child went quiet (#217).
         if matches!(receipt.command.as_str(), "prompt" | "auto") && state != "cancelled" {
@@ -465,6 +478,7 @@ impl Local {
                     | "native_identity"
                     | "native_history_unavailable"
                     | "parent_report"
+                    | "push_report"
                     | "child_state"
                     | "child_start_state"
                     | "own_child"
@@ -769,6 +783,9 @@ impl Local {
                     SessionState::StartingTurn => record.timestamp_ms,
                     _ => None,
                 };
+                if request.is_some() && session.current_request.as_deref() != request {
+                    session.turn_progress = (record.timestamp_ms, 0, None);
+                }
                 session.current_request = record.data["request_id"].as_str().map(str::to_owned);
                 session.current_turn = record.data["turn_id"].as_str().map(str::to_owned);
                 // Dispatching a queued prompt removes it from the pending queue.
@@ -786,6 +803,20 @@ impl Local {
                 }
             }
             "enqueue" => {} // Legacy queue membership is already reconstructed from its receipt.
+            "item_started" => {
+                // Claude and Pi name a tool, ACP agents (Cursor, OpenCode…) title it, Codex's own frame types it.
+                let data = &record.data;
+                let tool = if data["method"] == "item/started" {
+                    codex_tool(record.native.as_deref())
+                } else {
+                    let tool = data["tool_name"].as_str();
+                    tool.or(data["tool"]["title"].as_str()).map(str::to_owned)
+                };
+                if let Some(tool) = tool.filter(|t| !t.is_empty()) {
+                    session.turn_progress.1 += 1;
+                    session.turn_progress.2 = Some(tool.chars().take(200).collect());
+                }
+            }
             "harness" => {
                 session.harness_pid = record.data["pid"].as_u64().map(|pid| pid as u32);
             }
@@ -1001,6 +1032,10 @@ impl Local {
                     session.told_reply = reply.as_str().map(str::to_owned);
                 }
             }
+            "push_report" => {
+                let ended = record.data["ended"].as_u64().unwrap_or(0);
+                session.pushed_until = session.pushed_until.max(ended);
+            }
             "usage_limited" => {
                 session.usage_limited = true;
                 session.resume_plan_only = record.data["plan_only"] == true;
@@ -1089,7 +1124,7 @@ impl Local {
             native,
         };
         self.journal.append(&serde_json::to_vec(&record)?)?;
-        if kind != "parent_report" {
+        if kind != "parent_report" && kind != "push_report" {
             self.loud = record.sequence;
         }
         self.apply(&record)?;
@@ -1099,6 +1134,25 @@ impl Local {
         self.changed.send_replace(record.sequence);
         Ok(record)
     }
+}
+
+/// The tool a Codex `item/started` frame starts (#4402): its command or tool name, else its type; none for a message.
+fn codex_tool(native: Option<&str>) -> Option<String> {
+    let frame: Value = serde_json::from_str(native?).ok()?;
+    let item = &frame["params"]["item"];
+    let kind = item["type"].as_str()?;
+    let tools = [
+        "commandExecution",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "collabAgentToolCall",
+        "fileChange",
+        "webSearch",
+        "imageView",
+    ];
+    tools.contains(&kind).then_some(())?;
+    let name = item["command"].as_str().or(item["tool"].as_str());
+    Some(name.unwrap_or(kind).to_owned())
 }
 
 #[cfg(test)]

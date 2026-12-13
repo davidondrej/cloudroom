@@ -72,6 +72,8 @@ pub struct Manifest {
     pub command_guard_enabled: Option<bool>,
     #[serde(default)]
     pub strip_ai_co_authors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_context_window: Option<u64>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     /// The app's IDs for the thread and its project, exported to the agent's shells (#199).
@@ -832,7 +834,7 @@ impl Manager {
         let receipt = Receipt {
             request_id: id.into(),
             command: "start".into(),
-            input: json!({"harness":manifest.harness,"reasoning":manifest.reasoning,"teleport":id,"fork":manifest.fork,"command_guard_enabled":manifest.command_guard_enabled,"strip_ai_co_authors":manifest.strip_ai_co_authors,"system_prompt":manifest.system_prompt,"thread_id":manifest.thread_id,"project_id":manifest.project_id}),
+            input: json!({"harness":manifest.harness,"reasoning":manifest.reasoning,"teleport":id,"fork":manifest.fork,"command_guard_enabled":manifest.command_guard_enabled,"strip_ai_co_authors":manifest.strip_ai_co_authors,"codex_context_window":manifest.codex_context_window,"system_prompt":manifest.system_prompt,"thread_id":manifest.thread_id,"project_id":manifest.project_id}),
             state: "completed".into(),
             model: Some(manifest.model.clone()),
             provider: manifest.provider.clone(),

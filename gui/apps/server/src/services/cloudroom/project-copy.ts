@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import { z } from "zod";
 import { getProject, getThread, listProjectSourcesByProjectIds, replaceProjectGitRemoteUrl, setProjectGitRemoteUrlIfMissing } from "@cloudroom/db";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
 import { tarCommand } from "@cloudroom/process-utils";
 import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
@@ -393,7 +393,8 @@ export async function retry<T>(attempt: () => Promise<T>): Promise<T> {
 }
 
 async function git(cwd: string, args: string[], timeout = 0): Promise<string | null> {
-  return await exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout }).then((result) => result.stdout, () => null);
+  // A partial clone's diff fetches missing objects, which runs the folder's config hooks unless they are off by name.
+  return await withConfigHooksOff(cwd).then((env) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout })).then((result) => result.stdout, () => null);
 }
 
 /** A folder's repo top and its path in it (`gems/pkg/`, or "" at the top). A Cloud clone holds the whole repo, so a
@@ -631,7 +632,7 @@ export async function ignoredHookScripts(root: string): Promise<string[]> {
     const paths = [...new Set([...scripts.values()].flat())].slice(0, 200);
     if (!paths.length) return [];
     // One Git call for the settings files and scripts together; it exits 1 when none is ignored.
-    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { timeout: 10_000, windowsHide: true });
+    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { env: await withConfigHooksOff(root), timeout: 10_000, windowsHide: true });
     check.child.stdin?.on("error", () => {}).end([...scripts.keys(), ...paths].map((path) => `${path}\0`).join(""));
     const ignored = new Set((await check.then((result) => result.stdout, () => "")).split("\0").filter(Boolean));
     return [...new Set([...scripts].filter(([settings]) => !ignored.has(settings)).flatMap(([, list]) => list))].filter((path) => ignored.has(path));

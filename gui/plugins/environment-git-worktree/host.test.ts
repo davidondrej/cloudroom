@@ -11,14 +11,20 @@ import fsPromises, {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { experimental_createHostEntryHarness } from "@cloudroom/plugin-sdk/testing/host";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createWorktreeHostEntry } from "./host.js";
 import { withWorktreeMetadataLock } from "room-environment-provider-host/locks";
-import { allowLongPaths, createWorktree } from "./host/worktree.js";
+import {
+  allowLongPaths,
+  createWorktree,
+  fetchRemoteBaseBranch,
+} from "./host/worktree.js";
 
 const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
@@ -239,6 +245,30 @@ describe("worktree host entry", () => {
     expect(Buffer.byteLength(basename(result.path), "utf8")).toBe(200);
     expect(basename(result.path)).toMatch(/-[a-f0-9]{16}$/u);
     expect(existsSync(join(result.path, "README.md"))).toBe(true);
+    await harness.experimental_dispose();
+  });
+
+  it("runs the checkout's own smudge filter in a new worktree, as the user's git worktree add would (#3721)", async () => {
+    const { sourcePath, dataDir } = await createSourceRepository();
+    await git(sourcePath, "config", "filter.up.smudge", "tr a-z A-Z");
+    await writeFile(
+      join(sourcePath, ".git", "info", "attributes"),
+      "README.md filter=up\n",
+    );
+    const harness = createHarness(dataDir);
+    const result = await harness.experimental_call(
+      "create",
+      createInput({
+        operationId: "filtered",
+        sourcePath,
+        pathKey: "filtered",
+        branchName: "bb/filtered",
+      }),
+    );
+    if (result.status !== "created") throw new Error(result.message);
+    expect(await readFile(join(result.path, "README.md"), "utf8")).toBe(
+      "HELLO\n",
+    );
     await harness.experimental_dispose();
   });
 
@@ -1205,6 +1235,17 @@ describe("worktree host entry", () => {
       "bb/fallback\n",
     );
     expect(await git(fallback, "status", "--porcelain")).toBe("");
+
+    // A spare wouldn't run the checkout's own filter, which `git worktree add` runs (#3721).
+    await spareReady();
+    await git(sourcePath, "config", "filter.up.smudge", "tr a-z A-Z");
+    await writeFile(
+      join(sourcePath, ".git", "info", "attributes"),
+      "README.md filter=up\n",
+    );
+    const filtered = await create("filtered");
+    expect(existsSync(join(await spareDir(), "ready"))).toBe(true);
+    expect(await readFile(join(filtered, "README.md"), "utf8")).toBe("HELLO\n");
     await harness.experimental_dispose();
   }, 30_000);
 
@@ -1224,12 +1265,13 @@ describe("worktree host entry", () => {
       `#!/bin/sh\necho x >> "${fetches}"\n[ -e "${offline}" ] && { echo "fatal: Could not resolve host" >&2; exit 128; }\nexec git upload-pack "$@"\n`,
       { mode: 0o755 },
     );
-    await git(
-      sourcePath,
-      "config",
-      "remote.origin.uploadpack",
-      join(root, "upload-pack"),
-    );
+    // The user's own config: a checkout's own upload pack never runs (#3721).
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "remote.origin.uploadpack");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", join(root, "upload-pack"));
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
     const harness = createHarness(dataDir);
     const create = (name: string) =>
       harness.experimental_call(
@@ -1283,4 +1325,57 @@ describe("worktree host entry", () => {
     expect(created).toMatchObject({ status: "created" });
     await harness.experimental_dispose();
   });
+
+  // Git for Windows' own selector would run instead of the shell-script fixture there.
+  it.skipIf(process.platform === "win32")(
+    "leaves Git for Windows' helper-selector out of a fetch that must not prompt (#4262)",
+    async () => {
+      const { root, sourcePath } = await createSourceRepository();
+      const log = join(root, "helpers.log");
+      await writeFile(log, "");
+      for (const name of ["helper-selector", "fixture-store"]) {
+        await writeFile(
+          join(root, `git-credential-${name}`),
+          `#!/bin/sh\necho "${name} $1" >> "${log}"\n`,
+          { mode: 0o755 },
+        );
+      }
+      vi.stubEnv("PATH", `${root}${delimiter}${process.env.PATH}`);
+      for (const helper of ["", "helper-selector", "fixture-store"]) {
+        await git(sourcePath, "config", "--add", "credential.helper", helper);
+      }
+      const server = http.createServer((_request, response) => {
+        response.writeHead(401, {
+          "WWW-Authenticate": 'Basic realm="fixture"',
+        });
+        response.end();
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      try {
+        const { port } = server.address() as AddressInfo;
+        await git(
+          sourcePath,
+          "remote",
+          "add",
+          "origin",
+          `http://127.0.0.1:${port}/r.git`,
+        );
+        // The helper list, which can hold a token, stays out of the message.
+        await expect(
+          fetchRemoteBaseBranch({
+            sourcePath,
+            baseBranch: "origin/main",
+            onProgress: undefined,
+            signal: undefined,
+            noPrompt: true,
+          }),
+        ).rejects.toThrow(/^git fetch --quiet origin [^]*prompts disabled/u);
+        expect(await readFile(log, "utf8")).toBe("fixture-store get\n");
+      } finally {
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        server.close();
+      }
+    },
+  );
 });

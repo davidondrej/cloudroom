@@ -58,7 +58,8 @@ const SINGLE_LINE = /^[^\p{Cc}\r\n]+$/u;
 const isRegistrySkillId = (id: string) => { try { parseRegistrySkillId(id); return true; } catch { return false; } };
 const cleanAuthor = (value: string | null | undefined) =>
   typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, 80) || null : null;
-const SAFE_SETTING = z.union([z.string().max(4_096), z.number(), z.boolean(), z.null()]);
+const MAX_SETTING_LENGTH = 4_096;
+const SAFE_SETTING = z.union([z.string().max(MAX_SETTING_LENGTH), z.number(), z.boolean(), z.null()]);
 // Settings a setup never carries: this computer's machine server, and the user's safety, Git credential and privacy
 // switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
 const LOCAL_SETTINGS = {
@@ -287,7 +288,8 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
       for (const [k, desc] of Object.entries(view?.schema ?? {})) {
         if ("secret" in desc && desc.secret) continue;
         const val = view?.values[k];
-        if (typeof val === "string") settings[k] = redactSecrets(val, known);
+        // A longer one (like many ACP custom agents) stays home, like an oversized skill, so export never fails (#4306).
+        if (typeof val === "string") { const text = redactSecrets(val, known); if (text.length <= MAX_SETTING_LENGTH) settings[k] = text; }
         else if (typeof val === "number" || typeof val === "boolean" || val === null) settings[k] = val;
       }
     }

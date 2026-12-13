@@ -1,5 +1,8 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import { connectCredentialSchema, deriveConnectBaseUrl } from "@cloudroom/connect-client";
+import {
+  connectCredentialSchema,
+  deriveConnectBaseUrl,
+} from "@cloudroom/connect-client";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { ConnectTunnel } from "./tunnel.js";
 
@@ -49,7 +52,10 @@ export class PhoneRelay {
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        if (message !== this.error) this.room.log.warn(`Cloudroom Connect registration failed: ${message}`);
+        if (message !== this.error)
+          this.room.log.warn(
+            `Cloudroom Connect registration failed: ${message}`,
+          );
         this.error = message;
       })
       .finally(() => {
@@ -59,8 +65,26 @@ export class PhoneRelay {
     return this.checking;
   }
 
-  signOutPhones(): Promise<{ revoked: number }> {
-    return this.call("/api/phone-sessions/revoke") as Promise<{ revoked: number }>;
+  async signOutPhones(): Promise<{ revoked: number }> {
+    const revoke = await this.call("/api/phone-sessions/revoke").then(
+      (result) => ({ result: result as { revoked: number } }),
+      (error: unknown) => ({ error }),
+    );
+    // Signed-out phones also stop getting notifications, which can show thread text (ADR 20261119-190200). Also after
+    // a failed sign-out, which may have revoked them before it failed, and after the sign-out, so a phone turning
+    // notifications on meanwhile is dropped too.
+    const forgot = await Promise.resolve()
+      .then(() => this.room.sdk.cloudroom.phonePush({ action: "forget" }))
+      .then(
+        () => true,
+        () => false,
+      );
+    if ("error" in revoke) throw revoke.error;
+    if (!forgot)
+      throw new Error(
+        "Phones are signed out, but their notifications could not be turned off. Try again.",
+      );
+    return revoke.result;
   }
 
   listSessions(): Promise<{ sessions: unknown }> {
@@ -86,12 +110,18 @@ export class PhoneRelay {
       if (blocked) throw new Error(blocked);
       return;
     }
-    const registeredFor = await this.room.storage.kv.get<string>(ACCOUNT_KV_KEY);
-    if (!force && registeredFor === accountId && this.tunnel.getCredential() !== null) {
+    const registeredFor =
+      await this.room.storage.kv.get<string>(ACCOUNT_KV_KEY);
+    if (
+      !force &&
+      registeredFor === accountId &&
+      this.tunnel.getCredential() !== null
+    ) {
       return;
     }
     // Another account's key goes first, so that account's phones lose this Mac even if registering fails.
-    const previous = registeredFor !== accountId ? this.tunnel.getCredential() : null;
+    const previous =
+      registeredFor !== accountId ? this.tunnel.getCredential() : null;
     if (previous !== null) await this.retire(previous);
     const registration = await this.room.sdk.cloudroom.connectRegister();
     const credential = {
@@ -121,7 +151,9 @@ export class PhoneRelay {
 
   /** Offline or rate-limited, the key stays saved and the next check retries until the relay confirms retirement or invalidation. */
   private async retirePending(): Promise<void> {
-    const saved = connectCredentialSchema.safeParse(await this.room.storage.kv.get<unknown>(RETIRE_KV_KEY));
+    const saved = connectCredentialSchema.safeParse(
+      await this.room.storage.kv.get<unknown>(RETIRE_KV_KEY),
+    );
     if (!saved.success) return;
     const response = await fetch(new URL("/api/unregister", deriveConnectBaseUrl(saved.data.serverUrl)), {
       method: "POST",
@@ -163,7 +195,9 @@ export class PhoneRelay {
     );
     if (response.status === 401) {
       void this.check(true);
-      throw new Error(`Cloudroom Connect is setting up this ${COMPUTER} again. Try again in a moment.`);
+      throw new Error(
+        `Cloudroom Connect is setting up this ${COMPUTER} again. Try again in a moment.`,
+      );
     }
     if (!response.ok) {
       throw new Error(`Cloudroom Connect returned HTTP ${response.status}.`);

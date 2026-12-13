@@ -18,6 +18,7 @@ import {
 import { codexOutage } from "./openai-status.js";
 import { connectionFailure, connectionOrReplayFailed, continuedFrom, sessionNotFound, young } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
+import { openHostedBrowserTab } from "./hosting-tab.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, bindings, commands, saveBinding, saveStatus, statusOf, unstartedTurn, type Binding } from "./store.js";
 import { saveCloudImages } from "./teleport-local.js";
@@ -320,6 +321,10 @@ export class CloudStream {
 
   private async onStreamConnected(saved: Binding, client: CloudroomClient, signal: AbortSignal, shared: boolean, state: () => CloudThreadState): Promise<void> {
     if (signal.aborted) return;
+    // Its agent may now ask for other threads, so confirm its sandbox's reach while the website answers. A wake's view
+    // carries it, but a sandbox found through the awake list (woken on the phone, by a Loop, or restored after eviction)
+    // doesn't. Kept per live Core token, so a reconnect asks nothing (#4153).
+    void this.rt.sandboxReach(saved.threadId, saved).catch(() => {});
     // Earlier sessions come from a website that lists threads (its saved records); a Core without `continued` has none.
     const empty = !shared && saved.cursor === 0 && !this.rt.host.hasShownEvents(saved.threadId) && await this.rt.sandboxes.followsThreads().catch(() => false);
     let snapshot: Session | null = null;
@@ -492,6 +497,12 @@ export class CloudStream {
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
+    if (record.kind === "hosted_deploy" && fresh && acts(record)) {
+      const deployed = z.object({ slug: z.string().min(1), url: z.string().min(1) }).safeParse(record.data);
+      if (deployed.success) {
+        show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, deployed.data.slug, deployed.data.url));
+      }
+    }
     this.rt.setConnectionIssue(saved.threadId, "replay");
     if (record.kind === "rewind" || record.kind === "context_cleared") this.rt.host.notifyThread(saved.threadId, ["history-rewritten"]);
     if (record.kind === "storage_recovered") this.rt.state(saved.threadId).disk = undefined;

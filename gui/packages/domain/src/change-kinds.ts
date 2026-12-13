@@ -219,6 +219,7 @@ export const threadChangeMetadataSchema = z
     eventTypes: z.array(threadEventTypeSchema).readonly().optional(),
     hasPendingInteraction: z.boolean().optional(),
     projectId: z.string().optional(),
+    revealTabId: z.string().optional(),
     statusChange: threadStatusChangeMetadataSchema.optional(),
   })
   .strict();
@@ -311,6 +312,7 @@ const threadChangeMetadataLenientSchema = z.object({
     .optional(),
   hasPendingInteraction: z.boolean().optional(),
   projectId: z.string().optional(),
+  revealTabId: z.string().optional(),
   statusChange: threadStatusChangeMetadataSchema.optional().catch(undefined),
 });
 

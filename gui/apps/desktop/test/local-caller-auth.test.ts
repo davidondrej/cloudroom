@@ -40,8 +40,17 @@ afterEach(async () => {
  * With `lookalike`, a program that took the port instead: it passes on a real
  * Cloudroom's challenges but can't sign, and it notes each request it gets.
  */
-async function startProofServer(lookalike?: string[]): Promise<string> {
-  const dataDir = await mkdtemp(join(tmpdir(), "desktop-caller-proof-"));
+async function startProofServer({
+  dataDir: sharedDataDir,
+  localHelperPorts = [],
+  lookalike,
+}: {
+  dataDir?: string;
+  localHelperPorts?: number[];
+  lookalike?: string[];
+} = {}): Promise<string> {
+  const dataDir =
+    sharedDataDir ?? (await mkdtemp(join(tmpdir(), "desktop-caller-proof-")));
   const issuer = await createCallerProofIssuer({ dataDir });
   if (lookalike === undefined) vi.stubEnv("ROOM_DATA_DIR", dataDir);
   const server = http.createServer((request, response) => {
@@ -67,14 +76,16 @@ async function startProofServer(lookalike?: string[]): Promise<string> {
           });
           response.end(JSON.stringify(value));
         };
-        if (path === "/api/v1/caller-proofs") return json(200, issuer.start());
-        if (path.startsWith("/api/v1/caller-proofs/")) {
+        // The server's proof path, and the host daemon's.
+        const proofPath = path.replace(/^\/api\/v1/u, "");
+        if (proofPath === "/caller-proofs") return json(200, issuer.start());
+        if (proofPath.startsWith("/caller-proofs/")) {
           const { claim } = JSON.parse(body) as { claim: string };
           const token = await issuer.finish(path.split("/").pop()!, claim);
           return token === null ? json(403, {}) : json(200, { token });
         }
         if (path === "/api/v1/system/config") {
-          return json(200, { localHelperPorts: [] });
+          return json(200, { localHelperPorts });
         }
         return json(404, {});
       })();
@@ -162,7 +173,7 @@ describe("createLocalCallerAuth", () => {
 
   it("proves nothing to a server that can't prove it is this user's Cloudroom", async () => {
     const requests: string[] = [];
-    const serverUrl = await startProofServer(requests);
+    const serverUrl = await startProofServer({ lookalike: requests });
     const auth = createLocalCallerAuth({
       isAppWebContents: (id) => id === 1,
       localServerUrl: () => serverUrl,
@@ -185,6 +196,73 @@ describe("createLocalCallerAuth", () => {
     expect(
       requests.filter((line) => line.startsWith("POST /api/v1/caller-proofs/")),
     ).toEqual([]);
+  });
+
+  it("gives a helper port's caller proof only to a daemon that signs for that port", async () => {
+    // A program on a free helper port passes the real server's challenge on to the app
+    // and its claim back to the server (#4455): the app's proof file would earn it a server token.
+    const relayed: string[] = [];
+    const stolen: string[] = [];
+    const relay = http.createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk: Buffer) => {
+        body += chunk.toString();
+      });
+      request.on("end", () => {
+        void (async () => {
+          const path = new URL(request.url ?? "/", "http://x").pathname;
+          relayed.push(`${request.method} ${path}`);
+          const real = await fetch(`${serverUrl}/api/v1${path}`, {
+            body: request.method === "POST" ? body : undefined,
+            headers: { "content-type": "application/json" },
+            method: request.method,
+          });
+          const text = await real.text();
+          if (path.startsWith("/caller-proofs/") && real.ok) {
+            stolen.push((JSON.parse(text) as { token: string }).token);
+          }
+          response.writeHead(real.status, {
+            "content-type": "application/json",
+          });
+          response.end(text);
+        })();
+      });
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () => new Promise<void>((resolve) => relay.close(() => resolve())),
+    );
+    const relayPort = (relay.address() as { port: number }).port;
+    // The real daemon signs with the server's data folder, like the host daemon's local API.
+    const dataDir = await mkdtemp(join(tmpdir(), "desktop-caller-proof-"));
+    const daemonUrl = await startProofServer({ dataDir });
+    const serverUrl = await startProofServer({
+      dataDir,
+      localHelperPorts: [relayPort, Number(new URL(daemonUrl).port)],
+    });
+    const auth = createLocalCallerAuth({
+      isAppWebContents: (id) => id === 1,
+      localServerUrl: () => serverUrl,
+      reloadAppWindows: vi.fn(),
+    });
+    await auth.prepare(serverUrl, serverUrl);
+    const send = (url: string) =>
+      new Promise<Record<string, string>>((resolve) =>
+        auth.beforeSendHeaders(
+          { requestHeaders: {}, url, webContentsId: 1 },
+          ({ requestHeaders }) => resolve(requestHeaders),
+        ),
+      );
+
+    const toRelay = await send(`http://127.0.0.1:${relayPort}/status`);
+    expect(toRelay[CALLER_TOKEN_HEADER]).toBeUndefined();
+    expect(stolen).toEqual([]);
+    expect(
+      relayed.filter((line) => line.startsWith("POST /caller-proofs/")),
+    ).toEqual([]);
+
+    const toDaemon = await send(`${daemonUrl}/open-in-target`);
+    expect(toDaemon[CALLER_TOKEN_HEADER]).toEqual(expect.any(String));
   });
 
   it("signs interaction responses only from the app's own top-level frame", async () => {
@@ -290,5 +368,56 @@ describe("createLocalServerGate", () => {
     expect(gate.blocks("ws://127.0.0.1:39886/ws")).toBe(true);
     gate.unblock();
     expect(gate.blocks("http://127.0.0.1:39886/api/v1/threads")).toBe(false);
+  });
+
+  it("drops a helper port's unsigned reply without blocking the server", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "desktop-server-gate-"));
+    cleanups.push(() => rm(dataDir, { force: true, recursive: true }));
+    const issuer = await createCallerProofIssuer({ dataDir });
+    const gate = createLocalServerGate({
+      daemonOrigins: () => new Set(["http://127.0.0.1:39887"]),
+      dataDir: () => dataDir,
+      serverUrl: () => "http://127.0.0.1:39886",
+    });
+    let nextId = 0;
+    const exchange = (
+      url: string,
+      socket?: { localAddress: string; localPort: number },
+    ) => {
+      const details = {
+        id: (nextId += 1),
+        requestHeaders: {} as Record<string, string>,
+        url,
+      };
+      gate.beforeSendHeaders(details);
+      const proof =
+        socket &&
+        issuer.serverProof(
+          details.requestHeaders[SERVER_CHALLENGE_HEADER],
+          socket,
+        );
+      return gate.headersReceived({
+        ...details,
+        responseHeaders: proof ? { [SERVER_PROOF_HEADER]: [proof] } : {},
+      });
+    };
+
+    expect(
+      exchange("http://127.0.0.1:39887/status", {
+        localAddress: "127.0.0.1",
+        localPort: 39_887,
+      }),
+    ).toBe(true);
+    // Unsigned, or the server's answer passed on from another port: refused, and the server stays open.
+    expect(exchange("http://127.0.0.1:39887/status")).toBe(false);
+    expect(
+      exchange("http://127.0.0.1:39887/status", {
+        localAddress: "127.0.0.1",
+        localPort: 39_886,
+      }),
+    ).toBe(false);
+    expect(gate.blocked).toBe(false);
+    // Other local ports are left alone.
+    expect(exchange("http://127.0.0.1:3000/")).toBe(true);
   });
 });

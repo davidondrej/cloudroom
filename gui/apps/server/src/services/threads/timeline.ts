@@ -1892,10 +1892,9 @@ export function selectPostTurnSwitchRowsFromTail(args: {
       if (row.turnId !== args.turnId && isQuotaReplyRow(row)) break;
       continue;
     }
+    // As in thread-view, a trailing warning doesn't start new work between the limit and the switch.
     if (
       row.type === "item/started" ||
-      (row.type === "provider/warning" &&
-        !isErrorEchoWarning(row, args.turnRows)) ||
       row.type === "thread/compacted" ||
       row.type === "system/interaction/lifecycle" ||
       row.type === "system/thread/interrupted" ||
@@ -1906,25 +1905,6 @@ export function selectPostTurnSwitchRowsFromTail(args: {
   }
 
   return switches;
-}
-
-/** A bridge repeats its turn error as a thread warning, the echo thread-view drops: no step between a limit and its switch. */
-function isErrorEchoWarning(
-  row: StoredEventRow,
-  turnRows: readonly StoredEventRow[],
-): boolean {
-  const warning = parseStoredEvent(row);
-  return (
-    warning.type === "provider/warning" &&
-    turnRows.some((turnRow) => {
-      const error =
-        turnRow.type === "provider/error" ? parseStoredEvent(turnRow) : null;
-      return (
-        error?.type === "provider/error" &&
-        (error.detail ?? error.message) === warning.summary
-      );
-    })
-  );
 }
 
 function listPostTurnSwitchRows(
@@ -2037,14 +2017,12 @@ function listPostTurnSwitchRows(
         types: [
           "item/started",
           "item/completed",
-          "provider/warning",
           "thread/compacted",
           "system/interaction/lifecycle",
           "system/thread/interrupted",
           "system/thread-provisioning",
         ],
-        // Two: the first may be the error's warning echo, which blocks nothing.
-        limit: 2,
+        limit: 1,
       }),
     );
   }

@@ -1,13 +1,15 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { BUNDLED_LOOP_TEMPLATES_CATALOG, LOOP_TEMPLATES } from "../templates.js";
-import { agentFor, enablePlanLoops, planLoops, planLoopsEvent, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
+import { agentFor } from "../lib/template-agents.js";
+import { enablePlanLoops, planLoops, planLoopsEvent, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 
 // The 1-click Loops pop-up plugin payload and creation (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan).
 const T0 = Date.UTC(2026, 11, 2, 12);
 const ALL = ["security-sweep", "dependency-sweep", "side-effects-review"];
 const NAMES = ["Security sweep", "Supply-chain security sweep", "Side effects review"];
-const CLAUDE = { id: "claude-code", displayName: "Claude Code", available: true, reasoningLevels: [{ id: "max", label: "Max" }, { id: "xhigh", label: "XHigh" }] };
-const CODEX = { id: "codex", displayName: "Codex", available: true, reasoningLevels: [{ id: "max", label: "Max" }] };
+const capabilities = { permissionModes: ["accept-edits", "auto", "full"] };
+const CLAUDE = { id: "claude-code", displayName: "Claude Code", available: true, capabilities, reasoningLevels: [{ id: "max", label: "Max" }, { id: "xhigh", label: "XHigh" }] };
+const CODEX = { id: "codex", displayName: "Codex", available: true, capabilities, reasoningLevels: [{ id: "max", label: "Max" }] };
 const PROJECTS = [
   { id: "proj_personal", name: "Personal", gitRemoteUrl: null, updatedAt: 9 },
   { id: "p_local", name: "notes", gitRemoteUrl: null, updatedAt: 8 },
@@ -46,9 +48,11 @@ function world() {
     },
     track: (action: string, properties: object = {}) => state.tracked.push({ action, ...properties }),
     sdk: {
+      system: { providerStates: async () => ({ providers: [CLAUDE, CODEX].map(p => ({ providerId: p.id, status: "ready" })) }) },
       cloudroom: {
         status: async () => ({ plan: state.plan, account: state.plan ? { id: state.user, email: "" } : null, ...(state.harnesses ? { harnesses: state.harnesses } : {}) }),
         automations: async (input: Record<string, unknown>) => {
+          if (input.action === "experimental_agents") return { connected: ["claude-code", "codex"] };
           if (input.action === "run") {
             state.ranCloud.push(input.id as string);
             return {};
@@ -205,13 +209,13 @@ describe("planLoops and enablePlanLoops", () => {
 });
 
 describe("the agent a ticket's loop gets", () => {
-  const [security] = LOOP_TEMPLATES, status = { harnesses: [{ id: "claude-code" }, { id: "hermes" }, { id: "pi" }] } as never;
-  const off = [{ ...CLAUDE, available: false }];
+  const [template] = LOOP_TEMPLATES;
+  const project = { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" } as const;
 
-  it("picks template's own when available, else default (Cloud-checked for Cloud, local-available for Local)", () => {
-    expect(agentFor(security!, [CLAUDE] as never, { providerId: "acp-hermes-agent", model: "m", reasoningLevel: "high" } as never, status, true)?.providerId).toBe("claude-code");
-    expect(agentFor(security!, off as never, { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" } as never, status, true)).toBeNull();
-    expect(agentFor(security!, [...off, { id: "acp-antigravity", available: true }] as never, { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" } as never, status, false)?.providerId).toBe("acp-antigravity");
-    expect(agentFor(security!, off as never, { providerId: "pi", model: "anthropic/claude-haiku-5-5", reasoningLevel: "high" } as never, status, true)?.providerId).toBe("pi");
+  it("uses the template, then a connected project default, then a compatible subscription", () => {
+    expect(agentFor(template!, new Set(["claude-code", "codex"]), project)?.providerId).toBe("claude-code");
+    expect(agentFor(template!, new Set(), project)).toBeNull();
+    expect(agentFor(template!, new Set(["acp-antigravity", "codex"]), project)).toBe(project);
+    expect(agentFor(template!, new Set(["codex"]), project)?.providerId).toBe("codex");
   });
 });

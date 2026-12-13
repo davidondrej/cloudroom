@@ -79,7 +79,7 @@ import {
   validateOnceDefinition,
   validateScheduleDefinition,
 } from "./schedule-helpers.js";
-import { listLiveProjects } from "./scheduler.js";
+import { listLiveProjects, loopWaitingReason } from "./scheduler.js";
 import type { ScriptRunScope } from "./script-runner.js";
 
 type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
@@ -322,10 +322,16 @@ function requireCanonicalAutomationForWrite(
 
 function toStoredAutomationReadResult(
   room: Pick<ServiceApi, "log">,
+  db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
   const decoded = decodeAutomationRow(row);
-  if (!("error" in decoded)) return decoded.automation;
+  if (!("error" in decoded)) {
+    const waitingReason = loopWaitingReason(db, row);
+    return waitingReason === undefined
+      ? decoded.automation
+      : { ...decoded.automation, waitingReason };
+  }
   if (decoded.automation.problem === "invalid-stored-data") {
     room.log.warn(
       `Malformed stored automation ${row.id}: ${decoded.error.message}`,
@@ -339,7 +345,7 @@ function toEditableAutomationReadResult(
   db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
-  const automation = toStoredAutomationReadResult(room, row);
+  const automation = toStoredAutomationReadResult(room, db, row);
   if ("problem" in automation || automation.execution.mode !== "script") {
     return automation;
   }
@@ -684,7 +690,7 @@ export function createAutomationService(args: {
       for (const row of listAllAutomations(db)) {
         const projectName = projects.get(row.projectId);
         if (projects.size > 0 && projectName === undefined) continue;
-        const automation = toStoredAutomationReadResult(bb, row);
+        const automation = toStoredAutomationReadResult(bb, db, row);
         const agents = await resolveOverviewScriptAgents(
           row,
           automation,
@@ -704,7 +710,7 @@ export function createAutomationService(args: {
 
     list(input) {
       return listAutomationsForProject(db, input.projectId).map((row) =>
-        toStoredAutomationReadResult(bb, row),
+        toStoredAutomationReadResult(bb, db, row),
       );
     },
 

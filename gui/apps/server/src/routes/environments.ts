@@ -74,6 +74,7 @@ import {
   rawDiffFileStatToEntry,
   selectInitialPatchPaths,
 } from "./diff-tiering.js";
+import { getCallerMachineHostId } from "../machine-access-guard.js";
 
 const LISTED_ENVIRONMENT_STATUSES: readonly EnvironmentStatus[] =
   environmentStatusValues.filter((status) => status !== "destroyed");
@@ -284,14 +285,27 @@ export function registerEnvironmentRoutes(app: Hono, deps: AppDeps): void {
   const routes = publicApiRoutes.environments;
 
   get(routes.list, async (context, query) => {
+    const machineHostId = getCallerMachineHostId(deps, context);
+    if (
+      machineHostId !== null &&
+      query?.hostId !== undefined &&
+      query.hostId !== machineHostId
+    ) {
+      throw new ApiError(
+        403,
+        "machine_host_scope_forbidden",
+        "Remote hosts can only inspect environments on their own host",
+      );
+    }
     const { limit, offset } = parsePaginationQuery({
       limit: query?.limit,
       offset: query?.offset,
     });
+    const effectiveHostId = machineHostId ?? query?.hostId;
     return context.json(
       listEnvironments(deps.db, {
         ...(query?.projectId ? { projectId: query.projectId } : {}),
-        ...(query?.hostId ? { hostId: query.hostId } : {}),
+        ...(effectiveHostId ? { hostId: effectiveHostId } : {}),
         ...(query?.environmentProviderId
           ? { environmentProviderId: query.environmentProviderId }
           : {}),

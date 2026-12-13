@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { mkdir, mkdtemp, realpath, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -194,6 +194,7 @@ export const THREAD_HISTORY_DIR_NAME = "history";
 export const CACHE_DIR_NAME = "cache";
 export const CLOUD_HISTORY_CACHE_DIR_NAME = join(CACHE_DIR_NAME, "cloud");
 export const SEARCH_INDEX_DIR_NAME = "search";
+export const PI_BRIDGE_SESSIONS_DIR_NAME = "pi-bridge-sessions";
 
 // A Pi-based provider's Pi home, in its bridge's data folder
 // (provider-cloudroom-agent/src/host.ts): the live inference token Pi reads
@@ -214,6 +215,7 @@ const PRIVATE_DATA_DIRS = [
   THREAD_HISTORY_DIR_NAME,
   CACHE_DIR_NAME,
   SEARCH_INDEX_DIR_NAME,
+  PI_BRIDGE_SESSIONS_DIR_NAME,
   ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
   CALLER_PROOF_DIR_NAME,
 ];
@@ -303,11 +305,15 @@ function appDataPaths(root: string): string[] {
     }
   };
   const own = [root, real(root)];
+  const piSessions = process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim();
   return [
     ...[
       ...DESKTOP_APPS.map((name) => join(profiles, name)),
       join(root, "desktop"),
       process.env.ROOM_DESKTOP_USER_DATA_DIR?.trim() || "",
+      join(home, ".gui-cloudroom", PI_BRIDGE_SESSIONS_DIR_NAME),
+      join(home, ".bb", PI_BRIDGE_SESSIONS_DIR_NAME),
+      piSessions ? resolve(piSessions) : "",
     ].filter((path) => path !== "" && existsSync(path)),
     ...MACHINE_ROOTS.flatMap((dir) => childPaths(join(home, dir), (name) => name)),
   ]

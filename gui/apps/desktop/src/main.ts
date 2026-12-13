@@ -487,8 +487,9 @@ const localCallerAuth = createLocalCallerAuth({
   localServerUrl: () => currentRuntime?.serverUrl ?? builtinServerUrl,
   reloadAppWindows: () => reloadApplicationWindows(),
 });
-// The app session's check that each reply from this computer's server proves it is this user's Cloudroom.
+// The app session's check that each reply from this computer's server, and its host daemon, proves it is this user's Cloudroom.
 const localServerGate = createLocalServerGate({
+  daemonOrigins: () => localCallerAuth.daemonOrigins(),
   dataDir: appDataDir,
   serverUrl: () => builtinServerUrl,
 });
@@ -3533,7 +3534,8 @@ async function runDesktopApp(): Promise<void> {
       return;
     }
     callback({ cancel: true });
-    onUnprovenLocalReply(details);
+    // A helper port's refused reply is only dropped (createLocalServerGate).
+    if (localServerGate.blocks(details.url)) onUnprovenLocalReply(details);
   });
   session.defaultSession.webRequest.onResponseStarted((details) => otherMacRequestLog.answered(details));
   session.defaultSession.webRequest.onErrorOccurred((details) => {

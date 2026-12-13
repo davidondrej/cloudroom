@@ -15,6 +15,7 @@ import type {
   PluginSidebarThreadsState,
 } from "@cloudroom/plugin-sdk";
 import { PluginContext } from "@/components/plugin/plugin-context";
+import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
 import {
   getEnvironmentPullRequestFromResponse,
@@ -169,6 +170,10 @@ export function useSidebarThreadActions(): PluginSidebarThreadActions {
         const entry = entriesById.get(threadId);
         if (entry === undefined) return;
         const { projectId } = entry;
+        const collapsedAtom = getThreadConversationCollapsedAtom(threadId);
+        if (store.get(collapsedAtom)) {
+          store.set(collapsedAtom, false);
+        }
         if (options?.split) {
           openThreadInSplit({
             store,

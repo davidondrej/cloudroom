@@ -132,7 +132,9 @@ export function RenameDialogContent({
   const capitalizedLabel = capitalize(entityLabel);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const emojiSearchRef = useRef<HTMLInputElement | null>(null);
-  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [emojiOpenedBy, setEmojiOpenedBy] = useState<
+    "shortcut" | "button" | null
+  >(null);
   const platform = browserPlatform();
   const isMac = isMacKeyboardPlatform(platform);
 
@@ -187,7 +189,7 @@ export function RenameDialogContent({
             event.key === "Tab" &&
             !event.shiftKey &&
             event.target === inputRef.current &&
-            emojiOpen &&
+            emojiOpenedBy &&
             emojiSearchRef.current
           ) {
             event.preventDefault();
@@ -197,7 +199,8 @@ export function RenameDialogContent({
           if (!matchesAppShortcut(event, EMOJI_SHORTCUT, isMac)) return;
           event.preventDefault();
           event.stopPropagation();
-          setEmojiOpen(true);
+          if (emojiOpenedBy) emojiSearchRef.current?.focus();
+          else setEmojiOpenedBy("shortcut");
         }}
       >
         <div className={compact ? "space-y-1.5" : "space-y-2"}>
@@ -226,11 +229,19 @@ export function RenameDialogContent({
             </kbd>
             to save
           </span>
-          <div className="mr-auto">
+          <div
+            className={cn(
+              "mr-auto transition-opacity",
+              compact &&
+                !emojiOpenedBy &&
+                "opacity-22 hover:opacity-100 focus-within:opacity-100",
+            )}
+          >
             <EmojiPicker
-              open={emojiOpen}
+              open={emojiOpenedBy !== null}
+              autoFocusSearch={emojiOpenedBy === "shortcut"}
               onOpenChange={(open) => {
-                setEmojiOpen(open);
+                setEmojiOpenedBy(open ? "button" : null);
                 if (
                   !open &&
                   document.activeElement === emojiSearchRef.current

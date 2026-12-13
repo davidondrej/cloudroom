@@ -11,7 +11,11 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { GIT_NO_FETCH_ENV, gitSafetyArgs } from "@cloudroom/host-workspace";
+import {
+  GIT_NO_FETCH_ENV,
+  gitSafetyArgs,
+  withConfigHooksOff,
+} from "@cloudroom/host-workspace";
 
 const execGit = promisify(execFile);
 const SAVE_MESSAGE =
@@ -188,12 +192,12 @@ export const ownIgnoredDir = (notesDir: string) => `${notesDir}.ignored`;
 
 async function git(folder: string, args: string[]): Promise<string> {
   // Big enough that a long list of ignored files is never cut off.
-  // Never lazy-fetch from a promisor remote during automatic parking (#2189).
+  // Never lazy-fetch from a promisor remote during automatic parking (#2189), nor run the folder's config hooks.
   return (
     await execGit("git", [...gitSafetyArgs(), "-C", folder, ...args], {
       timeout: 60_000,
       maxBuffer: 64 * 1024 * 1024,
-      env: {
+      env: await withConfigHooksOff(folder, {
         ...process.env,
         ...(process.env.LC_ALL
           ? {
@@ -204,7 +208,7 @@ async function git(folder: string, args: string[]): Promise<string> {
         LC_MESSAGES: "C",
         LANGUAGE: "C",
         ...GIT_NO_FETCH_ENV,
-      },
+      }),
       windowsHide: true,
     })
   ).stdout;

@@ -349,4 +349,63 @@ describe("turn-start watchdog", () => {
       expect(runtime.getActiveTurnId("t1")).not.toBeNull();
     }
   });
+  it("fails, never requeues, a Pi start the watchdog stopped after the prompt went out", async () => {
+    const bridgePath = join(tmpDir, "pi-stalled-start-bridge.mjs");
+    writeFileSync(
+      bridgePath,
+      [
+        "const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\\n`);",
+        "let pendingTurn;",
+        "export const experimental_providerBridge = {",
+        "  experimental_apiVersion: 1,",
+        "  handleLine(line) {",
+        "    const req = JSON.parse(line);",
+        '    if (req.method === "initialize") {',
+        '      send({ jsonrpc: "2.0", id: req.id, result: { ok: true, protocolVersion: 2, capabilities: { sessionRestore: false, threadArchive: false, threadRename: false, threadGoalClear: false, threadGoalSet: false, fork: "none", approvalEnforcedBy: "runtime", grammarVersions: [3, 3], steerMode: "queue", stopsUnopenedTurns: true } } });',
+        '    } else if (req.method === "thread/start") {',
+        '      send({ jsonrpc: "2.0", method: "thread/identity", params: { threadId: req.params.threadId, providerThreadId: "prov-1" } });',
+        '      send({ jsonrpc: "2.0", id: req.id, result: { providerThreadId: "prov-1", sessionRestorable: false } });',
+        '    } else if (req.method === "turn/start") {',
+        "      pendingTurn = req.id;",
+        '    } else if (req.method === "thread/stop") {',
+        "      // Pi's bridge answers a closing session's start this way.",
+        '      if (pendingTurn !== undefined) send({ jsonrpc: "2.0", id: pendingTurn, error: { code: -32000, message: "Stopped before message was sent.", data: { reason: "stopped_before_send" } } });',
+        '      send({ jsonrpc: "2.0", id: req.id, result: {} });',
+        "    } else if (req.id !== undefined) {",
+        '      send({ jsonrpc: "2.0", id: req.id, result: { ok: true } });',
+        "    }",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+    const events: ThreadEvent[] = [];
+    runtime = withBridgeLaunch(
+      createAgentRuntime({
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        onToolCall: async () => ({ contentItems: [], success: true }),
+        turnStartWatchdog: { intervalMs: 25, stopAfterMs: 300 },
+      }),
+      createScriptedEchoLaunch({
+        pluginId: "provider-pi-stalled-start",
+        digest: "pi-stalled-start-v1",
+        modulePath: bridgePath,
+      }),
+    );
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "pi",
+      options: fullRuntimeOptions,
+    });
+    await expect(
+      runtime.runTurn({
+        clientRequestId: "creq_222222223a",
+        threadId: "t1",
+        input: [promptTextInput({ text: "hello" })],
+        options: fullRuntimeOptions,
+      }),
+    ).rejects.toMatchObject({ code: "provider_turn_start_failed" });
+  });
 });

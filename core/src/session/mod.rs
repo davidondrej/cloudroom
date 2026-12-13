@@ -87,12 +87,17 @@ pub struct Receipt {
     pub error: Option<String>,
 }
 
-/// A start's provider, command guard, co-author stripping, system prompt, parent thread in another sandbox, and the
-/// app's thread and project IDs.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A start's provider, command guard, co-author stripping, Codex context window, system prompt, parent thread in
+/// another sandbox, and the app's thread and project IDs.
 type StartOptions = (
     Option<String>,
     Option<bool>,
     Option<bool>,
+    Option<u64>,
     Option<String>,
     Option<String>,
     (Option<String>, Option<String>),
@@ -199,6 +204,9 @@ pub struct Session {
     // Turns already reported to the parent in another sandbox (relay.rs).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reported: std::collections::BTreeSet<String>,
+    // When the newest turn the phone heard of, or skipped, ended (relay.rs `next_push`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pushed_until: u64,
     // The reply its parent last got from it, as a key (children.rs `told`, #1395); none after a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_reply: Option<String>,
@@ -239,6 +247,10 @@ pub struct Session {
     pub workspace: Option<crate::workspace::Workspace>,
     #[serde(skip)]
     last_activity: Option<u64>,
+    /// The running turn as `thread show` and `output` print it while busy (#4402): when it began, its tool calls, and
+    /// the latest one's name. Memory only.
+    #[serde(skip)]
+    turn_progress: (Option<u64>, u64, Option<String>),
     #[serde(skip)]
     last_prompt_state: Option<String>,
     #[serde(skip)]
@@ -404,6 +416,14 @@ impl Session {
             .find(|r| r.command == "start")
             .and_then(|r| r.input["strip_ai_co_authors"].as_bool())
             .unwrap_or(true)
+    }
+
+    fn codex_context_window(&self) -> Option<u64> {
+        self.receipts
+            .values()
+            .find(|r| r.command == "start")
+            .and_then(|r| r.input["codex_context_window"].as_u64())
+            .filter(|w| (100_000..=872_000).contains(w))
     }
 
     fn system_prompt(&self) -> Option<String> {
@@ -1225,6 +1245,7 @@ impl Manager {
                 "project_id",
                 "waiting",
                 "sent",
+                "push",
                 "quiet",
             ] {
                 fields.remove(key);
@@ -1400,6 +1421,7 @@ impl Manager {
             provider,
             command_guard_enabled,
             strip_ai_co_authors,
+            codex_context_window,
             system_prompt,
             parent_thread,
             (thread_id, project_id),
@@ -1426,6 +1448,9 @@ impl Manager {
         }
         if strip_ai_co_authors == Some(false) {
             input["strip_ai_co_authors"] = json!(false);
+        }
+        if let Some(window) = codex_context_window {
+            input["codex_context_window"] = json!(window);
         }
         if let Some(system_prompt) = &system_prompt {
             input["system_prompt"] = json!(system_prompt);
@@ -1701,6 +1726,7 @@ impl Manager {
                 provider,
                 Some(s.command_guard_enabled()),
                 Some(s.strip_ai_co_authors()),
+                s.codex_context_window(),
                 s.system_prompt(),
                 s.parent_thread().map(str::to_owned),
                 (
@@ -2370,6 +2396,7 @@ impl Manager {
                 let (kind, reasoning) = (session.harness, session.reasoning.clone());
                 let command_guard_enabled = session.command_guard_enabled();
                 let strip_ai_co_authors = session.strip_ai_co_authors();
+                let codex_context_window = session.codex_context_window();
                 let system_prompt = crate::workspace::repo_sync::RepoSync::prompt(&config.repository, session.system_prompt());
                 let room_env = session.room_env();
                 failure_reason = "The side chat's source conversation could not be copied";
@@ -2381,7 +2408,9 @@ impl Manager {
                     Some(fork) => runtime::Handle::spawn_fork(&config, kind, fork, command_guard_enabled, strip_ai_co_authors, system_prompt, room_env)?,
                     None => runtime::Handle::spawn_guarded(&config, kind, None, command_guard_enabled, strip_ai_co_authors, system_prompt, room_env)?,
                 };
-                let handle = handle.with_reasoning(reasoning);
+                let handle = handle
+                    .with_reasoning(reasoning)
+                    .with_codex_context_window(codex_context_window);
                 let pid = handle.pid();
                 local.sessions.get_mut(&id).unwrap().handle = Some(handle.clone());
                 local.append(&id, "harness", json!({"pid":pid}), None)?;
@@ -3859,6 +3888,7 @@ impl Manager {
         self.watch_children(&local);
         self.watch_reports(&local);
         self.watch_thread_reports(&local);
+        self.watch_pushes(&local);
         self.resume_continues(&local);
         self.watch_child_starts(&local);
         Ok(())
@@ -4024,7 +4054,8 @@ impl Manager {
                     handle.with_reasoning(reasoning)
                 } else {
                     handle
-                };
+                }
+                .with_codex_context_window(local.sessions[&id].codex_context_window());
                 // Cleared only once this Claude starts, so a failed start's retry still says it (#2268).
                 let ended = prompt::ended_tasks(&self.config.state_dir, &id);
                 let handle = handle.with_start_note(ended);
@@ -4400,6 +4431,21 @@ impl Manager {
                             {
                                 r.input["replied"] = json!(replied);
                             }
+                        }
+                        // A top-level thread's completed turn tells the phone its reply's first line (relay.rs
+                        // `next_push`): a prompt's, or one the agent began itself that replied (a Codex goal step
+                        // that says nothing stays quiet). A failed or lost one gets its error's in
+                        // `finish_receipt_with`. Older Cores' receipts lack it, so they never push.
+                        let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
+                        let top =
+                            session.parent_session.is_none() && session.parent_thread().is_none();
+                        if top
+                            && status == "completed"
+                            && let Some(r) = session.receipts.get_mut(&request)
+                            && (r.command == "prompt"
+                                || (r.command == "auto" && !text.trim().is_empty()))
+                        {
+                            r.input["push"] = json!(relay::first_line(&text, 180));
                         }
                         local.finish_receipt_with(id, &request, &status, error)?;
                     }

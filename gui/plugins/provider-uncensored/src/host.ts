@@ -135,7 +135,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 5_550, output: 14_800, cachedInput: 555 },
+      creditsPer1M: { input: 5_841, output: 15_576, cachedInput: 584 },
     },
     "amazon-ergo-abliterated": {
       creator: "Amazon",
@@ -143,7 +143,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 2_220, output: 6_660, cachedInput: 67 },
+      creditsPer1M: { input: 2_252, output: 6_757, cachedInput: 68 },
     },
     "glm-5-3-abliterated": {
       creator: "Z.ai (Zhipu)",
@@ -151,7 +151,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: false,
       zeroDataRetention: true,
-      creditsPer1M: { input: 2_775, output: 5_550, cachedInput: 555 },
+      creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
     },
     "deepseek-v4-1-flash-1017-uncensored": {
       creator: "DeepSeek",
@@ -159,7 +159,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 222, output: 833, cachedInput: 35 },
+      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
     },
     "glm-5-3-flash-uncensored": {
       creator: "Z.ai (Zhipu)",
@@ -167,7 +167,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 305, output: 1_018, cachedInput: 61 },
+      creditsPer1M: { input: 325, output: 1_082, cachedInput: 65 },
     },
     "qwen4-35b-a3b-abliterated": {
       creator: "Alibaba (Qwen)",
@@ -175,7 +175,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 185, output: 555, cachedInput: 19 },
+      creditsPer1M: { input: 192, output: 576, cachedInput: 19 },
     },
   },
   models: [

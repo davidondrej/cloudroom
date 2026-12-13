@@ -15,7 +15,7 @@ export type TeleportFile = { path: string; size: number; sha256: string; kind: "
 export type TeleportManifest = {
   request_id: string; harness: Harness; native_id: string; model: string; provider: string | null; reasoning: string | null;
   workspace: string; workspace_name: string; files: TeleportFile[]; handoff: string;
-  service_tier?: string | null; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; system_prompt?: string;
+  service_tier?: string | null; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; codex_context_window?: number; system_prompt?: string;
   thread_id?: string; project_id?: string;
   queued: (string | { text: string; reasoning?: string; service_tier?: string })[];
   /** A fork starts idle with no handoff; its first message is a `rewind` with `fork`. */
@@ -710,7 +710,7 @@ export class CloudroomClient {
     await this.#json(`/v1/workspaces/${id}/alive`, {}, signal);
   }
 
-  start(id: string, harness: Harness = "codex", options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; system_prompt?: string; parent_session?: string; parent_thread?: string; thread_id?: string; project_id?: string; prompt?: string; title?: string; fork?: { session: string; fresh?: boolean; before?: string; through?: string; last_turn_id?: string }; continue_from?: string } = {}, signal?: AbortSignal) {
+  start(id: string, harness: Harness = "codex", options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; codex_context_window?: number; system_prompt?: string; parent_session?: string; parent_thread?: string; thread_id?: string; project_id?: string; prompt?: string; title?: string; fork?: { session: string; fresh?: boolean; before?: string; through?: string; last_turn_id?: string }; continue_from?: string } = {}, signal?: AbortSignal) {
     if (harness !== "codex" && harness !== "pi" && harness !== "cursor" && harness !== "claude-code" && harness !== "fx" && harness !== "opencode" && harness !== "hermes" && harness !== "devin" && harness !== "droid" && harness !== "kimi" && harness !== "antigravity" && harness !== "openclaw" && harness !== "agent-zero")
       throw new CloudroomError("Unsupported Cloudroom harness");
     return withoutIds({ request_id: id, harness, ...options }, body => this.#command("/v1/sessions", "start", body, undefined, {}, signal));

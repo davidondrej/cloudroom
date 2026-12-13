@@ -301,9 +301,9 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "director",
     pluginId: "director",
     defaultEnabled: false,
-    // Another computer can't steer this one's Director; the phone can (a session, not a machine).
-    // Fail closed so newly added write/steering RPCs can't slip past remote-host isolation.
-    refuseMachineRpcsExcept: ["get", "logs"],
+    // Another computer can't read or steer this one's Director; the phone can (a session, not a machine).
+    // Fail closed so no Director RPC can slip past remote-host isolation (#4434).
+    refuseMachineRpcsExcept: [],
     refuseMachineCli: true,
   },
 ];

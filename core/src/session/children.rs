@@ -42,6 +42,9 @@ impl Manager {
         if !session.strip_ai_co_authors() {
             input["strip_ai_co_authors"] = json!(false);
         }
+        if let Some(window) = session.codex_context_window() {
+            input["codex_context_window"] = json!(window);
+        }
         if let Some(system_prompt) = session.system_prompt() {
             input["system_prompt"] = json!(system_prompt);
         }
@@ -799,7 +802,20 @@ fn item(local: &Local, c: &Session) -> Value {
         let session = local.sessions.get(p);
         session.and_then(Session::thread_id).unwrap_or(p)
     });
-    json!({"id":c.session_id,"title":title(c),"harness":c.harness,"model":c.model,"reasoningLevel":reasoning,"state":c.state,"status":status(c.state.name(), busy),"busy":busy,"error":c.failure.clone().or_else(|| c.last_prompt_error.clone()),"archived":c.archived,"parent":parent.or(c.parent_thread()),"threadId":c.thread_id(),"projectId":c.project_id()})
+    let mut item = json!({"id":c.session_id,"title":title(c),"harness":c.harness,"model":c.model,"reasoningLevel":reasoning,"state":c.state,"status":status(c.state.name(), busy),"busy":busy,"error":c.failure.clone().or_else(|| c.last_prompt_error.clone()),"archived":c.archived,"parent":parent.or(c.parent_thread()),"threadId":c.thread_id(),"projectId":c.project_id()});
+    // A busy thread shows it is moving before its turn ends (#4402), also while its agent starts: times in ms, and the
+    // running turn's tool calls so far with the latest one, unless this Core restarted since the turn began.
+    if busy {
+        item["lastActivityAt"] = json!(c.last_activity);
+    }
+    if c.current_request.is_some()
+        && let (Some(started), tools, tool) = &c.turn_progress
+    {
+        item["turnStartedAt"] = json!(started);
+        item["toolCalls"] = json!(tools);
+        item["lastTool"] = json!(tool);
+    }
+    item
 }
 
 /// The shared child's parent session when `id` is the thread ID its `status` names that parent by, so a `tell` to it
@@ -819,6 +835,8 @@ fn this_thread(local: &Local, id: &str, parent: Option<Value>, missing: bool) ->
     if let Some(thread_id) = session.thread_id() {
         thread["id"] = json!(thread_id);
     }
+    // Messages accepted behind the running turn, so a thread doesn't archive itself over them (#4193).
+    thread["queuedMessageCount"] = json!(session.queue.len());
     // A child started in this sandbox (still one once detached) or a side chat keeps its parent here (relay.rs).
     if !session.shared_child() && fork_of(session).is_none() {
         match parent {
@@ -1050,6 +1068,9 @@ impl Manager {
             }
             if !p.strip_ai_co_authors() {
                 input["strip_ai_co_authors"] = json!(false);
+            }
+            if let Some(window) = p.codex_context_window() {
+                input["codex_context_window"] = json!(window);
             }
             if let Some(system_prompt) = p.system_prompt() {
                 input["system_prompt"] = json!(system_prompt);
@@ -1297,6 +1318,9 @@ impl Manager {
             }
             if !s.strip_ai_co_authors() {
                 input["strip_ai_co_authors"] = json!(false);
+            }
+            if let Some(window) = s.codex_context_window() {
+                input["codex_context_window"] = json!(window);
             }
             if let Some(system_prompt) = s.system_prompt() {
                 input["system_prompt"] = json!(system_prompt);
@@ -1590,12 +1614,15 @@ impl Manager {
         missing: bool,
         before: &Labels,
     ) -> Option<Value> {
+        // A secrets form or computer card still waiting on the user (#4193). Read before `local` is locked.
+        let asking = self.secrets.has_pending(id) || self.mac.pick.has_pending(id);
         let local = self.local.lock().unwrap();
         let parent = own
             .and_then(|o| o.get("parent"))
             .filter(|p| p.is_string() || p.is_null());
         let mut thread = this_thread(&local, id, parent.cloned(), missing)?;
         labelled(&mut thread, local.sessions.get(id)?, own, before);
+        thread["hasPendingInteraction"] = json!(asking);
         if let Some(main) = own.and_then(|o| o.get("sandboxThread")) {
             thread["sandboxThread"] = main.clone();
             thread["note"] = json!(BESIDE_NOTE);
@@ -1869,6 +1896,18 @@ mod tests {
             item(&local, &local.sessions["cr_sub_kid"])["id"],
             "cr_sub_kid"
         );
+        // #4193: a message queued behind the running turn shows, so a thread doesn't archive itself over it.
+        assert_eq!(
+            this_thread(&local, "cr_top", None, false).unwrap()["queuedMessageCount"],
+            0
+        );
+        let queued =
+            json!({"request_id":"q","command":"prompt","state":"accepted","input":{"text":"x"}});
+        local.append("cr_top", "receipt", queued, None).unwrap();
+        assert_eq!(
+            this_thread(&local, "cr_top", None, false).unwrap()["queuedMessageCount"],
+            1
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1907,6 +1946,61 @@ mod tests {
             text.contains("room-cli thread stop thr_kid") && text.contains("has not stopped it")
         );
         assert!(silent_children(&mut local, since + 2 * SILENT_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #4402: a busy child shows its turn moving, with its tool calls so far; a new turn starts over, an idle one hides it.
+    #[test]
+    fn a_busy_child_shows_its_turns_progress() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"child_s","command":"start","state":"accepted","input":{"parent_session":"top","prompt":"go"}});
+        local.append("kid", "receipt", start, None).unwrap();
+        let shown = |local: &Local| {
+            let c = item(local, &local.sessions["kid"]);
+            json!([
+                c["busy"],
+                c["lastActivityAt"].is_u64(),
+                c["turnStartedAt"].is_u64(),
+                c["toolCalls"],
+                c["lastTool"]
+            ])
+        };
+        // Its first prompt waits for the agent to start: busy, with no turn yet.
+        assert_eq!(shown(&local), json!([true, true, false, null, null]));
+        for (kind, data) in [
+            (
+                "state",
+                json!({"state":"starting_turn","request_id":"task_s"}),
+            ),
+            ("state", json!({"state":"running","request_id":"task_s"})),
+            // A Claude tool, a text block, an ACP agent's tool.
+            ("item_started", json!({"tool_name":"Bash"})),
+            ("item_started", json!({"tool_name":null})),
+            ("item_started", json!({"tool":{"title":"Read a.rs"}})),
+        ] {
+            local.append("kid", kind, data, None).unwrap();
+        }
+        assert_eq!(shown(&local), json!([true, true, true, 2, "Read a.rs"]));
+        // Codex: an MCP tool and a file edit count from its own frame, a message doesn't, and the record stays as is.
+        for item in [
+            json!({"type":"mcpToolCall","server":"s","tool":"lookup"}),
+            json!({"type":"agentMessage","text":"hi"}),
+            json!({"type":"fileChange","changes":[]}),
+        ] {
+            let frame = json!({"method":"item/started","params":{"item":item}});
+            let data = json!({"method":"item/started","tool_name":null});
+            let saved = local.append("kid", "item_started", data.clone(), Some(frame.to_string()));
+            assert_eq!(saved.unwrap().data, data);
+        }
+        assert_eq!(shown(&local), json!([true, true, true, 4, "fileChange"]));
+        let next = json!({"state":"running","request_id":"p2"});
+        local.append("kid", "state", next, None).unwrap();
+        assert_eq!(shown(&local), json!([true, true, true, 0, null]));
+        let idle = json!({"state":"idle"});
+        local.append("kid", "state", idle, None).unwrap();
+        assert_eq!(shown(&local), json!([false, false, false, null, null]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

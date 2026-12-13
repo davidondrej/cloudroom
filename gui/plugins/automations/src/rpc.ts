@@ -44,7 +44,7 @@ import {
 const cloudAutomationInputSchema = z
   .object({
     // "history": a Jev loop's runs for its dialog; they start no thread, so Review has none of them.
-    action: z.enum(["list", "create", "update", "run", "delete", "hook", "settings", "history"]),
+    action: z.enum(["list", "create", "update", "run", "delete", "hook", "settings", "history", "experimental_agents"]),
   })
   .passthrough();
 
@@ -431,7 +431,7 @@ export function createRpcHandlers(
       const result = await sdk.cloudroom.automations(
         input as Parameters<Cloud["automations"]>[0],
       );
-      if (input.action !== "list") forgetCloud();
+      if (input.action !== "list" && input.action !== "experimental_agents") forgetCloud();
       return input.action === "list"
         ? withCloudAgents(sdk.threads, result)
         : result;
@@ -473,7 +473,7 @@ export function createRpcHandlers(
             reasoning: input.reasoningLevel,
           };
       return sdk.cloudroom.automations({
-        action: "create",
+        action: "create", experimental_template: true,
         // A Cloud loop belongs to its project; no thread hosts it (ADR 20261101-004659).
         project: input.projectId,
         name: input.name,

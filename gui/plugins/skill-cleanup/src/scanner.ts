@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { CleanupConfig, HistoryEntry, Proposal, ScanSummary, SymlinkRecord } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -71,6 +71,27 @@ async function assertGlobalPath(candidate: string, homeDir: string, action: stri
   throw new Error(`Refused to ${action} path outside global skill roots: ${candidate}`);
 }
 
+// realpath that also works for missing paths and dangling links: follow links, resolve the nearest existing ancestor.
+async function realpathLoose(p: string, hops = 40): Promise<string> {
+  const abs = resolve(p);
+  const real = await realpath(abs).catch(() => null);
+  if (real || hops <= 0) return real ?? abs;
+  const link = await readlink(abs).catch(() => null);
+  // A link's target is relative to the real folder that holds it, not the path as written.
+  if (link !== null) return realpathLoose(resolve(await realpathLoose(dirname(abs), hops - 1), link), hops - 1);
+  const parent = dirname(abs);
+  return parent === abs ? abs : join(await realpathLoose(parent, hops - 1), basename(abs));
+}
+
+// Claude Code re-syncs its account/org skills here, so archiving it only comes back next scan.
+// Path-based, not existence-based: Claude can recreate synced/ between this check and the move.
+async function isClaudeSynced(candidate: string, homeDir: string): Promise<boolean> {
+  const synced = await realpathLoose(join(homeDir, ".claude/skills/synced"));
+  const real = await realpathLoose(candidate);
+  const raw = join(resolve(homeDir), ".claude/skills/synced"), path = resolve(candidate);
+  return real === synced || real.startsWith(synced + sep) || path === raw || path.startsWith(raw + sep);
+}
+
 async function moveDir(from: string, to: string): Promise<void> {
   await mkdir(dirname(to), { recursive: true });
   try {
@@ -128,6 +149,7 @@ export async function scanGlobalSkills(args: {
     if (!lst.isDirectory()) return;
 
     if (name === "synced") {
+      if (await isClaudeSynced(full, homeDir)) return;
       const nested = await countNestedSkillFiles(full);
       if (nested > 0) {
         duplicates.push({
@@ -208,6 +230,7 @@ export async function scanGlobalSkills(args: {
 export async function archiveProposal(args: { proposal: Proposal; homeDir: string; archiveRoot: string; now: number }): Promise<HistoryEntry> {
   const { proposal, homeDir, archiveRoot, now } = args;
   await assertGlobalPath(proposal.path, homeDir, "archive");
+  if (await isClaudeSynced(proposal.path, homeDir)) throw new Error(`Refused to archive Claude Code's synced skills folder: ${proposal.path}`);
   if (!(await exists(proposal.path))) throw new Error(`Skill folder no longer exists: ${proposal.path}`);
 
   const slug = proposal.skillName.replace(/[^a-zA-Z0-9._-]+/g, "_") || "skill";

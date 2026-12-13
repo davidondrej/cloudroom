@@ -800,10 +800,15 @@ export function AppSidebar({
             className={SIDEBAR_FOOTER_ACTION_CLASS}
             onNavigate={closeOnMobile}
           />
-          <SidebarUpdatesBadge onNavigate={closeOnMobile} />
+          {/* Mac-only on a phone: updating the Mac's tools and its computer access happen at the Mac. */}
+          {isCompactViewport ? null : (
+            <SidebarUpdatesBadge onNavigate={closeOnMobile} />
+          )}
           <CloudQueueChip />
           <CloudCapacityChip />
-          <MacAccessChip hidden={isHiddenHostedBody} />
+          {isCompactViewport ? null : (
+            <MacAccessChip hidden={isHiddenHostedBody} />
+          )}
         </SidebarMenu>
       </SidebarFooter>
       <SidebarResizeHandle

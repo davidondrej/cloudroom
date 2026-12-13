@@ -17,6 +17,7 @@ import {
 } from "./rules.js";
 
 const DEFAULT_COALESCE_MS = 2_000;
+const PHONES_MS = 10 * 60_000;
 // A Cloud loop run's own thread (recordCloudRun in the automations plugin) and what #704's alert remembers.
 const LOOP_RUN_TITLES = new Set(["Loop run", "Automation run"]);
 const ALERTED_KEY = "loop-runs-alerted";
@@ -55,6 +56,13 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
           "Show system notifications while the Cloudroom desktop app is running.",
         default: true,
       },
+      phoneText: {
+        type: "boolean",
+        label: "Show Local thread text on my phone",
+        description:
+          "Phone notifications for Local threads show the thread's title and first line. Off: they only say a Local thread finished or needs you, so its text stays on this computer.",
+        default: false,
+      },
     });
     const pending = new Map<
       string,
@@ -74,6 +82,38 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
         id: randomUUID(),
         ...message,
       } satisfies ClientNotification);
+    }
+
+    // A Local thread's notification also goes to the account's phones, through the website (ADR 20261119-190200).
+    // Cloud threads' come from their Core. Only when the account has a phone: the Mac asks that, with no thread data,
+    // at most every `PHONES_MS` or when a phone turns push on or off. Text only with `phoneText` on.
+    let phones: { any: boolean; until: number } | null = null;
+    async function anyPhones(): Promise<boolean> {
+      if (phones && now() < phones.until) return phones.any;
+      const answer = (await room.sdk.cloudroom
+        .phonePush({ action: "phones" })
+        .catch(() => null)) as { phones?: unknown } | null;
+      const count = answer?.phones;
+      phones = {
+        any: typeof count === "number" && count > 0,
+        until: now() + PHONES_MS,
+      };
+      return phones.any;
+    }
+    async function toPhones(
+      thread: { id: string },
+      notification: { kind: Exclude<Kind, "loop">; title: string; body: string },
+    ) {
+      if (!(await anyPhones())) return;
+      const { phoneText } = await settings.get();
+      await room.sdk.cloudroom.phonePush({
+        request_id: `local_${randomUUID().replaceAll("-", "")}`,
+        thread: thread.id,
+        kind: notification.kind,
+        ...(phoneText
+          ? { title: notification.title, text: notification.body }
+          : {}),
+      });
     }
 
     // Loop runs this app already alerted (#704): read once, saved one update at a time.
@@ -135,7 +175,6 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
       const loop = lookups.get(threadId)?.loop ?? null;
       lookups.delete(threadId);
       const channels = await enabledChannels();
-      if (channels.length === 0) return;
       const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
       if (thread === null) return;
       const openInteraction =
@@ -147,8 +186,17 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
       const notification = resolveNotification(thread, loop ? { ...events, bodies: { ...events.bodies, loop: loop.text } } : events, openInteraction);
       if (notification === null || !running) return;
       const { kind, ...message } = notification;
-      if (kind === "loop" && loop) return publishLoop(loop, { ...message, threadId, channels });
-      publish({ ...message, threadId, channels });
+      // This computer's alerts only with a channel on; a Local thread's phones get theirs either way.
+      if (channels.length > 0) {
+        if (kind === "loop" && loop) return publishLoop(loop, { ...message, threadId, channels });
+        publish({ ...message, threadId, channels });
+      }
+      // Loop alerts are Cloud runs; their phone push comes from Core.
+      if (thread.executionTarget !== "cloud" && kind !== "loop") {
+        await toPhones(thread, { kind, ...message }).catch((error: unknown) => {
+          room.log.warn(`Phone notification not sent: ${errorMessage(error)}`);
+        });
+      }
     }
 
     function queue(threadId: string, kind: Kind, body: string): void {
@@ -193,6 +241,10 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
 
     room.rpc.register(pushNotificationsRpcContract, {
       "notifications.test": ({ channel }) => sendTest(channel),
+      "notifications.phonesChanged": () => {
+        phones = null;
+        return { ok: true as const };
+      },
     });
 
     room.cli.register({

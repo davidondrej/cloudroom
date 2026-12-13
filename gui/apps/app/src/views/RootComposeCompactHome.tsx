@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import { OverflowFade } from "@/components/ui/overflow-fade";
 import {
   MOBILE_RECENT_LABEL_HEIGHT_PX,
@@ -28,6 +28,9 @@ export function getCompactHomeScrollViewportTop({
     regionHeight - composerHeight - COMPACT_HOME_SCROLLED_BAND_PX,
   );
 }
+
+/** True inside the phone home's composer: it rests as one slim row until tapped (Doop vwxL6aQxdm feedback). */
+export const CompactHomeComposerContext = createContext(false);
 
 interface RootComposeCompactHomeProps {
   children: ReactNode;
@@ -95,11 +98,13 @@ export function RootComposeCompactHome({
       <div
         ref={composerRef}
         data-testid="root-compose-compact-composer"
-        className="absolute inset-x-0 bottom-0 z-10"
+        className="absolute inset-x-0 bottom-0 z-10 [body[data-phone-search]_&]:hidden"
       >
         <OverflowFade placement="above" tone="background" size="lg" />
         <div className="bg-background pb-4">
-          <div className={COMPACT_HOME_COLUMN_CLASS}>{composer}</div>
+          <div className={COMPACT_HOME_COLUMN_CLASS}>
+            <CompactHomeComposerContext.Provider value>{composer}</CompactHomeComposerContext.Provider>
+          </div>
         </div>
       </div>
     </div>

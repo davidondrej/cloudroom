@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 202
+
+Bigger context windows for Codex (2026-12-13)
+
+### Changes
+
+- Choose how much context Codex keeps, up to 828k tokens on models that support it, in Settings → Agents → Limits.
+- Loop templates pick an agent you are signed in to, and a paused loop offers to switch to one that works.
+- You can sign in on your phone without a computer connected and use your Cloud threads.
+- On your phone, Local threads stay in the sidebar while your Mac is off.
+- The phone app gets a simpler message box and full-screen search.
+- Hermes runs in Cloud threads without a Local install, and installs on your computer only when you click Install.
+- Pi stops when you press Stop during startup, and a retry no longer sends your prompt twice.
+- Security fixes.
+
 ## 201
 
 Voice Recordings Survive Interruptions (2026-12-12)

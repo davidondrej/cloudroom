@@ -301,6 +301,46 @@ fn reads_leave_no_git_lfs_hooks_in_the_checkout() {
     );
 }
 
+/// Git 2.54+ runs hooks named in config, which `core.hooksPath` doesn't reach. From Git 2.55, a hook named after the
+/// event makes `hook.<event>.enabled=false` turn off only that one, so reads turn each hook off by name.
+#[test]
+fn reads_run_no_config_hooks() {
+    let repo = Repo::new("config-hooks");
+    let version = repo.git(&["version"]);
+    let mut numbers = version
+        .trim_start_matches("git version ")
+        .split('.')
+        .map(|number| number.parse::<u32>().unwrap_or(0));
+    if (numbers.next(), numbers.next()) < (Some(2), Some(54)) {
+        eprintln!("Skipped: {version} has no config hooks.");
+        return;
+    }
+    repo.write("a.txt", "one\n");
+    repo.commit("one");
+    repo.git(&["config", "hook.post-index-change.command", "true"]);
+    repo.git(&["config", "hook.tidy.event", "post-index-change"]);
+    // Hooks run in the checkout. "#": Git passes the hook's own arguments after the command.
+    repo.git(&["config", "hook.tidy.command", "touch .git/ran #"]);
+    let ran = repo.0.join(".git/ran");
+    repo.git(&["read-tree", "HEAD"]);
+    fs::remove_file(&ran).expect("Git runs the hook");
+    // Untracked, so reads mark it intent-to-add in a copy of the index.
+    repo.write("b.txt", "two\n");
+    repo.json(&["diff", "uncommitted"]);
+    // `git config` alone reads GIT_CONFIG's file, so it must not hide the repository's hooks.
+    let status = git_command(env!("CARGO_BIN_EXE_cloudroom"))
+        .args(["git", "status"])
+        .env("GIT_CONFIG", "/dev/null")
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(!ran.exists());
+
+    repo.git(&["config", "hook.a=b.command", "true"]);
+    assert_eq!(repo.code(&["status"]), 8);
+}
+
 #[test]
 fn a_branch_compares_against_its_base() {
     let repo = Repo::new("branch");

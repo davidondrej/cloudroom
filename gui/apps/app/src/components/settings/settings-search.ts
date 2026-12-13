@@ -256,6 +256,9 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Maximum automatic wait", "retry subscription limit reset hours wait"],
     ["Switch provider at a limit", "loops fallback claude codex subscription limit"],
   ]),
+  ...entries("limits", "Codex context window", [
+    ["Codex context window", "codex context window 258k 272k 475k 500k 828k 872k 1m model_context_window tokens"],
+  ]),
   ...entries("limits", "Auto-compact", [
     ["Auto-compact", "compact context window tokens threshold limit percentage"],
     ["Harness default", "compact claude code own default off"],

@@ -1,4 +1,7 @@
-import { StrictMode, useEffect, useLayoutEffect } from "react";
+import { Icon } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { LaunchHandoff } from "@/components/LaunchHandoff";
+import { StrictMode, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { COMPUTER } from "@cloudroom/domain";
 import { createRoot } from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -200,6 +203,51 @@ function SkillsOwnerNotice() {
   return null;
 }
 
+const subscribeOnline = (changed: () => void) => {
+  window.addEventListener("online", changed);
+  window.addEventListener("offline", changed);
+  return () => {
+    window.removeEventListener("online", changed);
+    window.removeEventListener("offline", changed);
+  };
+};
+
+/** A phone with no network (Airplane mode) shows its saved copy silently; this says so until the network is back: an
+ *  amber banner drops in (Doop vwxL6aQxdm, design C), then after a few seconds settles into a small pill, so the
+ *  header's buttons under it work again. */
+function OfflinePill() {
+  const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine, () => true);
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    setSettled(false);
+    if (online) return;
+    const timer = window.setTimeout(() => setSettled(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [online]);
+  if (online) return null;
+  // Wide windows get the small pill only. The phone banner lets taps through to the header under it, and settles on its own.
+  return (
+    <>
+      <div role="status" className={cn("pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top)+50px)] z-50 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-400/40 bg-[color-mix(in_oklch,var(--color-amber-400)_16%,var(--background))] px-3 py-1 text-xs font-medium text-amber-600 dark:text-amber-300 shadow-sm duration-200 animate-in fade-in motion-reduce:animate-none", !settled && "max-md:hidden")}>
+        <Icon name="WifiOff" className="size-3.5" aria-hidden />
+        Offline
+      </div>
+      {settled ? null : (
+        <div
+          role="status"
+          className="pointer-events-none fixed inset-x-3 top-[calc(env(safe-area-inset-top)+8px)] z-50 flex items-start gap-3 rounded-2xl border border-amber-400/40 bg-[color-mix(in_oklch,var(--color-amber-400)_16%,var(--background))] px-4 py-3 shadow-lg duration-300 animate-in fade-in slide-in-from-top-8 motion-reduce:animate-none md:hidden"
+        >
+          <Icon name="WifiOff" className="mt-0.5 size-5 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden />
+          <span className="min-w-0">
+            <span className="block text-sm font-semibold text-amber-600 dark:text-amber-300">You're offline</span>
+            <span className="block text-sm text-amber-700/90 dark:text-amber-200/80">Showing what you saw last. You can send again once you're back.</span>
+          </span>
+        </div>
+      )}
+    </>
+  );
+}
+
 function render() {
   root.render(
     <StrictMode>
@@ -210,6 +258,8 @@ function render() {
           <AppBrowserRouter>
             <App />
             <AppToaster />
+            {isPhoneRelay() && !viewingOtherMac() && <OfflinePill />}
+            <LaunchHandoff />
             {macIsOff() ? (
               <CloudModeNotice />
             ) : (

@@ -84,6 +84,8 @@ interface ActiveRecording {
 const MIN_RECORDING_DURATION_MS = 1_000;
 const CHUNK_TIMESLICE_MS = 2_000;
 const RECORDING_BITS_PER_SECOND = 24_000;
+// The server and website transcribe at most 25 MiB; the spare MiB covers the last chunk and upload overhead (#3708).
+const MAX_RECORDING_BYTES = 24 * 1024 * 1024;
 
 const HTML_DOCUMENT_PATTERN = /<!doctype html|<html[\s>]/i;
 
@@ -840,6 +842,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       const chunks: Blob[] = [];
       const startedAtMs = Date.now();
       let chunkSeq = 0;
+      let recordedBytes = 0;
       let recorderErrored = false;
       let stopped = false;
 
@@ -851,6 +854,18 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         if (event.data.size > 0) {
           chunks.push(event.data);
           void saveVoiceChunk(id, chunkSeq++, event.data);
+          recordedBytes += event.data.size;
+          // At the limit, stop as the Stop button does, so what was recorded still transcribes.
+          if (
+            recordedBytes >= MAX_RECORDING_BYTES &&
+            recorder.state === "recording"
+          ) {
+            recording.deliver = onTranscriptRef.current;
+            recorder.stop();
+            appToast.warning("Voice recording stopped at the length limit", {
+              description: "What you recorded is saved and being transcribed.",
+            });
+          }
         }
       };
 
@@ -946,6 +961,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     }
   }, [
     isSupported,
+    onTranscriptRef,
     options,
     unsupportedReason,
     preferredAudioInputDeviceId,

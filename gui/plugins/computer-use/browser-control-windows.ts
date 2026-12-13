@@ -28,6 +28,11 @@ const WINDOWS_BROWSERS: Record<string, { progId: string; profile: string; exe: s
     profile: join("Chromium", "User Data"),
     exe: join("Chromium", "Application", "chrome.exe"),
   },
+  "com.vivaldi.vivaldi": {
+    progId: "vivaldihtm",
+    profile: join("Vivaldi", "User Data"),
+    exe: join("Vivaldi", "Application", "vivaldi.exe"),
+  },
 };
 
 export function windowsProfilePath(bundleId: string, localAppData: string): string | null {

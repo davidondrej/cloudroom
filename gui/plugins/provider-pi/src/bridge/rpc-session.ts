@@ -276,6 +276,10 @@ export class PiRpcSession {
     let constructing = true;
     const onExtensionUiRequest = this.options.onExtensionUiRequest;
     const localProvidersEnv = await buildPiLocalProvidersEnv();
+    if (this.closed) {
+      for (const file of scratchFiles) rmSync(file, { force: true });
+      throw new Error("Pi session stopped");
+    }
     const child = new PiRpcChild({
       cwd: this.options.cwd,
       env: buildPiChildEnv({

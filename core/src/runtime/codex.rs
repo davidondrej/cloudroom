@@ -103,6 +103,9 @@ pub(super) async fn start(handle: &Handle, fork: Option<&super::Fork>) -> io::Re
         params["config"] = json!({"model_reasoning_effort":reasoning});
     }
     plain_chat(handle, &mut params);
+    if let Some(window) = handle.codex_context_window {
+        params["config"]["model_context_window"] = json!(window);
+    }
     if let Some(turn) = fork.and_then(|f| f.last_turn_id.as_ref()) {
         params["lastTurnId"] = json!(turn);
     }
@@ -253,6 +256,9 @@ pub(super) async fn rewind(handle: &Handle, input: &Value) -> io::Result<Value> 
     // Without these, the fork falls back to Codex's own sandbox, which cannot run in Cloud sandboxes.
     let mut params = json!({"threadId":handle.native()?,"approvalPolicy":"never","sandbox":"danger-full-access"});
     plain_chat(handle, &mut params);
+    if let Some(window) = handle.codex_context_window {
+        params["config"]["model_context_window"] = json!(window);
+    }
     if let Some(id) = input["last_turn_id"]
         .as_str()
         .or_else(|| input["lastTurnId"].as_str())
@@ -495,11 +501,16 @@ impl Adapter for Protocol {
         {
             state.last_text = text.to_owned();
         }
-        let mut events = vec![Event::Record {
-            kind: if root { kind } else { "native_event" },
-            data: json!({"method":method,"item_id":params["itemId"].as_str().or_else(||params.pointer("/item/id").and_then(Value::as_str)),"request_id":params["item"]["clientId"],"delta":params["delta"],"text":params["item"]["text"],"tool_name":params["item"]["command"],"output":params["item"]["aggregatedOutput"],"status":params["item"]["status"],"usage":usage}),
-            native: Some(raw),
-        }];
+        let mut events = Vec::new();
+        // Codex resends the whole turn's diff after every edit, megabytes each, and no app shows it: kept, it
+        // filled a sandbox's disk (#4392). Each edit's own change still comes with its `item/completed`.
+        if method != "turn/diff/updated" {
+            events.push(Event::Record {
+                kind: if root { kind } else { "native_event" },
+                data: json!({"method":method,"item_id":params["itemId"].as_str().or_else(||params.pointer("/item/id").and_then(Value::as_str)),"request_id":params["item"]["clientId"],"delta":params["delta"],"text":params["item"]["text"],"tool_name":params["item"]["command"],"output":params["item"]["aggregatedOutput"],"status":params["item"]["status"],"usage":usage}),
+                native: Some(raw),
+            });
+        }
         if let Some((id, turn)) = &mut self.compaction {
             if value["id"].as_u64() == Some(*id) && value.get("error").is_some() {
                 self.compaction = None;
@@ -900,6 +911,22 @@ mod tests {
         assert!(ended("cyberPolicy"));
         assert!(ended("misalignmentPolicyViolation"));
         assert!(!ended("serverOverloaded"));
+    }
+
+    #[test]
+    fn a_turns_running_diff_is_not_kept_in_history() {
+        let profile = HarnessConfig {
+            binary: "codex".into(),
+            home: "/nonexistent".into(),
+            model: "gpt-6.2-astra".into(),
+            provider: None,
+        };
+        let mut codex = Protocol::new(&profile, None, None);
+        let frame = json!({"method":"turn/diff/updated","params":{"threadId":"x","turnId":"t","diff":"+".repeat(1 << 20)}});
+        let events = codex
+            .receive(&frame, frame.to_string(), &mut Progress::default())
+            .unwrap();
+        assert!(events.is_empty());
     }
 
     #[test]

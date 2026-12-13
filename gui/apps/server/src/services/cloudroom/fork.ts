@@ -1,5 +1,6 @@
 import { CLOUD_NATIVE_FORK_PROVIDERS as FORK_HARNESSES, COMPUTER, ENV_GUARD, findLocalPathProjectSourceForHost, PERSONAL_PROJECT_ID, stripGitUrlCredentials, type GitBranchSelection, type PromptInput } from "@cloudroom/domain";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
@@ -7,7 +8,7 @@ import { promisify } from "node:util";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
 import { events, findLastCompletedRootStoredTurn, findLastRootStoredTurnStarted, getEnvironment, getThread, listProjectSourcesByProjectIds, listStoredTurnCompletedRowsByTurnIds, type DbConnection, type EnvironmentRow } from "@cloudroom/db";
 import type { Thread, ThreadCreateOrigin } from "@cloudroom/domain";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
 import { restoreParkedWorktree } from "../environments/environment-engine.js";
 import { gitShell, msysPathToWindows } from "@cloudroom/process-utils";
 import { z } from "zod";
@@ -511,24 +512,26 @@ export async function sourceCode(from: CloudroomClient, workspace: string, id: s
   }, workspace, id);
 }
 
-/** Runs a script on this computer, every `git` in it with `gitSafetyArgs` (#2189). Windows uses Git for Windows' shell,
- *  which prints MSYS paths such as `/c/Users/…`. */
-async function localShell(script: string): Promise<string> {
+/** Runs a script on this computer, every `git` in it with `gitSafetyArgs` (#2189) and without `workspace`'s config hooks,
+ *  which those can't name. Windows uses Git for Windows' shell, which prints MSYS paths such as `/c/Users/…`. */
+async function localShell(script: string, workspace: string): Promise<string> {
   const settings = gitSafetyArgs().filter((arg) => arg !== "-c");
   const git = Object.fromEntries([["GIT_CONFIG_COUNT", String(settings.length)], ...settings.flatMap((setting, index) => {
     const at = setting.indexOf("=");
     return [[`GIT_CONFIG_KEY_${index}`, setting.slice(0, at)], [`GIT_CONFIG_VALUE_${index}`, setting.slice(at + 1)]];
   })]);
-  if (process.platform !== "win32") return (await exec("sh", ["-c", script], { env: { ...process.env, ...git }, maxBuffer: 1024 * 1024 })).stdout;
+  // A folder that is gone runs no Git: the script's `cd` into it exits first.
+  const hooksOff = async (env: NodeJS.ProcessEnv) => existsSync(workspace) ? withConfigHooksOff(workspace, env) : env;
+  if (process.platform !== "win32") return (await exec("sh", ["-c", script], { env: await hooksOff({ ...process.env, ...git }), maxBuffer: 1024 * 1024 })).stdout;
   const shell = await gitShell();
-  return (await exec(shell.command, ["-c", script], { env: { ...shell.env, ...git }, maxBuffer: 1024 * 1024, windowsHide: true })).stdout;
+  return (await exec(shell.command, ["-c", script], { env: await hooksOff({ ...shell.env, ...git }), maxBuffer: 1024 * 1024, windowsHide: true })).stdout;
 }
 
 async function localCode(workspace: string, id: string): Promise<Code | null> {
   if (await exec("git", [...gitSafetyArgs(), "-C", workspace, "rev-parse", "-q", "--verify", "HEAD"], { windowsHide: true }).then(() => false, () => true)) return null;
   const windows = process.platform === "win32";
   return packCode({
-    run: localShell,
+    run: (script) => localShell(script, workspace),
     read: async (path) => windows ? readFile(msysPathToWindows(path)) : (await exec("cat", [path], { encoding: "buffer", maxBuffer: 1024 * 1024 * 1024 })).stdout,
     remove: (path) => windows ? rm(msysPathToWindows(path), { force: true }) : exec("rm", ["-f", path]),
   }, workspace, id);
@@ -649,7 +652,7 @@ export async function localForkBranch(workspace: string, checkout: string): Prom
       `[ "${repo(workspace)}" = "${repo(checkout)}" ] 2>/dev/null || exit 0`,
       ...snapshotScript(`refs/heads/${branch}`, true),
       "echo ok",
-    ].join("\n"));
+    ].join("\n"), workspace);
     return out.trim() === "ok" ? branch : null;
   } catch (error) {
     const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";

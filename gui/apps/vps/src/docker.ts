@@ -24,6 +24,11 @@ const PIDS_LIMIT = 8192;
 // All sandboxes share this systemd slice; the installer caps it at 90% of the VPS's memory, so together they can't
 // starve the VPS itself. Only with Docker's systemd cgroup driver (the default on current Debian and Ubuntu).
 const SLICE = "cloudroom.slice";
+// Sandboxes' own bridge network (#4435). On Docker's default bridge they could reach each other's ports, and with
+// NET_RAW ARP-spoof each other and this VPS to read the Core tokens it sends them. Here no traffic passes between
+// sandboxes, and they drop NET_RAW, so none can forge ARP or sniff. The internet, DNS, and Core's loopback port work.
+const NETWORK = "cloudroom-sandboxes";
+const ICC = "com.docker.network.bridge.enable_icc";
 
 export type Status = "running" | "stopped" | "missing";
 export type ExecResult = { exitCode: number | null; stdout: string | null; timedOut: boolean };
@@ -81,6 +86,46 @@ export async function list(prefix: string): Promise<{ name: string; status: Stat
     .filter((each) => each.name.startsWith(prefix));
 }
 
+/** The sandboxes' network's ID. Made when missing: on first use, or after `docker network prune` removed it while
+ *  every sandbox was stopped. A network of that name that lets sandboxes reach each other is refused, never changed.
+ *  Calls at the same time share one lookup, since Docker before 25 can make two networks with the same name. */
+let networking: Promise<string> | null = null;
+function sandboxNetwork(): Promise<string> {
+  networking ??= findOrMakeNetwork().finally(() => {
+    networking = null;
+  });
+  return networking;
+}
+
+async function findOrMakeNetwork(): Promise<string> {
+  let found = await api("GET", `/networks/${NETWORK}`);
+  if (found.status === 404) {
+    const made = await api("POST", "/networks/create", {
+      Name: NETWORK,
+      CheckDuplicate: true,
+      Driver: "bridge",
+      Labels: { [LABEL]: "true" },
+      Options: { [ICC]: "false" },
+    });
+    // 409: another call made it meanwhile, so it is checked like any found one.
+    if (made.status !== 409)
+      return json<{ Id: string }>(
+        await ok(Promise.resolve(made), "Create network"),
+      ).Id;
+    found = await api("GET", `/networks/${NETWORK}`);
+  }
+  const network = json<{
+    Id: string;
+    Driver?: string;
+    Options?: Record<string, string> | null;
+  }>(await ok(Promise.resolve(found), "Inspect network"));
+  if (network.Driver !== "bridge" || network.Options?.[ICC] !== "false")
+    throw new Error(
+      `The Docker network ${NETWORK} lets sandboxes reach each other. Remove it with: docker network rm ${NETWORK}`,
+    );
+  return network.Id;
+}
+
 // Creates are one at a time, so two never take the same port.
 let creating: Promise<unknown> = Promise.resolve();
 /** Creates not done yet. A remove marks its sandbox's, so a create that
@@ -100,6 +145,7 @@ export function create(name: string, image: string): Promise<{ created: boolean 
     while (used.has(port)) port += 1;
     if (port > PORTS.last) throw new Error("This VPS has no free sandbox ports left.");
     const memory = Math.floor((await memoryInfo()).total * 0.9);
+    await sandboxNetwork();
     const body = {
       Image: await usableImage(image),
       Cmd: ["sleep", "infinity"],
@@ -114,6 +160,8 @@ export function create(name: string, image: string): Promise<{ created: boolean 
         PidsLimit: PIDS_LIMIT,
         ...((await hostInfo()).CgroupDriver === "systemd" ? { CgroupParent: SLICE } : {}),
         RestartPolicy: { Name: "no" },
+        NetworkMode: NETWORK,
+        CapDrop: ["NET_RAW"],
       },
     };
     const removed = () =>
@@ -267,8 +315,36 @@ export async function prune(image?: string, fallback = true): Promise<void> {
 /** Starts the sandbox if needed and returns the host port its Core listens on. */
 export async function start(name: string): Promise<number> {
   const found = await ok(api("GET", `/containers/${named(name)}/json`), "Inspect");
-  const info = json<{ State: { Running: boolean }; Config: { Labels: Record<string, string> } }>(found);
-  if (!info.State.Running) await ok(api("POST", `/containers/${name}/start`), "Start");
+  const info = json<{
+    State: { Running: boolean };
+    Config: { Labels: Record<string, string> };
+    NetworkSettings?: {
+      Networks?: Record<string, { NetworkID?: string }> | null;
+    };
+  }>(found);
+  if (!info.State.Running) {
+    // Sandboxes made before #4435 keep the default bridge (and NET_RAW) until they are made again, so none joins
+    // this network able to ARP-spoof it. One here whose network was pruned and made again still names the old one,
+    // which Docker refuses to start: it joins the new one.
+    const joined = info.NetworkSettings?.Networks?.[NETWORK];
+    if (joined) {
+      const id = await sandboxNetwork();
+      if (joined.NetworkID && joined.NetworkID !== id) {
+        await ok(
+          api("POST", `/networks/${NETWORK}/disconnect`, {
+            Container: name,
+            Force: true,
+          }),
+          "Leave old network",
+        );
+        await ok(
+          api("POST", `/networks/${NETWORK}/connect`, { Container: name }),
+          "Join network",
+        );
+      }
+    }
+    await ok(api("POST", `/containers/${name}/start`), "Start");
+  }
   return Number(info.Config.Labels["cloudroom.port"]);
 }
 

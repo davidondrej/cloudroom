@@ -43,6 +43,7 @@ import { CloudLoginBanner } from "./CloudLoginBanner";
 import { ProviderLoginListener } from "@/components/settings/ProviderLoginButton";
 import { runAppUpdateCheck } from "@/components/settings/app-update-check-store";
 import { CloudPausedBanner } from "./CloudPausedBanner";
+import { RenewalBanner } from "./RenewalBanner";
 import { OtherMacStatus } from "./OtherMacStatus";
 import { resourceRouteLabelAtom } from "./resourceRouteLabelAtom";
 import { AppPageHeader } from "./AppPageHeader";
@@ -289,6 +290,8 @@ function BackToAppChip({ to, className }: { to: string; className: string }) {
 interface SidebarTriggerOverlayProps {
   backToAppRoutePath: string | null;
   chipInTopBar: boolean;
+  /** The page's own header sits below the banners (home, threads, plugin panels): a closed sidebar's toggle moves down with it. */
+  belowBanners: boolean;
   reserveMacosTrafficLights: boolean;
   usesDesktopChrome: boolean;
 }
@@ -296,6 +299,7 @@ interface SidebarTriggerOverlayProps {
 function SidebarTriggerOverlay({
   backToAppRoutePath,
   chipInTopBar,
+  belowBanners,
   reserveMacosTrafficLights,
   usesDesktopChrome,
 }: SidebarTriggerOverlayProps) {
@@ -403,6 +407,7 @@ function SidebarTriggerOverlay({
       }}
       className={cn(
         "fixed top-[env(safe-area-inset-top)] left-[env(safe-area-inset-left)]",
+        belowBanners && !isSidebarShowing && "mt-[var(--room-update-banner-height,0px)]",
         CHROME_ROW_CLASS,
         BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
         onCardClass,
@@ -875,6 +880,7 @@ export function AppLayout({ children }: AppLayoutProps) {
                     <DesktopUpdateBanner />
                     <LowDiskBanner />
                     <CloudPausedBanner />
+                    <RenewalBanner />
                     <CloudLoginBanner
                       threadId={threadId ?? null}
                       onLoops={
@@ -894,6 +900,7 @@ export function AppLayout({ children }: AppLayoutProps) {
               <SidebarTriggerOverlay
                 backToAppRoutePath={backToAppRoutePath}
                 chipInTopBar={backChipInTopBar}
+                belowBanners={!showHeader}
                 reserveMacosTrafficLights={reserveMacosTrafficLights}
                 usesDesktopChrome={usesDesktopChrome}
               />

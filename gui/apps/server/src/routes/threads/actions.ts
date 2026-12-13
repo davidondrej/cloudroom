@@ -39,6 +39,7 @@ import {
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { getGateAuthKind } from "../../request-context.js";
+import { assertMachineThreadAllowed } from "../../machine-access-guard.js";
 import {
   emitPluginMessageCancelled,
   emitPluginThreadUnarchived,
@@ -277,6 +278,9 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.send, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    // A remote host may only name its own threads as sender, or their notices wake Mac threads (#4433).
+    if (payload.senderThreadId)
+      assertMachineThreadAllowed(deps, context, payload.senderThreadId);
     if (isStandaloneBuiltinTeleportCommand(payload.input)) {
       if (getGateAuthKind(context) === "machine") {
         throw new ApiError(
@@ -335,6 +339,8 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.createQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (payload.senderThreadId)
+      assertMachineThreadAllowed(deps, context, payload.senderThreadId);
     await adoptMovedThreadAttachments(deps, {
       threadId: thread.id,
       projectId: thread.projectId,

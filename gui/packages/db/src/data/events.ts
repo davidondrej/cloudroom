@@ -2524,7 +2524,7 @@ export function getLatestStoredRateLimitsEventForProvider(
 }
 
 export function listStoredTurnInputAcceptedRowsByClientRequestIds(
-  db: DbConnection,
+  db: DbQueryConnection,
   args: ListStoredTurnInputAcceptedRowsByClientRequestIdsArgs,
 ): StoredEventRow[] {
   if (args.clientRequestIds.length === 0) {
@@ -2552,7 +2552,7 @@ export function listStoredTurnInputAcceptedRowsByClientRequestIds(
 }
 
 export function listStoredTurnRejectedRowsByClientRequestIds(
-  db: DbConnection,
+  db: DbQueryConnection,
   args: ListStoredTurnRejectedRowsByClientRequestIdsArgs,
 ): StoredEventRow[] {
   if (args.clientRequestIds.length === 0) {

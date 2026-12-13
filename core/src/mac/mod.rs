@@ -223,6 +223,10 @@ pub struct Mac {
     waiting: AtomicUsize,
     /// When the last one ended: a big copy's next piece, or a retry, starts a moment later (`GRACE`).
     ended: Mutex<Option<Instant>>,
+    /// `/v1/vm/run` commands running here (the Compute API's exec and files, `room-cli vm run`), and when one last
+    /// started or ended, in Unix ms. The dashboard and the drain count them, so a sandbox never sleeps under one.
+    vm_running: AtomicUsize,
+    vm_last: AtomicU64,
     /// Active computer-pick cards and streams (#232).
     pub(crate) pick: pick::Picks,
 }
@@ -244,11 +248,39 @@ impl Default for Mac {
             last_ran: Mutex::default(),
             waiting: AtomicUsize::default(),
             ended: Mutex::default(),
+            vm_running: AtomicUsize::default(),
+            vm_last: AtomicU64::default(),
             pick: pick::Picks::default(),
         }
     }
 }
+/// Counts one `/v1/vm/run` command as running until it returns, however it ends.
+struct VmRun<'a>(&'a Mac);
+impl<'a> VmRun<'a> {
+    fn start(mac: &'a Mac) -> Self {
+        mac.vm_running.fetch_add(1, Ordering::Relaxed);
+        mac.vm_last
+            .store(crate::observability::now_ms(), Ordering::Relaxed);
+        Self(mac)
+    }
+}
+impl Drop for VmRun<'_> {
+    fn drop(&mut self) {
+        self.0
+            .vm_last
+            .store(crate::observability::now_ms(), Ordering::Relaxed);
+        self.0.vm_running.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 impl Mac {
+    /// `/v1/vm/run` commands running now.
+    pub(crate) fn vm_running(&self) -> usize {
+        self.vm_running.load(Ordering::Relaxed)
+    }
+    /// When a `/v1/vm/run` command last started or ended (Unix ms), or 0.
+    pub(crate) fn vm_last(&self) -> u64 {
+        self.vm_last.load(Ordering::Relaxed)
+    }
     /// Commands waiting on the Mac, or 1 for `GRACE` after the last one ended.
     pub(crate) fn waiting(&self) -> usize {
         let count = self.waiting.load(Ordering::Relaxed);
@@ -1228,6 +1260,7 @@ fn agent_router() -> Router<Arc<Manager>> {
         .merge(crate::session::automation::agent_routes())
         .merge(crate::computer_use::agent_routes())
         .merge(crate::gpu::agent_routes())
+        .merge(crate::hosting::agent_routes())
         .layer(DefaultBodyLimit::max(BODY))
 }
 
@@ -1311,6 +1344,13 @@ async fn vm_run_raw(
 }
 
 async fn execute(m: &Manager, run: Run, stdin: Vec<u8>, gated: bool) -> Result<Json<Value>> {
+    // Counted under the drain's lock, like a Mac command: a drain that begins later waits for it, and a sandbox going
+    // to sleep starts none.
+    let Some(_running) = m.unless_draining(|| VmRun::start(&m.mac)) else {
+        return Err(conflict(
+            "This sandbox is going to sleep, so the command did not run. Try again.",
+        ));
+    };
     let home = &m.config.account_home;
     let folder = run.cwd.as_ref().map_or(home.clone(), |d| home.join(d));
     if !folder.is_dir() {

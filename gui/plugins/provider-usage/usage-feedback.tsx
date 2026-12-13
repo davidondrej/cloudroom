@@ -24,8 +24,9 @@ export function offlineUsageMessage(
   machine: UsageMachine,
   hasUsage: boolean,
 ): string {
+  // A phone with its Mac off sends the saved answer's age as the machine's error ("Saved from your Mac 2h ago.").
   return hasUsage
-    ? `${machine.displayName} is offline. Showing the last available update.`
+    ? `${machine.displayName} is offline. ${machine.error ?? "Showing the last available update."}`
     : `${machine.displayName} is offline. Usage will refresh when it reconnects.`;
 }
 

@@ -1,5 +1,9 @@
 # APIs To Audit
 
+## Loop template connections
+
+`sdk.cloudroom.automations({ action: "experimental_agents" })` lists provider IDs with a saved Cloud login. `experimental_template: true` rechecks the chosen login before saving a project template or repairing a paused loop. A saved login can still expire.
+
 ## Local inference detection (`@cloudroom/plugin-sdk/provider-bridge`)
 
 `experimental_detectLocalInference`, `experimental_isLocalProviderId`, and `experimental_syncHermesLocalProvidersConfig` let provider bridges (such as Pi and ACP/Hermes) probe localhost inference servers (Ollama, LM Studio, llama.cpp, vLLM, MLX) and expose local models without mutating user cloud configs. Audit engine timeouts, custom base URL configuration, and cross-plugin contract before stabilizing.

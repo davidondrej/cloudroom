@@ -198,3 +198,13 @@ it("apply lists an MCP server shared by name only, or one that still holds a key
     }
   });
 });
+
+it("export skips a plugin setting too long for a setup, instead of failing with HTTP 500 (#4306)", async () => {
+  await withTestHarness(async (harness) => {
+    (cloudroom(harness.deps).sandboxes as unknown as Record<string, unknown>).account = async () => null;
+    const acp = { id: "provider-acp", enabled: true, provenance: "builtin", hasSettings: true };
+    const exporting = { runCliCommand: async () => ({ exitCode: 1, stdout: "" }), list: () => [acp], getSettings: async () =>
+      ({ schema: { customAgents: {}, label: {} }, values: { customAgents: "x".repeat(5_000), label: "kept" } }) } as unknown as PluginService;
+    expect((await exportSetupBundle(harness.deps, exporting)).plugins).toEqual([{ id: "provider-acp", enabled: true, provenance: "builtin", settings: { label: "kept" } }]);
+  });
+});

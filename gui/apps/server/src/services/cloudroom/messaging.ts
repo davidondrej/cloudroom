@@ -182,6 +182,9 @@ export class CloudMessaging {
           ...payload, ...workspace, provider: remoteModel?.provider,
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
+          ...(this.rt.host.getAppSettings().codexContextWindow !== null
+            ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! }
+            : {}),
           system_prompt: this.rt.host.buildSystemPrompt(made.id, made.projectId, this.rt.sandboxes.vpsConnected, projectNote, !sandbox, tx),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),

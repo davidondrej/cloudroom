@@ -119,9 +119,12 @@ export interface ThreadSearchResults {
 export interface SearchThreadsWithPendingInteractionStateArgs {
   query: string;
   limitPerGroup: number;
-  /** Both narrow the matches before `limitPerGroup` cuts them. */
+  /** Narrow the matches before `limitPerGroup` cuts them. */
   projectId?: string;
   hasParent?: boolean;
+  hostId?: string;
+  excludeCloud?: boolean;
+  excludeOriginPluginId?: string;
 }
 
 export interface UpsertThreadTitleSearchSegmentsArgs {
@@ -159,6 +162,9 @@ interface ListThreadSearchMatchRowsArgs {
   tokenMatches: readonly ThreadSearchTokenMatch[];
   projectId?: string;
   hasParent?: boolean;
+  hostId?: string;
+  excludeCloud?: boolean;
+  excludeOriginPluginId?: string;
 }
 
 interface ThreadSearchMatchRow {
@@ -518,6 +524,9 @@ export interface ListThreadsOptions {
   offset?: number;
   includeHidden?: boolean;
   includeMentionableHidden?: boolean;
+  hostId?: string;
+  excludeCloud?: boolean;
+  excludeOriginPluginId?: string;
 }
 
 type ThreadRow = typeof threads.$inferSelect;
@@ -525,6 +534,9 @@ type ThreadRow = typeof threads.$inferSelect;
 export interface ListThreadsForProjectsOptions {
   projectIds: readonly string[];
   archived?: boolean;
+  hostId?: string;
+  excludeCloud?: boolean;
+  excludeOriginPluginId?: string;
 }
 
 export interface PinThreadArgs {
@@ -839,6 +851,18 @@ function buildListThreadsFilters(options: ListThreadsOptions) {
       : options.hasParent === false
         ? isNull(threads.parentThreadId)
         : undefined,
+    options.hostId !== undefined
+      ? eq(environments.hostId, options.hostId)
+      : undefined,
+    options.excludeCloud === true
+      ? ne(threads.executionTarget, "cloud")
+      : undefined,
+    options.excludeOriginPluginId !== undefined
+      ? or(
+          isNull(threads.originPluginId),
+          ne(threads.originPluginId, options.excludeOriginPluginId),
+        )
+      : undefined,
   ].filter((value) => value !== undefined);
 }
 
@@ -854,6 +878,18 @@ function buildListThreadsForProjectsFilters(
       : options.archived === false
         ? isNull(threads.archivedAt)
         : undefined,
+    options.hostId !== undefined
+      ? eq(environments.hostId, options.hostId)
+      : undefined,
+    options.excludeCloud === true
+      ? ne(threads.executionTarget, "cloud")
+      : undefined,
+    options.excludeOriginPluginId !== undefined
+      ? or(
+          isNull(threads.originPluginId),
+          ne(threads.originPluginId, options.excludeOriginPluginId),
+        )
+      : undefined,
   ].filter((value) => value !== undefined);
 }
 
@@ -1134,6 +1170,18 @@ function listThreadSearchMatchRows(
       : args.hasParent
         ? sql`AND t.parent_thread_id IS NOT NULL`
         : sql`AND t.parent_thread_id IS NULL`;
+  const joinEnvironment =
+    args.hostId === undefined
+      ? sql``
+      : sql`JOIN environments AS e ON e.id = t.environment_id`;
+  const onHost =
+    args.hostId === undefined ? sql`` : sql`AND e.host_id = ${args.hostId}`;
+  const nonCloud =
+    args.excludeCloud === true ? sql`AND t.execution_target != 'cloud'` : sql``;
+  const excludeOriginPlugin =
+    args.excludeOriginPluginId === undefined
+      ? sql``
+      : sql`AND (t.origin_plugin_id IS NULL OR t.origin_plugin_id != ${args.excludeOriginPluginId})`;
 
   return db.all<ThreadSearchMatchRow>(sql`
     WITH matched_segments AS MATERIALIZED (
@@ -1161,10 +1209,14 @@ function listThreadSearchMatchRows(
         MAX(t.archived_at IS NOT NULL) AS archived
       FROM token_matches
       JOIN threads AS t ON t.id = token_matches.threadId
+      ${joinEnvironment}
       WHERE t.deleted_at IS NULL
         AND t.visibility = 'visible'
         ${inProject}
         ${withParent}
+        ${onHost}
+        ${nonCloud}
+        ${excludeOriginPlugin}
       GROUP BY threadId
       HAVING COUNT(*) = ${args.tokenMatches.length}
     ),
@@ -1287,6 +1339,9 @@ function hydrateThreadSearchGroup(
 
 export interface HydrateExternalThreadSearchArgs {
   hasParent?: boolean;
+  hostId?: string;
+  excludeCloud?: boolean;
+  excludeOriginPluginId?: string;
   limitPerGroup: number;
   projectId?: string;
   query: string;
@@ -1348,6 +1403,16 @@ export function hydrateThreadSearchFromExternalMatches(
       : args.hasParent
         ? isNotNull(threads.parentThreadId)
         : isNull(threads.parentThreadId),
+    args.hostId !== undefined ? eq(environments.hostId, args.hostId) : undefined,
+    args.excludeCloud === true
+      ? ne(threads.executionTarget, "cloud")
+      : undefined,
+    args.excludeOriginPluginId !== undefined
+      ? or(
+          isNull(threads.originPluginId),
+          ne(threads.originPluginId, args.excludeOriginPluginId),
+        )
+      : undefined,
   ].filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
 
   const liveThreads = threadWithPendingInteractionBaseQuery(db)
@@ -1419,6 +1484,11 @@ export function searchThreadsWithPendingInteractionState(
     tokenMatches,
     ...(args.projectId !== undefined ? { projectId: args.projectId } : {}),
     ...(args.hasParent !== undefined ? { hasParent: args.hasParent } : {}),
+    ...(args.hostId !== undefined ? { hostId: args.hostId } : {}),
+    ...(args.excludeCloud === true ? { excludeCloud: true } : {}),
+    ...(args.excludeOriginPluginId !== undefined
+      ? { excludeOriginPluginId: args.excludeOriginPluginId }
+      : {}),
   });
 
   return {
@@ -1460,6 +1530,10 @@ export interface CountThreadsOptions {
   includeHidden?: boolean;
   /** Also count mentionable hidden root threads (past Director chats) alongside visible ones. */
   includeMentionableHidden?: boolean;
+  /** Exclude Cloud threads. */
+  excludeCloud?: boolean;
+  /** Exclude threads created by a specific plugin (e.g., Director). */
+  excludeOriginPluginId?: string;
   /** Only threads created at or after this time (ms since epoch). */
   createdAfter?: number;
 }
@@ -1516,6 +1590,15 @@ export function countThreads(
           : eq(threads.parentThreadId, options.parent.parentThreadId),
     options.hostId !== undefined
       ? eq(environments.hostId, options.hostId)
+      : undefined,
+    options.excludeCloud === true
+      ? ne(threads.executionTarget, "cloud")
+      : undefined,
+    options.excludeOriginPluginId !== undefined
+      ? or(
+          isNull(threads.originPluginId),
+          ne(threads.originPluginId, options.excludeOriginPluginId),
+        )
       : undefined,
     options.createdAfter !== undefined
       ? gte(threads.createdAt, options.createdAfter)

@@ -426,7 +426,7 @@ export class CloudAutomations {
       }
       if (method === "cloud_automations") {
         const action = typeof input.action === "string" ? input.action : "";
-        if (action !== "list") this.invalidateList();
+        if (action !== "list" && action !== "experimental_agents") this.invalidateList();
         const result = await cloudApi.automations(input);
         return ok(action === "list" ? this.enrichList(result) : result);
       }
@@ -481,7 +481,7 @@ export class CloudAutomations {
               reasoning: input.reasoningLevel,
             };
         const result = await cloudApi.automations({
-          action: "create",
+          action: "create", experimental_template: true,
           project: input.projectId,
           name: input.name,
           prompt: input.prompt,

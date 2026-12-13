@@ -709,6 +709,7 @@ struct Start {
     workspace_name: Option<String>,
     command_guard_enabled: Option<bool>,
     strip_ai_co_authors: Option<bool>,
+    codex_context_window: Option<u64>,
     system_prompt: Option<String>,
     /// Starts a child thread in this parent's folder; it inherits the parent's settings.
     parent_session: Option<String>,
@@ -1124,6 +1125,7 @@ async fn start(
             || body.title.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some()
         {
@@ -1156,6 +1158,7 @@ async fn start(
             || body.workspace_name.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some();
         let disallowed_copy = !fork.fresh
@@ -1197,6 +1200,7 @@ async fn start(
             || body.provider.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some()
             || body.thread_id.is_some()
@@ -1231,6 +1235,14 @@ async fn start(
             "prompt and title require parent_session",
         ));
     }
+    if body
+        .codex_context_window
+        .is_some_and(|w| !(100_000..=872_000).contains(&w))
+    {
+        return Err(session::Error::Conflict(
+            "codex_context_window must be between 100000 and 872000",
+        ));
+    }
     let (id, receipt) = manager
         .start(
             body.request_id,
@@ -1242,6 +1254,7 @@ async fn start(
                 body.provider,
                 body.command_guard_enabled,
                 body.strip_ai_co_authors,
+                body.codex_context_window,
                 body.system_prompt,
                 body.parent_thread,
                 (body.thread_id, body.project_id),

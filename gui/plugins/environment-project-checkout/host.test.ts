@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { experimental_createHostEntryHarness } from "@cloudroom/plugin-sdk/testing/host";
+import { runGit } from "room-environment-provider-host/git";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCheckoutHostEntry } from "./host.js";
 
@@ -149,6 +151,48 @@ describe("checkout host entry", () => {
     expect((await git(repo, "rev-parse", "--abbrev-ref", "HEAD")).trim()).toBe(
       "main",
     );
+    await harness.experimental_dispose();
+  });
+
+  it("runs the checkout's own clean filter on the switch the user starts, not on automatic Git (#3721)", async () => {
+    const { repo, dataDir } = await createRepository();
+    const ran = join(dataDir, "filter-ran");
+    // Like nbstripout: the clean filter drops outputs, so a same-size rerun is clean.
+    await writeFile(
+      join(dataDir, "strip.sh"),
+      `#!/bin/sh\ntouch "${ran}"\ngrep -v '^OUTPUT' || true\n`,
+      { mode: 0o755 },
+    );
+    await git(repo, "config", "filter.strip.clean", join(dataDir, "strip.sh"));
+    await writeFile(join(repo, ".gitattributes"), "*.ipynb filter=strip\n");
+    await writeFile(join(repo, "nb.ipynb"), "cell\nOUTPUT 1\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-m", "notebook");
+    await git(repo, "branch", "release");
+    await writeFile(join(repo, "nb.ipynb"), "cell\nOUTPUT 2\n");
+    const later = new Date(Date.now() + 5_000);
+    await utimes(join(repo, "nb.ipynb"), later, later);
+    await rm(ran);
+
+    const automatic = await runGit(
+      ["--no-optional-locks", "status", "--porcelain=v1"],
+      { cwd: repo },
+    );
+    expect(automatic.stdout).toContain("nb.ipynb");
+    expect(existsSync(ran)).toBe(false);
+
+    const harness = createHarness(dataDir);
+    expect(
+      await harness.experimental_call("inspectCheckout", { path: repo }),
+    ).toMatchObject({ hasUncommittedChanges: false });
+    expect(
+      await harness.experimental_call("attach", {
+        operationId: "filtered",
+        path: repo,
+        branch: { kind: "existing", name: "release" },
+      }),
+    ).toMatchObject({ status: "attached", branchName: "release" });
+    expect(existsSync(ran)).toBe(true);
     await harness.experimental_dispose();
   });
 

@@ -1,0 +1,28 @@
+---
+name: hosting
+description: Deploy static web apps and upload app files on *.cloudroom.page with `room-cli deploy` and `room-cli storage`. Paid plans only, billed in Cloud Credits.
+---
+
+# Cloudroom Hosting
+
+Host static web apps on `*.cloudroom.page`.
+Store app assets in R2 without leaving Cloudroom.
+
+## Rules
+
+- Paid plans only in V1.
+- New sites are private by default. Existing sites keep their visibility on redeploy.
+- Pass `--public` only when the user asks for a public link.
+- Caps: 100 MB per deploy, 2,000 files per deploy, 20 sites per user, 5 GB total app storage.
+
+## Commands
+
+- `room-cli deploy [dir] [--name SLUG] [--public]` deploys a built static folder (auto-detects `dist/`, `build/`, `out/`, or `.` with `index.html`).
+- `room-cli deploy list` lists hosted sites.
+- `room-cli deploy public SLUG` makes a site public.
+- `room-cli deploy private SLUG` makes a site private.
+- `room-cli deploy rename OLD NEW` changes the subdomain.
+- `room-cli deploy delete SLUG` deletes the site and its files.
+- `room-cli storage put FILE [--site SLUG] [--key PATH]` uploads one asset and prints its `https://SLUG.cloudroom.page/_storage/PATH` URL.
+- `room-cli storage list [--site SLUG]` lists stored assets.
+- `room-cli storage delete KEY [--site SLUG]` deletes one stored asset.

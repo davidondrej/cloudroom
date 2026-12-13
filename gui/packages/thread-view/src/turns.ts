@@ -798,6 +798,7 @@ function markPlanLimitSwitches(
   };
   walk(rows);
 
+  const limitProviders = new Map<string, string>();
   const marks = new Map<
     string,
     NonNullable<TimelineNonOperationSystemRow["planLimitSwitch"]>
@@ -838,6 +839,9 @@ function markPlanLimitSwitches(
     let before: TimelineRow | undefined;
     for (const r of flat) {
       if (r.sourceSeqEnd >= meta.seq) continue;
+      // The first switch after a limit identifies its agent. Only the last stopped turn gets the takeover note.
+      if (isPlanLimitRow(r) && !limitProviders.has(r.id)) limitProviders.set(r.id, from);
+      if (r.kind === "system" && r.systemKind === "operation" && r.operationKind === "warning") continue;
       if (
         r.kind === "turn" &&
         flat.some(
@@ -871,7 +875,7 @@ function markPlanLimitSwitches(
     }
   }
 
-  if (marks.size === 0 && accountMarks.size === 0) return rows;
+  if (limitProviders.size === 0 && accountMarks.size === 0) return rows;
 
   const applyMarks = (list: TimelineRow[]): TimelineRow[] =>
     list.map((r) => {
@@ -881,7 +885,8 @@ function markPlanLimitSwitches(
       if (r.kind !== "system" || r.systemKind !== "error") return r;
       const harness = marks.get(r.id);
       const account = accountMarks.get(r.id);
-      if (!harness && !account) return r;
+      const provider = limitProviders.get(r.id);
+      if (!harness && !account) return provider ? { ...r, planLimitProvider: provider } : r;
       return {
         ...r,
         ...(harness ? { planLimitSwitch: harness } : {}),

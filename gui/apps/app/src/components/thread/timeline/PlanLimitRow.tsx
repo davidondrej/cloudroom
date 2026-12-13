@@ -27,7 +27,6 @@ import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { sdk } from "@/lib/sdk";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
-import { useThread } from "@/hooks/queries/thread-queries";
 import {
   getProviderIconInfo,
   getProviderIconTintStyle,
@@ -85,6 +84,7 @@ export function PlanLimitRow({
   rowId,
   rowAt,
   threadId,
+  limitProvider,
   switched,
   refusal = false,
   title,
@@ -96,6 +96,8 @@ export function PlanLimitRow({
   /** When the limit stopped the turn (ms). */
   rowAt: number;
   threadId: string;
+  /** The agent that hit the limit, once a later switch named it. */
+  limitProvider?: string | undefined;
   /** The thread already moved to another agent with resend: the card shows it picking up. */
   switched?: PlanLimitSwitch | undefined;
   /** The provider refused the work instead of hitting a limit. */
@@ -296,7 +298,7 @@ export function PlanLimitRow({
   if (!stopped) {
     return (
       <PlanLimitPastRow
-        threadId={threadId}
+        provider={limitProvider ?? thread.providerId}
         rowAt={rowAt}
         refusal={refusal}
         title={title}
@@ -720,24 +722,23 @@ export function PlanLimitSwitchedRow({
 
 /** An earlier or running plan-limit / refusal row without a switch: one quiet line, like AuthFailureRow. */
 export function PlanLimitPastRow({
-  threadId,
+  provider,
   rowAt,
   refusal = false,
   title,
   detail = null,
   className,
 }: {
-  threadId: string;
+  provider: string | undefined;
   rowAt?: number | undefined;
   refusal?: boolean | undefined;
   title?: string | undefined;
   detail?: string | null;
   className?: string;
 }) {
-  const thread = useThread(threadId).data;
   const agentOf = useAgentOf();
   const [showDetail, setShowDetail] = useState(false);
-  const providerId = pastLimitProvider(title, detail, thread?.providerId);
+  const providerId = provider ?? pastLimitProvider(title, detail);
   const agent = providerId ? agentOf(providerId) : null;
   const name = agent?.name ?? "Agent";
   const reset = refusal ? null : detailReset(detail, rowAt);
@@ -894,6 +895,7 @@ function providerNamedInLimit(text: string): string | undefined {
     return "codex";
   }
   if (/^Cursor's plan limit\b/mu.test(text)) return "acp-cursor";
+  if (/^Kimi Code failed the turn:/mu.test(text)) return "acp-kimi";
   if (/^Pi's plan limit\b/mu.test(text)) return "pi";
   if (
     /^(?:Individual|Third-party) quota reached\b/imu.test(text) ||
@@ -907,7 +909,6 @@ function providerNamedInLimit(text: string): string | undefined {
 function pastLimitProvider(
   title: string | undefined,
   detail: string | null,
-  fallback: string | undefined,
 ): string | null {
   const named =
     providerNamedInLimit(title ?? "") ?? providerNamedInLimit(detail ?? "");
@@ -916,6 +917,7 @@ function pastLimitProvider(
   const evidence = `${title ?? ""}\n${detail ?? ""}`;
   if (evidence.includes("claude.ai/settings/usage")) return "claude-code";
   if (evidence.includes("chatgpt.com/codex")) return "codex";
+  if (evidence.includes("https://www.kimi.com/settings/subscription")) return "acp-kimi";
 
   const text = (detail ?? title ?? "").trimStart();
   if (
@@ -926,13 +928,14 @@ function pastLimitProvider(
   ) {
     return "claude-code";
   }
-  return fallback ?? null;
+  return null;
 }
 
 const FALLBACK_AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   "acp-cursor": "Cursor",
+  "acp-kimi": "Kimi Code",
   pi: "Pi",
   "acp-antigravity": "Antigravity",
 };

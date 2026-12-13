@@ -15,6 +15,7 @@ import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-nav
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { rawStringLocalStorage } from "@/lib/browser-storage";
 import { useCard } from "@/lib/popups";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import { localHostStatusAtom } from "@/lib/system-config-atoms";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { useAsyncAtomValue } from "@/lib/use-async-atom-value";
@@ -34,9 +35,11 @@ export const BANNER_CLASS = "app-banner";
 
 // Window-pinned controls (e.g. the home right-panel toggle) read this to sit below the banners.
 const shownBanners = new Set<HTMLDivElement>();
-function publishBannersHeight() {
+function bannersHeight() {
+  return [...shownBanners].reduce((sum, banner) => sum + banner.offsetHeight, 0);
+}
+function publishBannersHeight(height = bannersHeight()) {
   const style = document.documentElement.style;
-  const height = [...shownBanners].reduce((sum, banner) => sum + banner.offsetHeight, 0);
   if (shownBanners.size) style.setProperty(HEIGHT_VAR, `${height}px`);
   else style.removeProperty(HEIGHT_VAR);
 }
@@ -45,7 +48,11 @@ export function publishBannerHeight(element: HTMLDivElement | null) {
   if (!element) return;
   shownBanners.add(element);
   publishBannersHeight();
+  // The renewal notice wraps in narrow windows and shrinks when payment succeeds.
+  const stop = typeof ResizeObserver === "undefined" ? undefined
+    : observeSharedResize(element, { read: bannersHeight, write: publishBannersHeight });
   return () => {
+    stop?.();
     shownBanners.delete(element);
     publishBannersHeight();
   };

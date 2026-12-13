@@ -4,10 +4,7 @@ import {
   reasoningEffortsForLevels,
 } from "@cloudroom/domain";
 import type { AvailableModel, PromptInput, ReasoningLevel } from "@cloudroom/domain";
-import {
-  detectLocalInference,
-  syncHermesLocalProvidersConfig,
-} from "@cloudroom/process-utils/local-models";
+import { syncHermesLocalProvidersConfig } from "@cloudroom/process-utils/local-models";
 import { acpLaunchSpecSchema, type AcpLaunchSpec } from "../launch-spec.js";
 import {
   BRIDGE_INBOUND_REQUEST_METHODS,
@@ -3555,11 +3552,8 @@ async function handleModelList(
     !process.env.VITEST &&
     process.env.ROOM_DISABLE_LOCAL_MODELS !== "1"
   ) {
-    const local = await detectLocalInference({ autoStartManaged: true }).catch(() => null);
-    if (local) {
-      const changed = await syncHermesLocalProvidersConfig(local).catch(() => false);
-      if (changed) invalidateSessionDiscoveredModels();
-    }
+    const changed = await syncHermesLocalProvidersConfig().catch(() => false);
+    if (changed) invalidateSessionDiscoveredModels();
   }
   const discovery =
     params.listCommand === undefined && params.agent

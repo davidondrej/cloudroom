@@ -11,7 +11,7 @@ import { fetchWithAppSurface } from "@/lib/app-surface";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 import { getThreadRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
-import { openUpgrade } from "@/lib/upgrade-prompt";
+import { inNativeApp, openUpgrade } from "@/lib/upgrade-prompt";
 
 
 // Settings → Analytics: when Cloud Credits were used, the first tab (design A, David 2026-11-08). The same wave as the
@@ -271,13 +271,13 @@ export function CreditsUsageSection() {
             <div className="text-[11px] tracking-[0.08em] text-muted-foreground uppercase">Left</div>
             <div className="mt-1 flex items-center justify-between gap-2">
               <span className="truncate font-mono text-xl text-foreground tabular-nums">{left === null ? "—" : n(left)}</span>
-              <button
+              {!inNativeApp() && <button
                 type="button"
                 onClick={() => openUpgrade("analytics_credits")}
                 className="shrink-0 border border-primary/60 px-1.5 leading-5 text-xs text-primary-text hover:bg-primary/10"
               >
                 + buy more
-              </button>
+              </button>}
             </div>
           </div>
           <Stat label="Busiest day" value={busiest && busiest[1] > 0 ? busiest[0] : "—"} />

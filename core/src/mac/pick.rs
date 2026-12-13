@@ -82,6 +82,16 @@ pub struct MacAccessAnswer {
 }
 
 impl Picks {
+    /// A computer pick or Mac-access card for this session still waits on the user.
+    pub(crate) fn has_pending(&self, session: &str) -> bool {
+        let picks = self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.session == session);
+        picks || (self.ask_pending.lock().unwrap().values()).any(|p| p.session == session)
+    }
     /// A record stream sent this `computer_pick` record to an app that shows the card.
     pub(crate) fn sent(&self, id: &str) {
         if let Some(sent) = (self.pending.lock().unwrap())

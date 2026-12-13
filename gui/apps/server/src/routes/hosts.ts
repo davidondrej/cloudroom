@@ -23,7 +23,7 @@ import {
 import type { PluginService } from "../services/plugins/plugin-service.js";
 import { observeProviderUpdates } from "../services/system/provider-auto-update.js";
 import { COMMAND_TIMEOUT_MS } from "../constants.js";
-import { ApiError } from "../errors.js";
+import { ApiError, errorToResponse } from "../errors.js";
 import {
   getGateAuthKind,
   type GateAuthHeaderReader,
@@ -62,6 +62,49 @@ function providerCliInstallEventsToNdjson(events: readonly unknown[]): string {
   return events.map((event) => `${JSON.stringify(event)}\n`).join("");
 }
 
+const textEncoder = new TextEncoder();
+// Well under undici's 300s headers and body timeouts, so a slow install never times out its caller (#4444).
+export const PROVIDER_CLI_INSTALL_KEEPALIVE_MS = 15_000;
+
+/** Sends the headers now and a blank line (which readers skip) every few seconds, then the install's lines. */
+function streamProviderCliInstall(lines: Promise<string>): Response {
+  let keepalive: ReturnType<typeof setInterval> | undefined;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (text: string) => {
+        try {
+          controller.enqueue(textEncoder.encode(text));
+        } catch {} // The client already left.
+      };
+      keepalive = setInterval(
+        () => send("\n"),
+        PROVIDER_CLI_INSTALL_KEEPALIVE_MS,
+      );
+      void lines
+        .then(
+          (text) => {
+            send(text);
+            try {
+              controller.close();
+            } catch {}
+          },
+          (error) => controller.error(error),
+        )
+        .finally(() => clearInterval(keepalive));
+    },
+    // The client left: the install runs on, as it did before this streamed.
+    cancel() {
+      clearInterval(keepalive);
+    },
+  });
+  return new Response(body, {
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
 function requireMutableHost(deps: AppDeps, hostId: string) {
   const host = getNonDestroyedHost(deps.db, hostId);
   if (!host) {
@@ -84,7 +127,7 @@ async function revokeConnectMachineCredential(
   deps: AppDeps,
   plugins: PluginService,
   machineId: string,
-): Promise<void> {
+): Promise<string | null> {
   try {
     const connectPlugin = plugins
       .list()
@@ -102,11 +145,11 @@ async function revokeConnectMachineCredential(
       { kind: "client" },
     );
     if (!result.ok) throw new Error(result.error.message);
+    return null;
   } catch (error) {
-    deps.logger.error(
-      { err: error, machineId },
-      `Host was removed locally, but its Cloudroom Connect machine credential could not be revoked. Its relay access stays until the ${COMPUTER} signs out of Cloudroom.`,
-    );
+    const message = `Host was removed locally, but its Cloudroom Connect machine credential could not be revoked. Its relay access stays until the ${COMPUTER} signs out of Cloudroom.`;
+    deps.logger.error({ err: error, machineId }, message);
+    return message;
   }
 }
 
@@ -288,12 +331,20 @@ export function registerHostRoutes(
     }
     updateHost(deps.db, deps.hub, hostId, { destroyedAt: Date.now() });
     deps.lifecycleDedupers.providerModelCatalogs.forgetHost(deps, hostId);
-    if (host.connectMachineId !== null) {
-      await revokeConnectMachineCredential(
-        deps,
-        plugins,
-        host.connectMachineId,
-      );
+    const revokeWarning =
+      host.connectMachineId !== null
+        ? await revokeConnectMachineCredential(
+            deps,
+            plugins,
+            host.connectMachineId,
+          )
+        : null;
+    if (revokeWarning !== null) {
+      return context.json({
+        ok: true,
+        removal: "failed",
+        message: revokeWarning,
+      } as const);
     }
     return context.json({ ok: true, removal: "removed" } as const);
   });
@@ -377,28 +428,40 @@ export function registerHostRoutes(
     assertUsableHostId(deps, { hostId });
     const started = Date.now();
     const prior = lastProviderInstallationStatus(deps, hostId, payload.provider);
-    const events = await runProviderCliInstall(deps, {
+    let accept: () => void = () => {};
+    const accepted = new Promise<void>((resolve) => {
+      accept = resolve;
+    });
+    const install = runProviderCliInstall(deps, {
       hostId,
       provider: payload.provider,
       actionKind: payload.actionKind,
+      onAccepted: accept,
     });
-    reportProviderCliInstallResult({
-      provider: payload.provider,
-      trigger: "manual",
-      action: payload.actionKind,
-      startedAt: started,
-      events,
-      fromVersion: prior?.currentVersion ?? null,
-      targetVersion: prior?.latestVersion ?? null,
-      saveToDb:
-        payload.provider === "claude-code" || payload.provider === "codex",
-    });
-    return new Response(providerCliInstallEventsToNdjson(events), {
-      headers: {
-        "content-type": "application/x-ndjson; charset=utf-8",
-        "cache-control": "no-store",
+    // An unknown provider or a missing bridge still answers with its own HTTP error.
+    await Promise.race([accepted, install]);
+    const lines = install.then(
+      (events) => {
+        reportProviderCliInstallResult({
+          provider: payload.provider,
+          trigger: "manual",
+          action: payload.actionKind,
+          startedAt: started,
+          events,
+          fromVersion: prior?.currentVersion ?? null,
+          targetVersion: prior?.latestVersion ?? null,
+          saveToDb:
+            payload.provider === "claude-code" || payload.provider === "codex",
+        });
+        return providerCliInstallEventsToNdjson(events);
       },
-    });
+      // The headers went out already: send the HTTP error as the last line, and the SDK throws it as before.
+      async (error: unknown) => {
+        const response = errorToResponse(error, deps.logger, context.req);
+        return `${JSON.stringify({ error: { status: response.status, body: await response.json() } })}\n`;
+      },
+    );
+    return streamProviderCliInstall(lines);
   });
 }
 

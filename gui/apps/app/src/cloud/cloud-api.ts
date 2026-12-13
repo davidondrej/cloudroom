@@ -10,6 +10,8 @@ export interface CloudThreadSummary {
   project_name: string | null;
   state: string;
   woke_at: string | null;
+  /** The date of a thread that never woke. */
+  created_at?: string | null;
   /** Missing from older websites and from create replies. */
   parent_thread_id?: string | null;
   harness?: string | null;
@@ -29,6 +31,17 @@ export interface CloudProjectSummary {
   default_harness: string | null;
   default_model: string | null;
   default_reasoning: string | null;
+}
+
+/** The account's Cloud Credits, as the website tells the Mac (`planUsage` in web/lib/sandbox/limits.ts). */
+export interface CloudUsage {
+  plan: string | null;
+  credits?: number | null;
+  credits_limit?: number;
+  resets_at?: string | null;
+  extra_credits?: number;
+  extra_credits_total?: number;
+  recheck_seconds?: number;
 }
 
 export interface CloudHistory {
@@ -98,6 +111,7 @@ export interface CloudApi {
   bootstrap(): Promise<CloudBootstrap>;
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
+  usage(): Promise<CloudUsage>;
   history(threadId: string, after: number): Promise<CloudHistory>;
   send(
     threadId: string,
@@ -218,6 +232,7 @@ export const cloudApi: CloudApi = {
         () => ({ projects: [] }),
       )
     ).projects,
+  usage: () => request<CloudUsage>("usage"),
   history: (threadId, after) =>
     request<CloudHistory>(`threads/${threadId}?after=${after}`, {
       signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),

@@ -13,7 +13,10 @@ import { Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
 import { inspectBrowserControl } from "./browser-control.js";
-import { detectWindowsDefaultBrowser } from "./browser-control-windows.js";
+import {
+  detectWindowsDefaultBrowser,
+  findWindowsBrowserExe,
+} from "./browser-control-windows.js";
 import {
   createHostEntry,
   driverEnv,
@@ -1721,6 +1724,43 @@ describe("browser control detection and setup", () => {
       });
       expect(windows.browserName).toBe(browserName);
     }
+
+    // 9. A default Vivaldi (VivaldiHTM.<hash>) is driven on Windows; on macOS it isn't, so another browser is offered (#4426).
+    for (const [platform, bundleId, browserName] of [
+      ["win32", "VivaldiHTM.7U2CDF7PWTQ7STPC7JS74YBEP4", "Vivaldi"],
+      ["darwin", "com.vivaldi.Vivaldi", "Google Chrome"],
+    ] as const) {
+      const vivaldi = await inspectBrowserControl({
+        platform,
+        home: "/lad",
+        detectDefault: async () => ({
+          bundleId,
+          name: "Vivaldi",
+          executablePath: null,
+        }),
+        readdir: async () => [],
+        readFile: async (p) =>
+          p === join("/lad", "Vivaldi", "User Data", "DevToolsActivePort")
+            ? "9333\n/ws\n"
+            : Promise.reject(err("ENOENT")),
+        accessReadable: async () => undefined,
+        probeTcp: async (port) => port === 9333,
+        probeCdpHttp: async () => false,
+      });
+      expect(vivaldi).toMatchObject({
+        browserName,
+        isDefault: platform === "win32",
+        ready: platform === "win32",
+      });
+    }
+    const vivaldiExe = join("/pf", "Vivaldi", "Application", "vivaldi.exe");
+    expect(
+      await findWindowsBrowserExe(
+        "com.vivaldi.vivaldi",
+        { PROGRAMFILES: "/pf" },
+        async (p) => p === vivaldiExe,
+      ),
+    ).toBe(vivaldiExe);
   });
 
   it("Windows reads UserChoiceLatest only once HashVersion says Windows uses it (#4204)", async () => {

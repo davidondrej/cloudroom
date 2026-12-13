@@ -1,5 +1,5 @@
 import {
-  clampPermissionModeToCeiling,
+  supportedPermissionMode,
   unofferedModelMessage,
 } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
@@ -50,14 +50,10 @@ export async function resolvePermissionMode(
   }
   if (requested !== undefined) return requested;
   if (ceiling !== undefined) {
-    const capped = clampPermissionModeToCeiling({
-      ceiling,
-      permissionMode: "full",
-      permissionModes: provider.capabilities.permissionModes,
-    });
+    const capped = supportedPermissionMode(ceiling, provider.capabilities.permissionModes);
     if (capped === null) {
       throw new Error(
-        `Provider ${providerId} has no permission mode at or below ${ceiling}, this thread's.`,
+        `Provider ${providerId} has no permission mode at or below ${ceiling}.`,
       );
     }
     return capped;

@@ -6,6 +6,18 @@ export const MANAGED_BRANCH_PREFIX_MAX_LENGTH = 64;
 
 export const DEFAULT_MANAGED_BRANCH_PREFIX = "room/";
 
+export const CODEX_CONTEXT_WINDOW_MIN = 100_000;
+export const CODEX_CONTEXT_WINDOW_MAX = 872_000;
+export const CODEX_CONTEXT_WINDOW_DEFAULT = 272_000;
+export const CODEX_CONTEXT_WINDOW_USABLE_RATIO = 0.95;
+
+export const codexContextWindowSchema = z
+  .number()
+  .int()
+  .min(CODEX_CONTEXT_WINDOW_MIN)
+  .max(CODEX_CONTEXT_WINDOW_MAX)
+  .nullable();
+
 export const managedBranchPrefixSchema = z
   .string()
   .max(MANAGED_BRANCH_PREFIX_MAX_LENGTH)
@@ -31,6 +43,8 @@ export const appSettingsSchema = z
     macCommandReviewEnabled: z.boolean().default(true),
     agentQuestionsEnabled: z.boolean().default(true),
     stripAiCoAuthorsEnabled: z.boolean().default(true),
+    /** Raw Codex CLI `model_context_window` override (100k–872k), or null for Codex's default. */
+    codexContextWindow: codexContextWindowSchema.default(null),
     providerAutoUpdate: z.array(z.string().min(1)).default([]),
     hiddenProviderIds: z.array(z.string().min(1)).default([]),
     /** Harness order dragged in Settings → Harness. Empty: the default first, then the most used. */
@@ -68,6 +82,7 @@ export const defaultAppSettings: AppSettings = {
   macCommandReviewEnabled: true,
   agentQuestionsEnabled: true,
   stripAiCoAuthorsEnabled: true,
+  codexContextWindow: null,
   providerAutoUpdate: [],
   hiddenProviderIds: [],
   customProviderOrder: [],
@@ -85,6 +100,7 @@ export const appSettingsUpdateSchema = z.union([
     macCommandReviewEnabled: z.boolean().optional(),
     agentQuestionsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
+    codexContextWindow: codexContextWindowSchema.optional(),
     providerAutoUpdate: z.array(z.string().min(1)).optional(),
     hiddenProviderIds: z.array(z.string().min(1)).optional(),
     customProviderOrder: z.array(z.string().min(1)).optional(),
@@ -100,6 +116,7 @@ export const appSettingsUpdateSchema = z.union([
     macCommandReviewEnabled: z.boolean().optional(),
     agentQuestionsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
+    codexContextWindow: codexContextWindowSchema.optional(),
     providerAutoUpdate: z.array(z.string().min(1)).optional(),
     hiddenProviderIds: z.array(z.string().min(1)).optional(),
     customProviderOrder: z.array(z.string().min(1)).optional(),

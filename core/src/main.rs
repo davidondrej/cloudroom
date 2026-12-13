@@ -19,6 +19,8 @@ Commands:
   preview       Show a web app through the user's browser
   computer-use  Control this sandbox's screen
   gpu           Rent a GPU box
+  deploy        Deploy a static web app to *.cloudroom.page
+  storage       Upload and manage hosted app files
   usage         Show the account's Cloud Credits
   feedback      Send Cloudroom a bug, friction, or idea
 
@@ -224,8 +226,30 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("deploy") {
+        match cloudroom::hosting::cli_deploy(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.first().map(String::as_str) == Some("storage") {
+        match cloudroom::hosting::cli_storage(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("--gpu-skill") {
         print!("{}", cloudroom::gpu::SKILL);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--hosting-skill") {
+        print!("{}", cloudroom::hosting::SKILL);
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--director-scan-skill") {

@@ -138,6 +138,7 @@ import {
   resolveProjectWorkspaceTarget,
 } from "../services/projects/project-workspace.js";
 import { findProjectLogo } from "../services/projects/project-logo.js";
+import { getCallerMachineHostId } from "../machine-access-guard.js";
 
 type ProjectResponseProjectFields = Omit<ProjectResponse, "sources">;
 const ATTACHMENT_CONTENT_CACHE_CONTROL = "private, immutable, max-age=31536000";
@@ -274,22 +275,35 @@ function parseProjectListIncludes(
 function buildProjectsWithThreadsResponse(
   deps: AppDeps,
   options: ProjectListOptions,
+  machineHostId: string | null = null,
 ): ProjectWithThreadsResponse[] {
   return buildProjectsWithThreadsResponseFromRows(
     deps,
     listDiscoverableProjects(deps, options),
+    machineHostId,
   );
 }
 
 function buildProjectsWithThreadsResponseFromRows(
   deps: AppDeps,
   projectRows: ProjectResponseProjectFields[],
+  machineHostId: string | null = null,
 ): ProjectWithThreadsResponse[] {
   const projects = buildProjectResponsesFromRows(deps, projectRows);
   const projectIds = projects.map((project) => project.id);
   const threadRows = listThreadsWithPendingInteractionStateForProjects(
     deps.db,
-    { archived: false, projectIds },
+    {
+      archived: false,
+      projectIds,
+      ...(machineHostId !== null
+        ? {
+            hostId: machineHostId,
+            excludeCloud: true,
+            excludeOriginPluginId: DIRECTOR_PLUGIN_ID,
+          }
+        : {}),
+    },
   );
   const threadResponses = toThreadListEntryResponses(deps, {
     threads: threadRows,
@@ -424,7 +438,10 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       includePersonal: query.includePersonal === "true",
     };
     if (includes.has("threads")) {
-      return context.json(buildProjectsWithThreadsResponse(deps, options));
+      const machineHostId = getCallerMachineHostId(deps, context);
+      return context.json(
+        buildProjectsWithThreadsResponse(deps, options, machineHostId),
+      );
     }
     return context.json(
       buildProjectResponsesFromRows(

@@ -215,10 +215,27 @@ export function createHostsArea({ transport }: CreateSdkAreaArgs): HostsArea {
         h()[":id"]["provider-clis"].install.$post({ param: { id: hostId }, json: { provider, actionKind } }),
       );
       const text: string = await res.text();
-      return text
-        .split(/\r?\n/u)
-        .filter((line) => line.trim().length > 0)
-        .map((line) => hostProviderCliInstallEventSchema.parse(JSON.parse(line)));
+      const events: HostProviderCliInstallResult = [];
+      for (const line of text.split(/\r?\n/u)) {
+        if (line.trim().length === 0) continue;
+        const parsed = JSON.parse(line) as {
+          error?: { status?: unknown; body?: unknown };
+        };
+        // The server streams the install, so a failure after its headers arrives as the last line (#4444).
+        if (typeof parsed.error?.status === "number") {
+          const { status, body } = parsed.error;
+          await transport.resolve(
+            Promise.resolve(
+              new Response(JSON.stringify(body), {
+                status,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          );
+        }
+        events.push(hostProviderCliInstallEventSchema.parse(parsed));
+      }
+      return events;
     },
     list: async (input) =>
       transport.readJson(

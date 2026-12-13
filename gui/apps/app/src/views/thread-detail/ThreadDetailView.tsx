@@ -13,7 +13,6 @@ import { fetchWithAppSurface } from "@/lib/app-surface";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { moveThreadDetailBootstrap } from "@/hooks/cache-owners/thread-detail-cache-owner";
-import { useMediaQuery } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
 import { useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
 import { useNavigate } from "react-router";
@@ -1139,8 +1138,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     });
   }, [navigate, selectionPromptDraft]);
   // Mobile PWA header is tight; show only the bug icon so the title keeps its room.
-  const isStandaloneApp = useMediaQuery("(display-mode: standalone)");
-  const showReportBugIconOnly = renderSecondaryPanelAsDrawer && isStandaloneApp;
   const [sentMessageEditSession, setSentMessageEditSession] =
     useState<SentMessageEditSession | null>(null);
   const [sentMessageEditHostElement, setSentMessageEditHostElement] =
@@ -2962,9 +2959,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         gitActions.threadGitActionDialog.onOpen(action.target);
       },
     }));
+  // A phone's header keeps its room for the title: Report a bug moves into the ⋯ menu.
   const responsiveHeaderActions = [
     ...responsiveWorkspaceActions,
     ...responsiveGitActions,
+    ...(renderSecondaryPanelAsDrawer
+      ? [{ icon: "Bug" as const, label: "Report a bug", onSelect: reportBug }]
+      : []),
   ];
   const timelineHeader = (
     <ThreadDetailHeader
@@ -2990,17 +2991,18 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       }
       shareButton={
         <>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
-            onClick={reportBug}
-            aria-label={showReportBugIconOnly ? "Report a bug" : undefined}
-          >
-            <Icon name="Bug" className="size-3.5" />
-            {showReportBugIconOnly ? null : "Report a bug"}
-          </Button>
+          {renderSecondaryPanelAsDrawer ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+              onClick={reportBug}
+            >
+              <Icon name="Bug" className="size-3.5" />
+              Report a bug
+            </Button>
+          )}
           <ThreadShareButton threadId={thread.id} />
         </>
       }

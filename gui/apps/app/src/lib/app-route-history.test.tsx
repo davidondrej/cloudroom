@@ -13,6 +13,7 @@ import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createStore, Provider as JotaiProvider } from "jotai";
 import { PluginContext } from "@/components/plugin/plugin-context";
+import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
 import { countPanes, findPaneByThread } from "@/lib/split-layout";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
@@ -371,6 +372,49 @@ describe("useRouteStateHistoryNavigation", () => {
       findPaneByThread(layout!.root, "t3")?.paneId,
     );
     await clickAndExpectPath("Native back", "/projects/p1/threads/t1");
+  });
+
+  it("expands a collapsed conversation when toThread opens it, plain or split", async () => {
+    const store = createStore();
+    const queryClient = new QueryClient();
+    for (const id of ["t2", "t3"]) {
+      queryClient.setQueryData(threadQueryKey(id), { id, projectId: "p1" });
+      store.set(getThreadConversationCollapsedAtom(id), true);
+    }
+    function ExpandHarness() {
+      const location = useLocation();
+      const pluginNavigate = useRoomNavigate();
+      return (
+        <div>
+          <div data-testid="path">{location.pathname}</div>
+          <button type="button" onClick={() => pluginNavigate.toThread("t2")}>
+            Open t2
+          </button>
+          <button
+            type="button"
+            onClick={() => pluginNavigate.toThread("t3", { split: true })}
+          >
+            Split t3
+          </button>
+        </div>
+      );
+    }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <JotaiProvider store={store}>
+          <MemoryRouter initialEntries={["/projects/p1/threads/t1"]}>
+            <PluginContext.Provider value="demo">
+              <ExpandHarness />
+            </PluginContext.Provider>
+          </MemoryRouter>
+        </JotaiProvider>
+      </QueryClientProvider>,
+    );
+
+    await clickAndExpectPath("Open t2", "/projects/p1/threads/t2");
+    await clickAndExpectPath("Split t3", "/projects/p1/threads/t3");
+    expect(store.get(getThreadConversationCollapsedAtom("t2"))).toBe(false);
+    expect(store.get(getThreadConversationCollapsedAtom("t3"))).toBe(false);
   });
 
   it("keeps Automations on its plugin panel route", async () => {

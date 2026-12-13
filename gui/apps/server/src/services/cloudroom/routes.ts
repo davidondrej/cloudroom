@@ -12,6 +12,7 @@ import { threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroo
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, isCloudThread } from "./commands.js";
+import { openHostedBrowserTab } from "./hosting-tab.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
@@ -525,7 +526,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // Cloud automations (ADR 0212): the website stores and runs them, so they keep running while this Mac is off.
   // A child Cloud thread shares its parent's sandbox, so the website gets the parent and the child's own session.
   app.post("/api/v1/cloudroom/account/automations", async (context) => {
-    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
+    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages", "experimental_agents"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
     let body: Record<string, unknown> = input;
     // A fresh-thread loop made from a project needs no thread: this Mac sends the project's settings (ADR 20261101-004659).
     // From a Local thread, with no Cloud thread to re-prompt, it is made from that thread's project.
@@ -616,6 +617,18 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_project_shares", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
+  // Phone push (ADR 20261119-190200): the push-notifications plugin's Local-thread notifications, sent to the website,
+  // whether the account has any (`phones`), and Connect's "Sign out all phones" (`forget`).
+  // Only this computer's own plugin: a remote host or phone must not send the owner's phones words of its own.
+  app.post("/api/v1/cloudroom/account/push", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: "Only this computer sends its phone notifications." }, 403);
+    const body = z.union([
+      z.object({ request_id: z.string().min(1).max(64), thread: z.string().min(1).max(64), kind: z.enum(["finished", "error", "question"]), title: z.string().max(200).optional(), text: z.string().max(400).optional() }).strict(),
+      z.object({ action: z.enum(["forget", "phones"]) }).strict(),
+    ]).parse(await context.req.json());
+    return context.json(await cloudroom(deps).sandboxes.push(body) as Record<string, unknown>);
+  });
+
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
@@ -637,6 +650,22 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (body.thread && reply.approval) service.gpuApprovals.show(body.thread, reply.approval);
     // A stop cancels a request that may still have its card open: close it now, not at the next minute's re-check.
     else if (body.thread && body.argv[0] === "stop") void service.gpuApprovals.recheck(body.thread);
+    return context.json(reply);
+  });
+  // Hosting V1 (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage` from Local threads.
+  app.post("/api/v1/cloudroom/account/hosting", async (context) => {
+    const body = z.object({ action: z.string().min(1).max(40), thread: z.string().max(100).optional() }).passthrough().parse(await context.req.json());
+    const { thread, ...forward } = body;
+    const reply = await cloudroom(deps).sandboxes.hosting(forward).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 402 || status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_hosting", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>;
+    if (body.action === "deploy-commit" && thread) {
+      const site = reply.site as { slug?: unknown; url?: unknown } | undefined;
+      if (typeof site?.slug === "string" && typeof site?.url === "string") {
+        try { openHostedBrowserTab(deps.db, (id, revealTabId) => deps.hub.notifyThread(id, ["tabs-changed"], { revealTabId }), thread, site.slug, site.url); } catch { /* best-effort */ }
+      }
+    }
     return context.json(reply);
   });
   // Cloudroom Agent (docs/scopes/cloudroom-agent.md): its plugin asks for a token that can only buy inference, signed

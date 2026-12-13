@@ -4,7 +4,7 @@ import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, asc, desc, eq, gt, sql, type SQL } from "drizzle-orm";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
 import {
   countClaimedQueuedThreadMessages,
   createEventId,
@@ -708,8 +708,10 @@ function carriedPath(root: string, path: string): string {
 async function carriedFiles(folder: string, carry: readonly string[]): Promise<string[]> {
   if (carry.length === 0) return [];
   const paths = ["--", ...carry.map((path) => carriedPath(folder, path))];
+  // `git diff` can rewrite the index, which runs the folder's config hooks unless they are off by name.
+  const env = await withConfigHooksOff(folder);
   const git = async (args: string[]) =>
-    (await exec("git", [...gitSafetyArgs(), "--literal-pathspecs", "-C", folder, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
+    (await exec("git", [...gitSafetyArgs(), "--literal-pathspecs", "-C", folder, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
   const [tracked, untracked] = await Promise.all([
     git(["diff", "--name-only", "--no-renames", "--relative", "-z", "HEAD", ...paths]),
     git(["ls-files", "--others", "--exclude-standard", "-z", ...paths]),

@@ -49,16 +49,16 @@ export function useReconnectState(provider: CloudLoginProvider | null): Reconnec
   return state;
 }
 
-/** Runs `then` a few seconds after an agent works in Cloud again: the website retries its paused loops meanwhile. */
-export function useCloudLoginFixed(then: () => void): void {
+/** Loop lists wait for Cloud to retry paused loops. Login previews can refresh immediately. */
+export function useCloudLoginFixed(then: () => void, delay = 5_000): void {
   const latest = useRef(then);
   latest.current = then;
   useEffect(() => {
     let timer = 0;
-    const fixed = () => { window.clearTimeout(timer); timer = window.setTimeout(() => latest.current(), 5_000); };
+    const fixed = () => { window.clearTimeout(timer); timer = window.setTimeout(() => latest.current(), delay); };
     window.addEventListener("cloudroom:cloud-login-fixed", fixed);
     return () => { window.clearTimeout(timer); window.removeEventListener("cloudroom:cloud-login-fixed", fixed); };
-  }, []);
+  }, [delay]);
 }
 
 /** Runs `then` when the app's pop-up after buying a plan saw the new plan or turned Cloud loops on

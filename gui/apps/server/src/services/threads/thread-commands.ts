@@ -1,4 +1,4 @@
-import { environments, events, getEnvironment, getThread, threads } from "@cloudroom/db";
+import { environments, events, getAppSettings, getEnvironment, getThread, threads } from "@cloudroom/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   PromptInput,
@@ -219,7 +219,7 @@ function toRuntimeExecutionOptions(
     providerId: args.providerId,
     threadId: args.threadId,
   });
-  const providerOptions =
+  const derivedProviderOptions =
     args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({
       threadId: args.threadId,
       projectId: args.projectId,
@@ -227,6 +227,14 @@ function toRuntimeExecutionOptions(
       permissionMode,
       ...(promptMode !== undefined ? { promptMode } : {}),
     }) ?? {};
+  const codexContextWindow =
+    args.providerId === "codex"
+      ? getAppSettings(args.deps.db).codexContextWindow
+      : null;
+  const providerOptions =
+    codexContextWindow !== null
+      ? { ...derivedProviderOptions, contextWindow: codexContextWindow }
+      : derivedProviderOptions;
   const base = {
     model: args.execution.model,
     serviceTier: args.execution.serviceTier,
