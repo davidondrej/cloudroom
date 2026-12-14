@@ -237,6 +237,17 @@ curl -s "https://ghcr.io/token?scope=repository:cloudroom-dev/sandbox:pull" | jq
 The app signs in to sandbox-host, which runs with Node on the Mac for this phase, and gets the existing VM connection plus a sandbox token.
 `mode` answers `sandboxes:false`, so threads keep running on the single VM.
 
+Implemented 2026-12-13. Differences from the text below:
+- The server lives in `src/server.ts` (`startServer`), so tests import it without running the CLI; `src/main.ts` is only the CLI. `HttpError` and body helpers are in `src/http.ts`, the handler context in `src/context.ts`.
+- `codes` is a `SignInCodes` class, one per server, so tests do not share codes.
+- `tsconfig.json` uses `"rootDir": "../../.."`, like `apps/server`, because the tests import the app's client, which re-exports Core's `core/integrations/client/client.ts`.
+- `logins deepapi` answers `{key:null, enabled:false}`: the app's schema refuses `key:""` (`sandboxes.ts`, `/^[\w-]+$/`).
+- The Mac preview helper's check-in, `POST /api/desktop/previews`, also uses the VM Core token (`Core.prepare` in the helper's `client.py`), so `previews` accepts it too; found in the manual check as "Preview control returned HTTP 401".
+- `onboarding` answers `{macConnectedAt, projectSelectedAt, firstMessageAt}`, and also accepts the VM Core token: the app sends it as `Basic id:<vm token>` and parses those fields (`status-previews.ts` `reportOnboarding`). `{ok:true}` would fail its parse every 30 s.
+- `logins status` lists the 14 names the hosted reply has, all false.
+- `bun check` needs Bun 1.4.4 (`gui/.bun-version`).
+- `pnpm format:check` fails repo-wide on about 1400 files that were never formatted, none in `apps/sandbox-host`; `oxfmt apps/sandbox-host --check` passes.
+
 ### Changes
 
 #### 1. Package files
@@ -512,29 +523,34 @@ Build `new SandboxDirectory(async () => ({ website: host.url, userId: host.accou
 
 ### Verification
 #### Automated
-- [ ] `cd gui && pnpm install` succeeds; `git diff --stat gui/pnpm-lock.yaml` shows only the new importer
-- [ ] `pnpm --filter @cloudroom/sandbox-host typecheck` passes
-- [ ] `pnpm --filter @cloudroom/sandbox-host test` passes (`signin`, `contract`)
-- [ ] `pnpm --filter @cloudroom/sandbox-host build` writes `dist/main.js`
+- [x] `cd gui && pnpm install` succeeds; `git diff --stat gui/pnpm-lock.yaml` shows only the new importer
+- [x] `pnpm --filter @cloudroom/sandbox-host typecheck` passes
+- [x] `pnpm --filter @cloudroom/sandbox-host test` passes (`signin`, `contract`)
+- [x] `pnpm --filter @cloudroom/sandbox-host build` writes `dist/main.js`
 - [ ] `pnpm lint` and `pnpm format:check` pass
 
 #### Manual (on the Mac, single VM unchanged)
-- [ ] Back up first, with the app quit: `cp -p ~/.gui-cloudroom/cloudroom.json ~/cloudroom-recordings/cloudroom.json.before-p1`
-- [ ] Prepare `~/sandbox-host-dev/config.json`:
+- [x] Back up first, with the app quit: `cp -p ~/.gui-cloudroom/cloudroom.json ~/cloudroom-recordings/cloudroom.json.before-p1`
+- [x] Prepare `~/sandbox-host-dev/config.json`:
   - `listen` and `publicOrigin`: `127.0.0.1:8790` and `http://127.0.0.1:8790`.
   - `mode: "vm"`.
   - `vm`: the `url` and `token` from the backup.
   - Then run `echo -n '<password>' | DATA_DIR=~/sandbox-host-dev node dist/main.js set-password`.
-- [ ] Start the host: `DATA_DIR=~/sandbox-host-dev node gui/apps/sandbox-host/dist/main.js`
-- [ ] Run `launchctl setenv CLOUDROOM_WEBSITE_URL http://127.0.0.1:8790` and restart the app.
+- [x] Start the host: `DATA_DIR=~/sandbox-host-dev node gui/apps/sandbox-host/dist/main.js`
+- [x] Run `launchctl setenv CLOUDROOM_WEBSITE_URL http://127.0.0.1:8790` and restart the app.
   - Check that `ps eww -p "$(pgrep -f 'Cloudroom.app/Contents' | head -1)" | tr ' ' '\n' | grep CLOUDROOM_WEBSITE_URL` prints the value.
   - If it does not, start the app from Terminal with the variable set.
-- [ ] Settings, Cloudroom account, Sign in to Cloudroom: the browser shows the password page, and after it the app shows the account.
-- [ ] `python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.gui-cloudroom/cloudroom.json")));print(sorted(d), d["websiteUrl"])'` lists `account`, `sandboxToken`, `token`, `url` and `http://127.0.0.1:8790`
-- [ ] A new Cloud thread answers from the existing Proxmox VM, and an old thread still answers
-- [ ] The host log shows no 404 for a path that the UI then reports as an error.
+- [x] Settings, Cloudroom account: click Disconnect first. The app hides "Sign in to Cloudroom" while it is connected to its own Core without an account (`CloudroomAccountSettings.tsx`, `!selfHosted`). Disconnect keeps the thread bindings, and the sign-in saves the same VM `url` and `token` again.
+- [x] After sign-in, Settings shows "Sync belongs to another account/core": the sync client refuses a folder bound to `[url, no account]` once an account is signed in.
+  Copy `~/.gui-cloudroom/cloudroom-sync` to `cloudroom-sync.before-p1`, then set only the account id in its `config.json` `binding` and restart the sync agent.
+  Do not start a new folder: Core accepts one sync device id for good (`core/src/sync/mod.rs` `check_in`, 409 for any other), so a fresh folder stays offline.
+- [x] Sign in to Cloudroom: the browser shows the password page, and after it the app shows the account.
+- [x] `python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.gui-cloudroom/cloudroom.json")));print(sorted(d), d["websiteUrl"])'` lists `account`, `sandboxToken`, `token`, `url` and `http://127.0.0.1:8790`
+- [x] A new Cloud thread answers from the existing Proxmox VM, and an old thread still answers
+- [x] The host log shows no 404 for a path that the UI then reports as an error.
+  Accepted (2026-12-14): `config upload` answers 404 about once a minute, and Settings, Cloud environment shows "Skills could not be copied to the cloud: Not supported by sandbox-host". That is true: sandboxes do not get Mac skills in v1, and the VM still gets them through sync.
   If one does, add a stub and a test.
-- [ ] To undo: `launchctl unsetenv CLOUDROOM_WEBSITE_URL`, quit the app, copy the backup back with `chmod 600`, and restart.
+- [ ] To undo: `launchctl unsetenv CLOUDROOM_WEBSITE_URL`, quit the app, copy the backup back with `chmod 600`, replace `~/.gui-cloudroom/cloudroom-sync` with `cloudroom-sync.before-p1`, and restart.
 
 ---
 

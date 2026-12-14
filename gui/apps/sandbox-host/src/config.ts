@@ -1,0 +1,123 @@
+import { join } from "node:path";
+import { readJson, writeJson } from "./state.js";
+
+export type Config = {
+  /** `host:port`: "127.0.0.1:8790" on the Mac, "0.0.0.0:8790" on the VM. */
+  listen: string;
+  /** A bare origin: "http://127.0.0.1:8790" or "https://sandbox.example.com". */
+  publicOrigin: string;
+  /** "sandbox.example.com"; used only when publicOrigin is https. */
+  sandboxDomain: string;
+  dataDir: string;
+  /** Shown in the app's account panel. */
+  email: string;
+  /** "scrypt$<salt hex>$<key hex>", set by `node dist/main.js set-password`. */
+  passwordHash: string;
+  /** The existing single-VM Core, handed to the app at sign-in. */
+  vm?: { url: string; token: string; gateToken?: string };
+  /** Where new threads go: their own sandbox, or the single VM. */
+  mode: "sandboxes" | "vm";
+  driver: "runc" | "kata";
+  /** Docker runtime name for kata. */
+  kataRuntime: string;
+  /** repository@sha256 digest. */
+  image: string;
+  idleMs: number;
+  memoryBytes: number;
+};
+
+export const DEFAULTS = {
+  listen: "127.0.0.1:8790",
+  mode: "vm",
+  driver: "runc",
+  kataRuntime: "kata",
+  image:
+    "ghcr.io/cloudroom-dev/sandbox@sha256:1c88547b7a18a3abf9e5ea0a36ff1a99ea795ee535c041099378aac209da8fb4",
+  idleMs: 600_000,
+  memoryBytes: 4 * 1024 ** 3,
+} as const;
+
+export const configPath = (dataDir: string) => join(dataDir, "config.json");
+
+export function defaultDataDir(): string {
+  return process.env.DATA_DIR ?? "/var/lib/sandbox-host";
+}
+
+/** Reads `${dataDir}/config.json` over DEFAULTS and validates it. A bad field throws with its name. */
+export async function loadConfig(dataDir = defaultDataDir()): Promise<Config> {
+  const raw = await readJson<Partial<Config>>(configPath(dataDir));
+  if (!raw) throw new Error(`${configPath(dataDir)} is missing`);
+  const config = {
+    sandboxDomain: "",
+    passwordHash: "",
+    ...DEFAULTS,
+    ...raw,
+    dataDir,
+  } as Config;
+  validate(config);
+  return config;
+}
+
+/** Sets one field in config.json, keeping the rest as written. */
+export async function updateConfigFile(
+  dataDir: string,
+  patch: Partial<Config>,
+): Promise<void> {
+  const raw = (await readJson<Partial<Config>>(configPath(dataDir))) ?? {};
+  await writeJson(configPath(dataDir), { ...raw, ...patch });
+}
+
+export function validate(config: Config): void {
+  const fail = (field: string, why: string) => {
+    throw new Error(`config.${field}: ${why}`);
+  };
+  if (!/^[^:\s]+:\d{1,5}$/.test(config.listen)) fail("listen", "use host:port");
+  const origin = URL.canParse(config.publicOrigin)
+    ? new URL(config.publicOrigin)
+    : null;
+  if (
+    !origin ||
+    origin.origin !== config.publicOrigin ||
+    !(
+      origin.protocol === "https:" ||
+      (origin.protocol === "http:" &&
+        origin.hostname === "127.0.0.1" &&
+        origin.port)
+    )
+  ) {
+    fail(
+      "publicOrigin",
+      "use https://host or http://127.0.0.1:<port>, no path",
+    );
+  }
+  if (origin?.protocol === "https:" && !config.sandboxDomain) {
+    fail("sandboxDomain", "required when publicOrigin is https");
+  }
+  if (typeof config.email !== "string" || !config.email.includes("@")) {
+    fail("email", "must be an email address");
+  }
+  if (config.vm) {
+    if (!URL.canParse(config.vm.url)) fail("vm.url", "must be a URL");
+    if (typeof config.vm.token !== "string" || config.vm.token.length < 32) {
+      fail("vm.token", "must be at least 32 characters");
+    }
+  }
+  if (config.mode !== "sandboxes" && config.mode !== "vm") {
+    fail("mode", 'use "sandboxes" or "vm"');
+  }
+  if (config.driver !== "runc" && config.driver !== "kata") {
+    fail("driver", 'use "runc" or "kata"');
+  }
+  if (!config.image.includes("@sha256:")) {
+    fail("image", "pin it as repository@sha256:<digest>");
+  }
+  if (
+    !Number.isFinite(config.idleMs) ||
+    (config.idleMs < 60_000 && process.env.NODE_ENV !== "test")
+  ) {
+    fail("idleMs", "must be at least 60000");
+  }
+  if (!Number.isFinite(config.memoryBytes) || config.memoryBytes <= 0) {
+    fail("memoryBytes", "must be a positive number");
+  }
+}

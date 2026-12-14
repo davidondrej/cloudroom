@@ -1,0 +1,136 @@
+// sandbox-host's HTTP server: the website's /api/desktop/* API for one user, plus the sign-in page.
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { authorized, loadAccount, SignInCodes } from "./auth.js";
+import type { Config } from "./config.js";
+import type { Host } from "./context.js";
+import { handleLogins } from "./contract/logins.js";
+import { handleSandboxes } from "./contract/sandboxes.js";
+import { STUBS, VM_TOKEN_PATHS } from "./contract/stubs.js";
+import { desktop, redeem, signOut } from "./desktop.js";
+import { HttpError, readJson, sendJson } from "./http.js";
+
+/** Login uploads carry whole auth files; 1 MiB is ample. */
+const MAX_BODY = 1024 * 1024;
+const PREFIX = "/api/desktop/";
+
+export type RunningServer = {
+  host: Host;
+  port: number;
+  close(): Promise<void>;
+};
+
+/** Per-request log fields. Never bodies, headers, or tokens. */
+type Log = { path: string; action?: string };
+
+function health(host: Host): unknown {
+  return { ok: true, mode: host.config.mode, driver: host.config.driver };
+}
+
+async function route(
+  host: Host,
+  request: IncomingMessage,
+  response: ServerResponse,
+  log: Log,
+): Promise<void> {
+  const url = new URL(request.url ?? "/", "http://sandbox-host");
+  log.path = url.pathname;
+  if (request.method === "GET" && url.pathname === "/health") {
+    return sendJson(response, 200, health(host));
+  }
+  if (url.pathname === "/desktop") {
+    return desktop(host, request, response, url);
+  }
+  if (request.method !== "POST" || !url.pathname.startsWith(PREFIX)) {
+    throw new HttpError(404, "Not found");
+  }
+  const path = url.pathname.slice(PREFIX.length);
+  if (path === "redeem") {
+    return sendJson(
+      response,
+      200,
+      redeem(host, await readJson(request, MAX_BODY)),
+    );
+  }
+  const tokens = [host.account.sandboxToken];
+  if (VM_TOKEN_PATHS.has(path) && host.config.vm)
+    tokens.push(host.config.vm.token);
+  if (!authorized(request.headers.authorization, host.account, tokens)) {
+    throw new HttpError(401, "Signed out", "desktop_signed_out");
+  }
+  const input = await readJson(request, MAX_BODY);
+  const action = typeof input.action === "string" ? input.action : undefined;
+  if (action) log.action = action;
+  if (path === "sign-out") return sendJson(response, 200, await signOut(host));
+  if (path === "sandboxes") {
+    return sendJson(
+      response,
+      200,
+      await handleSandboxes(host, action ?? "", input),
+    );
+  }
+  if (path === "logins") {
+    return sendJson(response, 200, await handleLogins(input));
+  }
+  const stub = Object.hasOwn(STUBS, path) ? STUBS[path] : undefined;
+  if (stub) return sendJson(response, 200, stub(action, input));
+  throw new HttpError(404, "Not supported by sandbox-host", "not_supported");
+}
+
+function parseListen(listen: string): { host: string; port: number } {
+  const at = listen.lastIndexOf(":");
+  return { host: listen.slice(0, at), port: Number(listen.slice(at + 1)) };
+}
+
+export async function startServer(config: Config): Promise<RunningServer> {
+  const host: Host = {
+    config,
+    account: await loadAccount(config),
+    codes: new SignInCodes(),
+  };
+  const server = createServer((request, response) => {
+    const started = Date.now();
+    const log: Log = { path: "" };
+    route(host, request, response, log)
+      .catch((error: unknown) => {
+        const status = error instanceof HttpError ? error.status : 500;
+        if (status === 500) {
+          console.error(JSON.stringify({ error: String(error), ...log }));
+        }
+        sendJson(response, status, {
+          error: error instanceof HttpError ? error.message : "Internal error",
+          ...(error instanceof HttpError && error.code
+            ? { code: error.code }
+            : {}),
+        });
+      })
+      .finally(() => {
+        console.log(
+          JSON.stringify({
+            method: request.method,
+            ...log,
+            status: response.statusCode,
+            ms: Date.now() - started,
+          }),
+        );
+      });
+  });
+  const { host: address, port } = parseListen(config.listen);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, address, () => resolve());
+  });
+  return {
+    host,
+    port: (server.address() as AddressInfo).port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}

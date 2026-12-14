@@ -14,24 +14,24 @@ Found with `scripts/spike-image.sh` on 2026-12-13, on an Ubuntu 24.04 Proxmox VM
 
 ## Users and uids
 
-| User | uid:gid | Home |
-| --- | --- | --- |
-| `cloudroom-agent` | 1000:1000 | `/home/cloudroom-agent` |
-| `cloudroom` | 1000:1000 | `/var/lib/cloudroom`, shell `nologin` |
+| User              | uid:gid   | Home                                  |
+| ----------------- | --------- | ------------------------------------- |
+| `cloudroom-agent` | 1000:1000 | `/home/cloudroom-agent`               |
+| `cloudroom`       | 1000:1000 | `/var/lib/cloudroom`, shell `nologin` |
 
 `cloudroom` is an alias of `cloudroom-agent`: same uid and gid.
 In container mode `sandbox-start.sh` runs Core as `cloudroom` with no capabilities, so Core has exactly the agent's file access.
 
 ## Files the image ships
 
-| Path | Owner | Mode |
-| --- | --- | --- |
-| `/etc/cloudroom/` | `root:cloudroom-agent` | 0750 |
-| `/etc/cloudroom/image.env` | `root:cloudroom-agent` | 0640 |
-| `/etc/cloudroom/storage.json` | `root:root` | 0644 |
-| `/var/lib/cloudroom/` | `cloudroom-agent` | 0700 |
-| `/var/lib/cloudroom/history/` | `cloudroom-agent` | 0700 |
-| `/code/` | `cloudroom-agent` | 0700 |
+| Path                          | Owner                  | Mode |
+| ----------------------------- | ---------------------- | ---- |
+| `/etc/cloudroom/`             | `root:cloudroom-agent` | 0750 |
+| `/etc/cloudroom/image.env`    | `root:cloudroom-agent` | 0640 |
+| `/etc/cloudroom/storage.json` | `root:root`            | 0644 |
+| `/var/lib/cloudroom/`         | `cloudroom-agent`      | 0700 |
+| `/var/lib/cloudroom/history/` | `cloudroom-agent`      | 0700 |
+| `/code/`                      | `cloudroom-agent`      | 0700 |
 
 The image has no `core.env`.
 
@@ -62,7 +62,13 @@ Owner `root:root`, mode 0600.
 ## Final `storage.json`
 
 ```json
-{"agent_uid":1000,"agent_gid":1000,"cache_dir":"/var/lib/cloudroom-cache","cgroup_root":null,"agent_sudo":true}
+{
+  "agent_uid": 1000,
+  "agent_gid": 1000,
+  "cache_dir": "/var/lib/cloudroom-cache",
+  "cgroup_root": null,
+  "agent_sudo": true
+}
 ```
 
 - Compact, so the script's `"cgroup_root":null` grep matches.
