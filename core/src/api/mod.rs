@@ -29,6 +29,7 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .merge(crate::preview::routes())
         .merge(crate::runtime::terminal::routes())
         .merge(crate::mac::routes())
+        .merge(crate::compute::routes())
         .merge(crate::secrets::routes())
         .merge(crate::session::thread::routes())
         .merge(crate::session::relay::routes())
@@ -1074,8 +1075,11 @@ async fn wake_session(
 async fn detach(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    manager.detach(&id)?;
+    // The app's own detach once it saw a parent archived keeps the link that archive saved (#4451).
+    let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+    manager.detach(&id, body["after_archive"] == true)?;
     Ok((StatusCode::ACCEPTED, Json(json!({"detached":true}))))
 }
 

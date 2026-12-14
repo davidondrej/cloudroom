@@ -62,6 +62,17 @@ it("Teleport to Local names the real blocker: a move in progress, already here, 
   });
 });
 
+it("Teleport to Cloud refuses a Local Cursor thread and says it can't go back to Cloud yet (#4395)", async () => {
+  await withTestHarness(async (harness) => {
+    const { thread } = seedThreadFixture(harness, { thread: { providerId: "acp-cursor" } });
+    const response = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "start" }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "teleport_unavailable", message: expect.stringMatching(/Cursor threads can't Teleport to Cloud yet/) });
+  });
+});
+
 it("Teleport to Local refuses with a clear 409 only when Core confirms an older thread's session is gone (#4278)", async () => {
   const gone = () => new CloudroomError("Cloudroom rejected the request (HTTP 404): session not found", 404);
   await withTestHarness(async (harness) => {

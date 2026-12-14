@@ -285,6 +285,19 @@ export function Overview() {
         actions={{ onCompact: noop, onFreshThread: noop, pending: "fresh" }}
       />
       <UsageCardRow
+        label="Codex thread"
+        hint="Quick switch for the global Codex window. A custom size from Settings adds a fourth choice."
+        usage={approachingLimit}
+        actions={{
+          onCompact: noop,
+          codexWindow: {
+            value: 631_579,
+            hint: "Local threads from the next turn, and new Cloud threads.",
+            onChange: noop,
+          },
+        }}
+      />
+      <UsageCardRow
         label="Cloud thread"
         hint="Compact only: a Cloud thread can't share its folder yet"
         usage={critical}

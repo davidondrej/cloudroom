@@ -428,12 +428,12 @@ describe("PluginProviderModelPicker", () => {
     cacheCatalog(
       queryClient,
       "codex",
-      executionOptions([model("gpt-5.5", "OpenAI GPT-5.5", ["medium"], true)]),
+      executionOptions([model("gpt-5.5", "OpenAI GPT-5.5", ["medium", "low"], true)]),
     );
     cacheCatalog(
       queryClient,
       "cursor",
-      executionOptions([model("cursor-agent", "Cursor Agent", ["high"], true)]),
+      executionOptions([model("cursor-agent", "Cursor Agent", ["high", "low"], true)]),
     );
     const onChange = vi.fn();
 

@@ -76,7 +76,7 @@ interface Effects {
   enter(type: string): Token;
   exit(type: string): Token;
 }
-type Tokenizer = (
+export type Tokenizer = (
   this: TokenizeContext,
   effects: Effects,
   ok: State,
@@ -107,7 +107,7 @@ interface CompileContext {
   sliceSerialize(token: Token): string;
 }
 type Handle = (this: CompileContext, token: Token) => undefined;
-interface Processor {
+export interface Processor {
   data(): {
     micromarkExtensions?: unknown[];
     fromMarkdownExtensions?: unknown[];

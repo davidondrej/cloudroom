@@ -593,6 +593,62 @@ describe("useVoiceInput", () => {
     expect(result.current.state).toBe("idle");
   });
 
+  it.each([
+    ["with earlier chunks", true, true],
+    ["with no earlier chunks", false, true],
+    ["when stop never comes", true, false],
+  ])(
+    "an interrupted recording keeps its final chunk %s (#4478)",
+    async (_case, earlier, stops) => {
+      let recorder: FakeMediaRecorder | undefined;
+      vi.stubGlobal(
+        "MediaRecorder",
+        class extends FakeMediaRecorder {
+          start() {
+            recorder = this;
+            if (earlier) super.start();
+            else this.state = "recording";
+          }
+        },
+      );
+      vi.mocked(startVoiceRecording).mockReturnValueOnce(
+        earlier ? 4_478 : 4_479,
+      );
+      const onTranscribe = vi.fn(async (_args: { file: File }) => ({
+        text: "ok",
+      }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
+      );
+      await act(() => result.current.start());
+      // Spec: a fatal error makes the recorder inactive, then fires error, the last chunk, and stop.
+      act(() => {
+        if (!recorder) return;
+        recorder.state = "inactive";
+        recorder.onerror?.();
+        recorder.ondataavailable?.({ data: new Blob(["tail"]) } as BlobEvent);
+        if (stops) recorder.onstop?.();
+      });
+      if (!stops) {
+        expect(appToast.error).not.toHaveBeenCalled();
+        act(() => vi.advanceTimersByTime(1_000));
+      }
+      expect(vi.getTimerCount()).toBe(0);
+      expect(appToast.error).toHaveBeenCalledOnce();
+      const toast = vi.mocked(appToast.error).mock.calls[0]?.[1];
+      expect(toast?.description).toBe(
+        "Voice recording was interrupted. Your partial audio was saved.",
+      );
+      await act(async () => {
+        toast?.action?.onClick({} as never);
+        await vi.runAllTimersAsync();
+      });
+      expect(onTranscribe.mock.calls[0]?.[0].file.size).toBe(
+        (earlier ? "voice-bytes".length : 0) + "tail".length,
+      );
+    },
+  );
+
   it("transcribes a saved recording in the background while the mic opens", async () => {
     vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
       { id: 5, file: new File(["x"], "r.webm") },

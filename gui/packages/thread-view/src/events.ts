@@ -103,6 +103,106 @@ export function dropRecoveredHostLossEndings(
     : events.filter((_, index) => !dropped.has(index));
 }
 
+const TURN_PROGRESS_EVENT_TYPES: ReadonlySet<ThreadEvent["type"]> = new Set([
+  "item/started",
+  "item/agentMessage/delta",
+  "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/textDelta",
+  "item/plan/delta",
+  "item/mcpToolCall/progress",
+  "item/toolCall/progress",
+  "turn/plan/updated",
+  "turn/diff/updated",
+]);
+
+function isTurnRecoveryEvent(event: ThreadEvent): boolean {
+  return (
+    TURN_PROGRESS_EVENT_TYPES.has(event.type) ||
+    (event.type === "turn/completed" && event.status === "completed") ||
+    (event.type === "item/completed" &&
+      !("status" in event.item && event.item.status === "interrupted"))
+  );
+}
+
+/**
+ * Advisory stall warnings (`provider_turn_silent`, `provider_turn_start_timeout`)
+ * never stop a turn. Drop them once the turn starts, makes real progress, or
+ * completes cleanly — including legacy thread-scoped warnings. Takes ordered events.
+ */
+export function dropRecoveredStallWarnings(
+  events: readonly ThreadEventWithMeta[],
+): readonly ThreadEventWithMeta[] {
+  const silentByTurnId = new Map<string, number[]>();
+  let pendingStartWarnings: number[] = [];
+  const dropped = new Set<number>();
+  let rootTurnId: string | undefined;
+
+  const dropSilent = (key: string) => {
+    const indices = silentByTurnId.get(key);
+    if (!indices) return;
+    for (const i of indices) dropped.add(i);
+    silentByTurnId.delete(key);
+  };
+
+  for (const [index, { event }] of events.entries()) {
+    const isChild =
+      "parentToolCallId" in event && Boolean(event.parentToolCallId);
+    const scopeTurnId = getThreadEventScopeTurnId(event.scope);
+
+    if (
+      event.type === "turn/started" &&
+      !isChild &&
+      scopeTurnId !== undefined
+    ) {
+      rootTurnId = scopeTurnId;
+      silentByTurnId.delete("");
+      for (const i of pendingStartWarnings) dropped.add(i);
+      pendingStartWarnings = [];
+      continue;
+    }
+
+    if (event.type === "system/error") {
+      if (event.code === "provider_turn_start_timeout") {
+        pendingStartWarnings.push(index);
+      } else if (event.code === "provider_turn_silent") {
+        const key = scopeTurnId ?? rootTurnId ?? "";
+        silentByTurnId.set(key, [...(silentByTurnId.get(key) ?? []), index]);
+      } else if (event.code === "provider_turn_start_failed") {
+        pendingStartWarnings = [];
+      }
+      continue;
+    }
+
+    if (
+      event.type === "system/thread/interrupted" ||
+      event.type === "client/turn/rejected"
+    ) {
+      pendingStartWarnings = [];
+      if (event.type === "system/thread/interrupted") silentByTurnId.delete("");
+      continue;
+    }
+
+    if (!isChild && scopeTurnId !== undefined) rootTurnId = scopeTurnId;
+    if (scopeTurnId !== undefined && isTurnRecoveryEvent(event)) {
+      dropSilent(scopeTurnId);
+      dropSilent("");
+    }
+    if (
+      event.type === "turn/completed" &&
+      !isChild &&
+      scopeTurnId === rootTurnId
+    ) {
+      rootTurnId = undefined;
+    }
+  }
+
+  return dropped.size === 0
+    ? events
+    : events.filter((_, index) => !dropped.has(index));
+}
+
 export function buildAcceptedClientRequestById(
   context: AcceptedClientRequestContext,
   events: readonly ThreadEventWithMeta[],

@@ -18,7 +18,7 @@ export const usageWindowSchema = z.object({
   resetsAt: z.number().nullable(),
   // The model family ("fable") a row is for. Missing: the limit covers every model.
   model: z.string().nullish(),
-  // When a read last confirmed this bar. 0: saved before this was kept. Missing: not tracked (Codex).
+  // When a read last confirmed this bar. 0: saved before this was kept. Missing: not tracked (added Codex accounts).
   checkedAt: z.number().nullish(),
 });
 export type UsageWindow = z.infer<typeof usageWindowSchema>;

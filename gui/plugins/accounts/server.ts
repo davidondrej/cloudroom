@@ -68,6 +68,8 @@ import {
 import { SignInAgainError, type Secret, type SignedIn } from "./src/tokens.js";
 
 const USAGE_EVERY_MS = 5 * 60_000;
+// How long Reload waits for Claude accounts not in use before answering with what it has (#4447).
+const IDLE_RELOAD_WAIT_MS = 20_000;
 // Claude /api/oauth/usage throttles aggressively per token; poll on a randomized 15–45 min cadence.
 const CLAUDE_POLL_MIN_MS = 15 * 60_000;
 const CLAUDE_POLL_MAX_MS = 45 * 60_000;
@@ -1148,14 +1150,37 @@ export default async function plugin(room: RoomPluginApi) {
     await refreshMac();
     if (refresh) {
       const active = current("claude-code");
+      const claude = accounts.filter((a) => a.provider === "claude-code");
+      // Accounts not in use get a free read only, never a reply: a flagged one at once, the rest at most every 5
+      // minutes, so repeated Reloads don't trip Claude's usage throttle. One at a time, as the hourly read, so a
+      // failed Keychain read stops the rest.
+      const idle = async () => {
+        for (const a of claude) {
+          if (disposed) return;
+          if (a.id === active || !a.profile || !accounts.includes(a)) continue;
+          await refreshUsage(
+            a,
+            Boolean(limitedUntil("claude-code", a.id)),
+            "free",
+          );
+        }
+      };
+      // Reload waits for the idle reads at most 20 s, so slow ones can't push the usage card past its 40 s deadline;
+      // the rest finish in the background and show on open pages when they land.
+      const idleReads = idle();
+      background(idleReads);
+      let idleWait: ReturnType<typeof setTimeout> | undefined;
       await Promise.all([
-        ...accounts
-          .filter(
-            (a) =>
-              a.provider === "claude-code" &&
-              (a.id === active || (a.profile && limitedUntil("claude-code", a.id))),
-          )
-          .map((a) => refreshUsage(a, true, a.id === active ? undefined : "free")),
+        ...claude
+          .filter((a) => a.id === active)
+          .map((a) => refreshUsage(a, true)),
+        Promise.race([
+          idleReads.catch(() => {}),
+          new Promise<void>((resolve) => {
+            idleWait = setTimeout(resolve, IDLE_RELOAD_WAIT_MS);
+            idleWait.unref?.();
+          }),
+        ]).finally(() => clearTimeout(idleWait)),
         readMacUsage() && (!skipLocal || Boolean(limitedUntil("claude-code", LOCAL)))
           ? refreshUsage(LOCAL, true)
           : undefined,
@@ -1320,18 +1345,18 @@ export default async function plugin(room: RoomPluginApi) {
     }
     return (await refreshCursorLocal()).email;
   };
-  // "This Mac" Codex usage comes from the reader the usage card uses, on this Mac only. The list never waits for it:
-  // it shows the last bars, and one background read at a time refreshes them at most every 5 minutes.
+  // "This Mac" Codex usage comes from the reader the usage card uses, on this Mac only. The list waits for it only on
+  // Reload: otherwise it shows the last bars, and one background read at a time refreshes them at most every 5 minutes.
   let codexLocal: { at: number; windows: UsageWindow[] } = {
     at: 0,
     windows: [],
   };
-  let codexLocalReading = false;
-  const refreshCodexLocal = async () => {
-    if (codexLocalReading || Date.now() - codexLocal.at < USAGE_EVERY_MS)
-      return;
-    codexLocalReading = true;
-    try {
+  let codexLocalReading: Promise<void> | null = null;
+  const refreshCodexLocal = (force = false): Promise<void> => {
+    if (codexLocalReading) return codexLocalReading;
+    if (!force && Date.now() - codexLocal.at < USAGE_EVERY_MS)
+      return Promise.resolve();
+    const run = (async () => {
       // Named, this computer reads its own `~/.codex` login; unnamed, the saved account in use would answer (#3759).
       // This reads the host-id; until one is read, the row keeps its last bars.
       await onAnotherMachine(undefined);
@@ -1341,6 +1366,7 @@ export default async function plugin(room: RoomPluginApi) {
           .usageLimits({ providerId: "codex", hostId: thisComputer })
           .catch(() => null)
       )?.codex;
+      const now = Date.now();
       const windows =
         usage?.status === "ok"
           ? usage.windows.map((window) => ({
@@ -1348,24 +1374,30 @@ export default async function plugin(room: RoomPluginApi) {
                 window.kind === "five-hour" ? "Five-hour limit" : window.label,
               usedPercent: window.usedPercent,
               resetsAt: Date.parse(window.resetsAt ?? "") || null,
+              checkedAt: now,
             }))
-          : // A failed read keeps the last bars; a signed-out Mac has none.
+          : // A failed read keeps the last bars and their check time, so the page greys them once old; a signed-out
+            // Mac has none.
             !usage || usage.status === "error"
             ? codexLocal.windows
             : [];
       const changed =
         JSON.stringify(windows) !== JSON.stringify(codexLocal.windows);
-      codexLocal = { at: Date.now(), windows };
-      // Open lists read again; the fresh bars then come from the cache.
+      codexLocal = { at: now, windows };
+      // Open lists read again, check time included, so they never grey a bar just read.
       if (changed) publishChanged();
-    } finally {
-      codexLocalReading = false;
-    }
+    })().finally(() => {
+      if (codexLocalReading === run) codexLocalReading = null;
+    });
+    codexLocalReading = run;
+    return run;
   };
   // Codex accounts live on the website (ADR 0195). "This Mac" is the Mac's own `~/.codex` login and stays selectable:
-  // Cloud then uses the copy of it the app uploads, as before.
+  // Cloud then uses the copy of it the app uploads, as before. Added accounts' bars are read on every list, at most
+  // every 5 minutes, by the Cloudroom service.
   const codexView = async (
     result?: unknown,
+    refresh = false,
   ): Promise<AccountView[]> => {
     const list = codexListSchema.parse(
       result ?? (await room.sdk.cloudroom.codexAccounts({ action: "list" })),
@@ -1375,7 +1407,8 @@ export default async function plugin(room: RoomPluginApi) {
     codexAccounts = list.accounts.length;
     codexListed = true;
     codexResumed = noteInUse("codex", codexInUse);
-    background(refreshCodexLocal());
+    if (refresh) await refreshCodexLocal(true);
+    else background(refreshCodexLocal());
     const email = await localCodexEmail();
     // A signed-out This Mac leaves the list while an added account is in use, like Claude's.
     return [
@@ -1827,7 +1860,9 @@ export default async function plugin(room: RoomPluginApi) {
           ? claudeView(true, Boolean(skipLocal))
           : provider === "acp-antigravity"
             ? antigravityView(Boolean(refresh))
-            : views(provider),
+            : provider === "codex" && refresh
+              ? codexView(undefined, true)
+              : views(provider),
       "accounts.use": async ({ provider, id, cloud, threadId, where }) => {
         const startedAt = Date.now();
         // Read before the switch changes them.

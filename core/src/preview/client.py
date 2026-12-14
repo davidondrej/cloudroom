@@ -696,9 +696,6 @@ NETWORK_SECONDS = 30
 NUDGE = threading.Condition()
 # Proxies such as Cloudflare refuse urllib's default User-Agent, so the helper names itself on every request.
 USER_AGENT = 'Cloudroom-Helper'
-# Mac commands' curl and git verify with the macOS trust store, which blocks leaked CA keys such as eMudhra's.
-if sys.platform == 'darwin':
-    os.environ.setdefault('CURL_SSL_BACKEND', 'secure-transport')
 
 
 def tls():

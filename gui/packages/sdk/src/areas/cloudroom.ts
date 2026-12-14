@@ -763,6 +763,7 @@ export interface SessionImportResult {
 /** `skipped` and `leftOut`: chats the listing left out, one by one when a person may expect them, else a count per reason. */
 export interface NativeSessionList {
   sessions: NativeSession[];
+  t3Error?: string;
   skipped?: (SessionImportResult["skipped"][number] & { updatedAt: number })[];
   leftOut?: { harness: NativeSession["harness"]; reason: string; count: number }[];
   conductorApp?: boolean;

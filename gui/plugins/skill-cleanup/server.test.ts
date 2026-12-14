@@ -1,12 +1,12 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSkillCleanupPlugin, skillCleanupRpcContract } from "./server.js";
 import type { AiCompleteFn } from "./src/rewriter.js";
-import { archiveProposal } from "./src/scanner.js";
-import type { CleanupState } from "./src/types.js";
+import { applyRewriteProposal, archiveProposal, restoreHistoryEntry } from "./src/scanner.js";
+import type { CleanupState, HistoryEntry, Proposal } from "./src/types.js";
 
 const DAY_MS = 86_400_000;
 const NOW = Date.UTC(2026, 11, 9, 10, 0, 0);
@@ -205,6 +205,123 @@ describe("skill-cleanup plugin", () => {
     const res = await call("runScan", {});
     expect(res.proposals).toHaveLength(0);
     expect(res.lastSummary?.scanned).toBe(1);
+  });
+
+  it("refuses to rewrite a skill file whose symlink leaves global roots", async () => {
+    const { homeDir } = await makeTempHome();
+    const skillDir = join(homeDir, ".agents/skills/linked");
+    const outsidePath = join(homeDir, "../outside-skill.md");
+    const originalContent = "outside original\n";
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(outsidePath, originalContent);
+    await symlink(outsidePath, join(skillDir, "SKILL.md"));
+
+    const proposal: Proposal = {
+      id: "rewrite_linked",
+      kind: "rewrite-bloated",
+      skillName: "linked",
+      sourceRoot: "~/.agents/skills",
+      path: join(skillDir, "SKILL.md"),
+      symlinks: [],
+      reason: "fuzz regression",
+      createdAt: NOW,
+      originalContent,
+      rewrittenContent: "rewritten\n",
+    };
+
+    await expect(applyRewriteProposal({ proposal, homeDir, now: NOW })).rejects.toThrow(/outside global skill roots/);
+    expect(await readFile(outsidePath, "utf8")).toBe(originalContent);
+  });
+
+  it("follows a link before a later .. when checking a path", async () => {
+    const { homeDir } = await makeTempHome();
+    const outsideNested = join(homeDir, "../outside/nested");
+    const secret = join(homeDir, "../outside/secret.md");
+    await mkdir(outsideNested, { recursive: true });
+    await writeFile(secret, "secret\n");
+    await mkdir(join(homeDir, ".agents/skills"), { recursive: true });
+    await symlink(outsideNested, join(homeDir, ".agents/skills/escape"));
+    const restore = (originalPath: string) => {
+      const entry: HistoryEntry = {
+        id: "hist_escape",
+        kind: "rewritten",
+        skillName: "escape",
+        originalPath,
+        symlinks: [],
+        originalContent: "pwned\n",
+        reason: "fuzz regression",
+        appliedAt: NOW,
+        restoredAt: null,
+      };
+      return restoreHistoryEntry({ entry, homeDir });
+    };
+
+    // An existing outside file reached through "<link>/..".
+    await expect(restore(`${homeDir}/.agents/skills/escape/../secret.md`)).rejects.toThrow(/outside global skill roots/);
+    expect(await readFile(secret, "utf8")).toBe("secret\n");
+
+    // A dangling link whose target goes through "<link>/..".
+    await mkdir(join(homeDir, ".agents/skills/linked"), { recursive: true });
+    await symlink("../escape/../created-outside.md", join(homeDir, ".agents/skills/linked/SKILL.md"));
+    await expect(restore(join(homeDir, ".agents/skills/linked/SKILL.md"))).rejects.toThrow(/outside global skill roots/);
+    expect(await exists(join(homeDir, "../outside/created-outside.md"))).toBe(false);
+
+    // A missing folder, then ".." back into an existing outside link.
+    await expect(restore(`${homeDir}/.agents/skills/missing/../escape/../secret.md`)).rejects.toThrow(/outside global skill roots/);
+    await expect(restore(`${homeDir}/.agents/skills/missing/../escape/new.md`)).rejects.toThrow(/outside global skill roots/);
+    expect(await readFile(secret, "utf8")).toBe("secret\n");
+    expect(await exists(join(outsideNested, "new.md"))).toBe(false);
+
+    // A link loop fails closed.
+    await symlink("loop-b", join(homeDir, ".agents/skills/loop-a"));
+    await symlink("loop-a", join(homeDir, ".agents/skills/loop-b"));
+    await expect(restore(join(homeDir, ".agents/skills/loop-a/SKILL.md"))).rejects.toThrow(/Too many symlinks/);
+
+    // A deep missing path below an outside link.
+    const deep = join(homeDir, ".agents/skills/escape", ...Array.from({ length: 45 }, (_, i) => `d${i}`), "SKILL.md");
+    await expect(restore(deep)).rejects.toThrow(/outside global skill roots/);
+    expect(await exists(join(outsideNested, "d0"))).toBe(false);
+  });
+
+  it("rewrites a skill file linked from one global root into another", async () => {
+    const { homeDir } = await makeTempHome();
+    const targetDir = join(homeDir, ".agents/skills/shared");
+    const linkDir = join(homeDir, ".claude/skills/shared");
+    const originalContent = "shared original\n";
+    await mkdir(targetDir, { recursive: true });
+    await mkdir(linkDir, { recursive: true });
+    await writeFile(join(targetDir, "SKILL.md"), originalContent);
+    await symlink(join(targetDir, "SKILL.md"), join(linkDir, "SKILL.md"));
+
+    const proposal: Proposal = {
+      id: "rewrite_shared",
+      kind: "rewrite-bloated",
+      skillName: "shared",
+      sourceRoot: "~/.claude/skills",
+      path: join(linkDir, "SKILL.md"),
+      symlinks: [],
+      reason: "cross-root link",
+      createdAt: NOW,
+      originalContent,
+      rewrittenContent: "rewritten\n",
+    };
+
+    await applyRewriteProposal({ proposal, homeDir, now: NOW });
+    expect(await readFile(join(targetDir, "SKILL.md"), "utf8")).toBe("rewritten\n");
+  });
+
+  it("archives a canonical proposal path under an aliased global root", async () => {
+    const { homeDir, archiveDir } = await makeTempHome();
+    const realRoot = join(homeDir, "../storage/skills");
+    const oldDir = await createSkill(realRoot, "old-unused", "Old skill\n", 120);
+    await mkdir(join(homeDir, ".agents"), { recursive: true });
+    await symlink(realRoot, join(homeDir, ".agents/skills"));
+
+    const { call } = await boot({ homeDir, archiveDir });
+    const scanned = await call("runScan", {});
+    expect(scanned.proposals[0]?.path).toBe(await realpath(oldDir));
+    await call("applyProposal", { id: scanned.proposals[0]!.id });
+    expect(await exists(oldDir)).toBe(false);
   });
 
   it("opens one review thread on scheduled findings and supports CLI commands", async () => {

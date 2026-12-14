@@ -104,6 +104,7 @@ import {
   getAcpProviderInstallationRun,
   getAcpProviderInstallationStatus,
   getAcpProviderUsage,
+  withKimiMirrorForThisMachine,
 } from "./provider-maintenance.js";
 import {
   type AcpConfigOption,
@@ -3683,7 +3684,8 @@ function maintenanceTarget(
     installer:
       maintenance?.installer ??
       (installer.success
-        ? () => acpInstallerCommand(installer.data)
+        ? () =>
+            acpInstallerCommand(withKimiMirrorForThisMachine(installer.data))
         : undefined),
     command: launchSpec?.command ?? null,
     ...(typeof providerOptions?.["acpMinimumVersion"] === "string"

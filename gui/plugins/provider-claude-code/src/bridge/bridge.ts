@@ -1497,13 +1497,23 @@ function buildTrackedSessionOptions(
 }
 
 function replaceThreadSession(args: ReplaceThreadSessionArgs): ThreadSession {
+  // A live Claude's restart ends its background work: say so, even when the
+  // restart is otherwise quiet (#4559). Read first: the settlement marks it stopped.
+  const restart =
+    !args.threadSession.streamEnded &&
+    args.threadSession.translator.runningTaskIds(args.threadId).length > 0
+      ? {
+          reason: `${args.restart.reason.replace(/\.?$/, ".")} Claude's running background commands and agents were stopped.`,
+          showRuntimeNote: true,
+        }
+      : args.restart;
   args.threadSession.closing = true;
-  args.threadSession.closeReason = args.restart.reason;
-  resolvePendingSessionWork(args.threadSession, args.restart.reason);
+  args.threadSession.closeReason = restart.reason;
+  resolvePendingSessionWork(args.threadSession, restart.reason);
   emitSessionReplacement({
     providerThreadId: args.providerThreadId,
-    reason: args.restart.reason,
-    showRuntimeNote: args.restart.showRuntimeNote,
+    reason: restart.reason,
+    showRuntimeNote: restart.showRuntimeNote,
     threadId: args.threadId,
     threadSession: args.threadSession,
   });

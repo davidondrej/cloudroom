@@ -10,6 +10,11 @@ export const CODEX_CONTEXT_WINDOW_MIN = 100_000;
 export const CODEX_CONTEXT_WINDOW_MAX = 872_000;
 export const CODEX_CONTEXT_WINDOW_DEFAULT = 272_000;
 export const CODEX_CONTEXT_WINDOW_USABLE_RATIO = 0.95;
+/** Quick picks: the raw Codex window to save, and the usable size users see. */
+export const CODEX_CONTEXT_WINDOW_PRESETS = [
+  { raw: 500_000, label: "475k" },
+  { raw: CODEX_CONTEXT_WINDOW_MAX, label: "828k" },
+] as const;
 
 export const codexContextWindowSchema = z
   .number()

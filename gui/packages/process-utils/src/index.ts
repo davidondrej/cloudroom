@@ -820,6 +820,21 @@ export function sanitizeInheritedChildProcessEnv(
   return sanitizedEnv;
 }
 
+/**
+ * The macOS app sets CURL_SSL_BACKEND=secure-transport for its own git and curl (the macOS trust store). Agent, terminal
+ * and script shells don't get it, even when the user set it: /usr/bin/curl on macOS 26.5 segfaults with it (#4556).
+ */
+export function withoutSecureTransportCurl(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform !== "darwin" || env.CURL_SSL_BACKEND !== "secure-transport") {
+    return env;
+  }
+  const { CURL_SSL_BACKEND: _curl, ...childEnv } = env;
+  return childEnv;
+}
+
 const NPM_SCRIPT_POLICY_ENV_KEYS: ReadonlySet<string> = new Set([
   "npm_config_allow_scripts",
   "npm_config_ignore_scripts",

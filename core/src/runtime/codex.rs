@@ -80,6 +80,10 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
     }
 }
 
+/// The signed-in ChatGPT account can't use the picked model. Codex is given any model (new ones work on day one), so
+/// this shows only when a turn runs, and another sandbox's login may still offer it (#4566, as the GUI's #2009 note).
+const UNSUPPORTED_MODEL: &str = "model is not supported when using Codex with a ChatGPT account";
+const UNSUPPORTED_MODEL_NOTE: &str = "This sandbox's Codex login can't use this model. `room-cli provider models codex` lists the models it offers: start a new thread or child with one of them (--model).";
 const PLAIN_CHAT: &str = "request_user_input and request_user_input_async don't reach the user; ask in plain chat instead.";
 
 /// Plain-chat questions (ADR 0108) for every thread Codex builds: start, resume, fork, rewind.
@@ -697,6 +701,13 @@ impl Adapter for Protocol {
                         native: None,
                     });
                 }
+                if let Some(said) = error
+                    .as_mut()
+                    .filter(|said| said.contains(UNSUPPORTED_MODEL))
+                {
+                    said.push(' ');
+                    said.push_str(UNSUPPORTED_MODEL_NOTE);
+                }
                 if std::mem::take(&mut self.limited) {
                     let resets = self.resets();
                     events.push(super::plan_limited("codex", resets));
@@ -911,6 +922,36 @@ mod tests {
         assert!(ended("cyberPolicy"));
         assert!(ended("misalignmentPolicyViolation"));
         assert!(!ended("serverOverloaded"));
+    }
+
+    #[test]
+    fn a_model_the_account_cant_use_says_how_to_pick_another() {
+        let profile = HarnessConfig {
+            binary: "codex".into(),
+            home: "/nonexistent".into(),
+            model: "gpt-6.3-astra".into(),
+            provider: None,
+        };
+        let mut codex = Protocol::new(&profile, None, None);
+        let mut ended = |message: &str| {
+            let mut state = Progress {
+                native_turn: Some("t".into()),
+                request: Some("r".into()),
+                ..Default::default()
+            };
+            let frame = json!({"method":"turn/completed","params":{"turn":{"id":"t","status":"failed","error":{"message":message}}}});
+            match codex
+                .receive(&frame, frame.to_string(), &mut state)
+                .unwrap()
+                .pop()
+            {
+                Some(Event::Finished { error, .. }) => error.unwrap(),
+                _ => panic!("turn did not finish"),
+            }
+        };
+        let said = r#"{"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}"#;
+        assert_eq!(ended(said), format!("{said} {UNSUPPORTED_MODEL_NOTE}"));
+        assert_eq!(ended("stream disconnected"), "stream disconnected");
     }
 
     #[test]

@@ -489,9 +489,16 @@ it("Cloud chat file copies go only where no sandbox can write, never through a l
       mkdirSync(old, { recursive: true });
       symlinkSync(outside, join(old, image.split(sep)[1]!));
 
-      await saveCloudImages(harness.deps, threadId, `![Shot](${image})`);
+      // The sandbox goes away after one image (two calls: size, then bytes): the turn's last reply's image is the one saved.
+      const earlier = join(temp, "sandbox", "earlier.png");
+      writeFileSync(earlier, "earlier");
+      let calls = 0;
+      const lost = { runOnVm: async (input: { command: string }) => { if (++calls > 2) throw new Error("disconnected"); return sandbox.runOnVm(input as never); } } as unknown as CloudroomClient;
+      threadClient.mockResolvedValueOnce(lost);
+      await saveCloudImages(harness.deps, threadId, [`![Earlier](${earlier})`, `![Shot](${image})`]);
       expect(readdirSync(outside)).toEqual([]);
       expect(readFileSync(chatFileCopyPath(dataDir, threadId, image)!, "utf8")).toBe("image");
+      expect(existsSync(chatFileCopyPath(dataDir, threadId, earlier)!)).toBe(false);
       // A copy that can be shown spares the sandbox a wake.
       await expect(cloudFile(harness.deps, threadId, image)).resolves.toEqual(Buffer.from("image"));
       expect(threadClient).toHaveBeenLastCalledWith(threadId, false);

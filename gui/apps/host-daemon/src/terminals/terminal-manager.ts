@@ -15,6 +15,7 @@ import {
   preparePortablePtyCommand,
   resolvePortableCommand,
   sanitizeInheritedChildProcessEnv,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import type { HostDaemonServerTerminalMessage } from "../server-connection-support.js";
 import type { HostDaemonLogger } from "../logger.js";
@@ -391,7 +392,9 @@ function buildTerminalEnv(args: BuildTerminalEnvArgs): NodeJS.ProcessEnv {
         })
       : baseShellEnv;
   const env: NodeJS.ProcessEnv = {
-    ...sanitizeInheritedChildProcessEnv({ env: process.env }),
+    ...sanitizeInheritedChildProcessEnv({
+      env: withoutSecureTransportCurl(process.env),
+    }),
     ...shellEnv,
     ROOM_TERMINAL_SESSION_ID: args.terminalId,
     COLORTERM: "truecolor",

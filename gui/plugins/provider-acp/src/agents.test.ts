@@ -259,6 +259,11 @@ describe("acpProviderDeclaration", () => {
     });
     expect(byId.get("acp-kimi")?.experimental_bridgeOptions).toMatchObject({
       acpDialect: "kimi",
+      // The global mirror; the bridge swaps in code.kimi.com on a machine in mainland China (#4396).
+      acpInstaller: {
+        scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+        powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
+      },
     });
     const hermesCommit = "a428f5344f777ccafe389c79d5b09384abef1437";
     const hermesScripts = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${hermesCommit}/scripts`;

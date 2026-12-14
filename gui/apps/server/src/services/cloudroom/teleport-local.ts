@@ -603,10 +603,11 @@ function savedCloudFiles(dataDir: string, threadId: string, path: string): strin
   return [copy, join(dataDir, "thread-storage", threadId, ...legacy)];
 }
 
-/** When a turn ends, its sandbox is still awake: saves the images its last message shows, so they still show after the
- *  sandbox is rebuilt from a copy without /tmp (a failover's move home, cold storage). Never wakes the sandbox. */
-export async function saveCloudImages(deps: ImageDeps, threadId: string, text: string): Promise<void> {
-  const paths = chatImagePaths(text).filter((path) => path.startsWith("/"));
+/** When a turn ends, its sandbox is still awake: saves the images its messages (oldest first) show, so they still show
+ *  after the sandbox is rebuilt from a copy without /tmp (a failover's move home, cold storage). Never wakes the sandbox.
+ *  The last message's images go first, so a sandbox lost midway still leaves the ones main always saved. */
+export async function saveCloudImages(deps: ImageDeps, threadId: string, texts: string[]): Promise<void> {
+  const paths = [...new Set([...texts.slice(-1), ...texts.slice(0, -1)].flatMap(chatImagePaths))].filter((path) => path.startsWith("/"));
   if (!paths.length) return;
   const requireThread = Boolean(getThread(deps.db, threadId));
   const client = await cloudroom(deps).threadClient(threadId, false).catch(() => null);

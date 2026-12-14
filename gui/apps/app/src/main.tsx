@@ -63,7 +63,9 @@ installTimeInApp();
 
 Error.stackTraceLimit = 50;
 
-window.addEventListener("vite:preloadError", reloadForMissingCode);
+window.addEventListener("vite:preloadError", (event) =>
+  reloadForMissingCode(event.payload?.message ?? ""),
+);
 
 document.documentElement.toggleAttribute(
   "data-firefox-android",

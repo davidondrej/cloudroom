@@ -70,6 +70,7 @@ export const UI_PREFERENCE_KEYS = [
   "sidebar.sortDirection",
   "sidebar.sectionSorts",
   "sidebar.sectionOrder",
+  "sidebar.autoLiftActiveProjects",
   "sidebar.manualSectionOrder",
   "sidebar.machineSectionOrder",
   "sidebar.harnessSectionOrder",
@@ -152,6 +153,11 @@ export const uiPreferenceDefinitions = {
     uiPreferenceStringListSchema,
     ["pinned", "projects", "threads"],
     "Top-level section order when the sidebar is organized by project.",
+  ),
+  "sidebar.autoLiftActiveProjects": defineUiPreference(
+    z.boolean(),
+    false,
+    "In By project view, move a project to the top when you start a thread or send a message in it.",
   ),
   "sidebar.manualSectionOrder": defineUiPreference(
     uiPreferenceStringListSchema,

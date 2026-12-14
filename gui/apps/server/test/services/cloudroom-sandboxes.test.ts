@@ -9,6 +9,8 @@ import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
+import { projectRecord } from "../../src/services/cloudroom/events.js";
+import { CloudChildren } from "../../src/services/cloudroom/children.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
 import { macSkills, SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
@@ -275,6 +277,7 @@ it("an unarchived Cloud child becomes top-level, keeps its parent's sandbox, and
   const service = cloudroom(harness.deps);
   const website: { action: string; thread?: string }[] = [];
   const core: string[] = [];
+  const detaches: unknown[] = [];
   let state: "asleep" | "awake" | "archived" = "asleep";
   let restoreFails = true;
   let coreUrl = "";
@@ -286,7 +289,7 @@ it("an unarchived Cloud child becomes top-level, keeps its parent's sandbox, and
     if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     const input = await body(req);
-    if (req.url === "/v1/sessions/cr_child/detach") return json({ detached: true }, 202);
+    if (req.url === "/v1/sessions/cr_child/detach") { detaches.push(input); return json({ detached: true }, 202); }
     if (req.url === "/v1/sessions/cr_child/prompts") return json({ session_id: "cr_child", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }, 202);
     return json({}, 404);
   });
@@ -343,6 +346,13 @@ it("an unarchived Cloud child becomes top-level, keeps its parent's sandbox, and
     expect(calls("restore")).toEqual([parent.id, parent.id]);
     expect(core.indexOf("/v1/sessions/cr_child/detach")).toBeGreaterThan(-1);
     expect(core.indexOf("/v1/sessions/cr_child/detach")).toBeLessThan(core.indexOf("/v1/sessions/cr_child/prompts"));
+    expect(detaches).toEqual([{ after_archive: true }]);
+
+    // Clearing its parent by hand, though it has none here, still tells Core, which drops that archive's link (#4451).
+    const cleared = await harness.app.request(`/api/v1/threads/${child.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parentThreadId: null }) });
+    expect(cleared.status, await cleared.clone().text()).toBe(200);
+    await waitFor(() => detaches.length === 2, "plain detach");
+    expect(detaches[1]).toEqual({});
 
     // Another computer archives it again. The Undo here is done, so a view leaves that archive alone (#2246).
     state = "archived";
@@ -1289,6 +1299,65 @@ it("a sleeping thread costs no delivery work until it wakes, opening it connects
   }
 }, 25_000);
 
+// A finished child's woken agent writes only token counts and notices: it stops being woken. Any other record of a
+// turn still running (an item, or Codex tool progress saved as a native event) keeps it caught up, as on main.
+it.each([{ output: "" }, { output: "item_completed" }, { output: "native_event" }])("a Cloud child shown busy here is caught up while its agent writes output: $output (#4219)", async ({ output }) => {
+  const harness = await createTestAppHarness();
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  // Resolves once the catch-up has used its 5 tries and stops waking the child.
+  let gaveUp = () => {};
+  const stopped = new Promise<void>((resolve) => { gaveUp = resolve; });
+  const catchUp = CloudChildren.prototype.catchUpForParent;
+  const spy = vi.spyOn(CloudChildren.prototype, "catchUpForParent").mockImplementation(function (this: CloudChildren, saved) {
+    const woken = catchUp.call(this, saved);
+    if (!woken && (this as unknown as { rt: { state: (id: string) => { catchUpTries: number } } }).rt.state(saved.threadId).catchUpTries >= 5) gaveUp();
+    return woken;
+  });
+  const service = cloudroom(harness.deps);
+  let asleep = true, sequence = 5, coreUrl = "";
+  const wakes: unknown[] = [], streams: import("node:http").ServerResponse[] = [];
+  const coreServer = createServer((req, res) => {
+    // Asleep, or Core's session can't be read: only the stream answers.
+    if (asleep || !req.url?.includes("/stream?")) return req.socket.destroy();
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    // Each wake writes token counts and a Codex skills notice, never a turn: these used to reset the 5 tries.
+    const record = (kind: string, data: unknown) => `id: ${++sequence}\nevent: record\ndata: ${JSON.stringify({ sequence, session_id: "cr_c", kind, data })}\n\n`;
+    res.write(`: connected\n\n${record("usage", {})}${record("native_event", { method: "skills/changed", params: {} })}`);
+    if (output) res.write(record(output, output === "native_event" ? { method: "item/mcpToolCall/progress", params: {} } : { harness: "claude-code", request_id: "t1", item_id: `m${sequence}`, item_type: "text", text: "Working" }));
+    streams.push(res);
+  });
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (input.action !== "wake") return res.end(JSON.stringify(input.action === "awake" ? { sandboxes: [], recheck_ms: 60_000 } : { claude: false, codex: false, pi: false, github: false }));
+    wakes.push(input.trigger);
+    asleep = false;
+    // Its agent has nothing to do, so the sandbox drains and sleeps again.
+    setTimeout(() => { asleep = true; for (const open of streams.splice(0)) open.destroy(); }, 1_000);
+    res.end(JSON.stringify({ thread: input.thread, state: "awake", generation: wakes.length, issue: null, origin: coreUrl, token: "t".repeat(64) }));
+  });
+  coreUrl = await listen(coreServer);
+  try {
+    const parent = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "local", projectId: project.id, providerId: "codex", status: "idle" });
+    const child = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active", parentThreadId: parent.id });
+    harness.deps.db.insert(cloudroomThreads).values({ threadId: child.id, coreUrl: `sandbox:${child.id}`, sessionId: "cr_c", startRequestId: "start_c", nativeId: "native", model: "test-model", reasoning: "medium", cursor: 3 }).run();
+    // Its turn started before this computer slept.
+    for (const [sequence, kind, data] of [[4, "receipt", { request_id: "t1", command: "prompt", state: "accepted", input: { text: "go" } }], [5, "state", { state: "starting_turn", request_id: "t1" }]] as const) {
+      projectRecord(harness.deps.db, child.id, { sequence, timestamp_ms: Date.now(), session_id: "cr_c", kind, data });
+    }
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, await listen(websiteServer), "a".repeat(64));
+    await waitFor(() => wakes.length > 0, "the first catch-up wake", 10_000);
+    // Without the cap it wakes about every 3 seconds here, without end.
+    if (output) await waitFor(() => wakes.length > 5, "a sixth catch-up wake", 30_000);
+    else await stopped;
+    expect(wakes.length > 5).toBe(Boolean(output));
+  } finally {
+    spy.mockRestore();
+    service.stop();
+    coreServer.closeAllConnections(); coreServer.close(); websiteServer.close();
+  }
+}, 40_000);
+
 it("a thread cut off mid-turn is archived when the website archived its sandbox, as after its agent archived it while this computer slept", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1457,7 +1526,7 @@ it("a saved message that meets a sandbox already gone (404) wakes it again inste
   }
 }, 20_000);
 
-it("a Teleport check whose cached sandbox address stopped answering wakes it again and checks once more (#1840)", async () => {
+it("a Teleport check whose cached sandbox address stopped answering wakes it again and checks once more; an archived old sandbox says why and stays archived (#1840, #4584)", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
   const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
@@ -1467,7 +1536,7 @@ it("a Teleport check whose cached sandbox address stopped answering wakes it aga
   const service = cloudroom(harness.deps);
   // The relay in front of a VPS sandbox, then a hosted one: what the old address answers once the sandbox slept or its Core stopped.
   const answers: [number, string][] = [[502, "cloudroom: tunnel client aborted: Error: connect ECONNREFUSED 127.0.0.1:20042"], [404, "{}"]];
-  let [status, text] = answers[0]!, asleep = false, wakeHelps = true, wakes = 0, checks = 0;
+  let [status, text] = answers[0]!, asleep = false, wakeHelps = true, wakes = 0, checks = 0, archived = false, restores = 0;
   const relay = createServer((req, res) => {
     if (asleep) { res.writeHead(status, { "Content-Type": "text/plain" }); return void res.end(text); }
     if (req.url === "/v1/teleports/check") checks++;
@@ -1476,7 +1545,9 @@ it("a Teleport check whose cached sandbox address stopped answering wakes it aga
   const relayUrl = await listen(relay);
   const websiteServer = createServer(async (req, res) => {
     const input = await body(req);
-    res.writeHead(200, { "Content-Type": "application/json" });
+    if (input.action === "restore") restores++;
+    res.writeHead(archived && input.action !== "awake" ? 409 : 200, { "Content-Type": "application/json" });
+    if (archived && input.action !== "awake") return res.end(JSON.stringify({ error: "This thread is archived. Restore it to continue.", code: "sandbox_archived" }));
     if (req.url === "/api/desktop/logins") return res.end(JSON.stringify({ claude: false, codex: false, pi: false, github: false }));
     if (input.action === "awake") return res.end(JSON.stringify({ sandboxes: [], recheck_ms: 60_000 }));
     if (input.action === "wake") { wakes++; asleep &&= !wakeHelps; }
@@ -1514,6 +1585,11 @@ it("a Teleport check whose cached sandbox address stopped answering wakes it aga
     const failed = await check();
     expect({ status: failed.status, wakes }).toEqual({ status: 409, wakes: 4 });
     expect(await failed.text()).toContain("Teleport would not start.");
+    // Its old sandbox, archived while the thread was Local (say, from another device): it says so and restores nothing.
+    service.sandboxes.forget(thread.id); asleep = false; archived = true;
+    const archivedCheck = await check();
+    expect({ status: archivedCheck.status, restores }).toEqual({ status: 409, restores: 0 });
+    expect(await archivedCheck.json()).toMatchObject({ code: "sandbox_archived", message: expect.stringContaining("Its old Cloud sandbox was archived, so Teleport can't reuse it. Start a new Cloud thread") });
   } finally {
     service.stop();
     relay.close(); websiteServer.close();
@@ -2428,3 +2504,30 @@ it("Uncensored re-asks 10 minutes after a 'not eligible' answer, so bought credi
     expect(calls).toBe(2);
   } finally { nowSpy.mockRestore(); service.stop(); websiteServer.close(); await harness.cleanup(); }
 });
+
+it("a spawn that lands on the account's own idle VPS skips a cached Cloud credits refusal, and its wake keeps the credits notice (#4424)", async () => {
+  const account = "You used your Free plan's 1,000 Cloud Credits.";
+  let vps: Record<string, unknown> = { connected: true, useForCloud: true, health: {}, busy: null };
+  const website = createServer(async (req, res) => {
+    const input = await body(req), refused = input.action === "wake" && input.thread !== "thr_vps";
+    res.writeHead(refused ? 429 : 200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(req.url === "/api/desktop/vps" ? vps : refused ? { error: account, code: "cloud_usage_limit" }
+      : input.action === "wake" ? { thread: input.thread, state: "awake", generation: 1, issue: null, origin: "http://127.0.0.1:1", token: "t".repeat(64), vps: true } : { sandboxes: true, limited: true }));
+  });
+  const dir = await mkdtemp(join(tmpdir(), "vps-refusal-"));
+  for (const name of ["PATH", "HOME"]) vi.stubEnv(name, dir);
+  const url = await listen(website), directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  const project = { id: "p", repository: null, folder: "/tmp" };
+  try {
+    // Just restarted, no VPS status read yet. An older Cloud thread's wake is refused for credits.
+    await expect(directory.connection("thr_old", project, true, "thread_view")).rejects.toThrow(account);
+    expect([await directory.startRefusal(), await directory.startRefusal("cloud")]).toEqual([null, account]);
+    // The spawned thread wakes on the VPS: the blocked Cloud thread still shows it is out of credits.
+    await directory.connection("thr_vps", project, true, "thread_view");
+    expect(directory.usageLimited()).toBe(true);
+    vps = { ...vps, busy: "disk full" };
+    expect(await directory.startRefusal()).toBe(account);
+    vps = { ...vps, busy: null, useForCloud: false };
+    expect([await directory.startRefusal(), await directory.startRefusal("vps")]).toEqual([account, null]);
+  } finally { directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
+}, 20_000);

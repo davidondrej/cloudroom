@@ -20,6 +20,8 @@ every window and client sees the same value.
   `sidebar.threadListProvider`).
 - `sidebar.organizationMode` defaults to By project (`project`) when unset;
   existing server and legacy browser choices are preserved.
+- `sidebar.autoLiftActiveProjects` defaults to `false`. When enabled in By project
+  view, starting a thread or sending a message moves its project to the top.
 - `room-cli settings ui list [--json]` prints every key with its value, revision,
   and description; `room-cli settings ui get <key> [--json]` prints one.
 - `room-cli settings ui set <key> <value> [--json]` takes a plain string for enum

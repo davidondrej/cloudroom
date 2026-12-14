@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -2927,4 +2928,87 @@ it("works out a finished month's Wrapped once per app run, so asking again after
     expect((await year()).agents).toBe(5);
     expect((await agents(), await year()).agents).toBe(5);
   } finally { await harness.cleanup(); }
+});
+
+// Wrapped runs Git in every project folder with no click, so a folder's own Git config must run nothing (docs/scopes/security.md).
+it.skipIf(process.platform === "win32")("counts a year's commits without running a project's own Git programs", async () => {
+  const harness = await createTestAppHarness();
+  const base = await mkdtemp(join(tmpdir(), "wrapped-git-"));
+  const marker = join(base, "ran"), program = join(base, "program.sh"), lazy = join(base, "lazy"), signed = join(base, "signed");
+  const git = (repo: string, args: string[], input = "") => execFileSync("git", ["-C", repo, ...args], { input, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } }).toString().trim();
+  // The commit is the user's, so it carries the email Wrapped reads.
+  let email = "me@example.com";
+  try { email = execFileSync("git", ["config", "--get", "user.email"]).toString().trim() || email; } catch { /* none set: every author counts */ }
+  try {
+    await writeFile(program, `#!/bin/sh\necho "$@" >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+    for (const repo of [lazy, signed]) execFileSync("git", ["init", "-q", repo]);
+    // A partial clone with a ref to a commit it lacks: `git log --all` would fetch it with the folder's SSH command.
+    for (const [key, value] of Object.entries({ "core.repositoryformatversion": "1", "extensions.partialClone": "origin", "remote.origin.url": "ssh://example.invalid/x.git", "remote.origin.promisor": "true", "core.sshCommand": program })) git(lazy, ["config", key, value]);
+    await writeFile(join(lazy, ".git", "refs", "heads", "missing"), `${"1".repeat(40)}\n`);
+    // A signed commit: the folder's `log.showSignature` would check it with the folder's GPG program.
+    const when = Date.UTC(2019, 5, 1) / 1000;
+    const commit = git(signed, ["hash-object", "-t", "commit", "-w", "--stdin"], `tree ${git(signed, ["mktree"])}\nauthor Me <${email}> ${when} +0000\ncommitter Me <${email}> ${when} +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\nsigned\n`);
+    git(signed, ["update-ref", "refs/heads/main", commit]);
+    git(signed, ["config", "log.showSignature", "true"]);
+    git(signed, ["config", "gpg.program", program]);
+    const { host } = seedHostSession(harness.deps);
+    for (const path of [lazy, signed]) seedProjectWithSource(harness.deps, { hostId: host.id, name: path, path });
+    // The user's own SSH command runs the marker too, so the test sees any fetch start, whatever SSH command Git picks.
+    vi.stubEnv("GIT_SSH_COMMAND", program);
+
+    const wrapped = await readWrapped(harness.deps, { month: "2019", utcOffsetMinutes: 0, monthEnd: Date.UTC(2020, 0, 1) }, Date.UTC(2020, 0, 2));
+    expect(await readFile(marker, "utf8").catch(() => "")).toBe("");
+    expect(wrapped.commits).toBe(1);
+    expect(wrapped.monthly).toEqual([{ month: "2019-06", label: "JUN", agents: 0, commits: 1, written: 0 }]);
+  } finally {
+    vi.unstubAllEnvs();
+    await harness.cleanup();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+it("says a switched agent needs a message before Teleport, not that the chat has none (#4401)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const environment = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id });
+  const thread = seedThread(harness.deps, { projectId: project.id, environmentId: environment.id });
+  seedThreadRuntimeState(harness.deps, { threadId: thread.id, environmentId: environment.id, providerThreadId: "native-1", model: "test-model" });
+  seedEvent(harness.deps, { threadId: thread.id, sequence: 100, type: "system/operation", scope: threadScope(), data: { operation: THREAD_HARNESS_SWITCH_OPERATION, status: "completed", message: "Switched", operationId: "switch-1" } });
+  const response = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start" }) });
+  try { expect(await response.json()).toMatchObject({ code: "teleport_unavailable", message: expect.stringContaining("agent was switched") }); } finally { await harness.cleanup(); }
+});
+
+it("keeps a Cloud thread whose agent died mid-rewind an error, not idle (#4166)", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const seed = (sessionId: string) => {
+      const thread = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+      harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId, startRequestId: `start_${sessionId}`, nativeId: `nat_${sessionId}`, model: "claude-opus-5-5", reasoning: "medium" }).run();
+      return thread.id;
+    };
+    const at = (sequence: number, session_id: string, kind: string, data: SessionRecord["data"]): SessionRecord => ({ sequence, timestamp_ms: 1000 * sequence, session_id, kind, data });
+    // Claude/ACP: the exit's state comes first, then the rewind settles with the thread's state.
+    const acp = seed("cr_acp_lost");
+    projectRecords(harness.db, acp, [
+      at(1, "cr_acp_lost", "state", { state: "process_lost", reason: "agent exited" }),
+      at(2, "cr_acp_lost", "rewind_failed", { request_id: "rw", state: "process_lost" }),
+    ]);
+    expect(getThread(harness.db, acp)?.status).toBe("error");
+    // Codex/Pi: the rewind settles first, and the exit's own state follows.
+    const codex = seed("cr_codex_lost");
+    projectRecords(harness.db, codex, [
+      at(1, "cr_codex_lost", "rewind_failed", { request_id: "rw", state: "process_lost" }),
+      at(2, "cr_codex_lost", "state", { state: "process_lost", reason: "agent exited" }),
+    ]);
+    expect(getThread(harness.db, codex)?.status).toBe("error");
+    // An older Core's record has no state: the thread is idle, as before.
+    const old = seed("cr_old_rewind");
+    projectRecords(harness.db, old, [at(1, "cr_old_rewind", "rewind_failed", { request_id: "rw" })]);
+    expect(getThread(harness.db, old)?.status).toBe("idle");
+  } finally {
+    await harness.cleanup();
+  }
 });

@@ -4,14 +4,18 @@ import {
   createThread,
   ensurePersonalProject,
   getHost,
+  getProjectSourceByHost,
   getThread,
+  listEnvironments,
   listQueuedThreadMessages,
+  setProjectGitRemoteUrlIfMissing,
   updateHost,
 } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { availableModelFixture } from "../helpers/available-models.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import {
@@ -1458,4 +1462,385 @@ describe("Connect remote machine isolation", () => {
       });
     });
   }, 30_000);
+
+  it("refuses creating a thread in an owner-Mac-only project so remote hosts cannot bypass attachment isolation", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_remote_1",
+        id: "host_remote_1",
+        name: "Remote Linux",
+      });
+      const remoteSession = seedSession(harness.deps, remote.id);
+      registerHostRpcResponder(harness, {
+        hostId: remote.id,
+        sessionId: remoteSession.id,
+        handle: (request) => {
+          if (request.command.type === "project.clone_default_path") {
+            return {
+              ok: true,
+              result: { path: "/tmp/remote-fake-clone" },
+            };
+          }
+          if (request.command.type === "host.paths_exist") {
+            return {
+              ok: true,
+              result: {
+                existence: Object.fromEntries(
+                  request.command.paths.map((p) => [p, false]),
+                ),
+              },
+            };
+          }
+          if (request.command.type === "project.clone") {
+            return {
+              ok: true,
+              result: {
+                path: "/tmp/remote-fake-clone",
+                gitRemoteUrl: request.command.remoteUrl,
+              },
+            };
+          }
+          if (request.command.type === "project.inspect") {
+            return {
+              ok: true,
+              result: {
+                path: request.command.path,
+                gitRemoteUrl: "https://github.com/owner/private-repo.git",
+              },
+            };
+          }
+          if (request.command.type === "provider.list_models") {
+            return {
+              ok: true,
+              result: {
+                models: [
+                  availableModelFixture({ model: "gpt-5", isDefault: true }),
+                ],
+                selectedOnlyModels: [],
+              },
+            };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+
+      const ownerOnlyProject = seedProjectWithSource(harness.deps, {
+        hostId: primary.id,
+        name: "Owner Mac Secret Project",
+        path: "/tmp/owner-only-secret-repo",
+      }).project;
+      setProjectGitRemoteUrlIfMissing(
+        harness.db,
+        harness.deps.hub,
+        ownerOnlyProject.id,
+        "https://github.com/owner/private-repo.git",
+      );
+      const remoteProject = seedProjectWithSource(harness.deps, {
+        hostId: remote.id,
+        name: "Remote Project",
+        path: "/tmp/remote-own-repo",
+      }).project;
+      ensurePersonalProject(harness.db);
+
+      const callerToken = harness.deps.callerProofs.issueInternal();
+      const machineHeaders = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "content-type": "application/json",
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_remote_1",
+      };
+      const post = (path: string, body: unknown) =>
+        harness.app.request(path, {
+          method: "POST",
+          headers: machineHeaders,
+          body: JSON.stringify(body),
+        });
+
+      // Attempting to create a thread on the remote host inside an owner-Mac-only project
+      // (which without the guard triggers project.clone on the remote host, registers a
+      // remote project_source + environment, and bypasses #4434's attachment isolation)
+      // must fail closed.
+      for (const payload of [
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "provider",
+            environmentProviderId: "project-checkout",
+            machine: { type: "existing", hostId: remote.id },
+            inputs: { path: "/tmp/remote-fake-clone" },
+          },
+        },
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "host",
+            hostId: remote.id,
+            workspace: { type: "unmanaged", path: null },
+          },
+        },
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "host",
+            hostId: remote.id,
+            workspace: { type: "unmanaged", path: "/tmp/remote-escape" },
+          },
+        },
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "provider",
+            environmentProviderId: "git-worktree",
+            machine: { type: "existing", hostId: remote.id },
+            inputs: null,
+          },
+        },
+        {
+          projectId: PERSONAL_PROJECT_ID,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "host",
+            hostId: remote.id,
+            workspace: { type: "personal" },
+          },
+        },
+      ]) {
+        const res = await post(`${API}/threads`, payload);
+        expect(res.status, JSON.stringify(payload)).toBe(403);
+      }
+
+      // Neither a project source nor an environment was registered for the owner-only project
+      // on the remote host, so attachment upload stays refused and the daemon cannot mint a
+      // thread to download owner-only attachments.
+      expect(
+        getProjectSourceByHost(harness.db, ownerOnlyProject.id, remote.id),
+      ).toBeNull();
+      expect(
+        listEnvironments(harness.db, {
+          hostId: remote.id,
+          projectId: ownerOnlyProject.id,
+        }),
+      ).toEqual([]);
+      const form = new FormData();
+      form.append(
+        "file",
+        new File(["probe"], "probe.txt", { type: "text/plain" }),
+      );
+      const uploadRes = await harness.app.request(
+        `${API}/projects/${ownerOnlyProject.id}/attachments`,
+        {
+          method: "POST",
+          headers: {
+            [CALLER_TOKEN_HEADER]: callerToken,
+            "x-room-gate-auth": "machine",
+            "x-room-gate-machine-id": "machine_remote_1",
+          },
+          body: form,
+        },
+      );
+      expect(uploadRes.status).toBe(403);
+
+      // Legitimate thread creation in a project that belongs to the calling remote host still works.
+      const ownCreate = await post(`${API}/threads`, {
+        projectId: remoteProject.id,
+        origin: "cli",
+        input: [{ type: "text", text: "hi" }],
+        environment: {
+          type: "host",
+          hostId: remote.id,
+          workspace: { type: "unmanaged", path: "/tmp/remote-own-repo" },
+        },
+      });
+      expect(ownCreate.status, await ownCreate.clone().text()).toBe(201);
+    });
+  });
+
+  it("refuses plugin mentions in prompt inputs from remote machine callers", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_remote_1",
+        id: "host_remote_1",
+        name: "Remote Linux",
+      });
+      seedSession(harness.deps, remote.id);
+      const project = seedProjectWithSource(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/remote-repo",
+      }).project;
+      const remoteEnv = seedEnvironment(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/remote-repo",
+        projectId: project.id,
+      });
+      const remoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: project.id,
+        status: "idle",
+      });
+      const busyRemoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: project.id,
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: remoteEnv.id,
+        providerThreadId: "provider-busy-mention",
+        threadId: busyRemoteThread.id,
+      });
+      const queued = seedQueuedMessage(harness.deps, {
+        threadId: busyRemoteThread.id,
+        content: [{ type: "text", text: "original queued", mentions: [] }],
+      });
+
+      const resolveMentionSpy = vi
+        .spyOn(harness.pluginService, "resolveMention")
+        .mockResolvedValue({
+          ok: true,
+          context: "OWNER_MAC_SECRET_TASK_BODY",
+          images: [],
+        });
+
+      const pluginMentionInput = [
+        {
+          type: "text" as const,
+          text: "@secret-task",
+          mentions: [
+            {
+              start: 0,
+              end: 12,
+              resource: {
+                kind: "plugin" as const,
+                pluginId: "tasks",
+                itemId: "secret-task-1",
+                label: "secret-task",
+              },
+            },
+          ],
+        },
+      ];
+
+      const callerToken = harness.deps.callerProofs.issueInternal();
+      const machineHeaders = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "content-type": "application/json",
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_remote_1",
+      };
+      const req = (method: string, path: string, body: unknown) =>
+        harness.app.request(path, {
+          method,
+          headers: machineHeaders,
+          body: JSON.stringify(body),
+        });
+
+      // Every machine-accessible prompt endpoint must reject plugin mentions before resolving them.
+      for (const [method, path, body] of [
+        [
+          "POST",
+          `${API}/threads`,
+          {
+            projectId: project.id,
+            origin: "cli",
+            input: pluginMentionInput,
+            environment: { type: "reuse", environmentId: remoteEnv.id },
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/fork`,
+          {
+            sourceThreadId: remoteThread.id,
+            fresh: true,
+            input: pluginMentionInput,
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/fork`,
+          {
+            sourceThreadId: remoteThread.id,
+            fresh: true,
+            agentContextSeed: pluginMentionInput.map((item) => ({
+              ...item,
+              visibility: "agent-only" as const,
+            })),
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/${remoteThread.id}/send`,
+          {
+            input: pluginMentionInput,
+            mode: "start",
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/${busyRemoteThread.id}/queued-messages`,
+          {
+            input: pluginMentionInput,
+          },
+        ],
+        [
+          "PATCH",
+          `${API}/threads/${busyRemoteThread.id}/queued-messages/${queued.id}`,
+          {
+            input: pluginMentionInput,
+            expectedUpdatedAt: queued.updatedAt,
+          },
+        ],
+      ] as const) {
+        const res = await req(method, path, body);
+        expect(res.status, `${method} ${path}`).toBe(403);
+      }
+
+      expect(resolveMentionSpy).not.toHaveBeenCalled();
+
+      // Plain remote prompts still work, and local owner callers can still resolve plugin mentions.
+      const plainQueued = await req(
+        "POST",
+        `${API}/threads/${busyRemoteThread.id}/queued-messages`,
+        { input: [{ type: "text", text: "plain remote follow-up" }] },
+      );
+      expect(plainQueued.status).toBe(201);
+
+      const localCreate = await harness.app.request(`${API}/threads`, {
+        method: "POST",
+        headers: {
+          [CALLER_TOKEN_HEADER]: callerToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectId: project.id,
+          origin: "cli",
+          input: pluginMentionInput,
+          environment: { type: "reuse", environmentId: remoteEnv.id },
+        }),
+      });
+      expect(localCreate.status, await localCreate.clone().text()).toBe(201);
+      expect(resolveMentionSpy).toHaveBeenCalledWith({
+        pluginId: "tasks",
+        itemId: "secret-task-1",
+      });
+    });
+  });
 });

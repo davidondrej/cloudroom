@@ -295,7 +295,10 @@ export async function handleCloudAgentTeleportToLocal(
     );
     return;
   }
-  const reason = await approvalReason(deps, threadId);
+  // Cursor can't come back to Cloud yet (ADR 0260), so its move always waits for a click that shows that note (#4395).
+  const reason =
+    (await approvalReason(deps, threadId)) ??
+    (thread.providerId === "acp-cursor" ? "Cursor threads always ask first" : null);
   if (reason !== null) {
     const declinedAt = declinedMap(deps.db).get(threadId);
     if (declinedAt !== undefined) {
@@ -323,6 +326,8 @@ export async function handleCloudAgentTeleportToLocal(
         { label: "project", value: project?.name ?? thread.projectId },
         ...(isLoopRun ? [{ label: "source", value: "Cloud loop run" }] : []),
         { label: "why asked", value: reason },
+        // Cursor goes to Local but not back yet (ADR 0260): warn before the move, not after (#4395).
+        ...(thread.providerId === "acp-cursor" ? [{ label: "note", value: "Cursor threads can't Teleport back to Cloud yet" }] : []),
       ],
       path: teleportPath(threadId),
       body: { action: "local", defer: true },

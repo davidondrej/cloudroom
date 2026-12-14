@@ -1,36 +1,26 @@
 import { normalizePromptTextMentions } from "@cloudroom/client-core";
-import type { ComponentType } from "react";
-import type { Nodes, Parent, PhrasingContent } from "mdast";
 import type { PromptTextMention } from "@cloudroom/domain";
 import { PromptMentionPill } from "@/components/thread/timeline/ConversationMessageMentions.js";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
+import type { Processor, Tokenizer } from "./markdown-gfm.js";
 
-const SENTINEL_OPEN = "\uE000";
-const SENTINEL_CLOSE = "\uE001";
-const SENTINEL_RE = /\uE000(\d+)\uE001/gu;
-const NON_NEGATIVE_INT_RE = /^\d+$/u;
-
-export interface IndexedPromptMention {
+interface PromptMention {
   resource: PromptTextMention["resource"];
   serializedText: string;
 }
 
-export interface MarkdownPromptMentions {
-  mentions: readonly PromptTextMention[];
+export type PromptMentionIndex = ReadonlyMap<number, PromptMention>;
+
+export interface MarkdownPromptMentions<T = readonly PromptTextMention[]> {
+  mentions: T;
   resolveLinkHref?: TimelineTitleLinkResolver;
   resolveMentionLink?: PromptMentionLinkResolver;
 }
 
 export interface PromptMentionElementProps {
-  "data-mention-index"?: string;
+  "data-mention-start"?: number;
 }
-
-export type PromptMentionViewProps = PromptMentionElementProps & {
-  mentions: readonly IndexedPromptMention[];
-  resolveLinkHref?: TimelineTitleLinkResolver;
-  resolveMentionLink?: PromptMentionLinkResolver;
-};
 
 declare module "react" {
   namespace JSX {
@@ -40,95 +30,96 @@ declare module "react" {
   }
 }
 
-export function substitutePromptMentions(
+export function indexPromptMentions(
   text: string,
   mentions: readonly PromptTextMention[],
-): { content: string; mentions: IndexedPromptMention[] } {
-  const ordered = normalizePromptTextMentions(mentions, text.length);
-  if (ordered.length === 0) return { content: text, mentions: [] };
-
-  const indexed: IndexedPromptMention[] = [];
-  let content = "";
-  let cursor = 0;
-  for (const mention of ordered) {
-    if (mention.start < cursor) continue;
-    content += `${text.slice(cursor, mention.start)}${SENTINEL_OPEN}${indexed.length}${SENTINEL_CLOSE}`;
-    indexed.push({
-      resource: mention.resource,
-      serializedText: text.slice(mention.start, mention.end),
-    });
-    cursor = mention.end;
-  }
-  return { content: content + text.slice(cursor), mentions: indexed };
-}
-
-function splitSentinelText(value: string): PhrasingContent[] | null {
-  const parts: PhrasingContent[] = [];
-  let cursor = 0;
-  for (const match of value.matchAll(SENTINEL_RE)) {
-    const index = Number(match[1]);
-    if (!Number.isSafeInteger(index)) continue;
-    const start = match.index;
-    if (start > cursor) {
-      parts.push({ type: "text", value: value.slice(cursor, start) });
+  body: string,
+  normalize: (source: string) => string,
+  bodyStart = 0,
+): PromptMentionIndex {
+  const indexed = new Map<number, PromptMention>();
+  const changed = text !== body;
+  let cursor = bodyStart;
+  let shift = -bodyStart;
+  for (const { start, end, resource } of normalizePromptTextMentions(
+    mentions,
+    text.length,
+  )) {
+    if (start < cursor || !Number.isInteger(start) || !Number.isInteger(end)) {
+      continue;
     }
-    parts.push({
-      type: "text",
-      value: "",
-      data: {
-        hName: "room-prompt-mention",
-        hProperties: { dataMentionIndex: index },
-      },
-    });
-    cursor = start + match[0].length;
-  }
-  if (parts.length === 0) return null;
-  if (cursor < value.length) {
-    parts.push({ type: "text", value: value.slice(cursor) });
-  }
-  return parts;
-}
-
-function rewritePromptMentions(parent: Parent): void {
-  const children = parent.children;
-  let next: Parent["children"] | null = null;
-  for (let i = 0; i < children.length; i++) {
-    const child = children[i]!;
+    const serializedText = text.slice(start, end);
+    // Link repairs, quote boundaries and frontmatter can move the saved range.
     if (
-      child.type === "text" &&
-      child.data?.hName === undefined &&
-      child.value.includes(SENTINEL_OPEN)
+      changed &&
+      text.slice(cursor, end) !== body.slice(cursor + shift, end + shift)
     ) {
-      const parts = splitSentinelText(child.value);
-      if (parts !== null) {
-        next ??= children.slice(0, i);
-        next.push(...(parts as Parent["children"]));
-        continue;
-      }
-    } else if ("children" in child && Array.isArray(child.children)) {
-      rewritePromptMentions(child as Parent);
+      shift = normalize(text.slice(0, end)).length - end;
     }
-    if (next !== null) next.push(child);
+    cursor = end;
+    if (start + shift >= 0 && body.startsWith(serializedText, start + shift)) {
+      indexed.set(start + shift, { resource, serializedText });
+    }
   }
-  if (next !== null) parent.children = next;
+  return indexed;
 }
 
-export function remarkPromptMentions() {
-  return (tree: Nodes): void => {
-    if ("children" in tree && Array.isArray(tree.children)) {
-      rewritePromptMentions(tree as Parent);
-    }
+interface Compiler {
+  enter(node: object, token: object): void;
+  exit(token: object): void;
+}
+
+// Tokenize only inline prose, so code and link destinations stay literal and
+// Markdown punctuation inside a file name cannot break up a mention.
+export function remarkPromptMentions(
+  this: unknown,
+  mentions: PromptMentionIndex,
+) {
+  const data = (this as Processor).data();
+  const extensions = (data.micromarkExtensions ??= []);
+  // A standalone XML tag would otherwise swallow the following lines as HTML.
+  extensions.push({ disable: { null: ["htmlFlow"] } });
+  if (!mentions.size) return;
+  const tokenize: Tokenizer = function (effects, ok, nok) {
+    const mention = mentions.get(this.now().offset);
+    if (!mention) return nok;
+    let remaining = mention.serializedText.length;
+    effects.enter("promptMention");
+    return function consume(code) {
+      if (!remaining) {
+        effects.exit("promptMention");
+        return ok(code);
+      }
+      if (code === null || code < 0) return nok(code);
+      effects.consume(code);
+      remaining--;
+      return consume;
+    };
   };
-}
 
-function parseMentionIndex(raw: unknown): number | null {
-  const value =
-    typeof raw === "number"
-      ? raw
-      : typeof raw === "string" && NON_NEGATIVE_INT_RE.test(raw)
-        ? Number(raw)
-        : -1;
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const text: Record<number, { tokenize: Tokenizer }> = {};
+  for (const { serializedText } of mentions.values()) {
+    text[serializedText.charCodeAt(0)] = { tokenize };
+  }
+  extensions.push({ text });
+  (data.fromMarkdownExtensions ??= []).push({
+    enter: {
+      promptMention(this: Compiler, token: { start: { offset: number } }) {
+        this.enter(
+          {
+            type: "promptMention",
+            value: mentions.get(token.start.offset)?.serializedText,
+            data: {
+              hName: "room-prompt-mention",
+              hProperties: { dataMentionStart: token.start.offset },
+            },
+          },
+          token,
+        );
+        this.exit(token);
+      },
+    },
+  });
 }
 
 export function PromptMentionView({
@@ -136,9 +127,8 @@ export function PromptMentionView({
   resolveLinkHref,
   resolveMentionLink,
   ...props
-}: PromptMentionViewProps) {
-  const index = parseMentionIndex(props["data-mention-index"]);
-  const mention = index === null ? undefined : mentions[index];
+}: PromptMentionElementProps & MarkdownPromptMentions<PromptMentionIndex>) {
+  const mention = mentions.get(props["data-mention-start"] ?? -1);
   if (mention === undefined) return null;
   const { resource, serializedText } = mention;
   return (
@@ -156,12 +146,4 @@ export function PromptMentionView({
       }
     />
   );
-}
-
-export function buildPromptMentionComponent(
-  args: Omit<PromptMentionViewProps, keyof PromptMentionElementProps>,
-): ComponentType<PromptMentionElementProps> {
-  return function PromptMentionElement(props: PromptMentionElementProps) {
-    return <PromptMentionView {...props} {...args} />;
-  };
 }

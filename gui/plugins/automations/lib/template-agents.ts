@@ -9,11 +9,11 @@ type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system">;
 type Models = Parameters<typeof offeredAgent>[1];
 
 const CODEX_EFFORTS: ReasoningLevel[] = ["low", "medium", "high", "xhigh"];
-// Opus, or an unknown or default Claude model, falls back to Gemini 4 Neon in Antigravity first, then GPT-6.2-Astra in
+// Opus, or an unknown or default Claude model, falls back to Gemini 4 Neon in Antigravity first, then GPT-6.3-Astra in
 // Codex, both at xhigh (David, 2026-11-24). Cloud loops do the same (web/lib/automations.ts).
 const OPUS_FALLBACK: TemplateAgent[] = [
   { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" },
-  { providerId: "codex", model: "gpt-6.2-astra", reasoningLevel: "xhigh" },
+  { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "xhigh" },
 ];
 function sameLevelAgent(execution: Agent): TemplateAgent {
   const toCodex = execution.providerId === "claude-code";

@@ -449,9 +449,11 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     icon: declaredIcon("kimi"),
     signInCommand: "kimi login",
     installUrl: "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started",
+    // The bridge swaps in code.kimi.com on a machine Kimi would place in mainland China: the installer writes
+    // ~/.kimi-code/region from its mirror, and that picks where the first `kimi login` goes (#4396).
     installer: {
-      scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
-      powershellUrl: "https://code.kimi.com/kimi-code/install.ps1",
+      scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+      powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
     },
     visibility: "installed",
     dialect: "kimi",

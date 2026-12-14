@@ -2,6 +2,8 @@
 #[cfg(unix)]
 pub mod api;
 #[cfg(unix)]
+pub mod compute;
+#[cfg(unix)]
 pub mod computer_use;
 #[cfg(unix)]
 pub mod config;
@@ -110,6 +112,8 @@ pub const FEATURES: &[&str] = &[
     "director_scan",
     // A running `/v1/vm/run` keeps the sandbox awake (dashboard `vm`, drain): the Compute API's exec needs it.
     "vm_busy",
+    // Native Compute API data-plane routes (`POST /v1/exec`, `GET`/`PUT /v1/files`).
+    "compute",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the

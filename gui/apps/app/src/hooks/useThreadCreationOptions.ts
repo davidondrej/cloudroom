@@ -54,7 +54,7 @@ import {
   useKnownProviderModelCatalogScope,
   useSystemProviderStates,
   useSystemConfig,
-  useSystemExecutionOptions,
+  usePickerExecutionOptions,
 } from "./queries/system-queries";
 import {
   usePromptBoxEnvironmentPreference,
@@ -445,7 +445,7 @@ export function useThreadCreationOptions(
   );
   const cloudProfile = cloudHarness(cloudStatus.data, cloudCatalogProviderId);
   const agySelected = !!cloudProfile && cloudCatalogProviderId === "acp-antigravity";
-  const executionOptionsQuery = useSystemExecutionOptions({
+  const executionOptionsQuery = usePickerExecutionOptions({
     enabled: executionOptionsQueryEnabled,
     ...executionOptionsRouting,
     // Hermes keeps its id: the Mac lists an uninstalled Hermes only when asked for it by name.
@@ -482,10 +482,7 @@ export function useThreadCreationOptions(
   const isLoadingModels = cloudModels
     ? agySelected && (agyAuth.isLoading || agyCloudState === "checking")
     : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
-      (executionOptionsQueryEnabled &&
-        (executionOptionsQuery.isLoading ||
-          (executionOptionsQuery.isPlaceholderData &&
-            (executionOptionsQuery.data?.models.length ?? 0) === 0)));
+      (executionOptionsQueryEnabled && executionOptionsQuery.isLoading);
   const agyCloudFailed = agySelected && (agyAuth.isError || agyCloudState === "unavailable");
   const modelLoadError = cloudModels
     ? agyCloudFailed && cloudCatalogProviderId
@@ -493,13 +490,9 @@ export function useThreadCreationOptions(
       : null
     : localError ?? NO_MODEL_LOAD_ERROR;
   const modelLoadFailed = modelLoadError !== null || (!cloudModels && executionOptionsQuery.isError);
-  const executionOptionsVerified =
-    executionOptionsQuery.data !== undefined &&
-    !executionOptionsQuery.isPlaceholderData &&
-    !executionOptionsQuery.isError;
   const modelCatalogIsVerified = cloudModels
     ? !agySelected || selfHostedModels !== undefined || agyAuth.data !== undefined
-    : executionOptionsVerified && modelLoadError === null;
+    : executionOptionsQuery.isVerified && modelLoadError === null;
   const hasMultipleProviders = providers.length >= 2;
 
   const effectiveProviderId = useMemo(() => {
@@ -649,11 +642,8 @@ export function useThreadCreationOptions(
     hostsQuery.data,
     systemConfig.data?.primaryHostId,
   ]);
-  const routedCeiling = executionOptionsQuery.isPlaceholderData
-    ? undefined
-    : executionOptionsQuery.data?.permissionCeiling;
   const permissionCeiling: PermissionMode =
-    routedCeiling ?? routedHostCeiling ?? "full";
+    executionOptionsQuery.permissionCeiling ?? routedHostCeiling ?? "full";
   const allowedPermissionModes = useMemo(
     () =>
       permissionModes.filter(
@@ -1254,7 +1244,7 @@ export function useThreadCreationOptions(
     reasoningOptions,
     permissionModeOptions,
     supportsPermissionModeSelection,
-    permissionModeIsVerified: executionOptionsVerified,
+    permissionModeIsVerified: executionOptionsQuery.isVerified,
     supportsServiceTier,
     supportsUltraFast,
     serviceTierSupportByProvider,

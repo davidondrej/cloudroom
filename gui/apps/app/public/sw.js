@@ -99,7 +99,17 @@ async function asset(request, name) {
       ? ((await savedPlugin(request).catch(() => undefined)) ?? response)
       : response;
   if (noStore(response)) return response;
-  const copy = response.clone();
+  // Saved as no-cache: a saved file that turns out not to fit the build gets dropped by the page (#4581), and then
+  // WebKit's memory cache must ask here again rather than reuse it for a year, as the network's answer allows.
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-cache");
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  const copy = new Response(response.clone().body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
   const save = async () => {
     if (name === PLUGINS) {
       await assets.delete(request, { ignoreSearch: true });

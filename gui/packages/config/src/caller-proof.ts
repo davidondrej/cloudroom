@@ -1287,7 +1287,7 @@ function requestUrl(input: Parameters<typeof fetch>[0]): URL | null {
   }
 }
 
-function canReplay(
+export function canReplay(
   input: Parameters<typeof fetch>[0],
   init: RequestInit | undefined,
 ): boolean {

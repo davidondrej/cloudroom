@@ -198,6 +198,58 @@ export const acpInstallerSchema = z.union([
 ]);
 type AcpInstaller = z.infer<typeof acpInstallerSchema>;
 
+// Kimi Code's installer writes ~/.kimi-code/region from the mirror it came from, and that file outranks Kimi's own
+// timezone and locale check at the first `kimi login` (#4396).
+const KIMI_MIRROR = /^https:\/\/code\.kimi\.(?:ai|com)\//u;
+// Kimi 2.10.0's region-local.ts: these zones say nothing about where the machine is.
+const UNTELLING_TIME_ZONE =
+  /^(?:(?:Etc\/)?(?:UTC|Universal|Zulu|GMT0?|Greenwich|Factory)|Etc\/(?:Unknown|GMT[+-]\d{1,2})|[+-]\d{2}:?\d{2}|[A-Za-z]{2,5}[+-]\d{1,2}(?::\d{2})?)$/u;
+
+/** Kimi picks mainland China for a China timezone, or a Simplified Chinese locale with no telling timezone. */
+function kimiSeesMainlandChina({
+  timeZone = "",
+  locale = "",
+}: {
+  timeZone?: string | undefined;
+  locale?: string | undefined;
+}): boolean {
+  if (timeZone === "Asia/Shanghai" || timeZone === "Asia/Urumqi") return true;
+  return (
+    (timeZone === "" || UNTELLING_TIME_ZONE.test(timeZone)) &&
+    /^zh(?:$|-hans|-cn(?:$|-))/iu.test(locale)
+  );
+}
+
+function localRegionSignals(): { timeZone?: string; locale?: string } {
+  try {
+    return new Intl.DateTimeFormat().resolvedOptions();
+  } catch {
+    return {};
+  }
+}
+
+/** Runs on the machine that installs: Kimi's mirror for where Kimi itself would sign in there. */
+export function withKimiMirrorForThisMachine(
+  installer: AcpInstaller,
+  signals = localRegionSignals(),
+): AcpInstaller {
+  if ("npmPackage" in installer || !KIMI_MIRROR.test(installer.scriptUrl)) {
+    return installer;
+  }
+  const mirror = kimiSeesMainlandChina(signals)
+    ? "https://code.kimi.com/"
+    : "https://code.kimi.ai/";
+  return {
+    ...installer,
+    scriptUrl: installer.scriptUrl.replace(KIMI_MIRROR, mirror),
+    ...(installer.powershellUrl === undefined
+      ? {}
+      : {
+          powershellUrl: installer.powershellUrl.replace(KIMI_MIRROR, mirror),
+        }),
+  };
+}
+
 export function acpInstallerCommand(
   installer: AcpInstaller,
   platform: NodeJS.Platform = process.platform,
@@ -906,7 +958,7 @@ function normalizeAntigravityUsage(
   };
 }
 
-const probeAntigravityStatusLine = (command: string) =>
+const probeAntigravityStatus = (command: string) =>
   serializeAntigravityProbe(() => readAntigravityStatus(command));
 
 const antigravityAcpTierSchema = z.object({
@@ -1127,20 +1179,25 @@ async function collectAntigravityUsage(
     antigravityTierCache = null;
     return { supported: true, usage: { status: "unauthenticated" } };
   }
-  const raw = await probeAntigravityStatusLine(command).catch(() => null);
+  const raw = await probeAntigravityStatus(command).catch(() => null);
   const parsed =
     raw === null ? null : antigravityStatusLineSchema.safeParse(raw);
-  const accountError = (error: Error): ProviderUsageResult => ({
+  const usageError = (message: string): ProviderUsageResult => ({
     supported: true,
     usage: {
       status: "error",
-      message: error.message,
+      message,
       planLabel: null,
       accountEmail: null,
     },
   });
   if (!parsed?.success) {
-    if (account instanceof Error) return accountError(account);
+    if (account instanceof Error) return usageError(account.message);
+    // A failed Windows quota read must not replace the last good bars with an empty plan.
+    if (process.platform === "win32")
+      return usageError(
+        "Could not read Antigravity limits. Windows requires agy 1.5.22 or newer.",
+      );
     const tier = await probeAntigravityTier(command, account.email);
     return {
       supported: true,
@@ -1157,7 +1214,7 @@ async function collectAntigravityUsage(
   if (account instanceof Error) {
     const usage = normalizeAntigravityUsage(raw);
     if (usage.status !== "ok" || usage.windows.length === 0)
-      return accountError(account);
+      return usageError(account.message);
   }
   const tier = planTier ?? (await probeAntigravityTier(command, email));
   const usage = normalizeAntigravityUsage(raw, tier);

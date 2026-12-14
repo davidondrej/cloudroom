@@ -121,4 +121,66 @@ describe("Pi provider update", () => {
     });
     expect(run).not.toHaveProperty("fallback");
   });
+
+  // Root may write anywhere, so `pi update` would work there.
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "leaves a Pi it can't write, like Omarchy's pacman one, to the user unless Pi has its own update command (#4537)",
+    async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "bb-pi-system-"));
+      temporaryDirectories.push(root);
+      probeState.bunBin = path.join(root, ".bun", "bin");
+      const lib = path.join(root, "lib", "pi-coding-agent");
+      // A root-owned shim that runs Pi from elsewhere, like /usr/bin/mise.
+      const shims = path.join(root, "sbin");
+      probeState.executablePath = path.join(root, "bin", "pi");
+      const wrap = (target: string) =>
+        writeFile(
+          probeState.executablePath,
+          `#!/bin/sh\nexport PI_SKIP_VERSION_CHECK=1\nexec ${target} "$@"\n`,
+          { mode: 0o755 },
+        );
+      await mkdir(lib, { recursive: true });
+      await mkdir(shims);
+      await mkdir(path.dirname(probeState.executablePath));
+      for (const file of [path.join(lib, "pi"), path.join(shims, "mise")]) {
+        await writeFile(file, "#!/bin/sh\nprintf '0.84.0\\n'\n", {
+          mode: 0o755,
+        });
+      }
+      await wrap(path.join(lib, "pi"));
+      await chmod(lib, 0o555);
+      await chmod(shims, 0o555);
+      try {
+        expect(await getPiProviderInstallationStatus()).toMatchObject({
+          needsUpdate: true,
+          installAction: null,
+        });
+        expect(await getPiProviderInstallationRun("update")).toMatchObject({
+          available: false,
+        });
+        await wrap(path.join(shims, "mise"));
+        expect(
+          (await getPiProviderInstallationStatus()).installAction?.command,
+        ).toBe("pi update");
+        await wrap(path.join(lib, "pi"));
+        vi.stubEnv("PI_SELF_UPDATE_COMMAND", "sudo pacman -S pi");
+        expect(
+          (await getPiProviderInstallationStatus()).installAction?.command,
+        ).toBe("pi update");
+        vi.stubEnv("PI_SELF_UPDATE_COMMAND", "");
+        vi.stubEnv("PI_CODING_AGENT_DIR", root);
+        await writeFile(
+          path.join(root, "settings.json"),
+          JSON.stringify({ selfUpdateCommand: ["omarchy-update"] }),
+        );
+        expect(
+          (await getPiProviderInstallationStatus()).installAction?.command,
+        ).toBe("pi update");
+      } finally {
+        vi.unstubAllEnvs();
+        await chmod(lib, 0o755);
+        await chmod(shims, 0o755);
+      }
+    },
+  );
 });

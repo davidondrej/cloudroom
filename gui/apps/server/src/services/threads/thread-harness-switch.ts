@@ -15,6 +15,7 @@ import {
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
+  type PermissionMode,
   type PromptInput,
   type ReasoningLevel,
   type Thread,
@@ -45,6 +46,7 @@ import {
   getLastProviderThreadId,
 } from "./thread-events.js";
 import { resolveHarnessSwitchOverride } from "./thread-execution-override.js";
+import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import { acceptThreadSendRequest } from "./thread-send-request.js";
 import { cancelRetriesForExplicitStop, retryFailedTurn } from "./turn-retry.js";
@@ -277,7 +279,12 @@ async function switchThenResend(
     );
     if (run.late) throw switchTimeout();
     run.step = "validate";
-    requireReady(deps, thread, target);
+    const permissionMode = resolveExistingThreadPermissionMode(
+      deps,
+      thread.id,
+      { providerId: target.providerId },
+    );
+    requireReady(deps, thread, target, permissionMode);
     const environment = thread.environmentId
       ? getEnvironment(deps.db, thread.environmentId)
       : null;
@@ -326,13 +333,14 @@ function requireReady(
   deps: LoggedPendingInteractionWorkSessionDeps,
   thread: Thread,
   target: HarnessSwitch,
+  permissionMode: PermissionMode,
 ): void {
   try {
     deps.providerRegistry.get(target.providerId)?.deriveProviderOptions({
       threadId: thread.id,
       projectId: thread.projectId,
       model: target.model,
-      permissionMode: "full",
+      permissionMode,
     });
   } catch (error) {
     throw new ApiError(

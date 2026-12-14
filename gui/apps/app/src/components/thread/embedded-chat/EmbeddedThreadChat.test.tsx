@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   onOpenLocalFileLink: vi.fn(),
   executionTarget: "local" as "local" | "cloud",
   threadProviderId: "provider-1" as string,
+  threadStatus: "active" as string,
   cloudThreadState: {
     model: "claude-opus-4-6",
     reasoning: "medium",
@@ -263,6 +264,13 @@ vi.mock("@/hooks/queries/cloudroom-queries", () => ({
   cloudCanRunHarness: (providerId: string) =>
     ["claude-code", "codex"].includes(providerId),
   cloudHarness: () => undefined,
+  canCloudChangeModelInSession: (
+    _status: unknown,
+    providerId: string,
+    sessionId: string | null | undefined,
+  ) =>
+    Boolean(sessionId) &&
+    (providerId === "claude-code" || providerId === "acp-hermes-agent"),
   cloudOpenCodeCatalog: () => null,
   cloudReasoningLevels: () => ["low", "medium", "high"],
   resolveCloudFollowUpReasoningOptions: () => [
@@ -303,7 +311,7 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
             id: threadId,
             executionTarget: mocks.executionTarget,
             providerId: mocks.threadProviderId,
-            status: "active",
+            status: mocks.threadStatus,
             runtime: { displayStatus: mocks.threadRuntimeDisplayStatus },
             environmentId: null,
             latestAttentionAt: 1,
@@ -944,5 +952,95 @@ describe("EmbeddedThreadChat", () => {
       },
       expect.any(Object),
     );
+  });
+
+  it("omits preview effort on Local side-chat switches and applies busy-state guards", () => {
+    mocks.executionTarget = "local";
+    mocks.threadProviderId = "claude-code";
+    mocks.threadStatus = "active";
+
+    renderEmbeddedChat({ threadId: "thr_local_side_preview" });
+
+    expect(mocks.latestExecution?.providerSwitchDisabledReason).toBeTruthy();
+    expect(mocks.latestExecution?.modelSwitchDisabledReason).toBeUndefined();
+
+    mocks.latestExecution?.onSelectModel?.({
+      providerId: "codex",
+      model: "gpt-5.4",
+      previewReasoningLevel: "high",
+    });
+
+    const payload = mocks.updateThreadMutate.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(payload).toEqual({
+      id: "thr_local_side_preview",
+      providerId: "codex",
+      model: "gpt-5.4",
+    });
+    expect("reasoningLevel" in payload).toBe(false);
+
+    mocks.latestExecution?.onSelectModel?.({
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: null,
+    });
+    expect(mocks.updateThreadMutate.mock.calls.at(-1)?.[0]).toEqual({
+      id: "thr_local_side_preview",
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: null,
+    });
+
+    // Fresh idle Cloud side chat before sessionId stays switchable.
+    cleanup();
+    mocks.executionTarget = "cloud";
+    mocks.threadProviderId = "codex";
+    mocks.threadStatus = "idle";
+    mocks.cloudThreadState.sessionId = null;
+
+    renderEmbeddedChat({ threadId: "thr_cloud_side_fresh" });
+    expect(mocks.latestExecution?.providerSwitchDisabledReason).toBeUndefined();
+    expect(mocks.latestExecution?.modelSwitchDisabledReason).toBeUndefined();
+    mocks.threadStatus = "active";
+  });
+
+  it("omits inherited reasoningLevel when submitting during an in-flight Local switch", async () => {
+    mocks.executionTarget = "local";
+    mocks.threadProviderId = "claude-code";
+    mocks.threadStatus = "idle";
+    mocks.threadRuntimeDisplayStatus = "idle";
+    const sent = Promise.withResolvers<Record<string, unknown>>();
+    mocks.sendThreadMessageMutateAsync.mockImplementation(
+      (req: Record<string, unknown>) => {
+        sent.resolve(req);
+        return Promise.resolve({ delivery: "sent" });
+      },
+    );
+
+    // Simulate an in-flight Local harness switch without explicit reasoningLevel.
+    void testQueryClient
+      .getMutationCache()
+      .build(testQueryClient, {
+        mutationKey: ["thread-update", "thr_local_switch_send"],
+        mutationFn: () => new Promise(() => {}),
+      })
+      .execute({
+        id: "thr_local_switch_send",
+        providerId: "pi",
+        model: "llamacpp/qwen",
+      });
+
+    renderEmbeddedChat({ threadId: "thr_local_switch_send" });
+
+    const input = screen.getByTestId("embedded-chat-composer");
+    fireEvent.change(input, { target: { value: "run after switch" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    const payload = await sent.promise;
+    expect(payload).toMatchObject({
+      id: "thr_local_switch_send",
+      model: "llamacpp/qwen",
+    });
+    expect("reasoningLevel" in payload).toBe(false);
+    mocks.threadStatus = "active";
   });
 });

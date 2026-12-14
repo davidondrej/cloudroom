@@ -1,6 +1,7 @@
 import {
   COMPUTER,
   DEFAULT_PROMPT_SUGGESTION_PROMPT,
+  DIRECTOR_PLUGIN_ID,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
 } from "@cloudroom/domain";
@@ -24,6 +25,7 @@ import {
 } from "./cloud-api";
 import { CloudAttachments } from "./cloud-attachments";
 import { CloudAutomations } from "./cloud-automations";
+import { CloudDirector } from "./cloud-director";
 import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
 import { CloudPlugins } from "./cloud-plugins";
@@ -639,6 +641,7 @@ class CloudServer {
   private readonly attachments = new CloudAttachments();
   private readonly interactions: CloudInteractions;
   private readonly automations: CloudAutomations;
+  private readonly director: CloudDirector;
   private readonly promptSuggestions: CloudPromptSuggestions;
   private busy = 0;
   private warmedAt = 0;
@@ -667,6 +670,14 @@ class CloudServer {
     this.automations = new CloudAutomations({
       getThreadSummary: (id) => this.summaryById.get(id),
       getProjectName: (projectId) => this.projectNameById.get(projectId) ?? null,
+    });
+    this.director = new CloudDirector({
+      readAtFor: (id) => this.readAtFor(id),
+      statusFor: (id, summary) =>
+        this.threads.get(id)?.events.working ? "active" : statusFromSummary(summary),
+      listProjects: async () =>
+        (await this.cloudProjects()).map((p) => ({ id: p.project_id, name: p.name })),
+      onChanged: () => this.notifyDirectorChanged(),
     });
     this.promptSuggestions = new CloudPromptSuggestions({
       getPreferences: async () => {
@@ -728,6 +739,26 @@ class CloudServer {
         changes,
       }),
     );
+    if (this.director.isThread(id) && changes.includes("status-changed")) {
+      this.notifyDirectorChanged();
+    }
+  }
+
+  private notifyDirectorChanged(invalidate = false): void {
+    if (invalidate) this.director.invalidate();
+    if (!this.director.hasLoaded()) return;
+    wsManager.handleIncomingMessage(
+      JSON.stringify({
+        type: "plugin-signal",
+        pluginId: DIRECTOR_PLUGIN_ID,
+        channel: "changed",
+        payload: null,
+      }),
+    );
+  }
+
+  private summaryFor(id: string): CloudThreadSummary | undefined {
+    return this.summaryById.get(id) ?? this.director.summaryFor(id);
   }
 
   install() {
@@ -797,6 +828,7 @@ class CloudServer {
       connectEvents();
       this.list = null;
       this.refreshSidebar();
+      this.notifyDirectorChanged(true);
       for (const thread of this.threads.values()) thread.refresh();
     });
   }
@@ -806,6 +838,10 @@ class CloudServer {
     this.signalTimer = setTimeout(() => {
       this.list = null;
       this.refreshSidebar();
+      this.notifyDirectorChanged(true);
+      for (const thread of this.threads.values()) {
+        if (!thread.streaming) thread.refresh();
+      }
     }, SIGNAL_DEBOUNCE_MS);
   }
 
@@ -818,6 +854,7 @@ class CloudServer {
   private markRead(id: string, at: number): void {
     this.readState.read[id] = at;
     saveReadState(this.readState);
+    if (this.director.isThread(id)) this.notifyDirectorChanged();
   }
 
   private refreshSidebar() {
@@ -1048,7 +1085,7 @@ class CloudServer {
       if (!title && !model && !reasoning) return needsMac();
       if (title) {
         await cloudApi.rename(thread[1], title);
-        const summary = this.summaryById.get(thread[1]);
+        const summary = this.summaryFor(thread[1]);
         if (summary) summary.title = title;
       }
       if (model || reasoning) {
@@ -1056,7 +1093,7 @@ class CloudServer {
           ...(model ? { model } : {}),
           ...(reasoning ? { reasoning } : {}),
         });
-        const summary = this.summaryById.get(thread[1]);
+        const summary = this.summaryFor(thread[1]);
         if (summary) {
           if (model) summary.model = model;
           if (reasoning) summary.reasoning = reasoning;
@@ -1122,6 +1159,10 @@ class CloudServer {
       if (pluginId === "automations") {
         const rpcInput = await request.json().catch(() => null);
         return this.automations.handleRpc(method, rpcInput);
+      }
+      if (pluginId === DIRECTOR_PLUGIN_ID) {
+        const rpcInput = await request.json().catch(() => null);
+        return this.director.handleRpc(method, rpcInput);
       }
       return needsMac();
     }
@@ -1459,7 +1500,7 @@ class CloudServer {
   }
 
   private live(entry: ThreadEntry): ThreadEntry {
-    const summary = this.summaryById.get(entry.id);
+    const summary = this.summaryFor(entry.id);
     const status = this.status(entry.id);
     const readAt = this.readAtFor(entry.id);
     const cachedPin = typeof entry.pinnedAt === "number" ? entry.pinnedAt : null;
@@ -1513,7 +1554,7 @@ class CloudServer {
   private status(id: string): "active" | "error" | "idle" {
     const open = this.threads.get(id);
     if (open?.events.working) return "active";
-    return statusFromSummary(this.summaryById.get(id));
+    return statusFromSummary(this.summaryFor(id));
   }
 
   private cloudThreads(): Promise<CloudThreadSummary[]> {
@@ -1800,12 +1841,25 @@ class CloudServer {
       timeoutMs === undefined
         ? await this.sidebar()
         : await withTimeout(this.sidebar(), timeoutMs);
-    if (!sidebar) return null;
-    return (
-      [sidebar.personalProject, ...sidebar.projects]
-        .flatMap((project) => project.threads)
-        .find((entry) => entry.id === id) ?? null
-    );
+    const listed = sidebar
+      ? ([sidebar.personalProject, ...sidebar.projects]
+          .flatMap((project) => project.threads)
+          .find((entry) => entry.id === id) ?? null)
+      : null;
+    if (listed) return listed;
+    const directorSummary = await this.director.resolveSummary(id);
+    if (!directorSummary) return null;
+    return {
+      ...cloudEntry(
+        directorSummary,
+        directorSummary.project_id || PERSONAL_PROJECT_ID,
+        null,
+        this.readAtFor(id),
+      ),
+      title: directorSummary.title || "Director",
+      visibility: "hidden",
+      originPluginId: DIRECTOR_PLUGIN_ID,
+    };
   }
 
   // Same rule as the sidebar: listed by the website means Cloud. Otherwise the saved sidebar row decides, then the
@@ -1813,9 +1867,10 @@ class CloudServer {
   private async onMac(id: string): Promise<Response | null> {
     // A thread in the last good list is Cloud at once, so a slow list never holds up Send or Stop; the list refreshes
     // behind it. Otherwise wait at most 3 s for a fresh one. A thread moved to the Mac since is refused by the website.
-    if (this.summaryById.has(id)) return null;
+    if (this.summaryFor(id)) return null;
     const fresh = await withTimeout(this.cloudThreads().catch(() => null), 3000);
     if (fresh?.some((thread) => thread.thread_id === id)) return null;
+    if (await withTimeout(this.director.resolveSummary(id).catch(() => undefined), 3000)) return null;
     const saved =
       (await this.savedEntry(id)) ??
       ((await this.saved(`/api/v1/threads/${id}`)) as ThreadEntry | null);
@@ -1961,7 +2016,7 @@ class CloudServer {
       });
     }
     if (rest === "/default-execution-options") {
-      const summary = this.summaryById.get(id);
+      const summary = this.summaryFor(id);
       const saved = await this.saved(`/api/v1/threads/${id}/default-execution-options`);
       const model =
         this.threads.get(id)?.events.model ||
@@ -2036,7 +2091,7 @@ class CloudServer {
     }
     const saved = await this.saved(`/api/v1/cloudroom/threads/${id}${rest}`);
     if (rest === "") {
-      const summary = this.summaryById.get(id);
+      const summary = this.summaryFor(id);
       const model = this.threads.get(id)?.events.model || summary?.model || "";
       return json({
         authRequired: false,

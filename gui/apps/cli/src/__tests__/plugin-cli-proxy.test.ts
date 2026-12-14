@@ -243,16 +243,17 @@ describe("fetchPluginCliContributions retries", () => {
     expect(slept).toEqual([150, 500]);
   });
 
-  it("fails fast when nothing is listening", async () => {
+  it("waits out its window when nothing is listening, then says so (#4495)", async () => {
     const fetchMock = vi.fn().mockRejectedValue(connectError("ECONNREFUSED"));
     vi.stubGlobal("fetch", fetchMock);
     const { slept, sleep } = recordingSleep();
 
-    const result = await fetchPluginCliContributions("http://localhost", 2000, {
+    // cliFetch sends a refused request again; the 600 ms window ends that, and no wider window follows.
+    const result = await fetchPluginCliContributions("http://localhost", 600, {
       sleep,
     });
     expect(result).toMatchObject({ outcome: "unreachable", attempts: 1 });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(slept).toEqual([]);
   });
 
@@ -329,6 +330,98 @@ describe("fetchPluginCliContributions retries", () => {
       fetchPluginCliContributions("http://localhost", 2000, { sleep }),
     ).resolves.toEqual({ outcome: "ok", contributions: [] });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a command outlast a restart that outlasts its first window (#4495)", async () => {
+    // Refused past the 600 ms window, as `wake` was past 2 s; a fresh copy owns its refused window.
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(connectError("ECONNREFUSED"))
+      .mockRejectedValueOnce(connectError("ECONNREFUSED"))
+      .mockRejectedValueOnce(connectError("ECONNREFUSED"))
+      .mockResolvedValue(okResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    vi.resetModules();
+    const fresh = await import("../plugin-cli-proxy.js");
+    const { slept, sleep } = recordingSleep();
+
+    await expect(
+      fresh.fetchPluginCliContributions("http://localhost", 600, {
+        sleep,
+        waitOutRefusals: true,
+      }),
+    ).resolves.toEqual({ outcome: "ok", contributions: [] });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(slept).toEqual([150]);
+  });
+});
+
+describe("cliFetch on a refused connection (#4495)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  const url = "http://cloudroom.invalid/api/v1/system/version";
+  const refused = () =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("connect ECONNREFUSED"), {
+        code: "ECONNREFUSED",
+      }),
+    });
+  // A fresh copy: the refused window is the process's own.
+  async function freshCliFetch() {
+    vi.resetModules();
+    return (await import("../client.js")).cliFetch;
+  }
+
+  it("sends again until a restarting server answers, for 5 s at most", async () => {
+    vi.useFakeTimers();
+    const cliFetch = await freshCliFetch();
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(refused())
+      .mockRejectedValueOnce(refused())
+      .mockResolvedValue(new Response("ok"));
+    vi.stubGlobal("fetch", fetchMock);
+    const answered = cliFetch(url);
+    await vi.advanceTimersByTimeAsync(750);
+    expect((await answered).ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // The answer reset the window: a server that stays down gets a new one.
+    fetchMock.mockReset().mockRejectedValue(refused());
+    const failed = cliFetch(url).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(await failed).toMatchObject({ message: "fetch failed" });
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+  });
+
+  it.runIf(process.platform === "linux")(
+    "fails at once inside Claude Code's Linux sandbox, which refuses every connection",
+    async () => {
+      vi.stubEnv("SANDBOX_RUNTIME", "1");
+      const cliFetch = await freshCliFetch();
+      const fetchMock = vi.fn().mockRejectedValue(refused());
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(cliFetch(url)).rejects.toThrow("fetch failed");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("never sends a body it can't replay again", async () => {
+    const cliFetch = await freshCliFetch();
+    const fetchMock = vi.fn().mockRejectedValue(refused());
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      cliFetch(url, {
+        method: "POST",
+        body: new ReadableStream(),
+        duplex: "half",
+      } as RequestInit),
+    ).rejects.toThrow("fetch failed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -186,6 +186,9 @@ pub struct Session {
     pub checkpoint: Option<Value>,
     pub rewind_request: Option<String>,
     pub parent_session: Option<String>,
+    // The parent an archive detached this working child from (#603): archiving that parent again archives it (#4451).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
     // Archived by `room-cli thread archive`; `thread list` hides it unless asked.
     #[serde(default)]
     pub archived: bool,
@@ -714,6 +717,31 @@ fn restart_reason(status: Option<u32>) -> String {
         _ => String::new(),
     };
     format!("Cloudroom restarted{how} while this ran; its result is unknown.")
+}
+
+/// Ends a rewind whose agent is gone in one record: a thread lost, failed, asleep or closed stays so, never idle with
+/// no agent (#4166). Any other is lost, or suspended when Core is stopping so the restart resumes it.
+fn settle_orphaned_rewind(
+    local: &mut Local,
+    id: &str,
+    request: &str,
+    stopping: bool,
+) -> io::Result<()> {
+    let state = match &local.sessions[id].state {
+        state @ (SessionState::ProcessLost
+        | SessionState::Failed
+        | SessionState::Sleeping
+        | SessionState::Closed) => state.clone(),
+        _ if stopping => SessionState::Suspended,
+        _ => SessionState::ProcessLost,
+    };
+    local.append(
+        id,
+        "rewind_failed",
+        json!({"request_id":request,"state":state}),
+        None,
+    )?;
+    Ok(())
 }
 
 impl Manager {
@@ -3415,10 +3443,13 @@ impl Manager {
         tokio::spawn(async move {
             let result = self.rewind_native(&id, &request, &input, &handle).await;
             let mut local = self.local.lock().unwrap();
-            if !local.sessions[&id]
-                .handle
-                .as_ref()
-                .is_some_and(|current| current.same_process(&handle))
+            // The original agent can die while its replacement starts: its exit left this rewind open, so nothing
+            // else ends it (#4166).
+            let session = &local.sessions[&id];
+            let orphaned =
+                session.handle.is_none() && session.rewind_request.as_deref() == Some(&request);
+            if !orphaned
+                && !(session.handle.as_ref()).is_some_and(|current| current.same_process(&handle))
             {
                 return;
             }
@@ -3433,8 +3464,14 @@ impl Manager {
                         receipt.error = Some(error.to_string());
                     }
                     let _ = local.finish_receipt(&id, &request, "failed");
-                    let _ = local.append(&id, "rewind_failed", json!({"request_id":request}), None);
-                    self.advance(&mut local, &id, false);
+                    if orphaned {
+                        let _ =
+                            settle_orphaned_rewind(&mut local, &id, &request, self.is_stopping());
+                    } else {
+                        let _ =
+                            local.append(&id, "rewind_failed", json!({"request_id":request}), None);
+                        self.advance(&mut local, &id, false);
+                    }
                 }
                 Err(RewindError::Unknown(error)) => {
                     if let Some(receipt) = local
@@ -3445,6 +3482,10 @@ impl Manager {
                         receipt.error = Some(error.to_string());
                     }
                     let _ = local.finish_receipt(&id, &request, "unknown");
+                    if orphaned {
+                        let _ =
+                            settle_orphaned_rewind(&mut local, &id, &request, self.is_stopping());
+                    }
                 }
             }
         });
@@ -4504,6 +4545,22 @@ impl Manager {
                     .collect();
                 for request in steers {
                     local.finish_receipt(id, &request, "unknown_after_restart")?;
+                }
+                // Codex and Pi rewind inside this agent, and a rewind that already gave up waited only for its late
+                // answer: with this agent gone nothing can finish it, so it ends here or blocks every command (#4166).
+                let session = &local.sessions[id];
+                if let Some(request) = session.rewind_request.clone()
+                    && (matches!(session.harness, runtime::Kind::Codex | runtime::Kind::Pi)
+                        || session
+                            .receipts
+                            .get(&request)
+                            .is_some_and(|r| r.state != "accepted"))
+                {
+                    let reason = Some("the agent stopped".to_owned());
+                    local.finish_receipt_with(id, &request, "unknown_after_restart", reason)?;
+                    // Lost, never idle, until the exit's own state follows: as on `main`, no automatic recovery.
+                    let lost = json!({"request_id":request,"state":SessionState::ProcessLost});
+                    local.append(id, "rewind_failed", lost, None)?;
                 }
                 if expected && cleaned_up && local.sessions[id].rewind_request.is_some() {
                     let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;

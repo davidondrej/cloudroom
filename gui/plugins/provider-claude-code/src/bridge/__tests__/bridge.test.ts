@@ -6303,6 +6303,71 @@ describe("canonical model context-window hint", () => {
     }
   });
 
+  it("an account switch says so only when its rebuild stops background commands (#4559)", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    try {
+      const threadId = "thread-account-switch";
+      const options = (token: string) => ({
+        ...canonicalOptions,
+        envVars: { CLAUDE_CODE_OAUTH_TOKEN: token },
+      });
+      bridge.sendRequest(1, "thread/start", {
+        threadId,
+        cwd: "/tmp/worktree",
+        instructionMode: "append",
+        options: options("first"),
+      });
+      const providerThreadId = getProviderThreadIdFromResult(
+        await bridge.waitForResponse(1),
+      );
+      const switchAccount = async (requestId: number, token: string) => {
+        bridge.sendRequest(requestId, "turn/start", {
+          threadId,
+          providerThreadId,
+          clientRequestId: `creq_abcdefghj${requestId}`,
+          input: [{ type: "text", text: "continue", mentions: [] }],
+          options: options(token),
+        });
+        await readNextPromptText(getLatestQueryCall());
+        await bridge.waitForResponse(requestId);
+        return bridge.messages
+          .filter((message) => message.method === "session/replaced")
+          .at(-1)?.params;
+      };
+
+      expect(await switchAccount(2, "second")).toMatchObject({
+        reason: "Switched Claude account; the session was rebuilt to use it.",
+        showRuntimeNote: false,
+      });
+      queries[1]?.emit({
+        type: "system",
+        subtype: "task_started",
+        session_id: providerThreadId,
+        task_id: "task-1",
+        task_type: "local_bash",
+        description: "npm test",
+      } as unknown as SDKMessage);
+      queries[1]?.emit(createSuccessfulResultMessage(providerThreadId));
+      await bridge.flushWork();
+
+      expect(await switchAccount(3, "third")).toMatchObject({
+        reason:
+          "Switched Claude account; the session was rebuilt to use it. Claude's running background commands and agents were stopped.",
+        showRuntimeNote: true,
+      });
+      expect(queries[1]?.close).toHaveBeenCalledOnce();
+    } finally {
+      queries.forEach((query) => query.finish());
+      bridge.restore();
+    }
+  });
+
   it("uses Fable's Claude Code capacity through a custom API endpoint", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];

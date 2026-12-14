@@ -311,19 +311,22 @@ pub(super) async fn choose(
     };
     // With no card to ask, a remembered computer's command fails as for any offline paired one, naming it. One whose
     // stream is open but went quiet still gets it, as any paired computer's does.
-    let unasked = || match &away {
-        Some(device) if !mac.streaming(device) => Err(unavailable(m, device)),
+    let unasked = async || match &away {
+        Some(device) if !mac.streaming(device) => {
+            let started = std::time::Instant::now();
+            Err(super::kept_off_or(m, started, || unavailable(m, device)).await)
+        }
         _ => Ok(None),
     };
     if online.len() < 2 {
-        return unasked();
+        return unasked().await;
     }
     let Some(session) = peer
         .1
         .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
         .filter(|s| !m.unattended_loop(s) && mac.pick.streams.lock().unwrap().contains_key(s))
     else {
-        return unasked();
+        return unasked().await;
     };
     let id = format!(
         "pick-{}-{}",
@@ -341,7 +344,7 @@ pub(super) async fn choose(
             sent: Some(sent),
         },
     );
-    let _open = Open {
+    let card = Open {
         m,
         session: session.clone(),
         id: id.clone(),
@@ -355,7 +358,9 @@ pub(super) async fn choose(
     if m.note(&session, "computer_pick", open).is_err()
         || tokio::time::timeout(UNSEEN, seen).await.is_err()
     {
-        return unasked();
+        // Closed first, as before the access lookup: a late click gets "expired", never an answer nobody reads.
+        drop(card);
+        return unasked().await;
     }
     // A remembered computer that comes back before the user answers closes the card and runs it, as helpers that
     // didn't wake this sandbox find it within a minute or so.

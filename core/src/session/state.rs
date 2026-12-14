@@ -866,7 +866,10 @@ impl Local {
             }
             "rewind_failed" => {
                 session.rewind_request = None;
-                session.state = SessionState::Idle;
+                // A rewind settled after its agent died keeps the thread's state (#4166); older records read as idle.
+                session.state = record.data["state"]
+                    .as_str()
+                    .map_or(SessionState::Idle, |state| state.to_owned().into());
             }
             "context_cleared" => {
                 session.fresh_context = true;
@@ -900,7 +903,10 @@ impl Local {
                     }
                 }
             }
-            "detach" => session.parent_session = None,
+            "detach" => {
+                session.parent_session = None;
+                session.kept_from = record.data["from"].as_str().map(str::to_owned);
+            }
             "title" => {
                 session.title = record.data["title"].as_str().map(str::to_owned);
                 session.titles += 1;

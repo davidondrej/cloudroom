@@ -55,7 +55,10 @@ import {
 } from "./schedule-helpers.js";
 import {
   roomBinaryCandidates,
+  createScriptRunScope,
   executeStoredScript,
+  recordScriptGroup,
+  stopOrphanedRunScripts,
   isWakeAgentSuppressed,
   loopWindowsInterpreter,
   mapScriptResultToRun,
@@ -2060,6 +2063,62 @@ describe("automation service", () => {
     expect(listAutomationsForProject(db, "proj_test")).toHaveLength(7);
   });
 
+  it("refuses a new model that lacks the reasoning level the loop keeps (#4498)", async () => {
+    const efforts = (...levels: string[]) => levels.map((reasoningEffort) => ({ reasoningEffort, description: "" }));
+    const models = [
+      { model: "claude-fable-5-2", supportedReasoningEfforts: efforts("low", "medium", "high", "xhigh", "max") },
+      { model: "claude-haiku-5-5", supportedReasoningEfforts: efforts("low") },
+      { model: "claude-plain", supportedReasoningEfforts: [] },
+    ];
+    let modelLoadError: object | null = null;
+    let hold: Promise<void> | null = null;
+    const base = createAutomationServiceRoom();
+    const system = { config: async () => ({ generalSettings: {} }), executionOptions: async () => {
+      const wait = hold;
+      hold = null;
+      await wait;
+      return { models, selectedOnlyModels: [], modelLoadError };
+    } };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, system } } as never, db: createTestDb(), pluginDataDir: "/tmp", serverUrl: "" });
+    const create = async (reasoningLevel: string, name = reasoningLevel) => (await service.create({
+      projectId: "proj_test", name: `Sweep ${name}`, enabled: true, origin: "agent",
+      trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" },
+      execution: { mode: "agent", prompt: "hi", providerId: "claude-code", model: "claude-fable-5-2", reasoningLevel, permissionMode: "full", environment: { type: "project-default" } },
+    } as never)).id;
+    const update = (id: string, agent: object) => service.update({ projectId: "proj_test", automationId: id, agent } as never);
+    const id = await create("max");
+    await expect(update(id, { providerId: "claude-code", model: "claude-haiku-5-5" })).rejects.toThrow(
+      "claude-haiku-5-5 doesn't offer the max reasoning level this loop keeps from its last model. Add --reasoning with one it offers: low.",
+    );
+    // A failed discovery's fallback list refuses nothing.
+    modelLoadError = { code: "timeout" };
+    await expect(update(await create("xhigh"), { model: "claude-haiku-5-5" })).resolves.toMatchObject({ execution: { model: "claude-haiku-5-5" } });
+    modelLoadError = null;
+    // Its level changed while the new model's levels were read, the update held in its catalog lookup.
+    const race = async (model: string, level: string) => {
+      const loop = await create("low", `${model} ${modelLoadError !== null}`);
+      let release = () => {};
+      hold = new Promise((resolve) => (release = resolve));
+      const moved = update(loop, { model });
+      await vi.waitFor(() => expect(hold).toBeNull());
+      await update(loop, { reasoningLevel: level });
+      release();
+      return { loop, moved };
+    };
+    // A checked level is refused, never saved as Haiku at max.
+    const raced = await race("claude-haiku-5-5", "max");
+    await expect(raced.moved).rejects.toThrow("The loop changed while checking its model. Run the update again.");
+    expect(service.list({ projectId: "proj_test" }).find((loop) => loop.id === raced.loop)).toMatchObject({ execution: { model: "claude-fable-5-2", reasoningLevel: "max" } });
+    // A skipped check (failed discovery, or a model with no levels) saves as before: the new model at the level saved meanwhile.
+    modelLoadError = { code: "timeout" };
+    await expect((await race("claude-haiku-5-5", "high")).moved).resolves.toMatchObject({ execution: { model: "claude-haiku-5-5", reasoningLevel: "high" } });
+    modelLoadError = null;
+    await expect((await race("claude-plain", "high")).moved).resolves.toMatchObject({ execution: { model: "claude-plain", reasoningLevel: "high" } });
+    await expect(update(id, { model: "claude-haiku-5-5", reasoningLevel: "low" })).resolves.toMatchObject({
+      execution: { model: "claude-haiku-5-5", reasoningLevel: "low" },
+    });
+  });
+
   it("refuses a new loop model its provider doesn't list, but keeps a stored one (#3815)", async () => {
     const db = createTestDb();
     const queries: unknown[] = [];
@@ -4021,6 +4080,100 @@ describe("script environment", () => {
   });
 });
 
+describe("script shutdown", () => {
+  it.skipIf(process.platform === "win32")(
+    "stop() waits out a script that ignores SIGTERM and skips one that exited; startup leaves this server's own (#4459)",
+    async () => {
+      const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-stop-"));
+      onTestFinished(() => rm(pluginDataDir, { recursive: true, force: true }));
+      const pidFile = join(pluginDataDir, "pid");
+      const scriptRuns = createScriptRunScope();
+      const run = executeStoredScript({
+        pluginDataDir,
+        automationId: "auto_stop",
+        runId: "run_stop",
+        projectId: "proj_test",
+        scriptSource: `trap '' TERM\necho $$ > "${pidFile}"\nwhile true; do sleep 0.1; done\n`,
+        interpreter: "bash",
+        timeoutMs: 60_000,
+        serverUrl: "http://127.0.0.1:38886",
+        scriptRuns,
+      });
+      // A second script exits on SIGTERM; the SIGKILL pass must skip its (possibly reused) group.
+      const quitFile = join(pluginDataDir, "quit");
+      const quits = executeStoredScript({
+        pluginDataDir,
+        automationId: "auto_quit",
+        runId: "run_quit",
+        projectId: "proj_test",
+        scriptSource: `echo $$ > "${quitFile}"\nsleep 30\n`,
+        interpreter: "bash",
+        timeoutMs: 60_000,
+        serverUrl: "http://127.0.0.1:38886",
+        scriptRuns,
+      });
+      await vi.waitFor(() => readFile(pidFile, "utf8"));
+      const quitPid = Number(
+        await vi.waitFor(() => readFile(quitFile, "utf8")),
+      );
+      expect(await stopOrphanedRunScripts(pluginDataDir)).toBe(0);
+      const kill = vi.spyOn(process, "kill");
+      onTestFinished(() => kill.mockRestore());
+      expect(await scriptRuns.stop()).toBe(0);
+      expect(kill).not.toHaveBeenCalledWith(-quitPid, "SIGKILL");
+      await quits;
+      const settled = await Promise.race([
+        run.then(() => "exited"),
+        new Promise((resolve) => setTimeout(() => resolve("running"), 300)),
+      ]);
+      expect(settled).toBe("exited");
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "startup stops only a recorded orphan group whose leader is unchanged and marked, even after exec (#4459)",
+    async () => {
+      const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-orphan-"));
+      onTestFinished(() => rm(pluginDataDir, { recursive: true, force: true }));
+      const runTmp = join(pluginDataDir, "run-tmp");
+      await mkdir(runTmp, { recursive: true });
+      await writeFile(join(runTmp, "run_other.sh"), "");
+      // Orphans in their own groups, as after a server crash: a marked script that execs, and an unmarked tail.
+      const { stdout } = spawnSync(
+        "bash",
+        [
+          "-c",
+          'set -m; CLOUDROOM_LOOP_RUN=m1 bash -c "sleep 0.2; exec sleep 30" >/dev/null 2>&1 & echo $!; tail -f "$1" >/dev/null 2>&1 & echo $!',
+          "_",
+          join(runTmp, "run_other.sh"),
+        ],
+        { encoding: "utf8" },
+      );
+      const [script, unrelated] = stdout.trim().split("\n").map(Number);
+      onTestFinished(() => {
+        for (const pid of [script!, unrelated!]) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      });
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      await recordScriptGroup(join(runTmp, "run_a.sh.pgid"), script!, "m1");
+      await recordScriptGroup(join(runTmp, "run_b.sh.pgid"), unrelated!, "m1");
+      await new Promise((resolve) => setTimeout(resolve, 400)); // past its exec
+      expect(await stopOrphanedRunScripts(pluginDataDir)).toBe(1);
+      await vi.waitFor(() => expect(alive(script!)).toBe(false));
+      expect(alive(unrelated!)).toBe(true);
+    },
+  );
+});
+
 describe("script wake gate", () => {
   it("suppresses only a trailing wakeAgent false object", () => {
     expect(isWakeAgentSuppressed('hello\n{"wakeAgent": false}\n')).toBe(true);
@@ -4326,7 +4479,7 @@ describe("loop fallback", () => {
     vi.useRealTimers();
   });
 
-  it("sends Opus to Gemini 4 Neon in Antigravity, else GPT-6.2-Astra in Codex, both at xhigh (David, 2026-11-24)", async () => {
+  it("sends Opus to Gemini 4 Neon in Antigravity, else GPT-6.3-Astra in Codex, both at xhigh (David, 2026-11-24)", async () => {
     let antigravity = "ready";
     const sdk = {
       system: {
@@ -4359,7 +4512,7 @@ describe("loop fallback", () => {
     antigravity = "not_installed";
     expect(await loopAgent(sdk, db, automation, execution)).toEqual({
       providerId: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       reasoningLevel: "xhigh",
     });
   });

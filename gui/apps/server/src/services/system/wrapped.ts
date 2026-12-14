@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { THREAD_IMPORT_OPERATION } from "@cloudroom/domain";
+import { GIT_NO_FETCH_ENV, runGit } from "@cloudroom/host-workspace";
 import { sql } from "drizzle-orm";
 import type { AppDeps } from "../../types.js";
 import { cloudroom } from "../cloudroom/commands.js";
@@ -12,7 +11,6 @@ import { models, prompts, readPrompts, tokenTotalsDetailed, type Range } from ".
 // thread history as a few numbers, worked out on demand like Settings → Analytics. Only the "Top N%" rank comes from
 // the website, which gets the period and nothing else.
 
-const execFileAsync = promisify(execFile);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RANK_WAIT_MS = 4000;
 const GIT_TIMEOUT_MS = 1500;
@@ -91,14 +89,21 @@ async function rank(deps: AppDeps, period: string): Promise<number | null> {
   return ranks.get(key) ?? null;
 }
 
-async function gitOutput(args: string[], cwd?: string): Promise<string | null> {
+/**
+ * Wrapped runs Git in every project folder with no click, so it gets the guard of Cloudroom's other automatic Git
+ * reads: no program the folder's own Git config names, and no lazy fetch (docs/scopes/security.md). One time limit
+ * covers all of a call's Git processes, the guard's config read included.
+ */
+async function gitOutput(args: string[], cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", args, {
+    const result = await runGit(args, {
       cwd,
-      timeout: GIT_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
+      env: GIT_NO_FETCH_ENV,
+      signal: AbortSignal.timeout(GIT_TIMEOUT_MS),
+      maxBufferBytes: 4 * 1024 * 1024,
+      allowFailure: true,
     });
-    return stdout;
+    return result.exitCode === 0 ? result.stdout : null;
   } catch {
     return null;
   }
@@ -114,7 +119,8 @@ async function readYearlyGitCommits(deps: AppDeps, year: number, range: Range, e
   `);
   if (paths.length === 0) return counts;
 
-  const email = (await gitOutput(["config", "--get", "user.email"]))?.trim() || null;
+  // Read where the server runs, as before: the user's own email.
+  const email = (await gitOutput(["config", "--get", "user.email"], process.cwd()))?.trim() || null;
   const sinceSec = Math.floor(range.start / 1000);
   const untilSec = Math.floor((end - 1) / 1000);
   const seenRepos = new Set<string>();

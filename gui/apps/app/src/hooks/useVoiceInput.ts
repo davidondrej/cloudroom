@@ -83,6 +83,8 @@ interface ActiveRecording {
 
 const MIN_RECORDING_DURATION_MS = 1_000;
 const CHUNK_TIMESLICE_MS = 2_000;
+// How long an errored, already inactive recorder gets to send its last chunk and stop (#4478).
+const RECORDER_ERROR_STOP_WAIT_MS = 1_000;
 const RECORDING_BITS_PER_SECOND = 24_000;
 // The server and website transcribe at most 25 MiB; the spare MiB covers the last chunk and upload overhead (#3708).
 const MAX_RECORDING_BYTES = 24 * 1024 * 1024;
@@ -844,6 +846,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       let chunkSeq = 0;
       let recordedBytes = 0;
       let recorderErrored = false;
+      let errorStopTimer: ReturnType<typeof setTimeout> | undefined;
       let stopped = false;
 
       recorder.onstart = () => {
@@ -872,6 +875,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       const handleStop = async () => {
         if (stopped) return;
         stopped = true;
+        clearTimeout(errorStopTimer);
         if (shownIdRef.current === id) releaseRecordingWakeLock();
         stopMediaStream(stream);
         if (recordingRef.current === recording) recordingRef.current = null;
@@ -937,7 +941,13 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
             return;
           } catch {}
         }
-        void handleStop();
+        // Per spec the recorder is already inactive, and its last chunk and stop come next: finish on stop.
+        if (!stopped) {
+          errorStopTimer ??= setTimeout(
+            () => void handleStop(),
+            RECORDER_ERROR_STOP_WAIT_MS,
+          );
+        }
       };
 
       recorder.onstop = handleStop;

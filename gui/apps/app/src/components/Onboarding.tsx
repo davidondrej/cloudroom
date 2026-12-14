@@ -1002,9 +1002,9 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
   const openAtLogin = useOpenAtLoginSetting();
   const { localHostId } = useHostDaemon();
   const importRoom = useImportRoom();
-  const sessions = useNativeSessions().data?.sessions;
+  const scan = useNativeSessions().data;
   // An import empties the scan; keep "Import your work" with Continue instead of flipping to "No agent chats to import".
-  const empty = sessions?.length === 0 && !imported;
+  const empty = scan?.sessions.length === 0 && !scan.t3Error && !imported;
   // Unless the scan found no chats, added folders stay on this step with a tick, and the lime Continue button leaves it.
   const addedPaths = new Set(added.map((folder) => folder.path));
   const suggested = useProjectSuggestions()?.repos.filter((repo) => repo.source === "mac").filter((repo) => !addedPaths.has(repo.path)) ?? [];

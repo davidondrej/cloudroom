@@ -198,7 +198,7 @@ export function PlanLimitRow({
         id: threadId,
         providerId: agent.providerId,
         model: agent.model,
-        reasoningLevel: agent.reasoningLevel,
+        ...(isCloud ? { reasoningLevel: agent.reasoningLevel } : {}),
         resend: true,
       },
       {

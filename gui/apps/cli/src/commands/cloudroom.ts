@@ -246,6 +246,7 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
         const since = Date.now() - Number(options.days) * 86_400_000;
         const configDir = options.configDir === undefined ? undefined : resolve(options.configDir);
         const found = await sdk.nativeSessions(undefined, configDir);
+        if (harness === "t3code" && found.t3Error) throw new Error(found.t3Error);
         // Chats the listing left out show with a reason, so none vanish silently (#2314). `--id` picks chats whatever their age (#1071).
         const mine = <T extends { harness: string }>(items: T[] = []) => items.filter((item) => item.harness === harness);
         const chosen = (item: { id: string; updatedAt: number }) => options.id.length ? options.id.includes(item.id) : item.updatedAt >= since;

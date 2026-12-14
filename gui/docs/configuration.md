@@ -687,6 +687,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `sidebar.chronologicalSort`       | `updated`, `created`, `alpha`, or `none`            |
 | `sidebar.sectionSorts`            | Sort per section id; falls back to the global sort  |
 | `sidebar.sectionOrder`            | Section id list for **By project**                  |
+| `sidebar.autoLiftActiveProjects`  | Move active projects to the top (default `false`)    |
 | `sidebar.manualSectionOrder`      | Section id list for **Manually**                    |
 | `sidebar.machineSectionOrder`     | Section id list for **By machine**                  |
 | `sidebar.harnessSectionOrder`     | Section id list for **By harness**                  |

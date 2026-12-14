@@ -22,7 +22,6 @@ import {
   dropDeferredLegacyTables,
   evictArchivedCloudThreadEvents,
   getDatabaseAutoVacuumMode,
-  getDatabaseCompactionStats,
   getDatabaseFreelistStats,
   getDatabaseMaintenanceActivity,
   getEnvironment,
@@ -247,7 +246,7 @@ export function runDatabaseMaintenanceSweep(
     deps.logger.debug({ err: error }, "Database planner optimize failed");
   }
 
-  const stats = getDatabaseCompactionStats(deps.db);
+  const stats = getDatabaseFreelistStats(deps.db);
   if (
     !shouldCompactDatabase({
       minReclaimableBytes: DATABASE_COMPACTION_MIN_RECLAIMABLE_BYTES,

@@ -3,6 +3,7 @@ import {
   CODEX_CONTEXT_WINDOW_DEFAULT,
   CODEX_CONTEXT_WINDOW_MAX,
   CODEX_CONTEXT_WINDOW_MIN,
+  CODEX_CONTEXT_WINDOW_PRESETS as PRESETS,
   CODEX_CONTEXT_WINDOW_USABLE_RATIO,
 } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -16,11 +17,6 @@ const USABLE_MIN = Math.round(
 const USABLE_MAX = Math.round(
   CODEX_CONTEXT_WINDOW_MAX * CODEX_CONTEXT_WINDOW_USABLE_RATIO,
 );
-
-const PRESETS = [
-  { raw: 500_000, label: "475k" },
-  { raw: CODEX_CONTEXT_WINDOW_MAX, label: "828k" },
-] as const;
 
 function rawToUsable(raw: number): number {
   return Math.round(raw * CODEX_CONTEXT_WINDOW_USABLE_RATIO);
@@ -117,7 +113,7 @@ export function CodexContextWindowSection() {
   const onRowKey =
     (next: number | null) =>
     (event: { key: string; preventDefault: () => void }) => {
-      if (event.key !== "Enter" && event.key !== " ") return;
+      if (disabled || (event.key !== "Enter" && event.key !== " ")) return;
       event.preventDefault();
       save(next);
     };
@@ -128,7 +124,7 @@ export function CodexContextWindowSection() {
   return (
     <SettingsSection
       title="Codex context window"
-      description="Override Codex CLI's default 258k usable window for both Local and Cloud threads."
+      description="Override Codex CLI's default context window for Local and Cloud threads."
       plain
     >
       <div className="overflow-hidden rounded-xl border border-foreground/[0.09]">
@@ -148,21 +144,13 @@ export function CodexContextWindowSection() {
             <RadioMark active={!extended} />
             <div className="min-w-0 flex-1">
               <h3 className="text-sm font-medium text-foreground">
-                Codex default
+                Model default
               </h3>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Uses Codex&apos;s built-in 258k usable cap (272k raw). Keeps API
-                keys on short-context rates.
+                Uses each Codex model&apos;s own default window (for example,
+                258k usable on Astra, 475k on Sol).
               </p>
             </div>
-            <span
-              className={cn(
-                "shrink-0 text-sm tabular-nums transition-colors duration-200",
-                extended ? "text-muted-foreground" : "text-foreground",
-              )}
-            >
-              258k
-            </span>
           </div>
 
           <div
@@ -176,11 +164,11 @@ export function CodexContextWindowSection() {
             <RadioMark active={extended} />
             <div className="min-w-0 flex-1">
               <h3 className="text-sm font-medium text-foreground">
-                Extended window
+                Custom window
               </h3>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Raises Codex&apos;s context window on Local threads (next turn)
-                and new Cloud threads.
+                Applies to all Codex models on Local threads (next turn) and new
+                Cloud threads; each caps at its own max.
               </p>
             </div>
             <div
@@ -242,10 +230,10 @@ export function CodexContextWindowSection() {
                 <span className="text-warning-text">
                   API keys bill 2x above 272k.
                 </span>{" "}
-                Applies to Local threads (next turn) and new Cloud threads.
+                Applies to all Codex models; each caps at its own max.
               </>
             ) : (
-              "Codex reserves 5% headroom. Max supported by Codex CLI is 828k usable (872k raw)."
+              "Codex reserves 5% headroom. Applies to all Codex models; each caps at its own max (up to 828k usable)."
             )}
           </span>
           <span

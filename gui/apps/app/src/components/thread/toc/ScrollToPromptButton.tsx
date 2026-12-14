@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TimelineRow } from "@cloudroom/server-contract";
 import { splitMessageContextSegments } from "@cloudroom/client-core";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { loopRun } from "@/components/thread/timeline/LoopRunMarker";
 import {
   getTopVisibleTimelineRow,
   useBottomAnchoredScroll,
 } from "@/components/ui/bottom-anchored-scroll-body.js";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 
 interface Prompt {
   id: string;
@@ -22,6 +24,24 @@ const MOUNT_WAIT_FRAMES = 10;
 const MIN_SCROLL_MS = 80;
 const MAX_SCROLL_MS = 160;
 const SCROLL_PX_PER_MS = 8;
+
+// Check the normal chip position even when shifted, so it can't oscillate.
+function overlappingCopyButton(row: Element | null, top: number) {
+  const chipTop = top + 12; // pt-3
+  const chipBottom = chipTop + 32; // h-8
+  for (let item = row; item; item = item.nextElementSibling) {
+    if (item.getBoundingClientRect().top >= chipBottom) break;
+    for (const block of item.querySelectorAll("[data-markdown-code-block]")) {
+      // Copy sticks to the viewport but is clipped at the end of its block.
+      const rect = block.getBoundingClientRect();
+      if (rect.top >= chipBottom) break;
+      if (rect.bottom <= chipTop) continue;
+      const copy = block.querySelector<HTMLButtonElement>("[data-code-copy]");
+      if (copy && copy.getBoundingClientRect().top < chipBottom) return copy;
+    }
+  }
+  return null;
+}
 
 /** Prompts the user typed (not system, agent, or loop messages), in timeline order. */
 function buildPrompts(rows: readonly TimelineRow[]): Prompt[] {
@@ -186,6 +206,7 @@ export function ScrollToPromptButton({
     promptsRef.current = prompts;
   }, [prompts]);
   const [promptId, setPromptId] = useState<string | null>(null);
+  const [copyButton, setCopyButton] = useState<HTMLButtonElement | null>(null);
   // Scroll tracking shared by the listener and the click handler.
   const trackRef = useRef({
     up: false,
@@ -233,6 +254,7 @@ export function ScrollToPromptButton({
           ? findHiddenPrompt(scroll, row, promptsRef.current)
           : null;
       setPromptId(prompt?.id ?? null);
+      setCopyButton(prompt ? overlappingCopyButton(row, areaTop) : null);
     };
     scroll.addEventListener("scroll", onScroll, { passive: true });
     return () => {
@@ -245,6 +267,28 @@ export function ScrollToPromptButton({
     ? (prompts.find((prompt) => prompt.id === promptId) ?? null)
     : null;
 
+  // Wrapping text can move a code block without a scroll event.
+  useEffect(() => {
+    if (!promptId || typeof ResizeObserver === "undefined") return;
+    const scroll = getScrollElement?.();
+    if (!scroll?.firstElementChild) return;
+    return observeSharedResize(scroll.firstElementChild, {
+      read: () =>
+        overlappingCopyButton(
+          getTopVisibleTimelineRow(scroll),
+          scroll.getBoundingClientRect().top,
+        ),
+      write: setCopyButton,
+    });
+  }, [getScrollElement, promptId]);
+
+  const adjacentCopy = activePrompt && copyButton;
+  useLayoutEffect(() => {
+    if (!adjacentCopy) return;
+    adjacentCopy.setAttribute("data-beside-prompt", "");
+    return () => adjacentCopy.removeAttribute("data-beside-prompt");
+  }, [adjacentCopy]);
+
   if (!bottomAnchor || !activePrompt) return null;
 
   const jump = () => {
@@ -255,6 +299,7 @@ export function ScrollToPromptButton({
     track.up = false;
     track.upPx = 0;
     setPromptId(null);
+    setCopyButton(null);
     onNavigateToRow?.(activePrompt.id);
     let done = false;
     const cancel = scrollToRowLinear(scroll, activePrompt.id, () => {
@@ -268,13 +313,21 @@ export function ScrollToPromptButton({
 
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0">
-      {/* Same width and padding as PageShell's message column. */}
-      <div className="mx-auto flex w-full max-w-[760px] justify-end px-4 pt-3">
+      {/* Leave room for Copy at its full hover width, even before hover. */}
+      <div
+        className={cn(
+          "mx-auto flex w-full max-w-[760px] justify-end pl-4",
+          adjacentCopy ? "pr-18 pt-2" : "pr-4 pt-3",
+        )}
+      >
         <button
           type="button"
           onClick={jump}
           aria-label={`Scroll to your message: ${activePrompt.label}`}
-          className="pointer-events-auto flex h-8 min-w-0 max-w-96 cursor-pointer items-center gap-1.5 rounded-full bg-[color-mix(in_oklab,var(--foreground)_8%,var(--background))] pr-3.5 pl-2.5 text-[13px] text-foreground/80 shadow-message transition-colors duration-100 hover:bg-primary hover:text-primary-foreground active:scale-95 motion-reduce:transition-none"
+          className={cn(
+            "pointer-events-auto flex min-w-0 max-w-96 cursor-pointer items-center gap-1.5 rounded-full bg-[color-mix(in_oklab,var(--foreground)_8%,var(--background))] pr-3.5 pl-2.5 text-[13px] text-foreground/80 shadow-message transition-colors duration-100 hover:bg-primary hover:text-primary-foreground active:scale-95 motion-reduce:transition-none",
+            adjacentCopy ? "h-7" : "h-8",
+          )}
         >
           <Icon name="ArrowUp" className="size-3.5 shrink-0" />
           <span className="truncate">{activePrompt.label}</span>

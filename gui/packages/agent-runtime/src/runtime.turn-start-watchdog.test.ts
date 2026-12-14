@@ -191,9 +191,97 @@ describe("turn-start watchdog", () => {
     expect(warnings).toHaveLength(row.warnings);
     if (warnings[0]?.type === "system/error") {
       expect(warnings[0].message).toContain(row.says);
+      expect(warnings[0].scope).toEqual({
+        kind: "turn",
+        turnId: runtime.getActiveTurnId("t1"),
+      });
     }
     // The warning never ends the turn: a slow provider may still answer.
     expect(runtime.getActiveTurnId("t1")).not.toBeNull();
+  });
+
+  it("does not drift across repeated short sleep/DarkWake cycles", async () => {
+    const events: ThreadEvent[] = [];
+    runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        turnStartWatchdog: { intervalMs: 30 },
+        turnSilenceWatchdog: { thresholdMs: 100 },
+      },
+    });
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      clientRequestId: "creq_222222222w",
+      threadId: "t1",
+      input: [promptTextInput({ text: "hold_turn" })],
+      options: fullRuntimeOptions,
+    });
+    await waitFor(() => events.find((event) => event.type === "turn/started"));
+    for (let i = 0; i < 5; i += 1) {
+      await new Promise<void>((resolve) =>
+        setImmediate(() => {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+          resolve();
+        }),
+      );
+      await wait(5);
+    }
+    expect(
+      events.some(
+        (event) =>
+          event.type === "system/error" &&
+          event.code === "provider_turn_silent",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not count a freeze of this process toward an open turn's silence (#4495)", async () => {
+    const events: ThreadEvent[] = [];
+    runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        turnStartWatchdog: { intervalMs: 25 },
+        turnSilenceWatchdog: { thresholdMs: 400 },
+      },
+    });
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      clientRequestId: "creq_222222222v",
+      threadId: "t1",
+      input: [promptTextInput({ text: "heartbeat_turn" })],
+      options: fullRuntimeOptions,
+    });
+    await wait(100);
+    // Frozen in an immediate, as by sleep or a stalled loop: the next loop turn runs timers before it reads
+    // the heartbeats the bridge kept writing.
+    await new Promise<void>((resolve) =>
+      setImmediate(() => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);
+        resolve();
+      }),
+    );
+    await wait(50);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "system/error" &&
+          event.code === "provider_turn_silent",
+      ),
+    ).toBe(false);
   });
 
   const threadDelta = (delta: Record<string, unknown>) => ({

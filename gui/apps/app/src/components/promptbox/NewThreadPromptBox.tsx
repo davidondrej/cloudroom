@@ -375,7 +375,6 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
               providerId,
             ),
             providerId,
-            writeLastKnown: false,
           }),
         )
       ).models.map(({ model }) => model),

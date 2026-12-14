@@ -3,6 +3,7 @@ import {
   type SidebarChronologicalSort,
   type SidebarOrganizationMode,
 } from "@cloudroom/domain";
+import { moveProjectToTopOfSectionOrder } from "@cloudroom/client-core";
 import { atom } from "jotai";
 import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
@@ -68,6 +69,29 @@ export const sidebarHarnessSectionOrderAtom = createSyncedPreferenceAtom(
 
 export const sidebarOrganizationModeAtom = createSyncedPreferenceAtom(
   "sidebar.organizationMode",
+);
+
+export const autoLiftActiveProjectsAtom = createSyncedPreferenceAtom(
+  "sidebar.autoLiftActiveProjects",
+);
+
+export const liftActiveProjectAtom = atom(
+  null,
+  (get, set, getProjectId: () => string | undefined) => {
+    if (
+      !get(autoLiftActiveProjectsAtom) ||
+      get(sidebarOrganizationModeAtom) !== "project"
+    ) {
+      return;
+    }
+
+    const projectId = getProjectId();
+    if (!projectId || projectId === PERSONAL_PROJECT_ID) return;
+
+    const current = get(sidebarSectionOrderAtom);
+    const next = moveProjectToTopOfSectionOrder(current, projectId);
+    if (next !== current) set(sidebarSectionOrderAtom, next);
+  },
 );
 
 export const sidebarChronologicalSortAtom = createSyncedPreferenceAtom(

@@ -197,6 +197,32 @@ describe("runDatabaseMaintenanceSweep", () => {
     );
   });
 
+  it("decides idle compaction from the freelist without a dbstat page walk", () => {
+    const tempDatabase = createTempDatabasePath();
+    try {
+      const slowQueryLogger = new CapturingSlowQueryLogger();
+      const db = createConnection(tempDatabase.dbPath, {
+        slowQueryLogger,
+        slowQueryThresholdMs: 0,
+      });
+      try {
+        migrate(db);
+        buildFreelist(db);
+        slowQueryLogger.clear();
+
+        runDatabaseMaintenanceSweep({ db, logger: testLogger });
+
+        const sql = slowQueryLogger.debugLogs.map((log) => log.sql);
+        expect(sql).toContain("PRAGMA freelist_count");
+        expect(sql.some((source) => source.includes("dbstat"))).toBe(false);
+      } finally {
+        db.$client.close();
+      }
+    } finally {
+      tempDatabase.cleanup();
+    }
+  });
+
   it("skips busy legacy databases before dbstat or full maintenance", () => {
     const tempDatabase = createTempDatabasePath();
     try {

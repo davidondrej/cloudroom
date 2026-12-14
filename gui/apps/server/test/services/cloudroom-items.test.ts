@@ -3,6 +3,7 @@ import { cloudroomThreads, createThread, events } from "@cloudroom/db";
 import { asc, eq } from "drizzle-orm";
 import type { Json } from "../../src/services/cloudroom/client.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
+import { getTurnOutputs } from "../../src/services/threads/thread-data.js";
 import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 
@@ -88,6 +89,36 @@ it.each([
     const shown = stored.map((row) => JSON.parse(row.data.replaceAll(thread.id, "THREAD")) as Record<string, unknown>)
       .filter((event) => String(event.type).startsWith("item/") || event.type === "provider/warning");
     expect(shown).toMatchSnapshot();
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+it("a Cloud Claude Code turn's earlier replies are kept for its images, not just its last (#3771)", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { db, hub } = harness.deps;
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(db, hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://core", startRequestId: "start", sessionId: "cr_items", nativeId: "native", model: "m", reasoning: "medium" }).run();
+    let sequence = 0;
+    const send: Send = (kind, data) => void projectRecord(db, thread.id, { sequence: ++sequence, timestamp_ms: 1700000000000 + sequence, session_id: "cr_items", kind, data });
+    for (const [turn, replies] of [["t0", ["![Zero](/code/zero.png)", "Earlier turn"]], ["t1", ["![Shot](/code/a.png)", "Done"]]] as const) {
+      const base = { harness: "claude-code", request_id: turn };
+      send("receipt", { request_id: turn, command: "prompt", state: "accepted", input: { text: "go" } });
+      send("state", { state: "starting_turn", request_id: turn });
+      replies.forEach((text, index) => {
+        send("item_completed", { ...base, item_id: `${turn}-${index}`, item_type: "text", text });
+        send("item_completed", { ...base, item_id: `${turn}-tool-${index}`, item_type: "tool_use", tool_name: "Bash", result: "ok", is_error: false });
+      });
+      send("receipt", { request_id: turn, command: "prompt", state: "completed" });
+    }
+    // Replaying the first turn's end with both turns loaded gives that turn's replies, not the newest turn's.
+    expect(getTurnOutputs(db, thread.id, "t0")).toEqual(["![Zero](/code/zero.png)", "Earlier turn"]);
+    expect(getTurnOutputs(db, thread.id, "t1")).toEqual(["![Shot](/code/a.png)", "Done"]);
+    // A turn ID no saved reply has (a receipt without one, older rows) gives only the thread's last reply, as main did.
+    expect(getTurnOutputs(db, thread.id, "42")).toEqual(["Done"]);
   } finally {
     await harness.cleanup();
   }

@@ -673,9 +673,11 @@ async function handleModelList(
         ? "Could not find the pi CLI on this host. Install @earendil-works/pi-coding-agent and retry."
         : (gate.statusMessage ?? "Pi is not supported on this host."),
       // A spawn ENOENT's code, so a spawn is refused before its thread exists (#2226).
-      gate.status === "not_installed" && gate.launchMissing
-        ? { reason: "missing_executable" }
-        : undefined,
+      gate.status === "unsupported_version"
+        ? { reason: "cli_outdated" }
+        : gate.status === "not_installed" && gate.launchMissing
+          ? { reason: "missing_executable" }
+          : undefined,
     );
     return;
   }
@@ -697,7 +699,7 @@ async function handleModelList(
 
 async function handleProviderHealth(
   id: string | number,
-  params: { cwd?: string },
+  params: { cwd?: string; providerId: string },
 ): Promise<void> {
   const gate = await getPiInstallGate();
   if (!gate.ok) {
@@ -711,16 +713,16 @@ async function handleProviderHealth(
       requireExtensionPath(),
     );
     await catalog.probe();
-    const models = await catalog.rawModels();
-    sendResult(
-      id,
-      models.length > 0
-        ? piHealthResult("ready", { installedVersion })
-        : piHealthResult("unauthenticated", {
-            installedVersion,
-            statusMessage: "Pi has no authenticated model provider available.",
-          }),
-    );
+    const { models, selectedOnlyModels } = await catalog.listModels();
+    const modelCount = models.length + selectedOnlyModels.length;
+    const localOnly = modelCount > 0 && !models.some((m) => !m.localOnly) && !selectedOnlyModels.some((m) => !m.localOnly);
+    sendResult(id, piHealthResult(modelCount ? "ready" : "unauthenticated", {
+      providerId: params.providerId,
+      installedVersion,
+      modelCount,
+      localOnly,
+      statusMessage: modelCount ? null : "Pi has no authenticated model provider available.",
+    }));
   } catch (error) {
     sendResult(
       id,

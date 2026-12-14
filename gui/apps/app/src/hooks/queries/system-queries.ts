@@ -1,3 +1,4 @@
+import { useEffect, useMemo } from "react";
 import {
   keepPreviousData,
   queryOptions,
@@ -86,7 +87,7 @@ interface SystemExecutionOptionsQueryArgs {
   hostId: string | null;
   providerId: string | null;
   projectId?: string | null;
-  writeLastKnown: boolean;
+  providersCacheKey?: string;
 }
 
 interface UseSystemProviderStatesOptions extends QueryOptions {
@@ -124,42 +125,16 @@ function isSameExecutionOptionsRoute(
   );
 }
 
-function resolveExecutionOptionsPlaceholder({
-  previousData,
-  previousQueryKey,
-  environmentId,
-  hostId,
-  providerId,
-  catalogCacheKey,
-  providersCacheKey,
-}: {
-  previousData: SystemExecutionOptionsResponse | undefined;
-  previousQueryKey: QueryKey | undefined;
-  environmentId: string | null;
-  hostId: string | null;
-  providerId: string | null;
-  catalogCacheKey: string;
-  providersCacheKey: string;
-}): SystemExecutionOptionsResponse | undefined {
-  const previousProviders = isSameExecutionOptionsRoute(
-    previousQueryKey,
-    environmentId,
-    hostId,
-  )
-    ? previousData?.providers
-    : undefined;
+function cachedExecutionOptions(
+  providersCacheKey: string,
+  catalogCacheKey: string,
+  providerId: string | null,
+  previousProviders?: ProviderInfo[],
+): SystemExecutionOptionsResponse | undefined {
+  const providers = previousProviders ?? readCachedProviderList(providersCacheKey);
+  if (!providers?.length) return undefined;
+  if (providerId !== null && !providers.some((p) => p.id === providerId)) return undefined;
   const cached = readCachedModelCatalog(catalogCacheKey);
-  const remembered = readCachedProviderList(providersCacheKey);
-  const providers =
-    previousProviders ??
-    (remembered !== null && remembered.length > 0 ? remembered : null);
-  if (
-    providers === null ||
-    (providerId !== null &&
-      !providers.some((provider) => provider.id === providerId))
-  ) {
-    return undefined;
-  }
   return {
     providers,
     models: cached?.models ?? [],
@@ -185,22 +160,11 @@ export function findCachedProviderInfo(
   return null;
 }
 
-function shouldRetrySystemExecutionOptions(
-  failureCount: number,
-  error: unknown,
-): boolean {
-  if (failureCount >= SYSTEM_EXECUTION_OPTIONS_RETRY_COUNT) {
-    return false;
-  }
-
-  if (isAbortLikeError(error)) {
-    return false;
-  }
-
+function isRetryableExecutionOptionsError(error: unknown): boolean {
+  if (isAbortLikeError(error)) return false;
   if (error instanceof RoomHttpError) {
     return error.status === 408 || error.status === 429 || error.status >= 500;
   }
-
   return true;
 }
 
@@ -341,7 +305,7 @@ export function systemExecutionOptionsQueryOptions({
   hostId,
   providerId,
   projectId = null,
-  writeLastKnown,
+  providersCacheKey,
 }: SystemExecutionOptionsQueryArgs) {
   return queryOptions<SystemExecutionOptionsResponse>({
     queryKey: systemExecutionOptionsQueryKey({
@@ -358,31 +322,12 @@ export function systemExecutionOptionsQueryOptions({
         projectId: projectId ?? undefined,
         signal,
       });
-      if (writeLastKnown) {
-        writeCachedProviderList(
-          providerListCacheKey({ environmentId, hostId }),
-          response.providers,
-        );
-        if (response.modelLoadError === null) {
-          const catalog = {
-            models: response.models,
-            selectedOnlyModels: response.selectedOnlyModels,
-          };
-          writeCachedModelCatalog(
-            modelCatalogCacheKey({
-              environmentId,
-              hostId,
-              providerId,
-              projectId,
-            }),
-            catalog,
-          );
-        }
-      }
+      if (providersCacheKey) writeCachedProviderList(providersCacheKey, response.providers);
       return response;
     },
     staleTime: 60_000,
-    retry: shouldRetrySystemExecutionOptions,
+    retry: (count, error) =>
+      count < SYSTEM_EXECUTION_OPTIONS_RETRY_COUNT && isRetryableExecutionOptionsError(error),
     retryDelay: SYSTEM_EXECUTION_OPTIONS_RETRY_DELAY_MS,
   });
 }
@@ -399,52 +344,63 @@ export function prefetchSystemExecutionOptions(
       systemExecutionOptionsQueryOptions({
         ...providerModelsRoute(queryClient, args.routing, providerId),
         providerId,
-        writeLastKnown: false,
       }),
     );
   }
 }
 
-export function useSystemExecutionOptions(
-  args: UseSystemExecutionOptionsArgs = {},
-) {
+function useExecutionOptionsQuery(args: UseSystemExecutionOptionsArgs) {
   const providerId = args.providerId ?? null;
-  const queryClient = useQueryClient();
-  const { environmentId, hostId, projectId } = providerModelsRoute(
-    queryClient,
-    args,
-    providerId,
-  );
+  const route = providerModelsRoute(useQueryClient(), args, providerId);
   const enabled = args.enabled ?? true;
   useSystemRealtimeSubscription({ enabled });
   useHostListRealtimeSubscription({ enabled });
-  const providersCacheKey = providerListCacheKey({ environmentId, hostId });
-  const catalogCacheKey = modelCatalogCacheKey({
-    environmentId,
-    hostId,
-    providerId,
-    projectId,
-  });
-  return useQuery({
-    ...systemExecutionOptionsQueryOptions({
-      environmentId,
-      hostId,
-      providerId,
-      projectId,
-      writeLastKnown: true,
-    }),
+  const providersCacheKey = providerListCacheKey(route);
+  const catalogCacheKey = modelCatalogCacheKey({ ...route, providerId });
+  const query = useQuery({
+    ...systemExecutionOptionsQueryOptions({ ...route, providerId, providersCacheKey }),
     enabled,
-    placeholderData: (previousData, previousQuery) =>
-      resolveExecutionOptionsPlaceholder({
-        previousData,
-        previousQueryKey: previousQuery?.queryKey,
-        environmentId,
-        hostId,
-        providerId,
-        catalogCacheKey,
+    placeholderData: (previous, previousQuery) =>
+      cachedExecutionOptions(
         providersCacheKey,
-      }),
+        catalogCacheKey,
+        providerId,
+        isSameExecutionOptionsRoute(previousQuery?.queryKey, route.environmentId, route.hostId)
+          ? previous?.providers
+          : undefined,
+      ),
   });
+  // Save a catalog when viewed, even if a background prefetch answered first.
+  const live = enabled && !query.isStale && !query.isPlaceholderData ? query.data : undefined;
+  useEffect(() => {
+    if (live?.modelLoadError !== null) return;
+    writeCachedModelCatalog(catalogCacheKey, {
+      models: live.models,
+      selectedOnlyModels: live.selectedOnlyModels,
+    });
+  }, [live, catalogCacheKey]);
+  return { query, providersCacheKey, catalogCacheKey, providerId };
+}
+
+export function useSystemExecutionOptions(args: UseSystemExecutionOptionsArgs = {}) {
+  return useExecutionOptionsQuery(args).query;
+}
+
+export function usePickerExecutionOptions(args: UseSystemExecutionOptionsArgs) {
+  const { query, providersCacheKey, catalogCacheKey, providerId } = useExecutionOptionsQuery(args);
+  // React Query drops placeholders on failure. Cached choices are for browsing only.
+  const offline = query.isLoadingError && isRetryableExecutionOptionsError(query.error);
+  const saved = useMemo(
+    () => offline ? cachedExecutionOptions(providersCacheKey, catalogCacheKey, providerId) : undefined,
+    [offline, providersCacheKey, catalogCacheKey, providerId],
+  );
+  return {
+    data: query.data ?? saved,
+    isError: query.isError,
+    isLoading: query.isLoading || (query.isPlaceholderData && !query.data?.models.length && !query.data?.selectedOnlyModels.length),
+    isVerified: query.isSuccess && !query.isPlaceholderData,
+    permissionCeiling: query.isPlaceholderData ? undefined : query.data?.permissionCeiling,
+  };
 }
 
 export function systemConfigQueryOptions() {
@@ -645,6 +601,28 @@ export function useInstallableProviders({
     enabled: (enabled ?? true) && hostId !== null,
     staleTime: 60_000,
   });
+}
+
+/** Refresh only Pi. A background download or picker login can leave closed Settings to recheck on open. */
+export async function refreshPiHealth(
+  queryClient: QueryClient,
+  hostId = queryClient.getQueryData(systemConfigQueryOptions().queryKey)?.primaryHostId,
+  background = false,
+) {
+  if (!hostId) return;
+  const queryKey = systemProviderStatesQueryKey({ hostId, environmentId: null });
+  if (background && !queryClient.getQueryCache().find({ queryKey })?.isActive()) {
+    void queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+    return;
+  }
+  const result = await sdk.system.providerStates({ hostId, providerId: "pi" }).catch(() => null);
+  const pi = result?.providers.find((state) => state.providerId === "pi");
+  if (pi) {
+    queryClient.setQueryData<SystemProviderStatesResponse>(queryKey, (previous) => ({
+      providers: [...(previous?.providers ?? []).filter((p) => p.providerId !== "pi"), pi],
+    }));
+  }
+  return pi;
 }
 
 export function useSystemProviderStates(

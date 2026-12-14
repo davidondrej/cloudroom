@@ -39,6 +39,7 @@ import {
   providerRoutingForEnvironment,
   requireOfferedModel,
   type OfferedModelsRead,
+  requireKeptReasoningLevel,
   requireReasoningLevel,
   requireServiceTier,
   resolvePermissionMode,
@@ -913,10 +914,37 @@ export function createAutomationService(args: {
           updatedExecution,
           currentExecution,
         );
+        // A new model keeps the loop's reasoning level only if it offers it (#4498). A same-thread loop's model never runs.
+        const checkedLevel =
+          input.agent.reasoningLevel === undefined &&
+          input.agent.agents === undefined &&
+          updatedExecution.targetThreadId === undefined &&
+          currentExecution.mode === "agent" &&
+          (updatedExecution.providerId !== currentExecution.providerId ||
+            updatedExecution.model !== currentExecution.model) &&
+          (await requireKeptReasoningLevel(
+            bb,
+            updatedExecution,
+            updatedExecution.environment,
+            input.projectId,
+          ));
         // A run may have saved a newer commit or streak during the checks, so the edit goes onto the row as it is now.
         const latest = decodeAutomationRow(
           requireProjectAutomation(db, input),
         ).automation;
+        // An agent changed during a check that ran is refused, never saved unchecked. A skipped check saves as before.
+        if (
+          checkedLevel &&
+          currentExecution.mode === "agent" &&
+          (!("execution" in latest) ||
+            latest.execution.mode !== "agent" ||
+            latest.execution.providerId !== currentExecution.providerId ||
+            latest.execution.model !== currentExecution.model ||
+            latest.execution.reasoningLevel !== currentExecution.reasoningLevel)
+        )
+          throw new Error(
+            "The loop changed while checking its model. Run the update again.",
+          );
         patch.execution =
           "execution" in latest
             ? applyAgentExecutionUpdate(latest.execution, input.agent)

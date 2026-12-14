@@ -263,6 +263,8 @@ export interface ReapIdleProviderSessionsArgs {
   threadId?: string;
   /** Archive's cleanup: free the session even while its background commands run, ending them (#4194). */
   endBackgroundWork?: true;
+  /** True keeps the thread's session like open background work: a wake will prompt it again (#4475). */
+  keepsSession?: (threadId: string) => boolean;
   runThreadExclusive?: (
     threadId: string,
     work: () => Promise<ReapedIdleProviderSession | null>,

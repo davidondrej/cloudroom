@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { extractInspectedThreadIds, extractToldThreadIds, focusThreads, type Row } from "./pick.js";
+import { extractInspectedThreadIds, parseDirectorCommands } from "./parse.js";
+import { focusThreads, type Row } from "./pick.js";
 import { buildPing, candidateLine, oneLine, titleOf, type PingCandidate } from "./prompt.js";
 
 /** Every line break a model may read. */
@@ -103,5 +104,5 @@ it("extracts inspected and told thread IDs without picking up IDs quoted inside 
   expect(extractInspectedThreadIds(loopCmd, "thr_dir")).toEqual(["thr_a", "thr_b", "thr_c"]);
   const tellCmd = 'room-cli thread output thr_a && room-cli thread tell thr_a "check @thread:thr_other"';
   expect(extractInspectedThreadIds(tellCmd, "thr_dir")).toEqual(["thr_a"]);
-  expect(extractToldThreadIds(tellCmd, "thr_dir")).toEqual(["thr_a"]);
+  expect(parseDirectorCommands(`/bin/bash -lc '${tellCmd}'`)).toMatchObject([{ kind: "unblocked", threadId: "thr_a", sent: "check @thread:thr_other" }]);
 });

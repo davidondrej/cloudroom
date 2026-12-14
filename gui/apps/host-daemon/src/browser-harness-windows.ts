@@ -290,12 +290,57 @@ def install():
         uv = lambda *args: subprocess.run([str(tmp / UV_EXE), *args], env=env, stdin=subprocess.DEVNULL, check=True)
         uv("venv", "--quiet", "--clear", "--python", "3.12", str(VENV))
         uv("pip", "install", "--quiet", "--python", str(VENV / SCRIPTS / ("python" + EXE)), f"browser-harness=={VERSION}")
-        for old in HOME.glob("0.*"):
-            if old != VENV:
-                shutil.rmtree(old, ignore_errors=True)
         (VENV / ".ready").touch()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def remove_old():
+    """Removes other versions' venvs, first ending what runs from one (#4496): its daemons outlive it, 0.1.13's never exit
+    on their own, and Windows can't remove a running file, so an upgrade left both. Runs until each is gone."""
+    old = [path for path in HOME.glob("0.*") if path != VENV]
+    try:
+        if old:
+            stop({os.path.normcase(str(path / SCRIPTS / ("python" + EXE))) for path in old})
+    except Exception:
+        pass  # Never fails a run; the next one tries again.
+    for path in old:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def stop(images):
+    """Ends each process whose image is one of these files: only those venvs' own python.exe, whose launcher takes its
+    child, the daemon on the shared Python, with it. Waits a little for each, so its files can go."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.K32EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    pids, size = (wintypes.DWORD * 65536)(), wintypes.DWORD()
+    if not k.K32EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(size)):
+        return
+    for pid in pids[:size.value // ctypes.sizeof(wintypes.DWORD)]:
+        query = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not query:
+            continue
+        try:
+            image, length = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+            if not (k.QueryFullProcessImageNameW(query, 0, image, ctypes.byref(length))
+                    and os.path.normcase(image.value) in images):
+                continue
+            # Asked for only now, while query keeps its PID from being reused, so it is the same process.
+            handle = k.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+            if handle:
+                if k.TerminateProcess(handle, 1):
+                    k.WaitForSingleObject(handle, 5000)
+                k.CloseHandle(handle)
+        finally:
+            k.CloseHandle(query)
 
 
 def swap(path, pairs, marker=None):
@@ -714,6 +759,7 @@ def main(args):
         # .ready stays when antivirus or a cleanup tool removes an executable, so reinstall then too (#3606).
         if not all(p.is_file() for p in (VENV / ".ready", exe, VENV / SCRIPTS / ("python" + EXE))):
             install()
+        remove_old()
         patch(VENV.joinpath(*SITE, "browser_harness"))
     except Exception as e:
         print(f"browser-harness: install failed ({e}). Retry once; if it fails again, tell the user.", file=sys.stderr)

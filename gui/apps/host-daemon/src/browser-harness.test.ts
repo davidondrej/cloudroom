@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   closeSync,
@@ -22,6 +22,7 @@ import {
 } from "./browser-harness.js";
 
 const roots: string[] = [];
+const daemons: ChildProcess[] = [];
 
 const CLOUDROOM_ROUTING_ENV = new Set([
   "ROOM_THREAD_ID",
@@ -43,6 +44,7 @@ function shimEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 afterEach(() => {
+  for (const child of daemons.splice(0)) child.kill();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -102,6 +104,29 @@ it.skipIf(process.platform === "win32").each([
 const supported =
   ["darwin", "linux"].includes(process.platform) &&
   ["arm64", "x64"].includes(process.arch);
+
+// #4496: a stand-in daemon whose command is exactly `<python> -m browser_harness.daemon[ extra]`, as ps shows a real one,
+// and whether it still runs (a stopped child shows as a zombie until Node reaps it). It ends when its stdin closes.
+// Its own session, as a real daemon's: `sh -m` turns on job control and would take over the terminal vitest runs in.
+function daemon(python: string, ...extra: string[]) {
+  const cwd = mkdtempSync(join(tmpdir(), "browser-harness-daemon-"));
+  roots.push(cwd);
+  writeFileSync(join(cwd, "browser_harness.daemon"), "read x\n");
+  const child = spawn("/bin/sh", ["-m", "browser_harness.daemon", ...extra], {
+    argv0: python,
+    cwd,
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  daemons.push(child);
+  return child;
+}
+const running = (pid?: number) =>
+  /^[^Z]/.test(
+    spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+      encoding: "utf8",
+    }).stdout.trim(),
+  );
 
 // A first run of the shim with a fake `curl` that saves where it downloads to,
 // waits `delay` seconds, then fails the checksum check, so nothing is fetched
@@ -277,6 +302,11 @@ it.skipIf(!supported).each([
       { mode: 0o755 },
     );
 
+    // #4496: an old version's daemon stops before its venv goes, and only then.
+    const old = daemon(
+      join(root, "data", "browser-harness", "0.1.13", "bin", "python"),
+    );
+
     const result = spawnSync(shim, ["--version"], {
       encoding: "utf8",
       env: shimEnv({
@@ -288,6 +318,52 @@ it.skipIf(!supported).each([
     expect(result.stderr).toContain("retrying with downloads through curl");
     expect(ok ? result.stdout : result.stderr).toContain(expected);
     expect(result.status === 0).toBe(ok);
+    await vi.waitFor(() => expect(running(old.pid)).toBe(!ok));
+  },
+);
+
+// #4496: upgrades before this removed old venvs and left their daemons running; 0.1.13's per-thread ones never exit on
+// their own. While their markers' folder is there, the shim stops other versions' daemons here once, and only those.
+it.skipIf(!supported)(
+  "stops daemons other versions here left running, once (#4496)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const bin = await installBrowserHarnessShim(join(root, "data folder"));
+    const home = join(root, "data folder", "browser-harness");
+    const venv = join(home, "0.1.16");
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    mkdirSync(join(home, "active"));
+    writeFileSync(join(venv, ".ready"), "");
+    for (const name of ["browser-harness", "python"])
+      writeFileSync(join(venv, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
+    const old = join(home, "0.1.13", "bin", "python");
+    // The current version's, one with other arguments, and the user's own browser-harness elsewhere keep running.
+    const started = [
+      daemon(old),
+      daemon(join(venv, "bin", "python")),
+      daemon(old, "x"),
+      daemon(join(root, "browser-harness", "0.1.13", "bin", "python")),
+    ];
+
+    const result = spawnSync(
+      join(bin ?? "", "browser-harness"),
+      ["--version"],
+      {
+        env: shimEnv(),
+      },
+    );
+
+    expect(result.status).toBe(0);
+    await vi.waitFor(() =>
+      expect(started.map((d) => running(d.pid))).toEqual([
+        false,
+        true,
+        true,
+        true,
+      ]),
+    );
+    expect(existsSync(join(home, "active"))).toBe(false);
   },
 );
 

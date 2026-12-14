@@ -39,7 +39,7 @@ import {
 } from "../threads/custom-instructions.js";
 import { getLeadingAgentOnlyInput, resolveDeferredFirstTurnContext } from "../threads/deferred-first-turn-context.js";
 import { buildSuggestedBranchName } from "../threads/thread-create-helpers.js";
-import { getLastThreadOutput } from "../threads/thread-data.js";
+import { getLastThreadOutput, getTurnOutputs } from "../threads/thread-data.js";
 import { threadBusyMessage } from "../threads/thread-context-mutation-guard.js";
 import { loadFailedTurn } from "../threads/turn-failed.js";
 import { isRepeatedChildReport, rememberChildReport, type ChildTurnReport } from "../threads/child-thread-notifications.js";
@@ -373,6 +373,7 @@ export class CloudHostBridge {
   queueTitle(tx: DbTransaction, threadId: string, input: PromptInput[]) { queueThreadTitle(tx, threadId, input); }
   suggestedBranchName(title: string | null, threadId: string) { return buildSuggestedBranchName({ branchPrefix: "room/", title, threadId }); }
   getLastOutput(threadId: string, turnId?: string) { return getLastThreadOutput(this.deps.db, threadId, turnId, turnId !== undefined); }
+  getTurnOutputs(threadId: string, turnId: string) { return getTurnOutputs(this.deps.db, threadId, turnId); }
   isRepeatedChildReport(report: ChildTurnReport) { return isRepeatedChildReport(this.deps.db, report); }
   rememberChildReport(report: ChildTurnReport) { rememberChildReport(this.deps.db, report); }
   getLastExecutionOptions(threadId: string) { return getLastExecutionOptions(this.deps, threadId); }

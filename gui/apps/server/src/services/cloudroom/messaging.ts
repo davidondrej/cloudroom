@@ -151,7 +151,7 @@ export class CloudMessaging {
     // While the website refuses new starts (credits, a plan cap, the queue, the region), an agent's spawn fails at once
     // with its reason, like a Cloud parent's (#345): one held thread says why, the rest would only wait (F#6505).
     if (sandbox && request.launcherThreadId) {
-      const refusal = await this.rt.sandboxes.startRefusal();
+      const refusal = await this.rt.sandboxes.startRefusal(request.cloudTarget);
       if (refusal) throw new ApiError(429, "cloud_start_refused", refusal);
     }
     const remoteModel = capabilities ? coreModel(request.providerId, model, capabilities) : null;

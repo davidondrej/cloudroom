@@ -68,6 +68,8 @@ export interface ExecutionControlsProps {
   selectModel?: (selection: { providerId: string; model: string }) => void | Promise<void>;
   disabled?: boolean;
   switching?: boolean;
+  providerSwitchDisabledReason?: string | undefined;
+  modelSwitchDisabledReason?: string | undefined;
   lockModelSelection?: boolean;
   hideLocalOnly?: boolean;
 }
@@ -81,6 +83,8 @@ export const ExecutionControls = memo(function ExecutionControls({
   onSelectModel,
   disabled,
   switching,
+  providerSwitchDisabledReason,
+  modelSwitchDisabledReason,
   lockModelSelection,
   hideLocalOnly,
 }: ExecutionControlsProps) {
@@ -130,6 +134,8 @@ export const ExecutionControls = memo(function ExecutionControls({
           muted
           disabled={disabled}
           switching={switching}
+          providerSwitchDisabledReason={providerSwitchDisabledReason}
+          modelSwitchDisabledReason={modelSwitchDisabledReason}
           lockModelSelection={lockModelSelection}
           hideLocalOnly={hideLocalOnly}
           onSelectModel={onSelectModel}

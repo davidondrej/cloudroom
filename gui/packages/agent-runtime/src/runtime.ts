@@ -389,9 +389,22 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   >();
   const turnSilenceThresholdMs =
     options.turnSilenceWatchdog?.thresholdMs ?? 10 * 60_000;
+  const turnWatchdogIntervalMs =
+    options.turnStartWatchdog?.intervalMs ?? 15_000;
+  let lastWatchdogTickMs = Date.now();
   const turnStartWatchdogTimer = setInterval(() => {
     const nowMs = Date.now();
-    warnSilentTurns(nowMs);
+    // A late tick means this process slept or froze, and timers run before the output that waited meanwhile is
+    // read. That time is no provider's silence, so the silence warning doesn't count it (#4495). Skip the whole
+    // gap past 2x interval so repeated short DarkWakes do not each charge one interval toward the 10-minute limit.
+    // The turn-start clock keeps wall time: its Stop must come before the start request's own timeout.
+    const elapsedMs = nowMs - lastWatchdogTickMs;
+    const lateMs =
+      elapsedMs > turnWatchdogIntervalMs * 2
+        ? elapsedMs
+        : Math.max(0, elapsedMs - turnWatchdogIntervalMs);
+    lastWatchdogTickMs = nowMs;
+    warnSilentTurns(nowMs, lateMs);
     for (const [threadId, entry] of pendingTurnStarts) {
       const waitedMs = nowMs - entry.sinceMs;
       if (waitedMs >= turnStartStopAfterMs && !entry.stopping) {
@@ -414,7 +427,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         message: `The provider did not start this turn within ${Math.round(waitedMs / 1000)}s. ${describePendingTurnStart(entry)} The request may be stalled; stopping the thread interrupts it.`,
       });
     }
-  }, options.turnStartWatchdog?.intervalMs ?? 15_000);
+  }, turnWatchdogIntervalMs);
   turnStartWatchdogTimer.unref?.();
   const threadOperationCounts = new Map<string, number>();
   const stagedThreadRewinds = new Map<string, StagedThreadRewind>();
@@ -1052,15 +1065,18 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   /**
    * Warns once per silence period when an open turn has sent nothing but
    * retries for the threshold (#977, #1853). Running tools, pending requests,
-   * and background work are real waits, so they restart the clock. The turn
-   * is never ended here: a slow provider may still answer.
+   * and background work are real waits, so they restart the clock, and
+   * `lateMs`, the time this process slept or froze, is not counted (#4495).
+   * The turn is never ended here: a slow provider may still answer.
    */
-  function warnSilentTurns(nowMs: number): void {
+  function warnSilentTurns(nowMs: number, lateMs: number): void {
     for (const [threadId, entry] of openTurnActivity) {
-      if (turnState.getActiveTurnId(threadId) === null) {
+      const activeTurnId = turnState.getActiveTurnId(threadId);
+      if (activeTurnId === null) {
         openTurnActivity.delete(threadId);
         continue;
       }
+      entry.lastEventMs = Math.min(nowMs, entry.lastEventMs + lateMs);
       if (
         entry.runningItemIds.size > 0 ||
         toolCalls.hasThread(threadId) ||
@@ -1078,7 +1094,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       options.onEvent({
         type: "system/error",
         threadId,
-        scope: { kind: "thread" },
+        scope: { kind: "turn", turnId: activeTurnId },
         code: "provider_turn_silent",
         message: `The provider ${entry.retries > 0 ? `has made no progress for ${minutes} minutes, only ${entry.retries} retries (last: ${entry.lastRetry})` : `has sent nothing for ${minutes} minutes`}. It may be stalled. Stop the thread, then send the message again.`,
       });
@@ -2947,6 +2963,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     async reapIdleProviderSessions({
       endBackgroundWork,
       idleForMs,
+      keepsSession,
       nowMs,
       runThreadExclusive,
       threadId: only,
@@ -2974,7 +2991,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           }
           if (
             endBackgroundWork !== true &&
-            backgroundWorkState.hasOpenThreadWork(candidate.threadId)
+            (backgroundWorkState.hasOpenThreadWork(candidate.threadId) ||
+              keepsSession?.(candidate.threadId) === true)
           ) {
             return null;
           }

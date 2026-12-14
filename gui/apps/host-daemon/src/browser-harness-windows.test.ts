@@ -1,14 +1,17 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gitShell } from "@cloudroom/process-utils";
 import { afterEach, expect, it } from "vitest";
@@ -573,5 +576,73 @@ for name in ('full', 'gone'):
       `full ['("vivaldi", "Vivaldi", ("vivaldi",), "vivaldi"),', 'names = ("chrome.exe", "msedge.exe", "helium.exe", "vivaldi.exe")', '"Vivaldi/User Data",', 'return any(n in out for n in ("brave.exe", "helium.exe", "vivaldi.exe"))']`,
       "gone []",
     ]);
+  },
+);
+
+// #4496: other versions' venvs go, and first what runs from one: its daemons outlived it, and Windows can't remove a
+// running file. Only those venvs' own python.exe ends, never the current one's or one elsewhere. On Windows with real
+// processes (copies of node.exe); elsewhere with stop() faked, so only what it gets is checked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "removes other versions' venvs after ending what runs from them (#4496)",
+  async () => {
+    const root = realpathSync.native(
+      mkdtempSync(join(tmpdir(), "browser-harness-windows-")),
+    );
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const [old, current, elsewhere] = [
+      ["browser-harness", "0.1.13"],
+      ["browser-harness", "0.1.16"],
+      ["other", "0.1.13"],
+    ].map((dirs) => join(root, ...dirs, "Scripts", "python.exe"));
+    const children = [old, current, elsewhere].map((exe) => {
+      mkdirSync(dirname(exe), { recursive: true });
+      if (!windows) return writeFileSync(exe, "");
+      copyFileSync(process.execPath, exe);
+      return spawn(exe, ["-e", "setTimeout(() => {}, 60000)"]);
+    });
+    const exited = children.map(
+      (child) => child && new Promise((resolve) => child.once("exit", resolve)),
+    );
+    try {
+      const code = [
+        "import os, runpy, sys",
+        "from pathlib import Path",
+        'remove_old, home = runpy.run_path(sys.argv[1])["remove_old"], Path(sys.argv[2], "browser-harness")',
+        'remove_old.__globals__.update(HOME=home, VENV=home / "0.1.16")',
+        'if os.name != "nt": remove_old.__globals__["stop"] = lambda images: print(sorted(images))',
+        "remove_old()",
+      ].join("\n");
+
+      const run = spawnSync(
+        anyPython,
+        ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+        { encoding: "utf8" },
+      );
+
+      expect(run.stdout.trim()).toBe(windows ? "" : `['${old}']`);
+      expect([old, current, elsewhere].map((exe) => existsSync(exe))).toEqual([
+        false,
+        true,
+        true,
+      ]);
+      // Signal 0 on Windows asks whether it still runs.
+      const alive = (pid?: number) => {
+        try {
+          return pid !== undefined && process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      };
+      if (windows)
+        expect(children.map((child) => alive(child?.pid))).toEqual([
+          false,
+          true,
+          true,
+        ]);
+    } finally {
+      for (const child of children) child?.kill();
+      await Promise.all(exited);
+    }
   },
 );

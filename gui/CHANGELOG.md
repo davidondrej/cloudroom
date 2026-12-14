@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 203
+
+Director on your phone, computer off (2026-12-14)
+
+### Changes
+
+- Your Cloud Director stays on your phone while your computer is off, so you can open it, chat with it, and change its settings.
+- Switch how much context Codex keeps right from the context icon in a thread.
+- Sign in to Pi with an account or an API key, and see the next setup step in Settings and the model picker.
+- DeepSeek V4.1 Flash 1214 joins the Uncensored models.
+- On Windows, room-cli now works in any terminal.
+- Files that Codex cites are clickable links, and code blocks in chat look cleaner.
+- Long chat histories no longer freeze the app for a moment every hour.
+- Security fixes.
+
 ## 202
 
 Bigger context windows for Codex (2026-12-13)

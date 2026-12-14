@@ -28,6 +28,13 @@ export interface StreamHooks {
   currentUserArchive: (saved: Binding, client: CloudroomClient, sessionId: string, signal: AbortSignal) => Promise<Thread | null>;
 }
 
+/** Records a woken idle agent writes with no work to do: token counts, and the harness environment notices Core also
+ *  doesn't count as activity (core/src/session/state.rs). Any other saved record resets a child's catch-up wakes, as
+ *  on main; these kept waking it each time it slept (#4219). */
+const NOISE_PREFIXES = ["thread/tokenUsage/", "skills/", "account/", "mcpServer/", "config/"];
+const noise = (record: SessionRecord) => record.kind === "usage" || (record.kind === "native_event"
+  && NOISE_PREFIXES.some((prefix) => String((record.data as { method?: unknown } | null)?.method).startsWith(prefix)));
+
 /** Manages live Core SSE streams, sleeping-sandbox history reads, sleep transitions, and disk notices. */
 export class CloudStream {
   constructor(
@@ -264,7 +271,7 @@ export class CloudStream {
           if (eventTypes.length) this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
           throw failure ?? error;
         }
-        this.rt.state(saved.threadId).catchUpTries = 0;
+        if (!records.every(noise)) this.rt.state(saved.threadId).catchUpTries = 0;
         this.rt.setConnectionIssue(saved.threadId, "replay");
         this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
       };
@@ -466,7 +473,7 @@ export class CloudStream {
     const nextHandled = Math.max(handled, record.sequence);
     if (marker !== null && state().history) this.rt.threadStates.set(saved.threadId, { ...state(), history: nextHandled >= shownTo ? undefined : { ...state().history!, from: nextHandled } });
     setProjecting(false);
-    this.rt.state(saved.threadId).catchUpTries = 0;
+    if (!noise(record)) this.rt.state(saved.threadId).catchUpTries = 0;
     // Like a Local turn's end (turn-completed-events.ts): the finished messages hold their full text, so their
     // streamed pieces go. Cloud never did this, and its threads kept every piece.
     if (ended) {
@@ -476,8 +483,8 @@ export class CloudStream {
     if (held) void this.children.deliverChildReports();
     else if (owned) this.children.tellLocalParent(saved.threadId, owned, turn, cause);
     if (record.kind === "parent_tell" && fresh && acts(record)) this.children.tellParent(saved.threadId, record.data);
-    const reply = ended ? this.rt.host.getLastOutput(saved.threadId) : null;
-    if (reply) void saveCloudImages(this.rt.host.deps, saved.threadId, reply).catch((error: unknown) => this.rt.host.warn("Chat images could not be saved", error, { threadId: saved.threadId }));
+    const replies = ended ? this.rt.host.getTurnOutputs(saved.threadId, turn) : [];
+    if (replies.length) void saveCloudImages(this.rt.host.deps, saved.threadId, replies).catch((error: unknown) => this.rt.host.warn("Chat images could not be saved", error, { threadId: saved.threadId }));
     if (mirroredArchive) this.rt.sync.local?.archive(mirroredArchive);
     // Agents archive their own thread with `room-cli thread archive --self`; like renames, this applies on reconnect,
     // on home. With Core reporting it, the website archives the thread, and home archives its children once the

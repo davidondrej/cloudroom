@@ -1737,7 +1737,8 @@ export class SandboxDirectory {
         this.clearRestoreRetry(thread);
         this.capped.delete(thread);
         if (this.refused?.thread === thread) this.refused = null;
-        if (!exit && this.limit?.on) this.limit = { on: false, at: Date.now() };
+        // A VPS thread starts without Cloud Credits, so its wake says nothing about the account's (#4424).
+        if (!exit && !view.vps && this.limit?.on) this.limit = { on: false, at: Date.now() };
         return view;
       }, error => {
         cancelled(session);
@@ -1876,10 +1877,14 @@ export class SandboxDirectory {
   /** Whether this new thread was refused for its plan's launch cap; cleared when it starts. */
   agentLimited(thread: string): boolean { return this.capped.has(thread); }
   private refused: { thread: string; code: string; message: string; at: number } | null = null;
-  async startRefusal(): Promise<string | null> {
+  async startRefusal(target?: "vps" | "cloud"): Promise<string | null> {
     if (this.refused) await this.forNewThreads();
     const refused = this.refused, day = (at: number) => new Date(at).toISOString().slice(0, 10);
-    return refused && Date.now() - refused.at < 360_000 && day(refused.at) === day(Date.now()) ? refused.message : null;
+    const message = refused && Date.now() - refused.at < 360_000 && day(refused.at) === day(Date.now()) ? refused.message : null;
+    // These limits guard Cloud's own servers only: a thread the account's own idle VPS takes never meets them (ADR 0319, #4424).
+    if (!message || target === "cloud") return message;
+    const vps = await this.vps({ action: "status" }).catch(() => null) as { connected?: boolean; useForCloud?: boolean; health?: unknown; busy?: unknown } | null;
+    return vps?.connected && (target === "vps" || vps.useForCloud) && vps.health != null && vps.busy == null ? null : message;
   }
   /** The only keys a thread's sandbox may take from this computer: null for every key, a Cloud loop's pick (ADR 0342),
    *  none for a named Cloud environment (ADR 20261201-163000), and undefined when the website has no sandbox row for the

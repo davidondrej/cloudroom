@@ -28,6 +28,17 @@ export BH_TELEMETRY=0 BH_UPDATE_CHECK=0 BROWSER_USE_OFFLINE BH_TAB_MARKER
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 # .ready stays when antivirus or a cleanup tool removes an executable (or the Python it links to), so reinstall then too (#3606).
 ready() { [ -f "$venv/.ready" ] && [ -x "$venv/bin/browser-harness" ] && [ -x "$venv/bin/python" ]; }
+# A daemon outlives the removal of the venv that started it, and 0.1.13's never exit on their own (#4496). Stop each one
+# another version here started: its command is exactly that venv's Python as browser-harness starts its daemon, so no
+# other program and no browser-harness outside this folder matches. Its folder may be gone already.
+stop_old_daemons() {
+  ps -axww -o pid= -o command= 2>/dev/null | while read -r pid cmd; do
+    case "$cmd" in
+      "$venv/bin/python -m browser_harness.daemon" | "$home"/0.*/*"/bin/python -m browser_harness.daemon") ;;
+      "$home"/0.*"/bin/python -m browser_harness.daemon") kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
 
 if ! ready; then
   case "$(uname -s)-$(uname -m)" in
@@ -105,11 +116,15 @@ elif code:
 sys.exit(code)
 PY
     fi
+    stop_old_daemons
     for old in "$home"/0.*; do [ "$old" = "$venv" ] || rm -rf "$old"; done
     touch "$venv/.ready"
   fi
   rm -rf "$tmp"; rmdir "$home/install.lock"; trap - EXIT HUP INT TERM
 fi
+# Upgrades before #4496 left them running, and 0.1.13's per-thread daemons never exit. Their markers' folder (until
+# 2026-11-30) says this computer may still run some: stop them once.
+if [ -d "$home/active" ]; then stop_old_daemons; rm -rf "$home/active" 2>/dev/null || true; fi
 
 # 0.1.16 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
 py="$venv/lib/python3.12/site-packages/browser_harness/daemon.py"

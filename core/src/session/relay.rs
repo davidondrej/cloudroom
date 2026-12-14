@@ -75,15 +75,17 @@ pub fn routes() -> Router<Arc<Manager>> {
     Router::new().route("/v1/sessions/{id}/relay", post(receive))
 }
 
-/// An app thread ID, which `room-cli thread tell|stop|archive` take for a child in a sandbox of its own.
+/// An app thread ID (`thr_...`) or Compute API sandbox ID (`sbx_...`), which `room-cli thread tell|stop|archive` take for a child in a sandbox of its own.
 pub(crate) fn thread_id(id: &str) -> bool {
-    id.strip_prefix("thr_").is_some_and(|key| {
-        !key.is_empty()
-            && key.len() <= 60
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    })
+    id.strip_prefix("thr_")
+        .or_else(|| id.strip_prefix("sbx_"))
+        .is_some_and(|key| {
+            !key.is_empty()
+                && key.len() <= 60
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
 }
 
 /// What the parent last knew of a child in its own sandbox, for `thread list`, and the reports it may still send.
@@ -570,7 +572,10 @@ async fn receive(
                 })
                 .collect();
             drop(local);
-            return Ok(Json(json!({"id":id,"state":"archived","late":late})));
+            // The ancestor hears what still works and stayed open: archiving this thread again archives those (#4451).
+            return Ok(Json(
+                json!({"id":id,"state":"archived","late":late,"kept_live":kept}),
+            ));
         }
         _ => return Err(bad("unknown action")),
     };
@@ -827,8 +832,9 @@ pub(super) async fn own_children(
     });
     let own = main.map(|main| json!({"sandboxThread":main})).or_else(|| {
         (thread.is_some() && found["thread"].as_str() == thread.as_deref()).then(|| {
-            let keep =
-                |(k, _): &(&String, &Value)| ["parent", "title", "pinned"].contains(&k.as_str());
+            let keep = |(k, _): &(&String, &Value)| {
+                ["parent", "title", "pinned", "archived"].contains(&k.as_str())
+            };
             Value::Object(
                 found
                     .as_object()
@@ -1696,7 +1702,7 @@ mod tests {
         let seen = hits.clone();
         let top = move || {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async { Json(json!({"thread":"thr_own","parent":null,"children":[]})) }
+            async { Json(json!({"thread":"thr_own","parent":null,"archived":true,"children":[]})) }
         };
         let routes = Router::new().route("/relay", post(gone));
         let routes = routes.route("/children", axum::routing::get(top));
@@ -1791,6 +1797,14 @@ mod tests {
             (&own["id"], &own["parent"]),
             (&json!("thr_own"), &json!(null))
         );
+        // #4091: the website archived its row while this Core runs on: `thread show` says so, not "open".
+        assert_eq!(own["archived"], true);
+        assert!(
+            own["note"]
+                .as_str()
+                .unwrap()
+                .contains("CI waits are refused")
+        );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         // #3968: a side chat keeps its own ID and names the thread the website files its calls under, also one a
         // project move restarted without its fork ("plain").
@@ -1800,6 +1814,7 @@ mod tests {
                 (&chat["id"], &chat["sandboxThread"]),
                 (&json!(thread), &json!("thr_own"))
             );
+            assert_eq!(chat["archived"], false);
             assert!(
                 chat["note"]
                     .as_str()

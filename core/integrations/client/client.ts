@@ -964,9 +964,10 @@ export class CloudroomClient {
     return (await this.#json(`${sessionPath(sessionId)}/wake`, {}, signal)).waking === true;
   }
 
-  /** Makes a child session top-level, so its parent hears no more about it. */
-  async detach(sessionId: string): Promise<void> {
-    await this.#json(`${sessionPath(sessionId)}/detach`, {});
+  /** Makes a child session top-level, so its parent hears no more about it. `afterArchive`: the app only follows its
+   *  parent's archive, so that parent's next archive still reaches it (#4451). Older Cores ignore it. */
+  async detach(sessionId: string, afterArchive = false): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/detach`, afterArchive ? { after_archive: true } : {});
   }
 
   /** Answers an agent's secret request. `null` cancels it, and `reason` tells the agent why. */

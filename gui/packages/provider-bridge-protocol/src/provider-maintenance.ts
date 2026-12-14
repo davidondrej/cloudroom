@@ -39,10 +39,13 @@ export const providerHealthSchema = z
     accountEmail: z.string().nullable(),
     planLabel: z.string().min(1).nullable(),
     installedVersion: z.string().min(1).nullable(),
+    modelCount: z.number().int().nonnegative().optional(),
+    localOnly: z.boolean().optional(),
     minimumSupportedVersion: z.string().min(1).nullable(),
     canInstall: z.boolean(),
     canUpdate: z.boolean(),
     loginCommand: z.string().min(1).nullable(),
+    loginOptions: z.array(z.object({ label: z.string().min(1), command: z.string().min(1) })).optional(),
   })
   .passthrough();
 

@@ -240,6 +240,7 @@ export interface RuntimeManagerReapIdleProviderSessionsArgs {
   nowMs: number;
   threadId?: string;
   endBackgroundWork?: true;
+  keepsSession?: (threadId: string) => boolean;
 }
 
 interface RuntimeManagerReapedIdleProviderSession extends ReapedIdleProviderSession {

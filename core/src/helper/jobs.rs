@@ -213,6 +213,11 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     })
 }
 
+/// `scope`'s refusal for Core's `mac status` and `mac run` while the Mac is away (#4152). None for an unconfirmed answer.
+pub(crate) fn refusal(answer: &Value) -> Option<&'static str> {
+    scope(answer).ok().flatten()
+}
+
 /// Older setups stored on/off; on meant full access.
 pub(super) fn level(config: &Value) -> &'static str {
     match &config["macAccess"] {
@@ -1112,10 +1117,6 @@ pub(super) fn end(mark: &str, allowed: Option<&str>) -> bool {
 /// A new session for each command and popup, so a stop ends everything it started.
 fn command(program: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    // Mac commands' curl and git verify with the macOS trust store, which blocks leaked CA keys such as eMudhra's.
-    if cfg!(target_os = "macos") && std::env::var_os("CURL_SSL_BACKEND").is_none() {
-        command.env("CURL_SSL_BACKEND", "secure-transport");
-    }
     unsafe {
         command.pre_exec(|| {
             setsid();

@@ -11,6 +11,7 @@ import {
   getThread,
   isOrdinaryTurnEndQueuedMessage,
   isThreadQueueAutoSendPaused,
+  listActiveBackgroundTaskCountsByThreadIds,
   listQueuedThreadMessages,
   releaseQueuedMessageClaim,
   releaseStaleQueuedMessageClaims,
@@ -161,6 +162,7 @@ export function createAutomaticQueuedMessageEligibility(
     return !retryQueued;
   };
   let hardQueueHeld: boolean | undefined;
+  let workflowHeld: boolean | undefined;
   return (row, queue) => {
     if (row.failureReason !== null) return false;
     // A claim by ID lists no queue: its dispatch checks this instead.
@@ -176,6 +178,12 @@ export function createAutomaticQueuedMessageEligibility(
       if (hardQueueHeld) return false;
     }
     const waitingOn = parseStoredQueuedThreadMessageWaitingOn(row);
+    // A host-offline notice still goes, so delivery's workflow hold turns it
+    // into a thread-busy one the workflow's end releases (#4543).
+    if (row.systemNotice !== null && waitingOn?.kind !== "host-offline") {
+      workflowHeld ??= isNoticeHeldByWorkflow(deps.db, args.thread);
+      if (workflowHeld) return false;
+    }
     switch (waitingOn?.kind) {
       case undefined:
         return args.thread.status !== "error" || failedAndReleasable;
@@ -890,6 +898,10 @@ export async function sendNextQueuedMessageIfPresent(
     return false;
   }
 
+  // A notice's wake doesn't wake a thread its workflow holds (#4543).
+  if (args.notices && isNoticeHeldByWorkflow(deps.db, initialThread)) {
+    return false;
+  }
   const nextQueuedMessage = claimNextQueuedThreadMessage(
     deps.db,
     deps.hub,
@@ -979,6 +991,23 @@ export async function sendNextQueuedMessageIfPresent(
  */
 export function isNoticeWakeStatus(status: Thread["status"]): boolean {
   return status === "idle" || status === "error";
+}
+
+/**
+ * A notice that would start a turn waits while the thread's workflow runs,
+ * since a new turn can end one that polls its child (#4543). Background
+ * commands and agents, such as a dev server, hold nothing.
+ */
+export function isNoticeHeldByWorkflow(
+  db: DbQueryConnection,
+  thread: Pick<Thread, "id" | "status">,
+): boolean {
+  return (
+    thread.status !== "active" &&
+    listActiveBackgroundTaskCountsByThreadIds(db, {
+      threadIds: [thread.id],
+    }).some((row) => row.activeWorkflowCount > 0)
+  );
 }
 
 /** Waits a fresh notice's wake may clear; others belong to their own drain. */

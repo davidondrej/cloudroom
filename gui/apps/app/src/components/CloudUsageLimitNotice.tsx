@@ -83,20 +83,29 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
 const gb = (bytes: number) => Number((bytes / 1e9).toFixed(1));
 
 /** A full cloud disk, as one pill above the composer. No upgrade: every plan has the same disk (ADR 0282). Its button clears
- *  caches and builds while the agent is paused, and the waiting message then sends by itself. The server shows it only
- *  once Core has measured the disk. On a VPS the host shares the disk, so clearing this thread alone often can't free enough (#3210). */
+ *  caches and builds while the agent is paused, and the waiting message then sends by itself. While the disk is only almost
+ *  full the agent still works, so it asks once first: clearing removes the node_modules its commands may be using (#4169).
+ *  The answer counts only 600 ms after the ask, so a quick second click or a held Enter can't give it. After a successful clear it
+ *  always asks first, since the status can still say paused from before the clear. A new low or full state asks afresh.
+ *  The server shows it only once Core has measured the disk. On a VPS the host shares the disk, so clearing this thread alone often can't free enough (#3210). */
 export function CloudDiskNotice({ threadId, disk, vps = false }: { threadId: string; disk: CloudDisk; vps?: boolean }) {
   const client = useQueryClient();
   const [dismissed, setDismissed] = useState(false);
+  const [askedAt, setAskedAt] = useState<number | null>(null);
+  const [cleared, setCleared] = useState(false);
+  const [wasPaused, setWasPaused] = useState(disk.paused);
+  if (wasPaused !== disk.paused) { setWasPaused(disk.paused); setAskedAt(null); } // a new low/full state asks afresh
   const clear = useMutation({
     mutationFn: () => sdk.cloudroom.clearDisk(threadId),
-    onSuccess: ({ freedBytes: freed }) => freed >= 5e8
+    onSuccess: ({ freedBytes: freed }) => { setCleared(true); return freed >= 5e8
       ? appToast.success(`Cleared ${gb(freed)} GB of caches and builds.`)
-      : appToast.warning(`Only ${gb(freed)} GB of caches and builds to clear. The rest of the disk is other files.`),
+      : appToast.warning(`Only ${gb(freed)} GB of caches and builds to clear. The rest of the disk is other files.`); },
     onError: (error) => appToast.error(error.message),
-    onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-thread", threadId] }),
+    // Stays pending until the disk status refreshes, so a stale pill can't clear again.
+    onSettled: () => { setAskedAt(null); return client.invalidateQueries({ queryKey: ["cloudroom-thread", threadId] }); },
   });
   if (dismissed) return null;
+  const ask = !disk.paused || cleared;
   const measured = disk.reason === "disk_capacity";
   const used = measured ? disk.usedBytes : null;
   const total = used !== null && disk.totalBytes ? disk.totalBytes : null;
@@ -109,8 +118,8 @@ export function CloudDiskNotice({ threadId, disk, vps = false }: { threadId: str
       {divider}
       {measured && (
         <>
-          <button type="button" disabled={clear.isPending} onClick={() => clear.mutate()} className="flex shrink-0 cursor-pointer items-center gap-1 text-foreground underline underline-offset-2 disabled:opacity-50">
-            <Icon name="Trash2" className="size-3" aria-hidden />{clear.isPending ? "Clearing…" : "Clear caches & builds"}
+          <button type="button" disabled={clear.isPending} onClick={() => !ask ? clear.mutate() : askedAt === null ? setAskedAt(performance.now()) : performance.now() - askedAt >= 600 && clear.mutate()} onKeyDown={(event) => event.repeat && event.preventDefault()} className="flex shrink-0 cursor-pointer items-center gap-1 text-foreground underline underline-offset-2 disabled:opacity-50">
+            <Icon name="Trash2" className="size-3" aria-hidden />{clear.isPending ? "Clearing…" : ask && askedAt !== null ? "Removes node_modules & builds. Clear?" : "Clear caches & builds"}
           </button>
           {divider}
         </>

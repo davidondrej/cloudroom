@@ -207,6 +207,8 @@ pub struct Mac {
     report: Mutex<Option<(AppReport, Instant)>>,
     /// The last `mac run` refusal put in diagnostics. Agents retry fast, so at most one a minute per reason.
     refused: Mutex<Option<(&'static str, Instant)>>,
+    /// What `kept_off` knows, so agents polling while the Mac sleeps ask the website at most once a minute (#4152).
+    scope: Mutex<Scope>,
     /// An agent couldn't reach the Mac, so the Mac app's next report asks it to check now, like `room-cli cloud check`.
     check: AtomicBool,
     /// The helper device of the Mac app that last sent this sandbox a prompt: the only Mac a sleeping one's pairing
@@ -242,6 +244,7 @@ impl Default for Mac {
             left: Mutex::default(),
             report: Mutex::default(),
             refused: Mutex::default(),
+            scope: Mutex::default(),
             check: AtomicBool::default(),
             using: Mutex::default(),
             kept_out: Mutex::default(),
@@ -254,8 +257,8 @@ impl Default for Mac {
         }
     }
 }
-/// Counts one `/v1/vm/run` command as running until it returns, however it ends.
-struct VmRun<'a>(&'a Mac);
+/// Counts one `/v1/vm/run` or Compute API command as running until it returns, however it ends.
+pub(crate) struct VmRun<'a>(&'a Mac);
 impl<'a> VmRun<'a> {
     fn start(mac: &'a Mac) -> Self {
         mac.vm_running.fetch_add(1, Ordering::Relaxed);
@@ -273,6 +276,9 @@ impl Drop for VmRun<'_> {
     }
 }
 impl Mac {
+    pub(crate) fn start_vm_run(&self) -> VmRun<'_> {
+        VmRun::start(self)
+    }
     /// `/v1/vm/run` commands running now.
     pub(crate) fn vm_running(&self) -> usize {
         self.vm_running.load(Ordering::Relaxed)
@@ -584,6 +590,12 @@ impl Mac {
             .as_ref()
             .is_some_and(|(r, at)| r.unsupported && at.elapsed() < REPORTED)
     }
+    /// The user granted Mac access in the chat: a `kept_off` answer saved or asked before it is stale.
+    fn granted(&self) {
+        let mut scope = self.scope.lock().unwrap();
+        scope.grants += 1;
+        scope.saved = None;
+    }
     /// Why agents can't reach the Mac: the newest thing Core or the Mac app knows (#109).
     fn unavailable(&self) -> String {
         self.why_unavailable().1
@@ -660,6 +672,21 @@ impl IntoResponse for Failure {
     }
 }
 type Result<T> = std::result::Result<T, Failure>;
+/// `kept_off`'s last answer (None: allowed or unknown) and when it came, the lookup under way, and the count of chat
+/// grants, which each drop the answer and any lookup's answer from before them.
+#[derive(Default)]
+struct Scope {
+    saved: Option<(Option<&'static str>, Instant)>,
+    asking: Option<watch::Receiver<bool>>,
+    grants: u64,
+}
+impl Scope {
+    fn fresh(&self) -> Option<Option<&'static str>> {
+        (self.saved)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(60))
+            .map(|(why, _)| why)
+    }
+}
 fn conflict(message: &'static str) -> Failure {
     Failure(StatusCode::CONFLICT, message.into())
 }
@@ -968,6 +995,58 @@ fn record_refusal(m: &Manager, reason: &'static str, started: Instant) {
         holder: m.previews.holder(),
     });
 }
+/// The helper's own refusal when this sandbox's settings keep it off the Mac, like a Cloud loop with Mac access off. Asked
+/// of the website only once the Mac is out of reach, so a sleeping Mac doesn't hide it (#4152). None without an answer.
+async fn kept_off(m: &Arc<Manager>) -> Option<&'static str> {
+    let mut asked = {
+        let mut scope = m.mac.scope.lock().unwrap();
+        if let Some(why) = scope.fresh() {
+            return why;
+        }
+        match &scope.asking {
+            Some(asking) => asking.clone(),
+            None => {
+                m.history.api.as_ref()?;
+                let (done, asking) = watch::channel(false);
+                scope.asking = Some(asking.clone());
+                // Its own task, so callers at the same time, or after one gave up, share one call that always saves.
+                let (m, grants) = (m.clone(), scope.grants);
+                tokio::spawn(async move {
+                    let body = json!({});
+                    let ask = m.history.api.as_ref().unwrap().post("mac", &body);
+                    // A failed call, a timeout or an older website (404) counts as unknown for the minute: as before.
+                    let answer = tokio::time::timeout(Duration::from_secs(5), ask).await;
+                    let why = (answer.ok().and_then(std::result::Result::ok))
+                        .and_then(|a| crate::helper::jobs::refusal(&a));
+                    let mut scope = m.mac.scope.lock().unwrap();
+                    scope.asking = None;
+                    // A chat grant while it asked makes the answer stale.
+                    if scope.grants == grants {
+                        scope.saved = Some((why, Instant::now()));
+                    }
+                    let _ = done.send(true);
+                });
+                asking
+            }
+        }
+    };
+    let _ = asked.wait_for(|done| *done).await;
+    m.mac.scope.lock().unwrap().fresh().flatten()
+}
+/// `kept_off`'s refusal if this sandbox's settings keep it off the Mac, else `otherwise`'s.
+pub(super) async fn kept_off_or(
+    m: &Arc<Manager>,
+    started: Instant,
+    otherwise: impl FnOnce() -> Failure,
+) -> Failure {
+    match kept_off(m).await {
+        Some(why) => {
+            record_refusal(m, "kept_off", started);
+            conflict(why)
+        }
+        None => otherwise(),
+    }
+}
 fn refused(m: &Manager, started: Instant) -> Failure {
     let (reason, message) = m.mac.why_unavailable();
     // For analysis only, never shown: a heuristic that can also fire during a slow reconnect or a single Mac's stalled
@@ -1036,7 +1115,7 @@ async fn dispatch_job(
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
     let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
-        return Err(refused(m, started));
+        return Err(kept_off_or(m, started, || refused(m, started)).await);
     };
     let id = mac.job_id();
     {
@@ -1090,7 +1169,7 @@ async fn dispatch_job(
     let deadline = Instant::now() + ACK + Duration::from_secs(slow as u64);
     loop {
         let connected = mac.connected(generation);
-        {
+        let gave_up = {
             let mut jobs = mac.jobs.lock().unwrap();
             let job = jobs.get(&id).ok_or_else(|| refused(m, started))?;
             if let Some(result) = &job.result {
@@ -1113,22 +1192,29 @@ async fn dispatch_job(
                 {
                     s.stale = true;
                 }
-                return Err(if connected {
-                    mac.check.store(true, Ordering::Relaxed);
-                    record_refusal(m, "not_responding", started);
-                    Failure(StatusCode::CONFLICT, naming(m, NOT_RESPONDING.into()))
-                } else {
-                    refused(m, started)
-                });
-            }
-            // In-flight work keeps running on the Mac; its helper reports the result after reconnecting.
-            if !connected {
+                Some(connected)
+            } else if !connected {
+                // In-flight work keeps running on the Mac; its helper reports the result after reconnecting.
                 cancel.armed = false;
                 return Ok(
                     json!({"job":id,"state":"unknown","mac":mac.name_of(&job.device),
                     "message":format!("The Mac disconnected while this command was running. It may still finish; check later with: room-cli mac result {id}")}),
                 );
+            } else {
+                None
             }
+        };
+        // The job is gone, so it never runs. A sleeping Mac can leave its stream open: its loop's settings still count.
+        if let Some(connected) = gave_up {
+            return Err(kept_off_or(m, started, || {
+                if !connected {
+                    return refused(m, started);
+                }
+                mac.check.store(true, Ordering::Relaxed);
+                record_refusal(m, "not_responding", started);
+                Failure(StatusCode::CONFLICT, naming(m, NOT_RESPONDING.into()))
+            })
+            .await);
         }
         tokio::select! {
             _ = changed.changed() => {},
@@ -1164,6 +1250,7 @@ async fn local_run(
         return Ok(Json(result));
     };
     asked?;
+    mac.granted();
     let retry = dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?;
     // If approved from another Mac or phone within the paired helper's 2 s NO_MAC cooldown, wait it out once.
     if is_loop_no_mac(&retry)
@@ -1232,7 +1319,11 @@ async fn local_status(
     let mut status = if connected {
         json!({"connected":true,"mac":name})
     } else {
-        json!({"connected":false,"reason":naming(&m, mac.unavailable()),"mac":name})
+        let reason = match kept_off(&m).await {
+            Some(why) => why.to_owned(),
+            None => naming(&m, mac.unavailable()),
+        };
+        json!({"connected":false,"reason":reason,"mac":name})
     };
     // Windows runs commands in Git Bash with all four access levels.
     if let Some(os) = paired_os(&m) {
@@ -2011,6 +2102,187 @@ mod tests {
         assert!(m.previews.pinned().is_none() && m.previews.remembered().is_none());
         assert!(restart().remembered().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Core with no Mac connected whose website answers `/mac` (#4152) after `delay` ms with Mac access off for its
+    /// loop (`on` false), on, or HTTP 500 (`down`), counting calls.
+    struct Away {
+        m: std::sync::Arc<super::Manager>,
+        on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        delay: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    async fn away(name: &str) -> Away {
+        use super::*;
+        use axum::routing::post;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let (on, down) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (delay, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
+        let site_state = (on.clone(), down.clone(), delay.clone(), calls.clone());
+        let routes = Router::new().route(
+            "/mac",
+            post(move || async move {
+                let (on, down, delay, calls) = site_state;
+                calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(delay.load(Ordering::Relaxed))).await;
+                if down.load(Ordering::Relaxed) {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                let allow = on.load(Ordering::Relaxed);
+                Json(json!({"secrets":[],"allow_mac":allow,"found":true,"environment":null}))
+                    .into_response()
+            }),
+        );
+        tokio::spawn(async move { axum::serve(site, routes).await });
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-4152-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("previews")).unwrap();
+        let setup = json!({"socket":dir.join("p.sock"),"agent_uid":0,"tunnel":true});
+        std::fs::write(dir.join("previews/setup.json"), setup.to_string()).unwrap();
+        let m = Manager::open(crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: Some(url),
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        })
+        .unwrap();
+        *m.mac.since.lock().unwrap() = Instant::now() - FRESH;
+        Away {
+            m,
+            on,
+            down,
+            delay,
+            calls,
+        }
+    }
+    const LOOP_OFF: &str = "Mac access is turned off for this Cloud loop.";
+
+    #[tokio::test]
+    async fn an_away_mac_names_a_loop_with_mac_access_off() {
+        // #4152: with the Mac asleep, `mac status` blamed the Mac for a loop whose Mac access is off.
+        use super::*;
+        let Away { m, on, .. } = away("status").await;
+        let reason = async || {
+            let status = local_status(State(m.clone()), ConnectInfo(Peer(Some(0), None))).await;
+            status.unwrap().0["reason"].as_str().unwrap().to_owned()
+        };
+        assert!(reason().await.starts_with(LOOP_OFF));
+        let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        let refused = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO).await;
+        assert!(refused.unwrap_err().1.starts_with(LOOP_OFF));
+        // With Mac access on, an away Mac is still the reason, as before.
+        on.store(true, Ordering::Relaxed);
+        m.mac.granted();
+        assert!(reason().await.starts_with("Mac unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_mac_that_never_answers_or_a_remembered_one_away_names_it_too() {
+        use super::*;
+        let Away { m, .. } = away("quiet").await;
+        let a = "a".repeat(32);
+        // A sleeping Mac's stream stays open but never confirms the job: retired, then the loop's settings are named.
+        let (events, mut jobs) = mpsc::channel(4);
+        m.mac.record_seen(&a, None, None, false);
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(StreamConn {
+            generation: 0,
+            boot: None,
+            fetch: false,
+            ping: false,
+            paired: true,
+            events,
+            stale: false,
+        });
+        let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        let refused = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO).await;
+        assert!(jobs.try_recv().is_ok() && m.mac.jobs.lock().unwrap().is_empty());
+        assert!(refused.unwrap_err().1.starts_with(LOOP_OFF));
+        // A remembered computer that stays away, with no card to ask.
+        m.mac.devices.lock().unwrap().remove(&a);
+        let key = format!("ssh-ed25519 {}", "A".repeat(68));
+        let device = serde_json::from_value(json!({"device":a,"public_key":key})).unwrap();
+        m.previews.pair(device).unwrap();
+        m.previews.pin(&a, true);
+        let refused = pick::choose(&m, Peer(None, None), &run).await.unwrap_err();
+        assert!(refused.1.starts_with(LOOP_OFF), "{}", refused.1);
+    }
+
+    #[tokio::test]
+    async fn callers_at_once_share_one_website_call() {
+        use super::*;
+        let Away {
+            m, delay, calls, ..
+        } = away("once").await;
+        delay.store(200, Ordering::Relaxed);
+        let all = tokio::join!(kept_off(&m), kept_off(&m), kept_off(&m));
+        assert!(
+            [all.0, all.1, all.2]
+                .iter()
+                .all(|w| w.is_some_and(|w| w.starts_with(LOOP_OFF)))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_gives_up_still_saves_the_answer() {
+        use super::*;
+        let Away {
+            m, delay, calls, ..
+        } = away("gone").await;
+        delay.store(300, Ordering::Relaxed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), kept_off(&m))
+                .await
+                .is_err()
+        );
+        // The next caller waits for the same call, and so does any within the minute.
+        assert!(kept_off(&m).await.is_some_and(|w| w.starts_with(LOOP_OFF)));
+        assert!(kept_off(&m).await.is_some_and(|w| w.starts_with(LOOP_OFF)));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_website_call_is_not_retried_for_a_minute() {
+        use super::*;
+        let Away { m, down, calls, .. } = away("down").await;
+        down.store(true, Ordering::Relaxed);
+        assert_eq!((kept_off(&m).await, kept_off(&m).await), (None, None));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_grant_while_asking_drops_the_old_denial() {
+        use super::*;
+        let Away {
+            m, delay, calls, ..
+        } = away("grant").await;
+        delay.store(300, Ordering::Relaxed);
+        let asking = tokio::spawn({
+            let m = m.clone();
+            async move { kept_off(&m).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        m.mac.granted();
+        assert_eq!(asking.await.unwrap(), None);
+        assert!(m.mac.scope.lock().unwrap().saved.is_none());
+        // The next call asks again.
+        assert!(kept_off(&m).await.is_some_and(|w| w.starts_with(LOOP_OFF)));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

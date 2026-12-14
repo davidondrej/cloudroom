@@ -133,6 +133,9 @@ export interface CloudApi {
   automations<T = Record<string, unknown>>(
     body: Record<string, unknown>,
   ): Promise<T>;
+  director<T = Record<string, unknown>>(
+    body: Record<string, unknown>,
+  ): Promise<T>;
   gpu<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
   antigravity(
     body: Record<string, unknown>,
@@ -272,6 +275,12 @@ export const cloudApi: CloudApi = {
     })),
   automations: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
     request<T>("automations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  director: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    request<T>("director", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),

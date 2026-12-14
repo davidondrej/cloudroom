@@ -6,6 +6,7 @@ import {
   getEnvironment,
   getLatestThreadSequence,
   getThread,
+  hasQueuedThreadNoticeWaitingForTurnEnd,
   isLiveStreamEventType,
   listStoredEventRows,
   listStoredTurnCompletedKeys,
@@ -29,6 +30,7 @@ import {
   type HostDaemonRejectedEvent,
 } from "@cloudroom/host-daemon-contract";
 import {
+  LOCAL_WORKFLOW_TASK_TYPE,
   requireThreadEventScopeTurnId,
   UNDELIVERED_MESSAGE_WARNING,
   type ThreadEventType,
@@ -57,6 +59,7 @@ import { isParentNotifiableChildThread } from "../services/threads/thread-parent
 import { hasPendingWorktreeAutoContinue } from "../services/threads/thread-worktree-move.js";
 import { chosenStopSequence } from "../services/threads/turn-retry.js";
 import {
+  requestQueuedMessageDispatch,
   runQueuedMessageDispatch,
   type QueuedMessageDispatchWake,
 } from "../services/threads/queued-message-dispatch.js";
@@ -168,16 +171,20 @@ function preserveTerminalProvisioningStatus(
   };
 }
 
-function parseStoredBackgroundTaskItemStatus(data: string): string | undefined {
+function parseStoredBackgroundTaskItemField(
+  data: string,
+  field: "status" | "taskType",
+): string | undefined {
   const parsed: unknown = JSON.parse(data);
   if (parsed === null || typeof parsed !== "object" || !("item" in parsed)) {
     return undefined;
   }
   const item = parsed.item;
-  if (item === null || typeof item !== "object" || !("status" in item)) {
+  if (item === null || typeof item !== "object") {
     return undefined;
   }
-  return typeof item.status === "string" ? item.status : undefined;
+  const value: unknown = (item as Record<string, unknown>)[field];
+  return typeof value === "string" ? value : undefined;
 }
 
 function eventInputChangesBackgroundActivity(
@@ -196,7 +203,9 @@ function eventInputChangesBackgroundActivity(
     return false;
   }
   try {
-    return parseStoredBackgroundTaskItemStatus(input.data) !== "pending";
+    return (
+      parseStoredBackgroundTaskItemField(input.data, "status") !== "pending"
+    );
   } catch {
     return false;
   }
@@ -1134,9 +1143,11 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
         });
       const { entries: daemonEntries, droppedLifecycleEvents } =
         dropInteractionLifecycleEvents(ownedEntries);
+      // The server alone writes `client/*` turn requests; a forged one could make retry resolve plugin mentions for a remote host.
       const entries = daemonEntries.filter(
         ({ envelope }) =>
           envelope.event.type !== "system/operation" &&
+          !envelope.event.type.startsWith("client/") &&
           isWarningForChosenStop(deps.db, envelope) &&
           !isStallWarningOnArchivedThread(deps.db, envelope),
       );
@@ -1425,10 +1436,20 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
           (input.type === "item/backgroundTask/completed" ||
             input.type === "item/backgroundTask/progress") &&
           input.itemId !== null &&
-          parseStoredBackgroundTaskItemStatus(input.data) !== "pending"
+          parseStoredBackgroundTaskItemField(input.data, "status") !== "pending"
         ) {
           forgetLostBackgroundTask(input.threadId, input.itemId);
           releaseHeldChildThreadReport(deps, input.threadId);
+          // A notice its workflow held goes once that workflow ends (#4543).
+          if (
+            parseStoredBackgroundTaskItemField(input.data, "taskType") ===
+              LOCAL_WORKFLOW_TASK_TYPE &&
+            hasQueuedThreadNoticeWaitingForTurnEnd(deps.db, input.threadId)
+          )
+            requestQueuedMessageDispatch(deps, {
+              kind: "thread-ready",
+              threadId: input.threadId,
+            });
         }
       }
 

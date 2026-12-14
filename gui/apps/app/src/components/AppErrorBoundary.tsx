@@ -3,15 +3,47 @@ import { FixPrompt } from "@/components/ui/fix-prompt";
 import { isPhoneRelay, macIsOff } from "@/cloud/cloud-mode";
 import { crashFixPrompt, phoneCrashFixPrompt } from "@/lib/fix-prompts";
 
+// A saved module that doesn't fit the build importing it, in WebKit's, Chromium's and Firefox's words. index.html
+// has the same rule for errors before React mounts.
+const MISMATCHED_CODE =
+  /Importing binding name .+ (?:is not found|cannot be resolved)|does(?:n't| not) provide an export named|conflicting star exports|import not found|ambiguous indirect export/i;
 const MISSING_CODE =
   /Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module|Unable to preload CSS/i;
+const isMissingCode = (message: string) =>
+  MISSING_CODE.test(message) || MISMATCHED_CODE.test(message);
 const CHUNK_RELOAD_KEY = "cloudroom:chunk-reload";
 
+// On a mismatch the phone's service worker (public/sw.js) would serve the same saved module again on every load, so
+// its saved code goes first: the app's files, plugin bundles and saved page. Not saved answers or the Mac marker.
+// Offline, nothing could replace them, so it only reloads.
+function reloadFresh(message: string): void {
+  if (
+    !MISMATCHED_CODE.test(message) ||
+    navigator.onLine === false ||
+    typeof caches === "undefined"
+  ) {
+    window.location.reload();
+    return;
+  }
+  void Promise.race([
+    Promise.allSettled([
+      caches.delete("cloudroom-assets"),
+      caches.delete("cloudroom-plugins"),
+      caches.open("cloudroom-shell").then((shell) => shell.delete("/")),
+      navigator.serviceWorker
+        ?.getRegistration()
+        .then((worker) => worker?.update()),
+    ]),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]).then(() => window.location.reload());
+}
+
 // A page left open across an app update asks for old chunk names that no
-// longer exist. Reload to pick up the new build. The preload handler in
-// main.tsx and this boundary share one limit, at most once per minute, so a
-// truly missing file can't cause a reload loop.
-export function reloadForMissingCode(): void {
+// longer exist, or a saved chunk doesn't fit the new build. Reload to pick up
+// the new build. The preload handler in main.tsx, index.html's boot check and
+// this boundary share one limit, at most once per minute, so a truly missing
+// file can't cause a reload loop.
+export function reloadForMissingCode(message = ""): void {
   try {
     const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY));
     if (Date.now() - lastReload < 60_000) return;
@@ -19,7 +51,7 @@ export function reloadForMissingCode(): void {
   } catch {
     return; // No storage (private mode): no limit, so no auto-reload.
   }
-  window.location.reload();
+  reloadFresh(message);
 }
 
 interface AppErrorBoundaryProps {
@@ -42,8 +74,8 @@ export class AppErrorBoundary extends Component<
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[Cloudroom] the app crashed", error, info.componentStack);
-    if (error instanceof Error && MISSING_CODE.test(error.message)) {
-      reloadForMissingCode();
+    if (error instanceof Error && isMissingCode(error.message)) {
+      reloadForMissingCode(error.message);
     }
   }
 
@@ -52,7 +84,7 @@ export class AppErrorBoundary extends Component<
     if (error === null) {
       return this.props.children;
     }
-    if (MISSING_CODE.test(error.message)) {
+    if (isMissingCode(error.message)) {
       return (
         <div className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground">
           <div className="w-full max-w-md rounded-lg border border-border bg-card p-6">
@@ -66,7 +98,7 @@ export class AppErrorBoundary extends Component<
             <button
               type="button"
               className="mt-4 w-full cursor-pointer rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground"
-              onClick={() => window.location.reload()}
+              onClick={() => reloadFresh(error.message)}
             >
               Reload Cloudroom
             </button>

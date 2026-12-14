@@ -11,7 +11,8 @@ interface EdgePluginManifestEntry {
   hash: string;
 }
 
-const EDGE_PLUGIN_IDS = new Set(["automations", "secrets", "gpu", "push-notifications"]);
+const EDGE_PLUGIN_IDS = new Set(["automations", "director", "secrets", "gpu", "push-notifications"]);
+const ALWAYS_ENABLED_EDGE_PLUGIN_IDS = new Set(["automations", "secrets", "gpu", "push-notifications"]);
 const EDGE_SDK_MAJOR = 0;
 const EDGE_SDK_VERSION = "0.6.56";
 
@@ -29,7 +30,7 @@ function toInstalledPlugin(entry: EdgePluginManifestEntry): Json {
     sourceDisplay: "Built-in",
     updateState: {},
     enabled: true,
-    alwaysEnabled: true,
+    alwaysEnabled: ALWAYS_ENABLED_EDGE_PLUGIN_IDS.has(entry.id),
     description: entry.description,
     name: entry.name,
     screenshots: [],
@@ -121,12 +122,14 @@ export class CloudPlugins {
       seen.add(id);
       const edge = edgeById.get(id);
       if (edge) {
-        // Keep edge bundle URLs + running status so the Mac-off app always loads the edge-staged frontend cleanly.
+        // Keep edge bundle URLs + running status so the Mac-off app always loads the edge-staged frontend cleanly,
+        // while preserving opt-out state for non-alwaysEnabled plugins like Director.
+        const enabled = ALWAYS_ENABLED_EDGE_PLUGIN_IDS.has(id) || plugin.enabled !== false;
         merged.push({
           ...plugin,
-          enabled: true,
-          status: "running",
-          statusDetail: null,
+          enabled,
+          status: enabled ? "running" : plugin.status,
+          statusDetail: enabled ? null : plugin.statusDetail,
           app: edge.app,
         });
       } else {

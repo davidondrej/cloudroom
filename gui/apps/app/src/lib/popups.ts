@@ -163,11 +163,15 @@ export function useStrikeWarning() {
 export function useLocalHandoff() {
   const handoff = usePopupState().data?.localHandoff ?? null;
   const client = useQueryClient();
+  // A refresh already in flight can return the same notice before the dismissal is saved.
+  const [dismissed, setDismissed] = useState<LocalHandoff | null>(null);
   const dismiss = useCallback(() => {
+    setDismissed(handoff);
     client.setQueryData<State | null>(KEY, (current) => current && { ...current, localHandoff: null });
     void fetchWithAppSurface(HANDOFF_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
-  }, [client]);
-  return { handoff, dismiss };
+  }, [client, handoff]);
+  const seen = dismissed && dismissed.threadId === handoff?.threadId && dismissed.at === handoff.at;
+  return { handoff: seen ? null : handoff, dismiss };
 }
 
 let strikeCheck: ReturnType<typeof setTimeout> | null = null;

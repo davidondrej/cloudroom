@@ -258,7 +258,7 @@ export default function plugin(room: RoomPluginApi): void {
         },
         {
           id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
-          displayName: "DeepSeek V4.1 Flash Abliterated",
+          displayName: "DeepSeek V4.1 Flash 1017 Abliterated",
           parameterCount: "552B",
           modelInfo: {
             creator: "DeepSeek",
@@ -277,6 +277,28 @@ export default function plugin(room: RoomPluginApi): void {
           ],
           defaultReasoningEffort: "high",
           isDefault: true,
+        },
+        {
+          id: "uncensored/deepseek-v4-1-flash-1214-uncensored",
+          displayName: "DeepSeek V4.1 Flash 1214 Uncensored",
+          parameterCount: "552B",
+          modelInfo: {
+            creator: "DeepSeek",
+            parameters: "552B",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 468, output: 1_754, cachedInput: 74 },
+          },
+          description: "Coding and reasoning with parallel tool calls (256k ctx, vision, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
         },
         {
           id: "uncensored/glm-5-3-flash-uncensored",

@@ -65,7 +65,8 @@ export class CloudChildren {
   /** A top-level thread in another thread's sandbox was a child there. As soon as that sandbox is awake, Core stops
    *  reporting it to that former parent, which may be archived. Repeats are harmless, so a failure retries a minute
    *  later or before its next work. Once Core detaches the session, or answers that it has no such session (a stale
-   *  sandbox address answers 404 too, without saying so), that session is done. */
+   *  sandbox address answers 404 too, without saying so), that session is done. Unless the user moved it, it left as its
+   *  parent was archived, and Core keeps that parent's link for its next archive (#4451). */
   async leaveFormerParent(saved: Binding, client: CloudroomClient): Promise<void> {
     const sandbox = sandboxThread(saved.coreUrl);
     const mark = this.rt.peek(saved.threadId)?.leftParent ?? 0;
@@ -75,8 +76,10 @@ export class CloudChildren {
       || this.rt.host.getThread(saved.threadId)?.parentThreadId
     ) return;
     try {
-      await client.detach(saved.sessionId);
-      this.rt.state(saved.threadId).leftParent = saved.sessionId;
+      const keep = !this.rt.peek(saved.threadId)?.movedOut;
+      await client.detach(saved.sessionId, keep);
+      // The user moved it out while an archive's detach was on the way: leave the mark off so a plain detach follows.
+      if (keep === !this.rt.peek(saved.threadId)?.movedOut) this.rt.state(saved.threadId).leftParent = saved.sessionId;
     } catch (error) {
       this.rt.state(saved.threadId).leftParent = error instanceof CloudroomError && error.status === 404 && error.message.endsWith(": session not found")
         ? saved.sessionId
@@ -189,7 +192,15 @@ export class CloudChildren {
         if (error instanceof CloudroomError && !error.retryable && error.status !== null && !signIn) throw new ApiError(400, "cloudroom_parent_unsaved", publicError(error));
         throw new ApiError(503, "cloudroom_parent_unsaved", `Couldn't save the new parent to Cloud: ${(signIn ? "Sign in to Cloudroom to use cloud sandboxes" : publicError(error)).replace(/\.?$/, ".")} Try again.`);
       }
-      try { await apply(); }
+      try {
+        await apply();
+        // The user's own move to the top level, not one that follows a parent's archive (leaveFormerParent). It detaches
+        // again even after that archive's detach, so Core drops the link that archive kept (#4451).
+        if (parent === null) {
+          Object.assign(this.rt.state(threadId), { movedOut: true, leftParent: undefined });
+          void this.hooks.deliver(threadId).catch(() => {});
+        }
+      }
       finally { await this.saveLabel(threadId, "parent").catch((error: unknown) => this.rt.host.warn("Cloud thread label not saved", error, { threadId })); }
     });
   }

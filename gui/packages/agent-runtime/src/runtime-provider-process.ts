@@ -14,6 +14,7 @@ import {
   stopProcessGroupLeaderFirst,
   supportsProcessGroups,
   type ProcessStopResult,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import type { BridgeProtocolAdapter } from "./bridge-protocol-adapter.js";
 import type { CreateBridgeAdapterOptions } from "./provider-adapter.js";
@@ -548,11 +549,12 @@ export class RuntimeProviderProcessManager {
 
   private spawnProvider(args: SpawnProviderArgs): RuntimeProviderProcess {
     const processConfig = args.adapter.process;
-    const env: NodeJS.ProcessEnv = {
+    // After the login shell's env (this.args.env), which carries the app's CURL_SSL_BACKEND too.
+    const env: NodeJS.ProcessEnv = withoutSecureTransportCurl({
       ...sanitizeInheritedChildProcessEnv({ env: process.env }),
       ...this.args.env,
       ...processConfig.env,
-    };
+    });
     const recordRoot = env[PROVIDER_BRIDGE_RECORD_DIR_ENV];
     if (recordRoot !== undefined && recordRoot !== "") {
       env[PROVIDER_BRIDGE_RECORD_DIR_ENV] = join(recordRoot, args.providerId);

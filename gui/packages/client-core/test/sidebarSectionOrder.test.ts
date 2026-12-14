@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSidebarEntitySectionId,
+  moveProjectToTopOfSectionOrder,
   normalizeSidebarSectionOrder,
   reorderSidebarSectionOrder,
 } from "../src/sidebar/sidebarSectionOrder.js";
@@ -87,5 +88,36 @@ describe("reorderSidebarSectionOrder", () => {
         order: ["project:a", "threads"],
       }),
     ).toBeNull();
+  });
+});
+
+describe("moveProjectToTopOfSectionOrder", () => {
+  it("moves a project above other projects and keeps other sections in place", () => {
+    expect(
+      moveProjectToTopOfSectionOrder(
+        ["threads", "pinned", "project:a", "project:b"],
+        "b",
+      ),
+    ).toEqual(["threads", "pinned", "project:b", "project:a"]);
+  });
+
+  it("inserts before the legacy projects anchor", () => {
+    expect(
+      moveProjectToTopOfSectionOrder(["pinned", "projects", "threads"], "a"),
+    ).toEqual(["pinned", "project:a", "projects", "threads"]);
+  });
+
+  it("places a project after pinned when no project slot is stored", () => {
+    expect(moveProjectToTopOfSectionOrder(["pinned", "threads"], "a")).toEqual([
+      "pinned",
+      "project:a",
+      "threads",
+    ]);
+    expect(moveProjectToTopOfSectionOrder([], "a")).toEqual(["project:a"]);
+  });
+
+  it("returns the same array when the project is already first", () => {
+    const order = ["pinned", "project:a", "project:b", "threads"];
+    expect(moveProjectToTopOfSectionOrder(order, "a")).toBe(order);
   });
 });

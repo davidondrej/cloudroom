@@ -95,7 +95,7 @@ export function CloudEnvironmentSettingsSection() {
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-foreground">Cloud environment</h2>
           <p className="mt-1 max-w-xl text-xs leading-relaxed text-subtle-foreground">
-            Every new cloud thread starts with these skills, MCP servers, API keys, GitHub repos, and this setup. Change them here or on your cloudroom.dev dashboard. Both stay in sync.
+            Every new cloud thread starts with these skills, MCP servers, API keys, extra GitHub repos, and this setup. Change them here or on your cloudroom.dev dashboard. Both stay in sync.
           </p>
         </div>
         {data && !environment.isError && (
@@ -969,7 +969,15 @@ function ReposCard({
   const addTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && !available.some((repo) => repo.toLowerCase() === typed.toLowerCase());
   const now = Date.now();
   return (
-    <Card icon="Github" title="GitHub repos" description="Click a GitHub repo to clone it into every cloud sandbox, next to the project.">
+    <Card icon="Github" title="Extra GitHub repos" description="Repos every cloud thread gets, next to its project. For shared docs or code that all your agents need.">
+      {repos.length > 0 && (
+        <div className="mx-4 mb-3 flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs">
+          <Icon name="AlertTriangle" className="mt-px size-3.5 shrink-0 text-warning-text" aria-hidden />
+          <p className="text-foreground">
+            <span className="font-medium">{repos.length === 1 ? label(repos[0]) : `These ${repos.length} repos`}</span> now {repos.length === 1 ? "downloads" : "download"} into every cloud thread you start, in every project. Only keep repos that all your agents need. Each thread already gets its own project's repo. You don't need to add your projects here.
+          </p>
+        </div>
+      )}
       {/* The search comes first, so a new chip never moves it or its open list. */}
       <div className="flex flex-wrap gap-1.5 border-t border-border px-4 py-3">
         <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch(""); }}>

@@ -1,13 +1,3 @@
-import { Button } from "@cloudroom/shared-ui/button";
-import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@cloudroom/shared-ui/dropdown-menu";
-import { Icon } from "@cloudroom/shared-ui/icon";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { useAtom } from "jotai";
 import {
@@ -21,10 +11,7 @@ import {
   type StartingMachine,
 } from "@/hooks/useStartingMachine";
 import { showUltraEffortsAtom } from "@/lib/ultra-efforts";
-import {
-  SETTINGS_DROPDOWN_CONTENT_CLASS,
-  SETTINGS_DROPDOWN_TRIGGER_CLASS,
-} from "./settings-dropdown";
+import { SettingsDropdown } from "./settings-dropdown";
 
 const STARTING_MACHINE_OPTIONS: ReadonlyArray<{
   label: string;
@@ -45,43 +32,12 @@ export function DefaultsSettingsSection() {
         label="Starting machine"
         description="Where new threads start. With Last used, a Local pick sticks to its project for 24 hours, then it's Cloud again."
       >
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="outline"
-              size="sm"
-              className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-              aria-label="Starting machine"
-            >
-              {startingMachine === "cloud" ? "Cloud" : "Last used"}
-              <Icon
-                name="ChevronDown"
-                className="size-3.5 text-muted-foreground"
-              />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent
-            align="end"
-            className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-          >
-            {STARTING_MACHINE_OPTIONS.map((option) => (
-              <DropdownMenuItem
-                key={option.value}
-                onSelect={() => setStartingMachine(option.value)}
-              >
-                {option.label}
-                <Icon
-                  name="Check"
-                  className={cn(
-                    "ml-auto",
-                    startingMachine !== option.value && "opacity-0",
-                    COARSE_POINTER_ICON_SIZE_CLASS,
-                  )}
-                />
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <SettingsDropdown
+          label="Starting machine"
+          options={STARTING_MACHINE_OPTIONS}
+          selected={startingMachine}
+          onSelect={setStartingMachine}
+        />
       </SettingsWithControl>
       <SettingsWithControl
         label="Remove AI co-authors"

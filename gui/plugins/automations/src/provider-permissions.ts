@@ -1,9 +1,14 @@
 import {
+  ACP_AGENT_MANAGED_REASONING_EFFORT,
   supportedPermissionMode,
   unofferedModelMessage,
 } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
-import type { AgentEnvironment, PermissionMode } from "./rpc-types.js";
+import type {
+  AgentEnvironment,
+  PermissionMode,
+  ReasoningLevel,
+} from "./rpc-types.js";
 
 type ProviderPermissionApi = {
   sdk: {
@@ -166,4 +171,37 @@ export async function requireOfferedModel(
     .then((config) => config?.generalSettings)
     .catch(() => null);
   if (settings?.streamerMode === false) throw new Error(unoffered);
+}
+
+/** A loop whose model changes keeps its reasoning level (#4498). One the new model doesn't offer, like Fable's max on
+ *  Haiku, saved silently and its runs didn't start on the model `loop show` named, so it is refused here, as Cloud's
+ *  `room-cli loop update` refuses it. A model or list that can't be read refuses nothing. True when the model's levels
+ *  were checked. */
+export async function requireKeptReasoningLevel(
+  room: ModelsRoom,
+  agent: { providerId: string; model: string; reasoningLevel: ReasoningLevel },
+  environment: AgentEnvironment,
+  projectId: string,
+): Promise<boolean> {
+  const options = await offeredModelsRead(
+    room,
+    environment,
+    projectId,
+  )?.(agent.providerId).catch(() => null);
+  // A failed discovery can list fallback models, whose levels say nothing about this model.
+  if (!options || options.modelLoadError) return false;
+  const efforts = [...options.models, ...options.selectedOnlyModels].find(
+    (model) => model.model === agent.model,
+  )?.supportedReasoningEfforts;
+  const levels = (efforts ?? [])
+    .filter(
+      (effort) =>
+        effort.description !== ACP_AGENT_MANAGED_REASONING_EFFORT.description,
+    )
+    .map((effort) => effort.reasoningEffort);
+  if (levels.length === 0) return false;
+  if (levels.includes(agent.reasoningLevel)) return true;
+  throw new Error(
+    `${agent.model} doesn't offer the ${agent.reasoningLevel} reasoning level this loop keeps from its last model. Add --reasoning with one it offers: ${levels.join(", ")}.`,
+  );
 }

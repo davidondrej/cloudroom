@@ -120,7 +120,6 @@ export function usePlanLimitAgents(threadId: string) {
         environmentId,
         hostId: null,
         providerId: provider.id,
-        writeLastKnown: false,
       }),
     ),
   });

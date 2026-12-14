@@ -23,10 +23,26 @@ export function limitMark(
 ): Mark {
   const windows = rateLimits?.windows ?? [];
   const blocked = windows.filter((window) => window.status === "blocked");
-  const resets = (blocked.length ? blocked : windows).flatMap((window) =>
-    window.resetsAtMs === null ? [] : [window.resetsAtMs],
-  );
-  const until = resets.length ? Math.max(...resets) : Date.now() + 60 * 60_000;
+  const now = Date.now();
+  const resets = (list: typeof windows) =>
+    list.flatMap((window) =>
+      window.resetsAtMs === null ? [] : [window.resetsAtMs],
+    );
+  const last = resets(blocked);
+  // Every full window must reset first. With none at 100%, the reading predates the rejection (#4450): a window at 90%+
+  // likely hit, else the soonest reset still ahead, so a Codex 5-hour hit never pins the weekly one. A guess holds at
+  // least 5 minutes, so the rejection outlasts Backup Login's check; a wrong one just fails once more.
+  const ahead = (list: typeof windows) =>
+    resets(list).filter((reset) => reset > now);
+  const near = ahead(windows.filter((window) => window.status === "warning"));
+  const soonest = Math.min(...(near.length ? near : ahead(windows)));
+  const until = blocked.length
+    ? last.length
+      ? Math.max(...last)
+      : now + 60 * 60_000
+    : Number.isFinite(soonest)
+      ? Math.max(soonest, now + 5 * 60_000)
+      : now + 60 * 60_000;
   const key = blocked.length === 1 ? blocked[0]?.providerKey : null;
   if (rateLimits?.providerId !== "claude-code" || !key) return until;
   // Token-only logins may not get another reading until after an upgrade.

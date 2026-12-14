@@ -329,6 +329,8 @@ describe("PATCH /threads/:id execution override", () => {
         threadId: thread.id,
       });
       const startedLevels: string[] = [];
+      let stopCallOffset = -1;
+      const prepareSpy = vi.spyOn(harness.db.$client, "prepare");
       registerHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
@@ -361,6 +363,7 @@ describe("PATCH /threads/:id execution override", () => {
                 },
               },
             });
+            stopCallOffset = prepareSpy.mock.calls.length;
             return { ok: true, result: { providerCheckpointId: null } };
           }
           if (command.type === "thread.start") {
@@ -371,23 +374,29 @@ describe("PATCH /threads/:id execution override", () => {
         },
       });
 
-      const prepareSpy = vi.spyOn(harness.db.$client, "prepare");
       const switched = await patchThread(harness, thread.id, {
         providerId: "acp-grok",
         model: "grok-4.5",
       });
       expect(switched.status).toBe(200);
+      expect(stopCallOffset).toBeGreaterThanOrEqual(0);
       expect(
         prepareSpy.mock.calls.filter(
           ([source]) =>
             typeof source === "string" &&
-            (source.startsWith(
+            source.startsWith(
               'select "model_override", "reasoning_level_override" from "threads"',
-            ) ||
-              // The inherited effort comes from the history read, not a latest-turn read.
-              source.startsWith(
-                'select "created_at", "data", "sequence", "thread_id", "type" from "events"',
-              )),
+            ),
+        ),
+      ).toHaveLength(0);
+      // Inherited effort comes from the history read after stop, not a post-stop latest-turn read (#2692).
+      expect(
+        prepareSpy.mock.calls.slice(stopCallOffset).filter(
+          ([source]) =>
+            typeof source === "string" &&
+            source.startsWith(
+              'select "created_at", "data", "sequence", "thread_id", "type" from "events"',
+            ),
         ),
       ).toHaveLength(0);
       prepareSpy.mockRestore();
@@ -413,7 +422,10 @@ describe("PATCH /threads/:id execution override", () => {
 
       expect((await send({})).status).toBe(200);
       expect(startedLevels).toEqual(["high"]);
-      const tell = await send({ senderThreadId: sender.id });
+      const tell = await send({
+        mode: "queue-if-active",
+        senderThreadId: sender.id,
+      });
       expect(tell.status).toBe(200);
       expect(await readJson(tell)).toMatchObject({
         queuedMessage: { reasoningLevel: "high" },
@@ -786,6 +798,72 @@ describe("PATCH /threads/:id execution override", () => {
         model: "claude-opus-5",
         reasoningLevel: "none",
       });
+    });
+  });
+
+  it("validates Local permission mode before stopping the old agent and never escalates auto to full", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session, thread } = seedProviderThread(
+        harness,
+        "claude-code",
+      );
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: thread.environmentId!,
+        model: "claude-opus-4-8",
+        permissionMode: "auto",
+        providerThreadId: "claude-1",
+        threadId: thread.id,
+      });
+
+      let stopCalls = 0;
+      const startedModes: string[] = [];
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "provider.health") return healthAnswer("ready");
+          if (command.type === "provider.list_models") {
+            return catalogAnswer([
+              availableModelFixture({ model: "opencode/model-a" }),
+              availableModelFixture({ model: "gemini-3-pro" }),
+            ]);
+          }
+          if (command.type === "host.list_files") {
+            return { ok: true, result: { files: [], truncated: false } };
+          }
+          if (command.type === "thread.stop") {
+            stopCalls += 1;
+            return { ok: true, result: { providerCheckpointId: null } };
+          }
+          if (command.type === "thread.start") {
+            startedModes.push(command.options.permissionMode);
+            return { ok: true, result: { providerThreadId: "agy-1" } };
+          }
+          return { ok: false, errorCode: "ENOENT", errorMessage: "missing" };
+        },
+      });
+
+      // acp-opencode only supports full: switching from auto must fail before stop and never escalate.
+      const rejected = await patchThread(harness, thread.id, {
+        providerId: "acp-opencode",
+        model: "opencode/model-a",
+      });
+      expect(rejected.status).toBe(400);
+      expect(stopCalls).toBe(0);
+      expect(getThread(harness.db, thread.id)?.providerId).toBe("claude-code");
+
+      // acp-antigravity supports accept-edits and full: auto steps down to accept-edits.
+      const steppedDown = await patchThread(harness, thread.id, {
+        providerId: "acp-antigravity",
+        model: "gemini-3-pro",
+        resend: true,
+      });
+      expect(steppedDown.status).toBe(200);
+      expect(stopCalls).toBe(1);
+      expect(getThread(harness.db, thread.id)?.providerId).toBe(
+        "acp-antigravity",
+      );
+      expect(startedModes).toEqual(["accept-edits"]);
     });
   });
 });

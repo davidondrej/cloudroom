@@ -80,7 +80,7 @@ export function ConnectAgentsButton({
   const connect = (id: string) => {
     if (cloud) return id === "codex" ? openCodexConnection() : openCursorConnection();
     const state = local.data?.providers.find((provider) => provider.providerId === id);
-    if (state?.loginCommand) login.start(state.loginCommand, state.displayName);
+    if (state?.loginCommand) login.start(id, state.loginCommand, state.displayName);
   };
   const hide = () => {
     getLocalStorage()?.setItem(HIDDEN_KEY, "1");

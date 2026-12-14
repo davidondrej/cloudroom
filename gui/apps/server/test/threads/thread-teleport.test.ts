@@ -116,6 +116,37 @@ describe("thread teleport coordination", () => {
     });
   });
 
+  it("adds a one-way note to the approval only for a Cursor thread (#4395)", async () => {
+    const note = { label: "note", value: "Cursor threads can't Teleport back to Cloud yet" };
+    const rows = (providerId: string) => withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "idle");
+      harness.db.update(threads).set({ providerId }).where(eq(threads.id, thread.id)).run();
+      await setMacAccess(harness.deps, "full");
+      vi.spyOn(cloudroom(harness.deps), "macLimit").mockResolvedValue("keys");
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as { requests: { rows: unknown[] }[] };
+      return list.requests[0]?.rows;
+    });
+    expect(await rows("acp-cursor")).toContainEqual(note);
+    expect(await rows("codex")).not.toContainEqual(note);
+  });
+
+  it("always asks before a Cursor agent's own Teleport to Local, even with Full access (#4395)", async () => {
+    const run = (providerId: string) => withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "idle");
+      harness.db.update(threads).set({ providerId }).where(eq(threads.id, thread.id)).run();
+      await setMacAccess(harness.deps, "full");
+      vi.spyOn(cloudroom(harness.deps), "macLimit").mockResolvedValue(null);
+      const teleportSpy = vi.spyOn(teleportLocalMod, "teleportToLocal").mockResolvedValue({ conflicts: 0 });
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as { requests: unknown[] };
+      return { asked: list.requests.length, moved: teleportSpy.mock.calls.length };
+    });
+    expect(await run("acp-cursor")).toEqual({ asked: 1, moved: 0 });
+    // Other agents keep main's automatic move.
+    expect(await run("codex")).toEqual({ asked: 0, moved: 1 });
+  });
+
   it("defers unscoped Full-access Cloud -> Local teleport until the turn becomes idle", async () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedCloudParent(harness, "active");

@@ -269,7 +269,8 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 ## Git
 
 - Local and Cloud threads may push to the same repository at any time. Never assume your checkout is current.
-- Run `git pull --rebase` before every push. If your unpushed commits include a merge, use `git pull --no-rebase` instead. If a push is rejected, pull again and retry.
+- Before every push, run `git pull --rebase <remote> <branch>` for the branch you push to, if it exists. If your unpushed commits include a merge, use `--no-rebase` instead. If a push is rejected, pull again and retry.
+- To bring main into another branch, merge it: `git pull --no-rebase origin main`. Never rebase commits you already pushed.
 - Never force-push, run `git reset --hard`, or delete branches you did not create.
 - Never discard or overwrite changes you did not make. Other agents and the user work here too.
 - If a rebase or merge conflicts and the fix is not obvious, stop and ask the user.

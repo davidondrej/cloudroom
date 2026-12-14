@@ -89,6 +89,9 @@ describe("Claude Code provider maintenance", () => {
     // Claude Code 2.1.329's doctor: `Running:` + its own `Package manager:` line.
     const managed = (manager: string) =>
       `Running: package-manager (2.1.329)\nPackage manager: ${manager}`;
+    // Claude Code 2.1.346's doctor with an update variable set.
+    const off = (variable: string) =>
+      `Running: native (2.1.346)\nAuto-updates: disabled (set by env: ${variable})`;
     const brewRoot = (withBrew: boolean) => {
       const root = mkdtempSync(join(tmpdir(), "claude-brew-"));
       const claude = join(root, "Caskroom", "claude-code", "2.1.329", "claude");
@@ -141,6 +144,24 @@ describe("Claude Code provider maintenance", () => {
       ],
       ["deb", managed("deb"), "/usr/bin/claude", "linux", null, true],
       ["rpm", managed("rpm"), "/usr/bin/claude", "linux", null, true],
+      ["pacman", managed("pacman"), "/usr/bin/claude", "linux", null, true],
+      // Omarchy's /usr/bin/claude wrapper exports DISABLE_UPDATES=1 (#4537).
+      [
+        "DISABLE_UPDATES wrapper",
+        off("DISABLE_UPDATES"),
+        "/usr/bin/claude",
+        "linux",
+        null,
+        true,
+      ],
+      [
+        "DISABLE_AUTOUPDATER still updates",
+        off("DISABLE_AUTOUPDATER"),
+        "/u/.local/bin/claude",
+        "linux",
+        "claude update",
+        true,
+      ],
       [
         "homebrew",
         managed("homebrew"),

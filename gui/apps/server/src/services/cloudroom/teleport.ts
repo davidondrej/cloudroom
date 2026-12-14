@@ -24,6 +24,7 @@ import {
   listNonDeletedChildThreads,
   listQueuedThreadMessages,
   queuedThreadMessages,
+  threadHasProviderSession,
   threads,
 } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
@@ -251,6 +252,10 @@ class Teleport {
     });
     // The check changes nothing, so a sandbox found asleep at its saved address is woken and checked once more (#1840).
     const result = await check().catch((error: unknown) => {
+      // A thread back from Cloud keeps its old sandbox, which an archive since (say, from another device) may have
+      // closed. That archive may be deliberate, so it stays: say why instead of "This thread is archived" (#4584).
+      if (error instanceof CloudroomError && error.code === "sandbox_archived" && !binding(this.deps.db, threadId))
+        throw new ApiError(409, "sandbox_archived", `${retry ? "Retry did not start." : "Teleport did not start; this thread stays local."} Its old Cloud sandbox was archived, so Teleport can't reuse it. Start a new Cloud thread for the next part of the work.`);
       if (!cloudroom(this.deps).forgetTeleportSandbox(threadId, error)) throw error;
       return check();
     });
@@ -339,11 +344,14 @@ class Teleport {
         "teleport_unavailable",
         `This thread's folder, ${environment.path}, is a home folder or holds one, so it would carry other projects' files and secrets to the cloud. Open a project folder instead, then Teleport.`,
       );
+    // Cursor goes to Local but not back yet (ADR 0260), so say so instead of only listing the others (#4395).
     if (!harnessOf(thread.providerId) || thread.providerId === "acp-cursor")
       throw new ApiError(
         409,
         "teleport_unavailable",
-        "Teleport supports Codex, Pi, Claude Code, opencode, and Antigravity.",
+        thread.providerId === "acp-cursor"
+          ? `Cursor threads can't Teleport to Cloud yet, so this thread stays on this ${HERE}. Start a new Cloud thread to keep working in Cloud.`
+          : "Teleport supports Codex, Pi, Claude Code, opencode, and Antigravity.",
       );
     const all = [thread];
     for (let i = 0; i < all.length; i++)
@@ -438,7 +446,10 @@ class Teleport {
             ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
             : !nativeId && pendingImportFork(this.deps.db, source.id)
               ? `Send ${source.title ?? "this imported chat"} a message first, then Teleport.`
-              : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
+              : !nativeId && threadHasProviderSession(this.deps.db, source.id)
+                ? // A switch or context clear starts a new session; the old chat stays but can't be carried (#4401).
+                  `${name}'s agent was switched or its context cleared, so its new session has nothing saved yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`
+                : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
       );
     });
     const last = getLastExecutionOptions(this.deps, threadId);

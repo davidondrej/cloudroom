@@ -1365,6 +1365,14 @@ const MCP_STARTUP_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
     /connection closed|initialize response|handshak|exit/i,
     "It stopped while starting.",
   ],
+  // Codex 0.177's own texts for a failed OAuth token refresh ("MCP OAuth
+  // preparation failed" in its log); a new sign-in fixes it (#4494). Not the
+  // bare word: URLs, paths and HTML pages can say oauth too. Last, so errors
+  // the rules above already name keep their reason.
+  [
+    /failed to refresh OAuth tokens|OAuth token refresh failed|OAuth refresh task failed|failed to resolve OAuth metadata|failed to stage OAuth/i,
+    "Its OAuth sign-in failed or expired.",
+  ],
 ];
 
 // A server name can be a URL with a credential, so only plain names are shown.

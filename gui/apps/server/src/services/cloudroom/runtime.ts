@@ -106,6 +106,8 @@ export interface ThreadState {
   burnToldAt: number;
   burnToldCredits: number;
   leftParent?: number | string;
+  /** The user moved this shared child to the top level here (leaveFormerParent). */
+  movedOut?: boolean;
   /** Session and cursor each opened thread's history was last read to, "reading" while one read runs, or when a
    *  failed read may be tried again. */
   historyState?: string;
@@ -190,10 +192,9 @@ export class CloudRuntime implements SyncHost {
       },
       join(host.config.dataDir, "cloudroom-skills-copied.json"),
       async () => {
-        const id = await this.me();
         const hostId = readPrimaryHostIdFromDataDir({ dataDir: host.config.dataDir });
         const raw = (hostId && getHost(host.db, hostId)?.name) || hostname().replace(/\.local$/i, "") || "This computer";
-        return { id, name: raw.trim().slice(0, 120) || "This computer" };
+        return { id: await this.me(), name: raw.trim().slice(0, 120) || "This computer" };
       },
     );
     // A website that lists threads brings runs through the one adoption path (cloud-sync.ts); an older one, as before.

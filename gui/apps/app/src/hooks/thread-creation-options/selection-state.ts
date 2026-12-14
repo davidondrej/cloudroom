@@ -1,4 +1,9 @@
-import type { PermissionMode, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import {
+  permissionModeRank,
+  type PermissionMode,
+  type ReasoningLevel,
+  type ServiceTier,
+} from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
@@ -299,16 +304,24 @@ export function resolvePermissionModeSelection({
   rawPermissionMode,
   permissionModes,
 }: ResolvePermissionModeSelectionArgs): PermissionMode {
-  if (permissionModes.includes(rawPermissionMode)) {
+  if (
+    permissionModes.length === 0 ||
+    permissionModes.includes(rawPermissionMode)
+  ) {
     return rawPermissionMode;
   }
-  if (permissionModes.includes("full")) {
-    return "full";
+  const rawRank = permissionModeRank(rawPermissionMode);
+  const atOrBelow = permissionModes
+    .filter((mode) => permissionModeRank(mode) <= rawRank)
+    .sort(
+      (left, right) => permissionModeRank(right) - permissionModeRank(left),
+    );
+  if (atOrBelow[0] !== undefined) {
+    return atOrBelow[0];
   }
-  if (permissionModes.includes("auto")) {
-    return "auto";
-  }
-  return permissionModes[0] ?? "full";
+  return [...permissionModes].sort(
+    (left, right) => permissionModeRank(left) - permissionModeRank(right),
+  )[0]!;
 }
 
 export function formatModelLabel(value: string): string {

@@ -413,7 +413,11 @@ export function projectRecords(
       }
     }
     if (record.kind === "receipt" && data.command === "rewind" && data.state === "accepted") saveStatus(tx, threadId, "starting");
-    if (record.kind === "rewind_failed") saveStatus(tx, threadId, "idle");
+    // A rewind whose agent died carries the thread's state (#4166): a lost thread stays an error, so the next message resumes it.
+    if (record.kind === "rewind_failed") {
+      const kept = typeof data.state === "string" ? statusOf(data.state) : null;
+      if (kept !== "error") saveStatus(tx, threadId, kept ?? "idle");
+    }
     if (record.kind === "native_identity" && typeof data.id === "string") {
       saveBinding(tx, threadId, { nativeId: data.id });
     }

@@ -21,7 +21,7 @@ use std::{io, sync::Arc};
 const USAGE: &str = "room-cli loop create --name NAME --prompt TEXT|--prompt-file PATH (--cron 'MIN HOUR DAY MONTH WEEKDAY' [--timezone ZONE] | --at ISO_TIME | --in 30m | --webhook) [--new-thread|--same-thread] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]] [--backoff [--max-interval 24h]] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--priority 1-4] [--secrets KEY,.env|none|all] [--allow-mac|--no-allow-mac] [--parent THREAD|none]
 room-cli wake WHEN \"PROMPT\"   A timer or reminder: wakes this thread once, in 5m/2h/1d or at an ISO time, within about a minute
 room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Wait for GitHub CI while this sandbox sleeps; wakes this thread once CI settles, fails, times out, or never starts
-room-cli loop list [--active]   --active leaves out paused and finished loops, like done wakes
+room-cli loop list [--active] [--project ID]   --active leaves out paused and finished loops, like done wakes; --project keeps one project's loops
 room-cli loop update ID [--name NAME] [--priority 1-4] [--prompt TEXT] [--cron EXPR [--timezone ZONE] | --at ISO_TIME | --in 30m] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]|--no-if-changed] [--backoff [--max-interval 24h]|--no-backoff] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--secrets KEY,.env|none|all] [--allow-mac|--no-allow-mac] [--parent THREAD|none]
 room-cli loop pause|resume|run|delete|hook ID
 room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]
@@ -732,7 +732,12 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     }
     let mut body = json!({"action": words[0]});
     match words.as_slice() {
-        ["list"] | ["list", "--active"] => {}
+        ["list", rest @ ..] => {
+            if list_filter(rest).is_none() {
+                eprintln!("Use room-cli loop list [--active] [--project ID]");
+                return Ok(2);
+            }
+        }
         ["report", ..] => {
             for (name, key) in [
                 ("--outcome", "outcome"),
@@ -944,18 +949,44 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     }
     let mut answer =
         crate::mac::request(crate::mac::SOCKET, "POST", "/automation", Some(body)).await?;
-    if words == ["list", "--active"] {
-        keep_active(&mut answer);
+    if let ["list", rest @ ..] = words.as_slice()
+        && let Some((active, project)) = list_filter(rest)
+    {
+        keep_listed(&mut answer, active, project);
     }
     println!("{answer}");
     Ok(0)
 }
 
+/// `list`'s flags, in any order, each once: `--active` and `--project ID`, the desktop CLI's form the skills use (#4234).
+/// None for anything else, an empty ID included (an unset `$ROOM_PROJECT_ID` would list nothing).
+fn list_filter<'a>(rest: &[&'a str]) -> Option<(bool, Option<&'a str>)> {
+    let (mut active, mut project, mut words) = (false, None, rest.iter());
+    while let Some(word) = words.next() {
+        match *word {
+            "--active" if !active => active = true,
+            "--project" if project.is_none() => {
+                project = Some(
+                    *words
+                        .next()
+                        .filter(|p| !p.is_empty() && !p.starts_with('-'))?,
+                )
+            }
+            _ => return None,
+        }
+    }
+    Some((active, project))
+}
+
 /// `list --active` (#3644): only the loops that are on, as the desktop's `loop list --active` keeps them, so finished
-/// wakes drop out. A one-time loop stays on until its run ends.
-fn keep_active(answer: &mut Value) {
+/// wakes drop out. A one-time loop stays on until its run ends. `--project ID` keeps only that project's loops: the
+/// website lists every loop this thread may change, each with its `project_id` (#4234).
+fn keep_listed(answer: &mut Value, active: bool, project: Option<&str>) {
     if let Some(loops) = answer.get_mut("automations").and_then(Value::as_array_mut) {
-        loops.retain(|loop_| loop_["enabled"] == true);
+        loops.retain(|loop_| {
+            (!active || loop_["enabled"] == true)
+                && project.is_none_or(|p| loop_["project_id"].as_str() == Some(p))
+        });
     }
 }
 
@@ -1073,10 +1104,38 @@ mod tests {
         let mut answer = serde_json::json!({"automations": [
             {"id": "done", "enabled": false}, {"id": "live", "enabled": true}, {"id": "odd"}
         ]});
-        super::keep_active(&mut answer);
+        super::keep_listed(&mut answer, true, None);
         assert_eq!(
             answer,
             serde_json::json!({"automations": [{"id": "live", "enabled": true}]})
+        );
+    }
+
+    #[test]
+    fn list_takes_the_desktop_project_flag() {
+        // #4234: the skills run `room-cli loop list --project "$ROOM_PROJECT_ID"`, which a Cloud thread refused.
+        use super::{keep_listed, list_filter};
+        assert_eq!(
+            list_filter(&["--project", "p1", "--active"]),
+            Some((true, Some("p1")))
+        );
+        assert_eq!(list_filter(&[]), Some((false, None)));
+        for bad in [
+            &["--project"][..],
+            &["--project", ""],
+            &["--project", "--active"],
+            &["--active", "--active"],
+            &["--all"],
+        ] {
+            assert_eq!(list_filter(bad), None, "{bad:?}");
+        }
+        let mut answer = serde_json::json!({"automations": [
+            {"id": "a", "project_id": "p1"}, {"id": "b", "project_id": "p2"}, {"id": "c", "project_id": null}
+        ]});
+        keep_listed(&mut answer, false, Some("p1"));
+        assert_eq!(
+            answer,
+            serde_json::json!({"automations": [{"id": "a", "project_id": "p1"}]})
         );
     }
 

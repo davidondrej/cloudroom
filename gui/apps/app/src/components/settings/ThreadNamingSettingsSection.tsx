@@ -38,11 +38,9 @@ import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preferen
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,
-} from "./settings-dropdown";
-import {
   SettingsDropdown,
-  ThreadNamingModelPicker,
-} from "./ThreadNamingModelPicker";
+} from "./settings-dropdown";
+import { ThreadNamingModelPicker } from "./ThreadNamingModelPicker";
 
 const threadNamingModelAtom = createSyncedPreferenceAtom("threadNaming.model");
 const threadNamingRulesAtom = createSyncedPreferenceAtom("threadNaming.rules");
@@ -511,18 +509,14 @@ export function ThreadPurposeSettingsSection() {
             <SettingsWithControl label="Reasoning effort">
               <SettingsDropdown
                 label="Thread purpose reasoning effort"
-                options={[...PURPOSE_EFFORT_OPTIONS]}
+                mobileTitle="Thread purpose reasoning effort"
+                options={PURPOSE_EFFORT_OPTIONS}
                 selected={effort}
                 triggerLabel={
                   PURPOSE_EFFORT_OPTIONS.find((option) => option.value === effort)
                     ?.label ?? effort
                 }
-                onSelect={(value) => {
-                  const next = PURPOSE_EFFORT_OPTIONS.find(
-                    (option) => option.value === value,
-                  );
-                  if (next) setEffort(next.value);
-                }}
+                onSelect={setEffort}
               />
             </SettingsWithControl>
           </>

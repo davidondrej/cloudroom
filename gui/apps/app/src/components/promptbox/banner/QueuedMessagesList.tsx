@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import type { Components, Options } from "react-markdown";
+import type { Components } from "react-markdown";
 import remarkGfm from "@/components/ui/markdown-gfm";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { usePluginDisplayName } from "@/lib/plugin-logos";
@@ -94,9 +94,9 @@ import {
   shiftMentionsToTextRange,
 } from "@/components/thread/timeline/ConversationMessageMentions";
 import {
-  buildPromptMentionComponent,
+  PromptMentionView,
   remarkPromptMentions,
-  substitutePromptMentions,
+  indexPromptMentions,
 } from "@/components/ui/markdown-prompt-mentions";
 import { normalizePromptBlockquoteBoundaries } from "@/components/ui/markdown-prompt-blockquote-boundaries";
 import {
@@ -280,11 +280,6 @@ function queuedMarkdownPreviewClass(compact: boolean): string {
   );
 }
 
-const QUEUED_MARKDOWN_REMARK_PLUGINS: Options["remarkPlugins"] = [
-  [remarkGfm, { singleTilde: false }],
-  remarkPromptMentions,
-];
-
 function compactInline(children: ReactNode): ReactElement {
   return <span>{children} </span>;
 }
@@ -345,33 +340,43 @@ function CompactQueuedMarkdownPreview({
   preview: QueuedMessagePreviewText;
   resolveMentionLink?: PromptMentionLinkResolver;
 }) {
-  const promptMentionSubstitution = useMemo(
-    () => substitutePromptMentions(preview.text, preview.mentions),
-    [preview.mentions, preview.text],
-  );
-  const markdownContent = useMemo(
-    () =>
-      normalizePromptBlockquoteBoundaries(promptMentionSubstitution.content),
-    [promptMentionSubstitution.content],
-  );
+  const { body, mentions } = useMemo(() => {
+    const normalize = normalizePromptBlockquoteBoundaries;
+    const body = normalize(preview.text);
+    return {
+      body,
+      mentions: indexPromptMentions(
+        preview.text,
+        preview.mentions,
+        body,
+        normalize,
+      ),
+    };
+  }, [preview.text, preview.mentions]);
   const components = useMemo<Components>(
     () => ({
       ...QUEUED_MARKDOWN_COMPONENTS,
-      "room-prompt-mention": buildPromptMentionComponent({
-        mentions: promptMentionSubstitution.mentions,
-        resolveMentionLink,
-      }),
+      "room-prompt-mention": (props) => (
+        <PromptMentionView
+          {...props}
+          mentions={mentions}
+          resolveMentionLink={resolveMentionLink}
+        />
+      ),
     }),
-    [promptMentionSubstitution.mentions, resolveMentionLink],
+    [mentions, resolveMentionLink],
   );
 
   return (
     <span className={queuedMarkdownPreviewClass(compact)}>
       <ReactMarkdown
         components={components}
-        remarkPlugins={QUEUED_MARKDOWN_REMARK_PLUGINS}
+        remarkPlugins={[
+          [remarkGfm, { singleTilde: false }],
+          [remarkPromptMentions, mentions],
+        ]}
       >
-        {markdownContent}
+        {body}
       </ReactMarkdown>
     </span>
   );

@@ -7,6 +7,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -51,7 +52,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import {
   RawThreadMentionBatchProvider,
   useRawThreadMentionResources,
@@ -136,8 +136,8 @@ import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquot
 import {
   PromptMentionView,
   remarkPromptMentions,
-  substitutePromptMentions,
-  type IndexedPromptMention,
+  indexPromptMentions,
+  type PromptMentionIndex,
   type MarkdownPromptMentions,
   type PromptMentionElementProps,
 } from "./markdown-prompt-mentions.js";
@@ -174,12 +174,6 @@ interface MarkdownPreviewProps {
   urlTransform?: UrlTransform;
 }
 
-interface ResolvedPromptMentions {
-  mentions: readonly IndexedPromptMention[];
-  resolveLinkHref?: TimelineTitleLinkResolver;
-  resolveMentionLink?: PromptMentionLinkResolver;
-}
-
 interface ExpandedImage {
   imageSources: readonly string[];
   index: number;
@@ -207,7 +201,7 @@ interface RuntimeContextValue {
   rewriteLocalhostLinks: boolean;
   setExpandedImage: Dispatch<SetStateAction<ExpandedImage | null>>;
   threadMentions?: MarkdownThreadMentions;
-  promptMentions?: ResolvedPromptMentions;
+  promptMentions?: MarkdownPromptMentions<PromptMentionIndex>;
   messageDirectives?: MarkdownMessageDirectives;
 }
 
@@ -618,9 +612,11 @@ interface RawThreadIdSpan {
 }
 
 function flattenLinkLabel(node: ReactNode): {
+  hasPromptMention: boolean;
   codeRanges: ReadonlyArray<{ start: number; end: number }>;
   text: string;
 } {
+  let hasPromptMention = false;
   const codeRanges: Array<{ start: number; end: number }> = [];
   let text = "";
   const walk = (child: ReactNode): void => {
@@ -632,6 +628,7 @@ function flattenLinkLabel(node: ReactNode): {
       Children.forEach(child, walk);
       return;
     }
+    if (child.type === MarkdownPromptMention) hasPromptMention = true;
     const isCode = child.type === "code" || child.type === MarkdownCode;
     const start = text.length;
     walk(child.props.children);
@@ -640,12 +637,13 @@ function flattenLinkLabel(node: ReactNode): {
     }
   };
   walk(node);
-  return { codeRanges, text };
+  return { codeRanges, text, hasPromptMention };
 }
 
-function findRawThreadIdCandidates(node: ReactNode): RawThreadIdSpan[] {
-  const { codeRanges, text } = flattenLinkLabel(node);
+function findLinkMentions(node: ReactNode, scanRawIds: boolean) {
+  const { codeRanges, text, hasPromptMention } = flattenLinkLabel(node);
   const candidates: RawThreadIdSpan[] = [];
+  if (!scanRawIds) return { candidates, hasPromptMention };
   let offset = 0;
   for (const segment of splitRawThreadIdsInText(text)) {
     const start = offset;
@@ -659,7 +657,7 @@ function findRawThreadIdCandidates(node: ReactNode): RawThreadIdSpan[] {
     }
     candidates.push({ start, end, threadId: segment.rawThreadId });
   }
-  return candidates;
+  return { candidates, hasPromptMention };
 }
 
 function liftThreadMentionsInLink(
@@ -736,11 +734,15 @@ function liftThreadMentionsInLink(
 }
 
 function MarkdownLink({ children, ...anchorProps }: TagProps<"a">) {
-  const { threadMentions } = useContext(RuntimeContext);
+  const { threadMentions, promptMentions } = useContext(RuntimeContext);
   const hasThreadMentions = threadMentions !== undefined;
-  const candidates = useMemo(
-    () => (hasThreadMentions ? findRawThreadIdCandidates(children) : []),
-    [children, hasThreadMentions],
+  const hasPromptMentions = !!promptMentions?.mentions.size;
+  const { candidates, hasPromptMention } = useMemo(
+    () =>
+      hasThreadMentions || hasPromptMentions
+        ? findLinkMentions(children, hasThreadMentions)
+        : { candidates: [], hasPromptMention: false },
+    [children, hasPromptMentions, hasThreadMentions],
   );
   const candidateThreadIds = useMemo(
     () =>
@@ -752,7 +754,7 @@ function MarkdownLink({ children, ...anchorProps }: TagProps<"a">) {
   const resourceById = useRawThreadMentionResources(candidateThreadIds);
   const resolved = candidates.filter((c) => resourceById.has(c.threadId));
 
-  if (resolved.length > 0) {
+  if (hasPromptMention || resolved.length > 0) {
     return (
       <>
         {liftThreadMentionsInLink(
@@ -774,11 +776,26 @@ function MarkdownLink({ children, ...anchorProps }: TagProps<"a">) {
 function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
   const { copied, copy } = useClipboardCopy({ text: codeText });
   const [hovered, setHovered] = useState(false);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [besidePrompt, setBesidePrompt] = useState(false);
+  const open = hovered || copied;
+  useLayoutEffect(() => {
+    const button = buttonRef.current;
+    if (!open || !button) return;
+    const update = () =>
+      setBesidePrompt(button.hasAttribute("data-beside-prompt"));
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(button, { attributeFilter: ["data-beside-prompt"] });
+    return () => observer.disconnect();
+  }, [open]);
   return (
     <TooltipProvider delayDuration={300}>
-      <Tooltip open={hovered || copied} onOpenChange={setHovered}>
+      <Tooltip open={open} onOpenChange={setHovered}>
         <TooltipTrigger asChild>
           <button
+            ref={buttonRef}
+            data-code-copy=""
             type="button"
             aria-label="Copy code"
             onClick={copy}
@@ -793,7 +810,7 @@ function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
             />
           </button>
         </TooltipTrigger>
-        <TooltipContent side="left">
+        <TooltipContent side={besidePrompt ? "bottom" : "left"}>
           {copied ? "Copied" : "Copy code"}
         </TooltipContent>
       </Tooltip>
@@ -1056,20 +1073,23 @@ function MarkdownCode({
     return (
       <div
         dir="ltr"
-        className="group/codeblock my-2 overflow-clip rounded-md border border-border bg-surface-recessed"
+        data-markdown-code-block=""
+        // No border: the fill alone marks the block. flow-root keeps the copy
+        // button's top margin inside the block now that no border contains it.
+        className="group/codeblock my-2 flow-root overflow-clip rounded-lg bg-surface-recessed"
       >
         <div className="sticky top-2 z-[2] mt-2 h-0">
           <MarkdownCodeCopyButton codeText={codeText} />
         </div>
-        <pre className="room-code-highlight overflow-x-auto px-3 pb-3 pr-12 pt-3">
+        <pre className="room-code-highlight overflow-x-auto px-4 pb-4 pr-12 pt-2">
           {highlightedMarkup === null ? (
-            <code className="font-mono text-xs" {...props}>
+            <code className="font-mono text-[13px]" {...props}>
               {codeText}
             </code>
           ) : (
             <code
               className={cn(
-                "font-mono text-xs",
+                "font-mono text-[13px]",
                 language ? `language-${language}` : "",
               )}
               dangerouslySetInnerHTML={highlightedMarkup}
@@ -1637,14 +1657,7 @@ function MarkdownThreadMention(props: ThreadMentionElementProps) {
 function MarkdownPromptMention(props: PromptMentionElementProps) {
   const { promptMentions } = useContext(RuntimeContext);
   if (promptMentions === undefined) return null;
-  return (
-    <PromptMentionView
-      {...props}
-      mentions={promptMentions.mentions}
-      resolveLinkHref={promptMentions.resolveLinkHref}
-      resolveMentionLink={promptMentions.resolveMentionLink}
-    />
-  );
+  return <PromptMentionView {...props} {...promptMentions} />;
 }
 
 function MarkdownMessageDirective(props: MessageDirectiveElementProps) {
@@ -1820,7 +1833,7 @@ interface ParseCacheKeyInputs {
   hasDirectiveSyntax: boolean;
   hasKatex: boolean;
   hasMessageDirectives: boolean;
-  hasPromptMentions: boolean;
+  promptMentions?: PromptMentionIndex;
   hasThreadMentions: boolean;
   localFile: MarkdownLocalFileLinkRouting | undefined;
   localImage: MarkdownLocalImageRouting | undefined;
@@ -1857,9 +1870,15 @@ function buildParseCacheKey(opts: ParseCacheKeyInputs): string | null {
     (opts.hasKatex ? 2 : 0) |
     (opts.preserveSoftBreaks ? 4 : 0) |
     (opts.hasThreadMentions ? 8 : 0) |
-    (opts.hasPromptMentions ? 16 : 0) |
+    (opts.promptMentions ? 16 : 0) |
     (opts.hasDirectiveSyntax ? 32 : 0);
-  return `${opts.mode}:${flags}\u0000${fileKey}\u0000${imageKey}\u0000${opts.body}`;
+  const ranges = opts.promptMentions?.size
+    ? Array.from(
+        opts.promptMentions,
+        ([start, mention]) => `${start}:${mention.serializedText.length}`,
+      ).join(",")
+    : "";
+  return `${opts.mode}:${flags}:${ranges}\u0000${fileKey}\u0000${imageKey}\u0000${opts.body}`;
 }
 
 function resolveIncrementalMarkdown(
@@ -1998,28 +2017,26 @@ function MarkdownPreviewComponent({
     [sourcePrefix, normalizeLinks],
   );
 
-  const promptState = useMemo(() => {
-    if (!promptMentions) return null;
-    const substituted = substitutePromptMentions(
-      content,
-      promptMentions.mentions,
-    );
+  const { frontmatter, body, resolvedPromptMentions } = useMemo(() => {
+    const normalize = (source: string) =>
+      preprocessMarkdown(source, normalizeLinks, hasPromptMentions);
+    const parsed = normalize(content);
     return {
-      content: substituted.content,
-      resolved: {
-        mentions: substituted.mentions,
-        resolveLinkHref: promptMentions.resolveLinkHref,
-        resolveMentionLink: promptMentions.resolveMentionLink,
-      } satisfies ResolvedPromptMentions,
+      ...parsed,
+      resolvedPromptMentions: promptMentions && {
+        ...promptMentions,
+        mentions: indexPromptMentions(
+          content,
+          promptMentions.mentions,
+          parsed.body,
+          (prefix) => normalize(prefix).body,
+          parsed.frontmatter === null
+            ? 0
+            : FRONTMATTER_RE.exec(content)?.[0].length,
+        ),
+      },
     };
-  }, [content, promptMentions]);
-
-  const substitutedContent = promptState?.content ?? content;
-  const { frontmatter, body } = useMemo(
-    () =>
-      preprocessMarkdown(substitutedContent, normalizeLinks, hasPromptMentions),
-    [substitutedContent, normalizeLinks, hasPromptMentions],
-  );
+  }, [content, normalizeLinks, hasPromptMentions, promptMentions]);
 
   const directiveRegistry = messageDirectives?.registry ?? null;
   const mayContainRegisteredDirective = bodyMayContainRegisteredDirective(
@@ -2029,7 +2046,7 @@ function MarkdownPreviewComponent({
 
   const components = getMarkdownComponents(
     hasThreadMentions,
-    promptState !== null,
+    hasPromptMentions,
     hasMessageDirectives,
   );
 
@@ -2042,7 +2059,7 @@ function MarkdownPreviewComponent({
       rewriteLocalhostLinks,
       setExpandedImage,
       threadMentions,
-      promptMentions: promptState?.resolved,
+      promptMentions: resolvedPromptMentions,
       messageDirectives,
     }),
     [
@@ -2052,7 +2069,7 @@ function MarkdownPreviewComponent({
       preferredTheme,
       rewriteLocalhostLinks,
       threadMentions,
-      promptState,
+      resolvedPromptMentions,
       messageDirectives,
     ],
   );
@@ -2067,13 +2084,16 @@ function MarkdownPreviewComponent({
     ];
     if (preserveSoftBreaks) plugins.push(remarkLineBreaks);
     if (hasThreadMentions) plugins.push(remarkThreadMentions);
-    if (hasPromptMentions) plugins.push(remarkPromptMentions);
+    if (resolvedPromptMentions && !allowHtml) {
+      plugins.push([remarkPromptMentions, resolvedPromptMentions.mentions]);
+    }
     if (hasMessageDirectives) plugins.push(remarkDirective);
     return plugins;
   }, [
     preserveSoftBreaks,
+    allowHtml,
     hasThreadMentions,
-    hasPromptMentions,
+    resolvedPromptMentions,
     hasMessageDirectives,
   ]);
 
@@ -2114,7 +2134,7 @@ function MarkdownPreviewComponent({
     hasDirectiveSyntax: hasMessageDirectives,
     hasKatex: rehypeKatex !== null,
     hasMessageDirectives: mayContainRegisteredDirective,
-    hasPromptMentions,
+    promptMentions: resolvedPromptMentions?.mentions,
     hasThreadMentions,
     localFile,
     localImage,

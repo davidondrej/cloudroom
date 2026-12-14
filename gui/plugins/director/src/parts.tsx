@@ -60,9 +60,16 @@ export function useDirector(guard?: RefObject<{ version: number; busy: number }>
   const [view, setView] = useState<View | null>(null);
   const refresh = useCallback(() => {
     const start = guard?.current.version;
-    void rpc.call("get", null).then((next) => {
-      if (!guard || (guard.current.busy === 0 && guard.current.version === start)) setView(next);
-    }, () => {});
+    void rpc.call("get", null).then(
+      (next) => {
+        if (!guard || (guard.current.busy === 0 && guard.current.version === start)) setView(next);
+      },
+      (cause: unknown) => {
+        if (cause && typeof cause === "object" && (cause as { code?: unknown }).code === "not_configured") {
+          setView(null);
+        }
+      },
+    );
   }, [rpc, guard]);
   useEffect(refresh, [refresh]);
   useRealtime(CHANGED, refresh);

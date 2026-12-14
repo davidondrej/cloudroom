@@ -4,6 +4,7 @@ import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { getInstalledPlugin, type DbConnection } from "@cloudroom/db";
 import type { DownloadableLocalEngineId } from "@cloudroom/process-utils/local-models";
+import type { PiSetupEvent } from "@cloudroom/server-contract";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppSurface, RequestAppSurface } from "@cloudroom/config/app-surface";
 import type { ServerLogger } from "../../types.js";
@@ -133,6 +134,7 @@ export type TelemetryEvent =
         mac_access?: string | null;
       };
     }
+  | { name: "pi_setup"; properties: PiSetupEvent }
   | { name: "settings_search_no_results"; properties: { query: string } }
   | { name: "bug_report_clicked" }
   /** Thread share links (docs/scopes/thread-share-links.md#tracking). `share_id` is a hash of the link's token, never

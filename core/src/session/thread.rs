@@ -1260,7 +1260,7 @@ async fn output(
     Query(query): Query<OutputQuery>,
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread output")?;
-    if id.starts_with("thr_") {
+    if relay::thread_id(&id) {
         // A child in its own sandbox: its saved chat, through the website, which checks this thread started it (ADR 0256).
         let Some(api) = &m.history.api else {
             return Ok(Json(
@@ -1985,7 +1985,7 @@ fn mention(word: &str) -> &str {
     let id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     match word.strip_prefix("@thread:") {
         Some(rest)
-            if (rest.starts_with("thr_") || rest.starts_with("cr_")) && rest.bytes().all(id) =>
+            if (relay::thread_id(rest) || rest.starts_with("cr_")) && rest.bytes().all(id) =>
         {
             rest
         }
@@ -2353,7 +2353,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 ids.retain(|id| !gone.iter().any(|g| g == id));
                 tick += 1;
                 // Every 20 seconds the website has the last word: its sandbox died, sleeps, or the user archived it.
-                if tick % 10 == 0 && ids.iter().any(|id| id.starts_with("thr_")) {
+                if tick % 10 == 0 && ids.iter().any(|id| relay::thread_id(id)) {
                     let list = match check("/children?include_archived=true").await {
                         Ok(list) => Some(list),
                         Err(error) if error.kind() == io::ErrorKind::TimedOut => None,
@@ -2366,7 +2366,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                             children.any(|c| c["id"] == id && c[key] == value)
                         };
                         ids.retain(|id| {
-                            let stopped = id.starts_with("thr_") && !shows(id, "status", "active");
+                            let stopped = relay::thread_id(id) && !shows(id, "status", "active");
                             if stopped {
                                 gone.push(id.to_string());
                                 if shows(id, "state", "archived") {

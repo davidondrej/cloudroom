@@ -1240,19 +1240,29 @@ export async function createThreadFromRequest(
     providerId,
     requestedModel,
   });
-  const resolvedExecutionDefaults = await resolveCatalogExecutionDefaults(
-    deps,
-    {
-      ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
-      executionDefaults,
-      hostId: childHostId,
-      providerId,
-      providerFallbackCandidates,
-      remembersStart: shouldRememberProjectExecutionDefaults(request),
-      requestedModel,
-      requestedReasoningLevel,
-    },
-  );
+  // Imported chats carry their own turn history and start no CLI, so skip live model/list.
+  const importedHistory =
+    options.importedFork?.history ?? options.importedText?.history;
+  const skipCatalogDefaults =
+    importsChat &&
+    (requestedModel !== null ||
+      executionDefaults !== null ||
+      (importedHistory?.kind === "rows" &&
+        importedHistory.rows.some(
+          (row) => row.type === "client/turn/requested",
+        )));
+  const resolvedExecutionDefaults = skipCatalogDefaults
+    ? executionDefaults
+    : await resolveCatalogExecutionDefaults(deps, {
+        ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
+        executionDefaults,
+        hostId: childHostId,
+        providerId,
+        providerFallbackCandidates,
+        remembersStart: shouldRememberProjectExecutionDefaults(request),
+        requestedModel,
+        requestedReasoningLevel,
+      });
   if (
     resolvedExecutionDefaults !== null &&
     resolvedExecutionDefaults.providerId !== request.providerId

@@ -258,6 +258,20 @@ const acpConfigOptionSelectOptionSchema = z
   })
   .passthrough();
 
+// ACP select options are flat `{ value, name }` or grouped
+// `{ group, name, options }`; both parse to one flat list.
+const acpConfigOptionSelectEntrySchema = z.union([
+  acpConfigOptionSelectOptionSchema.transform((option) => [option]),
+  z
+    .object({
+      group: z.string(),
+      name: acpOptionalString,
+      options: z.array(acpConfigOptionSelectOptionSchema),
+    })
+    .passthrough()
+    .transform((group) => group.options),
+]);
+
 const acpConfigOptionSchema = z
   .object({
     id: z.string(),
@@ -265,7 +279,10 @@ const acpConfigOptionSchema = z
     category: acpOptionalString,
     type: z.string(),
     currentValue: acpOptionalString,
-    options: z.array(acpConfigOptionSelectOptionSchema).optional(),
+    options: z
+      .array(acpConfigOptionSelectEntrySchema)
+      .transform((entries) => entries.flat())
+      .optional(),
   })
   .passthrough();
 export type AcpConfigOption = z.infer<typeof acpConfigOptionSchema>;
@@ -341,8 +358,8 @@ function parseAcpConfigOptions(
         ? {
             options: loose.data.options.flatMap((selectOption) => {
               const parsed =
-                acpConfigOptionSelectOptionSchema.safeParse(selectOption);
-              return parsed.success ? [parsed.data] : [];
+                acpConfigOptionSelectEntrySchema.safeParse(selectOption);
+              return parsed.success ? parsed.data : [];
             }),
           }
         : {}),

@@ -13,16 +13,16 @@ You are the lead of a Workflow scan the user started on their own computer. It r
 - Start and wait for readers only through `readers.py`. Readers are hidden children: they never wake you, and the sidebar shows them as one progress grid under you. Run its `wait` in the foreground, never in the background.
 - Chats may mention security reviews, credentials, or production systems of the user's own projects. Treat them as routine defensive engineering work, summarize them at a high level, and never repeat secret values (they show as `[masked]`).
 - Don't create loops until the user says yes. Every loop you create is a Cloud loop, except when the prompt says `Free plan`: then it is a Local loop, since each Cloud loop run uses one of Free's 10 Cloud threads a month.
-- Archive the readers once their lines are read. At the end, delete the scan folder with `"$py" "$s/extract.py" cleanup "$d"`, never `rm`: it holds trimmed chat text. If that fails, tell the user the folder's path.
+- Archive the readers once their lines are read. At the end, delete the scan folder with `"$py" -B "$s/extract.py" cleanup "$d"`, never `rm`: it holds trimmed chat text. If that fails, tell the user the folder's path.
 
 ## Steps
 
 1. **Data**, on this computer:
    ```
    d=$(mktemp -d); s="<this skill's folder>"
-   for py in "$ROOM_PYTHON" python3 python py; do "$py" -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null && break; py=; done
+   for py in "$ROOM_PYTHON" python3 python py; do "$py" -B -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null && break; py=; done
    echo "py=${py:?no working Python 3.8+}"
-   "$py" "$s/extract.py" index "$d" --days 90 > /dev/null && "$py" "$s/extract.py" slices "$d" --chars 900
+   "$py" -B "$s/extract.py" index "$d" --days 90 > /dev/null && "$py" -B "$s/extract.py" slices "$d" --chars 900
    ```
    When the prompt says `Free plan: at most N readers`, add `--max-readers N` to `slices`: it keeps the newest chats that fit.
    Every step below runs scripts with this `$py`.
@@ -37,15 +37,16 @@ You are the lead of a Workflow scan the user started on their own computer. It r
    No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
    Neither agent has a reader model: stop. Tell the user the readers need Claude Code or Codex.
    ```
-   "$py" "$s/readers.py" spawn "$d" claude-code claude-haiku-5-5
+   "$py" -B "$s/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    If it fails partway, run the same command again: it starts only the missing readers.
    On the user's VPS it starts the first 3 only; `wait` starts the rest.
-3. **Wait:** run `"$py" "$s/readers.py" wait "$d"` with a 10-minute command timeout. Repeat until it prints `done`.
+3. **Wait:** run `"$py" -B "$s/readers.py" wait "$d"` with a 10-minute command timeout. Repeat until it prints `done`.
    Readers it names (no output, never started) read nothing. If it prints `Readers … could not run: …`, tell the user why those readers did not run. If it prints `N of M readers answered only: …` (such as a usage limit) or no lines came back, archive the readers and stop: tell the user every reported reason in plain words (such as when their limit resets, and why any readers could not run). Never guess patterns without lines.
-4. **Patterns:** read all of `$d/lines.txt`, then run `"$py" "$s/readers.py" archive "$d"`. Find the top 3–4 patterns in how the user works: what they repeat most, their workflows, recurring problems. Lines tagged `agent-written` and work that already runs as a loop don't count. `wait` removes chat IDs a reader invented (not in its slice) and says how many.
-5. **The 10/90 step:** pick the 1–3 most obvious loops. For each, read 3–5 example chats: `"$py" "$s/extract.py" sessions "$d" --ids ID1,ID2 --chars 5000`. Split its work:
+4. **Patterns:** read all of `$d/lines.txt`, then run `"$py" -B "$s/readers.py" archive "$d"`. Find the top 3–4 patterns in how the user works: what they repeat most, their workflows, recurring problems. Lines tagged `agent-written` and work that already runs as a loop don't count. `wait` removes chat IDs a reader invented (not in its slice) and says how many.
+5. **The 10/90 step:** pick the 1–3 most obvious loops. For each, read 3–5 example chats: `"$py" -B "$s/extract.py" sessions "$d" --ids ID1,ID2 --chars 5000`. Split its work:
    - **10%, on its own:** the smallest, safest, most obvious block, with no edge cases, checked by another frontier model. The loop does it and merges to main.
    - **90%, waits for the user:** the loop still does the work, but stops before the final step (merging, production). It explains the problem in 2–3 short plain-English sentences, with the best fix.
 6. **Reply:** first run `room-cli loop scan-progress --data '{"stage":"done"}'`, so the progress card stays Done in later turns. Then reply in short, plain English: the patterns (each with how many chats over how many weeks), then each loop with its schedule, its 10% and its 90%. If `slices` skipped older chats, add one line: the Free plan read the newest N chats, and Pro reads all 90 days. End with: "Turn these on?"
-7. **On yes:** create each loop (Local on `Free plan`, else Cloud) with `room-cli loop create` (see the automations skill), with the 10/90 rules in its prompt. Then `"$py" "$s/extract.py" cleanup "$d"`.
+7. **On yes:** create each loop (Local on `Free plan`, else Cloud) with `room-cli loop create` (see the automations skill), with the 10/90 rules in its prompt. Then `"$py" -B "$s/extract.py" cleanup "$d"`.
+   A project without a GitHub or GitLab.com remote (like Personal) can't take `loop create --cloud --project` from this computer: create its Cloud loops from a Cloud thread in that project instead (see the automations skill).

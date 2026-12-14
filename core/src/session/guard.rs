@@ -85,7 +85,7 @@ impl Manager {
                             } else if snapshot.level == Level::Blocked {
                                 "Cloudroom: the disk is almost full, so work is paused. If space does not recover within 30 seconds, Cloudroom stops the command filling it. Your files and history are preserved."
                             } else {
-                                "Cloudroom: disk space is running low. Work and sync continue. Delete files you no longer need; if the disk fills, Cloudroom pauses work and stops the command filling it."
+                                "Cloudroom: disk space is running low. Work and sync continue. Delete files you no longer need; if the disk fills, Cloudroom pauses work and stops the command filling it. The user's Clear caches & builds button removes Git-ignored node_modules and build folders, so reinstall them if a build fails afterwards."
                             };
                             let text = format!("{text}{reading}");
                             // Persist before delivery. A timed-out native notification is not blindly repeated.

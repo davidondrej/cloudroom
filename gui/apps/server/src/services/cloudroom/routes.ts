@@ -8,7 +8,7 @@ import { assertHumanClick, isHumanClick } from "../../human-click.js";
 import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
 import { getThread, getThreadSectionById } from "@cloudroom/db";
 import { z } from "zod";
-import { threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
+import { piSetupEventSchema, threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, isCloudThread } from "./commands.js";
@@ -368,6 +368,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { agents, ...step } = parsed.data;
     const choices = step.step === "agent" && step.action === "done" ? { copy_logins: await copyLogins(deps), mac_access: await macAccess(deps) } : {};
     deps.telemetry.capture({ name: "setup_step", properties: { ...step, ...(agents ? { agents: agents.join(",") } : {}), ...choices, seconds_since_first_launch: secondsSinceFirstLaunch() } });
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/pi-setup", async (context) => {
+    const parsed = piSetupEventSchema.safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_pi_setup", "Invalid Pi setup event.");
+    deps.telemetry.capture({ name: "pi_setup", properties: parsed.data });
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/settings-search-miss", async (context) => {
@@ -1189,7 +1195,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       // Visibility, like the section, is sidebar state on this computer only (#2210).
       if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every((key) => ["title", "reasoningLevel", "model", "providerId", "parentThreadId", "sectionId", "visibility", "resend", "idleSessionOnly"].includes(key))) {
         const parentId = (body as { parentThreadId?: unknown }).parentThreadId;
-        if (parentId === undefined || parentId === thread.parentThreadId || thread.deletedAt || (parentId !== null && typeof parentId !== "string") || !updateThreadRequestSchema.safeParse(body).success) return next();
+        // Clearing a shared child's parent again still reaches Core, which may keep an archived parent's link (#4451).
+        const shared = sandboxThread(binding(deps.db, thread.id)?.coreUrl ?? "");
+        if (parentId === undefined || (parentId === thread.parentThreadId && (parentId !== null || !shared || shared === thread.id)) || thread.deletedAt || (parentId !== null && typeof parentId !== "string") || !updateThreadRequestSchema.safeParse(body).success) return next();
         if (["model", "providerId", "reasoningLevel"].some((key) => key in body)) return context.json({ message: "Change a Cloud thread's parent on its own, then change its model.", code: "cloudroom_parent_alone" }, 400);
         const sectionId = (body as { sectionId?: unknown }).sectionId;
         if (typeof sectionId === "string" && !getThreadSectionById(deps.db, sectionId)) throw new ApiError(404, "section_not_found", "Section not found");

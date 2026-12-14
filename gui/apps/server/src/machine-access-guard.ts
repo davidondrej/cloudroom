@@ -6,7 +6,11 @@ import {
   listHosts,
   type DbConnection,
 } from "@cloudroom/db";
-import { DIRECTOR_PLUGIN_ID, environmentStatusValues } from "@cloudroom/domain";
+import {
+  DIRECTOR_PLUGIN_ID,
+  environmentStatusValues,
+  type PromptInput,
+} from "@cloudroom/domain";
 import type {
   CreateThreadEnvironmentArgs,
   CreateThreadRequest,
@@ -325,10 +329,11 @@ export function assertMachineThreadAllowed(
   }
 }
 
-function assertMachineProjectAttachmentAllowed(
+function assertMachineProjectAllowed(
   deps: MachineGuardDeps,
   callerHostId: string,
   projectId: string,
+  message: string,
 ): void {
   if (getProjectSourceByHost(deps.db, projectId, callerHostId) !== null) {
     return;
@@ -342,11 +347,39 @@ function assertMachineProjectAttachmentAllowed(
   if (hostEnvironments.length > 0) {
     return;
   }
-  throw new ApiError(
-    403,
-    "machine_host_scope_forbidden",
+  throw new ApiError(403, "machine_host_scope_forbidden", message);
+}
+
+function assertMachineProjectAttachmentAllowed(
+  deps: MachineGuardDeps,
+  callerHostId: string,
+  projectId: string,
+): void {
+  assertMachineProjectAllowed(
+    deps,
+    callerHostId,
+    projectId,
     "Remote hosts can only upload attachments to projects on their own host",
   );
+}
+
+export function assertMachinePromptInputAllowed(
+  context: GateAuthHeaderReader,
+  input: readonly PromptInput[] | undefined,
+): void {
+  if (getGateAuthKind(context) !== "machine" || input === undefined) return;
+  for (const item of input) {
+    if (
+      item.type === "text" &&
+      item.mentions.some((mention) => mention.resource.kind === "plugin")
+    ) {
+      throw new ApiError(
+        403,
+        "machine_host_scope_forbidden",
+        "Remote hosts cannot resolve plugin mentions",
+      );
+    }
+  }
 }
 
 function assertMachineEnvironmentAllowed(
@@ -434,6 +467,13 @@ export function assertMachineThreadCreateAllowed(
       "Remote hosts cannot create Cloud threads",
     );
   }
+  assertMachineProjectAllowed(
+    deps,
+    callerHostId,
+    payload.projectId,
+    "Remote hosts can only create threads in projects on their own host",
+  );
+  assertMachinePromptInputAllowed(context, payload.input);
   assertMachineEnvironmentAllowed(deps, callerHostId, payload.environment, {
     projectId: payload.projectId,
     ...(payload.parentThreadId !== undefined
@@ -465,6 +505,8 @@ export function assertMachineThreadForkAllowed(
       "Remote hosts cannot create Cloud threads",
     );
   }
+  assertMachinePromptInputAllowed(context, payload.input);
+  assertMachinePromptInputAllowed(context, payload.agentContextSeed);
   assertMachineThreadAllowed(deps, context, payload.sourceThreadId);
   if (payload.environment !== undefined) {
     assertMachineEnvironmentAllowed(deps, callerHostId, payload.environment);

@@ -170,7 +170,7 @@ const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
 const EDGE_ONLY_PATHS = /^\/(?:edge-plugins\/.+|edge-plugins\.json)$/;
-const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|secrets|gpu|push-notifications)\/assets\/(app\.js|app\.css)$/;
+const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|director|secrets|gpu|push-notifications)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
 const OFFLINE_COOKIE = "__Host-cloudroom-offline-session";
 const NEXT_COOKIE = "__Host-cloudroom-next";

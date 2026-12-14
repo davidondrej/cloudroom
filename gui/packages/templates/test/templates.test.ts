@@ -88,6 +88,13 @@ describe("@cloudroom/templates", () => {
       expect(rendered).not.toMatch(/\{\{|\n\n\n/u);
       // #2257: the "Built with Cloudroom" line goes on new PR and issue descriptions, never on reviews.
       expect(rendered).toContain("(the description only, never reviews or comments)");
+      // #4540: a bare `git pull --rebase` on a pushed branch tracking main rewrote pushed commits; pull the push branch, merge main.
+      expect(rendered).toContain(
+        "run `git pull --rebase <remote> <branch>` for the branch you push to",
+      );
+      expect(rendered).toContain(
+        "To bring main into another branch, merge it: `git pull --no-rebase origin main`. Never rebase commits you already pushed.",
+      );
     }
     // Each kind of thread gets only its own lines.
     const local = systemPrompt("local");

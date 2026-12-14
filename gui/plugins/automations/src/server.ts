@@ -26,6 +26,7 @@ import { createAutomationScheduler } from "./scheduler.js";
 import { migrateDiskScriptsToDb } from "./script-files.js";
 import {
   cleanupStaleRunScripts,
+  stopOrphanedRunScripts,
   createScriptRunScope,
 } from "./script-runner.js";
 import { createAutomationService } from "./service.js";
@@ -46,10 +47,21 @@ export default async function plugin(room: RoomPluginApi) {
     pluginDataDir,
     log: room.log,
   });
+  const orphans = await stopOrphanedRunScripts(pluginDataDir);
+  if (orphans > 0) {
+    room.log.warn(
+      `Stopped ${orphans} loop script(s) still running from before the restart`,
+    );
+  }
   await cleanupStaleRunScripts(pluginDataDir);
 
   const scriptRuns = createScriptRunScope();
-  room.onDispose(() => scriptRuns.stop());
+  room.onDispose(async () => {
+    const left = await scriptRuns.stop();
+    if (left > 0) {
+      room.log.warn(`${left} loop script(s) still running after SIGKILL`);
+    }
+  });
 
   const scheduler = createAutomationScheduler({
     room,

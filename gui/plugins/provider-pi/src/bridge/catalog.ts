@@ -132,7 +132,7 @@ function windowsShellPath(path: string): string {
     : `${drive.toUpperCase()}:\\${match?.[2]?.replaceAll("/", "\\") ?? ""}`;
 }
 
-function piAgentDir(env: NodeJS.ProcessEnv): string {
+export function piAgentDir(env: NodeJS.ProcessEnv): string {
   let configured = env.PI_CODING_AGENT_DIR;
   if (!configured) {
     return join(homedir(), ".pi", "agent");
