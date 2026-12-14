@@ -8,6 +8,9 @@ import type { AddressInfo } from "node:net";
 import { authorized, loadAccount, SignInCodes } from "./auth.js";
 import type { Config } from "./config.js";
 import type { Host } from "./context.js";
+import { DockerDriver } from "./driver/docker.js";
+import type { Driver } from "./driver/index.js";
+import { Sandboxes } from "./sandboxes.js";
 import { handleLogins } from "./contract/logins.js";
 import { handleSandboxes } from "./contract/sandboxes.js";
 import { STUBS, VM_TOKEN_PATHS } from "./contract/stubs.js";
@@ -86,11 +89,27 @@ function parseListen(listen: string): { host: string; port: number } {
   return { host: listen.slice(0, at), port: Number(listen.slice(at + 1)) };
 }
 
-export async function startServer(config: Config): Promise<RunningServer> {
+/** `driver` and `readyTimeoutMs` are for tests. */
+export async function startServer(
+  config: Config,
+  options: { driver?: Driver; readyTimeoutMs?: number } = {},
+): Promise<RunningServer> {
+  const driver =
+    options.driver ??
+    new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });
+  const sandboxes = new Sandboxes(
+    config,
+    driver,
+    options.readyTimeoutMs ? { readyTimeoutMs: options.readyTimeoutMs } : {},
+  );
+  // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
+  if (config.mode === "sandboxes") await sandboxes.init();
+  else await sandboxes.load();
   const host: Host = {
     config,
     account: await loadAccount(config),
     codes: new SignInCodes(),
+    sandboxes,
   };
   const server = createServer((request, response) => {
     const started = Date.now();

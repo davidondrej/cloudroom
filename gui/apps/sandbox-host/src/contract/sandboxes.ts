@@ -2,10 +2,20 @@
 import type { Host } from "../context.js";
 import { HttpError } from "../http.js";
 
+const THREAD = /^[A-Za-z0-9_-]{1,100}$/;
+
+function threadOf(input: Record<string, unknown>): string {
+  const thread = input.thread;
+  if (typeof thread !== "string" || !THREAD.test(thread)) {
+    throw new HttpError(400, "A thread id is required.");
+  }
+  return thread;
+}
+
 export async function handleSandboxes(
   host: Host,
   action: string,
-  _input: Record<string, unknown>,
+  input: Record<string, unknown>,
 ): Promise<unknown> {
   switch (action) {
     case "mode":
@@ -54,9 +64,21 @@ export async function handleSandboxes(
         environment: null,
       };
     case "awake":
-      return { sandboxes: [], runs: [], recheck_ms: 60_000 };
-    case "wake":
+      return {
+        sandboxes: host.sandboxes.awake(),
+        runs: [],
+        recheck_ms: 60_000,
+      };
+    case "wake": {
+      // project, repository, folder, harnesses, trigger and launch are ignored: Core clones the repository itself.
+      const thread = threadOf(input);
+      if (host.config.mode !== "sandboxes") {
+        throw new HttpError(503, "Sandboxes are off", "sandbox_outage");
+      }
+      return host.sandboxes.wake(thread);
+    }
     case "lookup":
+      return host.sandboxes.view(threadOf(input));
     case "archive":
     case "restore":
     case "remove":

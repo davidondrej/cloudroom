@@ -560,6 +560,19 @@ The image is amd64-only, so this phase runs and is verified on the Proxmox test 
 The Mac app first talks to sandboxes in Phase 3.
 This differs from the structure, which planned a manual app run here; see the deviation notes at the end.
 
+Implemented 2026-12-14. Differences from the text below:
+- `writeFiles` writes base64 in 64 KiB chunks over several execs: one `bash -c` argument is capped at 128 KiB by Linux, and Phase 5 login values reach 1 MiB.
+- `readFile` exits 3 for a missing file and throws on any other failure, so a read error is never taken for "missing".
+- `prune` matches sandbox images by `RepoDigests` as well as tags: a `repo@sha256` pull has no tag, and vps's prune skips untagged images.
+- `pull` skips the download when the pinned image is already here.
+- Ports: creates are serialized across every driver in the process, a port something else holds on the loopback is skipped, and a never-started container whose first start finds its port taken is made again on another port (up to 3 times). Found as `port is already allocated` when `driver.test.ts` and `wake.test.ts` ran in parallel.
+- `wake` waits up to 2 s for the startup image check before answering `sandbox_restarting`, so a wake right after startup does not get a 503 when the image is already here.
+- `wake` writes the config when the container is new or `core.env` is missing, so a create interrupted before its config is repaired on the next wake. Any wake failure sets `failed` with an issue, not only the ready timeout.
+- `startServer` always builds the registry but pulls and reconciles only in `mode:"sandboxes"`; `lookup` works in both modes.
+- `test/sandboxes.test.ts` runs the wake flow with a fake driver (`test/fake-driver.ts`) on any machine.
+- Docker tests also run on a Mac with OrbStack: `/var/run/docker.sock` exists there, and the amd64 image runs under Rosetta (wake took 10 s). The port-taken test is Linux only, because Docker on a Mac publishes ports through its VM.
+- Test VM setup: the repo is synced to `~/sbx-repo` (`git ls-files -z gui core skills`), `pnpm` comes from `corepack enable --install-directory ~/.local/bin pnpm`, and `TURBO_TELEMETRY_DISABLED=1`. The signin test needs the top-level `skills/` folder.
+
 ### Changes
 
 #### 1. Driver interface
@@ -752,18 +765,18 @@ Skipped without Docker.
 
 ### Verification
 #### Automated
-- [ ] `pnpm --filter @cloudroom/sandbox-host typecheck` passes
-- [ ] On the Mac, `pnpm --filter @cloudroom/sandbox-host test` passes, with the Docker tests skipped
-- [ ] On the test VM (Docker installed, repo cloned, `pnpm install`): `pnpm --filter @cloudroom/sandbox-host test` passes, including `wake.test.ts` and `driver.test.ts`
+- [x] `pnpm --filter @cloudroom/sandbox-host typecheck` passes
+- [x] On the Mac, `pnpm --filter @cloudroom/sandbox-host test` passes (with OrbStack the Docker tests run too; only the Linux-only port test is skipped)
+- [x] On the test VM (Docker installed, repo cloned, `pnpm install`): `pnpm --filter @cloudroom/sandbox-host test` passes, including `wake.test.ts` and `driver.test.ts`
 - [ ] `pnpm lint` and `pnpm format:check` pass
 
 #### Manual (on the test VM)
-- [ ] With `mode:"sandboxes"` and `publicOrigin` `http://127.0.0.1:8790`, use `curl -u "$ID:$TOK" -d '{"action":"wake","thread":"thr_manual"}' http://127.0.0.1:8790/api/desktop/sandboxes`.
+- [x] With `mode:"sandboxes"` and `publicOrigin` `http://127.0.0.1:8790`, use `curl -u "$ID:$TOK" -d '{"action":"wake","thread":"thr_manual"}' http://127.0.0.1:8790/api/desktop/sandboxes`.
   `$ID` and `$TOK` come from `${dataDir}/account.json`.
   It returns `state "awake"`, an `origin`, a `token`, and `startup.source "image"`.
-- [ ] A second identical call returns quickly with the same `origin` and no `startup`
-- [ ] `docker exec -u root room-<id> ss -ltnp | grep 9840` shows Core on `0.0.0.0:9840`
-- [ ] `systemctl restart sandbox-host` (or a manual restart) keeps the record, and `awake` still lists the thread
+- [x] A second identical call returns quickly with the same `origin` and no `startup`
+- [x] `docker exec -u root room-<id> ss -ltnp | grep 9840` shows Core on `0.0.0.0:9840`
+- [x] `systemctl restart sandbox-host` (or a manual restart) keeps the record, and `awake` still lists the thread
 
 ---
 
