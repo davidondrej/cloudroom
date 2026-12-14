@@ -959,6 +959,18 @@ Sections, each with exact commands:
 Idle sandboxes stop and wake on demand.
 History survives, because Core keeps its journal on the container's disk, which `docker stop` keeps.
 
+Implemented 2026-12-14, after Phase 5. Differences from the text below:
+- The proxy answers an asleep or archived sandbox with 410 and no Cloudroom code, not Phase 3's 503: the app takes only a codeless 404, 410 or 401 as a stale address (`staleSandboxAddress` in `apps/server/src/services/cloudroom/protocol.ts`), forgets it and wakes the sandbox through the API; a 503 would make it retry the dead address.
+- A refused drain does not move `lastActive`. The sandbox is asked again after another idle period, and stopped anyway once idle for 2 hours, like the hosted service (Core's ADR 0031 note in `drain`). Otherwise a preview dev server or another background job would keep a sandbox awake forever.
+- Host startup counts as activity for the sandboxes still running, since activity is kept in memory only; without it the first sweep after a restart or upgrade would put threads in use to sleep.
+- The per-thread chain is `Sandboxes.serial`; `wake` still shares one call among concurrent callers. `Sandboxes.save`, `forget` and `awakeRecords` are what `Lifecycle` uses.
+- `archive`, `restore` and `remove` work in both modes, so a thread that got a sandbox keeps it after a switch to vm.
+- The lifecycle is started in `server.ts` and stopped on close; the drain call times out after 12 s.
+- Request log lines for `/api/desktop/sandboxes` carry the `thread`, so a wake, archive or remove can be tied to its sandbox.
+- `lifecycle.test.ts` also runs the sweep, retry, 2-hour stop, archive, restore, remove and restart cases with the fake driver anywhere; the Docker case passes the time to `sweep` instead of sleeping (the repo's `no-fixed-sleep` lint rule). The app caches a thread's connection until it leaves the awake list, so the wake after a sleep uses a fresh `SandboxDirectory`.
+- The Phase 5 login tests now wait on a signal from the fake Core instead of polling (`no-unsignaled-poll`).
+- Activity, measured on the deployed host (a packet capture of request lines inside two sandboxes, 2 min): with no one using them, sandboxes still got `GET /v1/previews`, `POST /v1/previews/device` and `/report`, a `/v1/previews/<port>/tunnel` upgrade with `HEAD /` every 5-6 s, and `POST /v1/mac/helper` every few minutes, all from the Mac's helpers. Phase 3's `isActivity` counted the POSTs, the HEADs and the tunnel, so nothing ever slept. Now nothing under `/v1/previews` or `/v1/mac/helper` counts, by any method, nor does any HEAD; an upgrade counts, and keeps counting every 60 s while open, only outside those paths.
+
 ### Changes
 
 #### 1. Sweeper and lifecycle
@@ -1027,17 +1039,19 @@ Skipped without Docker; runs with `NODE_ENV=test` and `idleMs: 1000`.
 
 ### Verification
 #### Automated
-- [ ] On the test VM: `pnpm --filter @cloudroom/sandbox-host test` passes, including `lifecycle.test.ts`
+- [x] On the test VM: `pnpm --filter @cloudroom/sandbox-host test` passes, including `lifecycle.test.ts`
 - [ ] `pnpm --filter @cloudroom/sandbox-host typecheck`, `pnpm lint` and `pnpm format:check` pass
 
 #### Manual (deployed, Mac app)
-- [ ] Leave a sandbox thread idle for more than 10 min.
+- [x] Leave a sandbox thread idle for more than 10 min.
   The VM log shows the sleep, `docker ps` no longer lists it, and the app's sidebar marks it asleep.
-- [ ] Open the thread and send a message.
+  Checked 2026-12-14: 14 of 15 slept within 11 min, and the one with a preview dev server was deferred for `background_jobs`. The app's sidebar has no asleep mark (hosted looks the same), so that part checks only that no error shows.
+- [x] Open the thread and send a message.
   It wakes in under 15 s, and earlier messages are still shown.
-- [ ] Archive the thread in the app and the container stops.
+  Checked: history shown, a resume wake takes about 3 s, and the reply started in about 2 s after it.
+- [x] Archive the thread in the app and the container stops.
   Restore it, then send a message, and it wakes.
-- [ ] Delete the thread in the app and `docker ps -a --filter name=room-` no longer lists it
+- [x] Delete the thread in the app and `docker ps -a --filter name=room-` no longer lists it
 
 ---
 

@@ -11,6 +11,7 @@ import type { Config } from "./config.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
 import type { Driver } from "./driver/index.js";
+import { Lifecycle } from "./lifecycle.js";
 import { Logins } from "./logins.js";
 import { Sandboxes } from "./sandboxes.js";
 import { handleLogins } from "./contract/logins.js";
@@ -36,7 +37,7 @@ export type RunningServer = {
 };
 
 /** Per-request log fields. Never bodies, headers, or tokens. */
-type Log = { path: string; action?: string };
+type Log = { path: string; action?: string; thread?: string };
 
 function health(host: Host): unknown {
   return { ok: true, mode: host.config.mode, driver: host.config.driver };
@@ -76,6 +77,14 @@ async function route(
   const input = await readJson(request, MAX_BODY);
   const action = typeof input.action === "string" ? input.action : undefined;
   if (action) log.action = action;
+  // A thread id is not a secret, and it ties a wake, sleep or archive to its sandbox in the log.
+  if (
+    path === "sandboxes" &&
+    typeof input.thread === "string" &&
+    /^[A-Za-z0-9_-]{1,100}$/.test(input.thread)
+  ) {
+    log.thread = input.thread;
+  }
   if (path === "sign-out") return sendJson(response, 200, await signOut(host));
   if (path === "sandboxes") {
     return sendJson(
@@ -122,7 +131,9 @@ export async function startServer(
     codes: new SignInCodes(),
     sandboxes,
     logins,
+    lifecycle: new Lifecycle(config, sandboxes, driver),
   };
+  host.lifecycle.start();
   const server = createServer((request, response) => {
     const target = sandboxFor(
       request.headers.host,
@@ -192,6 +203,7 @@ export async function startServer(
     port: (server.address() as AddressInfo).port,
     close: () =>
       new Promise<void>((resolve) => {
+        host.lifecycle.stop();
         server.closeAllConnections();
         for (const socket of upgraded) socket.destroy();
         server.close(() => resolve());

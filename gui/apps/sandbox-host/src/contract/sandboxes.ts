@@ -79,10 +79,14 @@ export async function handleSandboxes(
     }
     case "lookup":
       return host.sandboxes.view(threadOf(input));
+    // In either mode: a thread that got a sandbox keeps it after a switch to vm.
     case "archive":
+      return host.lifecycle.archive(threadOf(input));
     case "restore":
+      // `session` names the session the user restored; Core resumes its own loops at the next wake.
+      return host.lifecycle.restore(threadOf(input));
     case "remove":
-      throw new HttpError(503, "Sandboxes are off", "sandbox_outage");
+      return host.lifecycle.remove(threadOf(input));
     default:
       throw new HttpError(
         404,

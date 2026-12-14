@@ -8,6 +8,7 @@ import { connect, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type { SandboxRecord } from "../src/sandboxes.js";
+import { isActivity } from "../src/proxy.js";
 import { writeJson } from "../src/state.js";
 import { startHost, type TestHost } from "./helpers.js";
 
@@ -181,11 +182,11 @@ it("joins an upgrade to Core's socket", async () => {
   expect(echoed.endsWith("ping")).toBe(true);
 });
 
-it("answers an unknown sandbox with 404 and an asleep one with 503", async () => {
+it("answers an unknown sandbox with 404 and an asleep one with 410, which the app takes as a stale address", async () => {
   expect((await send("f".repeat(20), "/v1/ready")).status).toBe(404);
   expect((await send("nope", "/v1/ready")).status).toBe(404);
   const asleep = await send(ASLEEP, "/v1/ready");
-  expect(asleep.status).toBe(503);
+  expect(asleep.status).toBe(410);
   expect(JSON.parse(asleep.text)).toEqual({ error: "The sandbox is asleep." });
 });
 
@@ -208,7 +209,44 @@ it("counts real use as activity, and timed checks not", async () => {
   await send(AWAKE, "/v1/health");
   await send(AWAKE, "/v1/capabilities");
   await send(AWAKE, "/v1/previews/abc");
+  await send(AWAKE, "/v1/previews/report", { method: "POST", body: "{}" });
+  await send(AWAKE, "/v1/mac/helper", { method: "POST", body: "{}" });
+  await send(AWAKE, "/", { method: "HEAD" });
   expect(sandbox().lastActive).toBe(0);
   await send(AWAKE, "/v1/threads", { method: "POST", body: "{}" });
   expect(sandbox().lastActive).toBeGreaterThan(0);
+});
+
+it("tells the Mac helpers' traffic from a person's, by path, method and upgrade", () => {
+  const request = (
+    method: string,
+    url: string,
+    headers: Record<string, string> = {},
+  ) => ({ method, url, headers }) as unknown as IncomingMessage;
+  // Measured from a live sandbox: what the preview helper and the app send on their own.
+  for (const background of [
+    request("GET", "/v1/previews"),
+    request("POST", "/v1/previews/device"),
+    request("POST", "/v1/previews/report"),
+    request("GET", "/v1/previews/3000/tunnel", { upgrade: "websocket" }),
+    request("POST", "/v1/mac/helper"),
+    request("HEAD", "/"),
+    request("GET", "/v1/ready?x=1"),
+    request("GET", "/v1/sessions/ses_a/events", {
+      accept: "text/event-stream",
+    }),
+  ]) {
+    expect(
+      isActivity(background),
+      `${background.method} ${background.url}`,
+    ).toBe(false);
+  }
+  for (const use of [
+    request("POST", "/v1/sessions/ses_a/prompts"),
+    request("GET", "/v1/sessions/ses_a"),
+    request("GET", "/v1/terminal", { upgrade: "websocket" }),
+    request("POST", "/v1/previewsX"),
+  ]) {
+    expect(isActivity(use), `${use.method} ${use.url}`).toBe(true);
+  }
 });

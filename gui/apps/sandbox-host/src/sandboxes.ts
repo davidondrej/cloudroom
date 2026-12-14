@@ -1,7 +1,7 @@
 // Each Cloud thread's sandbox: one container running Core, started the way docs/image.md records.
 // Records live in ${dataDir}/sandboxes/<id>.json, one per thread.
 import { randomBytes } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Config } from "./config.js";
@@ -91,6 +91,7 @@ type Pull =
 export class Sandboxes {
   private readonly records = new Map<string, SandboxRecord>();
   private readonly wakes = new Map<string, Promise<View>>();
+  private readonly chains = new Map<string, Promise<void>>();
   private pullState: Pull = { state: "pulling" };
   private pulling: Promise<void> = Promise.resolve();
 
@@ -110,8 +111,29 @@ export class Sandboxes {
     return join(this.config.dataDir, "sandboxes");
   }
 
-  private save(record: SandboxRecord): Promise<void> {
+  save(record: SandboxRecord): Promise<void> {
     return writeJson(join(this.folder, `${record.id}.json`), record);
+  }
+
+  /** Drops a removed sandbox's record, in memory and on disk. */
+  async forget(record: SandboxRecord): Promise<void> {
+    this.records.delete(record.thread);
+    await rm(join(this.folder, `${record.id}.json`), { force: true });
+  }
+
+  /** Runs one action for a thread after the ones before it: wake, sleep, archive, restore and remove never overlap. */
+  serial<T>(thread: string, action: () => Promise<T>): Promise<T> {
+    const before = this.chains.get(thread) ?? Promise.resolve();
+    const next = before.then(action, action);
+    const settled = next.then(
+      () => {},
+      () => {},
+    );
+    this.chains.set(thread, settled);
+    void settled.then(() => {
+      if (this.chains.get(thread) === settled) this.chains.delete(thread);
+    });
+    return next;
   }
 
   /** Loads records, starts the image pull, marks records whose container is no longer running as asleep,
@@ -122,6 +144,12 @@ export class Sandboxes {
     await this.reconcile().catch((error: unknown) =>
       console.error(JSON.stringify({ reconcile_failed: String(error) })),
     );
+    // Activity is kept in memory only, so a restart counts as activity: a thread in use is not put to sleep
+    // by the first sweep just because the saved time is from its wake.
+    const started = Date.now();
+    for (const record of this.awakeRecords()) {
+      record.lastActive = Math.max(record.lastActive, started);
+    }
     // Sandboxes that ran through a restart may have missed a login change; in the background.
     const logins = this.logins;
     if (logins) {
@@ -228,11 +256,13 @@ export class Sandboxes {
     return undefined;
   }
 
-  /** Starts the thread's sandbox if needed and returns where its Core answers. One wake per thread at a time. */
+  /** Starts the thread's sandbox if needed and returns where its Core answers. Calls during a wake share it. */
   wake(thread: string): Promise<View> {
     const running = this.wakes.get(thread);
     if (running) return running;
-    const next = this.doWake(thread).finally(() => this.wakes.delete(thread));
+    const next = this.serial(thread, () => this.doWake(thread)).finally(() =>
+      this.wakes.delete(thread),
+    );
     this.wakes.set(thread, next);
     return next;
   }

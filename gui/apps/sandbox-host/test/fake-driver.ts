@@ -29,6 +29,33 @@ export class FakeDriver implements Driver {
   readonly sandboxes = new Map<string, Fake>();
   /** When false, sandbox-start.sh never brings Core up. */
   coreStarts = true;
+  private readonly postWaiters: {
+    name: string;
+    count: number;
+    resolve: () => void;
+  }[] = [];
+
+  /** Resolves once the sandbox's Core has received `count` POSTs since `posts` was last emptied. */
+  posted(name: string, count: number): Promise<void> {
+    const promise = new Promise<void>((resolve) => {
+      this.postWaiters.push({ name, count, resolve });
+    });
+    this.notifyPosts(name);
+    return promise;
+  }
+
+  private notifyPosts(name: string): void {
+    const length = this.sandboxes.get(name)?.posts.length ?? 0;
+    for (const waiter of [...this.postWaiters]) {
+      if (waiter.name === name && length >= waiter.count) {
+        this.postWaiters.splice(this.postWaiters.indexOf(waiter), 1);
+        waiter.resolve();
+      }
+    }
+  }
+
+  /** What Core answers to POST /v1/drain. */
+  drainAnswer: Record<string, unknown> = { drained: true };
   pulled: string[] = [];
   /** How long pull takes: a download, or the check of an image already here. */
   pullDelayMs = 0;
@@ -86,9 +113,16 @@ export class FakeDriver implements Driver {
               path: request.url ?? "",
               body: body ? JSON.parse(body) : null,
             });
+            this.notifyPosts(name);
           }
           response.writeHead(up ? (authorized ? 200 : 401) : 503);
-          response.end(JSON.stringify({ ready: true }));
+          response.end(
+            JSON.stringify(
+              request.url?.startsWith("/v1/drain")
+                ? this.drainAnswer
+                : { ready: true },
+            ),
+          );
         });
       });
       await new Promise<void>((resolve) =>

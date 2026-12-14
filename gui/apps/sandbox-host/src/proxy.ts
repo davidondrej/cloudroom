@@ -29,6 +29,9 @@ const HOP_BY_HOP = new Set([
 
 /** GETs the app and the Mac helper send on a timer: they must not keep a sandbox awake. */
 const POLLS = ["/v1/health", "/v1/ready", "/v1/capabilities"];
+/** Paths the Mac's helpers use on their own, by any method: the preview helper checks and tunnels every few
+ *  seconds, and the app reports Mac access every few minutes. Measured against a live sandbox, 2026-12-14. */
+const BACKGROUND = ["/v1/previews", "/v1/mac/helper"];
 
 export type SandboxTarget =
   | { kind: "api" }
@@ -58,14 +61,18 @@ export function sandboxFor(
   return record ? { kind: "sandbox", record } : { kind: "unknown" };
 }
 
-/** True when a request shows someone is using the sandbox. */
+/** True when a request shows someone is using the sandbox. A preview dev server still keeps its sandbox awake
+ *  while it runs, because Core refuses the drain during background jobs (up to the sweeper's 2-hour cap). */
 export function isActivity(req: IncomingMessage): boolean {
-  if (req.headers.upgrade) return true;
-  if (req.method !== "GET" && req.method !== "HEAD") return true;
   const path = (req.url ?? "/").split("?")[0] ?? "/";
-  if (POLLS.includes(path) || path.startsWith("/v1/previews")) return false;
-  if (req.headers.accept?.includes("text/event-stream")) return false;
-  return true;
+  if (BACKGROUND.some((each) => path === each || path.startsWith(`${each}/`))) {
+    return false;
+  }
+  if (req.headers.upgrade) return true;
+  if (req.method === "HEAD") return false;
+  if (req.method !== "GET") return true;
+  if (POLLS.includes(path)) return false;
+  return !req.headers.accept?.includes("text/event-stream");
 }
 
 function touch(req: IncomingMessage, record: SandboxRecord): void {
@@ -102,6 +109,8 @@ function sendError(res: ServerResponse, status: number, error: string): void {
   res.end(body);
 }
 
+/** 410 with no Cloudroom code: the app takes it as a stale address (staleSandboxAddress in the app's protocol.ts),
+ *  forgets it, and wakes the sandbox through the API. A 503 would only make it retry the same address. */
 const ASLEEP = "The sandbox is asleep.";
 const UNREACHABLE = "The sandbox did not answer.";
 export const UNKNOWN_SANDBOX = "No such sandbox.";
@@ -114,7 +123,7 @@ export function proxyRequest(
 ): void {
   if (record.state !== "awake") {
     req.resume();
-    return sendError(res, 503, ASLEEP);
+    return sendError(res, 410, ASLEEP);
   }
   touch(req, record);
   req.socket.setTimeout(0);
@@ -155,7 +164,7 @@ export function proxyUpgrade(
   record: SandboxRecord,
 ): void {
   if (record.state !== "awake") {
-    return refuse(socket, 503, "Service Unavailable", ASLEEP);
+    return refuse(socket, 410, "Gone", ASLEEP);
   }
   touch(req, record);
   const upstream = connect(record.port, "127.0.0.1");
@@ -169,8 +178,10 @@ export function proxyUpgrade(
   upstream.write(lines.join("\r\n"));
   if (head.length) upstream.write(head);
   socket.pipe(upstream).pipe(socket);
+  // A terminal in use stays activity while it is open; a preview tunnel never is.
+  const active = isActivity(req);
   const keepAwake = setInterval(() => {
-    record.lastActive = Date.now();
+    if (active) record.lastActive = Date.now();
   }, UPGRADE_ACTIVITY_MS);
   keepAwake.unref();
   let closed = false;

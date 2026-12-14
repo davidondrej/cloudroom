@@ -128,8 +128,9 @@ it("writes the logins into a sandbox at wake, and a changed one into every awake
 
     // A new Codex login reaches the awake sandbox without a wake; Claude is not sent again.
     posts.length = 0;
+    const codexSent = driver.posted(`room-${record.id}`, 2);
     await directory.saveLogin("codex", JSON.stringify({ tokens: { a: 1 } }));
-    await vi.waitFor(() => expect(posts).toHaveLength(2));
+    await codexSent;
     expect(posts).toEqual([
       { path: "/v1/accounts/codex/import", body: { tokens: { a: 1 } } },
       { path: "/v1/accounts/codex/switched", body: {} },
@@ -137,11 +138,12 @@ it("writes the logins into a sandbox at wake, and a changed one into every awake
 
     // After a restart, the sandbox still running gets the logins again.
     posts.length = 0;
+    const resent = driver.posted(`room-${record.id}`, 4);
     await host.stop({ keepData: true });
     hosts.splice(hosts.indexOf(host), 1);
     const restarted = await startHost({}, { driver, dataDir: host.dataDir });
     hosts.push(restarted);
-    await vi.waitFor(() => expect(posts).toHaveLength(4));
+    await resent;
     expect(posts.map((each) => each.path)).toEqual([
       "/v1/accounts/claude/token",
       "/v1/accounts/claude/switched",
