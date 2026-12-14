@@ -3,6 +3,7 @@ import {
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
+  reconcileReasoningLevel,
   unofferedModelMessage,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
@@ -194,6 +195,38 @@ async function assertRequestedReasoningLevelSupported(
     "invalid_request",
     `Reasoning level "${args.reasoningLevel}" is not supported by model "${args.model}". Supported reasoning levels: ${supported.join(", ")}.`,
   );
+}
+
+/** A Cloud start has no child host, so its catalog can only come from this Mac. An older local CLI lists fewer levels
+ *  than the Cloud VM offers, so refusing the level would block a spawn that runs on the VM. Move the wish to the nearest
+ *  level the local catalog offers instead, as an update does. An incomplete catalog (failed listing, model not listed)
+ *  says nothing about the VM, so the wish stays unchanged. */
+async function reconcileRequestedReasoningLevelForCloud(
+  deps: ThreadCreateDeps,
+  args: {
+    hostId: string | null;
+    model: string | null;
+    providerId: string;
+    reasoningLevel: ReasoningLevel;
+  },
+): Promise<ReasoningLevel> {
+  if (args.hostId === null || args.model === null) return args.reasoningLevel;
+  const catalog = await resolveSystemProviderModels(deps, {
+    hostId: args.hostId,
+    providerId: args.providerId,
+    requiredModel: args.model,
+  }).catch(() => null);
+  if (catalog === null || catalog.modelLoadError !== null) return args.reasoningLevel;
+  const entry = [...catalog.models, ...catalog.selectedOnlyModels].find(
+    (candidate) => candidate.model === args.model,
+  );
+  if (entry === undefined) return args.reasoningLevel;
+  const supported = resolveSupportedReasoningLevelsForModel(deps.providerRegistry, {
+    model: entry,
+    providerId: args.providerId,
+  });
+  if (supported.length === 0 || supported.includes(args.reasoningLevel)) return args.reasoningLevel;
+  return reconcileReasoningLevel(args.reasoningLevel, supported);
 }
 
 async function loadCatalogDefaultForProvider(
@@ -1011,10 +1044,10 @@ export async function createThreadFromRequest(
     throw new ApiError(409, "cloudroom_unsupported", "Only forks and child threads can start from a Cloud thread; native fallback is blocked.");
   }
   if (rawRequestInput.executionTarget === "cloud" || cloudChild || cloudFork) {
-    const cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
-    // A Cloud start has no child host whose catalog could be read; validate against the user's primary host, as the
-    // Cloud default level does above. Without that host there is no catalog, so an explicit level stays unchecked
-    // rather than guessed, as before.
+    let cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
+    // A Cloud start has no child host whose catalog could be read; check against the user's primary host, as the Cloud
+    // default level does above. That catalog can be older than the VM's, so its answer moves the level instead of
+    // refusing the start. Without that host or with an incomplete catalog the explicit level stays as wished.
     if (rawRequestInput.reasoningLevel !== undefined) {
       const catalogHostId = resolvePrimaryHostId(deps);
       if (
@@ -1022,12 +1055,15 @@ export async function createThreadFromRequest(
         cloudRequest.providerId !== undefined &&
         cloudRequest.model !== undefined
       ) {
-        await assertRequestedReasoningLevelSupported(deps, {
+        const reconciled = await reconcileRequestedReasoningLevelForCloud(deps, {
           hostId: catalogHostId,
           model: cloudRequest.model,
           providerId: cloudRequest.providerId,
           reasoningLevel: rawRequestInput.reasoningLevel,
         });
+        if (reconciled !== cloudRequest.reasoningLevel) {
+          cloudRequest = { ...cloudRequest, reasoningLevel: reconciled };
+        }
       }
     }
     const thread = await cloudroom(deps).create({ ...cloudRequest, origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });

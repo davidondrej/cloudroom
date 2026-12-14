@@ -3,6 +3,8 @@ import {
   resumeHostMock,
 } from "./public-thread-test-harness.js";
 
+import { createServer } from "node:http";
+import { once } from "node:events";
 import {
   cloudroomThreads,
   createProjectSource,
@@ -23,6 +25,7 @@ import {
   findThreadByRequestId,
 } from "../../src/services/threads/thread-create.js";
 import { registerTestHostRpcCapture, waitForQueuedCommand } from "../helpers/commands.js";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { availableModelFixture } from "../helpers/available-models.js";
 import { registerHostRpcResponder, registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
@@ -39,6 +42,64 @@ import { installFakeGitWorktreeProvider } from "../helpers/environment-provider.
 import { beforeEach, describe, expect, it } from "vitest";
 
 describe("public thread default routes", () => {
+  /** A minimal Core a Cloud start can reach, offering `levels` for the test model on the VM. */
+  async function startCloudCore(
+    deps: Parameters<typeof cloudroom>[0],
+    model: string,
+    levels: string[],
+  ) {
+    const service = cloudroom(deps);
+    const core = createServer((req, res) => {
+      const json = (body: unknown, status = 200) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.url === "/v1/health") return json({});
+      if (req.url === "/v1/ready") return json({ ready: true });
+      if (req.url === "/v1/capabilities")
+        return json({
+          version: 1,
+          repository: "/code/test",
+          stop: true,
+          resume: true,
+          launch_settings: true,
+          harnesses: [
+            {
+              id: "codex",
+              model,
+              models: [{ model, reasoning_levels: levels }],
+            },
+          ],
+        });
+      if (req.url === "/v1/sessions")
+        return json(
+          {
+            session_id: "cr_start",
+            receipt: {
+              request_id: "start",
+              command: "start",
+              input: {},
+              state: "accepted",
+            },
+            saving: {},
+          },
+          202,
+        );
+      json({}, 404);
+    });
+    core.listen(0, "127.0.0.1");
+    await once(core, "listening");
+    const address = core.address() as { port: number };
+    await service.configure({
+      url: `http://127.0.0.1:${address.port}`,
+      token: "x".repeat(40),
+    });
+    return async () => {
+      service.stop();
+      core.closeAllConnections();
+      await new Promise<void>((resolve) => core.close(() => resolve()));
+    };
+  }
   beforeEach(() => {
     provisionHostMock.mockReset();
     resumeHostMock.mockReset();
@@ -773,7 +834,7 @@ describe("public thread default routes", () => {
     });
   });
 
-  it("refuses a Cloud spawn reasoning level the model does not offer", async () => {
+  it("moves a Cloud spawn reasoning level to the nearest one the local catalog offers", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps);
       seedPrimaryHost(harness.deps, host.id);
@@ -798,6 +859,11 @@ describe("public thread default routes", () => {
         hostId: host.id,
         path: "/tmp/thread-defaults-cloud-model-reasoning",
       });
+      const closeCore = await startCloudCore(
+        harness.deps,
+        "gpt-cloud-no-medium",
+        ["low", "medium", "high", "max"],
+      );
       const response = await harness.app.request("/api/v1/threads", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -815,12 +881,76 @@ describe("public thread default routes", () => {
       });
 
       // The Cloud branch checked its primary host's catalog before starting anything.
-      expect(response.status).toBe(400);
-      expect(await readJson(response)).toMatchObject({
-        code: "invalid_request",
-        message:
-          'Reasoning level "medium" is not supported by model "gpt-cloud-no-medium". Supported reasoning levels: low, high, max.',
+      // An older local CLI lists fewer levels than the Cloud VM: medium moves to the nearest listed level (high)
+      // instead of refusing a start that runs on the VM.
+      expect(response.status).toBe(201);
+      const { id } = threadSchema.parse(await readJson(response));
+      const saved = harness.db
+        .select()
+        .from(cloudroomThreads)
+        .all()
+        .find((row) => row.threadId === id);
+      expect(saved?.reasoning).toBe("high");
+      await closeCore();
+    });
+  });
+
+  it("keeps a Cloud spawn reasoning level the local catalog does not list", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps);
+      seedPrimaryHost(harness.deps, host.id);
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        restoreCommandCaptureAfterResponse: true,
+        modelsByProviderId: {
+          codex: {
+            models: [
+              availableModelFixture({
+                model: "gpt-cloud-other-model",
+                reasoningLevels: ["low", "high", "max"],
+                defaultReasoningLevel: "high",
+              }),
+            ],
+            selectedOnlyModels: [],
+          },
+        },
       });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/thread-defaults-cloud-model-reasoning-unlisted",
+      });
+      const closeCore = await startCloudCore(
+        harness.deps,
+        "gpt-cloud-no-medium",
+        ["low", "medium", "high", "max"],
+      );
+      const response = await harness.app.request("/api/v1/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          executionTarget: "cloud",
+          origin: "cli",
+          requestId: "cloud-reasoning-unlisted",
+          projectId: project.id,
+          providerId: "codex",
+          model: "gpt-cloud-no-medium",
+          reasoningLevel: "medium",
+          input: [{ type: "text", text: "Spawn in Cloud" }],
+          environment: { type: "project-default" },
+        }),
+      });
+
+      // The local catalog lists another model only, so it says nothing about this one: the wish stays unchanged.
+      expect(response.status).toBe(201);
+      const { id } = threadSchema.parse(await readJson(response));
+      const saved = harness.db
+        .select()
+        .from(cloudroomThreads)
+        .all()
+        .find((row) => row.threadId === id);
+      expect(saved?.reasoning).toBe("medium");
+      await closeCore();
     });
   });
 
