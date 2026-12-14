@@ -18,6 +18,7 @@ import {
 import { EarnSidebarCard } from "./ReferralsSettingsSection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useCloseMobileSidebar } from "@/components/ui/sidebar.js";
+import { useT } from "@/hooks/useLanguage";
 import { SettingsAccountMenu } from "./SettingsAccountMenu";
 import { useSettingsNavState } from "./settings-nav";
 import type { SettingsNavState } from "./settings-nav";
@@ -67,6 +68,7 @@ export function SettingsSidebarContent({
   navigation,
   testIdPrefix = "settings",
 }: SettingsSidebarContentProps) {
+  const t = useT();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const closeOnMobile = useCloseMobileSidebar();
@@ -204,7 +206,7 @@ export function SettingsSidebarContent({
                   index === selectedIndex && "bg-sidebar-accent",
                 )}
               >
-                <span className="block truncate">{result.label}</span>
+                <span className="block truncate">{t(result.label)}</span>
                 {result.path ? (
                   <span className="block truncate text-xs text-muted-foreground">
                     {result.path}
@@ -228,7 +230,7 @@ export function SettingsSidebarContent({
             <SectionSidebarRow
               key={group.id}
               active={activeGroup.id === group.id}
-              label={group.label}
+              label={t(group.label)}
               to={to}
             >
               <SectionSidebarIcon name={group.icon} />
