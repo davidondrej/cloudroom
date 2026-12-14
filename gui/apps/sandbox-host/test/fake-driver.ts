@@ -17,6 +17,8 @@ type Fake = {
   server?: Server;
   port: number;
   commands: string[];
+  /** Authorized POSTs Core received: path and parsed body. */
+  posts: { path: string; body: unknown }[];
 };
 
 const IMAGE_ENV =
@@ -55,6 +57,7 @@ export class FakeDriver implements Driver {
       coreUp: false,
       port: 0,
       commands: [],
+      posts: [],
     });
     return { created: true };
   }
@@ -74,10 +77,19 @@ export class FakeDriver implements Driver {
         )?.[1];
         const authorized =
           token && request.headers.authorization === `Bearer ${token}`;
-        response.writeHead(
-          fake.running && fake.coreUp ? (authorized ? 200 : 401) : 503,
-        );
-        response.end(JSON.stringify({ ready: true }));
+        let body = "";
+        request.on("data", (chunk: Buffer) => (body += chunk.toString()));
+        request.on("end", () => {
+          const up = fake.running && fake.coreUp;
+          if (up && authorized && request.method === "POST") {
+            fake.posts.push({
+              path: request.url ?? "",
+              body: body ? JSON.parse(body) : null,
+            });
+          }
+          response.writeHead(up ? (authorized ? 200 : 401) : 503);
+          response.end(JSON.stringify({ ready: true }));
+        });
       });
       await new Promise<void>((resolve) =>
         fake.server!.listen(0, "127.0.0.1", () => resolve()),

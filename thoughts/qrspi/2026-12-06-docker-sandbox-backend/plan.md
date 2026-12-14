@@ -943,13 +943,13 @@ Sections, each with exact commands:
 - [ ] On the Caddy host: `caddy validate --config /etc/caddy/Caddyfile` passes
 
 #### Manual
-- [ ] From the Mac on the LAN: `curl -s -o /dev/null -w '%{http_code}\n' -X POST https://sandbox.example.com/api/desktop/sandboxes` prints `401`
-- [ ] From a phone on mobile data with the VPN off, `https://sandbox.example.com/health` fails to resolve or gives 403
-- [ ] `curl -sv https://abc.sandbox.example.com/ 2>&1 | grep 'subject:'` shows the wildcard certificate
-- [ ] Mac, after the README steps: a new Cloud thread replies, and `docker ps --filter name=room-` on the VM shows its container
+- [x] From the Mac on the LAN: `curl -s -o /dev/null -w '%{http_code}\n' -X POST https://sandbox.example.com/api/desktop/sandboxes` prints `401`
+- [x] From a phone on mobile data with the VPN off, `https://sandbox.example.com/health` fails to resolve or gives 403
+- [x] `curl -sv https://abc.sandbox.example.com/ 2>&1 | grep 'subject:'` shows the wildcard certificate
+- [x] Mac, after the README steps: a new Cloud thread replies, and `docker ps --filter name=room-` on the VM shows its container
 - [ ] Two Cloud threads: `hostname` differs, and a file created in one thread's `/code` is absent in the other
 - [ ] A web preview from a sandbox thread opens on the Mac
-- [ ] An existing single-VM thread still answers
+- [x] An existing single-VM thread still answers
 - [ ] Load: 10 Cloud threads open with streams.
   The host's `ps -o rss= -p $(pgrep -f /opt/sandbox-host/main.js)` stays under 200 MB, and replies keep streaming.
 
@@ -1048,6 +1048,14 @@ Logins uploaded by the app are stored on the VM and pushed into every sandbox th
 
 Step 1 (the login store) and the `status`/`get`/`remove`/upload replies were built in Phase 3; this phase adds applying logins and the Docker test.
 
+Implemented 2026-12-14, done before Phase 4 because Phase 3's thread checks need a sandbox that can reply. Differences from the text below:
+- `applyLogins(target, logins, names?)` takes `{port, token}`, and `names` limits it to the login that changed, so a new Codex login does not send Claude again.
+- Host startup also applies the logins to every sandbox still awake, in the background: a sandbox that ran through a host restart or upgrade would otherwise keep missing them, because the app's wake of an awake sandbox does no startup.
+- `Sandboxes` gets the store through its constructor; `Sandboxes.awakeRecords()` lists the targets.
+- Failures log `{login_apply_failed, path, status}` or the error name, never a body.
+- A removed login is not taken out of running sandboxes.
+- Unit tests use the fake driver's Core, which now records the POSTs it gets; the Docker test is in `logins.test.ts` and also runs on the Mac with OrbStack.
+
 #### 1. Login store
 **File**: `gui/apps/sandbox-host/src/logins.ts`
 **Action**: create
@@ -1124,12 +1132,12 @@ export async function applyLogins(r: SandboxRecord, logins: Logins, core: (path:
 
 ### Verification
 #### Automated
-- [ ] `pnpm --filter @cloudroom/sandbox-host test` passes on the Mac (unit) and the test VM (Docker)
+- [x] `pnpm --filter @cloudroom/sandbox-host test` passes on the Mac (unit) and the test VM (Docker)
 - [ ] `pnpm --filter @cloudroom/sandbox-host typecheck`, `pnpm lint` and `pnpm format:check` pass
-- [ ] `grep -c 'sk-ant-' /var/lib/sandbox-host/logins.json` prints `0`
+- [x] `grep -c 'sk-ant-' /var/lib/sandbox-host/logins.json` prints `0`
 
 #### Manual
-- [ ] With Claude Code logged in on the Mac, a new sandbox thread runs Claude Code and replies with no login prompt
+- [x] With Claude Code logged in on the Mac, a new sandbox thread runs Claude Code and replies with no login prompt
 - [ ] Re-login Claude on the Mac; within about 1 min, an already awake sandbox thread keeps working without a restart
 
 ---

@@ -105,16 +105,17 @@ export async function startServer(
   const driver =
     options.driver ??
     new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });
-  const sandboxes = new Sandboxes(
-    config,
-    driver,
-    options.readyTimeoutMs ? { readyTimeoutMs: options.readyTimeoutMs } : {},
-  );
+  const logins = new Logins(config.dataDir);
+  await logins.load();
+  const sandboxes = new Sandboxes(config, driver, {
+    logins,
+    ...(options.readyTimeoutMs
+      ? { readyTimeoutMs: options.readyTimeoutMs }
+      : {}),
+  });
   // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
   if (config.mode === "sandboxes") await sandboxes.init();
   else await sandboxes.load();
-  const logins = new Logins(config.dataDir);
-  await logins.load();
   const host: Host = {
     config,
     account: await loadAccount(config),

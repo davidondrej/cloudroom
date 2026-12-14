@@ -2,11 +2,15 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.js";
+import { DEFAULTS } from "../src/config.js";
+import { DockerDriver } from "../src/driver/docker.js";
 import { HttpError } from "../src/http.js";
 import { Logins } from "../src/logins.js";
-import { startHost, type TestHost } from "./helpers.js";
+import { containerName } from "../src/sandboxes.js";
+import { FakeDriver } from "./fake-driver.js";
+import { hasDocker, startHost, type TestHost } from "./helpers.js";
 
 // Fake, never valid.
 const CLAUDE = JSON.stringify({
@@ -87,4 +91,104 @@ it("shows an uploaded login as connected to the app", async () => {
   });
   await directory.removeLogin("claude");
   expect((await directory.logins()).claude).toBe(false);
+});
+
+it("writes the logins into a sandbox at wake, and a changed one into every awake sandbox", async () => {
+  const logged: string[] = [];
+  const capture = (...args: unknown[]) => logged.push(args.join(" "));
+  const log = vi.spyOn(console, "log").mockImplementation(capture);
+  const error = vi.spyOn(console, "error").mockImplementation(capture);
+  const driver = new FakeDriver();
+  const host = await startHost({ mode: "sandboxes" }, { driver });
+  hosts.push(host);
+  try {
+    const directory = new SandboxDirectory(async () => ({
+      website: host.url,
+      userId: host.account.id,
+      token: host.account.sandboxToken,
+    }));
+    await directory.saveLogin("claude", CLAUDE);
+    await directory.saveLogin("hermes", "{}");
+    await directory.connection(
+      "thr_login_a",
+      { id: "proj_test", repository: null, folder: "test" },
+      true,
+    );
+    const record = host.host.sandboxes.record("thr_login_a")!;
+    const posts = driver.sandboxes.get(`room-${record.id}`)!.posts;
+    expect(posts.map((each) => each.path)).toEqual([
+      "/v1/accounts/claude/token",
+      "/v1/accounts/claude/switched",
+    ]);
+    expect(posts[0]!.body).toMatchObject({
+      token: `sk-ant-oat01-${"a".repeat(40)}`,
+      plan: "max",
+      request_id: expect.stringMatching(/^sbx-[a-f0-9]{16}$/),
+    });
+
+    // A new Codex login reaches the awake sandbox without a wake; Claude is not sent again.
+    posts.length = 0;
+    await directory.saveLogin("codex", JSON.stringify({ tokens: { a: 1 } }));
+    await vi.waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts).toEqual([
+      { path: "/v1/accounts/codex/import", body: { tokens: { a: 1 } } },
+      { path: "/v1/accounts/codex/switched", body: {} },
+    ]);
+
+    // After a restart, the sandbox still running gets the logins again.
+    posts.length = 0;
+    await host.stop({ keepData: true });
+    hosts.splice(hosts.indexOf(host), 1);
+    const restarted = await startHost({}, { driver, dataDir: host.dataDir });
+    hosts.push(restarted);
+    await vi.waitFor(() => expect(posts).toHaveLength(4));
+    expect(posts.map((each) => each.path)).toEqual([
+      "/v1/accounts/claude/token",
+      "/v1/accounts/claude/switched",
+      "/v1/accounts/codex/import",
+      "/v1/accounts/codex/switched",
+    ]);
+  } finally {
+    log.mockRestore();
+    error.mockRestore();
+    await driver.close();
+  }
+  expect(logged.join("\n")).not.toContain("sk-ant-");
+});
+
+/** Where Core keeps the Claude token: claude::token_path in core/src/runtime/claude.rs, under the image's state dir. */
+const CORE_CLAUDE_TOKEN = "/var/lib/cloudroom/history/claude-oauth-token";
+
+describe.skipIf(!hasDocker)("logins in a real sandbox (runc)", () => {
+  it("gives a new sandbox's Core the uploaded Claude token", async () => {
+    const driver = new DockerDriver();
+    await driver.pull(DEFAULTS.image);
+    const host = await startHost(
+      { mode: "sandboxes", driver: "runc" },
+      { driver },
+    );
+    hosts.push(host);
+    const thread = `thr_login_docker${process.pid}`;
+    try {
+      const directory = new SandboxDirectory(async () => ({
+        website: host.url,
+        userId: host.account.id,
+        token: host.account.sandboxToken,
+      }));
+      await directory.saveLogin("claude", CLAUDE);
+      await directory.connection(
+        thread,
+        { id: "proj_test", repository: null, folder: "test" },
+        true,
+      );
+      const name = containerName(host.host.sandboxes.record(thread)!);
+      const token = await driver.readFile(name, CORE_CLAUDE_TOKEN);
+      expect(
+        token?.toString().startsWith(`sk-ant-oat01-${"a".repeat(40)}`),
+      ).toBe(true);
+    } finally {
+      const record = host.host.sandboxes.record(thread);
+      if (record) await driver.remove(containerName(record));
+    }
+  }, 900_000);
 });

@@ -171,3 +171,97 @@ function same(a: string, b: string): boolean {
   const right = Buffer.from(b);
   return left.length === right.length && timingSafeEqual(left, right);
 }
+
+/** The logins Core can take through its own routes. The others are stored and reported only (research Q9). */
+export const APPLIED_LOGINS = new Set<LoginName>(["claude", "codex", "pi"]);
+
+const CORE_TIMEOUT_MS = 30_000;
+/** Core's rule for a Claude plan name. */
+const PLAN = /^[a-z_]{1,32}$/;
+
+/** Where one sandbox's Core answers on the loopback. */
+export type CoreTarget = { port: number; token: string };
+
+type ClaudeLogin = { token?: unknown; plan?: unknown; apiKey?: unknown };
+
+function parse(value: string | null): Record<string, unknown> | null {
+  if (!value) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const requestId = () => `sbx-${randomBytes(8).toString("hex")}`;
+
+/** Writes the stored logins into one awake sandbox through Core's routes. A failed step is logged, by name and
+ *  status only, and the next goes on. `names` limits it to the logins that just changed. */
+export async function applyLogins(
+  target: CoreTarget,
+  logins: Logins,
+  names: ReadonlySet<LoginName> = APPLIED_LOGINS,
+): Promise<void> {
+  const core = async (name: LoginName, path: string, body: unknown = {}) => {
+    try {
+      const response = await fetch(`http://127.0.0.1:${target.port}${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${target.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(CORE_TIMEOUT_MS),
+      });
+      await response.body?.cancel();
+      if (response.ok) return true;
+      console.error(
+        JSON.stringify({
+          login_apply_failed: name,
+          path,
+          status: response.status,
+        }),
+      );
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          login_apply_failed: name,
+          path,
+          error: error instanceof Error ? error.name : "error",
+        }),
+      );
+    }
+    return false;
+  };
+
+  const claude = names.has("claude")
+    ? (parse(logins.get("claude")) as ClaudeLogin | null)
+    : null;
+  if (claude) {
+    const written =
+      typeof claude.token === "string"
+        ? await core("claude", "/v1/accounts/claude/token", {
+            request_id: requestId(),
+            token: claude.token,
+            ...(typeof claude.plan === "string" && PLAN.test(claude.plan)
+              ? { plan: claude.plan }
+              : {}),
+          })
+        : typeof claude.apiKey === "string"
+          ? await core("claude", "/v1/accounts/claude/key", {
+              request_id: requestId(),
+              api_key: claude.apiKey,
+            })
+          : false;
+    if (written) await core("claude", "/v1/accounts/claude/switched");
+  }
+  const codex = names.has("codex") ? parse(logins.get("codex")) : null;
+  if (codex && (await core("codex", "/v1/accounts/codex/import", codex))) {
+    await core("codex", "/v1/accounts/codex/switched");
+  }
+  const pi = names.has("pi") ? parse(logins.get("pi")) : null;
+  if (pi) await core("pi", "/v1/accounts/pi/import", pi);
+}

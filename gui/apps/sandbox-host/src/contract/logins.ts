@@ -1,6 +1,7 @@
 // POST /api/desktop/logins: the harness logins the app uploads for its sandboxes.
-// They are stored encrypted and reported as connected; putting them into sandboxes comes with Phase 5.
+// They are stored encrypted, and a changed Claude, Codex or Pi login is written into every awake sandbox.
 import type { Host } from "../context.js";
+import { APPLIED_LOGINS, applyLogins, isLoginName } from "../logins.js";
 
 export async function handleLogins(
   host: Host,
@@ -21,7 +22,17 @@ export async function handleLogins(
       return { removed: true };
     default:
       // An upload, with no action: {name, value, chosen?, accountMode?, envId?, thread?}. The optional fields are ignored.
-      await host.logins.put(input.name, input.value);
+      if (
+        (await host.logins.put(input.name, input.value)) &&
+        isLoginName(input.name) &&
+        APPLIED_LOGINS.has(input.name)
+      ) {
+        // In the background: the app's upload does not wait on every sandbox.
+        const changed = new Set([input.name]);
+        for (const record of host.sandboxes.awakeRecords()) {
+          void applyLogins(record, host.logins, changed);
+        }
+      }
       return { saved: true };
   }
 }

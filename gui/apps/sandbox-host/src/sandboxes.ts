@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Config } from "./config.js";
 import type { Driver } from "./driver/index.js";
 import { HttpError } from "./http.js";
+import { applyLogins, type Logins } from "./logins.js";
 import { readJson, writeJson } from "./state.js";
 
 export type ViewState =
@@ -94,13 +95,15 @@ export class Sandboxes {
   private pulling: Promise<void> = Promise.resolve();
 
   private readonly readyTimeoutMs: number;
+  private readonly logins: Logins | null;
 
   constructor(
     private readonly config: Config,
     private readonly driver: Driver,
-    options: { readyTimeoutMs?: number } = {},
+    options: { readyTimeoutMs?: number; logins?: Logins } = {},
   ) {
     this.readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
+    this.logins = options.logins ?? null;
   }
 
   private get folder() {
@@ -111,13 +114,21 @@ export class Sandboxes {
     return writeJson(join(this.folder, `${record.id}.json`), record);
   }
 
-  /** Loads records, starts the image pull, and marks records whose container is no longer running as asleep. */
+  /** Loads records, starts the image pull, marks records whose container is no longer running as asleep,
+   *  and writes the stored logins into the ones still running. */
   async init(): Promise<void> {
     this.startPull();
     await this.load();
     await this.reconcile().catch((error: unknown) =>
       console.error(JSON.stringify({ reconcile_failed: String(error) })),
     );
+    // Sandboxes that ran through a restart may have missed a login change; in the background.
+    const logins = this.logins;
+    if (logins) {
+      for (const record of this.awakeRecords()) {
+        void applyLogins({ port: record.port, token: record.token }, logins);
+      }
+    }
   }
 
   private startPull(): void {
@@ -196,6 +207,13 @@ export class Sandboxes {
         origin: this.origin(record),
         token: record.token,
       }));
+  }
+
+  /** Every sandbox Core is running in now. */
+  awakeRecords(): SandboxRecord[] {
+    return [...this.records.values()].filter(
+      (record) => record.state === "awake",
+    );
   }
 
   record(thread: string): SandboxRecord | undefined {
@@ -309,6 +327,11 @@ export class Sandboxes {
           JSON.stringify({ core_not_ready: name, log: tail?.output ?? null }),
         );
         throw new HttpError(503, START_FAILED, "sandbox_outage");
+      }
+      // Before answering, so the thread's first prompt already has the logins. A resume gets them again,
+      // since they may have changed while the sandbox slept.
+      if (this.logins) {
+        await applyLogins({ port, token: record.token }, this.logins);
       }
       record.state = "awake";
       record.generation += 1;
