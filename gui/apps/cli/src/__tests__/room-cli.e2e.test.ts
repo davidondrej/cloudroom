@@ -38,6 +38,12 @@ describe("Cloudroom CLI isolation and message delivery", () => {
       if (path === "/api/v1/system/config")
         return reply({ dataDir: directory });
       if (path === "/api/v1/plugins") return reply({ plugins: [] });
+      if (path === "/api/v1/plugins/contributions")
+        return reply({
+          cliCommands: [
+            { pluginId: "secrets", name: "secret", summary: "Secrets", commands: [] },
+          ],
+        });
       if (path === "/api/v1/threads") return reply([]);
       if (path === "/api/v1/hosts") return;
       if (path === "/api/v1/threads/thr_cloud/timeline")
@@ -145,6 +151,17 @@ describe("Cloudroom CLI isolation and message delivery", () => {
     expect(result.stdout).toContain("Usage: room-cli");
     expect(result.stdout).toContain("Cloudroom CLI - manage your local and cloud agents");
     expect(result.stdout).toContain("ROOM_SERVER_URL");
+  });
+
+  it.each([
+    ["projct", "project"],
+    ["secrets", "secret"],
+  ])("suggests %s without changing the unknown-command exit code", async (typed, suggestion) => {
+    const error = await run([typed]).catch((caught: { code: number; stderr: string }) => caught);
+    expect(error).toMatchObject({
+      code: 1,
+      stderr: `error: unknown command '${typed}'\nDid you mean '${suggestion}'?\n`,
+    });
   });
 
   it("accepts ROOM_THREAD_ID for a Cloud thread without a Local environment", async () => {

@@ -1437,59 +1437,278 @@ function printRunTable(runs: AutomationRunResponse[]): string {
 function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
-room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
-room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
-room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
-room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
-room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
-room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <ms>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
-room-cli loop pause <loopId> --project <id>
-room-cli loop resume <loopId> --project <id>
-room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
-room-cli loop runs <loopId> --project <id> [--limit <count>] [--output <runId>]
-room-cli loop delete <loopId> --project <id> --yes
-room-cli loop hook <loopId> --project <id>   Replace a webhook loop's secret URL
-room-cli loop review [--all]                List what loops did in the last 7 days (threads they started, script output, failures)
-room-cli loop review mark <itemId...> [--undo]
-room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]   Inside a loop run: record what it did and why (optional --next overrides only the next run on scheduled loops)
-room-cli loop scan-progress --data JSON   Inside a Workflow or Cyber scan: save its progress for the progress card
-room-cli loop settings [--stop-at-limit on|off] [--fallback on|off]   Cloud loops wait while their agent is at its plan limit; loops at a Claude or Codex limit switch to the other (both on by default)
+View
+  room-cli loop list       List a project's Local and Cloud loops.
+  room-cli loop show       Show loop details.
+  room-cli loop runs       List a loop's runs and their output.
+  room-cli loop templates  List ready-made loops.
+  room-cli loop review     Review what loops did in the last 7 days.
 
---prompt-file <path> reads --prompt from a UTF-8 file on create and update. Use it for multiline prompts on Windows.
-A path --environment or --new-environment worktree runs on the calling thread's machine; --host <name-or-id> picks another.
+Create
+  room-cli loop create     Create a scheduled, one-time, or webhook loop.
+  room-cli loop create --template <id>  Create a loop from a template.
+  room-cli wake            Wake this thread once with a timer or reminder.
+
+Control
+  room-cli loop update     Update a loop; omitted settings are kept.
+  room-cli loop pause      Pause a loop.
+  room-cli loop resume     Resume a loop.
+  room-cli loop run        Run a loop now.
+  room-cli loop hook       Replace a webhook loop's secret URL.
+  room-cli loop delete     Delete a loop.
+  room-cli loop settings   Read or change plan-limit behavior.
+
+Report
+  room-cli loop report         Record a run's outcome from inside its thread.
+  room-cli loop scan-progress  Save Workflow or Cyber scan progress.
+
+### Examples
+Daily cron loop:
+  room-cli loop create --project <id> --name "Daily deploy check" \\
+    --cron "0 8 * * *" --timezone Europe/Berlin \\
+    --prompt "Check the deploy" --provider <id> --model <model>
+
+One-time reminder:
+  room-cli wake 2h "check the deploy"
+
+Review results and report from inside a run:
+  room-cli loop review
+  room-cli loop report --outcome done --confidence high \\
+    --reason "Deploy checked" --action "No problems found"
+
+More: room-cli loop help-long
+  Flags, templates, priorities, Cloud, scripts, and settings.
+`;
+}
+
+function longHelpText(): string {
+  return `Loop commands (room-cli automation is the same command)
+
+room-cli loop list --project <id>
+  [--active]
+  [--limit <count>]
+  [--offset <n>]
+  Also lists the Cloud loops whose thread is in that project; --active leaves out paused
+  and finished ones, like done wakes
+
+room-cli loop create
+  --project <id>
+  --name <name>
+  (--cron <expr>
+   --timezone <tz>
+   | --every <duration>
+   | --at <datetime>
+   | --in <duration>
+   | --webhook)
+  (--prompt <text>
+   (--provider <id>
+    --model <model>
+    [--reasoning <level>]
+    | --agent <provider,model[,level]>...)
+   [--service-tier default|fast]
+   [--permission-mode accept-edits|auto|full]
+   | --script <inline>
+   | --script-file <path>
+   [--host <name-or-id>])
+  [--priority 1-4]
+
+room-cli wake <when> "<prompt>"
+  A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time
+  (same as loop wake)
+
+room-cli loop create
+  --template <id>
+  --project <id>
+  [--cloud|--local]
+  [any flag above]
+  Cloud on paid plans, Local by default on Free; the template fills in the rest
+
+room-cli loop templates
+  Ready-made loops, with their priority, schedule, and agent
+
+room-cli loop show <loopId>
+  --project <id>
+
+room-cli loop update <loopId>
+  --project <id>
+  [--name <name>]
+  [--priority 1-4]
+  [schedule flags]
+  [--prompt <text>]
+  [--provider <id>]
+  [--model <model>]
+  [--reasoning <level>]
+  [--agent <provider,model[,level]>...]
+  [--service-tier default|fast|none]
+  [--permission-mode accept-edits|auto|full]
+  [--target-thread <id>
+   | --environment <id-or-path>
+   | --new-environment worktree]
+  [--script <inline>
+   | --script-file <path>]
+  [--interpreter <name>]
+  [--timeout <ms>]
+  [--env-json <json>]
+  (omitted settings are kept; switching between agent and script replaces them)
+
+room-cli loop pause <loopId>
+  --project <id>
+room-cli loop resume <loopId>
+  --project <id>
+
+room-cli loop run <loopId>
+  --project <id>
+  [--idempotency-key <key>]
+
+room-cli loop runs <loopId>
+  --project <id>
+  [--limit <count>]
+  [--output <runId>]
+
+room-cli loop delete <loopId>
+  --project <id>
+  --yes
+
+room-cli loop hook <loopId>
+  --project <id>
+  Replace a webhook loop's secret URL
+
+room-cli loop review [--all]
+  List what loops did in the last 7 days (threads they started, script output, failures)
+
+room-cli loop review mark <itemId...> [--undo]
+
+room-cli loop report
+  --outcome done|acted|needs-you|failed
+  --confidence high|medium|low
+  --reason TEXT
+  [--action TEXT]...
+  [--next 15m|24h]
+  Inside a loop run: record what it did and why (optional --next overrides only the next
+  run on scheduled loops)
+
+room-cli loop scan-progress --data JSON
+  Inside a Workflow or Cyber scan: save its progress for the progress card
+
+room-cli loop settings
+  [--stop-at-limit on|off]
+  [--fallback on|off]
+  Cloud loops wait while their agent is at its plan limit; loops at a Claude or Codex
+  limit switch to the other (both on by default)
+
+--prompt-file <path> reads --prompt from a UTF-8 file on create and update. Use it for
+multiline prompts on Windows.
+A path --environment or --new-environment worktree runs on the calling thread's machine;
+--host <name-or-id> picks another.
 Priority is P1 (essential) to P4 (niche); loops start at P3, or at their template's.
-Cloud loops run on Cloudroom's servers, even while this Mac is off: every minute with a script, else at most every
-15 minutes. A --cron run starts a fresh Cloud thread in its own sandbox from that thread's project and agent;
---same-thread re-prompts the thread instead.
+Cloud loops run on Cloudroom's servers, even while this Mac is off: every minute with a
+script, else at most every 15 minutes. A --cron run starts a fresh Cloud thread in its own
+sandbox from that thread's project and agent; --same-thread re-prompts the thread instead.
 A one-time --at/--in run re-prompts the thread; --new-thread gives it a fresh one.
-A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
-A --script/--script-file runs first (60 s), in the loop's own sandbox with fresh threads, else in the thread's:
-no output skips the run (exit 0 or 1; other exit codes fail it, 3 in a row pause it), output is added to the prompt.
-A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create prints the URL once, and each run gets
-the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
-and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
-A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
-room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...] [--allow-mac | --no-allow-mac]
-A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
-JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
-"choice" | "score", "instructions": "...", "criteria": ...}}. The --act script then gets a JSON file path as $1:
-[{"item": ..., "answers": {"id": {"noul": 0.94} | {"choice": "x", "probabilities": {...}} | {"score": 1.2, ...}}}],
-and acts in code; each line it prints is saved as an action of the run. Up to 50 items a run, 60 s per script. Make
-both scripts safe to run twice: print only items not yet handled. loop update takes --jev, --act and --act-file too.
---secrets picks the only API keys (Settings → Cloud environment) a fresh-thread Cloud loop's runs and script get, plus
-.env for the project's .env files: pick just what it needs, like --secrets SENTRY_TOKEN,.env, or none. Without it, all.
-Mac access (room-cli mac) is separate: pass --allow-mac or --no-allow-mac (defaults to off when secrets are picked, on
-when all). Changing --secrets does not change Mac access. A Cloud thread without Mac access can't enable it on a loop.
-A Cloud loop belongs to its project: it saves the project's GitHub repo, .env files and agent, and needs no thread.
-Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts one Cloud thread.
-room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
+A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update
+changes it. Repeat --agent (2-8 times) instead for agents that take turns, one per run in
+order; one that can't run is skipped for the next, and one --agent ends the turns.
+A --script/--script-file runs first (60 s), in the loop's own sandbox with fresh threads,
+else in the thread's: no output skips the run (exit 0 or 1; other exit codes fail it, 3 in
+a row pause it), output is added to the prompt.
+A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create prints the
+URL once, and each run gets the requests that arrived as data. Cloud runs start within
+seconds; this Mac checks for Local ones about once a minute, and they wait while it is off.
+A Local webhook loop made here starts paused: a person turns it on in Loops.
+A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less
+with a long prompt: send bigger reports as a link or in parts.
+
+room-cli loop create --cloud
+  --project <id>
+  --name <name>
+  --prompt <text>
+  (--cron <expr>
+   --timezone <tz>
+   | --at <datetime>
+   | --in <duration>
+   | --webhook)
+  [--new-thread
+   | --same-thread]
+  [--script <inline>
+   | --script-file <path>]
+  [--if-changed [branch]]
+  [--backoff [--max-interval 24h]]
+  [--provider <id>]
+  [--model <model>]
+  [--reasoning <level>]
+  [--agent <provider,model[,level]>...]
+  [--priority 1-4]
+  [--secrets <KEY,.env|none|all>]
+  [--allow-mac
+   | --no-allow-mac]
+
+room-cli loop create --cloud
+  --project <id>
+  --name <name>
+  --cron <expr>
+  --timezone <tz>
+  --script-file <path>
+  --jev <questions.json>
+  (--act-file <path>
+   | --act <inline>)
+  [--secrets ...]
+  [--allow-mac
+   | --no-allow-mac]
+
+A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script
+prints items, one per line, JSON objects best. Jev, a fast decision model, answers the --jev
+questions for each item: {"id": {"type": "noul" | "choice" | "score", "instructions": "...",
+"criteria": ...}}. The --act script then gets a JSON file path as $1:
+[{"item": ..., "answers": {"id": {"noul": 0.94} | {"choice": "x", "probabilities": {...}}
+| {"score": 1.2, ...}}}], and acts in code; each line it prints is saved as an action of
+the run. Up to 50 items a run, 60 s per script. Make both scripts safe to run twice: print
+only items not yet handled. loop update takes --jev, --act and --act-file too.
+--secrets picks the only API keys (Settings → Cloud environment) a fresh-thread Cloud loop's
+runs and script get, plus .env for the project's .env files: pick just what it needs, like
+--secrets SENTRY_TOKEN,.env, or none. Without it, all.
+Mac access (room-cli mac) is separate: pass --allow-mac or --no-allow-mac (defaults to off
+when secrets are picked, on when all). Changing --secrets does not change Mac access. A
+Cloud thread without Mac access can't enable it on a loop.
+A Cloud loop belongs to its project: it saves the project's GitHub repo, .env files and
+agent, and needs no thread.
+Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts one Cloud
+thread.
+
+room-cli loop list --cloud
+  [--thread <cloudThreadId>]
+  [--active]
+  All Cloud loops, in every project
+
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
-room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
-  (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
-room-cli loop delete <cloudLoopId> --yes
+
+room-cli loop runs <cloudLoopId>
+  [--limit <count>]
+  What each run did, from its loop report
+
+room-cli loop update <cloudLoopId>
+  [--name <name>]
+  [--priority 1-4]
+  [--prompt <text>]
+  [schedule flags]
+  [--script <inline>
+   | --script-file <path>
+   | --no-script]
+  [--if-changed [branch]
+   | --no-if-changed]
+  [--backoff [--max-interval 24h]
+   | --no-backoff]
+  [--provider <id>]
+  [--model <model>]
+  [--reasoning <level>]
+  [--agent <provider,model[,level]>...]
+  [--secrets <KEY,.env|none|all>]
+  [--allow-mac
+   | --no-allow-mac]
+  (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't
+  move)
+
+room-cli loop delete <cloudLoopId>
+  --yes
 `;
 }
 
@@ -2010,6 +2229,11 @@ export function registerAutomationCli(args: {
     summary: "Create and manage loops: scheduled agent and script runs, Local and Cloud (`room-cli automation` works too)",
     commands: [
       {
+        name: "help-long",
+        summary: "Show the full loop help, including all flags and Cloud options",
+        usage: "room-cli loop help-long",
+      },
+      {
         name: "list",
         summary: "List a project's Local and Cloud loops",
         usage:
@@ -2110,6 +2334,9 @@ export function registerAutomationCli(args: {
         const command = parsed.command;
         if (command === "help" || command === "--help" || command === "-h") {
           return { exitCode: 0, stdout: helpText() };
+        }
+        if (command === "help-long") {
+          return { exitCode: 0, stdout: longHelpText() };
         }
         if (command === "templates") {
           const { templates } = (await catalog.get({ refresh: true })).catalog;

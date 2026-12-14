@@ -113,7 +113,7 @@ export function registerListCommand(
   getUrl: () => string,
 ): void {
   parent
-    .command("list")
+    .command("list", { isDefault: true })
     .description(
       `List open (unarchived) threads, most recently updated first. The table shows ${TABLE_PAGE_LIMIT} and --json shows ${JSON_PAGE_LIMIT} unless you pass --limit or --all`,
     )

@@ -74,3 +74,27 @@ export function pluginProxyCandidate(cmd: string | undefined, coreNames: Readonl
   if (!cmd || cmd.startsWith("-") || coreNames.has(cmd)) return null;
   return cmd;
 }
+
+function levenshteinDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      current[j] = Math.min(
+        current[j - 1]! + 1,
+        previous[j]! + 1,
+        previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    previous = current;
+  }
+  return previous[b.length]!;
+}
+
+export function suggestCommand(input: string, candidates: readonly string[]): string | undefined {
+  const typed = input.toLowerCase();
+  return [...new Set(candidates)]
+    .map((name) => ({ name, distance: levenshteinDistance(typed, name.toLowerCase()) }))
+    .filter(({ distance }) => distance > 0 && distance <= (typed.length < 4 ? 1 : 2))
+    .sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name))[0]?.name;
+}

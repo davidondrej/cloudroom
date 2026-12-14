@@ -706,6 +706,73 @@ describe("public thread default routes", () => {
     });
   });
 
+  it("refuses a spawn reasoning level the model does not offer", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps);
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        restoreCommandCaptureAfterResponse: true,
+        modelsByProviderId: {
+          codex: {
+            models: [
+              availableModelFixture({
+                model: "gpt-no-medium",
+                reasoningLevels: ["low", "high", "max"],
+                defaultReasoningLevel: "high",
+              }),
+            ],
+            selectedOnlyModels: [],
+          },
+        },
+      });
+      const path = "/tmp/thread-defaults-model-reasoning";
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path,
+      });
+      const spawn = (reasoningLevel: string) =>
+        harness.app.request("/api/v1/threads", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            origin: "cli",
+            projectId: project.id,
+            providerId: "codex",
+            model: "gpt-no-medium",
+            reasoningLevel,
+            input: [{ type: "text", text: "Spawn" }],
+            environment: { type: "reuse", environmentId: environment.id },
+          }),
+        });
+
+      // Codex offers medium, this model does not: the spawn fails at create instead of in its first turn.
+      const refused = await spawn("medium");
+      expect(refused.status).toBe(400);
+      expect(await readJson(refused)).toMatchObject({
+        code: "invalid_request",
+        message:
+          'Reasoning level "medium" is not supported by model "gpt-no-medium". Supported reasoning levels: low, high, max.',
+      });
+
+      // A level the model offers still starts, unchanged.
+      const accepted = await spawn("high");
+      expect(accepted.status).toBe(201);
+      const { id } = threadSchema.parse(await readJson(accepted));
+      const { command } = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" && command.threadId === id,
+      );
+      expect(command).toMatchObject({ options: { reasoningLevel: "high" } });
+    });
+  });
+
   it("creates from displayed execution values when only the provider has a client source", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps);

@@ -3,6 +3,7 @@ import { Command } from "commander";
 import {
   CORE_COMMAND_GROUPS,
   selectCommandGroups,
+  suggestCommand,
   type CommandGroupDeps,
 } from "../command-groups.js";
 
@@ -30,6 +31,18 @@ describe("selectCommandGroups", () => {
         `firstArg=${String(firstArg)}`,
       ).toEqual(ALL_GROUP_NAMES);
     }
+  });
+});
+
+describe("suggestCommand", () => {
+  it("suggests core and plugin commands for close typos", () => {
+    expect(suggestCommand("projct", ["project", "thread"])).toBe("project");
+    expect(suggestCommand("secrets", ["secret", "thread"])).toBe("secret");
+  });
+
+  it("does not suggest unrelated or identical names", () => {
+    expect(suggestCommand("completely-unrelated", ["project", "secret"])).toBeUndefined();
+    expect(suggestCommand("project", ["project"])).toBeUndefined();
   });
 });
 

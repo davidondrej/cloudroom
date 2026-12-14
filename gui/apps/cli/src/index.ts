@@ -6,6 +6,7 @@ import {
   isTopLevelHelp,
   pluginProxyCandidate,
   selectCommandGroups,
+  suggestCommand,
   type CommandGroupDeps,
 } from "./command-groups.js";
 import type { CliRuntimeContext } from "./context-env.js";
@@ -28,6 +29,21 @@ const cli = new Command()
   .version(formatCloudroomVersion(resolveRoomCliVersion()));
 
 const CORE_NAMES: ReadonlySet<string> = new Set([...CORE_COMMAND_GROUPS.map((g) => g.name), "help"]);
+const discoveredPluginCommands = new Set<string>();
+
+cli.configureOutput({
+  outputError: (message, write) => {
+    const unknown = /^error: unknown command '([^']+)'/u.exec(message);
+    if (!unknown || pluginProxyCandidate(unknown[1], CORE_NAMES) === null) {
+      write(message);
+      return;
+    }
+    write(`error: unknown command '${unknown[1]}'\n`);
+    const suggestion = suggestCommand(unknown[1], [...CORE_NAMES, ...discoveredPluginCommands]);
+    if (suggestion) write(`Did you mean '${suggestion}'?\n`);
+  },
+});
+
 // Undici requires globalThis.File (Node 20+); guard before lazy-importing it so older Node gets a clear error instead of a minified stack (#1800).
 const supportsUndici = typeof globalThis.File === "function";
 
@@ -66,6 +82,7 @@ async function dispatchPluginCli(name: string, getUrl: () => string): Promise<nu
   const initial = await loadList(false);
   // Stop on discovery failure instead of falling through to Commander's misleading "unknown command" (#1494).
   if (initial === undefined) return 1;
+  for (const contribution of initial) discoveredPluginCommands.add(contribution.name);
 
   let hit = proxy.findPluginCliCommand(initial, name);
   // If a known plugin is still starting/reloading, retry once or surface its status instead of "unknown command" (#1930).

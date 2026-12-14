@@ -170,7 +170,7 @@ export function registerProjectCommands(
   registerSourceSubcommands(project, getUrl);
 
   project
-    .command("list")
+    .command("list", { isDefault: true })
     .description("List projects")
     .option("--include-personal", "Include the personal project")
     .option("--hidden", "List only projects hidden from the sidebar")

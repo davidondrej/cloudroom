@@ -2895,6 +2895,51 @@ it("a bare number, PowerShell's unquoted 1d, says to use 24h instead of making a
   expect(create).not.toHaveBeenCalled();
 });
 
+describe("loop help", () => {
+  function registerHelpCli(): PluginCliRegistration {
+    let cli: PluginCliRegistration | undefined;
+    registerAutomationCli({
+      bb: { sdk: {} as never, cli: { register: (r) => void (cli = r) } },
+      service: {} as never,
+    });
+    return cli!;
+  }
+
+  it("shows a short grouped overview with working examples", async () => {
+    const cli = registerHelpCli();
+    const short = (await cli.run(["--help"], {})).stdout!;
+
+    expect(short).toContain("View\n");
+    expect(short).toContain("Create\n");
+    expect(short).toContain("Control\n");
+    expect(short).toContain("Report\n");
+    expect(short).toContain("### Examples\n");
+    expect(short).toContain('--cron "0 8 * * *" --timezone Europe/Berlin');
+    expect(short).toContain('room-cli wake 2h "check the deploy"');
+    expect(short).toContain("room-cli loop review\n");
+    expect(short).toContain("room-cli loop report --outcome done");
+    expect(short).toContain("More: room-cli loop help-long");
+    expect(short).not.toContain("A Jev loop runs no agent");
+    expect(short.split("\n").every((line) => line.length < 120)).toBe(true);
+    expect((await cli.run([], {})).stdout).toBe(short);
+    expect((await cli.run(["help"], {})).stdout).toBe(short);
+  });
+
+  it("keeps the detailed flags and explanations in help-long", async () => {
+    const cli = registerHelpCli();
+    const long = (await cli.run(["help-long"], {})).stdout!;
+
+    expect(long).toContain("--prompt-file <path> reads --prompt from a UTF-8 file");
+    expect(long).toContain("Priority is P1 (essential) to P4 (niche)");
+    expect(long).toContain("A Jev loop runs no agent");
+    expect(long).toContain("[--secrets <KEY,.env|none|all>]");
+    expect(long).toContain("[--stop-at-limit on|off]");
+    expect(long).toContain("Cloud loops run on Cloudroom's servers");
+    expect(long).toContain("[--permission-mode accept-edits|auto|full]");
+    expect(long.split("\n").every((line) => line.length < 120)).toBe(true);
+  });
+});
+
 describe("automation CLI --script-file", () => {
   type FileReadCall = { hostId: string | undefined; path: string; rootPath?: string };
 
@@ -4643,7 +4688,8 @@ describe("workflow scan cleanup (#3076)", () => {
     const scan = join(dir, "scan");
     const run = (...args: string[]) =>
       spawnSync("python3", [join(import.meta.dirname, "../skills/workflow-scan/extract.py"), ...args], {
-        env: { ...process.env, HOME: dir },
+        // System Python otherwise creates ~/Library/Caches/com.apple.python in this fake home on macOS.
+        env: { ...process.env, HOME: dir, PYTHONDONTWRITEBYTECODE: "1" },
       }).status;
     expect(run("index", scan, "--days", "1")).toBe(0);
     await mkdir(nested, { recursive: true });

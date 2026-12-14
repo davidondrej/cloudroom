@@ -294,7 +294,7 @@ export function registerEnvironmentCommands(
     );
 
   env
-    .command("list")
+    .command("list", { isDefault: true })
     .description("List environments, including destroyed ones when requested")
     .option("--project <id>", "Only environments in this project")
     .option(
