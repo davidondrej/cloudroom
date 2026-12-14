@@ -1,40 +1,27 @@
-// POST /api/desktop/logins: the harness logins the app uploads for its sandboxes. Phase 1 accepts and discards them.
-
-/** The names the hosted `status` reply lists (research Q9). */
-const NAMES = [
-  "claude",
-  "codex",
-  "pi",
-  "opencode",
-  "hermes",
-  "devin",
-  "antigravity",
-  "kimi",
-  "agent-zero",
-  "openclaw",
-  "github",
-  "cursor",
-  "environment",
-  "mcp",
-];
+// POST /api/desktop/logins: the harness logins the app uploads for its sandboxes.
+// They are stored encrypted and reported as connected; putting them into sandboxes comes with Phase 5.
+import type { Host } from "../context.js";
 
 export async function handleLogins(
+  host: Host,
   input: Record<string, unknown>,
 ): Promise<unknown> {
   switch (input.action) {
     case "status":
-      return Object.fromEntries(NAMES.map((name) => [name, false]));
+      return host.logins.status();
     case "get":
-      return { value: null };
+      return { value: host.logins.get(input.name) };
     case "github":
       return { account: null };
     case "deepapi":
       // The app accepts only a null key or a key of letters, digits, `_` and `-`.
       return { key: null, enabled: false };
     case "remove":
+      await host.logins.remove(input.name);
       return { removed: true };
     default:
-      // An upload, with no action: {name, value, chosen?, accountMode?, envId?, thread?}.
+      // An upload, with no action: {name, value, chosen?, accountMode?, envId?, thread?}. The optional fields are ignored.
+      await host.logins.put(input.name, input.value);
       return { saved: true };
   }
 }

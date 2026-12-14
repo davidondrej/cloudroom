@@ -786,6 +786,22 @@ Caddy terminates TLS for `sandbox.example.com` and `*.sandbox.example.com`, LAN 
 sandbox-host routes sandbox hosts to their loopback ports, including SSE and WebSocket upgrades.
 This is the first phase where the Mac app runs threads in sandboxes.
 
+Implemented 2026-12-14. Differences from the text below:
+- The request and upgrade handlers are in `server.ts`, where Phase 1 put the server; `main.ts` only parses the command line.
+- `sandboxFor` returns `api`, `unknown` or the sandbox, so an unknown name under the domain gets 404 instead of reaching the API. It needs `Sandboxes.byId`. With an empty `sandboxDomain` every request is the API.
+- `origin(r)` already returned the https form from Phase 2.
+- The proxy drops hop-by-hop headers both ways, stops Core's side when the app closes a stream, and answers a failed upgrade with 502 before closing. Sandbox requests are not logged.
+- `isActivity`: any GET other than the listed polls and SSE counts as activity.
+- `close()` also ends upgraded sockets, which the HTTP server no longer tracks.
+- `proxy.test.ts` also covers a 502 when Core does not answer, and that the API still answers on its own host.
+- The unit uses `Group=sandbox-host` with `SupplementaryGroups=docker`, `ExecStart=/usr/bin/env node` (Node is in `/usr/local/bin` on sandbox-vm), `ProtectHome` and `UMask=0077`.
+- The README keeps the Mac dev host's `account.json`: the Mac sync folder is bound to `[VM Core url, account id]`, and a new id makes sync refuse it, as in Phase 1.
+- Checked on sandbox-vm against a real sandbox with `Host: <id>.sandbox.example.com`: `capabilities` 200 through the proxy (1.5 ms over direct), 401 without the Core token, and the API 401 on `sandbox.example.com`.
+- Phase 5's login store (step 1, `src/logins.ts`) came forward: the app refuses to send in a Cloud thread until `logins status` reports `claude:true`, so with Phase 1's all-false stub no Cloud thread could start. Uploads are stored encrypted and reported; nothing puts them into sandboxes yet, so Claude Code in a sandbox has no login until Phase 5. A value that no longer decrypts is dropped and logged, not fatal. The plan's 512 KiB cap is not applied; the 1 MiB body limit is.
+- The app saves the `websiteUrl` it signed in through and keeps calling it, so moving from the Mac dev host needs Sign out and Sign in (README updated). It also skips re-uploading a login whose digest it already sent, until it restarts.
+- Requests for an unknown sandbox are logged with their path, never the query.
+- Two stub replies fixed after the first app run against the VM: `referrals` now carries `joined:false, link:null` (the Account page failed to parse it), and a corner-card event to `popups` gets `{ok:false}` (the app expects `ok`).
+
 ### Changes
 
 #### 1. Host-header proxy
@@ -922,7 +938,7 @@ Sections, each with exact commands:
 
 ### Verification
 #### Automated
-- [ ] `pnpm --filter @cloudroom/sandbox-host test` passes, including `proxy.test.ts`
+- [x] `pnpm --filter @cloudroom/sandbox-host test` passes, including `proxy.test.ts`
 - [ ] `pnpm --filter @cloudroom/sandbox-host typecheck`, `pnpm lint` and `pnpm format:check` pass
 - [ ] On the Caddy host: `caddy validate --config /etc/caddy/Caddyfile` passes
 
@@ -1029,6 +1045,8 @@ Skipped without Docker; runs with `NODE_ENV=test` and `idleMs: 1000`.
 Logins uploaded by the app are stored on the VM and pushed into every sandbox through Core's own login routes, so a new thread runs Claude Code without a separate login.
 
 ### Changes
+
+Step 1 (the login store) and the `status`/`get`/`remove`/upload replies were built in Phase 3; this phase adds applying logins and the Docker test.
 
 #### 1. Login store
 **File**: `gui/apps/sandbox-host/src/logins.ts`

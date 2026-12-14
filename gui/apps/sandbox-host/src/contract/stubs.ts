@@ -55,13 +55,17 @@ export const STUBS: Record<string, Stub> = {
     firstMessageAt: input.firstMessage ? now() : null,
   }),
   "bug-reports": () => ({ ok: true }),
-  popups: () => ({
-    closed: [],
-    shown_at: null,
-    credits: false,
-    cards: [],
-    corner: [],
-  }),
+  // A corner-card event ({corner, key, event}) gets ok:false, "not recorded", so the app does not show the card.
+  popups: (_action, input) =>
+    typeof input.corner === "string"
+      ? { ok: false }
+      : {
+          closed: [],
+          shown_at: null,
+          credits: false,
+          cards: [],
+          corner: [],
+        },
   "project-shares": () => ({
     shares: [],
     invites: [],
@@ -73,7 +77,7 @@ export const STUBS: Record<string, Stub> = {
   }),
   projects: () => ({ saved: 0 }),
   leaderboard: () => ({ available: false }),
-  referrals: () => ({ available: false }),
+  referrals: () => ({ available: false, joined: false, link: null }),
   gitlab: () => ({
     available: false,
     login: null,

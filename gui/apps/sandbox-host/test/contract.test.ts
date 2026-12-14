@@ -57,6 +57,21 @@ it("answers login checks in the shapes the app parses", async () => {
   expect(await directory.githubAccount()).toBeNull();
 });
 
+it("answers referrals and corner cards in the shapes the app parses", async () => {
+  const target = await host();
+  expect(await directoryFor(target).referrals("get")).toMatchObject({
+    available: false,
+    joined: false,
+    link: null,
+  });
+  const corner = await desktopCall(target, "popups", {
+    corner: "credits",
+    key: "k",
+    event: "shown",
+  });
+  expect(await corner.json()).toEqual({ ok: false });
+});
+
 it("answers every stubbed path with JSON, and an unknown path with not_supported", async () => {
   const target = await host();
   for (const path of Object.keys(STUBS)) {

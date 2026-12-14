@@ -202,6 +202,14 @@ export class Sandboxes {
     return this.records.get(thread);
   }
 
+  /** The sandbox behind host <id>.<sandboxDomain>. */
+  byId(id: string): SandboxRecord | undefined {
+    for (const record of this.records.values()) {
+      if (record.id === id) return record;
+    }
+    return undefined;
+  }
+
   /** Starts the thread's sandbox if needed and returns where its Core answers. One wake per thread at a time. */
   wake(thread: string): Promise<View> {
     const running = this.wakes.get(thread);

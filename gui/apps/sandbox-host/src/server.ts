@@ -5,17 +5,25 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import { authorized, loadAccount, SignInCodes } from "./auth.js";
 import type { Config } from "./config.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
 import type { Driver } from "./driver/index.js";
+import { Logins } from "./logins.js";
 import { Sandboxes } from "./sandboxes.js";
 import { handleLogins } from "./contract/logins.js";
 import { handleSandboxes } from "./contract/sandboxes.js";
 import { STUBS, VM_TOKEN_PATHS } from "./contract/stubs.js";
 import { desktop, redeem, signOut } from "./desktop.js";
 import { HttpError, readJson, sendJson } from "./http.js";
+import {
+  proxyRequest,
+  proxyUpgrade,
+  sandboxFor,
+  UNKNOWN_SANDBOX,
+} from "./proxy.js";
 
 /** Login uploads carry whole auth files; 1 MiB is ample. */
 const MAX_BODY = 1024 * 1024;
@@ -77,7 +85,7 @@ async function route(
     );
   }
   if (path === "logins") {
-    return sendJson(response, 200, await handleLogins(input));
+    return sendJson(response, 200, await handleLogins(host, input));
   }
   const stub = Object.hasOwn(STUBS, path) ? STUBS[path] : undefined;
   if (stub) return sendJson(response, 200, stub(action, input));
@@ -105,16 +113,32 @@ export async function startServer(
   // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
   if (config.mode === "sandboxes") await sandboxes.init();
   else await sandboxes.load();
+  const logins = new Logins(config.dataDir);
+  await logins.load();
   const host: Host = {
     config,
     account: await loadAccount(config),
     codes: new SignInCodes(),
     sandboxes,
+    logins,
   };
   const server = createServer((request, response) => {
+    const target = sandboxFor(
+      request.headers.host,
+      sandboxes,
+      config.sandboxDomain,
+    );
+    // Sandbox traffic is the user's own: it is not logged, and Core checks its Bearer token.
+    if (target.kind === "sandbox") {
+      return proxyRequest(request, response, target.record);
+    }
     const started = Date.now();
-    const log: Log = { path: "" };
-    route(host, request, response, log)
+    // Never the query: it can carry tokens.
+    const log: Log = { path: (request.url ?? "/").split("?")[0] ?? "/" };
+    (target.kind === "unknown"
+      ? Promise.reject(new HttpError(404, UNKNOWN_SANDBOX))
+      : route(host, request, response, log)
+    )
       .catch((error: unknown) => {
         const status = error instanceof HttpError ? error.status : 500;
         if (status === 500) {
@@ -138,6 +162,25 @@ export async function startServer(
         );
       });
   });
+  // Upgraded sockets leave the HTTP server's own tracking; close() ends them here.
+  const upgraded = new Set<Duplex>();
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex, head) => {
+    upgraded.add(socket);
+    socket.on("close", () => upgraded.delete(socket));
+    const target = sandboxFor(
+      request.headers.host,
+      sandboxes,
+      config.sandboxDomain,
+    );
+    if (target.kind === "sandbox") {
+      proxyUpgrade(request, socket, head, target.record);
+    } else {
+      socket.destroy();
+    }
+  });
+  // SSE streams and terminals stay open for hours; a slow header still times out.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
   const { host: address, port } = parseListen(config.listen);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -149,6 +192,7 @@ export async function startServer(
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
+        for (const socket of upgraded) socket.destroy();
         server.close(() => resolve());
       }),
   };

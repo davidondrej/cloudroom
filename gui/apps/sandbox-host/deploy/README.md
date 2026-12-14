@@ -1,0 +1,186 @@
+# Deploying sandbox-host
+
+sandbox-host runs on one Linux VM next to Docker.
+Caddy on another host terminates TLS for `sandbox.example.com` and `*.sandbox.example.com` and forwards to the VM on port 8790.
+Both names resolve only on the LAN and the VPN.
+The Mac app signs in to `https://sandbox.example.com`, and each Cloud thread's Core answers at `https://<id>.sandbox.example.com`.
+
+Placeholders: `<VM_IP>` is the VM's LAN address, `<CADDY_IP>` the Caddy host's, `<LAN_CIDR>` and `<VPN_CIDR>` the networks allowed in.
+
+## 1. VM
+
+Ubuntu 24.04 with Docker Engine from docker.com (`docs.docker.com/engine/install/ubuntu`) and Node 24 (`command -v node` must find it for systemd).
+The `docker` group can control the whole machine, so only the service user is added to it.
+
+```sh
+sudo useradd -r -s /usr/sbin/nologin sandbox-host
+sudo usermod -aG docker sandbox-host
+sudo install -d -o sandbox-host -g sandbox-host -m 0700 /var/lib/sandbox-host
+```
+
+Build on any machine with the repo, then copy the one file to the VM:
+
+```sh
+cd gui && pnpm --filter @cloudroom/sandbox-host build
+scp apps/sandbox-host/dist/main.js apps/sandbox-host/deploy/sandbox-host.service <VM>:
+```
+
+On the VM:
+
+```sh
+sudo install -D -m 0644 ~/main.js /opt/sandbox-host/main.js
+sudo install -m 0644 ~/sandbox-host.service /etc/systemd/system/sandbox-host.service
+```
+
+Write `/var/lib/sandbox-host/config.json`.
+`vm` is the single-VM Core the app used before: copy `url` and `token` (and `gateToken` if present) from the Mac's `~/cloudroom-recordings/cloudroom.json.before-p1`, or reuse the `vm` block of a Mac dev host's `config.json`.
+Do not paste the token into a shell history: edit the file with `sudoedit`.
+
+```sh
+sudoedit /var/lib/sandbox-host/config.json
+```
+
+```json
+{
+  "listen": "0.0.0.0:8790",
+  "publicOrigin": "https://sandbox.example.com",
+  "sandboxDomain": "sandbox.example.com",
+  "email": "<your email>",
+  "mode": "sandboxes",
+  "driver": "runc",
+  "vm": { "url": "<from the backup>", "token": "<from the backup>" }
+}
+```
+
+```sh
+sudo chown sandbox-host:sandbox-host /var/lib/sandbox-host/config.json
+sudo chmod 0600 /var/lib/sandbox-host/config.json
+```
+
+Set the sign-in password: type it and press Enter (it is read from stdin, at least 8 characters).
+
+```sh
+sudo -u sandbox-host DATA_DIR=/var/lib/sandbox-host node /opt/sandbox-host/main.js set-password
+```
+
+If the app was signed in to another sandbox-host before (such as a dev host on the Mac), keep its account.
+The Mac's sync folder is bound to the account id, and a new id makes sync refuse the folder.
+Copy `account.json` from that host's data folder before the first start:
+
+```sh
+scp ~/sandbox-host-dev/account.json <VM>:
+```
+
+```sh
+sudo install -o sandbox-host -g sandbox-host -m 0600 ~/account.json /var/lib/sandbox-host/account.json
+rm ~/account.json
+```
+
+Start it, and allow port 8790 only from Caddy:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now sandbox-host
+journalctl -u sandbox-host -f
+sudo ufw allow from <CADDY_IP> to any port 8790 proto tcp
+```
+
+The log shows `{"listening":"0.0.0.0:8790","mode":"sandboxes"}` and, once the sandbox image is here, `{"image":"ready"}`.
+The first start downloads the image (about 9.5 GB).
+
+To update: rebuild, copy `main.js` again, and `sudo systemctl restart sandbox-host`.
+Running sandboxes keep running; the host finds them again from `/var/lib/sandbox-host/sandboxes`.
+
+## 2. Caddy
+
+The wildcard certificate needs a DNS challenge, so Caddy needs the DNS provider's module.
+On the Caddy host:
+
+```sh
+xcaddy build --with github.com/caddy-dns/<provider>
+sudo systemctl stop caddy
+sudo install -m 0755 caddy "$(command -v caddy)"
+caddy list-modules | grep dns.providers.<provider>
+```
+
+Create an API key at the DNS provider.
+Put it in Caddy's environment file, readable by root only (for the packaged service, `sudo systemctl edit caddy` and add `EnvironmentFile=/etc/caddy/dns.env`):
+
+```sh
+sudoedit /etc/caddy/dns.env   # DNS_API_TOKEN=<api key>
+sudo chmod 0600 /etc/caddy/dns.env
+```
+
+Add `Caddyfile.snippet` to `/etc/caddy/Caddyfile` with the placeholders filled in, then:
+
+```sh
+caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl start caddy
+journalctl -u caddy -f
+```
+
+The log shows `certificate obtained successfully` for `*.sandbox.example.com`.
+
+If the module does not work, get the certificate with `lego` and point Caddy at the files:
+
+```sh
+<PROVIDER>_API_KEY=<api key> lego --email <your email> --dns <provider> -d sandbox.example.com -d '*.sandbox.example.com' run
+```
+
+Then replace the `tls { … }` block with `tls /path/to/sandbox.example.com.crt /path/to/sandbox.example.com.key`, and renew with `lego … renew` before 90 days.
+
+## 3. DNS
+
+In the LAN DNS (router or Pi-hole) and in the VPN's DNS, point `sandbox.example.com` and `*.sandbox.example.com` to the Caddy host's LAN address.
+Do not create a public A record.
+
+Check from the Mac:
+
+```sh
+dig +short sandbox.example.com
+dig +short abc.sandbox.example.com
+```
+
+Both print the Caddy address.
+
+## 4. Mac
+
+Keep a copy of the app's settings for the undo step, if one is not kept already:
+
+```sh
+cp ~/.gui-cloudroom/cloudroom.json ~/cloudroom-recordings/cloudroom.json.before-p3
+```
+
+Point the app at the host, then quit and reopen it:
+
+```sh
+launchctl setenv CLOUDROOM_WEBSITE_URL https://sandbox.example.com
+```
+
+In the app, Disconnect from your own Core if it is connected, then Sign in with the password set above.
+An app already signed in to another host keeps calling that host, because `~/.gui-cloudroom/cloudroom.json` saves the `websiteUrl` it signed in through.
+Sign out first, then Sign in: `CLOUDROOM_WEBSITE_URL` applies only to a new sign-in.
+Check that the app now calls this host:
+
+```sh
+python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.gui-cloudroom/cloudroom.json")))["websiteUrl"])'
+```
+
+It must print `https://sandbox.example.com`.
+Check the preview helper's configuration:
+
+```sh
+grep '"website"' ~/.gui-cloudroom/cloudroom-preview/config.json
+```
+
+It must show `"website": "https://sandbox.example.com"`.
+If not, quit and reopen the app once more: the helper is set up when the app starts.
+
+## 5. Undo
+
+```sh
+launchctl unsetenv CLOUDROOM_WEBSITE_URL
+```
+
+Quit the app, copy the `cloudroom.json` backup back to `~/.gui-cloudroom/cloudroom.json`, and reopen it.
+On the VM, `sudo systemctl disable --now sandbox-host` stops new sandboxes; `docker ps -a --filter name=room-` lists the ones left.

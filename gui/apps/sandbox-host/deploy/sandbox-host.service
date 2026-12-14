@@ -1,0 +1,24 @@
+[Unit]
+Description=Cloudroom sandbox-host
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+User=sandbox-host
+Group=sandbox-host
+SupplementaryGroups=docker
+Environment=DATA_DIR=/var/lib/sandbox-host NODE_ENV=production
+# env finds Node 24 wherever it was installed (/usr/bin from NodeSource, /usr/local/bin from a tarball).
+ExecStart=/usr/bin/env node /opt/sandbox-host/main.js
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sandbox-host
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
