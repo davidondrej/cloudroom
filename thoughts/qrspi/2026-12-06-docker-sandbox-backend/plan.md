@@ -940,17 +940,17 @@ Sections, each with exact commands:
 #### Automated
 - [x] `pnpm --filter @cloudroom/sandbox-host test` passes, including `proxy.test.ts`
 - [ ] `pnpm --filter @cloudroom/sandbox-host typecheck`, `pnpm lint` and `pnpm format:check` pass
-- [ ] On the Caddy host: `caddy validate --config /etc/caddy/Caddyfile` passes
+- [x] On the Caddy host: `caddy validate --config /etc/caddy/Caddyfile` passes
 
 #### Manual
 - [x] From the Mac on the LAN: `curl -s -o /dev/null -w '%{http_code}\n' -X POST https://sandbox.example.com/api/desktop/sandboxes` prints `401`
 - [x] From a phone on mobile data with the VPN off, `https://sandbox.example.com/health` fails to resolve or gives 403
 - [x] `curl -sv https://abc.sandbox.example.com/ 2>&1 | grep 'subject:'` shows the wildcard certificate
 - [x] Mac, after the README steps: a new Cloud thread replies, and `docker ps --filter name=room-` on the VM shows its container
-- [ ] Two Cloud threads: `hostname` differs, and a file created in one thread's `/code` is absent in the other
-- [ ] A web preview from a sandbox thread opens on the Mac
+- [x] Two Cloud threads: `hostname` differs, and a file created in one thread's `/code` is absent in the other
+- [x] A web preview from a sandbox thread opens on the Mac
 - [x] An existing single-VM thread still answers
-- [ ] Load: 10 Cloud threads open with streams.
+- [x] Load: 10 Cloud threads open with streams.
   The host's `ps -o rss= -p $(pgrep -f /opt/sandbox-host/main.js)` stays under 200 MB, and replies keep streaming.
 
 ---
@@ -1138,7 +1138,7 @@ export async function applyLogins(r: SandboxRecord, logins: Logins, core: (path:
 
 #### Manual
 - [x] With Claude Code logged in on the Mac, a new sandbox thread runs Claude Code and replies with no login prompt
-- [ ] Re-login Claude on the Mac; within about 1 min, an already awake sandbox thread keeps working without a restart
+- [x] Re-login Claude on the Mac; within about 1 min, an already awake sandbox thread keeps working without a restart
 
 ---
 
