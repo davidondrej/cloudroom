@@ -1,5 +1,6 @@
-// sandbox-host: stands in for the Cloudroom website's /api/desktop/* API for one user, and runs each Cloud thread in its own sandbox.
-// `node dist/main.js set-password` reads one line from stdin and saves its hash in config.json.
+// sandbox-host: stands in for the Cloudroom website's /api/desktop/* API for the family's users, and runs each Cloud thread in its own sandbox.
+// `node dist/main.js set-password <email>` reads one line from stdin and saves its hash for that user.
+// `node dist/main.js add-user <email> [admin|user]` adds a user with no password yet.
 // Otherwise it serves. DATA_DIR holds config.json and the service's state.
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -8,13 +9,27 @@ import {
   defaultDataDir,
   kataMissing,
   loadConfig,
-  updateConfigFile,
   type Config,
 } from "./config.js";
 import { DockerDriver } from "./driver/docker.js";
 import { KVM_DEVICE, startServer } from "./server.js";
+import { Users } from "./users.js";
 
-async function setPassword(dataDir: string): Promise<void> {
+async function loadUsers(dataDir: string): Promise<Users> {
+  const users = new Users(await loadConfig(dataDir));
+  await users.load();
+  return users;
+}
+
+function fail(message: string): never {
+  console.error(JSON.stringify({ error: message }));
+  process.exit(1);
+}
+
+async function setPassword(dataDir: string, email: string): Promise<void> {
+  const users = await loadUsers(dataDir);
+  const user = users.byEmail(email);
+  if (!user) fail(`No user with email ${email}.`);
   const lines = createInterface({ input: process.stdin });
   let password = "";
   for await (const line of lines) {
@@ -25,8 +40,19 @@ async function setPassword(dataDir: string): Promise<void> {
   if (password.length < 8) {
     throw new Error("Use a password of at least 8 characters.");
   }
-  await updateConfigFile(dataDir, { passwordHash: hashPassword(password) });
+  user.passwordHash = hashPassword(password);
+  await users.update(user);
   console.log(JSON.stringify({ password: "saved" }));
+}
+
+async function addUser(
+  dataDir: string,
+  email: string,
+  role: string,
+): Promise<void> {
+  if (role !== "admin" && role !== "user") fail("Role is admin or user.");
+  const user = await (await loadUsers(dataDir)).create(email, role);
+  console.log(JSON.stringify({ user: user.id }));
 }
 
 /** Exits before serving when the kata driver has no Kata runtime or no KVM, rather than failing at the first wake. */
@@ -42,18 +68,27 @@ async function checkRuntime(config: Config): Promise<void> {
 
 const dataDir = defaultDataDir();
 if (process.argv[2] === "set-password") {
-  await setPassword(dataDir);
+  await setPassword(
+    dataDir,
+    process.argv[3] ?? fail("Usage: set-password <email>"),
+  );
+} else if (process.argv[2] === "add-user") {
+  await addUser(
+    dataDir,
+    process.argv[3] ?? fail("Usage: add-user <email> [admin|user]"),
+    process.argv[4] ?? "user",
+  );
 } else {
   const config = await loadConfig(dataDir);
   await checkRuntime(config);
-  if (!config.passwordHash) {
+  const running = await startServer(config);
+  if (!running.host.users.owner().passwordHash) {
     console.error(
       JSON.stringify({
-        warning: "No password set: sign-in is refused. Run set-password.",
+        warning: "No owner password set: run set-password <email>.",
       }),
     );
   }
-  const running = await startServer(config);
   console.log(
     JSON.stringify({
       listening: `${config.listen.replace(/:\d+$/, "")}:${running.port}`,

@@ -22,8 +22,8 @@ describe.skipIf(!hasDocker)(`wake (${TEST_DRIVER})`, () => {
     host = await startHost({ mode: "sandboxes" }, { driver });
     directory = new SandboxDirectory(async () => ({
       website: host.url,
-      userId: host.account.id,
-      token: host.account.sandboxToken,
+      userId: host.owner.id,
+      token: host.owner.sandboxToken,
     }));
   }, 900_000);
 
@@ -79,8 +79,8 @@ describe.skipIf(!hasDocker)(`wake (${TEST_DRIVER})`, () => {
     // A fresh directory knows the sandboxes only from the awake list.
     const fresh = new SandboxDirectory(async () => ({
       website: host.url,
-      userId: host.account.id,
-      token: host.account.sandboxToken,
+      userId: host.owner.id,
+      token: host.owner.sandboxToken,
     }));
     expect(
       await fresh.connection(THREAD_A, PROJECT, false, undefined, true),

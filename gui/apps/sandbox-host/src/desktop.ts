@@ -1,10 +1,10 @@
-// The app's sign-in: a password page stands in for the website's account login, then the app redeems a one-shot code
-// for the account, the single-VM connection and the sandbox token (gui/apps/server/src/services/cloudroom/account.ts).
+// The app's sign-in: an email and password page stands in for the website's account login, then the app redeems a one-shot code
+// for the account, the single-VM connection (owner only) and the sandbox token (gui/apps/server/src/services/cloudroom/account.ts).
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
-import { checkPassword, rotateToken } from "./auth.js";
 import type { Host } from "./context.js";
 import { HttpError, readText } from "./http.js";
+import type { User } from "./users.js";
 
 const CALLBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/cloudroom\/return$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -50,7 +50,7 @@ function page(response: ServerResponse, status: number, body: string): void {
 body { font: 15px/1.5 system-ui, sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; background: #111; color: #eee; }
 main { width: 320px; }
 h1 { font-size: 20px; margin: 0 0 16px; }
-input[type=password] { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid #444; border-radius: 8px; background: #1b1b1b; color: inherit; font: inherit; }
+input[type=email], input[type=password] { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid #444; border-radius: 8px; background: #1b1b1b; color: inherit; font: inherit; margin-bottom: 8px; }
 button { margin-top: 12px; width: 100%; padding: 10px 12px; border: 0; border-radius: 8px; background: #bfff00; color: #111; font: inherit; font-weight: 600; cursor: pointer; }
 p.error { color: #ff8a80; }
 </style>
@@ -64,11 +64,11 @@ function form(signIn: SignIn, email: string, error?: string): string {
   const hidden = (name: keyof SignIn) =>
     `<input type="hidden" name="${name}" value="${escape(signIn[name])}">`;
   return `<h1>Sign in to Cloudroom</h1>
-<p>${escape(email)}</p>
 ${error ? `<p class="error">${escape(error)}</p>` : ""}
 <form method="post" action="/desktop">
 ${hidden("callback")}${hidden("state")}${hidden("challenge")}
-<input type="password" name="password" autocomplete="current-password" placeholder="Password" autofocus required>
+<input type="email" name="email" value="${escape(email)}" autocomplete="username" placeholder="Email" ${email ? "" : "autofocus "}required>
+<input type="password" name="password" autocomplete="current-password" placeholder="Password" ${email ? "autofocus " : ""}required>
 <button type="submit">Sign in</button>
 </form>`;
 }
@@ -90,25 +90,19 @@ export async function desktop(
   if (request.method === "GET") {
     const signIn = signInFields((name) => url.searchParams.get(name));
     if (!signIn) return invalid(response);
-    return page(response, 200, form(signIn, host.config.email));
+    return page(response, 200, form(signIn, ""));
   }
   if (request.method !== "POST") throw new HttpError(405, "Method not allowed");
   const fields = new URLSearchParams(await readText(request, MAX_FORM));
   const signIn = signInFields((name) => fields.get(name));
   if (!signIn) return invalid(response);
-  const password = fields.get("password") ?? "";
-  if (
-    !host.config.passwordHash ||
-    !checkPassword(password, host.config.passwordHash)
-  ) {
+  const email = fields.get("email") ?? "";
+  const user = host.users.checkPassword(email, fields.get("password") ?? "");
+  if (!user) {
     await sleep(WRONG_PASSWORD_DELAY_MS);
-    return page(
-      response,
-      401,
-      form(signIn, host.config.email, "Wrong password."),
-    );
+    return page(response, 401, form(signIn, email, "Wrong email or password."));
   }
-  const location = `${signIn.callback}?${new URLSearchParams({ code: host.codes.issue(signIn.challenge), state: signIn.state })}`;
+  const location = `${signIn.callback}?${new URLSearchParams({ code: host.codes.issue(signIn.challenge, user.id), state: signIn.state })}`;
   response.writeHead(302, {
     location,
     "cache-control": "no-store",
@@ -128,12 +122,15 @@ export function redeem(host: Host, input: Record<string, unknown>): unknown {
   ) {
     throw new HttpError(400, "Invalid sign-in code.");
   }
-  if (!host.codes.redeem(code, verifier)) {
+  const redeemed = host.codes.redeem(code, verifier);
+  const user = redeemed && host.users.byId(redeemed.userId);
+  if (!user || user.disabled) {
     throw new HttpError(401, "Sign-in expired or was already used.");
   }
-  const vm = host.config.vm;
+  // Only the owner gets the single VM.
+  const vm = user.role === "owner" ? host.config.vm : undefined;
   return {
-    account: { id: host.account.id, email: host.config.email },
+    account: { id: user.id, email: user.email },
     // Only the fields the app's strict handoff schema allows.
     ...(vm
       ? {
@@ -144,11 +141,11 @@ export function redeem(host: Host, input: Record<string, unknown>): unknown {
           },
         }
       : {}),
-    sandboxes: { token: host.account.sandboxToken },
+    sandboxes: { token: user.sandboxToken },
   };
 }
 
-export async function signOut(host: Host): Promise<unknown> {
-  await rotateToken(host.config, host.account);
+export async function signOut(host: Host, user: User): Promise<unknown> {
+  await host.users.rotateToken(user);
   return { ok: true };
 }

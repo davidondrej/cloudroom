@@ -23,8 +23,8 @@ async function sandboxHost(driver = new FakeDriver()) {
 const directoryFor = (target: TestHost) =>
   new SandboxDirectory(async () => ({
     website: target.url,
-    userId: target.account.id,
-    token: target.account.sandboxToken,
+    userId: target.owner.id,
+    token: target.owner.sandboxToken,
   }));
 
 it("wakes a sandbox, writes its config, and starts Core in it", async () => {

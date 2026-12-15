@@ -1,0 +1,165 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { hashPassword } from "../src/auth.js";
+import { DEFAULTS, type Config } from "../src/config.js";
+import { readJson, writeJson } from "../src/state.js";
+import { Users, type User } from "../src/users.js";
+import { basic } from "./helpers.js";
+
+const hash = hashPassword("right-password");
+let dataDir: string;
+
+beforeEach(async () => {
+  dataDir = await mkdtemp(join(tmpdir(), "sandbox-host-users-"));
+});
+afterEach(() => rm(dataDir, { recursive: true, force: true }));
+
+const configWith = (overrides: Partial<Config> = {}): Config =>
+  ({
+    ...DEFAULTS,
+    dataDir,
+    publicOrigin: "http://127.0.0.1:8790",
+    sandboxDomain: "",
+    email: "owner@example.invalid",
+    passwordHash: hash,
+    ...overrides,
+  }) as Config;
+
+async function loaded(overrides: Partial<Config> = {}): Promise<Users> {
+  const users = new Users(configWith(overrides));
+  await users.load();
+  return users;
+}
+
+const stored = (id: string, email: string, role: User["role"]): User => ({
+  id,
+  email,
+  role,
+  passwordHash: "",
+  sandboxToken: id.repeat(64).slice(0, 64),
+  awakeCap: null,
+  extraDomains: [],
+  disabled: false,
+  createdAt: 0,
+});
+
+it("migrates account.json into an owner with the same id and token", async () => {
+  await writeJson(join(dataDir, "account.json"), {
+    id: "old-id",
+    sandboxToken: "t".repeat(64),
+  });
+  const owner = (await loaded()).owner();
+  expect(owner).toMatchObject({
+    id: "old-id",
+    email: "owner@example.invalid",
+    role: "owner",
+    sandboxToken: "t".repeat(64),
+    passwordHash: hash,
+  });
+  const files = await readdir(dataDir);
+  expect(files).toContain("account.json.migrated");
+  expect(files).not.toContain("account.json");
+  expect(files).toContain("users.json");
+  // A second start reads users.json and changes nothing.
+  expect((await loaded()).owner().id).toBe("old-id");
+});
+
+it("makes the owner on a fresh data folder", async () => {
+  const owner = (await loaded()).owner();
+  expect(owner.email).toBe("owner@example.invalid");
+  expect(owner.id).toMatch(/^[0-9a-f-]{36}$/);
+});
+
+it("keeps exactly one owner: the user whose email is config.email", async () => {
+  await writeJson(join(dataDir, "users.json"), {
+    version: 1,
+    users: [
+      stored("a", "first@example.invalid", "owner"),
+      { ...stored("b", "owner@example.invalid", "user"), disabled: true },
+    ],
+  });
+  const users = await loaded();
+  expect(users.owner().id).toBe("b");
+  expect(users.owner().disabled).toBe(false);
+  expect(users.byId("a")?.role).toBe("admin");
+  expect(users.list().filter((user) => user.role === "owner")).toHaveLength(1);
+  const saved = await readJson<{ users: User[] }>(join(dataDir, "users.json"));
+  expect(saved?.users.map((user) => user.role)).toEqual(["admin", "owner"]);
+});
+
+it("creates an owner when no user has config.email", async () => {
+  await writeJson(join(dataDir, "users.json"), {
+    version: 1,
+    users: [stored("a", "first@example.invalid", "admin")],
+  });
+  const users = await loaded();
+  expect(users.owner().email).toBe("owner@example.invalid");
+  expect(users.owner().passwordHash).toBe("");
+  expect(users.list()).toHaveLength(2);
+});
+
+it("authenticates id:token for enabled users only", async () => {
+  const users = await loaded();
+  const owner = users.owner();
+  const other = await users.create("kid@example.invalid", "user");
+  expect(users.authenticate(basic(owner.id, owner.sandboxToken))).toBe(owner);
+  expect(users.authenticate(basic(owner.id, "wrong"))).toBeNull();
+  // Another user's token does not work for this id.
+  expect(users.authenticate(basic(owner.id, other.sandboxToken))).toBeNull();
+  expect(
+    users.authenticate(basic("no-such-id", other.sandboxToken)),
+  ).toBeNull();
+  expect(users.authenticate(undefined)).toBeNull();
+  expect(users.authenticate("Bearer x")).toBeNull();
+  other.disabled = true;
+  expect(users.authenticate(basic(other.id, other.sandboxToken))).toBeNull();
+});
+
+it("checks email and password", async () => {
+  const users = await loaded();
+  const kid = await users.create("Kid@Example.invalid", "user");
+  expect(kid.email).toBe("kid@example.invalid");
+  expect(users.checkPassword("owner@example.invalid", "right-password")).toBe(
+    users.owner(),
+  );
+  expect(users.checkPassword("OWNER@example.invalid", "right-password")).toBe(
+    users.owner(),
+  );
+  expect(users.checkPassword("owner@example.invalid", "wrong")).toBeNull();
+  expect(
+    users.checkPassword("nobody@example.invalid", "right-password"),
+  ).toBeNull();
+  // An invited user has no password until they accept.
+  expect(users.checkPassword("kid@example.invalid", "")).toBeNull();
+  kid.passwordHash = hash;
+  expect(users.checkPassword("kid@example.invalid", "right-password")).toBe(
+    kid,
+  );
+  kid.disabled = true;
+  expect(
+    users.checkPassword("kid@example.invalid", "right-password"),
+  ).toBeNull();
+});
+
+it("refuses a bad or duplicate email and more than maxUsers", async () => {
+  const users = await loaded({ maxUsers: 2 });
+  await expect(users.create("not-an-email", "user")).rejects.toMatchObject({
+    status: 400,
+  });
+  await expect(
+    users.create("OWNER@example.invalid", "user"),
+  ).rejects.toMatchObject({ status: 409 });
+  await users.create("a@example.invalid", "user");
+  await expect(users.create("b@example.invalid", "user")).rejects.toMatchObject(
+    { status: 409, message: "The host already has its most users." },
+  );
+});
+
+it("never removes the owner", async () => {
+  const users = await loaded();
+  await expect(users.remove(users.owner())).rejects.toMatchObject({
+    status: 403,
+  });
+});

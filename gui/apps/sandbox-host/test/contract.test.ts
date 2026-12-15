@@ -18,10 +18,10 @@ async function host(overrides: Parameters<typeof startHost>[0] = {}) {
   return started;
 }
 
-const directoryFor = (target: TestHost, token = target.account.sandboxToken) =>
+const directoryFor = (target: TestHost, token = target.owner.sandboxToken) =>
   new SandboxDirectory(async () => ({
     website: target.url,
-    userId: target.account.id,
+    userId: target.owner.id,
     token,
   }));
 
@@ -99,7 +99,7 @@ it("accepts the VM Core token for onboarding and the preview helper only", async
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: basic(target.account.id, vmToken),
+      authorization: basic(target.owner.id, vmToken),
     },
     body: JSON.stringify({ connected: true, projectSelected: true }),
   });
@@ -111,7 +111,7 @@ it("accepts the VM Core token for onboarding and the preview helper only", async
   // The Mac preview helper checks in with the VM token too; its reply only has to be a 2xx.
   const previews = await fetch(`${target.url}/api/desktop/previews`, {
     method: "POST",
-    headers: { authorization: basic(target.account.id, vmToken) },
+    headers: { authorization: basic(target.owner.id, vmToken) },
   });
   expect(previews.status).toBe(200);
   // The VM token opens nothing else.
@@ -119,6 +119,7 @@ it("accepts the VM Core token for onboarding and the preview helper only", async
     target,
     "sandboxes",
     { action: "mode" },
+    target.owner,
     vmToken,
   );
   expect(other.status).toBe(401);

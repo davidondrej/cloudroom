@@ -1,6 +1,7 @@
 // POST /api/desktop/sandboxes: the app's SandboxDirectory (gui/apps/server/src/services/cloudroom/sandboxes.ts).
 import type { Host } from "../context.js";
 import { HttpError } from "../http.js";
+import type { User } from "../users.js";
 
 const THREAD = /^[A-Za-z0-9_-]{1,100}$/;
 
@@ -14,6 +15,7 @@ function threadOf(input: Record<string, unknown>): string {
 
 export async function handleSandboxes(
   host: Host,
+  _user: User,
   action: string,
   input: Record<string, unknown>,
 ): Promise<unknown> {

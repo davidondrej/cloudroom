@@ -1,10 +1,12 @@
 // POST /api/desktop/logins: the harness logins the app uploads for its sandboxes.
 // They are stored encrypted, and a changed Claude, Codex or Pi login is written into every awake sandbox.
 import type { Host } from "../context.js";
+import type { User } from "../users.js";
 import { APPLIED_LOGINS, applyLogins, isLoginName } from "../logins.js";
 
 export async function handleLogins(
   host: Host,
+  _user: User,
   input: Record<string, unknown>,
 ): Promise<unknown> {
   switch (input.action) {

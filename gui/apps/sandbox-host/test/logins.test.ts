@@ -80,8 +80,8 @@ it("shows an uploaded login as connected to the app", async () => {
   hosts.push(host);
   const directory = new SandboxDirectory(async () => ({
     website: host.url,
-    userId: host.account.id,
-    token: host.account.sandboxToken,
+    userId: host.owner.id,
+    token: host.owner.sandboxToken,
   }));
   expect((await directory.logins()).claude).toBe(false);
   expect(await directory.saveLogin("claude", CLAUDE)).toBe(true);
@@ -104,8 +104,8 @@ it("writes the logins into a sandbox at wake, and a changed one into every awake
   try {
     const directory = new SandboxDirectory(async () => ({
       website: host.url,
-      userId: host.account.id,
-      token: host.account.sandboxToken,
+      userId: host.owner.id,
+      token: host.owner.sandboxToken,
     }));
     await directory.saveLogin("claude", CLAUDE);
     await directory.saveLogin("hermes", "{}");
@@ -171,8 +171,8 @@ describe.skipIf(!hasDocker)(`logins in a real sandbox (${TEST_DRIVER})`, () => {
     try {
       const directory = new SandboxDirectory(async () => ({
         website: host.url,
-        userId: host.account.id,
-        token: host.account.sandboxToken,
+        userId: host.owner.id,
+        token: host.owner.sandboxToken,
       }));
       await directory.saveLogin("claude", CLAUDE);
       await directory.connection(

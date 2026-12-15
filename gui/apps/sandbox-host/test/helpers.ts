@@ -4,13 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashPassword } from "../src/auth.js";
 import { DEFAULTS, loadConfig, type Config } from "../src/config.js";
-import type { Account } from "../src/auth.js";
+import type { User } from "../src/users.js";
 import type { Host } from "../src/context.js";
 import type { Driver } from "../src/driver/index.js";
 import { startServer } from "../src/server.js";
 import { writeJson } from "../src/state.js";
 
 export const PASSWORD = "test-password";
+export const OWNER_EMAIL = "owner@example.invalid";
+export const MEMBER_EMAIL = "member@example.invalid";
 // Hashing is slow on purpose; one hash serves every test.
 const passwordHash = hashPassword(PASSWORD);
 
@@ -22,7 +24,8 @@ export const TEST_DRIVER: "runc" | "kata" =
 
 export type TestHost = {
   url: string;
-  account: Account;
+  owner: User;
+  member: User;
   config: Config;
   host: Host;
   dataDir: string;
@@ -44,7 +47,7 @@ export async function startHost(
       driver: TEST_DRIVER,
       listen: "127.0.0.1:0",
       publicOrigin: "http://127.0.0.1:8790",
-      email: "owner@example.invalid",
+      email: OWNER_EMAIL,
       passwordHash,
       ...overrides,
     });
@@ -58,9 +61,19 @@ export async function startHost(
   });
   const url = `http://127.0.0.1:${running.port}`;
   config.publicOrigin = url;
+  const { users } = running.host;
+  // A second user, for tests of what one user cannot see of another.
+  const owner = users.owner();
+  const member =
+    users.byEmail(MEMBER_EMAIL) ?? (await users.create(MEMBER_EMAIL, "user"));
+  for (const user of [owner, member]) {
+    user.passwordHash = passwordHash;
+    await users.update(user);
+  }
   return {
     url,
-    account: running.host.account,
+    owner,
+    member,
     config,
     host: running.host,
     dataDir,
@@ -81,13 +94,14 @@ export function desktopCall(
   host: TestHost,
   path: string,
   body: unknown = {},
-  token = host.account.sandboxToken,
+  user: User = host.owner,
+  token = user.sandboxToken,
 ): Promise<Response> {
   return fetch(`${host.url}/api/desktop/${path}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: basic(host.account.id, token),
+      authorization: basic(user.id, token),
     },
     body: JSON.stringify(body),
   });

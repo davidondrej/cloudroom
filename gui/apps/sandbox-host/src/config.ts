@@ -9,10 +9,12 @@ export type Config = {
   /** "sandbox.example.com"; used only when publicOrigin is https. */
   sandboxDomain: string;
   dataDir: string;
-  /** Shown in the app's account panel. */
+  /** The owner's email: that user is always the owner. */
   email: string;
-  /** "scrypt$<salt hex>$<key hex>", set by `node dist/main.js set-password`. */
+  /** Read once, when users.json is first made. "scrypt$<salt hex>$<key hex>". */
   passwordHash: string;
+  /** Most users the host holds. */
+  maxUsers: number;
   /** The existing single-VM Core, handed to the app at sign-in. */
   vm?: { url: string; token: string; gateToken?: string };
   /** Where new threads go: their own sandbox, or the single VM. */
@@ -33,6 +35,7 @@ export const DEFAULTS = {
   kataRuntime: "kata",
   image:
     "ghcr.io/cloudroom-dev/sandbox@sha256:1c88547b7a18a3abf9e5ea0a36ff1a99ea795ee535c041099378aac209da8fb4",
+  maxUsers: 6,
   idleMs: 600_000,
   memoryBytes: 4 * 1024 ** 3,
 } as const;
@@ -116,6 +119,13 @@ export function validate(config: Config): void {
     (config.idleMs < 60_000 && process.env.NODE_ENV !== "test")
   ) {
     fail("idleMs", "must be at least 60000");
+  }
+  if (
+    !Number.isInteger(config.maxUsers) ||
+    config.maxUsers < 1 ||
+    config.maxUsers > 50
+  ) {
+    fail("maxUsers", "must be an integer from 1 to 50");
   }
   if (!Number.isFinite(config.memoryBytes) || config.memoryBytes <= 0) {
     fail("memoryBytes", "must be a positive number");

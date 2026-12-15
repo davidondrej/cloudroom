@@ -1,4 +1,4 @@
-// sandbox-host's HTTP server: the website's /api/desktop/* API for one user, plus the sign-in page.
+// sandbox-host's HTTP server: the website's /api/desktop/* API for the family's users, plus the sign-in page.
 import { existsSync } from "node:fs";
 import {
   createServer,
@@ -7,7 +7,7 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
-import { authorized, loadAccount, SignInCodes } from "./auth.js";
+import { SignInCodes, vmTokenMatches } from "./auth.js";
 import type { Config } from "./config.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
@@ -15,6 +15,7 @@ import type { Driver } from "./driver/index.js";
 import { Lifecycle } from "./lifecycle.js";
 import { Logins } from "./logins.js";
 import { Sandboxes } from "./sandboxes.js";
+import { Users } from "./users.js";
 import { handleLogins } from "./contract/logins.js";
 import { handleSandboxes } from "./contract/sandboxes.js";
 import { STUBS, VM_TOKEN_PATHS } from "./contract/stubs.js";
@@ -40,7 +41,7 @@ export type RunningServer = {
 };
 
 /** Per-request log fields. Never bodies, headers, or tokens. */
-type Log = { path: string; action?: string; thread?: string };
+type Log = { path: string; action?: string; thread?: string; user?: string };
 
 function health(host: Host): unknown {
   return {
@@ -77,12 +78,20 @@ async function route(
       redeem(host, await readJson(request, MAX_BODY)),
     );
   }
-  const tokens = [host.account.sandboxToken];
-  if (VM_TOKEN_PATHS.has(path) && host.config.vm)
-    tokens.push(host.config.vm.token);
-  if (!authorized(request.headers.authorization, host.account, tokens)) {
+  const user = host.users.authenticate(request.headers.authorization);
+  const vmCaller =
+    !user &&
+    VM_TOKEN_PATHS.has(path) &&
+    host.config.vm &&
+    vmTokenMatches(
+      request.headers.authorization,
+      host.users.owner().id,
+      host.config.vm.token,
+    );
+  if (!user && !vmCaller) {
     throw new HttpError(401, "Signed out", "desktop_signed_out");
   }
+  if (user) log.user = user.id;
   const input = await readJson(request, MAX_BODY);
   const action = typeof input.action === "string" ? input.action : undefined;
   if (action) log.action = action;
@@ -94,18 +103,25 @@ async function route(
   ) {
     log.thread = input.thread;
   }
-  if (path === "sign-out") return sendJson(response, 200, await signOut(host));
+  const stub = Object.hasOwn(STUBS, path) ? STUBS[path] : undefined;
+  // The VM token opens only the stubs.
+  if (!user) {
+    if (stub) return sendJson(response, 200, stub(action, input));
+    throw new HttpError(401, "Signed out", "desktop_signed_out");
+  }
+  if (path === "sign-out") {
+    return sendJson(response, 200, await signOut(host, user));
+  }
   if (path === "sandboxes") {
     return sendJson(
       response,
       200,
-      await handleSandboxes(host, action ?? "", input),
+      await handleSandboxes(host, user, action ?? "", input),
     );
   }
   if (path === "logins") {
-    return sendJson(response, 200, await handleLogins(host, input));
+    return sendJson(response, 200, await handleLogins(host, user, input));
   }
-  const stub = Object.hasOwn(STUBS, path) ? STUBS[path] : undefined;
   if (stub) return sendJson(response, 200, stub(action, input));
   throw new HttpError(404, "Not supported by sandbox-host", "not_supported");
 }
@@ -123,6 +139,8 @@ export async function startServer(
   const driver =
     options.driver ??
     new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });
+  const users = new Users(config);
+  await users.load();
   const logins = new Logins(config.dataDir);
   await logins.load();
   const sandboxes = new Sandboxes(config, driver, {
@@ -136,7 +154,7 @@ export async function startServer(
   else await sandboxes.load();
   const host: Host = {
     config,
-    account: await loadAccount(config),
+    users,
     codes: new SignInCodes(),
     sandboxes,
     logins,
