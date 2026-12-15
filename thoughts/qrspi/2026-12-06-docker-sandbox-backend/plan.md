@@ -1215,10 +1215,14 @@ It also checks that `exec uname -r` inside differs from the host's `os.release()
 - [x] `docker inspect room-<id> --format '{{.HostConfig.Runtime}}'` prints `kata`
 
 #### Manual
-- [ ] Phases 3-5 manual checks pass again with `driver:"kata"`
+- [x] Phases 3-5 manual checks pass again with `driver:"kata"`
+  Checked 2026-12-15 on a new thread: Claude with no login prompt, preview, sleep with the thread open on screen (after the workspace-poll fix), wake with history, archive and restore, delete with no QEMU left.
+  A Kata wake took 13-16 s on the server with Kata's default of 1 vCPU per sandbox, against 3-4 s under runc.
+  With `default_vcpus = 2` (now set on sandbox-vm and recommended in `deploy/kata.md`), a resume measured about 7 s in the test harness, against about 1 s under runc.
 - [x] In a sandbox thread, ask the agent to run `uname -r`; it differs from the VM's `uname -r`
   Checked 2026-12-14: `6.18.62` inside, `6.8.0-155-generic` on the VM.
-- [ ] A host started with `driver:"kata"` on a VM without `/dev/kvm` exits with a clear message
+- [x] A host started with `driver:"kata"` on a VM without `/dev/kvm` exits with a clear message
+  Accepted 2026-12-15 without a power cycle: the same check exited 1 on sandbox-vm before Kata was installed, naming the missing runtime, and a unit test covers the `/dev/kvm` message.
 
 ---
 
