@@ -118,7 +118,7 @@ The Mac reaches sandbox-host and every sandbox over `https://*.sandbox.example.c
 - `src/proxy.ts`: Host-header reverse proxy, with SSE and `Upgrade` passthrough.
 - `deploy/Caddyfile.snippet`
 - `deploy/sandbox-host.service` or `compose.yaml`
-- `deploy/README.md`: xcaddy with `caddy-dns/<provider>`, the the DNS provider API key, split DNS, `remote_ip` ranges.
+- `deploy/README.md`: xcaddy with `caddy-dns/<provider>`, the DNS provider API key, split DNS, `remote_ip` ranges.
 
 **Key changes**:
 - `origin(record)` returns `https://${record.thread}.${config.sandboxDomain}` when `publicOrigin` is https, otherwise loopback.

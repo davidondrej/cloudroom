@@ -6,6 +6,7 @@ Both names resolve only on the LAN and the VPN.
 The Mac app signs in to `https://sandbox.example.com`, and each Cloud thread's Core answers at `https://<id>.sandbox.example.com`.
 
 Placeholders: `<VM_IP>` is the VM's LAN address, `<CADDY_IP>` the Caddy host's, `<LAN_CIDR>` and `<VPN_CIDR>` the networks allowed in.
+`sandbox.example.com` stands for your own domain, and `<provider>` for your DNS provider's name in the [caddy-dns](https://github.com/caddy-dns) modules, such as `cloudflare`.
 
 ## 1. VM
 
