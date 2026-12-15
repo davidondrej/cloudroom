@@ -3,7 +3,9 @@
 set -euo pipefail
 runtime=${1:?runc or kata}
 net=sbx-spike; subnet=172.31.250.0/24
-image=$(jq -r .image /var/lib/sandbox-host/config.json)
+# config.json omits "image" when it uses the built-in default (src/config.ts DEFAULTS.image).
+default_image=ghcr.io/cloudroom-dev/sandbox@sha256:1c88547b7a18a3abf9e5ea0a36ff1a99ea795ee535c041099378aac209da8fb4
+image=${IMAGE:-$(jq -r --arg d "$default_image" '.image // $d' /var/lib/sandbox-host/config.json)}
 cleanup() { docker rm -f spike-a spike-b spike-legacy >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; kill "${listener:-0}" 2>/dev/null || true; }
 trap cleanup EXIT
 docker network create --internal --subnet $subnet \
