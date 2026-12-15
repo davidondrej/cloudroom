@@ -221,6 +221,7 @@ fn parse_models(stdout: &str) -> Vec<Model> {
                 .map(|level| (*level).to_owned())
                 .collect(),
             service_tiers: Vec::new(),
+            hidden: false,
         })
         .collect()
 }

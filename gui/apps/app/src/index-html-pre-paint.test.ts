@@ -181,7 +181,7 @@ describe("index.html pre-paint script", () => {
   });
 
   it("drops the saved code and reloads once when a module doesn't fit before React mounts", async () => {
-    const reloaded = Promise.withResolvers<void>();
+    let reloaded = Promise.withResolvers<void>();
     const reload = vi.fn(() => reloaded.resolve());
     vi.stubGlobal("location", { ...window.location, reload });
     const dropped: string[] = [];
@@ -214,6 +214,18 @@ describe("index.html pre-paint script", () => {
     mismatch();
     expect(dropped).toHaveLength(3);
     expect(reload).toHaveBeenCalledTimes(1);
+
+    // On the relay's page for an asleep Mac only the app's files can come back: plugins and the saved page stay.
+    dropped.length = 0;
+    reloaded = Promise.withResolvers<void>();
+    document.getElementById("root")!.replaceChildren();
+    document.head.insertAdjacentHTML(
+      "beforeend",
+      '<meta name="cloudroom-mac-offline" content="1">',
+    );
+    mismatch();
+    await reloaded.promise;
+    expect(dropped).toEqual(["cloudroom-assets"]);
     vi.unstubAllGlobals();
   });
 });

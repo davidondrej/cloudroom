@@ -297,10 +297,6 @@ describe("room-cli settings commands", () => {
   it("enables the changelog preview experiment", async () => {
     const put = vi.fn(async ({ json }) => json);
     stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
       "v1.settings.experiments.$put": put,
     });
 
@@ -310,37 +306,29 @@ describe("room-cli settings commands", () => {
     );
 
     expect(put).toHaveBeenCalledWith({
-      json: { ...defaultExperiments, changelogPreview: true },
+      json: { changelogPreview: true },
     });
   });
 
-  it("updates timeline windowing while preserving every experiment", async () => {
+  it("sends only the toggled experiment, keeping an explicit false", async () => {
     const updateExperiments = vi.fn(async ({ json }) => json);
     stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
       "v1.settings.experiments.$put": updateExperiments,
     });
 
     await runCommand(
-      ["settings", "experiment", "timelineWindowing", "true"],
+      ["settings", "experiment", "timelineWindowing", "false"],
       register,
     );
 
     expect(updateExperiments).toHaveBeenCalledWith({
-      json: { ...defaultExperiments, timelineWindowing: true },
+      json: { timelineWindowing: false },
     });
   });
 
   it("enables the multi-machine picker experiment", async () => {
     const updateExperiments = vi.fn(async ({ json }) => json);
     stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
       "v1.settings.experiments.$put": updateExperiments,
     });
 
@@ -350,7 +338,7 @@ describe("room-cli settings commands", () => {
     );
 
     expect(updateExperiments).toHaveBeenCalledWith({
-      json: { ...defaultExperiments, multiMachinePicker: true },
+      json: { multiMachinePicker: true },
     });
   });
 

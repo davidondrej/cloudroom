@@ -84,8 +84,8 @@ function parseTokenTotals(data: Record<string, unknown> | undefined, providerId:
   const output = num(rec.outputTokens);
   const cached = num(rec.cacheReadInputTokens ?? rec.cachedInputTokens);
   const cacheWrite = num(rec.cacheWriteInputTokens);
-  // Codex counts cache reads inside `inputTokens`; Claude Code counts them separately.
-  const fresh = providerId === "codex" || input > cached ? Math.max(0, input - cached) : input;
+  // Codex and Antigravity count cache reads inside `inputTokens`; Claude Code counts them separately.
+  const fresh = providerId === "codex" || providerId === "acp-antigravity" || input > cached ? Math.max(0, input - cached) : input;
   const parsed: TokenTotals = { fresh, cached, cacheWrite, output };
   return rawOf(parsed) > 0 ? parsed : null;
 }

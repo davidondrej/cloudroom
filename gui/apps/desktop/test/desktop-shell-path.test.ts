@@ -41,6 +41,11 @@ function createSpawnResult(args: CreateSpawnResultArgs): ShellPathSpawnResult {
   };
 }
 
+// What the login shell prints for the PATH command, between its markers.
+function shellOutput(...values: string[]): string {
+  return `__CLOUDROOM_SHELL_PATH_START__\0${values.join("\0")}\0__CLOUDROOM_SHELL_PATH_END__`;
+}
+
 function createFakeSpawn(args: CreateFakeSpawnArgs): FakeSpawn {
   const calls: SpawnLoginShellPathArgs[] = [];
   return {
@@ -75,7 +80,7 @@ describe("desktop shell PATH loading", () => {
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
     const shellPath = "/Users/sawyerhood/.bun/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
-      result: createSpawnResult({ stdout: shellPath }),
+      result: createSpawnResult({ stdout: shellOutput(shellPath) }),
     });
     const warningLogger = createWarningLogger();
 
@@ -95,7 +100,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
+          'printf "__CLOUDROOM_SHELL_PATH_START__\\0%s\\0%s\\0%s\\0%s\\0__CLOUDROOM_SHELL_PATH_END__" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/bin/zsh",
         timeoutMs: 4_000,
@@ -111,7 +116,7 @@ describe("desktop shell PATH loading", () => {
     const shellPath = "/opt/homebrew/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
       result: createSpawnResult({
-        stdout: [shellPath, "1", "false", "false"].join("\0"),
+        stdout: shellOutput(shellPath, "1", "false", "false"),
       }),
     });
 
@@ -127,6 +132,56 @@ describe("desktop shell PATH loading", () => {
     expect(env.DO_NOT_TRACK).toBe("1");
     expect(env.CLOUDROOM_TELEMETRY).toBe("false");
     expect(env.ROOM_TELEMETRY).toBe("true");
+  });
+
+  it("ignores a login banner and logout output around the shell values (#4611)", async () => {
+    const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
+    const shellPath = "/home/user/.local/bin:/usr/bin:/bin";
+    const banner = "\u001b[1;34mWelcome to Bazzite\u001b[0m\n● Status: ok\n";
+    const fakeSpawn = createFakeSpawn({
+      result: createSpawnResult({
+        stdout: `${banner}${shellOutput(shellPath, "1", "false", "")}bye\n`,
+      }),
+    });
+
+    const result = await ensurePackagedUserShellPath({
+      env,
+      isPackaged: true,
+      logger: createWarningLogger().logger,
+      platform: "linux",
+      spawnLoginShellPath: fakeSpawn.spawn,
+    });
+
+    expect(result).toEqual({ kind: "updated", path: shellPath });
+    expect(env.CLOUDROOM_SHELL_PATH).toBe(shellPath);
+    expect(env.DO_NOT_TRACK).toBe("1");
+    expect(env.CLOUDROOM_TELEMETRY).toBe("false");
+    expect(env.ROOM_TELEMETRY).toBeUndefined();
+  });
+
+  it("keeps the inherited PATH when the shell output misses a marker", async () => {
+    for (const stdout of [
+      "Welcome\n/home/user/bin:/usr/bin",
+      "__CLOUDROOM_SHELL_PATH_START__\0/home/user/bin",
+    ]) {
+      const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
+      const warningLogger = createWarningLogger();
+
+      const result = await ensurePackagedUserShellPath({
+        env,
+        isPackaged: true,
+        logger: warningLogger.logger,
+        platform: "linux",
+        spawnLoginShellPath: createFakeSpawn({
+          result: createSpawnResult({ stdout }),
+        }).spawn,
+      });
+
+      expect(result).toEqual({ kind: "unchanged", reason: "missing-marker" });
+      expect(env.PATH).toBe("/usr/bin:/bin");
+      expect(env.CLOUDROOM_SHELL_PATH).toBeUndefined();
+      expect(warningLogger.warnings[0]).toContain("no PATH markers");
+    }
   });
 
   it("leaves PATH alone in desktop dev mode", async () => {
@@ -199,7 +254,7 @@ describe("desktop shell PATH loading", () => {
     };
     const shellPath = "/home/user/.local/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
-      result: createSpawnResult({ stdout: shellPath }),
+      result: createSpawnResult({ stdout: shellOutput(shellPath) }),
     });
 
     const result = await ensurePackagedUserShellPath({
@@ -216,7 +271,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
+          'printf "__CLOUDROOM_SHELL_PATH_START__\\0%s\\0%s\\0%s\\0%s\\0__CLOUDROOM_SHELL_PATH_END__" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/usr/bin/fish",
         timeoutMs: 4_000,
@@ -227,7 +282,9 @@ describe("desktop shell PATH loading", () => {
   it("falls back to bash when Linux SHELL is unset", async () => {
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
     const fakeSpawn = createFakeSpawn({
-      result: createSpawnResult({ stdout: "/home/user/bin:/usr/bin:/bin" }),
+      result: createSpawnResult({
+        stdout: shellOutput("/home/user/bin:/usr/bin:/bin"),
+      }),
     });
 
     await ensurePackagedUserShellPath({

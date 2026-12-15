@@ -69,6 +69,30 @@ interface Compiler {
   exit(token: object): void;
 }
 
+const LESS_THAN = 60;
+const BACKSLASH = 92;
+
+// Keep standalone prompt tags separate. CommonMark still owns raw HTML blocks.
+const PROMPT_TAG =
+  /^<\/?(?!(?:pre|script|style|textarea)(?:[ \t]|>))[a-z][\w.:-]*(?:[ \t][^<>]*)?>[ \t]*$/i;
+const tokenizePromptTag: Tokenizer = function (effects, ok, nok) {
+  const self = this;
+  // The outer token keeps a following --- from turning the tag into a heading.
+  effects.enter("promptTag");
+  effects.enter("paragraph");
+  effects.enter("data");
+  return function line(code) {
+    if (code !== null && code >= -2) {
+      effects.consume(code);
+      return line;
+    }
+    effects.exit("data");
+    effects.exit("paragraph");
+    const tag = self.sliceSerialize(effects.exit("promptTag"));
+    return PROMPT_TAG.test(tag) ? ok(code) : nok(code);
+  };
+};
+
 // Tokenize only inline prose, so code and link destinations stay literal and
 // Markdown punctuation inside a file name cannot break up a mention.
 export function remarkPromptMentions(
@@ -77,12 +101,21 @@ export function remarkPromptMentions(
 ) {
   const data = (this as Processor).data();
   const extensions = (data.micromarkExtensions ??= []);
-  // A standalone XML tag would otherwise swallow the following lines as HTML.
-  extensions.push({ disable: { null: ["htmlFlow"] } });
+  extensions.push({ flow: { [LESS_THAN]: { tokenize: tokenizePromptTag } } });
   if (!mentions.size) return;
   const tokenize: Tokenizer = function (effects, ok, nok) {
-    const mention = mentions.get(this.now().offset);
-    if (!mention) return nok;
+    const { offset } = this.now();
+    const mention = mentions.get(offset);
+    if (!mention) {
+      // Preserve a literal backslash immediately before a saved mention.
+      return (code) => {
+        if (code !== BACKSLASH || !mentions.has(offset + 1)) return nok(code);
+        effects.enter("data");
+        effects.consume(code);
+        effects.exit("data");
+        return ok;
+      };
+    }
     let remaining = mention.serializedText.length;
     effects.enter("promptMention");
     return function consume(code) {
@@ -97,11 +130,13 @@ export function remarkPromptMentions(
     };
   };
 
-  const text: Record<number, { tokenize: Tokenizer }> = {};
+  const text: Record<number, { tokenize: Tokenizer }> = {
+    [BACKSLASH]: { tokenize },
+  };
   for (const { serializedText } of mentions.values()) {
     text[serializedText.charCodeAt(0)] = { tokenize };
   }
-  extensions.push({ text });
+  extensions.push({ text, autolinkBoundary: { null: mentions } });
   (data.fromMarkdownExtensions ??= []).push({
     enter: {
       promptMention(this: Compiler, token: { start: { offset: number } }) {

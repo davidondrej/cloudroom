@@ -102,6 +102,8 @@ pub const FEATURES: &[&str] = &[
     "loop_runs",
     // `room-cli loop report --next` and `--if-changed`/`--backoff` (ADR 20261203-111112).
     "loop_pacing",
+    // A start's `follow_model`, and a family name (`astra`) as its model (ADR 20261214-222358).
+    "follow_model",
     "mac_device",
     "credits_usage",
     "room_ids",

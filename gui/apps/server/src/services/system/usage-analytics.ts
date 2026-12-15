@@ -5,7 +5,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { sql } from "drizzle-orm";
 import type { AppDeps } from "../../types.js";
-import { byTopParent } from "../cloudroom/loop-usage.js";
+import { byTopParent, CACHED_IN_INPUT } from "../cloudroom/loop-usage.js";
 import { timeInApp } from "../cloudroom/time-in-app.js";
 import { rangeStart } from "./skill-usage.js";
 
@@ -187,8 +187,8 @@ export function tokenTotalsDetailed(db: DbQueryConnection, range: Range): { tota
   for (const row of rows) {
     if (row.thread !== thread) { thread = row.thread; last = noTokens(); }
     const cacheRead = row.cacheRead ?? 0, input = row.input ?? 0;
-    // Codex counts cache reads inside its input; Claude Code counts them apart, and cache writes too.
-    const total = { written: row.output ?? 0, read: row.provider === "codex" ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
+    // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, and cache writes too.
+    const total = { written: row.output ?? 0, read: CACHED_IN_INPUT.has(row.provider) ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
     const base = total.written >= last.written ? last : noTokens();
     last = total;
     const day = dayOf(range, row.at);
@@ -242,8 +242,8 @@ function tokens(
       continue;
     }
     const cacheRead = row.cacheRead ?? 0, input = row.input ?? 0;
-    // Codex counts cache reads inside its input; Claude Code counts them apart, and cache writes too.
-    const total = { written: row.output ?? 0, read: row.provider === "codex" ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
+    // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, and cache writes too.
+    const total = { written: row.output ?? 0, read: CACHED_IN_INPUT.has(row.provider) ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
     const base = total.written >= last.written ? last : noTokens();
     last = total;
     // Forks don't copy token events (thread-fork-history.ts), so each thread counts only its own.

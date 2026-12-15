@@ -370,7 +370,11 @@ export async function resolveSystemProviderModels(
     cwd: args.cwd ?? null,
     hostId: args.hostId,
     provider,
-    access: { kind: "validation", requiredModel: args.requiredModel ?? null },
+    access: {
+      kind: "validation",
+      requiredModel: args.requiredModel ?? null,
+      ...(args.requiredModel ? { failOnUnverifiedRefresh: true } : {}),
+    },
   });
   // No built-in fallback (Codex): a failed or slow listing reuses what this host listed last,
   // even before an app update changed the catalog's fingerprint (#1399).

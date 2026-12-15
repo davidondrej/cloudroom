@@ -47,14 +47,15 @@ Cheap readers review GitHub repos in the cloud.
      "$py" -B "$s/../workflow-scan/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    On Codex, use `codex gpt-6.1-terra`.
-   On another agent (Antigravity, Cursor, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
+   On another agent (Antigravity, Cursor, Uncensored, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
    Else use Codex's.
    A Codex reader uses only a model that `room-cli provider models codex` lists.
    Cloud refuses other Codex models.
    A refused reader still uses one of the plan's new Cloud threads.
    No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
-   Neither agent has a reader model: start no readers, as with no slice files below.
-   Name each GitHub repo in `scope` as not checked: no Claude Code or Codex reader model.
+   Neither Claude Code nor Codex has a reader model: if `room-cli provider models uncensored` lists `uncensored/deepseek-v4-1-flash-1214-uncensored`, use `uncensored uncensored/deepseek-v4-1-flash-1214-uncensored` (with `SCAN_READER_REASONING=high`).
+   None of those has a reader model: start no readers, as with no slice files below.
+   Name each GitHub repo in `scope` as not checked: no Claude Code, Codex, or Uncensored reader model.
    If it fails partway, run the same command again.
    No slice files: run `room-cli loop scan-progress --data '{"stage":"patterns"}'` and skip to step 4.
    While readers work, check the computer findings yourself (step 4).

@@ -20,6 +20,7 @@ import {
   providerInstallationRunResultSchema,
   providerInstallationStatusSchema,
   providerUsageResultSchema,
+  sessionReplacedNotificationSchema,
   THREAD_DELTA_NOTIFICATION_METHOD,
   ThreadEventGrammar,
   threadIdentityResultSchema,
@@ -1650,6 +1651,20 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         source: "unsolicited",
       });
       return;
+    }
+    // A rebuild ends the agent's running work and a quiet one shows the thread nothing, so log why (#4475).
+    if (args.parsed.method === BRIDGE_NOTIFICATION_METHODS.sessionReplaced) {
+      const replaced = sessionReplacedNotificationSchema.safeParse(
+        args.parsed.params,
+      );
+      if (
+        replaced.success &&
+        args.proc.identity.threadIds.has(replaced.data.threadId)
+      ) {
+        options.onWarning?.(
+          `Provider "${args.proc.providerId}" replaced the session of thread "${replaced.data.threadId}": ${replaced.data.reason}`,
+        );
+      }
     }
     emitTranslatedEvents({
       events: args.proc.adapter.translateEvent(args.parsed),

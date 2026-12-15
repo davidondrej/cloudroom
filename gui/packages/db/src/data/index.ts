@@ -142,7 +142,7 @@ export {
   replaceStoredUiPreference,
   type StoredUiPreference,
 } from "./ui-preferences.js";
-export { getExperiments, setExperiments } from "./experiments.js";
+export { getExperimentOverrides, getExperiments, setExperiments } from "./experiments.js";
 export {
   deleteInstalledPlugin,
   getInstalledPlugin,

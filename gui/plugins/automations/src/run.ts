@@ -7,6 +7,8 @@ import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   THREAD_HARNESS_SWITCH_OPERATION,
 } from "@cloudroom/domain";
+import { followModel } from "@cloudroom/domain/model-levels";
+import type { TemplateAgent as LoopAgent } from "../templates.js";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
@@ -33,6 +35,7 @@ import {
   type Db,
 } from "./data.js";
 import { fallbackNote, loopAgent, type FallbackSdk } from "./fallback.js";
+import { offeredModelsRead, type ModelsRoom } from "./provider-permissions.js";
 import { publishAutomationChange } from "./realtime.js";
 import { savedReports } from "./review.js";
 import {
@@ -200,6 +203,43 @@ function saveLastSha(
       },
     },
   });
+}
+
+/** A run takes the newest model of its family that its provider lists here and that takes its effort, unless the loop
+ *  pins its model (ADR 20261214-222358). The loop saves the new model, so it shows the one it runs. A list that can't
+ *  be read changes nothing. */
+async function followed(
+  room: { sdk: object },
+  db: Db,
+  automation: AutomationRow,
+  execution: Extract<AutomationExecution, { mode: "agent" }>,
+  agent: LoopAgent,
+): Promise<LoopAgent> {
+  const sdk = room.sdk as ModelsRoom["sdk"];
+  const read = sdk.system?.executionOptions ? offeredModelsRead({ sdk }, execution.environment, automation.projectId) : null;
+  const options = await Promise.resolve().then(() => read?.(agent.providerId)).catch(() => null);
+  if (!options || options.modelLoadError) return agent;
+  const listed = options.models;
+  const same = (saved: { providerId: string; model: string }) => saved.providerId === agent.providerId && saved.model === agent.model;
+  // A pin holds the loop's own agents; one it falls back to at a limit still takes the newest.
+  const pinned = execution.pinModel && [execution, ...(execution.agents ?? [])].some(same);
+  const model = followModel(agent.model, listed.map((entry) => entry.model), !pinned);
+  const efforts = listed.find((entry) => entry.model === model)?.supportedReasoningEfforts ?? [];
+  // A version moves up only to one that takes the loop's effort. A family name ("astra") always resolves.
+  const keeps = !agent.reasoningLevel || efforts.length === 0 || efforts.some((effort) => effort.reasoningEffort === agent.reasoningLevel);
+  if (model === agent.model || (agent.model.includes("-") && !keeps)) return agent;
+  const swap = <T extends { providerId: string; model: string }>(saved: T): T => (same(saved) ? { ...saved, model } : saved);
+  const latest = getAutomation(db, automation.id);
+  const decoded = latest && decodeAutomationRow(latest).automation;
+  if (decoded && !("problem" in decoded) && decoded.execution.mode === "agent") {
+    const { agents } = decoded.execution;
+    updateAutomation(db, {
+      projectId: automation.projectId,
+      automationId: automation.id,
+      patch: { execution: { ...swap(decoded.execution), ...(agents ? { agents: agents.map(swap) } : {}) } },
+    });
+  }
+  return { ...agent, model };
 }
 
 const sdkThreadSchema = z
@@ -439,7 +479,7 @@ export async function executeAgentRun(
       pastNotes(room, db, args.automation.id),
       reportAsk(room.sdk, args.automation.triggerType === "schedule"),
     ]);
-    const agent = await loopAgent(room.sdk, db, args.automation, args.execution);
+    const agent = await followed(room, db, args.automation, args.execution, await loopAgent(room.sdk, db, args.automation, args.execution));
     const input = {
       requestId: args.run.id,
       projectId: args.automation.projectId,

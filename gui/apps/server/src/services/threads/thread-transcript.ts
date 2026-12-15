@@ -144,7 +144,10 @@ export function messagesFromRows(rows: readonly { type: string; data: string }[]
       data.item?.type === "agentMessage" && typeof data.item.text === "string"
         ? data.item.text.trim()
         : "";
-    return text ? [{ role: "agent", text }] : [];
+    if (!text || /^⚠\u{fe0f}?\s*agent executor error:[^\n]*$/u.test(text)) {
+      return [];
+    }
+    return [{ role: "agent", text }];
   });
 }
 
@@ -214,6 +217,9 @@ export function latestOperationSeed(
 
 /** Codex's answer to resuming a session it never saved, or whose file is gone (#335). */
 export const MISSING_SESSION_ERROR = /\bno rollout found for thread id\b/i;
+
+/** Antigravity's 24 MiB per-request inline media limit (`mediaresolve`), which permanently poisons that native session. */
+export const ANTIGRAVITY_MEDIA_BUDGET_ERROR = /\brequest inline media budget exceeded\b/i;
 
 /**
  * Whether a native session may hold history this transcript lacks (tool output, reasoning): it ran a turn, which is

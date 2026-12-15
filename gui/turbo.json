@@ -404,6 +404,7 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/../core/integrations/client/client.ts",
+        "$TURBO_ROOT$/../core/src/runtime/targeted-system-prompts.json",
         "$TURBO_ROOT$/vitest.shared.ts"
       ]
     },

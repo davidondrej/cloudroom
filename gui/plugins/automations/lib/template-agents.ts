@@ -46,6 +46,13 @@ export function fallbackAgents(execution: Agent): TemplateAgent[] {
 
 const connectAgent = "Connect an agent in Settings → Agents to enable this loop.";
 
+/** Cloudroom's Uncensored fallback model when a user has no frontier model logged in (ADR 20261215-173216). */
+export const UNCENSORED_DEEPSEEK_1214: Agent = {
+  providerId: "uncensored",
+  model: "uncensored/deepseek-v4-1-flash-1214-uncensored",
+  reasoningLevel: "high",
+};
+
 // Cloud logins belong to the account. Local readiness belongs to the actual execution host.
 export async function readyAgents(
   sdk: Sdk, cloud: boolean, routing: { hostId?: string; environmentId?: string } = {},
@@ -57,24 +64,32 @@ export async function readyAgents(
     return new Set(connected);
   }
   const { providers } = await sdk.system.providerStates({ ...routing, signal: AbortSignal.timeout(10_000) });
-  return new Set(providers.filter(p => p.status === "ready").map(p => p.providerId));
+  const ready = new Set(providers.filter(p => p.status === "ready").map(p => p.providerId));
+  // Local Uncensored registers a Pi bridge before the user upgrades or confirms the 18+ notice, so verify eligibility.
+  if (ready.has("uncensored")) {
+    const status = await sdk.cloudroom.uncensored?.().catch(() => null);
+    if (!status?.eligible || !status?.accepted) ready.delete("uncensored");
+  }
+  return ready;
 }
 
-function usable(ready: ReadonlySet<string>, agent: TemplateAgent) {
-  return ready.has(agent.providerId) && !["cloudroom-agent", "uncensored"].includes(agent.providerId) &&
-    (agent.providerId !== "pi" || /^(?!(?:uncensored|cloudroom)\/)[^/]+\/.+/u.test(agent.model));
+function usable(ready: ReadonlySet<string>, agent: TemplateAgent, allowUncensored = false) {
+  if (!ready.has(agent.providerId) || agent.providerId === "cloudroom-agent") return false;
+  if (agent.providerId === "uncensored") return allowUncensored;
+  return agent.providerId !== "pi" || /^(?!(?:uncensored|cloudroom)\/)[^/]+\/.+/u.test(agent.model);
 }
 
 export function agentFor(template: Agent, ready: ReadonlySet<string>, defaults: Agent | null): Agent | null {
-  if (usable(ready, template)) return template;
-  if (defaults && usable(ready, defaults)) return defaults;
-  // Only fall back automatically to subscription agents with known model choices.
+  if (usable(ready, template, true)) return template;
+  if (defaults && usable(ready, defaults, false)) return defaults;
+  // Prefer frontier/subscription agents first; fall back to Uncensored DeepSeek 1214 only if none is ready.
   const candidates: TemplateAgent[] = [
     ...(["codex", "claude-code"].includes(template.providerId) ? fallbackAgents(template) : []),
     { providerId: "codex", model: MODEL_LEVELS[1]!.codexModel },
     { providerId: "claude-code", model: MODEL_LEVELS[1]!.claudeModel },
     { providerId: "acp-antigravity", model: "acp-default" },
     { providerId: "acp-cursor", model: "acp-default" },
+    UNCENSORED_DEEPSEEK_1214,
   ];
   const other = candidates.find(a => ready.has(a.providerId));
   return other ? { ...other, reasoningLevel: other.reasoningLevel ?? "high" } : null;
@@ -91,7 +106,7 @@ export function batchModels(load: Models): Models {
 }
 
 export async function templateAgents(template: LoopTemplate, ready: ReadonlySet<string>, defaults: Agent | null, models?: Models) {
-  const turns = template.agents?.filter(a => usable(ready, a)) ?? [];
+  const turns = template.agents?.filter(a => usable(ready, a, a.providerId === "uncensored")) ?? [];
   const selected = turns[0] ?? agentFor(template, ready, defaults);
   if (!selected) throw new Error(connectAgent);
   const offered = await Promise.all((turns.length ? turns : [selected]).map(a => models ? offeredAgent(a, models) : a));

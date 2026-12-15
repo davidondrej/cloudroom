@@ -164,12 +164,16 @@ function describeWorktreeSaveError(error: unknown): WorktreeSaveError {
   // Git's stderr can be huge (a missing-object list), so the log keeps its start.
   const message = (stderr !== "" ? stderr : rawMessage).slice(0, 2000);
   const code = rawCode ?? signal ?? (killed ? "ETIMEDOUT" : null);
+  // The final check's error lists what Git still shows on its next lines.
+  const tag = rawMessage.split("\n", 1)[0];
 
   let reason: string | null = null;
-  if (rawMessage === "Checked out elsewhere") {
+  if (tag === "Checked out elsewhere") {
     reason = "branch changed during save";
-  } else if (rawMessage === "Still changing") {
+  } else if (tag === "Still changing") {
     reason = "files changed during save";
+  } else if (tag === "Submodule changes") {
+    reason = "a submodule has uncommitted changes";
   } else if (typeof rawCode === "string") {
     reason =
       ERRNO_REASONS[rawCode] ??
@@ -384,7 +388,24 @@ export async function saveWorktreeWork(
       }
     }
     await still(`${saved?.commit ?? tip}\nrefs/heads/${branch}`);
-    if ((await git(folder, STATUS)) !== "") throw new Error("Still changing");
+    // `status.showStash` adds `# stash N` to v2, even in a clean worktree.
+    const left = await git(folder, [
+      "-c",
+      "status.showStash=false",
+      ...STATUS,
+      "--porcelain=v2",
+    ]);
+    if (left !== "") {
+      // Git can't commit a submodule's own changes (`S.M.`, `S..U`) here, so
+      // they keep the folder though nothing changed during the save (#4087).
+      const submodules = left
+        .split(/\r?\n/u)
+        .filter(Boolean)
+        .every((line) => /^1 \.M S\.[M.][U.] /u.test(line));
+      throw new Error(
+        `${submodules ? "Submodule changes" : "Still changing"}\n${left}`,
+      );
+    }
     return branch;
   } catch (error) {
     // The folder stays, so only this save's commit is undone. Earlier copies

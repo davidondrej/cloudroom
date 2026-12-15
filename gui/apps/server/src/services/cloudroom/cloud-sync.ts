@@ -228,10 +228,12 @@ export class CloudSync {
       if (page.recheck_ms !== this.every.up || page.recheck_offline_ms !== this.every.down) { this.every = { up: page.recheck_ms, down: page.recheck_offline_ms }; this.schedule(); }
       let stopAt: string | null | undefined;
       const movedAttachments: { threadId: string; sourceProjectId: string; targetProjectId: string }[] = [];
+      const awakeThreads: string[] = [];
       this.host.quietly(null, () => {
         for (const [index, row] of page.threads.entries()) {
           try {
             this.apply(row, state, buffer, first, movedAttachments);
+            if (!first && row.state === "open" && row.sandbox === "awake") awakeThreads.push(row.thread);
             if (state.failing?.thread === row.thread) state.failing = null;
           } catch (error) {
             this.deps.logger?.warn({ threadId: row.thread, error: error instanceof Error ? error.message : String(error) }, "A Cloud thread could not be applied");
@@ -249,6 +251,7 @@ export class CloudSync {
         if (movedAttachments.length === 0) buffer.flushInto(this.deps.hub);
       });
       await this.flushMovedAttachments(buffer, movedAttachments);
+      if (awakeThreads.length) this.host.sandboxes.noteRemoteAwake?.(awakeThreads);
       if (stopAt !== undefined) {
         state.cursor = stopAt;
         await this.save();

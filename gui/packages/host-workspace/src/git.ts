@@ -489,7 +489,7 @@ async function probeGitRepoKind(
       launchError: result.launchError,
     };
   }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split("\n");
+  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
   if (insideWorkTree === "true") {
     return { kind: "work-tree", stderr: "" };
   }

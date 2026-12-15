@@ -87,6 +87,9 @@ export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "op
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
 export type SandboxProject = { id: string; repository: string | null; folder: string };
 const RECHECK_MS = 60_000;
+/** A website 5xx usually means Cloud is down (status null, so callers answer 503). These routes keep it: the website
+ *  answered, say a Snippets storage error, and only a dropped connection is a 503 (#3791). */
+const KEEPS_5XX = new Set(["gitlab", "snippets"]);
 const MODE_RECHECK_MS = 5 * 60_000;
 const WARM_RECHECK_MS = 5 * 60_000;
 const CLOUD_LOGINS_RECHECK_MS = 15 * 60_000;
@@ -1311,6 +1314,7 @@ export class SandboxDirectory {
     only?: AccountRequest,
     deadline?: number,
     abort?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<unknown> {
     // A reset cancels it, unless the caller bound it to an account itself. Either way, a late reply changes no state.
     const session = this.session.signal, baseCancel = only?.signal ?? session;
@@ -1331,7 +1335,7 @@ export class SandboxDirectory {
     try {
       response = await fetch(`${account.website}/api/desktop/${path}`, {
         method: "POST", redirect: "error", signal: AbortSignal.any([cancel, timeout]),
-        headers: { "Content-Type": "application/json", Authorization: `Basic ${Buffer.from(`${account.userId}:${account.token}`).toString("base64")}` },
+        headers: { "Content-Type": "application/json", Authorization: `Basic ${Buffer.from(`${account.userId}:${account.token}`).toString("base64")}`, ...extraHeaders },
         body: JSON.stringify(body),
       });
     } catch (error) {
@@ -1356,7 +1360,7 @@ export class SandboxDirectory {
       const message = typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`;
       if (path !== "gitlab" && response.status === 409 && /busy/i.test(message)) throw new CloudroomConnectionError(message);
       const code = typeof value.code === "string" ? value.code : null;
-      if (stale) throw new CloudroomError(message, path !== "gitlab" && response.status >= 500 ? null : response.status, code);
+      if (stale) throw new CloudroomError(message, response.status >= 500 && !KEEPS_5XX.has(path) ? null : response.status, code);
       if (code === "sandbox_restoring" && typeof body.thread === "string") {
         const progress = parseRestoreProgress(value.restore);
         if (progress) this.restoreProgress.set(body.thread, progress);
@@ -1371,7 +1375,7 @@ export class SandboxDirectory {
       else if (response.status < 500) this.cloudAnswered(path);
       if (code === USAGE_LIMIT && body.trigger === "teleport_local" && typeof value.transferMessage === "string")
         throw new TransferCreditRefusal(message, response.status, value.transferMessage);
-      throw new CloudroomError(message, path !== "gitlab" && response.status >= 500 ? null : response.status, code);
+      throw new CloudroomError(message, response.status >= 500 && !KEEPS_5XX.has(path) ? null : response.status, code);
     }
     if (!stale) this.cloudAnswered(path);
     return value;
@@ -1444,8 +1448,8 @@ export class SandboxDirectory {
   setLeaderboardVisibility(isPublic: boolean): Promise<unknown> {
     return this.call({ action: "visibility", public: isPublic }, "leaderboard");
   }
-  popups(body: Record<string, string>): Promise<unknown> {
-    return this.call(body, "popups");
+  popups(body: Record<string, string>, headers?: Record<string, string>): Promise<unknown> {
+    return this.call(body, "popups", undefined, undefined, undefined, headers);
   }
 
   /** Monthly Wrapped: this account's "Top N%" by agents started in a finished month, or null (docs/scopes/wrapped.md). */
@@ -1600,6 +1604,7 @@ export class SandboxDirectory {
   awakeChecks = 0;
   private awakeSeeded = false;
   private awakeNext = 0;
+  private awakeGen = 0;
   private soonUntil = 0;
   private awakeEvery = 60_000;
   private awakeIssue: CloudroomError | null = null;
@@ -1614,6 +1619,7 @@ export class SandboxDirectory {
       const checkedSeq = this.forgetSeq;
       const checked = [...this.forgotten.keys()];
       const startedAt = Date.now();
+      const gen = this.awakeGen;
       this.awakeForced = fresh;
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
@@ -1644,7 +1650,9 @@ export class SandboxDirectory {
         if (listed.runs.length) this.onRuns(listed.runs);
         this.awakeEvery = listed.recheck_ms;
         this.awakeIssue = null;
-        this.awakeNext = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        const next = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        const unreflectedLocal = this.awakeSandboxes().some(({ thread }) => !this.awake.has(thread));
+        this.awakeNext = this.awakeGen !== gen ? 0 : unreflectedLocal ? Math.min(next, now + 60_000) : next;
         if (remoteAwake) this.onRemoteAwake();
       }, (error: unknown) => {
         if (this.awakeCheck !== check) return;
@@ -1652,7 +1660,7 @@ export class SandboxDirectory {
         for (const thread of checked) this.recheckedAt.set(thread, now);
         for (const thread of this.forgotten.keys()) this.recheckedAt.set(thread, now);
         this.awakeIssue = error instanceof CloudroomError ? error : new CloudroomError("The website's list of awake cloud sandboxes was unreadable.");
-        this.awakeNext = now + Math.min(this.awakeEvery, 10_000);
+        this.awakeNext = this.awakeGen !== gen ? 0 : now + Math.min(this.awakeEvery, 10_000);
       }).finally(() => { if (this.awakeCheck === check) { this.awakeCheck = null; this.awakeForced = false; } });
       this.awakeCheck = check;
     }
@@ -1677,6 +1685,24 @@ export class SandboxDirectory {
     if (Date.now() < this.awakeNext || this.awakeCheck) return;
     if (!await this.account()) { this.awakeNext = Date.now() + this.awakeEvery; return; }
     await this.awakeList();
+  }
+
+  /** A remote wake arrived via Connect sync (phone, another Mac, loop): refresh awake soon and nudge the Mac helper. */
+  noteRemoteAwake(threads: Iterable<string>): void {
+    const now = Date.now();
+    for (const thread of threads) {
+      if (this.awake.has(thread) || (this.views.get(thread)?.state === "awake" && now - (this.wakeStarts.get(thread) ?? 0) < 120_000)) continue;
+      this.awakeGen++;
+      this.awakeNext = 0;
+      this.onRemoteAwake();
+      return;
+    }
+  }
+
+  /** Pulls `awakeNext` in so locally woken threads refresh into `this.awake` before the 120 s window in `awakeSandboxes()` expires. */
+  private markLocalWake(thread: string): void {
+    this.awakeNext = Math.min(this.awakeNext, Date.now() + 60_000);
+    this.woke(thread);
   }
 
   /** The thread's Core, or null while it sleeps. `wake` starts it; only callers with work to send pass true. `parent`,
@@ -1731,7 +1757,7 @@ export class SandboxDirectory {
         // A new thread used one of Free's threads this month: count it now, not at the next usage check (#2645).
         const usage = this.usage?.value, less = (left?: number | null) => typeof left === "number" ? Math.max(0, left - 1) : left;
         if (fresh && this.usage && usage) this.usage = { ...this.usage, value: { ...usage, threadsLeft: less(usage.threadsLeft), threadsHourLeft: less(usage.threadsHourLeft) } };
-        this.woke(view.thread);
+        this.markLocalWake(view.thread);
         if (!exit || this.backoff.get(thread)?.refusal?.code !== USAGE_LIMIT) this.backoff.delete(thread);
         this.restoreProgress.delete(thread);
         this.clearRestoreRetry(thread);
@@ -1868,7 +1894,7 @@ export class SandboxDirectory {
     const run = macHarnessVersions().then(harnesses => {
       this.wakeHarnesses.set(thread, harnesses);
       return this.call({ action: "wake", ...placeOf(thread, project), harnesses, trigger: "sidebar_preload" });
-    }).then(value => this.woke(this.remember(viewSchema.parse(value)).thread)).catch(() => {}).finally(() => this.preloads.delete(thread));
+    }).then(value => this.markLocalWake(this.remember(viewSchema.parse(value)).thread)).catch(() => {}).finally(() => this.preloads.delete(thread));
     this.preloads.set(thread, run);
     return run;
   }
@@ -2152,6 +2178,7 @@ export class SandboxDirectory {
     this.recheckedAt.clear();
     this.forgotten.clear();
     this.awakeNext = 0;
+    this.awakeGen++;
     this.awakeIssue = null;
     this.awakeCheck = null;
     this.awakeForced = false;

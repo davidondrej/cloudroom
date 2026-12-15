@@ -34,6 +34,7 @@ import {
 } from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
+  PromptInput,
   QueuedMessageWaitingOn,
   Thread,
   ThreadQueuedMessage,
@@ -377,6 +378,55 @@ function respectsManualStopPause(
   );
 }
 
+/** How long another thread's message waits in a Local queue before its turn says when it was sent, as in Core. */
+const LATE_TELL_MS = 10 * 60_000;
+
+/**
+ * Core's note on when a text-only message from another thread was sent, once it waited 10+ min (#2633, #4421). Only
+ * the agent gets it, after the dispatch policy approved the message as queued. A row changed since it was queued
+ * (requeued, so maybe scheduled, edited, or released) gets none, nor do Pi, files, skills, slash commands, scheduled
+ * sends, retries, input with agent-only context, and prompts over 64 KiB.
+ */
+function sentTimeNote(
+  claimed: ClaimedQueuedThreadMessageRow,
+  queuedMessage: ThreadQueuedMessage,
+  providerId: string,
+  now: number,
+): PromptInput | undefined {
+  const input = queuedMessage.content;
+  const waited = now - queuedMessage.createdAt;
+  const textOnly =
+    input.length > 0 &&
+    input.every(
+      (part) =>
+        part.type === "text" &&
+        part.visibility === undefined &&
+        part.mentions.length === 0,
+    );
+  const first = input[0];
+  if (
+    claimed.changedSinceQueued !== false ||
+    queuedMessage.initiator !== "agent" ||
+    queuedMessage.payload.kind !== "inline" ||
+    queuedMessage.sendAt !== null ||
+    providerId === "pi" ||
+    waited < LATE_TELL_MS ||
+    !textOnly ||
+    (first?.type === "text" && first.text.trimStart().startsWith("/")) ||
+    Buffer.byteLength(JSON.stringify(input)) > 64 * 1024
+  ) {
+    return undefined;
+  }
+  const minutes = Math.floor(waited / 60_000);
+  const ago =
+    minutes < 60
+      ? `${minutes} min`
+      : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  const clock = new Date(queuedMessage.createdAt).toISOString().slice(11, 16);
+  const text = `[Cloudroom] This message was sent at ${clock} UTC, ${ago} ago, and waited until now. Newer messages may replace it.`;
+  return { type: "text", text, mentions: [], visibility: "agent-only" };
+}
+
 function sendQueuedMessagePayload(
   queuedMessage: ThreadQueuedMessage,
   mode: SendMessageRequest["mode"],
@@ -641,6 +691,12 @@ async function sendClaimedQueuedMessageForThread(
       claimed: args.queuedMessage,
       respectManualStopPause: respectsManualStopPause(args),
       sendNow: args.sendNow,
+      sentTimeNote: sentTimeNote(
+        claimed,
+        queuedMessage,
+        args.thread.providerId,
+        Date.now(),
+      ),
     },
     queuePayload: queuedMessage.payload,
     pluginSubmission: null,

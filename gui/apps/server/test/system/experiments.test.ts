@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getExperiments } from "@cloudroom/db";
+import { getExperimentOverrides, getExperiments } from "@cloudroom/db";
 import { defaultExperiments, experimentsSchema } from "@cloudroom/domain";
 import { systemConfigResponseSchema } from "@cloudroom/server-contract";
 import { readJson } from "../helpers/json.js";
@@ -77,6 +77,19 @@ describe("experiments settings", () => {
       expect((await putExperiments(harness, { hideLaptopHints: true })).status).toBe(200);
       expect((await putExperiments(harness, { changelogPreview: true, futureExperiment: true })).status).toBe(200);
       expect(getExperiments(harness.db)).toEqual({ ...defaultExperiments, hideLaptopHints: true, changelogPreview: true });
+      // Only the sent keys are stored, so the rest keep following their shipped defaults (#4567).
+      const put = await putExperiments(harness, { timelineWindowing: false });
+      expect(experimentsSchema.parse(await readJson(put))).toEqual({
+        ...defaultExperiments,
+        hideLaptopHints: true,
+        changelogPreview: true,
+        timelineWindowing: false,
+      });
+      expect(getExperimentOverrides(harness.db)).toEqual({
+        hideLaptopHints: true,
+        changelogPreview: true,
+        timelineWindowing: false,
+      });
       expect((await putExperiments(harness, { changelogPreview: "yes" })).status).toBe(400);
     });
   });

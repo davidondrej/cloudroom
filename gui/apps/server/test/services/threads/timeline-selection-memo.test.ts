@@ -751,6 +751,39 @@ describe("latest timeline selection memo", () => {
       const lifecycle = expectWarmEqualsCold(testThread, args, "lifecycle");
       expect(selectionWasReused(lifecycle.profile)).toBe(true);
 
+      const search = {
+        id: "search-1",
+        mode: "content",
+        query: "TODO",
+      } as const;
+      append(testThread, [
+        itemRow("item/started", "turn-1", {
+          ...search,
+          status: "pending",
+          type: "search",
+        }),
+        itemRow("item/completed", "turn-1", {
+          ...search,
+          status: "completed",
+          type: "search",
+        }),
+        itemRow("item/started", "turn-1", {
+          id: "plan-1",
+          text: "",
+          type: "plan",
+        }),
+        itemRow("item/completed", "turn-1", {
+          id: "compaction-1",
+          type: "contextCompaction",
+        }),
+      ]);
+      const plainKinds = expectWarmEqualsCold(
+        testThread,
+        args,
+        "search, plan, compaction",
+      );
+      expect(selectionWasReused(plainKinds.profile)).toBe(true);
+
       append(testThread, [agentToolCall("item/started", "turn-1", "agent-1")]);
       const toolCall = expectWarmEqualsCold(testThread, args, "tool call");
       expect(selectionWasReused(toolCall.profile)).toBe(false);

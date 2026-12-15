@@ -547,11 +547,11 @@ class ReplayTests(unittest.TestCase):
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
 
-        # ...and an explicit session start needs no model probe.
+        # ...and an explicit session start needs no model probe (an exact ID; a bare family name like `fixture` is resolved).
         (self.repo / 'models-fail').unlink()
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
-        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 202)
+        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture-exact', 'reasoning': 'high'}, 202)
         self.assertEqual(calls(), 4)
 
     def test_restart_limits_concurrent_startup_not_loaded_sessions(self):

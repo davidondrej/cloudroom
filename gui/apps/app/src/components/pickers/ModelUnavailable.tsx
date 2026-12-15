@@ -549,10 +549,13 @@ export function MissingModelsNote({
   modelIds: readonly string[];
 }) {
   const newest = NEWEST_MODELS[providerId];
+  const realModelIds = modelIds.filter(
+    (id) => id !== "" && id !== "acp-default",
+  );
   const missing =
     newest !== undefined &&
-    modelIds.length > 0 &&
-    !modelIds.some((id) => id.startsWith(newest.idPrefix));
+    realModelIds.length > 0 &&
+    !realModelIds.some((id) => id.startsWith(newest.idPrefix));
   const update = useProviderCliFix(providerId, routing, missing, true);
   const hostId = useRoutedHostId(routing, missing);
   const usage = useSystemProviderUsageLimits({

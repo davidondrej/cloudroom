@@ -1451,6 +1451,11 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             turn: (known?.reviewed ?? 0) + 1,
             goal: known?.goal ?? DEFAULT_GOAL,
             focusLabel,
+            focusScope: {
+              source: "desktop",
+              pinnedOnly: config.pinnedOnly,
+              projectIds: config.projectIds,
+            },
             prompt: config.prompt,
             lessons: known?.lessons ?? [],
             candidates: pingCandidates,

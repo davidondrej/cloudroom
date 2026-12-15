@@ -6,12 +6,15 @@ import { events, threads, type DbQueryConnection } from "@cloudroom/db";
 
 const total = (field: string) => sql<number | null>`json_extract(${events.data}, ${`$.tokenUsage.total.${field}`})`;
 
+/** Providers whose `tokenUsage` input already includes its cache reads (Core maps Cloud Antigravity this way). */
+export const CACHED_IN_INPUT = new Set(["codex", "acp-antigravity"]);
+
 /** Tokens weighted like API prices, so cheap cached context counts less than new input and output. */
-export function weightedTokens(tokens: { input: number | null; cacheRead: number | null; cached: number | null; cacheWrite: number | null; output: number | null }): number {
+export function weightedTokens(tokens: { input: number | null; cacheRead: number | null; cached: number | null; cacheWrite: number | null; output: number | null }, providerId = ""): number {
   const read = tokens.cacheRead ?? tokens.cached ?? 0;
   const input = tokens.input ?? 0;
-  // Codex counts cache reads inside its input; Claude Code counts them apart.
-  const fresh = input > read ? input - read : input;
+  // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, even when equal.
+  const fresh = input > read || (input === read && CACHED_IN_INPUT.has(providerId)) ? input - read : input;
   return fresh + 0.1 * read + 1.25 * (tokens.cacheWrite ?? 0) + 5 * (tokens.output ?? 0);
 }
 
@@ -120,7 +123,7 @@ export function tokenUsageSince(db: DbQueryConnection, input: { providerId: stri
     .from(events).where(and(eq(events.type, "thread/tokenUsage/updated"), threadIds)).all();
   const totals = (rows: ReturnType<typeof read>) => {
     const byThread = new Map<string, { at: number; tokens: number }[]>();
-    for (const row of rows) byThread.set(row.threadId, [...(byThread.get(row.threadId) ?? []), { at: row.at, tokens: weightedTokens(row) }]);
+    for (const row of rows) byThread.set(row.threadId, [...(byThread.get(row.threadId) ?? []), { at: row.at, tokens: weightedTokens(row, input.providerId) }]);
     return byThread;
   };
   const usedSince = (rows: { at: number; tokens: number }[] = [], at: number) => {

@@ -57,7 +57,11 @@ type HostUnavailable = NonNullable<ReturnType<typeof hostUnavailableReason>>;
 export type ProviderModelCatalogAccess =
   | { kind: "picker" }
   | { kind: "restart" }
-  | { kind: "validation"; requiredModel: string | null };
+  | {
+      kind: "validation";
+      requiredModel: string | null;
+      failOnUnverifiedRefresh?: boolean;
+    };
 
 type ProviderModelCatalogReadResult =
   | {
@@ -302,6 +306,26 @@ function pickerView(entry: CatalogEntry, fingerprint: string): string {
     : `error:${failure.code}\0${failure.updateHint ?? ""}\0${failure.detail ?? ""}`;
 }
 
+function isPlaceholderOnlyCatalog(
+  models: readonly AvailableModel[],
+  selectedOnlyModels: readonly AvailableModel[],
+): boolean {
+  return (
+    selectedOnlyModels.length === 0 &&
+    models.length > 0 &&
+    models.every((entry) => entry.model === "acp-default")
+  );
+}
+
+function hasRealModels(
+  models: readonly AvailableModel[],
+  selectedOnlyModels: readonly AvailableModel[],
+): boolean {
+  return [...models, ...selectedOnlyModels].some(
+    (entry) => entry.model !== "acp-default",
+  );
+}
+
 function lacksRequiredModel(
   good: CatalogGood,
   requiredModel: string | null,
@@ -337,6 +361,7 @@ function evaluate(
   now: number,
   refreshed: boolean,
   listsLocalServers: boolean,
+  hostUnavailable: HostUnavailable | null,
 ): CatalogDecision {
   const { failure, servable } = currentState(entry, fingerprint);
   const active = failure !== null && now - failure.failedAt < FAILURE_TTL_MS;
@@ -353,12 +378,23 @@ function evaluate(
     }
     if (
       access.kind === "validation" &&
-      !refreshed &&
-      !active &&
       age >= VALIDATION_MIN_AGE_MS &&
       lacksRequiredModel(servable, access.requiredModel)
     ) {
-      return { kind: "wait" };
+      if (!refreshed && !active) {
+        return { kind: "wait" };
+      }
+      if (
+        access.failOnUnverifiedRefresh &&
+        ((refreshed && (failure !== null || hostUnavailable !== null)) ||
+          active)
+      ) {
+        return {
+          kind: "serve",
+          result: errorResult(failure, hostUnavailable),
+          backgroundRefresh: false,
+        };
+      }
     }
     return {
       kind: "serve",
@@ -370,7 +406,14 @@ function evaluate(
       backgroundRefresh:
         !refreshed &&
         !active &&
-        age >= (servable.models.length === 0 ? EMPTY_FRESH_MS : FRESH_MS),
+        age >=
+          (servable.models.length === 0 ||
+          isPlaceholderOnlyCatalog(
+            servable.models,
+            servable.selectedOnlyModels,
+          )
+            ? EMPTY_FRESH_MS
+            : FRESH_MS),
     };
   }
   if (refreshed) {
@@ -584,6 +627,37 @@ export function createProviderModelCatalogStore(options: {
       log("info", { outcome: "empty_kept", changed: false });
       return null;
     }
+    const { good: existingGood, failure: existingFailure } = currentState(
+      entry,
+      refresh.fingerprint,
+    );
+    if (
+      settlement.ok &&
+      isPlaceholderOnlyCatalog(
+        settlement.models,
+        settlement.selectedOnlyModels,
+      ) &&
+      existingGood !== null &&
+      hasRealModels(existingGood.models, existingGood.selectedOnlyModels)
+    ) {
+      entry.failure =
+        existingFailure !== null &&
+        existingFailure.code !== "failed" &&
+        existingFailure.code !== "timeout"
+          ? {
+              ...existingFailure,
+              failedAt: now,
+              authMtimeMs: refresh.authMtimeMs,
+            }
+          : {
+              fingerprint: refresh.fingerprint,
+              code: "failed",
+              failedAt: now,
+              authMtimeMs: refresh.authMtimeMs,
+            };
+      log("warn", { outcome: "placeholder_kept", changed: false });
+      return null;
+    }
     const before = pickerView(entry, refresh.fingerprint);
     let level: "info" | "warn" | "error" = "info";
     let fields: Record<string, unknown>;
@@ -788,6 +862,7 @@ export function createProviderModelCatalogStore(options: {
           options.now(),
           refreshed,
           listsLocalServers,
+          hostUnavailable,
         );
         if (decision.kind === "serve") {
           if (decision.backgroundRefresh) {

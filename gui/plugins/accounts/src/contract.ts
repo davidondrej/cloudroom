@@ -66,6 +66,8 @@ export const accountsRpcContract = defineRpcContract({
   "accounts.list": {
     input: z.object({
       provider: providerSchema,
+      // Settings checks never send a Claude message, even on a manual refresh.
+      check: z.enum(["stale", "manual"]).optional(),
       refresh: z.boolean().optional(),
       skipLocal: z.boolean().optional(),
     }),
@@ -93,11 +95,12 @@ export const accountsRpcContract = defineRpcContract({
     output: ok,
   },
   // `mac` only approves the Mac's own login for Cloud (one-year token); `id` signs an added account in again.
+  // Returns at once so slow local starts never hit Connect's 30 s relay timeout; `claude.poll` delivers `authorizeUrl`.
   "claude.start": {
     input: z
       .object({ mac: z.boolean().optional(), id: z.string().optional() })
       .nullable(),
-    output: z.object({ sessionId: z.string(), authorizeUrl: z.string() }),
+    output: z.object({ sessionId: z.string(), authorizeUrl: z.string().nullable() }),
   },
   "codex.start": {
     input: z.null(),

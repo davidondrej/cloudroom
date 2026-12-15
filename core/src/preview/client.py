@@ -323,15 +323,18 @@ def windows_protect_data(data):
     deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
     folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
     open it by name; so is the desktop app's profile (desktop_profiles); other computers' machine installs are best effort.
-    browser-harness's runtime folder holds its daemons' tokens: it is made first too, and one missing stops the job, since
-    a daemon could make it later without the label. Then its daemons from before it was hidden stop, and those in the
-    folder this computer's env vars gave browser-harness before (browser_harness_rotate)."""
+    browser-harness's runtime folder holds its daemons' tokens, and the `cloudroom` CLI's config folder its Compute API key
+    (cli_folder): each is made first too, and one missing stops the job, since a daemon or a login could make it later
+    without the label. Then browser-harness's daemons from before its folder was hidden stop, and those in the folder
+    this computer's env vars gave browser-harness before (browser_harness_rotate)."""
     folders, machines = hidden_folders(Path(data))
     profiles = desktop_profiles()
-    runtime = browser_harness_runtime()
-    with contextlib.suppress(OSError):  # One this helper can't make stops the job below.
-        runtime.mkdir(parents=True, exist_ok=True)
-    labels = [(runtime, WINDOWS_HIDDEN, True, True)]  # (path, its label if it is a folder, whether that reaches all it holds, required)
+    runtime, cli = browser_harness_runtime(), cli_folder()
+    for folder in (runtime, cli):
+        with contextlib.suppress(OSError):  # One this helper can't make stops the job below.
+            folder.mkdir(parents=True, exist_ok=True)
+    # (path, its label if it is a folder, whether that reaches all it holds, required)
+    labels = [(runtime, WINDOWS_HIDDEN, True, True), (cli, WINDOWS_HIDDEN, True, True)]
     for folder in (folder for folder in folders if os.path.isdir(folder)):
         for name in (*WINDOWS_PROTECTED_FOLDERS, 'plugins/accounts/profiles'):
             with contextlib.suppress(OSError):  # One this helper can't make, Cloudroom can't make either.
@@ -354,10 +357,11 @@ def windows_protect_data(data):
             elif stat.S_ISREG(info.st_mode) and label == WINDOWS_HIDDEN:
                 windows_set_integrity(path, WINDOWS_HIDDEN_FILE)
         except OSError as error:
-            if isinstance(error, FileNotFoundError) and path != runtime:
+            if isinstance(error, FileNotFoundError) and path not in (runtime, cli):
                 continue  # Gone: nothing left to hide.
             if required:
-                name = f"browser-harness's folder {path}" if path == runtime else path.name
+                name = (f"browser-harness's folder {path}" if path == runtime else
+                        f"the cloudroom CLI's folder {path}" if path == cli else path.name)
                 raise PermissionError(f"Cloudroom couldn't hide {name} from read-only commands "
                                       f"({error.strerror or error}), so the command did not run. Don't retry it; tell the user.") from error
     for folder in (runtime, browser_harness_old_runtime()):
@@ -1453,6 +1457,14 @@ def desktop_profiles():
     return real_paths([base / name for name in DESKTOP_APPS])
 
 
+def cli_folder():
+    """The `cloudroom` CLI's config folder, whose config.json holds the user's Compute API key: the one fixed place its
+    configPath() names (cli/src/cloudroom.ts). On Windows %APPDATA%\\cloudroom, the desktop profile's folder, as Windows
+    ignores case; elsewhere ~/.config/cloudroom."""
+    appdata = WINDOWS and os.environ.get('APPDATA')
+    return Path(appdata) / 'cloudroom' if appdata else Path.home() / '.config' / 'cloudroom'
+
+
 def windows_profile_states(data):
     """Windows: each desktop profile's `Local State` that exists, on every release channel and a Dev build's in each
     data folder (`desktop`). The self-check reads them all, and runs again when this list changes (containable)."""
@@ -1474,9 +1486,10 @@ def real_paths(paths):
 def hidden_folders(data):
     """Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
     build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
-    another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, and the desktop app's
-    profile on each release channel (DESKTOP_APPS). An install or a profile can be a link. Older installs could use
-    another folder; their LaunchAgent names it."""
+    another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
+    profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key
+    (cli_folder). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent names
+    it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1493,7 +1506,8 @@ def hidden_folders(data):
                         folder = Path(raw)
                         if folder.is_absolute():
                             machines.append(folder)
-    return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths([*machines, *desktop_profiles()])
+    return (real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']),
+            real_paths([*machines, *desktop_profiles(), cli_folder()]))
 
 
 def read_only(data, temp, *marks):
@@ -1507,7 +1521,8 @@ def read_only(data, temp, *marks):
               **{f'MACHINE_{n}': path for n, path in enumerate(machines)}}
     subpaths = lambda name, paths: ''.join(f' (subpath (param "{name}_{n}"))' for n in range(len(paths)))
     names = ''.join(f' (global-name "{mark}")' for mark in marks)  # Labels and hex only, so nothing to escape.
-    # Machine installs and desktop profiles come last, after the tools and temp-folder exceptions, so neither can reopen them.
+    # Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
+    # so neither can reopen them.
     profile = (READ_ONLY + (f'(deny mach-lookup{names})' if names else '') +
                f'(deny file-read*{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
                f'(deny file-read* file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')

@@ -1,41 +1,39 @@
 import { defineRpcContract } from "@cloudroom/plugin-sdk";
-import { z } from "zod";
 import { environmentHostProgressSchema } from "room-environment-provider-host/progress";
+import { z } from "zod";
 
-export const checkoutBranchSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("existing"), name: z.string().min(1) }).strict(),
-  z
-    .object({
-      kind: z.literal("new"),
-      name: z.string().min(1),
-      baseBranch: z.string().min(1),
-    })
-    .strict(),
-]);
-export type CheckoutBranch = z.infer<typeof checkoutBranchSchema>;
+const nonEmptyString = z.string().min(1);
 
 export const checkoutBranchSelectionSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("existing"), name: z.string().min(1) }).strict(),
-  z.object({ kind: z.literal("new"), baseBranch: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal("existing"), name: nonEmptyString }).strict(),
+  z.object({ kind: z.literal("new"), baseBranch: nonEmptyString }).strict(),
 ]);
 export type CheckoutBranchSelection = z.infer<
   typeof checkoutBranchSelectionSchema
 >;
 
+export const checkoutBranchSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("existing"), name: nonEmptyString }).strict(),
+  z
+    .object({
+      kind: z.literal("new"),
+      name: nonEmptyString,
+      baseBranch: nonEmptyString,
+    })
+    .strict(),
+]);
+export type CheckoutBranch = z.infer<typeof checkoutBranchSchema>;
+
 export const gitCheckoutRefSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("branch"),
-      branchName: z.string().min(1),
-      headSha: z.string().min(1),
+      branchName: nonEmptyString,
+      headSha: nonEmptyString,
     })
     .strict(),
-  z
-    .object({ kind: z.literal("unborn"), branchName: z.string().min(1) })
-    .strict(),
-  z
-    .object({ kind: z.literal("detached"), headSha: z.string().min(1) })
-    .strict(),
+  z.object({ kind: z.literal("unborn"), branchName: nonEmptyString }).strict(),
+  z.object({ kind: z.literal("detached"), headSha: nonEmptyString }).strict(),
   z.object({ kind: z.literal("unknown"), reason: z.string() }).strict(),
 ]);
 export type GitCheckoutRef = z.infer<typeof gitCheckoutRefSchema>;
@@ -68,8 +66,8 @@ export const checkoutHostContract = defineRpcContract({
   attach: {
     input: z
       .object({
-        operationId: z.string().min(1),
-        path: z.string().min(1),
+        operationId: nonEmptyString,
+        path: nonEmptyString,
         branch: checkoutBranchSchema.nullable(),
       })
       .strict(),
@@ -77,23 +75,21 @@ export const checkoutHostContract = defineRpcContract({
       z
         .object({
           status: z.literal("attached"),
-          path: z.string().min(1),
-          branchName: z.string().min(1).nullable(),
+          path: nonEmptyString,
+          branchName: nonEmptyString.nullable(),
         })
         .strict(),
       z
-        .object({ status: z.literal("failed"), message: z.string().min(1) })
+        .object({ status: z.literal("failed"), message: nonEmptyString })
         .strict(),
     ]),
   },
   inspectCheckout: {
-    input: z.object({ path: z.string().min(1) }).strict(),
+    input: z.object({ path: nonEmptyString }).strict(),
     output: checkoutInspectionSchema,
   },
 });
 
 export const checkoutHostSignals = {
-  progress: {
-    payload: environmentHostProgressSchema,
-  },
+  progress: { payload: environmentHostProgressSchema },
 } as const;

@@ -3,6 +3,7 @@ import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { markMacOff } from "@/cloud/cloud-mode";
 import { AppErrorBoundary, reloadForMissingCode } from "./AppErrorBoundary";
 
 afterEach(() => {
@@ -196,6 +197,13 @@ describe("AppErrorBoundary", () => {
     act(() => button()?.click());
     expect(reload).toHaveBeenCalledTimes(3);
     expect(dropped).toEqual([]);
+    // With the Mac off only the app's files can come back: plugin bundles and the saved page stay.
+    vi.stubGlobal("navigator", { onLine: true });
+    markMacOff();
+    reloaded = Promise.withResolvers<void>();
+    act(() => button()?.click());
+    await reloaded.promise;
+    expect(dropped).toEqual(["cloudroom-assets"]);
     act(() => root.unmount());
     vi.unstubAllGlobals();
   });

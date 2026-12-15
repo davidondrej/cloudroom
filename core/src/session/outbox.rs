@@ -15,6 +15,8 @@ pub struct Journal {
     /// The last record of the batch being uploaded. Saved before sending, so a restart resends the exact same batch.
     uploading: Option<u64>,
     writable: bool,
+    /// Until `started`, a write refused for space may also delete the replay snapshot (`append`).
+    starting: bool,
     /// The last segment read, so a replay or page of old records decompresses each segment once.
     segment: Option<Segment>,
     _lock: File,
@@ -154,6 +156,7 @@ impl Journal {
             saved,
             uploading,
             writable: true,
+            starting: true,
             segment: None,
             _lock: lock,
         })
@@ -284,18 +287,26 @@ impl Journal {
     pub fn append(&mut self, record: &[u8]) -> io::Result<u64> {
         let id = self.next;
         // A write refused for space deletes the reserve kept for history (`Guard::reserve`) and tries again (#606).
+        // A full disk used the reserve up before a restart, so while Core starts the replay snapshot goes next: its
+        // recovery writes would fail, Core would never answer, and Clear caches & builds could never reach it (#4442).
         match self.write_atomic(&record_name(id), record) {
-            Err(error)
-                if no_space(&error)
-                    && fs::remove_file(self.directory.join(crate::workspace::storage::RESERVE))
-                        .is_ok() =>
-            {
+            Err(error) if no_space(&error) && self.make_room() => {
                 self.write_atomic(&record_name(id), record)?
             }
             written => written?,
         }
         self.next += 1;
         Ok(id)
+    }
+
+    fn make_room(&self) -> bool {
+        let gone = |name| fs::remove_file(self.directory.join(name)).is_ok();
+        gone(crate::workspace::storage::RESERVE) || (self.starting && gone(SNAPSHOT))
+    }
+
+    /// Startup is over: a full disk no longer takes the snapshot, so the next start still has it.
+    pub fn started(&mut self) {
+        self.starting = false;
     }
 
     /// The replay snapshot (`Local::save_snapshot`), if one was saved.
@@ -391,6 +402,10 @@ impl Journal {
                 "journal requires recovery after a write failure",
             ));
         }
+        #[cfg(test)]
+        if tests::FULL_WRITES.replace(tests::FULL_WRITES.get().saturating_sub(1)) > 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         // A failure before the rename leaves the journal as it was (a full disk fails here), so only that write fails.
         let temporary = self.directory.join("pending.tmp");
         let mut file = OpenOptions::new()
@@ -428,13 +443,38 @@ fn no_space(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::cell::Cell;
 
     thread_local! {
         /// How many directory syncs fail before they work again.
         pub(super) static FAILED_SYNCS: Cell<u32> = const { Cell::new(0) };
+        /// How many journal writes fail with ENOSPC before they work again.
+        pub(in crate::session) static FULL_WRITES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_full_disk_at_startup_gives_the_replay_snapshot_up_for_history() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut journal = Journal::open(&dir).unwrap();
+        journal.write_snapshot(b"{}").unwrap();
+        // No reserve left: the snapshot makes room, so the startup's recovery record is written (#4442).
+        FULL_WRITES.set(1);
+        assert_eq!(journal.append(b"recovered").unwrap(), 1);
+        assert!(!dir.join(SNAPSHOT).exists());
+        // Once started, a full disk fails the write and the snapshot stays for the next start.
+        journal.write_snapshot(b"{}").unwrap();
+        journal.started();
+        FULL_WRITES.set(1);
+        assert_eq!(
+            journal.append(b"later").unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(dir.join(SNAPSHOT).is_file());
+        assert_eq!(journal.last(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

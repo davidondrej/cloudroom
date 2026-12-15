@@ -1,9 +1,15 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { and, eq, isNotNull, isNull, ne, notInArray } from "drizzle-orm";
+import { threads } from "@cloudroom/db";
+import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
+import { firstAgentThreadId } from "../system/first-agent.js";
 import { POPUPS, type CornerAnswer, type CornerCard, type Popup, type PopupDetail } from "../system/telemetry.js";
-import { cloudroom } from "./commands.js";
+import { cloudroom, importedThreadIds } from "./commands.js";
+import { promptCount } from "./star-prompt.js";
+import { timeInApp } from "./time-in-app.js";
 
 const STAR_ANSWERS = ["starred", "opened", "dismissed", "already", "closed"] as const;
 type StarAnswer = (typeof STAR_ANSWERS)[number];
@@ -61,7 +67,10 @@ const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string()
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
+const EARLY_FREE_PROMPTS = 5;
+const EARLY_FREE_OPEN_DAYS = 2;
 let cache: { key: string; at: number; value: PopupState } | null = null;
+let earlyLoopsRecheckedFor: string | null = null;
 
 const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   closed: POPUPS.filter((popup) => value.closed.includes(popup)),
@@ -157,9 +166,41 @@ export function applyPopupEvent(state: PopupState, popup: Popup, event: "shown" 
   return { ...state, closed, starAsks };
 }
 
+async function hasFinishedRepoThread(deps: AppDeps): Promise<boolean> {
+  const first = firstAgentThreadId(deps.db);
+  const imported = await importedThreadIds(deps);
+  return Boolean(
+    deps.db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(
+        and(
+          ne(threads.projectId, PERSONAL_PROJECT_ID),
+          eq(threads.status, "idle"),
+          isNotNull(threads.lastActivityAt),
+          isNull(threads.parentThreadId),
+          isNull(threads.originPluginId),
+          isNull(threads.deletedAt),
+          first ? ne(threads.id, first) : undefined,
+          imported.length ? notInArray(threads.id, imported) : undefined,
+        ),
+      )
+      .limit(1)
+      .get(),
+  );
+}
+
+/** Local traction check for early Free PlanLoops (Day 0/1, ADR 20261215-173300):
+ *  ready after 5+ real prompts, 1+ finished non-Personal repo thread, or a Day-2+ app re-open. */
+export async function freePlanLoopsReady(deps: AppDeps): Promise<boolean> {
+  const [{ days }, sent] = await Promise.all([timeInApp(deps), promptCount(deps)]);
+  if (Object.keys(days).length >= EARLY_FREE_OPEN_DAYS || sent >= EARLY_FREE_PROMPTS) return true;
+  return hasFinishedRepoThread(deps);
+}
+
 async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null> {
   if (signedIn) {
-    const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}).catch(() => null));
+    const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}, { "x-cloudroom-plan-loops": "2" }).catch(() => null));
     return parsed.success ? toState(parsed.data) : null;
   }
   return localState(await readLocal(deps));
@@ -174,6 +215,17 @@ export async function popupState(deps: AppDeps, fresh = false): Promise<PopupSta
     const value = await load(deps, account !== null);
     if (!value) return cache?.key === key ? cache.value : null;
     cache = { key, at: Date.now(), value };
+  } else if (
+    account &&
+    cloudroom(deps).sandboxes.currentPlan() === "free" &&
+    cache.value.planLoops === null &&
+    earlyLoopsRecheckedFor !== account.userId &&
+    await freePlanLoopsReady(deps)
+  ) {
+    // Re-read the website once per app run after Day-0 traction unlocks so the offer doesn't wait 10 minutes.
+    earlyLoopsRecheckedFor = account.userId;
+    const value = await load(deps, true);
+    if (value) cache = { key, at: Date.now(), value };
   }
   return cache.value;
 }

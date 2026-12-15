@@ -369,15 +369,22 @@
           } catch {
             return;
           }
+          // The relay marks its own page when the Mac is asleep. Then only the
+          // app's files come back (from the relay), so the plugins and saved
+          // page stay until the Mac answers again.
+          var macOff = document.querySelector(
+            'meta[name="cloudroom-mac-offline"][content="1"]',
+          );
           var saved =
             navigator.onLine === false || typeof caches === "undefined"
               ? []
               : [
                   caches.delete("cloudroom-assets"),
-                  caches.delete("cloudroom-plugins"),
-                  caches.open("cloudroom-shell").then(function (shell) {
-                    return shell.delete("/");
-                  }),
+                  !macOff && caches.delete("cloudroom-plugins"),
+                  !macOff &&
+                    caches.open("cloudroom-shell").then(function (shell) {
+                      return shell.delete("/");
+                    }),
                   navigator.serviceWorker &&
                     navigator.serviceWorker
                       .getRegistration()

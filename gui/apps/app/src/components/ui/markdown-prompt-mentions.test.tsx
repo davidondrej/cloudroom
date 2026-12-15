@@ -93,7 +93,9 @@ describe("MarkdownPreview prompt mentions", () => {
       />,
     );
 
-    expect(container.querySelectorAll("br")).toHaveLength(2);
+    expect(
+      Array.from(container.querySelectorAll("p"), (p) => p.textContent),
+    ).toEqual(["<great>", "Rebuild comments\nNext", "</great>"]);
     expect(
       screen.getByRole("link", { name: "Next" }).getAttribute("href"),
     ).toBe("/projects/proj_demo/threads/thr_next");

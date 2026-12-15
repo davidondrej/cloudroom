@@ -432,7 +432,9 @@ export interface SystemArea {
   worktreeStorage(args?: SystemWorktreeStorageArgs): Promise<SystemWorktreeStorageResponse>;
   transcribeVoice(args: SystemVoiceTranscriptionArgs): Promise<SystemVoiceTranscriptionResult>;
   uiPreferences: SystemUiPreferencesArea;
-  updateExperiments(args: Experiments): Promise<SystemUpdateExperimentsResult>;
+  updateExperiments(
+    args: Partial<Experiments>,
+  ): Promise<SystemUpdateExperimentsResult>;
   updateGeneralSettings(args: AppSettingsUpdate): Promise<SystemUpdateGeneralSettingsResult>;
   updateKeyboardSettings(args: AppKeybindingOverrides): Promise<SystemUpdateKeyboardSettingsResult>;
   providerStates(args?: SystemProviderStatesArgs): Promise<SystemProviderStatesResult>;

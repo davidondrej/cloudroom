@@ -361,6 +361,8 @@ export interface CloudAutomation {
   secrets?: string[] | null;
   /** Whether a fresh-thread Cloud loop's runs and script sandbox may use `room-cli mac`, decoupled from `secrets`. */
   allow_mac?: boolean | null;
+  /** Keeps its exact model instead of its family's newest (--pin-model, ADR 20261214-222358). */
+  pin_model?: boolean;
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): it runs no agent, its `prompt` holds Jev's questions
    *  as JSON, and its `agent` is the provider `jev`. Missing from ordinary loops and older websites. */
   jev_action?: string | null;

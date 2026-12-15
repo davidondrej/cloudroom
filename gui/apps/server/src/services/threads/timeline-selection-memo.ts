@@ -92,17 +92,22 @@ const APPENDABLE_EVENT_TYPES: ReadonlySet<ThreadEventType> = new Set([
   "item/mcpToolCall/progress",
 ]);
 
-// Starts and ends of items no selection step looks up by kind (#1032): tool calls and
-// delegations pull child rows, background tasks pull task state, planSteps feed head state.
+// Starts and ends of items no selection step looks up by kind (#1032, #2898): tool calls and
+// delegations pull child rows, background tasks pull task state, planSteps and extensions feed head state.
 const APPENDABLE_ITEM_KINDS: ReadonlySet<ThreadEventItemType> = new Set([
+  "userMessage",
   "agentMessage",
   "reasoning",
+  "plan",
   "commandExecution",
   "fileChange",
   "fileRead",
+  "search",
   "webSearch",
   "webFetch",
   "imageView",
+  "imageGeneration",
+  "contextCompaction",
 ]);
 
 const IGNORABLE_EVENT_TYPES: ReadonlySet<ThreadEventType> = new Set(

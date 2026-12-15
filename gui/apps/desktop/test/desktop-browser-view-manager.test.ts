@@ -741,6 +741,12 @@ const electronMock = vi.hoisted(() => {
       | null = null;
     public permissionCheckHandler: FakePermissionCheckHandler | null = null;
     public permissionRequestHandler: FakePermissionRequestHandler | null = null;
+    public readonly protocolHandlers = new Map<string, () => Response>();
+    public readonly protocol = {
+      handle: (scheme: string, handler: () => Response) => {
+        this.protocolHandlers.set(scheme, handler);
+      },
+    };
     public clears = 0;
     async clearCache(): Promise<void> {
       this.clears += 1;
@@ -1905,7 +1911,10 @@ describe("DesktopBrowserViewManager", () => {
     expect(electronMock.fakeSessions).toHaveLength(3);
     expect(
       electronMock.fakeSessions.every(
-        (session) => session.permissionCheckHandler !== null,
+        (session) =>
+          session.permissionCheckHandler !== null &&
+          // Every browser profile refuses file: loads, debugger navigations included (#2191).
+          session.protocolHandlers.get("file")?.().type === "error",
       ),
     ).toBe(true);
     attachBrowserTab({

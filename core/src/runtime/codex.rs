@@ -67,6 +67,7 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
                 model: model.into(),
                 reasoning_levels,
                 service_tiers,
+                hidden: entry["hidden"] == true,
             });
         }
         let next = page["nextCursor"].clone();
@@ -93,7 +94,7 @@ const PLAIN_CHAT: &str = "request_user_input and request_user_input_async don't 
 fn plain_chat(handle: &Handle, params: &mut Value) {
     params["config"]["features.default_mode_request_user_input"] = json!(false);
     params["config"]["tools.experimental_request_user_input.enabled"] = json!(false);
-    params["developerInstructions"] = json!(match &handle.system_prompt {
+    params["developerInstructions"] = json!(match handle.resolved_system_prompt() {
         Some(system_prompt) => format!("{PLAIN_CHAT}\n\n{system_prompt}"),
         None => PLAIN_CHAT.to_owned(),
     });

@@ -44,7 +44,10 @@
  * - `--version` prints FAKE_PI_VERSION (default 0.84.0) and exits.
  * - `compact`: compaction_start/end {reason: "manual"}; before any turn ran
  *   it refuses like pi does for a too-small session (compaction_end with
- *   `errorMessage`, then a failed response).
+ *   `errorMessage`, then a failed response). Like pi, a finished one carries
+ *   `estimatedTokensAfter`, and session stats report null tokens through the
+ *   next run. `/no-usage` replies like a server that leaves usage out, so
+ *   after a compaction the stats stay null.
  * - stdin EOF exits the process; SIGTERM exits. FAKE_PI_PROCESS_LOG gets
  *   `spawn:<pid>:<ppid>` and `exit:<pid>:<ppid>` lines (the lifecycle tests
  *   read it); FAKE_PI_HANG_ON_CLOSE=1 makes the fake ignore stdin EOF and
@@ -212,6 +215,8 @@ let leafCounter = 0;
 let leafId = null;
 let turnCounter = 0;
 let tokens = 0;
+/** Runs started since the last finished compaction; null when none ran. */
+let runsSinceCompaction = null;
 let holdAbort = null;
 /** Follow-up queue: prompts that arrived while a run was live. */
 const followUp = [];
@@ -358,6 +363,9 @@ async function runExtensionTool(name, toolArgs) {
 async function runPrompt(text) {
   isStreaming = true;
   turnCounter += 1;
+  if (runsSinceCompaction !== null && text !== "/no-usage") {
+    runsSinceCompaction += 1;
+  }
   await emitExtensionEvent("agent_start");
   event({ type: "agent_start" });
   event({ type: "turn_start" });
@@ -485,7 +493,10 @@ async function runPrompt(text) {
     content: [{ type: "text", text: reply }],
     provider: model.provider,
     model: model.id,
-    usage: { input: 12, output: 5, totalTokens: 17 },
+    usage:
+      text === "/no-usage"
+        ? { input: 0, output: 0, totalTokens: 0 }
+        : { input: 12, output: 5, totalTokens: 17 },
     ...(failed
       ? { stopReason: "error", errorMessage: "scripted run failure" }
       : { stopReason: overflow ? "length" : "stop" }),
@@ -592,7 +603,14 @@ async function handle(command) {
         totalMessages: turnCounter * 2,
         tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: tokens },
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        contextUsage: { tokens, contextWindow: model.contextWindow, percent: 0 },
+        contextUsage: {
+          tokens:
+            runsSinceCompaction !== null && runsSinceCompaction <= 1
+              ? null
+              : tokens,
+          contextWindow: model.contextWindow,
+          percent: 0,
+        },
       });
       return;
     case "prompt": {
@@ -653,7 +671,13 @@ async function handle(command) {
         respondError(id, "compact", "Nothing to compact (session too small)");
         return;
       }
-      event({ type: "compaction_end", reason: "manual", aborted: false });
+      event({
+        type: "compaction_end",
+        reason: "manual",
+        aborted: false,
+        result: { estimatedTokensAfter: 5 },
+      });
+      runsSinceCompaction = 0;
       isCompacting = false;
       leafCounter += 1;
       leafId = `leaf-${leafCounter}`;

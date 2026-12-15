@@ -18,6 +18,7 @@ import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
+import { isLoopbackHostname } from "@/lib/loopback-hostname";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
 import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
 import { sdk } from "@/lib/sdk";
@@ -213,12 +214,17 @@ function CodexInlineSignIn({
   );
 }
 
-const claudeStartSchema = z.object({ sessionId: z.string(), authorizeUrl: z.string() });
+const claudeStartSchema = z.object({ sessionId: z.string(), authorizeUrl: z.string().nullable() });
 const claudePollSchema = z.object({
   status: z.enum(["pending", "complete", "error"]),
   message: z.string().nullable(),
   authorizeUrl: z.string().nullish(),
 });
+const isRemoteBrowser = () =>
+  typeof window !== "undefined" &&
+  window.location.protocol !== "file:" &&
+  Boolean(window.location.hostname) &&
+  !isLoopbackHostname(window.location.hostname);
 const maskEmails = (text: string, privacy: boolean) =>
   text.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, (email) => hideEmail(email, privacy));
 
@@ -237,7 +243,8 @@ function AddedClaudeInlineSignIn({
   continuing: boolean;
 }) {
   const [privacy] = usePrivacyMode();
-  const [step, setStep] = useState<{ sessionId: string; url: string; second: boolean } | null>(null);
+  const remote = isRemoteBrowser();
+  const [step, setStep] = useState<{ sessionId: string; url: string | null; second: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const onContinueRef = useRef(onContinue);
   useEffect(() => {
@@ -253,7 +260,7 @@ function AddedClaudeInlineSignIn({
     onMutate: () => setError(null),
     onSuccess: (started) => {
       setStep({ sessionId: started.sessionId, url: started.authorizeUrl, second: false });
-      openUrlInExternalBrowser(started.authorizeUrl);
+      if (started.authorizeUrl) openUrlInExternalBrowser(started.authorizeUrl);
     },
     onError: (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
   });
@@ -270,30 +277,33 @@ function AddedClaudeInlineSignIn({
     if (!step) return;
     let cancelled = false;
     let inFlight = false;
-    const timer = window.setInterval(() => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      void callPluginRpc(fetch, "accounts", "claude.poll", { sessionId: step.sessionId })
-        .then((raw) => {
-          if (cancelled) return;
-          const result = claudePollSchema.parse(raw);
-          if (result.status === "complete") {
-            setStep(null);
-            onContinueRef.current();
-          } else if (result.status === "error") {
-            setStep(null);
-            setError(result.message ?? "Claude sign-in failed.");
-          } else if (result.authorizeUrl && result.authorizeUrl !== step.url) {
-            setStep({ ...step, url: result.authorizeUrl, second: true });
-            openUrlInExternalBrowser(result.authorizeUrl);
-          }
-        })
-        // A failed call keeps polling, as in Settings: the server ends an expired sign-in with `error`.
-        .catch(() => {})
-        .finally(() => {
-          inFlight = false;
-        });
-    }, 2000);
+    const timer = window.setInterval(
+      () => {
+        if (cancelled || inFlight) return;
+        inFlight = true;
+        void callPluginRpc(fetch, "accounts", "claude.poll", { sessionId: step.sessionId })
+          .then((raw) => {
+            if (cancelled) return;
+            const result = claudePollSchema.parse(raw);
+            if (result.status === "complete") {
+              setStep(null);
+              onContinueRef.current();
+            } else if (result.status === "error") {
+              setStep(null);
+              setError(result.message ?? "Claude sign-in failed.");
+            } else if (result.authorizeUrl && result.authorizeUrl !== step.url) {
+              setStep({ ...step, url: result.authorizeUrl, second: step.url !== null });
+              openUrlInExternalBrowser(result.authorizeUrl);
+            }
+          })
+          // A failed call keeps polling, as in Settings: the server ends an expired sign-in with `error`.
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+          });
+      },
+      step.url === null ? 500 : 2000,
+    );
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -305,49 +315,67 @@ function AddedClaudeInlineSignIn({
   return (
     <div className="flex flex-col gap-2">
       {step ? (
-        <div className="flex flex-col gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => openUrlInExternalBrowser(step.url)}>
-              <Icon name="ExternalLink" className="size-3.5" aria-hidden />
-              Open sign-in page
-            </Button>
+        step.url === null ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <Icon name="Spinner" className="size-3.5 animate-spin text-primary" aria-hidden />
+            <span>Starting sign-in…</span>
             <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setStep(null)}>
               Cancel
             </Button>
           </div>
-          <p className="text-muted-foreground">
-            {(() => {
-              const target = account.email ? maskEmails(account.email, privacy) : null;
-              return step.second
-                ? target
-                  ? `Approve ${target} once more in your browser for Cloud (2 of 2).`
-                  : "Approve once more in your browser for Cloud (2 of 2)."
-                : target
-                  ? `Approve ${target} in your browser (1 of 2). This updates automatically.`
-                  : "Approve in your browser (1 of 2). This updates automatically.";
-            })()}
-          </p>
-          <div className="max-w-sm rounded-md border border-input px-2 py-1">
-            <CopyableInlineLabel text={step.url} label="Copy sign-in link" successMessage="Sign-in link copied." />
+        ) : (
+          <div className="flex flex-col gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => openUrlInExternalBrowser(step.url!)}>
+                <Icon name="ExternalLink" className="size-3.5" aria-hidden />
+                Open sign-in page
+              </Button>
+              <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setStep(null)}>
+                Cancel
+              </Button>
+            </div>
+            <p className="text-muted-foreground">
+              {(() => {
+                const target = account.email ? maskEmails(account.email, privacy) : null;
+                return step.second
+                  ? target
+                    ? `Approve ${target} once more in your browser for Cloud (2 of 2).`
+                    : "Approve once more in your browser for Cloud (2 of 2)."
+                  : target
+                    ? `Approve ${target} in your browser (1 of 2). This updates automatically.`
+                    : "Approve in your browser (1 of 2). This updates automatically.";
+              })()}
+            </p>
+            <div className="max-w-sm rounded-md border border-input px-2 py-1">
+              <CopyableInlineLabel text={step.url} label="Copy sign-in link" successMessage="Sign-in link copied." />
+            </div>
           </div>
-        </div>
+        )
       ) : !account.localSignedOut ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="outline" disabled={continuing || busy} onClick={onContinue}>
             <Icon name="RotateCcw" className="size-3.5" aria-hidden />
             {continuing ? "Starting…" : "Continue"}
           </Button>
-          <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => start.mutate()}>
-            {start.isPending ? "Opening sign-in…" : "Sign in again"}
-          </Button>
+          {remote ? (
+            <span className="text-xs text-muted-foreground">Sign in again on your computer.</span>
+          ) : (
+            <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => start.mutate()}>
+              {start.isPending ? "Opening sign-in…" : "Sign in again"}
+            </Button>
+          )}
         </div>
       ) : (
         // The plan-limit row's layout (David, 2026-12-03): one button signs in, the other switches, its arrow lists accounts.
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => start.mutate()}>
-            <Icon name={start.isPending ? "Spinner" : "RotateCcw"} className={cn("size-3.5", start.isPending && "animate-spin")} aria-hidden />
-            {start.isPending ? "Opening sign-in…" : "Sign in again"}
-          </Button>
+          {remote ? (
+            <span className="text-xs text-muted-foreground">Sign in to this Claude account on your computer.</span>
+          ) : (
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => start.mutate()}>
+              <Icon name={start.isPending ? "Spinner" : "RotateCcw"} className={cn("size-3.5", start.isPending && "animate-spin")} aria-hidden />
+              {start.isPending ? "Opening sign-in…" : "Sign in again"}
+            </Button>
+          )}
           {pickOther.isPending ? (
             <Button type="button" size="sm" variant="outline" disabled>
               <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />

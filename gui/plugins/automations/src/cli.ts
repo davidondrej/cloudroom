@@ -198,7 +198,11 @@ function formatDurationShort(ms: number): string {
 function parseLoopControls(args: ParsedArgs): {
   ifChanged?: { branch?: string } | null;
   backoff?: { maxMs: number } | null;
+  pinModel?: boolean;
 } {
+  // --pin-model keeps the exact model; --no-pin-model follows its family's newest again (ADR 20261214-222358).
+  if (boolFlag(args, "pin-model") && boolFlag(args, "no-pin-model")) throw new Error("Use --pin-model or --no-pin-model, not both.");
+  const pinModel = boolFlag(args, "pin-model") ? true : boolFlag(args, "no-pin-model") ? false : undefined;
   const hasIfChanged = args.flags.has("if-changed");
   const hasNoIfChanged = boolFlag(args, "no-if-changed");
   if (hasIfChanged && hasNoIfChanged) {
@@ -242,6 +246,7 @@ function parseLoopControls(args: ParsedArgs): {
   return {
     ...(ifChanged !== undefined ? { ifChanged } : {}),
     ...(backoff !== undefined ? { backoff } : {}),
+    ...(pinModel !== undefined ? { pinModel } : {}),
   };
 }
 
@@ -249,10 +254,12 @@ function cloudControls(args: ParsedArgs): {
   if_changed?: string | boolean | null;
   backoff?: boolean | null;
   max_interval?: string;
+  pin_model?: boolean;
 } {
-  const { ifChanged, backoff } = parseLoopControls(args);
+  const { ifChanged, backoff, pinModel } = parseLoopControls(args);
   const rawMax = optionalFlag(args, "max-interval");
   return {
+    ...(pinModel !== undefined ? { pin_model: pinModel } : {}),
     ...(ifChanged !== undefined
       ? { if_changed: ifChanged === null ? null : (ifChanged.branch ?? true) }
       : {}),
@@ -983,6 +990,7 @@ async function buildExecution(
         ),
         environment,
         ...(targetThreadId ? { targetThreadId } : {}),
+        ...(controls.pinModel ? { pinModel: true as const } : {}),
         ...(controls.ifChanged ? { ifChanged: controls.ifChanged } : {}),
         ...(controls.backoff ? { backoff: controls.backoff } : {}),
       },
@@ -1003,7 +1011,8 @@ async function buildExecution(
     args.flags.has("no-if-changed") ||
     args.flags.has("backoff") ||
     args.flags.has("max-interval") ||
-    args.flags.has("no-backoff")
+    args.flags.has("no-backoff") ||
+    args.flags.has("pin-model")
   ) {
     throw new Error("Script loops do not accept agent execution flags.");
   }
@@ -1078,6 +1087,8 @@ async function buildAgentExecutionUpdate(
     "backoff",
     "max-interval",
     "no-backoff",
+    "pin-model",
+    "no-pin-model",
   ] as const;
   if (!agentOptionNames.some((name) => args.flags.has(name))) return undefined;
 
@@ -1086,6 +1097,7 @@ async function buildAgentExecutionUpdate(
   const controls = parseLoopControls(args);
   if (controls.ifChanged !== undefined) update.ifChanged = controls.ifChanged;
   if (controls.backoff !== undefined) update.backoff = controls.backoff;
+  if (controls.pinModel !== undefined) update.pinModel = controls.pinModel;
   const agents = parseAgents(args);
   if (agents) update.agents = agents;
   if (args.flags.has("prompt")) update.prompt = requireFlag(args, "prompt");
@@ -1277,7 +1289,7 @@ function printAutomation(
   if (automation.execution.mode === "agent") {
     lines.push(
       `  Provider:  ${automation.execution.providerId}`,
-      `  Model:     ${automation.execution.model}`,
+      `  Model:     ${automation.execution.model}${automation.execution.pinModel ? " (pinned)" : ""}`,
       `  Reasoning: ${automation.execution.reasoningLevel}`,
       `  Tier:      ${automation.execution.serviceTier ?? "-"}`,
       `  Permission: ${automation.execution.permissionMode}`,
@@ -1432,12 +1444,12 @@ function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
 room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
-room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
+room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--pin-model] [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
 room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Uses a connected agent. Scheduled templates run immediately, then on schedule.
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
+room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
 room-cli loop pause <loopId> --project <id>
 room-cli loop resume <loopId> --project <id>
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
@@ -1457,14 +1469,14 @@ Cloud loops run on Cloudroom's servers, even while this Mac is off: every minute
 15 minutes. A --cron run starts a fresh Cloud thread in its own sandbox from that thread's project and agent;
 --same-thread re-prompts the thread instead.
 A one-time --at/--in run re-prompts the thread; --new-thread gives it a fresh one.
-A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
+A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. A loop runs the newest model of its family (Astra, Opus, Neon) its harness lists, and --model takes the family name alone (astra); --pin-model keeps the exact one. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
 A --script/--script-file runs first (60 s), in the loop's own sandbox with fresh threads, else in the thread's:
 no output skips the run (exit 0 or 1; other exit codes fail it, 3 in a row pause it), output is added to the prompt.
 A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create prints the URL once, and each run gets
 the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
 and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
 A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
 room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...] [--allow-mac | --no-allow-mac]
 A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
 JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
@@ -1481,7 +1493,7 @@ Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts on
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1546,6 +1558,7 @@ function printCloudAutomation(a: CloudAutomation): string {
   const controls = [
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
     ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
+    ...(a.pin_model ? ["pinned model"] : []),
   ];
   const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";
   return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${mac}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;

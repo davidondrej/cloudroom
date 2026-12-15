@@ -177,7 +177,13 @@ worktree it made and removes the ones nothing is using:
   checked again every hour. So does a worktree with more than 200 MB of its
   own ignored files (below), rather than lose them. `room-cli environment
   show` and the thread's Environment row say why it was kept. Deleting the
-  thread then removes it.
+  thread then removes it. A submodule's own uncommitted changes can't be
+  saved to the worktree's branch, so they keep the folder too. Before you
+  archive, copy any submodule work you need to a folder outside the
+  worktree. In a folder already kept for this, copy it out before you commit
+  in the submodule. The worktree's branch records only the submodule's
+  commit hash, so a submodule commit that exists only in this worktree can
+  disappear when the folder is cleaned up.
 - Unarchiving the thread or sending it a message rebuilds the worktree at the
   same path from that branch. Saved changes come back uncommitted, `private/`
   comes back, and `.worktreeinclude` files are copied again. Other ignored

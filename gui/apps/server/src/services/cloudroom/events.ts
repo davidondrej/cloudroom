@@ -421,6 +421,21 @@ export function projectRecords(
     if (record.kind === "native_identity" && typeof data.id === "string") {
       saveBinding(tx, threadId, { nativeId: data.id });
     }
+    if (record.kind === "session_reset") {
+      saveBinding(tx, threadId, { nativeId: null, turnId: null, error: null });
+      markCustomInstructionsLost(tx, threadId);
+      emit({
+        type: "system/operation",
+        scope: threadScope(),
+        threadId,
+        operation: "session_recovery",
+        operationId: `session-reset:${record.sequence}`,
+        status: "completed",
+        message: typeof data.message === "string" && data.message
+          ? data.message
+          : "Continued in a fresh text-only session.",
+      });
+    }
     if (record.kind === "context_cleared") {
       saveBinding(tx, threadId, { nativeId: null, turnId: null, queuePaused: false, error: null });
       saveStatus(tx, threadId, "idle");
@@ -509,7 +524,8 @@ export function projectRecords(
           const switched = switchContinuation(tx, threadId, harness, request);
           if (switched) emit({ type: "system/operation", scope: threadScope(), threadId, operation: THREAD_ACCOUNT_SWITCH_OPERATION, operationId: `account-switch:${data.request_id}`,
             status: "completed", message: `Continued on ${switched.to}.`, metadata: switched });
-          emit(promptRequestedEvent(tx, saved, request, undefined, switched !== null));
+          const hidden = switched !== null || data.request_id.startsWith("media_recover_");
+          emit(promptRequestedEvent(tx, saved, request, undefined, hidden));
         }
         if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && saved.nativeId) {
           const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(data.request_id) };

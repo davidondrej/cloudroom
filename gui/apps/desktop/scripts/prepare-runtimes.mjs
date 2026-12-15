@@ -232,6 +232,15 @@ export async function prepareRuntimes() {
   execFileSync("/usr/bin/tar", ["-xf", join(root, "python.tar.gz"), "-C", root]);
   execFileSync("/usr/bin/tar", ["-xf", join(root, "python-full.tar.zst"), "-C", root, "python/licenses"]);
   await cp(join(root, "cacert.pem"), join(root, "python/cacert.pem"));
+  // Precompiled, so Python run without -B never writes .pyc into the signed app (#4556). Unchecked hashes stay valid
+  // however copying, signing or updates change file times; -s keeps the build folder out of them.
+  const python = join(root, "python");
+  const compile = "-I -B -m compileall -q -f --invalidation-mode unchecked-hash";
+  execFileSync(
+    join(python, "bin/python3"),
+    [...compile.split(" "), "-s", python, join(python, "lib/python3.12")],
+    { stdio: "inherit" },
+  );
   const staging = join(root, "git-extract"), git = join(root, "git");
   await mkdir(staging);
   execFileSync("/usr/bin/tar", ["-xf", join(root, "git.tar.gz"), "-C", staging]);

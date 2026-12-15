@@ -3072,9 +3072,9 @@ it("create --template falls back where the Local loop runs, once, and only for t
   expect(await create("--model", "gpt-6.2-sol")).toEqual(
     execution("gpt-6.2-sol", "max"),
   );
-  // One read per loop: the fallback's, which the model check reuses.
-  const read = { projectId: "proj_test", providerId: "codex" };
-  expect(reads).toEqual([read, { ...read, environmentId: "env_2" }, read]);
+  // One read per loop: the fallback's, which the model check reuses. Then one per run, to follow its model's family.
+  const read = { projectId: "proj_test", providerId: "codex" }, other = { ...read, environmentId: "env_2" };
+  await vi.waitFor(() => expect(reads).toEqual([read, read, other, other, read, read]));
 });
 
 it("loop list shows the Local loops when the Cloud lookup stalls, before Connect's 30 s 504 (#3506)", async () => {

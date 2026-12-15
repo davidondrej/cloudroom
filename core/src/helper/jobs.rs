@@ -729,9 +729,10 @@ pub(super) fn staged_archive(
 
 /// Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
 /// build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
-/// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, and the desktop app's
-/// profile on each release channel (DESKTOP_APPS). An install or a profile can be a link. Older installs could use
-/// another folder; their LaunchAgent names it.
+/// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
+/// profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key, the
+/// one fixed place its configPath() names (cli/src/cloudroom.ts). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent
+/// names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
     for root in machines.clone() {
@@ -784,6 +785,7 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             .iter()
             .map(|name| home.join("Library/Application Support").join(name)),
     );
+    machines.push(home.join(".config/cloudroom"));
     (
         real(vec![
             data.to_owned(),
@@ -833,8 +835,8 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
     } else {
         format!("(deny mach-lookup{names})")
     };
-    // Machine installs and desktop profiles come last, after the tools and temp-folder exceptions, so neither can reopen
-    // them.
+    // Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
+    // so neither can reopen them.
     let profile = format!(
         "{READ_ONLY}{names}(deny file-read*{}){READ_ONLY_TOOLS}(deny file-read* file-write*{} {READ_ONLY_OLD_KEYS})",
         subpaths("FOLDER", folders.len()),

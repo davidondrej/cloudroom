@@ -8,6 +8,7 @@ export const syncedStateSchema = z.object({
   at: z.number(),
   mode: z.enum(["learning", "auto", "off"]),
   focus: z.string(),
+  focusKey: z.string().optional(),
   promptHash: z.string(),
   lessons: z.record(z.string(), z.string()),
   pingsSinceSweep: z.number().int().nonnegative(),

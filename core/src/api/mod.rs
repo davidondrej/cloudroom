@@ -712,6 +712,8 @@ struct Start {
     strip_ai_co_authors: Option<bool>,
     codex_context_window: Option<u64>,
     system_prompt: Option<String>,
+    /// Runs the newest model of `model`'s family this harness lists (a loop's run, ADR 20261214-222358).
+    follow_model: Option<bool>,
     /// Starts a child thread in this parent's folder; it inherits the parent's settings.
     parent_session: Option<String>,
     /// The app's parent thread in another sandbox, which this session reports its turns to (relay.rs).
@@ -1089,7 +1091,7 @@ async fn health(State(manager): State<Arc<Manager>>) -> Json<Value> {
 async fn start(
     State(manager): State<Arc<Manager>>,
     headers: HeaderMap,
-    Json(body): Json<Start>,
+    Json(mut body): Json<Start>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     manager.mac.expect();
@@ -1121,6 +1123,15 @@ async fn start(
         .is_some_and(|p| p.trim().is_empty() || p.len() > 32768 || p.contains('\0'))
     {
         return Err(session::Error::Conflict("invalid system prompt"));
+    }
+    if let Some(model) = body.model.take() {
+        let follow = body.follow_model == Some(true);
+        let reasoning = body.reasoning.as_deref();
+        body.model = Some(
+            manager
+                .followed(body.harness, model, follow, reasoning)
+                .await,
+        );
     }
     if let Some(from) = body.continue_from {
         if body.fork.is_some()

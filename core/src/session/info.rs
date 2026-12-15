@@ -283,6 +283,9 @@ pub async fn provider_cli(args: &[String]) -> io::Result<i32> {
     }
 }
 
+/// Core's `/projects` route reads this flag as a `bool`, so it must say `true`, not `1`.
+const PERSONAL_PROJECTS: &str = "/projects?include_personal=true";
+
 /// `room-cli project list [--include-personal]`. Other project subcommands run on the user's computer.
 pub async fn project_cli(args: &[String]) -> io::Result<i32> {
     let words: Vec<&str> = args
@@ -293,7 +296,7 @@ pub async fn project_cli(args: &[String]) -> io::Result<i32> {
     match words.as_slice() {
         ["list"] => print("/projects", crate::mac::READ).await,
         ["list", "--include-personal"] | ["--include-personal", "list"] => {
-            print("/projects?include_personal=1", crate::mac::READ).await
+            print(PERSONAL_PROJECTS, crate::mac::READ).await
         }
         [] | ["--help"] | ["-h"] | ["list", "--help"] | ["list", "-h"] => {
             println!("room-cli project list [--include-personal]");
@@ -307,5 +310,17 @@ pub async fn project_cli(args: &[String]) -> io::Result<i32> {
             println!("room-cli project list [--include-personal]");
             Ok(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_personal_path_parses() {
+        let uri = PERSONAL_PROJECTS.parse().unwrap();
+        let Query(query) = Query::<ProjectsQuery>::try_from_uri(&uri).unwrap();
+        assert!(query.include_personal);
     }
 }

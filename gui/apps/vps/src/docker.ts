@@ -12,6 +12,10 @@ const IMAGE_BYTES = 9.4e9;
 /** The folder Docker and this service share, for their disk. */
 const DATA = process.env.DATA_DIR ?? "/data";
 const IMAGE_ID = /^sha256:[a-f0-9]{64}$/;
+/** How long a Docker call in a pull or its prune may send nothing before it is dropped, so one that hangs holds the next
+ *  pull this long at most (#3826). Dropping closes its connection, and Docker stops a pull whose client is gone. Docker
+ *  reports a healthy pull's progress each second, unpacking too; older ones may unpack a 9.4 GB layer in silence. */
+const QUIET_MS = 15 * 60_000;
 /** Core's port inside every sandbox, published on the host's loopback only. */
 const CORE_PORT = "9840/tcp";
 const PORTS = { first: 20_000, last: 29_999 };
@@ -50,7 +54,11 @@ function api(method: string, path: string, body?: unknown, options: { raw?: bool
     req.end(payload);
   });
 }
-class TimeoutError extends Error {}
+class TimeoutError extends Error {
+  constructor() {
+    super("Docker stopped answering, so the call was dropped.");
+  }
+}
 
 async function ok(response: Promise<Response>, what: string): Promise<Response> {
   const result = await response;
@@ -198,7 +206,12 @@ async function localImages(repository: string): Promise<Image[]> {
     JSON.stringify({ reference: [repository] }),
   );
   return json<Image[]>(
-    await ok(api("GET", `/images/json?filters=${filters}`), "Images"),
+    await ok(
+      api("GET", `/images/json?filters=${filters}`, undefined, {
+        timeoutMs: QUIET_MS,
+      }),
+      "Images",
+    ),
   );
 }
 
@@ -218,17 +231,23 @@ async function usableImage(image: string): Promise<string> {
 }
 
 const pulls = new Map<string, Promise<void>>();
+/** The last pull and its prune. Pulls run one at a time, so each one's disk check (roomFor) sees what the one before
+ *  left: two versions downloading at once each passed it alone, then filled the disk together (#3826). */
+let lastPull: Promise<void> = Promise.resolve();
 /** Downloads an image once at a time. */
 export function pull(image: string): Promise<void> {
   const existing = pulls.get(image);
   if (existing) return existing;
   const [, repository, tag] = /^(.+?)(?::([^/:]+))?$/.exec(image) ?? [];
-  const pending = roomFor(image)
+  const pending = lastPull
+    .then(() => roomFor(image))
     .then(() =>
       ok(
         api(
           "POST",
           `/images/create?fromImage=${encodeURIComponent(repository ?? image)}&tag=${encodeURIComponent(tag ?? "latest")}`,
+          undefined,
+          { timeoutMs: QUIET_MS },
         ),
         "Pull",
       ),
@@ -237,12 +256,17 @@ export function pull(image: string): Promise<void> {
       // The pull streams progress as JSON lines; an error arrives as a line, not a status code.
       const failed = result.body.toString().split("\n").find((line) => line.includes('"error"'));
       if (failed) throw new Error(`Pull failed: ${failed.slice(0, 500)}`);
-      void prune(image).catch((error: unknown) =>
-        console.error(JSON.stringify({ prune_failed: String(error) })),
-      );
     })
     .finally(() => pulls.delete(image));
   pulls.set(image, pending);
+  // A failed pull lets the next one run; a pulled one first prunes what it replaced.
+  lastPull = pending.then(
+    () =>
+      prune(image).catch((error: unknown) =>
+        console.error(JSON.stringify({ prune_failed: String(error) })),
+      ),
+    () => {},
+  );
   return pending;
 }
 
@@ -284,7 +308,10 @@ export async function prune(image?: string, fallback = true): Promise<void> {
     : local[0];
   if (!current) return;
   const used = json<{ Image: string; ImageID: string }[]>(
-    await ok(api("GET", "/containers/json?all=1"), "List"),
+    await ok(
+      api("GET", "/containers/json?all=1", undefined, { timeoutMs: QUIET_MS }),
+      "List",
+    ),
   );
   const old = local.filter((each) => each !== current).slice(fallback ? 1 : 0);
   for (const each of old) {
@@ -304,7 +331,10 @@ export async function prune(image?: string, fallback = true): Promise<void> {
       )
     )
       continue;
-    await ok(api("DELETE", `/images/${each.Id}`), "Remove image").then(
+    await ok(
+      api("DELETE", `/images/${each.Id}`, undefined, { timeoutMs: QUIET_MS }),
+      "Remove image",
+    ).then(
       () => console.log(JSON.stringify({ image_removed: tags })),
       (error: unknown) =>
         console.error(JSON.stringify({ image_remove_failed: String(error) })),

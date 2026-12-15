@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { events, projects, threads } from "@cloudroom/db";
 import { createTestDb } from "../helpers/test-app.js";
-import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "../../src/services/cloudroom/loop-usage.js";
+import { recentCloudRuns, tokenUsageSince, weightedRun, weightedTokens, type CloudRun } from "../../src/services/cloudroom/loop-usage.js";
 
 // Loop usage estimates (docs/scopes/loops.md): Cloud loop runs this computer never opened still count, once each.
 it("counts every Cloud loop run this computer hasn't seen, and none twice", () => {
@@ -27,6 +27,13 @@ it("counts every Cloud loop run this computer hasn't seen, and none twice", () =
   expect(total).toBe(local + 3 * 3000);
   expect(perThread).toEqual({ thr_same: 500 + 2 * 3000, thr_never: 3000 });
   expect(tokenUsageSince(db, { ...input, providerId: "codex", threadIds: [] }, cloud).total).toBe(3000);
+});
+
+it("keeps Claude's fresh input when it equals its cache reads; Codex and Antigravity count reads inside input", () => {
+  const reading = { input: 100, cacheRead: 100, cached: null, cacheWrite: null, output: null };
+  expect(weightedTokens(reading, "claude-code")).toBe(110);
+  expect(weightedTokens(reading, "acp-antigravity")).toBe(10);
+  expect(weightedTokens(reading, "codex")).toBe(10);
 });
 
 it("reads an account's Cloud runs at most every 10 minutes, never another account's, and retries a failed read", async () => {

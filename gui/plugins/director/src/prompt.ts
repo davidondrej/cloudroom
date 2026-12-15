@@ -139,6 +139,8 @@ export interface SyncedState {
   at: number;
   mode: "learning" | "auto" | "off";
   focus: string;
+  /** Hash of the focus source, pinned mode and project IDs (#4609). Snapshots from before it have none. */
+  focusKey?: string;
   promptHash: string;
   lessons: Record<string, string>;
   pingsSinceSweep: number;
@@ -191,7 +193,9 @@ const capSweepThreads = (entries: readonly [string, number][]): Record<string, n
  * Build a cache-friendly ping message:
  * - Sends mode, focus criteria, custom prompt, and lessons on turn 1 / post-compaction, and only 1-line deltas on
  *   change (plus a 1-line mode reminder on every fresh sweep). Every 4th sweep repeats all but the lessons.
- * - Sends a compact thread list on 1 of 5 pings (fresh sweep) and a short ping (+ newly stopped only) on 4 of 5.
+ * - Sends a compact thread list on 1 of 5 pings (fresh sweep) or when the focus changes, and a short ping (+ newly
+ *   stopped only) otherwise. The focus changes with its source (Desktop or Cloud cron), pinned mode or project IDs,
+ *   never with a label alone (a renamed project).
  * - Never bulk-marks untouched candidates seen; threads are marked seen only once actually checked or acted on.
  */
 export function buildPing(input: {
@@ -201,6 +205,11 @@ export function buildPing(input: {
   turn: number;
   goal: number;
   focusLabel: string;
+  focusScope: {
+    source: "desktop" | "cloud";
+    pinnedOnly: boolean;
+    projectIds: readonly string[] | null;
+  };
   prompt: string;
   lessons: readonly LessonLike[];
   candidates: readonly PingCandidate[];
@@ -209,7 +218,25 @@ export function buildPing(input: {
 }): { text: string; nextSynced: SyncedState; isDeep: boolean; listedIds: string[] } {
   const { threadId, now, mode, turn, goal, focusLabel, candidates } = input;
   const prev = input.prev !== null && input.prev.threadId === threadId ? input.prev : null;
-  const isDeep = prev === null || input.forceDeep === true || prev.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
+  const { source, pinnedOnly, projectIds } = input.focusScope;
+  const focusKey = shortHash(
+    JSON.stringify([
+      source,
+      pinnedOnly,
+      projectIds && [...new Set(projectIds)].sort(),
+    ]),
+  );
+  // A new focus replaces the earlier sweep list. A snapshot from before `focusKey` compares labels.
+  const focusChanged =
+    prev !== null &&
+    (prev.focusKey === undefined
+      ? prev.focus !== focusLabel
+      : prev.focusKey !== focusKey);
+  const isDeep =
+    prev === null ||
+    input.forceDeep === true ||
+    focusChanged ||
+    prev.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
   const prevSweeps = prev && typeof prev.sweepsSinceBaseline === "number" ? prev.sweepsSinceBaseline : 0;
   const periodicBaseline = prev !== null && isDeep && prevSweeps + 1 >= SWEEPS_PER_BASELINE;
   const isFresh = prev === null || periodicBaseline;
@@ -233,7 +260,7 @@ export function buildPing(input: {
           : "Mode: autonomous (learning off).",
     );
   }
-  if (isFresh || prev.focus !== focusLabel) {
+  if (isFresh || focusChanged || prev.focus !== focusLabel) {
     updates.push(`Focus: ${focusLabel} (1 thread per ping).`);
   }
   if (customPrompt && (isFresh || prev.promptHash !== promptHash)) {
@@ -285,7 +312,18 @@ export function buildPing(input: {
 
   return {
     text: updateBlock + body,
-    nextSynced: { threadId, at: now, mode, focus: focusLabel, promptHash, lessons, pingsSinceSweep, sweepsSinceBaseline, sweepThreads },
+    nextSynced: {
+      threadId,
+      at: now,
+      mode,
+      focus: focusLabel,
+      focusKey,
+      promptHash,
+      lessons,
+      pingsSinceSweep,
+      sweepsSinceBaseline,
+      sweepThreads,
+    },
     isDeep,
     listedIds,
   };

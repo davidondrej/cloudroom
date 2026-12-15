@@ -66,7 +66,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, freePlanLoopsReady, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { loopCard } from "./loop-card.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
@@ -317,7 +317,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // `?fresh=1` reads the website again (at most every 30 s): a strike is saved seconds after the turn that caused it.
   app.get("/api/v1/cloudroom/popups", async (context) => {
     const state = await popupState(deps, context.req.query("fresh") === "1");
-    return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
+    if (!state) return context.json(null);
+    const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
+    return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state) });
   });
   // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
@@ -587,7 +589,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/snippets", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Snippets plugin on this device." }, 403);
     const body = z.record(z.string(), z.unknown()).parse(await context.req.json());
-    return context.json(await cloudroom(deps).sandboxes.snippets(body) as Record<string, unknown>);
+    // The website's 409 (the library changed) and 413 (too big) pass through, not as a 500 (#3791).
+    return context.json(await cloudroom(deps).sandboxes.snippets(body).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 403 || status === 409 || status === 413 ? status : status ? 400 : 503, "cloud_snippets", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
   });
 
   // Organizations (docs/scopes/organizations.md): the Organization plugin's requests, passed to the website as this account.
@@ -632,7 +638,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       z.object({ request_id: z.string().min(1).max(64), thread: z.string().min(1).max(64), kind: z.enum(["finished", "error", "question"]), title: z.string().max(200).optional(), text: z.string().max(400).optional() }).strict(),
       z.object({ action: z.enum(["forget", "phones"]) }).strict(),
     ]).parse(await context.req.json());
-    return context.json(await cloudroom(deps).sandboxes.push(body) as Record<string, unknown>);
+    // Signed out answers 401 like its sibling routes, not an unhandled 500 in the log (#4582).
+    return context.json(await cloudroom(deps).sandboxes.push(body).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_push", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
   });
 
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.

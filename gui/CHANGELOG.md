@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 204
+
+Loops follow the newest models (2026-12-15)
+
+### Changes
+
+- Loops move up to the newest version of their model on their own, or stay on one version with --pin-model.
+- Signing in to an agent account again shows each step right under that account, and usage refreshes when you open Accounts or reconnect.
+- Scans and loop templates can run on Uncensored DeepSeek 1214 when you have no other agent signed in.
+- Cursor starts in new worktrees again, and Antigravity recovers on its own from oversized media files and dropped replies.
+- Long replies with thousands of file edits build about 5x faster, so big threads stay responsive.
+- Security fixes.
+
 ## 203
 
 Director on your phone, computer off (2026-12-14)

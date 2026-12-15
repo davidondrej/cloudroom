@@ -1,5 +1,6 @@
 import {
   ACP_AGENT_MANAGED_REASONING_EFFORT,
+  followModel,
   supportedPermissionMode,
   unofferedModelMessage,
 } from "@cloudroom/domain";
@@ -109,7 +110,7 @@ export async function requireServiceTier(
   }
 }
 
-type ModelsRoom = {
+export type ModelsRoom = {
   sdk: {
     system?: Pick<
       RoomPluginApi["sdk"]["system"],
@@ -160,12 +161,18 @@ export async function requireOfferedModel(
   models = offeredModelsRead(room, environment, projectId),
 ): Promise<void> {
   if (models === null) return;
+  let listed: string[] = [];
   const unoffered = await unofferedModelMessage(
     agent.providerId,
     agent.model,
-    () => models(agent.providerId),
+    async () => {
+      const options = await models(agent.providerId);
+      listed = options.models.map((entry) => entry.model);
+      return options;
+    },
   );
-  if (unoffered === null) return;
+  // A family name ("astra") or an older version runs as the newest the provider lists (followModel).
+  if (unoffered === null || followModel(agent.model, listed) !== agent.model) return;
   const settings = await Promise.resolve()
     .then(() => room.sdk.system?.config())
     .then((config) => config?.generalSettings)
@@ -190,9 +197,10 @@ export async function requireKeptReasoningLevel(
   )?.(agent.providerId).catch(() => null);
   // A failed discovery can list fallback models, whose levels say nothing about this model.
   if (!options || options.modelLoadError) return false;
-  const efforts = [...options.models, ...options.selectedOnlyModels].find(
-    (model) => model.model === agent.model,
-  )?.supportedReasoningEfforts;
+  const listed = [...options.models, ...options.selectedOnlyModels];
+  // A family name ("astra") is checked as the model it runs (followModel).
+  const model = followModel(agent.model, options.models.map((entry) => entry.model));
+  const efforts = listed.find((entry) => entry.model === model)?.supportedReasoningEfforts;
   const levels = (efforts ?? [])
     .filter(
       (effort) =>

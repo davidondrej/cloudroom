@@ -16,7 +16,11 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStandaloneBuiltinCompactCommandInput } from "@cloudroom/domain";
-import type { DynamicTool, ReasoningLevel } from "@cloudroom/domain";
+import type {
+  AvailableModel,
+  DynamicTool,
+  ReasoningLevel,
+} from "@cloudroom/domain";
 import {
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
   THREAD_DELTA_NOTIFICATION_METHOD,
@@ -1386,6 +1390,108 @@ describe("acp bridge", () => {
     await waitForResponse(fresh);
   });
 
+  // OpenCode 2 answers 5 s late when its plugins (its provider policy) haven't loaded, then sends the right list.
+  const sendLateOpenCodeList = async (
+    lateByMs: number,
+    {
+      version = "2.5.0",
+      lateModels = "fake/default,fake/new",
+      envVars = {},
+    } = {},
+  ) => {
+    const requestLog = join(workspaceDir, "discovery-requests.txt");
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    const modelListId = sendModelList({
+      dialectId: "opencode",
+      agent: {
+        command: process.execPath,
+        args: [
+          FAKE_AGENT_PATH,
+          "acp",
+          `--agent-info=OpenCode/${version}`,
+          ...(lateModels ? [`--late-models=${lateModels}`] : []),
+        ],
+      },
+      envVars: {
+        ...envVars,
+        FAKE_ACP_MODEL_CONFIG: "1",
+        FAKE_ACP_THOUGHT_LEVEL_CONFIG: "1",
+        FAKE_ACP_SESSION_NEW_DELAY_MS: "300",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+    });
+    await waitFor(
+      () =>
+        (existsSync(requestLog) &&
+          readFileSync(requestLog, "utf8").includes('"session/new"')) ||
+        undefined,
+      "session/new",
+    );
+    vi.setSystemTime(Date.now() + lateByMs);
+    return modelListId;
+  };
+
+  it.each([
+    { answer: "late", lateByMs: 5_000, version: "2.5.0", last: "fake/new" },
+    // A prompt answer came after OpenCode's plugins loaded: no wait, and a list sent later is not taken.
+    { answer: "prompt", lateByMs: 0, version: "2.5.0", last: "fake/strong" },
+    // OpenCode 1 answers late with its final list.
+    { answer: "late", lateByMs: 5_000, version: "1.19.6", last: "fake/strong" },
+  ])(
+    "lists OpenCode $version models after a $answer answer (#1236)",
+    async ({ lateByMs, last, ...options }) => {
+      const modelListId = await sendLateOpenCodeList(lateByMs, options);
+      const result = (await waitForResponse(modelListId)).result as {
+        models: { id: string }[];
+      };
+      expect(result.models.map((model) => model.id)).toEqual([
+        "fake/default",
+        last,
+      ]);
+    },
+  );
+
+  it("leaves the reasoning probe its time after a late OpenCode answer near the budget (#1236)", async () => {
+    const modelListId = await sendLateOpenCodeList(26_000, {
+      lateModels: "",
+      envVars: { FAKE_ACP_MODEL_COUNT: "300" },
+    });
+    const { models } = (await waitForResponse(modelListId)).result as {
+      models: AvailableModel[];
+    };
+    // Probed to the last model: its own levels, not the agent-managed one.
+    expect(
+      models.at(-1)?.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+    ).toEqual(["low", "medium", "high"]);
+  });
+
+  it("ends a wait for OpenCode's later list on SIGTERM (#1236)", async () => {
+    const deleteLog = join(workspaceDir, "deleted-sessions.txt");
+    const exited = vi.fn();
+    const exit = vi.spyOn(process, "exit").mockImplementation(exited as never);
+    try {
+      const modelListId = await sendLateOpenCodeList(5_000, {
+        lateModels: "",
+        envVars: { FAKE_ACP_DELETE_LOG: deleteLog },
+      });
+      // session/new has answered: the discovery waits up to 4 s for a list that never comes.
+      await new Promise((resolveTick) => realSetTimeout(resolveTick, 800));
+      const stoppedAt = performance.now();
+      experimental_providerBridge.onSigterm?.();
+      expect((await waitForResponse(modelListId)).error).toMatchObject({
+        message: expect.stringContaining("shutting down"),
+      });
+      await waitFor(
+        () => (exited.mock.calls.length ? true : undefined),
+        "exit",
+      );
+      expect(performance.now() - stoppedAt).toBeLessThan(2_000);
+      expect(readFileSync(deleteLog, "utf8")).toMatch(/^fake-sess-\d+\n$/u);
+    } finally {
+      exit.mockRestore();
+    }
+  });
+
   // A list the stop cut short fails, so the server keeps its last good one rather than "Agent default".
   it.each<{
     stopAt: string | null;
@@ -1617,6 +1723,14 @@ describe("acp bridge", () => {
     const response = await waitForResponse(sendModelList({ dialectId: "cursor" }));
     expect(response.error?.message).toContain("Run `cursor-agent update`");
     expect(response.error?.data).toEqual({ reason: "cli_outdated" });
+  });
+
+  it("fails Antigravity's empty model/list instead of fabricating acp-default", async () => {
+    const response = await waitForResponse(
+      sendModelList({ dialectId: "antigravity" }),
+    );
+    expect(response.result).toBeUndefined();
+    expect(response.error?.message).toContain("Antigravity returned no models");
   });
 
   it("falls back to the synthetic model when the list command prints no models", async () => {
@@ -3902,6 +4016,46 @@ describe("acp bridge", () => {
     expect(
       updates[0]?.rateLimits.windows[0]?.resetsAtMs,
     ).toBeGreaterThanOrEqual(sentAt + 1_464_000);
+  });
+
+  it("fails an Antigravity turn on a mid-turn media-budget executor error without emitting a 429, and ignores plain text without ⚠", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      providerId: "acp-antigravity",
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "media-budget-mid-turn", mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+    expect(threadEventsOfType("provider/error").at(-1)).toMatchObject({
+      detail: expect.stringContaining("request inline media budget exceeded"),
+    });
+    expect(threadEventsOfType("provider/rateLimits/updated")).toHaveLength(0);
+
+    // Without the leading "⚠", prose starting with "agent executor error:" completes normally.
+    const beforeSecond = threadEventsOfType("turn/completed").length;
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [
+          {
+            type: "text",
+            text: "reply:agent executor error: quoting docs",
+            mentions: [],
+          },
+        ],
+      }),
+    );
+    const secondDone = await waitFor(
+      () => {
+        const list = threadEventsOfType("turn/completed");
+        return list.length > beforeSecond ? list.at(-1) : undefined;
+      },
+      "second turn/completed event",
+    );
+    expect(secondDone).toMatchObject({ status: "completed" });
   });
 
   it("fails an Antigravity turn whose reply is Google's account check, as a plain error", async () => {

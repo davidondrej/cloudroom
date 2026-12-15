@@ -1,5 +1,9 @@
 import { expect, it, vi } from "vitest";
-import { getAppSettings } from "@cloudroom/db";
+import {
+  getAppSettings,
+  getExperimentOverrides,
+  setExperiments,
+} from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import type { McpServer } from "../../src/services/cloudroom/sandboxes.js";
 import { applySetupBundle, describeSetupApply, exportSetupBundle, personalMcp } from "../../src/services/cloudroom/setup-bundle.js";
@@ -206,5 +210,36 @@ it("export skips a plugin setting too long for a setup, instead of failing with 
     const exporting = { runCliCommand: async () => ({ exitCode: 1, stdout: "" }), list: () => [acp], getSettings: async () =>
       ({ schema: { customAgents: {}, label: {} }, values: { customAgents: "x".repeat(5_000), label: "kept" } }) } as unknown as PluginService;
     expect((await exportSetupBundle(harness.deps, exporting)).plugins).toEqual([{ id: "provider-acp", enabled: true, provenance: "builtin", settings: { label: "kept" } }]);
+  });
+});
+
+it("a setup carries and applies only explicit experiment choices, so defaults still reach the receiver (#4567)", async () => {
+  await withTestHarness(async (harness) => {
+    (
+      cloudroom(harness.deps).sandboxes as unknown as Record<string, unknown>
+    ).account = async () => null;
+    setExperiments(harness.db, { timelineWindowing: false });
+    const exporting = {
+      list: () => [],
+      runCliCommand: async () => ({ exitCode: 1, stdout: "" }),
+    } as unknown as PluginService;
+    expect(
+      (await exportSetupBundle(harness.deps, exporting)).experiments,
+    ).toEqual({ timelineWindowing: false });
+
+    setExperiments(harness.db, { mobileApp: true });
+    await applySetupBundle(
+      harness.deps,
+      plugins,
+      undefined,
+      bundle({
+        experiments: { hideLaptopHints: true, futureExperiment: true },
+      }),
+    );
+    expect(getExperimentOverrides(harness.db)).toEqual({
+      timelineWindowing: false,
+      mobileApp: true,
+      hideLaptopHints: true,
+    });
   });
 });

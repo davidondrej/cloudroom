@@ -32,6 +32,8 @@ room-cli loop create --cloud --thread <cloudThreadId> --same-thread --name "..."
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]
 ```
 
+A loop runs the newest model of its family (Astra, Sol, Opus, Neon) its harness lists, Local or Cloud, so it never needs a model bump: `--model` takes the family name alone (`astra`) or a full ID, and `--pin-model` keeps the exact one (`--no-pin-model` follows again).
+
 One loop can take turns between agents: repeat `--agent provider,model[,level]` (2-8 times) instead of `--provider`/`--model`/`--reasoning`, on `create` or `update`, Local or Cloud. Each run gets the next agent; one that can't run is skipped for the next.
 
 Optional controls (scheduled agent loops, Local and Cloud):

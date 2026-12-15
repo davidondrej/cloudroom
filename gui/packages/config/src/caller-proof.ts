@@ -278,10 +278,18 @@ function comparableAddress(text: string): string | null {
   return (mapped ? bytes.slice(12) : bytes).join(".");
 }
 
-// macOS has no table of socket owners. `lsof -u <uid> -Fn` lists that user's
-// sockets, one `n<from>:<port>-><to>:<port>` line each. The caller runs as
-// that user only when its end of this connection is listed: from the caller,
-// to us. Anything else, an empty listing included, is no.
+// Programs that run as the user and connect to this computer's loopback for a
+// VM or container (Docker Desktop, OrbStack, Podman's gvproxy, Lima and Colima,
+// QEMU, UTM, VirtualBox), so their sockets hide who really called (#3909).
+// Prefixes, as the OS may cut a name short.
+const VM_RELAY_COMMAND =
+  /^(?:com\.docker\.|vpnkit|orbstack|gvproxy|limactl|qemu-system|qemulauncher|vboxheadless|virtualboxvm)/iu;
+
+// macOS has no table of socket owners. `lsof -u <uid> -Fcn` lists that user's
+// processes, a `c<command>` line each, and under each its sockets, one
+// `n<from>:<port>-><to>:<port>` line each. The caller runs as that user only
+// when its end of this connection is listed: from the caller, to us, and not
+// in a VM relay. Anything else, an empty listing included, is no.
 export function lsofListsCaller(peer: CallerPeer, listing: string): boolean {
   const { localAddress, localPort, remoteAddress, remotePort } = peer;
   if (
@@ -295,7 +303,7 @@ export function lsofListsCaller(peer: CallerPeer, listing: string): boolean {
   const caller = comparableAddress(remoteAddress);
   const ours = comparableAddress(localAddress);
   if (caller === null || ours === null) return false;
-  return listing.split("\n").some((line) => {
+  const callersEnd = (line: string) => {
     if (!line.startsWith("n") || /[\r\u2028\u2029]/u.test(line)) return false;
     const toColon = line.lastIndexOf(":");
     const toPort = line.slice(toColon + 1);
@@ -329,7 +337,19 @@ export function lsofListsCaller(peer: CallerPeer, listing: string): boolean {
       arrow = line.lastIndexOf("->", arrow - 1);
     }
     return false;
-  });
+  };
+  // A socket a relay shares with another process is still the relay's.
+  let relay = false;
+  let listed = false;
+  for (const line of listing.split("\n")) {
+    if (line.startsWith("p")) relay = false;
+    else if (line.startsWith("c")) relay = VM_RELAY_COMMAND.test(line.slice(1));
+    else if (callersEnd(line)) {
+      if (relay) return false;
+      listed = true;
+    }
+  }
+  return listed;
 }
 
 // `failed`: lsof exited but printed an error, such as not being able to list
@@ -363,7 +383,7 @@ function runLsof(port: number, uid: number, queue: LsofQueue): void {
   }, LSOF_TIMEOUT_MS + LSOF_KILL_GRACE_MS);
   const child = execFile(
     LSOF,
-    ["-nP", "-a", "-u", String(uid), `-iTCP:${port}`, "-Fn"],
+    ["-nP", "-a", "-u", String(uid), `-iTCP:${port}`, "-Fcn"],
     {
       killSignal: "SIGKILL",
       maxBuffer: LSOF_MAX_BYTES,

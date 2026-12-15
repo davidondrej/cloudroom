@@ -441,6 +441,18 @@ class WindowsPathTests(unittest.TestCase):
                 self.assertEqual(labels[appdata / 'Cloudroom'], (preview.WINDOWS_HIDDEN, True))
                 with self.assertRaisesRegex(PermissionError, "couldn't hide Cloudroom"):
                     fail(PermissionError(5, 'Access is denied'), 'Cloudroom')
+            # Security fix: so is the `cloudroom` CLI's config folder with its Compute API key, %APPDATA%\cloudroom, the
+            # stable channel's profile folder. With only another channel's app installed it is missing: it is made first, so
+            # a login while a command runs saves the key with the label.
+            nightly = Path(home).resolve() / 'Nightly' / 'Roaming'
+            nightly.mkdir(parents=True)
+            with mock.patch.object(preview, 'WINDOWS', True), mock.patch.dict(os.environ, {'APPDATA': str(nightly)}):
+                with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.__setitem__(Path(path), (sddl, propagate))):
+                    preview.windows_protect_data(data)
+                self.assertEqual(labels[nightly / 'cloudroom'], (preview.WINDOWS_HIDDEN, True))
+                with self.assertRaisesRegex(PermissionError, "couldn't hide the cloudroom CLI's folder "):
+                    fail(PermissionError(5, 'Access is denied'), 'cloudroom')
             # A plugin snapshot restore deletes a plugin's secrets and copies them back while the helper runs: a new folder.
             secrets, calls = data / 'plugins/github/secrets', []
             with mock.patch.object(preview.Path, 'home', return_value=Path(home)), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
@@ -924,6 +936,8 @@ class MacJobTests(unittest.TestCase):
             machines, machines / 'pro.cloudroom.run', legacy_machines, legacy_machines / 'legacy.cloudroom.run',
             disk / 'air', home / 'new-machine', home / 'old-machine',
             disk / 'profile', support / 'Cloudroom Nightly', support / 'Cloudroom Dev',
+            # Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
+            home / '.config' / 'cloudroom',
         })
         profile = args[args.index('-p') + 1]
         # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.

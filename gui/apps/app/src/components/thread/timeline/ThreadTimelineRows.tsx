@@ -1292,7 +1292,8 @@ function TimelineSystemDetailBlock({
       size="base"
       streaming={streaming}
       contentKey={detail}
-      className="overflow-hidden rounded-lg border border-border bg-card"
+      // Neutral hairline, not --border: the Default theme tints --border lime (olive on dark).
+      className="overflow-hidden rounded-lg border border-[color:color-mix(in_oklch,var(--ink)_11%,var(--canvas))] bg-card"
     >
       <pre className="whitespace-pre-wrap break-words px-4 py-3 font-mono text-xs leading-tight text-subtle-foreground opacity-70">
         {detail}

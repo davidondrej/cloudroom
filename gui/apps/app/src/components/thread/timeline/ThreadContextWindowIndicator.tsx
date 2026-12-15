@@ -542,13 +542,15 @@ export function ThreadContextWindowIndicator({
   const open = defaultOpen || hoverOpen || pinned;
 
   const usedPercent = calculateContextWindowUsagePercent(usage);
-  const visualPercent = Math.min(Math.max(usedPercent, 0), 100);
-
-  const radius = 6.5;
+  const strokeWidth = 2.7;
+  const radius = 8 - strokeWidth / 2;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - visualPercent / 100);
+  const arcLength = (usedPercent / 100) * circumference;
+  // Round caps add half a stroke at each end. Short arcs become a single dot.
+  const capLength = Math.min(arcLength, strokeWidth);
 
-  const toneClass = warningToneClass(usedPercent) ?? "text-muted-foreground";
+  const toneClass =
+    warningToneClass(usedPercent) ?? "text-muted-foreground/[0.91]";
   const compactions = usage.compactions ?? 0;
 
   return (
@@ -574,13 +576,15 @@ export function ThreadContextWindowIndicator({
             handleOpenChange(false);
           }}
           className={cn(
-            "group -m-1 inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            compactions > 0 && "px-2",
+            "group -m-1 inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full border-4 border-transparent bg-clip-padding transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            compactions > 0 && "px-1",
           )}
           aria-label={`Context window ${usedPercent}% used${compactions > 0 ? `, compacted ${compactions} times` : ""}`}
         >
           <svg
             viewBox="0 0 16 16"
+            fill="none"
+            strokeWidth={strokeWidth}
             className={cn("size-4", toneClass)}
             aria-hidden="true"
           >
@@ -588,22 +592,24 @@ export function ThreadContextWindowIndicator({
               cx="8"
               cy="8"
               r={radius}
-              fill="none"
-              strokeWidth="3"
-              className="stroke-border-hairline"
+              className="stroke-muted-foreground/35"
             />
-            <circle
-              cx="8"
-              cy="8"
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3"
-              strokeLinecap="round"
-              strokeDasharray={circumference}
-              strokeDashoffset={dashOffset}
-              transform="rotate(-90 8 8)"
-            />
+            {usedPercent > 0 && (
+              <circle
+                cx="8"
+                cy="8"
+                r={radius}
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeDasharray={
+                  usedPercent === 100
+                    ? undefined
+                    : `${arcLength - capLength} ${circumference}`
+                }
+                strokeDashoffset={-capLength / 2}
+                transform="rotate(-90 8 8)"
+              />
+            )}
           </svg>
           {compactions > 0 ? (
             <span className="text-xs tabular-nums text-muted-foreground opacity-40 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-data-[state=open]:opacity-100 motion-reduce:transition-none">

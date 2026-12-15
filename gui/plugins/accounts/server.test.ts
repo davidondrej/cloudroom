@@ -1751,17 +1751,22 @@ exit 0
     // 1. Modern account: --email passed, wrong account caught immediately after Step 1, setup-token never runs.
     const modern = (await harness.callRpc("claude.start", { id: "modern" })) as {
       sessionId: string;
+      authorizeUrl: string | null;
     };
+    expect(modern.authorizeUrl).toBeNull();
     let polled: { status: string; message: string | null; authorizeUrl?: string | null } = {
       status: "pending",
       message: null,
     };
-    await vi.waitFor(async () => {
-      polled = (await harness.callRpc("claude.poll", {
-        sessionId: modern.sessionId,
-      })) as typeof polled;
-      expect(polled.status).toBe("error");
-    });
+    await vi.waitFor(
+      async () => {
+        polled = (await harness.callRpc("claude.poll", {
+          sessionId: modern.sessionId,
+        })) as typeof polled;
+        expect(polled.status).toBe("error");
+      },
+      { timeout: 5_000 },
+    );
     expect(polled.message).toContain("Signed in as wrong@example.com, expected right@example.com.");
     expect(polled.authorizeUrl).toBeNull();
     const firstLog = await fs.readFile(argsLog, "utf8");
@@ -1772,13 +1777,18 @@ exit 0
     await fs.writeFile(rejectEmailFlag, "1");
     const legacy = (await harness.callRpc("claude.start", { id: "legacy" })) as {
       sessionId: string;
+      authorizeUrl: string | null;
     };
-    await vi.waitFor(async () => {
-      polled = (await harness.callRpc("claude.poll", {
-        sessionId: legacy.sessionId,
-      })) as typeof polled;
-      expect(polled.status).toBe("error");
-    });
+    expect(legacy.authorizeUrl).toBeNull();
+    await vi.waitFor(
+      async () => {
+        polled = (await harness.callRpc("claude.poll", {
+          sessionId: legacy.sessionId,
+        })) as typeof polled;
+        expect(polled.status).toBe("error");
+      },
+      { timeout: 5_000 },
+    );
     expect(polled.message).toContain("Signed in as wrong@example.com, expected legacy@example.com.");
     const fullLog = await fs.readFile(argsLog, "utf8");
     expect(fullLog).toContain("auth login --claudeai --email legacy@example.com");

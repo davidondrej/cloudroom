@@ -59,6 +59,7 @@ interface TokenizeContext {
     constructs: {
       disable: { null: string[] };
       insideSpan: { null?: { resolveAll?: Resolver }[] };
+      autolinkBoundary?: { null: ReadonlyMap<number, unknown>[] };
     };
     lazy: Record<number, boolean>;
     gfmFootnotes?: string[];
@@ -293,6 +294,12 @@ const gfmAtext = (code: Code): boolean =>
   code === UNDERSCORE ||
   asciiAlphanumeric(code);
 
+// An autolink can start before a saved inline token. Stop at its source offset.
+function atAutolinkBoundary(context: TokenizeContext): boolean {
+  const boundaries = context.parser.constructs.autolinkBoundary;
+  return !!boundaries?.null.some((starts) => starts.has(context.now().offset));
+}
+
 function previousWww(code: Code): boolean {
   return (
     code === null ||
@@ -402,7 +409,7 @@ function tokenizeEmailAutolink(
       effects.consume(code);
       return atext;
     }
-    if (code === AT) {
+    if (code === AT && !atAutolinkBoundary(self)) {
       effects.consume(code);
       return emailDomain;
     }
@@ -623,12 +630,18 @@ function tokenizeDomain(effects: Effects, ok: State, nok: State): State {
   }
 }
 
-function tokenizePath(effects: Effects, ok: State): State {
+function tokenizePath(
+  this: TokenizeContext,
+  effects: Effects,
+  ok: State,
+): State {
+  const self = this;
   let sizeOpen = 0;
   let sizeClose = 0;
   return pathInside;
 
   function pathInside(code: Code): State | undefined {
+    if (atAutolinkBoundary(self)) return ok(code);
     if (code === LEFT_PAREN) {
       sizeOpen++;
       effects.consume(code);

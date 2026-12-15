@@ -8,6 +8,7 @@ import { useOnboardingOpen } from "@/components/Onboarding";
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { getAppSurface } from "@/lib/app-surface";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 import { callPluginRpc, useProviders, useRoomContext } from "@/lib/plugin-sdk-hooks";
@@ -38,7 +39,7 @@ const PERKS: Record<string, string[]> = {
 /** One color per ticket. */
 const INKS = ["#D97757", "#E2A72B", "#7F98F5"];
 const ZIGZAG = `polygon(0 0,100% 0,${Array.from({ length: 21 }, (_, index) => `${100 - index * 5}% ${index % 2 ? "100%" : "calc(100% - 10px)"}`).join(",")})`;
-const every = (runs: number) => (runs === 24 ? "every hour" : runs > 0 && 24 % runs === 0 ? `every ${24 / runs} h` : `${runs}× a day`);
+const every = (runs: number) => (runs === 1 ? "once a day" : runs === 24 ? "every hour" : runs > 0 && 24 % runs === 0 ? `every ${24 / runs} h` : `${runs}× a day`);
 const rpc = (method: string, input: unknown) => callPluginRpc(fetch, PLUGIN, method, input);
 /** An open Loops page reloads its Cloud loops and the plan (usePlanLoopsChanged in the Loops plugin). */
 const tellLoopsPage = () => window.dispatchEvent(new Event("cloudroom:plan-loops-changed"));
@@ -62,6 +63,20 @@ export function PlanLoops() {
   }, [user, plan, refresh]);
   const offerMatchesPlan = offer !== null && (offer.mode === "free") === (plan === "free");
   const onboarding = useOnboardingOpen();
+  const sidebarProjects = useSidebarNavigation().data?.projects;
+  const repoRunning = sidebarProjects?.some((project) => project.threads.some((thread) => thread.status === "active" || thread.status === "starting")) === true;
+  const hadRunningRepo = useRef(false);
+  const refreshedForTraction = useRef<string | null>(null);
+  useEffect(() => {
+    if (repoRunning) {
+      hadRunningRepo.current = true;
+      return;
+    }
+    if (!hadRunningRepo.current || !user || plan !== "free" || offer !== null || onboarding) return;
+    if (refreshedForTraction.current === user) return;
+    refreshedForTraction.current = user;
+    refresh();
+  }, [repoRunning, user, plan, offer, onboarding, refresh]);
   const { data, refetch, isFetching } = useQuery<PlanLoops | null>({
     queryKey: ["cloudroom-plan-loops", user, plan, offer?.mode, offer?.day, offer?.zeroOnly],
     enabled: !onboarding && getAppSurface() === "desktop" && user !== null && plan !== null && Boolean(NAMES[plan]) && offerMatchesPlan,
@@ -149,7 +164,9 @@ function Tickets({ data, save, done, refetch, checking }: {
   });
   const name = NAMES[data.plan] ?? "Free";
   const eyebrow = isFree
-    ? "Free plan · 3+ days active"
+    ? data.day >= 3
+      ? "Free plan · 3+ days active"
+      : "Free plan · Local loops"
     : data.mode === "existing-paid"
       ? `${name} plan · ${data.activeLoops} loop${data.activeLoops === 1 ? "" : "s"} running`
       : `Day ${data.day} on ${name}`;

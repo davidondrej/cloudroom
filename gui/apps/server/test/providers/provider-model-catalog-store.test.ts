@@ -4,7 +4,11 @@ import {
   setAppSettings,
   updateHost,
 } from "@cloudroom/db";
-import type { JsonValue, ProviderFork } from "@cloudroom/domain";
+import {
+  unofferedModelMessage,
+  type JsonValue,
+  type ProviderFork,
+} from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { describe, expect, it, vi } from "vitest";
@@ -1060,6 +1064,120 @@ describe("provider model catalog store", () => {
           scopeKey: "",
         }),
       ).toBeNull();
+    });
+  });
+
+  it("never replaces a real cached catalog with acp-default and refreshes a cold placeholder after 60 s", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-placeholder",
+      });
+      host.setAnswer(() =>
+        catalogAnswer(modelList("gemini-4-neon", "gemini-4-carbon")),
+      );
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+
+      // A stale refresh returning only acp-default keeps the real list and SQLite row.
+      host.clock.now += 10 * MINUTE + SECOND;
+      host.setAnswer(() => catalogAnswer(modelList("acp-default")));
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+      await vi.waitFor(() => {
+        expect(host.listRequests("acp-cursor")).toHaveLength(2);
+      });
+      await settleTimers();
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+      expect(
+        getStoredProviderModelCatalog(harness.db, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+          scopeKey: "",
+        })?.modelsJson,
+      ).toContain("gemini-4-neon");
+
+      // Past the 30 s failure backoff, a background refresh recovers with the real list.
+      host.clock.now += 31 * SECOND;
+      host.setAnswer(() => catalogAnswer(modelList("gemini-4-hydrogen")));
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+      await vi.waitFor(async () => {
+        expect(modelIds(await host.read("acp-cursor"))).toEqual([
+          "gemini-4-hydrogen",
+        ]);
+      });
+
+      // After auth_required, a restart returning acp-default keeps both auth_required and the real SQLite row.
+      host.setAnswer(() => errorAnswer("auth_required"));
+      await expect(
+        restartSystemModelDiscovery(harness.deps, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+        }),
+      ).resolves.toMatchObject({ modelLoadError: { code: "auth_required" } });
+      host.setAnswer(() => catalogAnswer(modelList("acp-default")));
+      await expect(
+        restartSystemModelDiscovery(harness.deps, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+        }),
+      ).resolves.toMatchObject({ modelLoadError: { code: "auth_required" } });
+      expect(
+        getStoredProviderModelCatalog(harness.db, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+          scopeKey: "",
+        })?.modelsJson,
+      ).toContain("gemini-4-hydrogen");
+
+      // A cold placeholder-only list refreshes after 60 s instead of sticking for 10 min.
+      host.setAnswer(() => catalogAnswer(modelList("acp-default")));
+      expect(modelIds(await host.read("codex"))).toEqual(["acp-default"]);
+      host.clock.now += MINUTE + SECOND;
+      host.setAnswer(() => catalogAnswer(modelList("gpt-6-astra")));
+      await host.read("codex");
+      await vi.waitFor(async () => {
+        expect(modelIds(await host.read("codex"))).toEqual(["gpt-6-astra"]);
+      });
+    });
+  });
+
+  it("allows unofferedModelMessage when validation refresh fails on a stale catalog, while keeping cached models for the picker", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-unverified-validation",
+      });
+      host.setAnswer(() => catalogAnswer(modelList("gemini-3-pro")));
+      expect(modelIds(await host.read("acp-cursor"))).toEqual(["gemini-3-pro"]);
+
+      host.clock.now += 61 * SECOND;
+      host.setAnswer(() => errorAnswer("command_failed"));
+      const check = () =>
+        unofferedModelMessage("acp-cursor", "gemini-4-neon", () =>
+          resolveSystemProviderModels(harness.deps, {
+            hostId: host.hostId,
+            providerId: "acp-cursor",
+            requiredModel: "gemini-4-neon",
+          }),
+        );
+
+      // Both the failing refresh and reads during the 30 s failure backoff let the model through.
+      expect(await check()).toBeNull();
+      expect(await check()).toBeNull();
+      expect(host.listRequests("acp-cursor")).toHaveLength(2);
+      // The picker still serves the cached catalog without surfacing an error.
+      const picker = await host.read("acp-cursor");
+      expect(modelIds(picker)).toEqual(["gemini-3-pro"]);
+      expect(picker.modelLoadError).toBeNull();
     });
   });
 });

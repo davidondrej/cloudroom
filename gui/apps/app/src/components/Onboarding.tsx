@@ -26,7 +26,7 @@ import { GitForWindowsBanner } from "@/components/layout/DesktopUpdateBanner";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { usePromptBoxProviderPreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
-import { booleanLocalStorage } from "@/lib/browser-storage";
+import { booleanLocalStorage, createLocalStorageSyncStorage } from "@/lib/browser-storage";
 import { getRoomDesktopInfo, MACOS_APP_REGION_NO_DRAG_CLASS, MACOS_WINDOW_DRAG_CLASS } from "@/lib/room-desktop";
 import { copyTextToClipboard, copyToClipboardWithToast, useClipboardCopy } from "@/lib/clipboard";
 import { fetchWithAppSurface } from "@/lib/app-surface";
@@ -39,13 +39,14 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
 const dismissedAtom = atomWithStorage("cloudroom.setup.dismissed", false, booleanLocalStorage, { getOnInit: true });
 const openAtom = atom(false);
-// A new install's sign-in page opens by itself (David, 2026-11-03, docs/scopes/onboarding.md). 20% keep the button, to measure it.
-const signInGroupAtom = atomWithStorage<"auto" | "manual" | "auto_done" | null>("cloudroom.setup.signInGroup", null, undefined, { getOnInit: true });
+// Auto-open sign-in at most once on a fresh desktop install (ADR 20261215-123826, docs/scopes/onboarding.md).
+// Legacy "auto_done" from the retired 20% holdout also counts as done.
+const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false, createLocalStorageSyncStorage<boolean>({ parse: (value) => value === "true" || value === '"auto_done"', serialize: String }), { getOnInit: true });
 
 const STEPS = ["Sign in", "Connect an agent", "Connect GitHub", "Import your work"];
 const STEP_IDS = ["account", "agent", "github", "project"] as const;
 type SetupStepId = (typeof STEP_IDS)[number];
-type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "auto" | "manual" | "repos" | "mac";
+type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "auto" | "repos" | "mac";
 const agentDetail = (id: string) => id.replace(/^acp-/, "").replace(/-agent$/, "") as SetupDetail;
 function track(step: SetupStepId, action: "viewed" | "started" | "done" | "skipped" | "closed" | "detected", detail: SetupDetail | null = null, agents?: SetupDetail[]) {
   void fetchWithAppSurface("/api/v1/cloudroom/setup-step", {
@@ -218,13 +219,11 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
     return () => clearTimeout(timer);
   }, [countdown]);
   const viewed = useRef(new Set<number>());
-  const signInGroup = useAtomValue(signInGroupAtom);
   useEffect(() => {
     if (progress.checking || viewed.current.has(step)) return;
-    const group = step === 0 && signInGroup ? (signInGroup === "manual" ? "manual" : "auto") : null;
-    const timer = setTimeout(() => { viewed.current.add(step); track(STEP_IDS[step] ?? "project", "viewed", group); }, 1500);
+    const timer = setTimeout(() => { viewed.current.add(step); track(STEP_IDS[step] ?? "project", "viewed"); }, 1500);
     return () => clearTimeout(timer);
-  }, [progress.checking, step, signInGroup]);
+  }, [progress.checking, step]);
   const knownSignedIn = useRef<boolean | null>(null);
   useEffect(() => {
     if (progress.checking) return;
@@ -464,19 +463,17 @@ const SIGN_IN_COUNTDOWN = 3;
 function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: string | null; signingIn: boolean; error: string | null; next: () => void; fresh: boolean; skip: (() => void) | null }) {
   const signIn = useCloudroomSignIn();
   const busy = signingIn || signIn.isPending;
-  const [group, setGroup] = useAtom(signInGroupAtom);
+  const [autoDone, setAutoDone] = useAtom(autoSignInDoneAtom);
   const start = (detail: SetupDetail | null = null) => { track("account", "started", detail); signIn.mutate("signIn"); };
-  const begin = () => { setGroup("auto_done"); if (!busy && !email) start("auto"); };
+  const begin = () => { setAutoDone(true); if (!busy && !email) start("auto"); };
   const [left, setLeft] = useCountdown(true, begin);
   const openNow = () => { setLeft(null); begin(); };
-  const cancel = () => { setLeft(null); setGroup("auto_done"); };
+  const cancel = () => { setLeft(null); setAutoDone(true); };
   // Only the desktop app on a new install, and only once: Cancel or a finished countdown never auto-opens again.
-  const offered = fresh && !email && getRoomDesktopInfo() !== null;
+  const offered = fresh && !email && !autoDone && getRoomDesktopInfo() !== null;
   useEffect(() => {
-    if (!offered || busy) return;
-    if (group === null) setGroup(Math.random() < 0.2 ? "manual" : "auto");
-    else if (group === "auto" && left === null) setLeft(SIGN_IN_COUNTDOWN);
-  }, [offered, busy, group, left, setGroup, setLeft]);
+    if (offered && !busy && left === null) setLeft(SIGN_IN_COUNTDOWN);
+  }, [offered, busy, left, setLeft]);
   return (
     <>
       <Heading lead="Sign in to" mark="Cloudroom" />

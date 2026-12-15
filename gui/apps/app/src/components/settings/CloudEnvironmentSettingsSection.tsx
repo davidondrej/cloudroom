@@ -1172,7 +1172,7 @@ function CloudSuggestionsCard() {
           checked={enabled}
           disabled={config.data === undefined || updateExperiments.isPending}
           onCheckedChange={(on) =>
-            updateExperiments.mutate({ ...experiments, hideLaptopHints: !on })
+            updateExperiments.mutate({ hideLaptopHints: !on })
           }
         />
       }

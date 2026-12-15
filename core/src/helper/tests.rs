@@ -737,6 +737,8 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     if cfg!(target_os = "macos") {
         installs.extend([home.join("new-machine"), home.join("old-machine")]);
     }
+    // Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
+    installs.push(home.join(".config/cloudroom"));
     assert_eq!(group("MACHINE_"), sorted(installs));
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
     // #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.

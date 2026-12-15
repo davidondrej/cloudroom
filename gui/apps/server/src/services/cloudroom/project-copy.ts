@@ -1,8 +1,8 @@
 import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, realpathSync } from "node:fs";
-import { lstat, mkdtemp, open, readdir, readFile, readlink, rm, stat } from "node:fs/promises";
+import { constants, createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
+import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -128,7 +128,7 @@ export async function localProjectNote(deps: Deps, projectId: string): Promise<s
   const remote = await projectRemote(deps, project, path);
   if (cloudRepository(remote) || (await smallProject(path))) return undefined;
   const rest = `The rest is on the user's ${COMPUTER} at \`${bashPath(path)}\`. Pull only what the task needs with \`room-cli mac pull\`.`;
-  return `This project has no supported Git remote and is too large to copy, so only its \`.env\` files are here. ${rest}`;
+  return `This project has no supported Git remote and is too large to copy, so only its \`.env\` files and small skill folders are here. ${rest}`;
 }
 
 /** What the agent does when a failed copy left the project on the user's computer. */
@@ -214,7 +214,7 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";
   const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}) };
   // A Mac folder that can't be read has no `.env` files to send, so it reads as nothing left, never as a reason to wait.
-  return clone || copyAll || teleport || (path !== null && !noEnv && (await localFiles(path, "env").catch(() => [])).length) ? job : null;
+  return clone || copyAll || teleport || (path !== null && ((!noEnv && (await localFiles(path, "env").catch(() => [])).length) || (!repository && (await skillFiles(path)).length))) ? job : null;
 }
 
 /** Whether a copy fills this folder (copy key) in this app. */
@@ -331,6 +331,10 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
       sent = packed.files.length > 0;
       if (packed.files.length && !(await send(client, archive, target, report, packed.files.filter(isEnv), edits, prefix)) && edits)
         late = `The uncommitted edits and \`.env\` files from the ${COMPUTER} arrived after you may have started working here${job.resumed ? " (the copy was cut off and resumed)" : ""}, so they replaced no file: they are in \`${edits.aside}\`${prefix ? `, with paths from \`${prefix}\`` : ""}, and only \`.env\` files missing here were added. Compare them with the checkout and apply what still fits.${partial ? ` ${partial}` : ""}`;
+      // A project Cloud can't clone gets its skills after its `.env` files, so those come no later. A failure loses only the skills (#4243).
+      const skills = join(folder, "skills.tgz");
+      if (scope === "env" && !job.repository && await packSkills(job.localPath, skills).catch(() => false))
+        await send(client, skills, target, report, [], undefined, prefix).catch(() => {});
     } finally {
       await rm(folder, { recursive: true, force: true });
     }
@@ -641,14 +645,53 @@ export async function ignoredHookScripts(root: string): Promise<string[]> {
   }
 }
 
-// A generator, so a size check can stop early in a huge folder. An unreadable subfolder is skipped, not fatal.
-async function* walk(root: string, folder: string): AsyncGenerator<string> {
+// A generator, so a size check can stop early in a huge folder. An unreadable subfolder is skipped, not fatal. With
+// `checkouts`, a folder holding `.git` is skipped whole, since its ignored files can't be told apart (#4243).
+async function* walk(root: string, folder: string, checkouts = false): AsyncGenerator<string> {
   const entries = await readdir(join(root, folder), { withFileTypes: true }).catch((error: unknown) => { if (!folder) throw error; return []; });
+  if (checkouts && entries.some((entry) => entry.name === ".git")) return;
   for (const entry of entries) {
     if (SKIPPED.has(entry.name)) continue;
     const path = folder ? `${folder}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) yield* walk(root, path);
+    if (entry.isDirectory()) yield* walk(root, path, checkouts);
     else yield path;
+  }
+}
+
+// Project skills Claude Code and Codex read, sent with a project's `.env` files when nothing else brings them (#4243).
+const SKILL_FOLDERS = [".claude/skills", ".agents/skills"];
+const SKILLS_LIMIT = 10 * 1024 * 1024;
+
+type SkillFile = { path: string; dev: number; ino: number; size: number };
+
+/** The files in the project's skill folders that Git doesn't ignore, but none over 10 MB in all, in a home folder (its
+ *  skills are the user's own), or on any error, so a copy never waits or fails on them. Links are never followed, so
+ *  each file is in the project itself, and a Git checkout Git can't list sends none, since a walk would send ignored files. */
+export async function skillFiles(root: string): Promise<SkillFile[]> {
+  try {
+    if (homeFolder(root)) return [];
+    const top = await realpath(root);
+    const own = async (path: string) => (await realpath(join(top, path)).catch(() => null)) === join(top, path);
+    const folders: string[] = [];
+    // `.claude`, `.agents` or a skills folder that is its own checkout is skipped, since its ignored files can't be told apart.
+    const nested = (folder: string) => folder.split("/").some((_, index, parts) => existsSync(join(top, ...parts.slice(0, index + 1), ".git")));
+    for (const folder of SKILL_FOLDERS) if (await own(folder) && !nested(folder)) folders.push(folder);
+    const checkout = (path: string): boolean => existsSync(join(path, ".git")) || (dirname(path) !== path && checkout(dirname(path)));
+    const listed = folders.length && checkout(top) ? await git(top, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...folders]) : null;
+    if (listed === null && checkout(top)) return [];
+    const found = listed?.split("\0").filter(Boolean) ?? (async function* () { for (const folder of folders) yield* walk(top, folder, true); })();
+    const files: SkillFile[] = [];
+    let total = 0;
+    for await (const path of found) {
+      if (isEnv(path)) continue;
+      const info = await lstat(join(top, path)).catch(() => null);
+      if (!info?.isFile() || !(await own(path))) continue;
+      if ((total += info.size) > SKILLS_LIMIT) return [];
+      files.push({ path, dev: info.dev, ino: info.ino, size: info.size });
+    }
+    return files;
+  } catch {
+    return [];
   }
 }
 
@@ -684,13 +727,13 @@ export async function pack(root: string, files: string[], archive: string, platf
 
 /** Windows' tar.exe reads the file list in the ANSI code page, so it can't find a UTF-8 name like `Financiën.md` and the
  *  full copy fails (#2224). There, Node writes the archive, with each name in a PAX header. */
-async function packInNode(root: string, files: string[], archive: string): Promise<void> {
+async function packInNode(root: string, files: string[], archive: string, read: (path: string) => Promise<Packed | null> = (path) => byName(root, path)): Promise<void> {
   const pad = (size: number) => Buffer.alloc(-size & 511);
   async function* blocks() {
     for (const path of files) {
-      const info = await lstat(join(root, path));
-      const link = info.isSymbolicLink() ? (await readlink(join(root, path))).replaceAll("\\", "/") : "";
-      const body = link ? Buffer.alloc(0) : await readFile(join(root, path));
+      const entry = await read(path);
+      if (!entry) continue;
+      const { info, link, body } = entry;
       const pax = Buffer.from(paxRecord("path", path) + (link ? paxRecord("linkpath", link) : ""));
       yield Buffer.concat([tarHeader("PaxHeader", "x", pax.length, 0o644, 0), pax, pad(pax.length)]);
       yield tarHeader(path, link ? "2" : "0", body.length, info.mode & 0o777, Math.max(0, Math.floor(info.mtimeMs / 1000)));
@@ -703,6 +746,40 @@ async function packInNode(root: string, files: string[], archive: string): Promi
   await pipeline(Readable.from(blocks()), createGzip(), createWriteStream(archive), { signal }).catch((error: unknown) => {
     throw new Error(`Could not pack the project files${signal.aborted ? ` within ${PACK_TIMEOUT / 60_000} minutes` : ""}. ${error instanceof Error ? error.message : String(error)}`);
   });
+}
+
+type Packed = { info: Stats; link: string; body: Buffer };
+
+async function byName(root: string, path: string): Promise<Packed> {
+  const info = await lstat(join(root, path));
+  const link = info.isSymbolicLink() ? (await readlink(join(root, path))).replaceAll("\\", "/") : "";
+  return { info, link, body: link ? Buffer.alloc(0) : await readFile(join(root, path)) };
+}
+
+/** Packs the project's skills, each read through a handle that never follows a link and only if it is still the file
+ *  listed and inside the project, so a folder swapped for a link mid-copy sends nothing from outside (#4243). `tar`
+ *  reopens names, so the `.env` files it packs get no such check, as before. False when there are none. */
+export async function packSkills(root: string, archive: string, files?: SkillFile[]): Promise<boolean> {
+  files ??= await skillFiles(root);
+  if (!files.length) return false;
+  const top = await realpath(root), listed = new Map(files.map((file) => [file.path, file]));
+  await packInNode(top, [...listed.keys()], archive, async (path) => {
+    const file = listed.get(path)!, full = join(top, path);
+    const handle = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null);
+    if (!handle) return null;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.dev !== file.dev || info.ino !== file.ino || (await realpath(full).catch(() => null)) !== full) return null;
+      // At most one byte past the listed size, so a file that changed since it was listed is skipped and the 10 MB cap holds.
+      const body = Buffer.alloc(file.size + 1);
+      let read = 0, bytes = 1;
+      while (bytes && read < body.length) read += bytes = (await handle.read(body, read, body.length - read, read)).bytesRead;
+      return read === file.size ? { info, link: "", body: body.subarray(0, read) } : null;
+    } finally {
+      await handle.close();
+    }
+  });
+  return true;
 }
 
 /** A PAX record starts with its own length, digits included. */

@@ -6,11 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetProviderCliInstallStoreForTests } from "@/components/provider-cli/provider-cli-install-store";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { ModelUnavailable } from "./ModelUnavailable";
+import { MissingModelsNote, ModelUnavailable } from "./ModelUnavailable";
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
-    system: { config: vi.fn() },
+    system: { config: vi.fn(), usageLimits: vi.fn() },
     hosts: { providerCliStatus: vi.fn(), installProviderCli: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
   },
@@ -229,5 +229,32 @@ describe("ModelUnavailable", () => {
     expect(
       screen.queryByRole("button", { name: "Retry loading Codex models" }),
     ).toBeNull();
+  });
+
+  it("ignores empty and acp-default entries in MissingModelsNote", () => {
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+    const { container, rerender } = render(
+      <Wrapper>
+        <MissingModelsNote
+          providerId="acp-antigravity"
+          providerLabel="Antigravity"
+          modelIds={["", "acp-default"]}
+        />
+      </Wrapper>,
+    );
+    expect(container.textContent).toBe("");
+
+    rerender(
+      <Wrapper>
+        <MissingModelsNote
+          providerId="acp-antigravity"
+          providerLabel="Antigravity"
+          modelIds={["", "gemini-3.5-pro"]}
+        />
+      </Wrapper>,
+    );
+    expect(
+      screen.getByText("Your Google plan has no Gemini 4 models."),
+    ).toBeTruthy();
   });
 });

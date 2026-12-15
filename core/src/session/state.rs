@@ -225,6 +225,20 @@ impl Derived {
     }
 }
 
+/// A journal write that failed, told apart from a record refused before it (`recover_native`). Same kind and text.
+#[derive(Debug)]
+struct Unwritten(io::Error);
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Unwritten {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl Local {
     /// Opens the journal and rebuilds the sessions: from a usable snapshot, then the records after it.
     /// A missing, unreadable, older or too-new snapshot means a full replay.
@@ -275,6 +289,54 @@ impl Local {
             }
         }
         Ok(local)
+    }
+
+    /// Saves the native records an agent wrote while Core was stopped. History that can't be read loses the
+    /// conversation; a journal write that fails (a full disk) is Core's, so it fails the start and loses nothing (#4442).
+    pub(super) fn recover_native(
+        &mut self,
+        session: &Session,
+        recover: impl FnOnce(&mut dyn FnMut(runtime::Event) -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut unwritten = None;
+        let Err(error) = recover(&mut |event| {
+            if let runtime::Event::Record { kind, data, native } = event {
+                // Only the journal write is Core's: a record that fails its cursor check is the history's.
+                self.append(&session.session_id, kind, data, native)
+                    .map_err(|error| {
+                        if error.get_ref().is_some_and(|e| e.is::<Unwritten>()) {
+                            io::Error::from(unwritten.insert(error).kind())
+                        } else {
+                            error
+                        }
+                    })?;
+            }
+            Ok(())
+        }) else {
+            return Ok(());
+        };
+        if let Some(error) = unwritten {
+            return Err(error);
+        }
+        let reason = format!("native history missing, changed or unreadable: {error}");
+        self.append(
+            &session.session_id,
+            "native_history_unavailable",
+            json!({"reason":reason}),
+            None,
+        )?;
+        if session.can_resume() {
+            // The reason goes with the state too: apps show a lost session's reason, not this record.
+            self.append(
+                &session.session_id,
+                "state",
+                json!({"state":SessionState::ProcessLost,"reason":format!("The agent's saved conversation could not be reopened, so this thread can't continue ({reason}).")}),
+                None,
+            )?;
+            self.fail_pending(&session.session_id)
+                .map_err(|_| io::Error::other("cannot record native recovery failure"))?;
+        }
+        Ok(())
     }
 
     /// Saves the replayed state. A failure only costs a longer replay at the next start.
@@ -871,7 +933,7 @@ impl Local {
                     .as_str()
                     .map_or(SessionState::Idle, |state| state.to_owned().into());
             }
-            "context_cleared" => {
+            "context_cleared" | "session_reset" => {
                 session.fresh_context = true;
                 session.native_id = None;
                 session.native_path = None;
@@ -879,8 +941,13 @@ impl Local {
                 session.native_offset = 0;
                 session.checkpoint = None;
                 session.has_dispatched = false;
-                session.queue_paused = false;
-                session.agent_paused = false;
+                if record.kind == "context_cleared" {
+                    session.queue_paused = false;
+                    session.agent_paused = false;
+                } else {
+                    session.current_request = None;
+                    session.current_turn = None;
+                }
                 session.failure = None;
                 session.startup_error = None;
                 session.startup_reason = None;
@@ -1129,7 +1196,8 @@ impl Local {
             data,
             native,
         };
-        self.journal.append(&serde_json::to_vec(&record)?)?;
+        (self.journal.append(&serde_json::to_vec(&record)?))
+            .map_err(|error| io::Error::new(error.kind(), Unwritten(error)))?;
         if kind != "parent_report" && kind != "push_report" {
             self.loud = record.sequence;
         }
@@ -1413,6 +1481,73 @@ mod tests {
         drop(restored);
         fs::remove_file(dir.join("snapshot.json")).unwrap();
         assert_eq!(state(&Local::open(&dir).unwrap()), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_during_native_recovery_fails_the_start_and_loses_nothing() {
+        use super::super::outbox::tests::FULL_WRITES;
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-native-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"claude-code"}});
+        local.append("s", "receipt", start, None).unwrap();
+        let native = json!({"id":"native","path":"/native.jsonl"});
+        local.append("s", "native_identity", native, None).unwrap();
+        let prompt = json!({"request_id":"p1","command":"prompt","state":"accepted","input":{}});
+        local.append("s", "receipt", prompt, None).unwrap();
+        local.save_snapshot();
+        let last = local.journal.last();
+        let session = local.sessions["s"].clone();
+        assert!(session.can_resume() && session.queue == ["p1"]);
+        // The freed snapshot is smaller than the record, so its retry fails too (#4442).
+        FULL_WRITES.set(2);
+        let line = "x".repeat(64 << 10);
+        let error = (local.recover_native(&session, |emit| {
+            emit(runtime::Event::Record {
+                kind: "native_record",
+                data: json!({"offset":0}),
+                native: Some(line),
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!((FULL_WRITES.get(), local.journal.last()), (0, last));
+        drop(local);
+        let mut local = Local::open(&dir).unwrap();
+        let s = &local.sessions["s"];
+        assert!(s.state != SessionState::ProcessLost && s.queue == ["p1"]);
+        assert_eq!(s.receipts["p1"].state, "accepted");
+        // History that can't be read still loses the conversation and fails its queued prompt.
+        let session = s.clone();
+        (local.recover_native(&session, |_| Err(io::ErrorKind::NotFound.into()))).unwrap();
+        let s = &local.sessions["s"];
+        assert!(s.state == SessionState::ProcessLost && s.queue.is_empty());
+        assert_eq!(s.receipts["p1"].state, "failed");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pi_entry_without_an_id_still_loses_only_its_own_conversation() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-pi-no-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"pi"}});
+        local.append("s", "receipt", start, None).unwrap();
+        let native = json!({"id":"native","path":"/native.jsonl"});
+        local.append("s", "native_identity", native, None).unwrap();
+        let session = local.sessions["s"].clone();
+        // Its cursor check refuses it before any journal write: the history's fault, so the start goes on.
+        (local.recover_native(&session, |emit| {
+            emit(runtime::Event::Record {
+                kind: "native_record",
+                data: json!({"harness":"pi","cursor":{"entry":""}}),
+                native: Some("{}\n".into()),
+            })
+        }))
+        .unwrap();
+        assert_eq!(local.sessions["s"].state, SessionState::ProcessLost);
         fs::remove_dir_all(&dir).unwrap();
     }
 

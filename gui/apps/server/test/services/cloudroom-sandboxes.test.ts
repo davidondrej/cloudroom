@@ -2531,3 +2531,66 @@ it("a spawn that lands on the account's own idle VPS skips a cached Cloud credit
     expect([await directory.startRefusal(), await directory.startRefusal("vps")]).toEqual([account, null]);
   } finally { directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it("local wake caps 10-minute idle backoff to 60 s and noteRemoteAwake survives in-flight polls and failed preloads", async () => {
+  let awakeCalls = 0, holdAwake = false, awakeList: unknown[] = [];
+  const gate = { release: () => {}, entered: () => {} };
+  const inAwake = new Promise<void>(resolve => { gate.entered = resolve; });
+  const website = createServer(async (req, res) => {
+    const input = await body(req);
+    if (input.action === "awake") {
+      awakeCalls++;
+      if (holdAwake) { gate.entered(); await new Promise<void>(resolve => { gate.release = resolve; }); }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ sandboxes: awakeList, runs: [], recheck_ms: 600_000 }));
+    }
+    if (input.action === "wake" && input.thread === "thr_bad_preload") {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "unavailable" }));
+    }
+    if (input.action === "wake") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ thread: input.thread, state: "awake", generation: 1, issue: null, origin: "http://127.0.0.1:1", token: "t".repeat(64) }));
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  const dir = await mkdtemp(join(tmpdir(), "awake-backoff-"));
+  for (const name of ["PATH", "HOME"]) vi.stubEnv(name, dir);
+  const nowSpy = vi.spyOn(Date, "now");
+  let fakeNow = Date.now();
+  nowSpy.mockImplementation(() => fakeNow);
+  const url = await listen(website), directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  let remoteNudges = 0;
+  directory.onRemoteAwake = () => { remoteNudges++; };
+  const project = { id: "p", repository: null, folder: "/tmp" };
+  try {
+    // Pre-seed remote wake still nudges immediately.
+    directory.noteRemoteAwake(["thr_preseed"]);
+    expect(remoteNudges).toBe(1);
+    // Idle poll sets 10 min backoff; local wake pulls awakeNext in to <= 60 s so awakeSandboxes() stays fresh past 120 s.
+    await directory.discover();
+    expect(awakeCalls).toBe(1);
+    await directory.connection("thr_local", project, true, "thread_view");
+    awakeList = [{ thread: "thr_local", origin: "http://127.0.0.1:1", token: "t".repeat(64) }];
+    fakeNow += 61_000;
+    await directory.discover();
+    expect(awakeCalls).toBe(2);
+    fakeNow += 130_000;
+    expect(directory.awakeSandboxes().map(s => s.thread)).toEqual(["thr_local"]);
+    // Failed preload does not suppress a remote wake for that thread, and noteRemoteAwake beats an in-flight awake poll.
+    await expect(directory.connection("thr_bad_preload", project, true, "thread_view")).rejects.toThrow();
+    awakeList = [];
+    holdAwake = true;
+    fakeNow += 601_000;
+    const inflight = directory.discover();
+    await inAwake;
+    directory.noteRemoteAwake(["thr_bad_preload"]);
+    expect(remoteNudges).toBe(2);
+    gate.release();
+    await inflight;
+    holdAwake = false;
+    await directory.discover();
+    expect(awakeCalls).toBe(4);
+  } finally { nowSpy.mockRestore(); directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
+}, 20_000);

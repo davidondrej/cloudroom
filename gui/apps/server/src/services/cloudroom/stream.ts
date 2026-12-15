@@ -505,9 +505,15 @@ export class CloudStream {
     if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
     if (record.kind === "hosted_deploy" && fresh && acts(record)) {
-      const deployed = z.object({ slug: z.string().min(1), url: z.string().min(1) }).safeParse(record.data);
+      // Its agent controls Core, so the record may name any site: only its slug counts. The tab loads with no click, in
+      // the personal browser profile, so it opens only for a site the website lists as this account's, at the
+      // website's address for it (#4678). Not awaited: a slow website never holds up the thread's stream.
+      const deployed = z.object({ slug: z.string().min(1) }).safeParse(record.data);
       if (deployed.success) {
-        show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, deployed.data.slug, deployed.data.url));
+        void this.rt.sandboxes.hosting({ action: "list" }).then((reply) => {
+          const site = z.object({ sites: z.array(z.object({ slug: z.string(), url: z.string() })) }).parse(reply).sites.find((s) => s.slug === deployed.data.slug);
+          if (site) show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, site.slug, site.url));
+        }).catch((error: unknown) => this.rt.host.warn("A deployed site's tab could not be opened", error, { threadId: saved.threadId }));
       }
     }
     this.rt.setConnectionIssue(saved.threadId, "replay");
@@ -521,7 +527,7 @@ export class CloudStream {
       this.rt.state(saved.threadId).agentWaking = data.state === "resuming";
     }
     if (record.kind === "storage_warning" || record.kind === "storage_pause") this.noteDisk(saved.threadId, client, record.data);
-    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
+    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
     return nextHandled;
   }
 

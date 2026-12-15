@@ -183,6 +183,8 @@ export class PiRpcSession {
     tokens: number | null;
     contextWindow: number;
   } | null = null;
+  /** Pi's estimate from the last compaction, until the turn_end after it. */
+  private compactionEstimate: number | null = null;
   private liveModel: PiRpcSessionState["model"] | undefined;
   private closed = false;
 
@@ -654,7 +656,7 @@ export class PiRpcSession {
     }
     if (event.type === "turn_end" || event.type === "compaction_end") {
       const delivery = this.deliverInOrder(async () => {
-        await this.refreshContextUsage().catch(() => undefined);
+        await this.refreshContextUsage(event).catch(() => undefined);
         this.onEvent(event);
       });
       if (event.type === "compaction_end" && event.reason === "manual") {
@@ -817,7 +819,20 @@ export class PiRpcSession {
     });
   }
 
-  private async refreshContextUsage(): Promise<void> {
+  /**
+   * Pi reports null tokens from compaction_end through the first reply after
+   * it, which hid the context ring during a long local prefill (#4322). Until
+   * that reply's turn_end, Pi's own estimate stands in; then Pi's value again.
+   */
+  private async refreshContextUsage(event: PiRpcEvent): Promise<void> {
+    const estimate = (
+      event.result as { estimatedTokensAfter?: unknown } | undefined
+    )?.estimatedTokensAfter;
+    if (event.type === "compaction_end" && typeof estimate === "number") {
+      this.compactionEstimate = estimate;
+    }
+    const carried = this.compactionEstimate;
+    if (event.type === "turn_end") this.compactionEstimate = null;
     const child = this.child;
     if (!child || child.exited) {
       return;
@@ -830,7 +845,7 @@ export class PiRpcSession {
     const usage = data?.contextUsage;
     if (usage && typeof usage.contextWindow === "number") {
       this.lastContextUsage = {
-        tokens: typeof usage.tokens === "number" ? usage.tokens : null,
+        tokens: typeof usage.tokens === "number" ? usage.tokens : carried,
         contextWindow: usage.contextWindow,
       };
     }

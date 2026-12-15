@@ -1,3 +1,4 @@
+import { followModel } from "@cloudroom/domain/model-levels";
 import { unofferedModelMessage } from "@cloudroom/domain/provider-model-catalog";
 import type { ReasoningLevel, ServiceTier } from "./src/rpc-types.js";
 
@@ -211,10 +212,9 @@ List the runtimes and frameworks this repo runs on, with their versions (for exa
     priority: 3,
     icon: "Globe",
     cron: "0 */4 * * *",
-    providerId: "claude-code",
-    model: "claude-opus-5-5",
-    reasoningLevel: "max",
-    tokensPerRun: 2_100_000,
+    providerId: "uncensored",
+    model: "uncensored/deepseek-v4-1-flash-1214-uncensored",
+    reasoningLevel: "high",
     prompt: `Web security test of this project's own live website. Find its production URL in the README, config, or deploy files; if there is none, say so and archive this thread.
 Test it from outside like a careful attacker: auth and session handling, access to other users' data, exposed admin or debug routes, open redirects, missing security headers, and leaked keys in the shipped JavaScript. Stay gentle: no load testing, no destructive requests, no real user data changes. Do not edit code.${REPORT}`,
   },
@@ -609,7 +609,10 @@ export async function offeredAgent<
   const fallback =
     unoffered === null
       ? undefined
-      : (list?.models.find((model) => model.isDefault) ?? list?.models[0]);
+      : // The newest of its own family first, then the provider's default.
+        (list?.models.find((model) => model.model === followModel(agent.model, list?.models.map((entry) => entry.model) ?? [])) ??
+        list?.models.find((model) => model.isDefault) ??
+        list?.models[0]);
   if (!fallback) return agent;
   const level = fallback.supportedReasoningEfforts.some(
     (effort) => effort.reasoningEffort === agent.reasoningLevel,

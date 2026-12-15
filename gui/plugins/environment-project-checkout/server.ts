@@ -8,141 +8,109 @@ import {
   checkoutHostContract,
   checkoutHostSignals,
   type CheckoutBranchSelection,
+  type CheckoutInspection,
 } from "./contract.js";
 import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
+import {
+  evaluateSwitchPolicy,
+  type SwitchPolicyDecision,
+} from "./switch-policy.js";
 
+const CLAIM_POLL_MS = 50;
 const ATTACH_TIMEOUT_MS = 15 * 60 * 1000;
-// The host's first folder reads hang when macOS blocks or must download the
-// folder (#1366). Its first progress signal ends this window: a branch switch
-// may then run silently for minutes.
-const ATTACH_STALL_MS = 60 * 1000;
-const ATTACH_STALLED_MESSAGE =
+// Initial folder reads on macOS can stall on TCC permissions or iCloud hydration (#1366).
+// The first host progress signal ends this window so long switches can run uninterrupted.
+const STALL_TIMEOUT_MS = 60 * 1000;
+
+const STALLED_MESSAGE =
   "The project folder didn't respond for 60 seconds. If it's on a Mac, Cloudroom may lack access to it (System Settings → Privacy & Security → Files & Folders or Full Disk Access), or its iCloud files may not be downloaded.";
-const LIVE_THREAD_STATUSES = new Set([
-  "starting",
-  "active",
-  "idle",
-  "stopping",
-]);
 const LIVE_THREAD_MESSAGE =
   "Cannot checkout branch while another thread is using this workspace";
-const DETACHED_MESSAGE = "Checkout blocked while HEAD is detached";
-const UNBORN_MESSAGE = "Checkout blocked before the first commit";
-const CONFLICTS_MESSAGE = "Checkout blocked by unresolved conflicts";
-const DIRTY_MESSAGE = "Checkout blocked by uncommitted changes";
+const PREPARING_MESSAGE = "Workspace is being prepared by another thread";
+const LIVE_STATUSES = new Set(["starting", "active", "idle", "stopping"]);
 
 export const checkoutInputsSchema = z.object({
   path: z.string().min(1).optional(),
   branch: checkoutBranchSelectionSchema.optional(),
 });
 
-export default async function checkoutPlugin(room: RoomPluginApi): Promise<void> {
-  const host = room.hosts.experimental_client({
+function formatDecision(decision: SwitchPolicyDecision): string | null {
+  switch (decision.kind) {
+    case "conflicts":
+      return "Checkout blocked by unresolved conflicts";
+    case "in-progress-operation":
+      return `Checkout blocked by an in-progress ${decision.operation}`;
+    case "detached":
+      return "Checkout blocked while HEAD is detached";
+    case "unborn":
+      return "Checkout blocked before the first commit";
+    case "dirty":
+      return "Checkout blocked by uncommitted changes";
+    default:
+      return null;
+  }
+}
+
+function blockerFromInspection(
+  inspection: CheckoutInspection,
+  branch: CheckoutBranchSelection,
+): string | null {
+  const targetBranchName = branch.kind === "existing" ? branch.name : null;
+  const decision = inspection.isGitRepo
+    ? evaluateSwitchPolicy({
+        repoState: "git",
+        head: inspection.checkout,
+        operation: inspection.operation,
+        dirty: inspection.hasUncommittedChanges,
+        targetBranchName,
+      })
+    : evaluateSwitchPolicy({
+        repoState: "not-git",
+        head: { kind: "unknown" },
+        operation: { kind: "none" },
+        dirty: null,
+        targetBranchName,
+      });
+  return formatDecision(decision);
+}
+
+export default async function projectCheckoutPlugin(
+  room: RoomPluginApi,
+): Promise<void> {
+  const hostClient = room.hosts.experimental_client({
     contract: checkoutHostContract,
     experimental_signals: checkoutHostSignals,
   });
-  const reports = new Map<
+  const activeOps = new Map<
     string,
-    { report: PluginEnvironmentProviderProgress; progressed: () => void }
+    { report: PluginEnvironmentProviderProgress; clearStall: () => void }
   >();
 
-  host.experimental_onSignal("progress", (event) => {
-    const attach = reports.get(event.payload.operationId);
-    if (attach === undefined) return;
-    attach.progressed();
-    reportHostProgress(attach.report, event.payload);
+  hostClient.experimental_onSignal("progress", (event) => {
+    const entry = activeOps.get(event.payload.operationId);
+    if (!entry) return;
+    entry.clearStall();
+    reportHostProgress(entry.report, event.payload);
   });
 
-  async function otherLiveThreadUsesPath(args: {
-    hostId: string;
-    path: string;
-    threadId: string | null;
-  }): Promise<boolean> {
-    const rows = await room.sdk.environments.list({
-      hostId: args.hostId,
-      path: args.path,
-    });
-    for (const row of rows) {
+  async function hasOtherLiveThread(
+    environments: ReadonlyArray<{ id: string }>,
+    excludeThreadId: string | null,
+  ): Promise<boolean> {
+    for (const env of environments) {
       const threads = await room.sdk.threads.list({
-        environmentId: row.id,
+        environmentId: env.id,
         archived: false,
       });
       if (
         threads.some(
-          (thread) =>
-            thread.id !== args.threadId &&
-            LIVE_THREAD_STATUSES.has(thread.status),
+          (t) => t.id !== excludeThreadId && LIVE_STATUSES.has(t.status),
         )
       ) {
         return true;
       }
     }
     return false;
-  }
-
-  async function branchSwitchBlocker(args: {
-    hostId: string;
-    path: string;
-    branch: CheckoutBranchSelection;
-  }): Promise<string | null> {
-    let inspection;
-    try {
-      inspection = await host.call(
-        "inspectCheckout",
-        { path: args.path },
-        { hostId: args.hostId },
-      );
-    } catch {
-      return null;
-    }
-    if (!inspection.isGitRepo) {
-      return null;
-    }
-    const { checkout, operation } = inspection;
-    if (
-      args.branch.kind === "existing" &&
-      (checkout.kind === "branch" || checkout.kind === "unborn") &&
-      checkout.branchName === args.branch.name
-    ) {
-      return null;
-    }
-    switch (checkout.kind) {
-      case "branch":
-        break;
-      case "detached":
-        return DETACHED_MESSAGE;
-      case "unborn":
-        return UNBORN_MESSAGE;
-      case "unknown":
-        return null;
-    }
-    if (operation.kind !== "none" && operation.hasConflicts) {
-      return CONFLICTS_MESSAGE;
-    }
-    if (operation.kind !== "none") {
-      return `Checkout blocked by an in-progress ${operation.kind}`;
-    }
-    if (inspection.hasUncommittedChanges) {
-      return DIRTY_MESSAGE;
-    }
-    return null;
-  }
-
-  async function foreignEnvironmentAtPath(args: {
-    hostId: string;
-    path: string;
-  }): Promise<string | null> {
-    const rows = await room.sdk.environments.list({
-      hostId: args.hostId,
-      path: args.path,
-    });
-    const environment = rows.find(
-      (row) =>
-        row.status !== "destroyed" &&
-        row.environmentProviderId !== null &&
-        row.environmentProviderId !== PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
-    );
-    return environment?.id ?? null;
   }
 
   room.experimental_environments.register({
@@ -153,69 +121,75 @@ export default async function checkoutPlugin(room: RoomPluginApi): Promise<void>
     requires: { projectCheckout: true },
     inputs: checkoutInputsSchema,
     policy: { retireGraceMs: null },
+
     async validate(context) {
-      const branch = context.inputs.branch;
-      const path = context.inputs.path ?? context.projectCheckout.path;
-      const foreignEnvironmentId = await foreignEnvironmentAtPath({
+      const targetPath = context.inputs.path ?? context.projectCheckout.path;
+      const environments = await room.sdk.environments.list({
         hostId: context.host.id,
-        path,
+        path: targetPath,
       });
-      if (foreignEnvironmentId !== null) {
+      const foreign = environments.find(
+        (env) =>
+          env.status !== "destroyed" &&
+          env.environmentProviderId !== null &&
+          env.environmentProviderId !==
+            PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+      );
+      if (foreign) {
         return {
           action: "refuse",
-          message: `This directory belongs to environment ${foreignEnvironmentId}; reuse that environment instead.`,
+          message: `This directory belongs to environment ${foreign.id}; reuse that environment instead.`,
         };
       }
-      if (branch === undefined) {
-        return { action: "accept" };
-      }
-      if (
-        await otherLiveThreadUsesPath({
-          hostId: context.host.id,
-          path,
-          threadId: null,
-        })
-      ) {
+
+      const branch = context.inputs.branch;
+      if (!branch) return { action: "accept" };
+
+      if (await hasOtherLiveThread(environments, null)) {
         return { action: "refuse", message: LIVE_THREAD_MESSAGE };
       }
-      const blocker = await branchSwitchBlocker({
-        hostId: context.host.id,
-        path,
-        branch,
-      });
+
+      let inspection: CheckoutInspection;
+      try {
+        inspection = await hostClient.call(
+          "inspectCheckout",
+          { path: targetPath },
+          { hostId: context.host.id },
+        );
+      } catch {
+        return { action: "accept" };
+      }
+
+      const blocker = blockerFromInspection(inspection, branch);
       return blocker === null
         ? { action: "accept" }
         : { action: "refuse", message: blocker };
     },
+
     async create(context) {
       const hostId = context.host.id;
-      const path = context.inputs.path ?? context.projectCheckout.path;
+      const targetPath = context.inputs.path ?? context.projectCheckout.path;
       const branchInput = context.inputs.branch;
+
       const claimDeadline = Date.now() + ATTACH_TIMEOUT_MS;
-      while (!(await context.experimental_claimPath(path))) {
+      while (!(await context.experimental_claimPath(targetPath))) {
         context.signal.throwIfAborted();
         if (branchInput !== undefined || Date.now() >= claimDeadline) {
-          return {
-            status: "failed",
-            message: "Workspace is being prepared by another thread",
-          };
+          return { status: "failed", message: PREPARING_MESSAGE };
         }
-        await delay(50, undefined, { signal: context.signal });
+        await delay(CLAIM_POLL_MS, undefined, { signal: context.signal });
       }
-      if (
-        branchInput !== undefined &&
-        (await otherLiveThreadUsesPath({
-          hostId,
-          path,
-          threadId: context.thread.id,
-        }))
-      ) {
-        return {
-          status: "failed",
 
-          message: LIVE_THREAD_MESSAGE,
-        };
+      if (branchInput !== undefined) {
+        const environments = await room.sdk.environments.list({
+          hostId,
+          path: targetPath,
+        });
+        if (await hasOtherLiveThread(environments, context.thread.id)) {
+          return { status: "failed", message: LIVE_THREAD_MESSAGE };
+        }
       }
+
       const branch =
         branchInput === undefined
           ? null
@@ -226,56 +200,52 @@ export default async function checkoutPlugin(room: RoomPluginApi): Promise<void>
                 name: context.suggestedBranchName,
                 baseBranch: branchInput.baseBranch,
               };
+
       const operationId = `${context.pathKey}#${context.attempt}`;
       const stall = new AbortController();
-      const stallTimer = setTimeout(() => stall.abort(), ATTACH_STALL_MS);
-      reports.set(operationId, {
+      const stallTimer = setTimeout(() => stall.abort(), STALL_TIMEOUT_MS);
+      activeOps.set(operationId, {
         report: context.report,
-        progressed: () => clearTimeout(stallTimer),
+        clearStall: () => clearTimeout(stallTimer),
       });
+
       try {
-        const result = await host.call(
+        const response = await hostClient.call(
           "attach",
-          { operationId, path, branch },
+          { operationId, path: targetPath, branch },
           {
             hostId,
             signal: AbortSignal.any([context.signal, stall.signal]),
             timeoutMs: ATTACH_TIMEOUT_MS,
           },
         );
-        if (result.status === "failed") {
-          return {
-            status: "failed",
-
-            message: result.message,
-          };
+        if (response.status === "failed") {
+          return { status: "failed", message: response.message };
         }
         return {
           status: "created",
-          path: result.path,
+          path: response.path,
           ownsPath:
-            result.path === context.projectCheckout.path &&
+            response.path === context.projectCheckout.path &&
             context.projectCheckout.experimental_ownsPath === true,
         };
       } catch (error) {
-        // Only a stall cancel the host confirmed (an AbortError) is a known
-        // stop. Any other error, such as a connection that drops before or
-        // after the cancel, may leave a branch switch running, so it throws
-        // and the engine keeps the folder claimed (#1366).
+        // Only a host-confirmed AbortError from our stall timer proves the host stopped.
+        // Any disconnect or caller abort rethrows so the folder stays claimed (#1366).
         if (
           context.signal.aborted ||
           !stall.signal.aborted ||
           !(error instanceof Error && error.name === "AbortError")
-        )
+        ) {
           throw error;
-        return { status: "failed", message: ATTACH_STALLED_MESSAGE };
+        }
+        return { status: "failed", message: STALLED_MESSAGE };
       } finally {
         clearTimeout(stallTimer);
-        reports.delete(operationId);
+        activeOps.delete(operationId);
       }
     },
-    async remove() {
-      return { status: "removed" };
-    },
+
+    remove: async () => ({ status: "removed" }),
   });
 }

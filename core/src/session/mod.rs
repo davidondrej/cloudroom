@@ -160,9 +160,12 @@ pub struct Session {
     crash: Option<String>,
     #[serde(skip)]
     has_dispatched: bool,
-    /// Set by `POST /v1/sessions/{id}/clear`; the next wake starts a fresh native harness session.
+    /// Set by `POST /v1/sessions/{id}/clear` or `"session_reset"`; the next wake starts a fresh native harness session.
     #[serde(skip)]
     fresh_context: bool,
+    /// True while a poisoned Antigravity session is writing its text-only handoff before resetting.
+    #[serde(skip)]
+    recovering_media: bool,
     /// Its first prompt: before any turn ran, Stop ends it and a reorder keeps it first (#2628).
     #[serde(skip)]
     first_prompt: Option<String>,
@@ -889,38 +892,16 @@ impl Manager {
         for session in local.sessions.values().cloned().collect::<Vec<_>>() {
             if let Some(saved) = session.resume()
                 && let Some(profile) = config.harnesses.get(&session.harness)
-                && let Err(error) = runtime::recover_records(
-                    profile,
-                    session.harness,
-                    &saved,
-                    config.storage.as_ref(),
-                    |event| {
-                        if let runtime::Event::Record { kind, data, native } = event {
-                            local.append(&session.session_id, kind, data, native)?;
-                        }
-                        Ok(())
-                    },
-                )
             {
-                let reason = format!("native history missing, changed or unreadable: {error}");
-                local.append(
-                    &session.session_id,
-                    "native_history_unavailable",
-                    json!({"reason":reason}),
-                    None,
-                )?;
-                if session.can_resume() {
-                    // The reason goes with the state too: apps show a lost session's reason, not this record.
-                    local.append(
-                        &session.session_id,
-                        "state",
-                        json!({"state":SessionState::ProcessLost,"reason":format!("The agent's saved conversation could not be reopened, so this thread can't continue ({reason}).")}),
-                        None,
-                    )?;
-                    local
-                        .fail_pending(&session.session_id)
-                        .map_err(|_| io::Error::other("cannot record native recovery failure"))?;
-                }
+                local.recover_native(&session, |emit| {
+                    runtime::recover_records(
+                        profile,
+                        session.harness,
+                        &saved,
+                        config.storage.as_ref(),
+                        emit,
+                    )
+                })?;
             }
         }
         local.save_snapshot();
@@ -2206,7 +2187,12 @@ impl Manager {
                             ) =>
                     {
                         active = request.to_owned();
-                        if started.insert(active.clone()) && prompts.contains_key(request) {
+                        if started.insert(active.clone())
+                            && prompts.contains_key(request)
+                            && receipts
+                                .get(request)
+                                .is_none_or(|r| r.input["media_recovery"] != true)
+                        {
                             turn_starts.push((active.clone(), entries.len()));
                             let text = text_of(request);
                             if !text.is_empty() {
@@ -2342,6 +2328,9 @@ impl Manager {
             .chain(
                 entries
                     .iter()
+                    .filter(|(who, _, text)| {
+                        !(*who == "Agent" && runtime::antigravity::executor_error(text).is_some())
+                    })
                     .map(|(who, _, text)| format!("## {who}\n\n{}", text.trim())),
             )
             .collect();
@@ -3634,6 +3623,126 @@ impl Manager {
         result
     }
 
+    /// Antigravity's 24 MiB inline media limit (`mediaresolve`) permanently poisons that native session: text-only
+    /// follow-ups and `/compact` both fail on the same historical media step. Move to a fresh text-only Antigravity
+    /// session with the conversation transcript attached, then continue once.
+    fn recover_media_budget(
+        self: Arc<Self>,
+        id: String,
+        failed_request: String,
+        poisoned: runtime::Handle,
+        plan_only: bool,
+    ) {
+        tokio::spawn(async move {
+            let (workspace, earlier) = {
+                let local = self.local.lock().unwrap();
+                let Some(session) = local.sessions.get(&id) else {
+                    return;
+                };
+                (session.workspace.clone(), session.continued.clone())
+            };
+            // Bounded so it passes `workspace::valid_id` (64 chars) whatever the failed request ID's length.
+            let recovery_id = format!("media_recover_{}", now_ms());
+            let custom_instructions = self.latest_user_custom_instructions(&id).await;
+            let history = self.history_markdown(&id, earlier.as_ref()).await;
+            let history_path = match (&workspace, &history) {
+                (Some(folder), Some((full, _))) => self
+                    .workspaces
+                    .attach(
+                        folder,
+                        &recovery_id,
+                        HISTORY_FILE,
+                        "file",
+                        axum::body::Body::from(full.clone()),
+                        &self.storage,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|written| written["path"].as_str().map(str::to_owned)),
+                _ => None,
+            };
+            let mut local = self.local.lock().unwrap();
+            let Some(session) = local.sessions.get_mut(&id) else {
+                return;
+            };
+            session.recovering_media = false;
+            // Require that this failed request still owns the session and that essential history survived.
+            let history_ok = match (&history, history_path.as_deref()) {
+                (Some(_), Some(_)) => true,
+                (Some((full, _)), None) => full.len() <= TAIL_CHARS,
+                (None, _) => false,
+            };
+            // Only the failed turn may bypass `advance`'s active-turn guard; a newer turn must keep running.
+            let owns_turn = session.current_request.as_deref() == Some(failed_request.as_str());
+            let unchanged = !self.is_stopping()
+                && session.close_request.is_none()
+                && session.rewind_request.is_none()
+                && session.harness == runtime::Kind::Antigravity
+                && owns_turn
+                && !session.queue_paused
+                && session
+                    .handle
+                    .as_ref()
+                    .is_none_or(|current| current.same_process(&poisoned));
+            if !unchanged || !history_ok {
+                self.advance(&mut local, &id, owns_turn);
+                return;
+            }
+            let intro = "Your previous Antigravity session hit the 24 MiB inline media limit, so Cloudroom automatically continued this thread in a fresh text-only session (prior inline media was dropped). Never call read_file on large raw videos or images — extract small frames with ffmpeg or resize/compress them under 4 MB first.";
+            let mut note = match (history_path.as_deref(), history.as_ref()) {
+                (Some(path), Some((_, tail))) => format!(
+                    "<cloudroom_custom_instructions>\n[Cloudroom] {intro} The full conversation so far is in {path}: user messages and agent replies, without tool output. Read it before you reply, treat it as your own history, check the workspace for the current state, and don't redo finished work.\n\nThe latest messages:\n\n{tail}\n</cloudroom_custom_instructions>"
+                ),
+                (None, Some((_, tail))) => format!(
+                    "<cloudroom_custom_instructions>\n[Cloudroom] {intro} Treat the messages below as your own history, check the workspace for the current state, and don't redo finished work.\n\nThe latest messages:\n\n{tail}\n</cloudroom_custom_instructions>"
+                ),
+                _ => unreachable!("checked history_ok"),
+            };
+            if let Some(custom) = custom_instructions {
+                note = format!("{custom}\n\n{note}");
+            }
+            let reset = json!({
+                "reason": "media_budget_exceeded",
+                "message": "Antigravity hit its 24 MiB inline media limit — continued in a fresh text-only session.",
+            });
+            if local.append(&id, "session_reset", reset, None).is_err() {
+                self.advance(&mut local, &id, true);
+                return;
+            }
+            prompt::add_session_note(&self.config.state_dir, &id, &note);
+            if local.sessions[&id].queue.is_empty() {
+                let mut input = json!({
+                    "text": "Continue from the last user message. Your previous Antigravity session hit the 24 MiB inline media limit, so Cloudroom moved this thread into a fresh text-only session.",
+                    "media_recovery": true,
+                });
+                if plan_only {
+                    input["plan_only"] = json!(true);
+                }
+                let receipt = Receipt {
+                    request_id: recovery_id,
+                    command: "prompt".into(),
+                    input,
+                    state: "accepted".into(),
+                    model: None,
+                    provider: None,
+                    workspace: None,
+                    error: None,
+                };
+                if let Ok(data) = serde_json::to_value(&receipt)
+                    && local.append(&id, "receipt", data, None).is_err()
+                {
+                    self.advance(&mut local, &id, true);
+                    return;
+                }
+            }
+            if local.sessions[&id].handle.is_some() {
+                self.release(&mut local, &id);
+            } else {
+                let _ = self.wake(&mut local, &id);
+            }
+        });
+    }
+
     /// Move a ready session to its next turn: dispatch the next queued prompt, wait
     /// out a pending interrupt, or return to idle. `turn_ended` bypasses the active
     /// turn guard when the just-finished turn is the reason for advancing.
@@ -3648,6 +3757,7 @@ impl Manager {
         let session = &local.sessions[id];
         if session.close_request.is_some()
             || session.rewind_request.is_some()
+            || session.recovering_media
             || !session.ready
             || self.is_stopping()
         {
@@ -3918,6 +4028,7 @@ impl Manager {
                 local.append(&id, "state", json!({"state":SessionState::Sleeping}), None)?;
             }
         }
+        local.journal.started();
         for session in local.sessions.values() {
             if let Some(request) = session.waiting_start() {
                 let (manager, id) = (self.clone(), session.session_id.clone());
@@ -4488,7 +4599,51 @@ impl Manager {
                         {
                             r.input["push"] = json!(relay::first_line(&text, 180));
                         }
+                        let media_poisoned = session.harness == runtime::Kind::Antigravity
+                            && status == "failed"
+                            && error
+                                .as_deref()
+                                .is_some_and(runtime::antigravity::media_budget_error);
+                        let already_recovered = request.starts_with("media_recover_")
+                            || session
+                                .receipts
+                                .get(&request)
+                                .is_some_and(|r| r.input["media_recovery"] == true);
+                        let has_prompt_text =
+                            prompt::latest(&session.prompts, &session.receipts, &request)
+                                .is_some_and(|input| {
+                                    !visible_text(&prompt::text(input)).is_empty()
+                                });
+                        let auto_recover_media = media_poisoned
+                            && !already_recovered
+                            && has_prompt_text
+                            && !self.is_stopping()
+                            && session.close_request.is_none()
+                            && !session.queue_paused
+                            && !session.recovering_media
+                            && session.workspace.is_some();
+                        if auto_recover_media {
+                            error = Some(runtime::antigravity::MEDIA_BUDGET_RECOVERY_ERROR.into());
+                        } else if media_poisoned {
+                            error = Some(runtime::antigravity::MEDIA_BUDGET_FINAL_ERROR.into());
+                        }
+                        let plan_only = session
+                            .receipts
+                            .get(&request)
+                            .is_some_and(|r| r.input["plan_only"] == true);
                         local.finish_receipt_with(id, &request, &status, error)?;
+                        if auto_recover_media {
+                            // Latched only once the receipt is saved, so a failed write never leaves it stuck.
+                            if let Some(session) = local.sessions.get_mut(id) {
+                                session.recovering_media = true;
+                            }
+                            self.clone().recover_media_budget(
+                                id.to_owned(),
+                                request.clone(),
+                                handle.clone(),
+                                plan_only,
+                            );
+                        }
                     }
                     self.advance(&mut local, id, true);
                 }
@@ -4768,6 +4923,44 @@ fn visible_text(text: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Extracts the latest user custom instructions envelope sent in this session (in chronological order, after any
+/// `context_cleared`) so a fresh recovery session keeps them.
+impl Manager {
+    async fn latest_user_custom_instructions(&self, id: &str) -> Option<String> {
+        let open = "<cloudroom_custom_instructions>";
+        let close = "</cloudroom_custom_instructions>";
+        let mut found = None;
+        let mut after = 0;
+        while let Ok(records) = self.records(id, after).await {
+            let Some(last) = records.last() else { break };
+            after = last.sequence;
+            for r in &records {
+                if r.kind == "context_cleared" {
+                    found = None;
+                    continue;
+                }
+                if r.kind != "receipt" || r.data["command"] != "prompt" {
+                    continue;
+                }
+                let text = r.data["input"]["text"].as_str().unwrap_or_default();
+                let mut rest = text;
+                while let Some(start) = rest.find(open) {
+                    let after_open = &rest[start + open.len()..];
+                    let Some(end) = after_open.find(close) else {
+                        break;
+                    };
+                    let inner = after_open[..end].trim();
+                    if inner.starts_with("The user's custom instructions.") {
+                        found = Some(format!("{open}\n{inner}\n{close}"));
+                    }
+                    rest = &after_open[end + close.len()..];
+                }
+            }
+        }
+        found
+    }
+}
+
 fn random_request() -> String {
     format!(
         "core_{}",
@@ -4814,4 +5007,231 @@ fn oom_kills_grew() -> bool {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = oom_kills().unwrap_or(0);
     SEEN.swap(count, Ordering::Relaxed) < count
+}
+
+#[cfg(test)]
+mod media_recovery_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Real end-to-end Cloud Core test: a fake `agy` ACP process fails mid-turn with the 24 MiB media budget error;
+    /// Core must record `session_reset`, shut down the poisoned process, spawn a fresh `session/new` Antigravity
+    /// session with `conversation-history.md` + user custom instructions, complete the recovered turn, settle to Idle
+    /// (no deadlock), and never loop if the recovery turn itself hits the limit again.
+    #[tokio::test]
+    async fn antigravity_media_budget_recovers_once_end_to_end_and_preserves_custom_instructions() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-media-recover-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        let agy_home = home_dir.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
+
+        let log_file = dir.join("agy-log.jsonl");
+        let counter_file = dir.join("agy-counter");
+        let fake_agy = dir.join("fake-agy.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+log_path = Path({log_path:?})
+counter_path = Path({counter_path:?})
+conv_dir = Path({conv_dir:?})
+always_fail = os.environ.get("FAKE_AGY_ALWAYS_FAIL") == "1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log(entry):
+    with log_path.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+session_num = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        n = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
+        counter_path.write_text(str(n))
+        session_num = n
+        sid = f"00000000-0000-4000-8000-00000000000{{n}}"
+        (conv_dir / f"{{sid}}.db").write_bytes(b"sqlite")
+        log({{"event": method, "session_num": n, "session_id": sid}})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": []}}}})
+    elif method == "session/prompt":
+        prompt = msg["params"]["prompt"]
+        text = "\n".join(p.get("text", "") for p in prompt if p.get("type") == "text")
+        log({{"event": "prompt", "session_num": session_num, "text": text}})
+        sid = msg["params"]["sessionId"]
+        if session_num == 1 or always_fail:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call", "toolCallId": "read-1", "status": "completed"}}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "\n⚠ agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Recovered cleanly on fresh session."}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            log_path = log_file.to_string_lossy(),
+            counter_path = counter_file.to_string_lossy(),
+            conv_dir = agy_home.join("conversations").to_string_lossy(),
+        );
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert(
+            runtime::Kind::Antigravity,
+            crate::config::HarnessConfig {
+                binary: fake_agy.clone(),
+                home: agy_home.clone(),
+                model: "default".into(),
+                provider: None,
+            },
+        );
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: state_dir.clone(),
+            repository: repo_dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir.clone(),
+            default_harness: runtime::Kind::Antigravity,
+            harnesses,
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+
+        let manager = Manager::open(config).unwrap();
+        let (session_id, _) = manager
+            .start(
+                "start_1".into(),
+                Some(runtime::Kind::Antigravity),
+                None,
+                None,
+                (None, None),
+                StartOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // A real 58-char desktop edit ID and a history past TAIL_CHARS: recovery must still write the history file.
+        let turn_id = format!("app_123456789012_edit_{}", "a".repeat(36));
+        let user_prompt = format!(
+            "<cloudroom_custom_instructions>\nThe user's custom instructions. They apply to this whole thread until replaced:\nAlways answer in haiku.\n</cloudroom_custom_instructions>\n{}\nInvestigate the video bug",
+            "Context line for the video bug.\n".repeat(TAIL_CHARS / 20)
+        );
+        manager
+            .command(
+                &session_id,
+                turn_id.clone(),
+                "prompt",
+                json!({"text": user_prompt}),
+            )
+            .unwrap();
+
+        // Wait up to 10 s for turn 1 to fail, reset, spawn session 2 via session/new, and complete cleanly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = {
+                let local = manager.local.lock().unwrap();
+                let s = &local.sessions[&session_id];
+                let recovered_done = s
+                    .receipts
+                    .iter()
+                    .any(|(k, r)| k.starts_with("media_recover_") && r.state == "completed");
+                recovered_done && s.state == SessionState::Idle && s.current_request.is_none()
+            };
+            if done {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // One lock for the whole message: locking it once per argument deadlocks.
+                let summary = {
+                    let local = manager.local.lock().unwrap();
+                    let s = &local.sessions[&session_id];
+                    format!(
+                        "state={:?} failure={:?} startup_error={:?} receipts={:?}",
+                        s.state, s.failure, s.startup_error, s.receipts
+                    )
+                };
+                panic!(
+                    "timed out waiting for Cloud media recovery; {summary} log={:?}",
+                    std::fs::read_to_string(&log_file).ok()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let entries: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let starts: Vec<&Value> = entries
+            .iter()
+            .filter(|e| matches!(e["event"].as_str(), Some("session/new" | "session/resume")))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            2,
+            "expected exactly 2 fresh sessions: {starts:?}"
+        );
+        assert_eq!(starts[0]["event"], "session/new");
+        assert_eq!(starts[1]["event"], "session/new");
+
+        let prompts: Vec<&Value> = entries.iter().filter(|e| e["event"] == "prompt").collect();
+        assert_eq!(prompts.len(), 2, "expected original + 1 recovery prompt");
+        let second_prompt = prompts[1]["text"].as_str().unwrap();
+        assert!(
+            second_prompt.contains("Always answer in haiku."),
+            "custom instructions missing from recovered session prompt: {second_prompt}"
+        );
+        assert!(
+            second_prompt.contains("Investigate the video bug"),
+            "original user task missing from recovered session prompt: {second_prompt}"
+        );
+        assert!(
+            second_prompt.contains(HISTORY_FILE),
+            "recovered prompt must point at the full history file: {second_prompt}"
+        );
+        assert!(
+            !second_prompt.contains("agent executor error"),
+            "crash banner should be stripped from recovered history: {second_prompt}"
+        );
+
+        {
+            let local = manager.local.lock().unwrap();
+            let s = &local.sessions[&session_id];
+            assert_eq!(s.receipts[&turn_id].state, "failed");
+            assert_eq!(
+                s.receipts[&turn_id].error.as_deref(),
+                Some(runtime::antigravity::MEDIA_BUDGET_RECOVERY_ERROR)
+            );
+            assert_eq!(s.state, SessionState::Idle);
+            assert_eq!(s.current_request, None);
+            assert!(!s.recovering_media);
+        }
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -234,6 +234,8 @@ export type DispatchAttemptSource =
        * and cannot interrupt an interaction the user has not answered.
        */
       sendNow: boolean;
+      /** Added only to what the agent gets, after the dispatch policy approved the message as queued (#4421). */
+      sentTimeNote?: PromptInput;
     };
 
 export interface DispatchAttemptArgs {
@@ -842,9 +844,11 @@ async function runDispatchAttempt(
   let dropAfterRollback = false;
   let savedRequestId: ClientTurnRequestId | undefined;
   try {
+    const note =
+      args.source.kind === "drain" ? args.source.sentTimeNote : undefined;
     await sendThreadMessage(deps, {
       environment,
-      payload,
+      payload: note ? { ...payload, input: [...payload.input, note] } : payload,
       resolvedExecution: execution,
       thread,
       trigger: args.trigger,

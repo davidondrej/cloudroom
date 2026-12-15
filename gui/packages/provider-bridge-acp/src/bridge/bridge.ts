@@ -191,6 +191,7 @@ interface AcpThreadSession {
   // The turn's first reply, held while it may still be a failure or limit notice. `decided` once
   // the turn showed anything else.
   heldReply: { text: string; updates: unknown[] } | "decided" | null;
+  lastAgentMessageText: string;
   construction: AcpSessionParams;
   providerThreadId: string;
   cwd: string;
@@ -415,7 +416,7 @@ function emitContextEstimate(session: AcpThreadSession): void {
 function limitNotice(dialect: AcpDialect, text: string): string | null {
   const rest = text.replace(/^\s*⚠?\s*/u, "");
   const held = dialect.limitNotices?.some((notice) => notice.startsWith(rest) || rest.startsWith(notice));
-  return held === true && dialect.mayBeLimitNotice?.(rest) !== false ? rest : null;
+  return held === true && dialect.mayBeLimitNotice?.(rest, text) !== false ? rest : null;
 }
 
 const isFullNotice = (dialect: AcpDialect, rest: string): boolean =>
@@ -969,6 +970,11 @@ interface AcpDynamicToolBridge {
 let cachedModelCatalog: { key: string; catalog: AgentModelCatalog } | null =
   null;
 const SESSION_MODEL_DISCOVERY_TTL_MS = 60_000;
+// OpenCode 2's session/new waits at most 5 s for the folder's plugins, then lists before its provider policy
+// (`enabled_providers`, `policies`) or plugin providers apply, and sends the right list once they load (#1236).
+// With plugins that took 5.5-9 s to load, that list came 0.8-4.3 s after session/new (OpenCode 2.5.0).
+const OPENCODE_PLUGIN_WAIT_MS = 5_000;
+const OPENCODE_LIST_UPDATE_WAIT_MS = 4_000;
 const DISCOVERY_SESSION_DELETE_TIMEOUT_MS = 5_000;
 // Under the runtime's 5 s stop timeout: its kill of the bridge's group would also skip the temp folder's cleanup.
 const DISCOVERY_STOP_WAIT_MS = 4_000;
@@ -1113,17 +1119,36 @@ async function loadSessionDiscoveredModels(
     ...withoutBridgeRuntimeEnv(process.env),
     ...(agent.envVars ?? {}),
   };
+  let listsBeforePlugins = false;
+  let updatedModelOption: AcpConfigOption | undefined;
+  let agentExited = false;
+  let listUpdated = (): void => {};
   const connection = createAcpAgentConnection({
     command: agent.command,
     args: agent.args,
     cwd: agent.cwd ?? process.cwd(),
     env: childEnv,
     recordThreadId: null,
-    onNotification: () => {},
+    onNotification: (method, params) => {
+      const update =
+        listsBeforePlugins && method === "session/update"
+          ? acpSessionNotificationParamsSchema.safeParse(params).data?.update
+          : undefined;
+      if (update?.sessionUpdate !== "config_option_update") return;
+      const option = findAcpModelConfigOption(
+        acpConfigStateResultSchema.safeParse(update).data?.configOptions,
+      );
+      if (option === undefined) return;
+      updatedModelOption = option;
+      listUpdated();
+    },
     onRequest: (_method, _params, responder) => {
       responder.error(-32601, "ACP model discovery does not support requests");
     },
-    onExit: () => {},
+    onExit: () => {
+      agentExited = true;
+      listUpdated();
+    },
   });
 
   let cleanUp!: () => void;
@@ -1136,7 +1161,9 @@ async function loadSessionDiscoveredModels(
   };
   runningDiscoveries.add(discovery);
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let listUpdateTimeout: ReturnType<typeof setTimeout> | undefined;
   let probeSessionId: string | undefined;
+  let askedAt = 0;
   const timedOut = acpModelListTimeoutError(dialect);
   // A list a stop cut short fails, so the server keeps its last good one rather than "Agent default" (#4037).
   const stopped = new Error(
@@ -1161,6 +1188,14 @@ async function loadSessionDiscoveredModels(
           env: childEnv,
           initializeResult,
         });
+        // OpenCode 2 only: OpenCode 1 can also answer late, but with its final list.
+        const agentInfo = z
+          .object({ name: z.string(), version: z.string() })
+          .safeParse(initializeResult.agentInfo).data;
+        listsBeforePlugins =
+          agentInfo?.name === "OpenCode" &&
+          Number.parseInt(agentInfo.version, 10) >= 2;
+        askedAt = Date.now();
         return await connection.request({
           method: "session/new",
           params: { cwd: agent.cwd ?? process.cwd(), mcpServers: [] },
@@ -1175,7 +1210,42 @@ async function loadSessionDiscoveredModels(
       timeout = undefined;
     }
 
-    const modelOption = findAcpModelConfigOption(newSession.configOptions);
+    let modelOption = findAcpModelConfigOption(newSession.configOptions);
+    // A late answer is OpenCode's list before its plugins loaded: wait for the right one before the model switches
+    // below, which resend the same list, and leave them their time. Only a list with other entries replaces it.
+    const listed = modelOption;
+    const listChanged = () =>
+      updatedModelOption !== undefined &&
+      !isDeepStrictEqual(updatedModelOption.options, listed?.options);
+    if (
+      listsBeforePlugins &&
+      listed?.options?.length &&
+      Date.now() - askedAt >= OPENCODE_PLUGIN_WAIT_MS
+    ) {
+      await new Promise<void>((resolve) => {
+        listUpdateTimeout = setTimeout(
+          resolve,
+          // Never negative: Node warns and waits 1 ms anyway.
+          Math.max(
+            0,
+            Math.min(
+              OPENCODE_LIST_UPDATE_WAIT_MS,
+              deadline -
+                Date.now() -
+                (probeReasoning ? ACP_NATIVE_REASONING_DISCOVERY_TIMEOUT_MS : 0),
+            ),
+          ),
+        );
+        listUpdated = () => {
+          if (agentExited || listChanged()) resolve();
+        };
+        listUpdated();
+      });
+      if (discovery.stopped) {
+        throw stopped;
+      }
+      if (listChanged()) modelOption = updatedModelOption;
+    }
     const configOptionModels = buildModelCatalogFromConfigOptions(modelOption);
     const sessionModels = buildModelCatalogFromSessionModels(newSession.models);
     if (configOptionModels.length === 0 && sessionModels.length === 0) {
@@ -1244,10 +1314,16 @@ async function loadSessionDiscoveredModels(
         error instanceof Error ? error.message : String(error)
       }\n`,
     );
+    if (dialect?.id === "antigravity") {
+      throw error;
+    }
     return { models: null };
   } finally {
     if (timeout !== undefined) {
       clearTimeout(timeout);
+    }
+    if (listUpdateTimeout !== undefined) {
+      clearTimeout(listUpdateTimeout);
     }
     // Also what the agent started: agy leaves the user's MCP servers running when it exits (#3564).
     const exited = connection.kill({ descendants: true });
@@ -2285,6 +2361,7 @@ async function startAgentSession(
     // A fork's replayed history arrives before its session ID, so it never marks a reply itself.
     replied: request.kind === "fork",
     heldReply: null,
+    lastAgentMessageText: "",
     construction: params,
     providerThreadId: "",
     cwd: params.cwd,
@@ -3055,6 +3132,7 @@ function runPrompts(
       session.turnOutput = false;
       // Typed wide: chunks fill it while the prompt below is awaited.
       session.heldReply = null as AcpThreadSession["heldReply"];
+      session.lastAgentMessageText = "";
       try {
         session.promptRequestPending = true;
         const prompt = buildPromptContentBlocks(
@@ -3183,6 +3261,17 @@ function runPrompts(
           return;
         }
         releaseHeld(session, held.updates);
+      }
+
+      const endTurnError =
+        stopReason === "end_turn" && !session.stopping
+          ? session.dialect.endTurnError?.(session.lastAgentMessageText)
+          : undefined;
+      if (endTurnError !== undefined) {
+        dropQueuedTurnInputs(session, "ACP turn ended with an executor error");
+        emitSessionError(session, endTurnError);
+        session.activePromptKind = null;
+        return;
       }
 
       // Steers queued meanwhile go as one prompt: cancelling a prompt right after sending it could lose it (#3843).
@@ -3388,6 +3477,16 @@ function handleAgentNotification(
       requestSteerCancel(session);
     }
   }
+  if (session.activePromptKind === "turn" && session.promptRequestPending) {
+    if (parsed.data.update.sessionUpdate === "agent_message_chunk") {
+      const chunk = acpAgentMessageChunkUpdateSchema.safeParse(parsed.data.update);
+      if (chunk.success) {
+        session.lastAgentMessageText += extractAcpContentText(chunk.data.content) ?? "";
+      }
+    } else if (TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)) {
+      session.lastAgentMessageText = "";
+    }
+  }
   // Hold a possible failure notice until the prompt settles so it appears only once.
   if (
     session.activePromptKind === "turn" &&
@@ -3578,6 +3677,12 @@ async function handleModelList(
         "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.",
       ),
       { code: "cli_outdated" },
+    );
+  }
+  if (agentDialect?.id === "antigravity" || dialectId === "antigravity") {
+    // agy returns an empty session/new list when it cannot reach Google; fail instead of fabricating acp-default.
+    throw new Error(
+      "Antigravity returned no models. Check your connection and try again.",
     );
   }
   const defaultModelName =

@@ -28,6 +28,9 @@ function emitDeltas(threadId: string, deltas: ThreadDelta[]): void {
   });
 }
 
+/** Set: each turn first rebuilds the session quietly, with this reason, as Claude Code's bridge can (#4475). */
+export const REPLAYED_TURN_REBUILD_REASON_ENV = "REPLAYED_TURN_REBUILD_REASON";
+
 let providerThreadCounter = 0;
 const turnCountByThreadId = new Map<string, number>();
 
@@ -95,6 +98,19 @@ export function handleLine(line: string): void {
     turnCountByThreadId.set(threadId, turnCount);
     const providerTurnId = `turn-${turnCount}`;
     const key = { providerItemId: `msg-${turnCount}` };
+    const rebuildReason = process.env[REPLAYED_TURN_REBUILD_REASON_ENV];
+    if (rebuildReason) {
+      writeMessage({
+        method: BRIDGE_NOTIFICATION_METHODS.sessionReplaced,
+        params: {
+          threadId,
+          providerThreadId: parsed.data.providerThreadId,
+          reason: rebuildReason,
+          contextLost: false,
+          showRuntimeNote: false,
+        },
+      });
+    }
     writeMessage({ id, result: {} });
     emitDeltas(threadId, [
       { kind: "turn.open", providerTurnId },

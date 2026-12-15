@@ -108,6 +108,7 @@ pub(crate) fn models<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<Model> {
                 .map(|index| LEVELS[*index].to_owned())
                 .collect(),
             service_tiers: Vec::new(),
+            hidden: false,
         })
         .collect()
 }

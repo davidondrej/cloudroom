@@ -45,6 +45,7 @@
     "entitlements": "build/entitlements.mac.plist",
     "entitlementsInherit": "build/entitlements.mac.inherit.plist",
     "gatekeeperAssess": false,
+    "signIgnore": ["\\.pyc$"],
     "hardenedRuntime": true,
     "icon": "assets/icon.icns",
     "identity": null,
@@ -60,8 +61,7 @@
     "extraResources": [
       {
         "from": ".bundled-runtimes/python",
-        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
-        "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+        "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python"
       },
       { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
       { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" },

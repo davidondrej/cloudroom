@@ -110,21 +110,22 @@ describe("planLoops and enablePlanLoops", () => {
     expect(state.modelReads).toBe(2);
   });
 
-  it("ranks non-Personal projects by recency, marks GitHub and GitLab repos, and skips Personal-only accounts", async () => {
+  it("ranks non-Personal projects by recency, marks GitHub and GitLab repos, uses a 1x/day cadence on Free, and skips Personal-only accounts", async () => {
     state.plan = "free";
     const shown = await planLoops(deps, { mode: "free", day: 1 }, T0);
     expect(shown?.projects.map((project) => [project.id, project.gitHost])).toEqual([
       ["p_local", null], ["p_gitlab", "gitlab"], ["p_new", "github"], ["p_old", "github"],
     ]);
+    expect(shown?.loops.map((loop) => loop.runsPerDay)).toEqual([1, 1, 1]);
     state.projects = [PROJECTS[0]!];
     expect(await planLoops(deps, { mode: "free", day: 1 }, T0)).toBeNull();
   });
 
-  it("enables Cloud/Local loops and fires Run #1 immediately", async () => {
+  it("enables Cloud/Local loops (once daily on Free) and fires Run #1 immediately", async () => {
     state.plan = "free";
     expect(await enablePlanLoops(deps, { projectId: "p_local", templates: ["security-sweep"], timezone: "Europe/Warsaw", execution: "local", mode: "free" }))
       .toEqual({ added: 1, failed: 0, error: null });
-    expect(state.createdLocal[0]).toMatchObject({ projectId: "p_local", name: NAMES[0], enabled: true, origin: "human", priority: 1 });
+    expect(state.createdLocal[0]).toMatchObject({ projectId: "p_local", name: NAMES[0], enabled: true, origin: "human", priority: 1, trigger: { triggerType: "schedule", cron: "0 9 * * *", timezone: "Europe/Warsaw" } });
     expect(state.ranLocal).toEqual([{ projectId: "p_local", automationId: "loc_1" }]);
     expect(state.createdCloud).toHaveLength(0);
 

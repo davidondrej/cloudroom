@@ -28,6 +28,9 @@ export type PlanLoopsDeps = {
 const PLANS = new Set(["free", "pro", "super", "ultra"]);
 const DAY = 86_400_000;
 const MAX_EXISTING_LOOPS = 2;
+// Free 1-click Loops run once daily at 9am local time so they don't burn a $20 Claude/Codex plan (ADR 20261215-173300).
+const FREE_DAILY_CRON = "0 9 * * *";
+const cronFor = (template: LoopTemplate, mode?: PlanLoopsMode) => (mode === "free" ? FREE_DAILY_CRON : template.cron);
 const GITHUB = /^(?:https:\/\/github\.com\/|git@github\.com:)[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/?$/u;
 
 function popupTemplates(catalog: LoopTemplatesCatalog): LoopTemplate[] {
@@ -185,7 +188,7 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
       id: template.id,
       name: template.name,
       description: template.description.split(". ")[0]!.replace(/\.?$/u, "."),
-      runsPerDay: runsBetween(template.cron, "UTC", now, now + DAY),
+      runsPerDay: runsBetween(cronFor(template, offer.mode), "UTC", now, now + DAY),
       needs: providers.find((provider) => provider.id === template.providerId)?.displayName ?? template.providerId,
     })),
     projects: [...open, ...projects.filter((project) => !open.includes(project))],
@@ -232,7 +235,7 @@ export async function enablePlanLoops(deps: PlanLoopsDeps, input: z.output<typeo
       }
       const { projectId, timezone } = input;
       const mode = templatePermission(providers, agent, defaults?.permissionMode);
-      const created = await deps.service.create(localTemplateInput(template, agent, projectId, mode, timezone));
+      const created = await deps.service.create(localTemplateInput({ ...template, cron: cronFor(template, input.mode) }, agent, projectId, mode, timezone));
       return firstRun(deps.service.run({ projectId, automationId: created.id }));
     }),
   );

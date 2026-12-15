@@ -471,6 +471,8 @@ function applyAgentExecutionUpdate(
   } else if (update.serviceTier !== undefined) {
     next.serviceTier = update.serviceTier;
   }
+  if (update.pinModel) next.pinModel = true;
+  else if (update.pinModel === false) delete next.pinModel;
   if (update.ifChanged === null) {
     delete next.ifChanged;
   } else if (update.ifChanged !== undefined) {

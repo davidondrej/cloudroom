@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { experimental_nativeRootsResolveOutputSchema } from "@cloudroom/plugin-sdk/host";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import fs from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveAntigravityNativeRoots } from "./antigravity.js";
 import { resolveGrokNativeRoots } from "./grok.js";
 import { resolveHermesNativeRoots } from "./hermes.js";
 import { resolveOmpNativeRoots } from "./omp.js";
@@ -236,6 +238,85 @@ describe("omp", () => {
       shape: "skills",
     });
     expect(roots.some((root) => root.path.includes("commands"))).toBe(false);
+  });
+});
+
+describe("antigravity", () => {
+  const skillsJson = (...paths: (string | object)[]) =>
+    writeFileEnsuringDir(
+      home(".gemini", "config", "skills.json"),
+      JSON.stringify({
+        entries: paths.map((p) => (typeof p === "string" ? { path: p } : p)),
+      }),
+    );
+
+  it("lists each skill in the user's own skills.json folders, within bounds", async () => {
+    const mine = path.join(tempRoot, "my-skills");
+    const outside = path.join(tempRoot, "outside.md");
+    await writeFileEnsuringDir(
+      path.join(mine, "deploy", "SKILL.md"),
+      "---\nname: deploy\n---\n",
+    );
+    await writeFileEnsuringDir(outside, "---\nname: escape\n---\n");
+    await mkdir(path.join(mine, "escape"));
+    await symlink(outside, path.join(mine, "escape", "SKILL.md"));
+    // A skill folder linked outside, whose SKILL.md links back inside.
+    await mkdir(path.join(tempRoot, "elsewhere"));
+    await symlink(
+      path.join(mine, "deploy", "SKILL.md"),
+      path.join(tempRoot, "elsewhere", "SKILL.md"),
+    );
+    await symlink(path.join(tempRoot, "elsewhere"), path.join(mine, "linked"));
+    await writeFileEnsuringDir(
+      path.join(mine, "huge", "SKILL.md"),
+      `---\n${"x".repeat(9000)}`,
+    );
+    await writeFileEnsuringDir(
+      home("in-home", "SKILL.md"),
+      "---\nname: in-home\n---\n",
+    );
+    await skillsJson(
+      mine,
+      homeDir,
+      tempRoot,
+      home(".cloudroom", "skills"),
+      "relative/skills",
+      { path: path.join(tempRoot, "partly-off"), exclude: ["x"] },
+    );
+    const roots = await resolveSkills(resolveAntigravityNativeRoots, argsFor());
+    expect(roots).toEqual([
+      {
+        path: path.join(mine, "deploy"),
+        origin: "user",
+        recursive: false,
+        shape: "skill",
+      },
+    ]);
+  });
+
+  it("stops after 5,000 folder entries in all", async () => {
+    const filler = path.join(tempRoot, "filler");
+    await mkdir(filler);
+    await Promise.all(
+      Array.from({ length: 5_000 }, (_, i) =>
+        writeFile(path.join(filler, `f${i}`), ""),
+      ),
+    );
+    const mine = path.join(tempRoot, "my-skills");
+    await writeFileEnsuringDir(
+      path.join(mine, "deploy", "SKILL.md"),
+      "---\nname: deploy\n---\n",
+    );
+    await skillsJson(filler, mine);
+    const opendir = vi.spyOn(fs, "opendir");
+    try {
+      expect(
+        await resolveSkills(resolveAntigravityNativeRoots, argsFor()),
+      ).toEqual([]);
+      expect(opendir).toHaveBeenCalledTimes(1);
+    } finally {
+      opendir.mockRestore();
+    }
   });
 });
 

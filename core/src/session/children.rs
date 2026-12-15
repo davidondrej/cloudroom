@@ -1134,6 +1134,11 @@ impl Manager {
         } else {
             (model, provider)
         };
+        // A family name (`astra`) runs as the newest of it this harness lists, as a start's does.
+        let model = match model {
+            Some(model) => Some(self.followed(Some(kind), model, false, None).await),
+            None => None,
+        };
         if let Some(reasoning) = input["reasoning"].as_str()
             && let Err(error) = self
                 .execution_supported(kind, model.as_ref(), reasoning)

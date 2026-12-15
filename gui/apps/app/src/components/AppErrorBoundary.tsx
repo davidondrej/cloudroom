@@ -15,7 +15,8 @@ const CHUNK_RELOAD_KEY = "cloudroom:chunk-reload";
 
 // On a mismatch the phone's service worker (public/sw.js) would serve the same saved module again on every load, so
 // its saved code goes first: the app's files, plugin bundles and saved page. Not saved answers or the Mac marker.
-// Offline, nothing could replace them, so it only reloads.
+// Offline, nothing could replace them, so it only reloads. With the Mac off only the app's files come back (from the
+// relay), so plugin bundles and the saved page stay until the Mac answers again.
 function reloadFresh(message: string): void {
   if (
     !MISMATCHED_CODE.test(message) ||
@@ -25,11 +26,16 @@ function reloadFresh(message: string): void {
     window.location.reload();
     return;
   }
+  const macCode = macIsOff()
+    ? []
+    : [
+        caches.delete("cloudroom-plugins"),
+        caches.open("cloudroom-shell").then((shell) => shell.delete("/")),
+      ];
   void Promise.race([
     Promise.allSettled([
       caches.delete("cloudroom-assets"),
-      caches.delete("cloudroom-plugins"),
-      caches.open("cloudroom-shell").then((shell) => shell.delete("/")),
+      ...macCode,
       navigator.serviceWorker
         ?.getRegistration()
         .then((worker) => worker?.update()),

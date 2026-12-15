@@ -1,4 +1,5 @@
 import type { AcpAgentDefinition } from "./agents.js";
+import { resolveAntigravityNativeRoots } from "./native-roots/antigravity.js";
 import { resolveCursorNativeRoots } from "./native-roots/cursor.js";
 import { resolveGrokNativeRoots } from "./native-roots/grok.js";
 import { resolveHermesNativeRoots } from "./native-roots/hermes.js";
@@ -84,6 +85,8 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
         project: ancestorRoots([".agents/skills"]),
       },
     },
+    // Plus the folders the user listed in ~/.gemini/config/skills.json (#4300).
+    nativeRootsResolver: resolveAntigravityNativeRoots,
   },
   {
     id: "acp-cursor",
@@ -112,8 +115,9 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       command: "cursor-agent",
       // Cursor merges every .cursor/cli.json from the repo root down into its permission rules, so a cloned repo could
       // pre-approve commands and Manual would never ask. This root option keeps only the user's own rules
-      // (security sweep 9, 2026-11-17).
-      args: ["--disable-project-configs", "acp"],
+      // (security sweep 9, 2026-11-17). Cursor 2026.12.14+ also enforces workspace trust in ACP mode, which rejects
+      // fresh worktrees and untrusted folders at session/new unless --trust is passed (--trust does not enable --force).
+      args: ["--disable-project-configs", "--trust", "acp"],
       env: {},
       modelCli: {
         listArgs: ["--list-models"],

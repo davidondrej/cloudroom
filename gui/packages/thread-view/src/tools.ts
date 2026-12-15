@@ -937,17 +937,18 @@ function upsertFileEditEvent(
       }
     }
 
-    // Replace existing rows for this callId cleanly at original position (O(1) when new)
+    // Replace this call's rows at the first one's position. Native indexOf, not a
+    // callback per row: a turn with thousands of edits spent seconds here (#2898).
     let firstIdx = -1;
-    if (allExisting.length > 0) {
-      const existingRowSet = new Set(
-        allExisting
-          .map((r) => r.row)
-          .filter((r): r is NonNullable<typeof r> => r !== null),
-      );
-      if (existingRowSet.size > 0) {
-        firstIdx = state.rows.findIndex((r) => existingRowSet.has(r as never));
-        state.rows = state.rows.filter((r) => !existingRowSet.has(r as never));
+    for (const rec of allExisting) {
+      if (rec.row === null) continue;
+      for (
+        let idx = state.rows.indexOf(rec.row);
+        idx !== -1;
+        idx = state.rows.indexOf(rec.row, idx)
+      ) {
+        state.rows.splice(idx, 1);
+        if (firstIdx === -1 || idx < firstIdx) firstIdx = idx;
       }
     }
     const nextAll = [...foreign, ...nextCompatible];

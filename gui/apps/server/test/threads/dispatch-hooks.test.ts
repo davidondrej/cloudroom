@@ -5,8 +5,10 @@ import {
   listQueuedThreadMessages,
   listQueuedThreadMessagesForApi,
   listRunningThreads,
+  queuedThreadMessages,
   setQueuedThreadMessageFailureReason,
 } from "@cloudroom/db";
+import { eq } from "drizzle-orm";
 import type { ThreadQueuedMessage } from "@cloudroom/domain";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import type { PluginHookName } from "@cloudroom/plugin-sdk";
@@ -650,6 +652,62 @@ describe("message.dispatch hook composition", () => {
         kind: "plugin",
         pluginId: "limiter",
         reason: "at capacity (also waiting on quiet-hours: after hours)",
+      });
+    });
+  });
+
+  it("approves a late tell as queued; only the agent gets its sent-time note (#4421)", async () => {
+    await withTestHarness(async (harness) => {
+      const seen: string[] = [];
+      installHooks({
+        "message.dispatch": [
+          {
+            pluginId: "exact",
+            handler: (context) => {
+              seen.push(context.input.text);
+              return context.input.text.includes("[Cloudroom]")
+                ? ({ action: "reject", message: "Changed text" } as const)
+                : ({ action: "proceed" } as const);
+            },
+          },
+        ],
+      });
+      const { environment, project, thread } = seedRunnableThread(harness, {
+        hostId: "host-late-tell",
+        status: "active",
+      });
+      const sender = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+      });
+      const queued = await createQueuedMessageForThread(harness.deps, {
+        thread,
+        payload: { input: textInput("old task"), senderThreadId: sender.id },
+      });
+      const sent = Date.now() - 184.5 * 60_000;
+      harness.db
+        .update(queuedThreadMessages)
+        .set({ createdAt: sent, updatedAt: sent })
+        .where(eq(queuedThreadMessages.id, queued.id))
+        .run();
+      applyLoggedThreadLifecycleEvent(harness.deps, {
+        event: { type: "run.succeeded" },
+        threadId: thread.id,
+      });
+      await sendNextQueuedMessageIfPresent(harness.deps, {
+        threadId: thread.id,
+      });
+
+      expect(seen.at(-1)).toBe("old task");
+      const [submit] = listQueuedThreadCommands(
+        harness,
+        "turn.submit",
+        thread.id,
+      );
+      if (submit?.type !== "turn.submit") throw new Error("Expected a submit");
+      expect(submit.input.at(-1)).toMatchObject({
+        text: expect.stringContaining("3 h 4 min ago, and waited until now"),
+        visibility: "agent-only",
       });
     });
   });

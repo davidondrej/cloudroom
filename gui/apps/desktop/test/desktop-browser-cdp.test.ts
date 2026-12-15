@@ -675,6 +675,96 @@ describe("thread-scoped browser CDP", () => {
     expect(tabs.has("b")).toBe(true);
   });
 
+  it("refuses commands that would read local files for a sandboxed agent (#2191)", async () => {
+    const { bridge, scopeA, nativeCommands, emitMessage } = await openBridge();
+    const client = await connect(
+      bridge.grant(scopeA, Date.now() + 60_000).endpoint,
+    );
+    const attached = await client.call("Target.attachToTarget", {
+      targetId: desktopBrowserCdpTargetId(scopeA, "a"),
+      flatten: true,
+    });
+    const { sessionId } = z
+      .object({ sessionId: z.string() })
+      .parse(attached.result);
+    emitMessage("a", "Target.attachedToTarget", {
+      sessionId: "native-iframe",
+      targetInfo: { targetId: "iframe", type: "iframe" },
+      waitingForDebugger: false,
+    });
+    await client.call("Browser.getVersion");
+    const iframeSessionId = z
+      .object({ params: z.object({ sessionId: z.string() }) })
+      .parse(
+        client.messages.find(
+          (message) =>
+            message.method === "Target.attachedToTarget" &&
+            message.sessionId === sessionId,
+        ),
+      ).params.sessionId;
+    const secret = "/Users/me/.gui-cloudroom/cloudroom.json";
+    const refused: Array<[string, Message]> = [
+      ["Page.navigate", { url: `file://${secret}` }],
+      ["Page.navigate", { url: `file://${secret}`, frameId: "child" }],
+      ["Page.navigate", { url: `view-source:file://${secret}` }],
+      ["DOM.setFileInputFiles", { files: [secret], nodeId: 1 }],
+      ["Page.handleFileChooser", { action: "accept", files: [secret] }],
+      [
+        "Input.dispatchDragEvent",
+        {
+          type: "drop",
+          x: 1,
+          y: 1,
+          data: { items: [], files: [secret], dragOperationsMask: 1 },
+        },
+      ],
+    ];
+    for (const [method, params] of refused) {
+      for (const session of [sessionId, iframeSessionId]) {
+        expect(await client.call(method, params, session)).toHaveProperty(
+          "error",
+        );
+      }
+    }
+    // browser-harness upload_file falls back to sending the bytes through the page on this text.
+    expect(
+      await client.call(
+        "DOM.setFileInputFiles",
+        { files: [secret] },
+        sessionId,
+      ),
+    ).toMatchObject({
+      error: { message: expect.stringContaining("downloads directory") },
+    });
+    expect(nativeCommands).toEqual([]);
+    await client.call(
+      "Page.navigate",
+      { url: "https://example.org" },
+      sessionId,
+    );
+    await client.call(
+      "Input.dispatchDragEvent",
+      {
+        type: "dragEnter",
+        x: 1,
+        y: 1,
+        data: { items: [], dragOperationsMask: 1 },
+      },
+      sessionId,
+    );
+    // Uploads go through the page instead, as one large command.
+    await client.call(
+      "Runtime.callFunctionOn",
+      { arguments: [{ value: "a".repeat(4 * 1024 * 1024) }] },
+      sessionId,
+    );
+    expect(nativeCommands.map((command) => command.method)).toEqual([
+      "Page.navigate",
+      "Input.dispatchDragEvent",
+      "Runtime.callFunctionOn",
+    ]);
+  });
+
   it("revokes existing sockets and credentials without closing user tabs", async () => {
     const { bridge, scopeA, tabs, attachments } = await openBridge();
     const grant = bridge.grant(scopeA, Date.now() + 60_000);
