@@ -28,6 +28,14 @@ export const splitLayoutAtom = atomWithStorage<SplitLayout | null>(
   { getOnInit: true },
 );
 
+/** The thread in the focused pane; opening it in a split would change nothing. */
+export const focusedPaneThreadIdAtom = atom((get) => {
+  const layout = get(splitLayoutAtom);
+  const pane =
+    layout === null ? null : findPane(layout.root, layout.focusedPaneId);
+  return pane?.content.kind === "thread" ? pane.content.threadId : null;
+});
+
 export const MAXIMIZED_PANE_STORAGE_KEY = "room.splitLayout.maximizedPaneId";
 
 export const maximizedPaneIdAtom = atomWithStorage<string | null>(
