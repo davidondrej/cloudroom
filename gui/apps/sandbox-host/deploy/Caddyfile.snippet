@@ -1,0 +1,15 @@
+# Requires Caddy built with github.com/caddy-dns/<provider> (see README.md). Replace <LAN_CIDR>, <VPN_CIDR> and <VM_IP>.
+sandbox.example.com, *.sandbox.example.com {
+	tls {
+		dns <provider> {env.DNS_API_TOKEN}
+	}
+	@outside not remote_ip <LAN_CIDR> <VPN_CIDR>
+	respond @outside 403
+	# Caddy keeps the Host header, which is how sandbox-host finds the sandbox.
+	reverse_proxy <VM_IP>:8790 {
+		flush_interval -1
+		transport http {
+			read_timeout 0
+		}
+	}
+}

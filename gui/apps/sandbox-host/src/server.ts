@@ -1,0 +1,221 @@
+// sandbox-host's HTTP server: the website's /api/desktop/* API for one user, plus the sign-in page.
+import { existsSync } from "node:fs";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { authorized, loadAccount, SignInCodes } from "./auth.js";
+import type { Config } from "./config.js";
+import type { Host } from "./context.js";
+import { DockerDriver } from "./driver/docker.js";
+import type { Driver } from "./driver/index.js";
+import { Lifecycle } from "./lifecycle.js";
+import { Logins } from "./logins.js";
+import { Sandboxes } from "./sandboxes.js";
+import { handleLogins } from "./contract/logins.js";
+import { handleSandboxes } from "./contract/sandboxes.js";
+import { STUBS, VM_TOKEN_PATHS } from "./contract/stubs.js";
+import { desktop, redeem, signOut } from "./desktop.js";
+import { HttpError, readJson, sendJson } from "./http.js";
+import {
+  proxyRequest,
+  proxyUpgrade,
+  sandboxFor,
+  UNKNOWN_SANDBOX,
+} from "./proxy.js";
+
+/** Login uploads carry whole auth files; 1 MiB is ample. */
+const MAX_BODY = 1024 * 1024;
+const PREFIX = "/api/desktop/";
+/** Kata starts each sandbox as a VM through KVM. */
+export const KVM_DEVICE = "/dev/kvm";
+
+export type RunningServer = {
+  host: Host;
+  port: number;
+  close(): Promise<void>;
+};
+
+/** Per-request log fields. Never bodies, headers, or tokens. */
+type Log = { path: string; action?: string; thread?: string };
+
+function health(host: Host): unknown {
+  return {
+    ok: true,
+    mode: host.config.mode,
+    driver: host.config.driver,
+    runtime: host.config.driver === "kata" ? host.config.kataRuntime : "runc",
+    kvm: existsSync(KVM_DEVICE),
+  };
+}
+
+async function route(
+  host: Host,
+  request: IncomingMessage,
+  response: ServerResponse,
+  log: Log,
+): Promise<void> {
+  const url = new URL(request.url ?? "/", "http://sandbox-host");
+  log.path = url.pathname;
+  if (request.method === "GET" && url.pathname === "/health") {
+    return sendJson(response, 200, health(host));
+  }
+  if (url.pathname === "/desktop") {
+    return desktop(host, request, response, url);
+  }
+  if (request.method !== "POST" || !url.pathname.startsWith(PREFIX)) {
+    throw new HttpError(404, "Not found");
+  }
+  const path = url.pathname.slice(PREFIX.length);
+  if (path === "redeem") {
+    return sendJson(
+      response,
+      200,
+      redeem(host, await readJson(request, MAX_BODY)),
+    );
+  }
+  const tokens = [host.account.sandboxToken];
+  if (VM_TOKEN_PATHS.has(path) && host.config.vm)
+    tokens.push(host.config.vm.token);
+  if (!authorized(request.headers.authorization, host.account, tokens)) {
+    throw new HttpError(401, "Signed out", "desktop_signed_out");
+  }
+  const input = await readJson(request, MAX_BODY);
+  const action = typeof input.action === "string" ? input.action : undefined;
+  if (action) log.action = action;
+  // A thread id is not a secret, and it ties a wake, sleep or archive to its sandbox in the log.
+  if (
+    path === "sandboxes" &&
+    typeof input.thread === "string" &&
+    /^[A-Za-z0-9_-]{1,100}$/.test(input.thread)
+  ) {
+    log.thread = input.thread;
+  }
+  if (path === "sign-out") return sendJson(response, 200, await signOut(host));
+  if (path === "sandboxes") {
+    return sendJson(
+      response,
+      200,
+      await handleSandboxes(host, action ?? "", input),
+    );
+  }
+  if (path === "logins") {
+    return sendJson(response, 200, await handleLogins(host, input));
+  }
+  const stub = Object.hasOwn(STUBS, path) ? STUBS[path] : undefined;
+  if (stub) return sendJson(response, 200, stub(action, input));
+  throw new HttpError(404, "Not supported by sandbox-host", "not_supported");
+}
+
+function parseListen(listen: string): { host: string; port: number } {
+  const at = listen.lastIndexOf(":");
+  return { host: listen.slice(0, at), port: Number(listen.slice(at + 1)) };
+}
+
+/** `driver` and `readyTimeoutMs` are for tests. */
+export async function startServer(
+  config: Config,
+  options: { driver?: Driver; readyTimeoutMs?: number } = {},
+): Promise<RunningServer> {
+  const driver =
+    options.driver ??
+    new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });
+  const logins = new Logins(config.dataDir);
+  await logins.load();
+  const sandboxes = new Sandboxes(config, driver, {
+    logins,
+    ...(options.readyTimeoutMs
+      ? { readyTimeoutMs: options.readyTimeoutMs }
+      : {}),
+  });
+  // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
+  if (config.mode === "sandboxes") await sandboxes.init();
+  else await sandboxes.load();
+  const host: Host = {
+    config,
+    account: await loadAccount(config),
+    codes: new SignInCodes(),
+    sandboxes,
+    logins,
+    lifecycle: new Lifecycle(config, sandboxes, driver),
+  };
+  host.lifecycle.start();
+  const server = createServer((request, response) => {
+    const target = sandboxFor(
+      request.headers.host,
+      sandboxes,
+      config.sandboxDomain,
+    );
+    // Sandbox traffic is the user's own: it is not logged, and Core checks its Bearer token.
+    if (target.kind === "sandbox") {
+      return proxyRequest(request, response, target.record);
+    }
+    const started = Date.now();
+    // Never the query: it can carry tokens.
+    const log: Log = { path: (request.url ?? "/").split("?")[0] ?? "/" };
+    (target.kind === "unknown"
+      ? Promise.reject(new HttpError(404, UNKNOWN_SANDBOX))
+      : route(host, request, response, log)
+    )
+      .catch((error: unknown) => {
+        const status = error instanceof HttpError ? error.status : 500;
+        if (status === 500) {
+          console.error(JSON.stringify({ error: String(error), ...log }));
+        }
+        sendJson(response, status, {
+          error: error instanceof HttpError ? error.message : "Internal error",
+          ...(error instanceof HttpError && error.code
+            ? { code: error.code }
+            : {}),
+        });
+      })
+      .finally(() => {
+        console.log(
+          JSON.stringify({
+            method: request.method,
+            ...log,
+            status: response.statusCode,
+            ms: Date.now() - started,
+          }),
+        );
+      });
+  });
+  // Upgraded sockets leave the HTTP server's own tracking; close() ends them here.
+  const upgraded = new Set<Duplex>();
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex, head) => {
+    upgraded.add(socket);
+    socket.on("close", () => upgraded.delete(socket));
+    const target = sandboxFor(
+      request.headers.host,
+      sandboxes,
+      config.sandboxDomain,
+    );
+    if (target.kind === "sandbox") {
+      proxyUpgrade(request, socket, head, target.record);
+    } else {
+      socket.destroy();
+    }
+  });
+  // SSE streams and terminals stay open for hours; a slow header still times out.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+  const { host: address, port } = parseListen(config.listen);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, address, () => resolve());
+  });
+  return {
+    host,
+    port: (server.address() as AddressInfo).port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        host.lifecycle.stop();
+        server.closeAllConnections();
+        for (const socket of upgraded) socket.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}
