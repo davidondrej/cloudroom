@@ -1212,11 +1212,12 @@ It also checks that `exec uname -r` inside differs from the host's `os.release()
 #### Automated
 - [x] On the Kata test VM: `pnpm --filter @cloudroom/sandbox-host test` passes, with the kata `describe` and `wake`, `lifecycle` and `logins` running under `driver:"kata"` (`SANDBOX_HOST_TEST_DRIVER=kata`, read by `test/helpers.ts`)
   Checked 2026-12-14 on sandbox-vm itself (CPU type `host`): 52 of 52 under kata and 52 of 52 under runc.
-- [ ] `docker inspect room-<id> --format '{{.HostConfig.Runtime}}'` prints `kata`
+- [x] `docker inspect room-<id> --format '{{.HostConfig.Runtime}}'` prints `kata`
 
 #### Manual
 - [ ] Phases 3-5 manual checks pass again with `driver:"kata"`
-- [ ] In a sandbox thread, ask the agent to run `uname -r`; it differs from the VM's `uname -r`
+- [x] In a sandbox thread, ask the agent to run `uname -r`; it differs from the VM's `uname -r`
+  Checked 2026-12-14: `6.18.62` inside, `6.8.0-155-generic` on the VM.
 - [ ] A host started with `driver:"kata"` on a VM without `/dev/kvm` exits with a clear message
 
 ---
@@ -1236,6 +1237,9 @@ It also checks that `exec uname -r` inside differs from the host's `os.release()
   The others are stored and reported, but not written into sandboxes.
 - **Phase 6, runtime name:** the Docker runtime is named `kata` through `runtimeType io.containerd.kata.v2`, the current Kata 3 setup, not `kata-runtime`.
   It is configurable.
+- **Phase 6, open-thread poll:** the Kata sleep check found that a thread open on screen never slept.
+  The app reads its checkout with `GET /v1/sessions/<id>/workspace` every 10 s, without waking it, and that GET counted as activity.
+  It now does not; this was a Phase 3 activity bug, not a Kata one.
 - **Phase 6, Kata version:** the latest release is 4.4.0, not 3.x.
   Its default shim is the Rust runtime-rs with QEMU, shipped as `.tar.zst`, at `/opt/kata/runtime-rs/bin/containerd-shim-kata-v2`.
   It has no `kata-runtime check`, so `deploy/kata.md` checks `/dev/kvm`, the CPU flags and `docker run --runtime kata alpine uname -r` instead.

@@ -29,6 +29,9 @@ const HOP_BY_HOP = new Set([
 
 /** GETs the app and the Mac helper send on a timer: they must not keep a sandbox awake. */
 const POLLS = ["/v1/health", "/v1/ready", "/v1/capabilities"];
+/** The app reads an open thread's checkout every 10 s without waking it (useCloudroomThreadWorkspace,
+ *  `threadWorkspace` with wake off), so looking at a thread is not using it. */
+const WORKSPACE_POLL = /^\/v1\/sessions\/[^/]+\/workspace$/;
 /** Paths the Mac's helpers use on their own, by any method: the preview helper checks and tunnels every few
  *  seconds, and the app reports Mac access every few minutes. Measured against a live sandbox, 2026-12-14. */
 const BACKGROUND = ["/v1/previews", "/v1/mac/helper"];
@@ -71,7 +74,7 @@ export function isActivity(req: IncomingMessage): boolean {
   if (req.headers.upgrade) return true;
   if (req.method === "HEAD") return false;
   if (req.method !== "GET") return true;
-  if (POLLS.includes(path)) return false;
+  if (POLLS.includes(path) || WORKSPACE_POLL.test(path)) return false;
   return !req.headers.accept?.includes("text/event-stream");
 }
 

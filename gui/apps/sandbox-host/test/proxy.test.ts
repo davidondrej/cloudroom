@@ -223,7 +223,7 @@ it("tells the Mac helpers' traffic from a person's, by path, method and upgrade"
     url: string,
     headers: Record<string, string> = {},
   ) => ({ method, url, headers }) as unknown as IncomingMessage;
-  // Measured from a live sandbox: what the preview helper and the app send on their own.
+  // Measured from a live sandbox: what the preview helper and the app send on their own, even with the thread open.
   for (const background of [
     request("GET", "/v1/previews"),
     request("POST", "/v1/previews/device"),
@@ -232,6 +232,7 @@ it("tells the Mac helpers' traffic from a person's, by path, method and upgrade"
     request("POST", "/v1/mac/helper"),
     request("HEAD", "/"),
     request("GET", "/v1/ready?x=1"),
+    request("GET", "/v1/sessions/cr_7928ea6c/workspace"),
     request("GET", "/v1/sessions/ses_a/events", {
       accept: "text/event-stream",
     }),
@@ -246,6 +247,8 @@ it("tells the Mac helpers' traffic from a person's, by path, method and upgrade"
     request("GET", "/v1/sessions/ses_a"),
     request("GET", "/v1/terminal", { upgrade: "websocket" }),
     request("POST", "/v1/previewsX"),
+    request("GET", "/v1/sessions/cr_a/workspace/files"),
+    request("POST", "/v1/sessions/cr_a/workspace"),
   ]) {
     expect(isActivity(use), `${use.method} ${use.url}`).toBe(true);
   }
