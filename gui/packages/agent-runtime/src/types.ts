@@ -318,6 +318,8 @@ export interface ListModelsArgs {
   restart?: boolean;
   /** Skips the bridge's own cached list (#1236). */
   fresh?: boolean;
+  /** The login to list with. */
+  env?: Record<string, string>;
 }
 
 interface ProviderMaintenanceArgs {
@@ -362,6 +364,7 @@ export interface AgentRuntime {
   listModels(args: ListModelsArgs): Promise<{
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
+    signedOut?: boolean;
   }>;
 
   providerHealth(args: ProviderMaintenanceArgs): Promise<ProviderHealthResult>;

@@ -43,6 +43,8 @@ export const modelListParamsSchema = z
     cwd: z.string().min(1).optional(),
     /** Skip the bridge's own cached list (#1236). */
     fresh: z.boolean().optional(),
+    /** The login to list with, over the bridge's own environment. A blank value unsets one. */
+    env: z.record(z.string(), z.string()).optional(),
   })
   .passthrough();
 

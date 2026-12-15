@@ -8,6 +8,8 @@ import {
   withAiCoAuthorStripping,
 } from "../machines/git-credentials.js";
 import { readPrimaryHostIdFromDataDir } from "./primary-host.js";
+import { cloudroom } from "../cloudroom/commands.js";
+import type { CloudHostDeps } from "../cloudroom/host-bridge.js";
 import { cloudClaudeEnvironment } from "../cloudroom/sandboxes.js";
 import { resolvePluginProviderEnv } from "../plugins/plugin-agent-contributions.js";
 
@@ -64,11 +66,12 @@ export function cloudClaudeLoginEnvironment(
 }
 
 /**
- * The login Cloudroom hands a provider's CLI: a signed-out Mac's cloud Claude login, or the account the user picked
- * (the Accounts plugin), which wins. Threads get it on every turn. Helper calls (naming, purpose) pass no thread.
+ * The login Cloudroom hands a provider's CLI: the picked Codex account, a signed-out Mac's cloud Claude login, or the
+ * account the user picked (the Accounts plugin), which wins. Threads get it on every turn. Helper calls (naming,
+ * purpose) pass no thread.
  */
 export async function providerLoginEnvironment(
-  deps: { config: Pick<AppDeps["config"], "dataDir"> },
+  deps: CloudHostDeps,
   context: {
     hostId: string;
     providerId: string;
@@ -79,8 +82,21 @@ export async function providerLoginEnvironment(
 ): Promise<HostDaemonContributedEnvEntry[]> {
   const { providerId, ...pluginContext } = context;
   return mergeHostAndProviderEnvironment(
-    cloudClaudeLoginEnvironment(deps, context),
+    providerId === "codex"
+      ? await cloudroom(deps).codexAccounts.environment()
+      : cloudClaudeLoginEnvironment(deps, context),
     await resolvePluginProviderEnv({ providerId, context: pluginContext }),
+  );
+}
+
+/** The same login as plain variables, for a call outside a thread: a helper's, or listing models. */
+export async function providerLoginEnv(
+  ...args: Parameters<typeof providerLoginEnvironment>
+): Promise<Record<string, string>> {
+  return Object.fromEntries(
+    (await providerLoginEnvironment(...args)).flatMap(({ name, value }) =>
+      typeof value === "string" ? [[name, value]] : [],
+    ),
   );
 }
 

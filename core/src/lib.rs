@@ -24,6 +24,8 @@ pub mod preview;
 #[cfg(unix)]
 pub mod runtime;
 #[cfg(unix)]
+pub mod sandbox;
+#[cfg(unix)]
 pub mod secrets;
 #[cfg(unix)]
 pub mod session;
@@ -116,6 +118,8 @@ pub const FEATURES: &[&str] = &[
     "vm_busy",
     // Native Compute API data-plane routes (`POST /v1/exec`, `GET`/`PUT /v1/files`).
     "compute",
+    // Elastic Machines V1 (`room-cli sandbox status|resize`, ADR 20261215-164307).
+    "sandbox_resize",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the

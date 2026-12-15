@@ -57,3 +57,34 @@ it("denies on Escape", () => {
   });
   expect(submit).toHaveBeenCalledExactlyOnceWith({ approve: false });
 });
+
+it("renders the sandbox resize approval card and submits Approve/Deny", () => {
+  const submit = vi.fn(async () => undefined);
+  const slot = renderSlot(app.pendingInteractions[1]!, {
+    interaction: {
+      id: "pint_resize",
+      threadId: "thr_test",
+      title: "Resize sandbox to 8 vCPU / 16 GB RAM",
+      payload: {
+        from_vcpus: 4,
+        from_memory_gb: 8,
+        target_vcpus: 8,
+        target_memory_gb: 16,
+        target_memory_mib: 16384,
+        extra_ram_credits_per_hour: 600,
+        credits_left: 50_000,
+        reason: "Next.js build OOMed",
+        error: "Turn still finishing; try again.",
+      },
+      createdAt: 0,
+      expiresAt: null,
+    },
+    submit,
+    cancel: async () => undefined,
+  });
+  expect(slot.getByText("8 vCPU · 16 GB RAM")).toBeTruthy();
+  expect(slot.getByText("Up to 4,000/hr busy CPU + 600/hr RAM")).toBeTruthy();
+  expect(slot.getByText("Turn still finishing; try again.")).toBeTruthy();
+  fireEvent.click(slot.getByRole("button", { name: "Approve" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ approve: true });
+});

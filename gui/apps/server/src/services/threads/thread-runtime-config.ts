@@ -273,9 +273,6 @@ async function readThreadRuntimeCommandConfig(
         hostId: host.id,
         projectId: project.id,
       })),
-      ...(args.thread.providerId === "codex"
-        ? await cloudroom(deps).codexAccounts.environment()
-        : []),
     ],
     await providerLoginEnvironment(deps, {
       hostId: host.id,

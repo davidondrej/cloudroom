@@ -200,6 +200,13 @@ export class PhoneRelay {
       );
     }
     if (!response.ok) {
+      // The Connect worker's addMachine (apps/connect/src/worker.ts) answers 409 only for
+      // { error: "machine_limit" }, so the status alone tells us; reading the body could stall.
+      if (response.status === 409 && path === "/api/machines") {
+        throw new Error(
+          `This ${COMPUTER} reached the Cloudroom Connect machine limit. Remove Connect machines you no longer use in Settings → Machines; if none are listed or this keeps happening, contact support.`,
+        );
+      }
       throw new Error(`Cloudroom Connect returned HTTP ${response.status}.`);
     }
     return response.json();

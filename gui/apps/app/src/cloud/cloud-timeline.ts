@@ -171,7 +171,7 @@ export class CloudThreadEvents {
   }
 
   private project(record: CloudRecord): unknown[] {
-    if (record.kind === "secret_request" || record.kind === "gpu_request") {
+    if (record.kind === "secret_request" || record.kind === "gpu_request" || record.kind === "sandbox_resize_request") {
       return [];
     }
     if (record.kind === "context_cleared") {

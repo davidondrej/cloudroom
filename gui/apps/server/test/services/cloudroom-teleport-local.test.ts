@@ -6,13 +6,15 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { dirname, join, sep } from "node:path";
 import { expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { ApiError } from "../../src/errors.js";
 import { chatFileCopyPath } from "@cloudroom/config/chat-file-copies";
-import { openSession } from "@cloudroom/db";
+import { cloudroomThreads, getThread, openSession, projectSources, threads } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import { CHAT_FILE_COPIES_DIR_NAME, ensureDataPrivateDir, tarCommand } from "@cloudroom/process-utils";
-import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
+import { CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { seedHost, seedPrimaryHost } from "../helpers/seed.js";
+import { seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { checksOutCrlf, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { landForkCode, sourceCode } from "../../src/services/cloudroom/fork.js";
@@ -583,4 +585,47 @@ it.skipIf(process.platform !== "linux")("Teleport to Local lands a Cloud-only ed
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+it.skipIf(process.platform !== "linux").each(["process_lost", "failed"])("rescues a %s Pi session only without an active request, never a closed session (#4397)", async (state) => {
+  await withTestHarness(async (harness) => {
+    const { deps, db } = harness;
+    const folder = deps.config.dataDir;
+    const { host, project, thread } = seedThreadFixture(harness, { environment: { path: folder }, thread: { providerId: "pi" } });
+    seedPrimaryHost(deps, host.id);
+    db.update(projectSources).set({ path: folder }).where(eq(projectSources.projectId, project.id)).run();
+    db.update(threads).set({ executionTarget: "cloud", environmentId: null, status: "error" }).where(eq(threads.id, thread.id)).run();
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://core", startRequestId: "start", sessionId: "cr_pi", nativeId: "native", model: "local/qwen", reasoning: "high" }).run();
+    seedTurnStarted(deps, { threadId: thread.id, turnId: "turn", providerThreadId: "native" });
+    const home = join(folder, "cloud");
+    const sessions = join(home, ".pi/agent/sessions");
+    await mkdir(sessions, { recursive: true });
+    await mkdir(join(home, "repo"));
+    await writeFile(join(sessions, "chat.jsonl"), '{"type":"session","id":"native","cwd":"/cloud"}\n');
+    const client = Object.assign(localCloud(home, join(home, "repo")), {
+      session: vi.fn().mockResolvedValueOnce({ state: "closed", current_request: null })
+        .mockResolvedValueOnce({ state, current_request: "running" }).mockResolvedValue({ state, current_request: null }),
+      close: vi.fn().mockResolvedValue({}),
+    });
+    const service = cloudroom(deps);
+    vi.spyOn(service, "teleportClient").mockResolvedValue(client);
+    vi.spyOn(service, "freezeForTeleport").mockResolvedValue({ id: "move", check: vi.fn(), end: vi.fn() });
+    const gone = new CloudroomError("Cloudroom rejected the request (HTTP 409): process unavailable; history does not restore execution", 409);
+    vi.spyOn(service, "control").mockRejectedValue(Object.assign(new ApiError(409, "cloudroom_unavailable", gone.message), { cause: gone }));
+    const move = () => harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "local" }) });
+    vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", folder);
+    try {
+      expect((await move()).status).toBe(409);
+      expect((await move()).status).toBe(409);
+      expect(client.close).not.toHaveBeenCalled();
+      expect(getThread(db, thread.id)?.executionTarget).toBe("cloud");
+      const result = await move();
+      expect(result.status, await result.text()).toBe(200);
+      expect(JSON.parse(readFileSync(join(folder, "native.jsonl"), "utf8"))).toMatchObject({ id: "native", cwd: folder });
+      expect(getThread(db, thread.id)).toMatchObject({ executionTarget: "local", status: "idle" });
+      expect(client.close).toHaveBeenCalledWith("cr_pi", expect.any(String), "move");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

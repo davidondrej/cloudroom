@@ -17,6 +17,10 @@ describe("errorCode", () => {
       "unconfirmed",
     ],
     [
+      "Couldn't confirm which Claude account signed in. If ~/.claude/settings.json sets a token or key, such as ANTHROPIC_AUTH_TOKEN or apiKeyHelper, Claude Code uses it instead of this login. Remove it there, then try again.",
+      "unconfirmed",
+    ],
+    [
       "Your browser approved a different Claude account than this computer uses. Sign out of claude.ai or open the link in a private window, then approve with a@b.co.",
       "different_account",
     ],

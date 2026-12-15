@@ -202,6 +202,7 @@ function saveLastSha(
         ifChanged: { ...decoded.execution.ifChanged, lastSha: sha },
       },
     },
+    keepPauseAge: true,
   });
 }
 

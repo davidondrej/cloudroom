@@ -332,7 +332,7 @@ class ReplayTests(unittest.TestCase):
         until(lambda: api('GET', '/v1/accounts/codex')['state'] == 'connected', 'verified cloud login', 6)
         self.assertEqual(api('GET', '/v1/accounts/codex')['email'], 'fixture@example.invalid')
         self.assertIsNone(api('GET', '/v1/accounts/codex')['user_code'])
-        self.assertEqual(list(self.state.glob('*.record')), [], 'Login must not create sessions or conversation records')
+        self.assertEqual(list(self.state.glob('*.record')) + list(self.state.glob('*.wal')), [], 'Login must not create sessions or conversation records')
         for file in self.state.rglob('*.jsonl'):
             self.assertNotIn('TEST-1234', file.read_text())
             self.assertNotIn('PRIVATE-AUTH-ERROR-CANARY', file.read_text())
@@ -1051,7 +1051,14 @@ class RecoveryTests(unittest.TestCase):
         self.env.update(CLOUDROOM_PI_HOME=str(home),
                         CLOUDROOM_PI_BINARY=str(Path(__file__).with_name('pi_fixture.py').resolve()),
                         CLOUDROOM_PI_MODEL='changed-model', CLOUDROOM_PI_PROVIDER='changed-provider')
-        sequence = len(list(self.state.glob('*.record'))) + 1
+        import struct
+        last = max((int(p.stem) for p in self.state.glob('*.record')), default=0)
+        for wal in self.state.glob('*.wal'):
+            raw, pos = wal.read_bytes(), 0
+            while pos + 24 <= len(raw):
+                seq, length = struct.unpack_from('<QI', raw, pos + 4)
+                last, pos = max(last, seq), pos + 24 + length
+        sequence = last + 1
         (self.state / f'{sequence:020}.record').write_text(json.dumps({
             'sequence': sequence, 'session_id': 'cr_configured', 'kind': 'receipt', 'data': {
                 'request_id': 'configured', 'command': 'start', 'input': {'harness': 'pi'},
@@ -1084,6 +1091,7 @@ class RecoveryTests(unittest.TestCase):
     def test_journal_failure_is_unhealthy_until_explicit_recovery(self):
         from workspaces import WorkspaceTests
         WorkspaceTests.api(self)
+        self.env['CLOUDROOM_JOURNAL_WAL'] = '0'  # Exercises legacy pending.tmp / .record rename failures.
         self.seed(); self.start(); self.ready()
         self.wait(lambda:self.service.request('GET','/v1/health')['saving']['pending_records']==0,'saved baseline')
         self.assertTrue(self.service.request('GET','/v1/ready')['ready'])
@@ -1121,8 +1129,9 @@ class RecoveryTests(unittest.TestCase):
         self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id": "pending", "text": "different"}, 409)
         self.service.stop()
         # Historical logs with a separate enqueue record must not double-queue.
-        for p in self.state.glob("*.record"):
-            p.unlink()
+        for pattern in ("*.record", "*.wal"):
+            for p in self.state.glob(pattern):
+                p.unlink()
         (self.state / "saved").unlink(missing_ok=True)
         path = Path(self.env["CLOUDROOM_CODEX_HOME"]) / "sessions"
         shutil.rmtree(path)

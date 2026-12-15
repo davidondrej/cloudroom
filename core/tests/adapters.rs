@@ -370,3 +370,106 @@ async fn both_harnesses_drain_large_native_history_before_exit() {
         assert_eq!(captured, fs::read_to_string(path).unwrap());
     }
 }
+
+#[tokio::test]
+async fn teleport_check_requires_the_cloud_pi_provider_and_model() {
+    let fixture = Fixture::new(Kind::Pi);
+    let manager = cloudroom::session::Manager::open(fixture.config.clone()).unwrap();
+    assert_eq!(
+        manager.capabilities(false, None).await["harnesses"][0]["teleport_provider"],
+        true
+    );
+    for (provider, model, offered) in [
+        (None, "missing", false),
+        (None, "fixture", true),
+        (Some("provider"), "model", false),
+        (Some("ollama"), "chat", false),
+        (Some("my-gpu"), "chat", false),
+        (Some("venice"), "missing", false),
+        (Some("venice"), "chat", true),
+        (Some("uncensored"), "cloud chat", true),
+        (Some("openrouter"), "vendor/model", true),
+    ] {
+        let mut input = serde_json::json!({"harness":"pi","model":model,"reasoning":"max"});
+        if let Some(provider) = provider {
+            input["provider"] = provider.into();
+        }
+        let result = manager
+            .teleport_check(serde_json::from_value(input).unwrap())
+            .await;
+        assert_eq!(result["ok"], offered, "{provider:?}/{model}: {result}");
+        if !offered {
+            assert_eq!(result["code"], "model_unavailable");
+        }
+    }
+}
+
+#[tokio::test]
+async fn teleport_checks_the_endpoint_of_listed_custom_pi_providers() {
+    use serde_json::json;
+    let fixture = Fixture::new(Kind::Pi);
+    let manager = cloudroom::session::Manager::open(fixture.config.clone()).unwrap();
+    let models = fixture.config.harnesses[&Kind::Pi].home.join("models.json");
+    for (host, offered) in [
+        ("127.0.0.1:8080", false),
+        ("localhost", false),
+        ("0.0.0.0", false),
+        ("10.1.2.3", false),
+        ("172.31.255.255", false),
+        ("192.168.0.1", false),
+        ("169.254.1.1", false),
+        ("GPU.local.", false),
+        ("[::]", false),
+        ("[::1]", false),
+        ("[::ffff:127.0.0.1]", false),
+        ("[fe80::1]", false),
+        ("[fd00::1]", false),
+        ("172.32.0.1", true),
+        ("[2606:4700:4700::1111]", true),
+    ] {
+        let url = format!("https://{host}/v1");
+        fs::write(
+            &models,
+            json!({"providers":{"fixture":{"baseUrl":url}}}).to_string(),
+        )
+        .unwrap();
+        for provider in [Some("fixture"), None] {
+            let check =
+                json!({"harness":"pi","provider":provider,"model":"fixture","reasoning":"max"});
+            let result = manager
+                .teleport_check(serde_json::from_value(check).unwrap())
+                .await;
+            assert_eq!(result["ok"], offered, "{url} {provider:?}: {result}");
+            if !offered {
+                assert_eq!(result["code"], "model_unavailable");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn teleport_can_close_a_lost_or_failed_session_but_cannot_stop_it() {
+    use cloudroom::session::{Manager, SessionState};
+    use serde_json::json;
+    for state in ["process_lost", "failed"] {
+        let fixture = Fixture::new(Kind::Pi);
+        fs::create_dir(&fixture.config.state_dir).unwrap();
+        fs::write(
+            fixture.config.state_dir.join("00000000000000000001.record"),
+            json!({"sequence":1,"session_id":"cr_pi","kind":"state","data":{"state":state}})
+                .to_string(),
+        )
+        .unwrap();
+        let manager = Manager::open(fixture.config.clone()).unwrap();
+        let send = |id: &str, cmd| manager.command("cr_pi", id.into(), cmd, json!({}));
+        assert!(send("before", "close").is_err());
+        manager.freeze("cr_pi", "move", false).unwrap();
+        assert!(send("stop", "stop").is_err());
+        send("close", "close").unwrap();
+        assert_eq!(
+            manager.session("cr_pi").await.unwrap().state,
+            SessionState::Closed
+        );
+        assert!(send("again", "close").is_err());
+    }
+}

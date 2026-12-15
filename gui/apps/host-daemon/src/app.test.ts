@@ -568,6 +568,7 @@ describe("createHostDaemonApp", () => {
         requestId: "provider-models-app-test",
         command: {
           type: "provider.list_models",
+          env: {},
           providerId: "cursor",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         },
@@ -605,6 +606,7 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-app-test-again",
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "cursor",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
@@ -673,6 +675,7 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-startup-env-test",
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },

@@ -2819,7 +2819,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       });
     },
 
-    async listModels({ providerId, bridgeLaunch, cwd, restart, fresh }) {
+    async listModels({ providerId, bridgeLaunch, cwd, restart, fresh, env }) {
       if (restart) {
         const processKey = resolveProviderProcessKey({
           bridgeLaunch,
@@ -2847,6 +2847,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           type: "model/list",
           ...(cwd !== undefined ? { cwd } : {}),
           ...(fresh ? { fresh: true } : {}),
+          ...(env ? { env } : {}),
         }),
         providerId,
       });

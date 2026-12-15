@@ -59,7 +59,7 @@ import {
 import { SdkSession, type SdkSessionOptions } from "./sdk-session.js";
 import {
   claudeModelCliVersionError,
-  createClaudeCodeBridgeModelListMemo,
+  listClaudeCodeBridgeModels,
 } from "./model-list.js";
 import {
   claudeThreadForkParamsSchema,
@@ -829,11 +829,6 @@ async function applyLiveSessionSettings(
 
   threadSession.attachment.liveSettings = next;
 }
-
-const MODEL_LIST_MEMO_TTL_MS = 2 * 60_000;
-const listModelsMemoized = createClaudeCodeBridgeModelListMemo({
-  ttlMs: MODEL_LIST_MEMO_TTL_MS,
-});
 
 function sendThreadDeltas(
   threadId: string,
@@ -2680,7 +2675,12 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
       sendResult(request.id, result);
       break;
     case "model/list":
-      sendResult(request.id, await listModelsMemoized());
+      sendResult(
+        request.id,
+        await listClaudeCodeBridgeModels(
+          buildSessionEnv(request.params.env ?? {}, true),
+        ),
+      );
       break;
     case "provider/health":
       sendResult(request.id, await getClaudeProviderHealth());

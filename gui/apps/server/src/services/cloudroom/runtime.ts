@@ -230,7 +230,7 @@ export class CloudRuntime implements SyncHost {
       if (!await copyMacLogin(host.deps, "cursor")) skip.add("cursor");
       return skip;
     };
-    this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body));
+    this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body), (body) => this.sandboxes.sandboxResize(body));
     this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes);
     this.codexAccounts = new CodexAccounts(
       (body, account) => this.sandboxes.codexAccounts(body, account),

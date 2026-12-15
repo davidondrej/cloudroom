@@ -232,6 +232,15 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("sandbox") {
+        match cloudroom::sandbox::cli(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("deploy") {
         match cloudroom::hosting::cli_deploy(&args[1..]).await {
             Ok(code) => std::process::exit(code),

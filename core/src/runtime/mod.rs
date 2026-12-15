@@ -33,7 +33,7 @@ mod kimi;
 pub(crate) mod linux;
 mod openclaw;
 pub(crate) mod opencode;
-mod pi;
+pub(crate) mod pi;
 pub(crate) mod pi_auth;
 mod process;
 mod targeted_prompts;

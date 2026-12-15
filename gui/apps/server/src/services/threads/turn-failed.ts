@@ -457,8 +457,8 @@ export type TurnStarter = "person" | "script" | "agent" | "system";
 export function turnFailureFacts(
   db: DbConnection,
   threadId: string,
+  failed = loadFailedTurn(db, threadId),
 ): { code: string | null; startedBy: TurnStarter | null } {
-  const failed = loadFailedTurn(db, threadId);
   if (failed === null) return { code: null, startedBy: null };
   const args = { threadId, failed };
   const code =

@@ -10,50 +10,76 @@ import type {
 
 export const MAX_PANES = 8;
 
-const MIN_SIZE = 0.15;
-const MAX_SIZE = 0.85;
+const MIN_PAIR_FRACTION = 0.15;
+const MAX_PAIR_FRACTION = 0.85;
 const SIZE_EPSILON = 1e-12;
 
 export function clampSplitPairFraction(fraction: number): number {
-  return Math.min(MAX_SIZE, Math.max(MIN_SIZE, fraction));
+  return Math.min(MAX_PAIR_FRACTION, Math.max(MIN_PAIR_FRACTION, fraction));
+}
+
+function uniformSizes(count: number): number[] {
+  return count > 0 ? Array.from({ length: count }, () => 1 / count) : [];
+}
+
+function findFirstPane(
+  node: LayoutNode,
+  match: (pane: PaneNode) => boolean,
+): PaneNode | null {
+  if (node.type === "pane") return match(node) ? node : null;
+  for (const child of node.children) {
+    const found = findFirstPane(child, match);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function updatePanes(
+  node: LayoutNode,
+  transform: (pane: PaneNode) => LayoutNode,
+): LayoutNode {
+  if (node.type === "pane") return transform(node);
+  let changed = false;
+  const children = node.children.map((child) => {
+    const next = updatePanes(child, transform);
+    if (next !== child) changed = true;
+    return next;
+  });
+  return changed ? { ...node, children } : node;
 }
 
 export function listPanes(root: LayoutNode): PaneNode[] {
-  if (root.type === "pane") {
-    return [root];
-  }
-  return root.children.flatMap(listPanes);
+  const out: PaneNode[] = [];
+  const collect = (node: LayoutNode): void => {
+    if (node.type === "pane") {
+      out.push(node);
+      return;
+    }
+    for (const child of node.children) collect(child);
+  };
+  collect(root);
+  return out;
 }
 
 export function countPanes(root: LayoutNode): number {
-  if (root.type === "pane") {
-    return 1;
-  }
-  return root.children.reduce((count, child) => count + countPanes(child), 0);
+  if (root.type === "pane") return 1;
+  let total = 0;
+  for (const child of root.children) total += countPanes(child);
+  return total;
 }
 
 export function findPane(root: LayoutNode, paneId: string): PaneNode | null {
-  if (root.type === "pane") {
-    return root.paneId === paneId ? root : null;
-  }
-  for (const child of root.children) {
-    const pane = findPane(child, paneId);
-    if (pane !== null) {
-      return pane;
-    }
-  }
-  return null;
+  return findFirstPane(root, (pane) => pane.paneId === paneId);
 }
 
 export function findPaneByThread(
   root: LayoutNode,
   threadId: string,
 ): PaneNode | null {
-  return (
-    listPanes(root).find(
-      (pane) =>
-        pane.content.kind === "thread" && pane.content.threadId === threadId,
-    ) ?? null
+  return findFirstPane(
+    root,
+    (pane) =>
+      pane.content.kind === "thread" && pane.content.threadId === threadId,
   );
 }
 
@@ -61,101 +87,113 @@ export function findPaneByContent(
   root: LayoutNode,
   content: PaneContent,
 ): PaneNode | null {
-  return (
-    listPanes(root).find((pane) => {
-      const candidate = pane.content;
-      if (candidate.kind !== content.kind) return false;
-      if (content.kind === "new-thread") return true;
-      if (content.kind === "thread") {
-        return (
-          candidate.kind === "thread" && candidate.threadId === content.threadId
-        );
-      }
+  return findFirstPane(root, ({ content: candidate }) => {
+    if (candidate.kind !== content.kind) return false;
+    if (content.kind === "new-thread") return true;
+    if (content.kind === "thread") {
       return (
-        candidate.kind === "plugin-panel" &&
-        candidate.pluginId === content.pluginId &&
-        candidate.panelPath === content.panelPath
+        candidate.kind === "thread" && candidate.threadId === content.threadId
       );
-    }) ?? null
-  );
+    }
+    return (
+      candidate.kind === "plugin-panel" &&
+      candidate.pluginId === content.pluginId &&
+      candidate.panelPath === content.panelPath
+    );
+  });
 }
 
-function replacePaneNode(
+function allocatePaneId(root: LayoutNode): string {
+  const existing = new Set(listPanes(root).map((pane) => pane.paneId));
+  let n = 1;
+  while (existing.has(`pane-${n}`)) n += 1;
+  return `pane-${n}`;
+}
+
+function insertRelativeToTarget(
   node: LayoutNode,
-  paneId: string,
-  replacement: LayoutNode,
-): LayoutNode {
-  if (node.type === "pane") {
-    return node.paneId === paneId ? replacement : node;
-  }
-  return {
-    ...node,
-    children: node.children.map((child) =>
-      replacePaneNode(child, paneId, replacement),
-    ),
-  };
-}
-
-function nextPaneId(root: LayoutNode): string {
-  const existingIds = new Set(listPanes(root).map((pane) => pane.paneId));
-  let sequence = 1;
-  while (existingIds.has(`pane-${sequence}`)) {
-    sequence += 1;
-  }
-  return `pane-${sequence}`;
-}
-
-function splitDirection(side: SplitSide): SplitNode["dir"] {
-  return side === "left" || side === "right" ? "row" : "col";
-}
-
-function insertPane(
-  root: LayoutNode,
   targetPaneId: string,
   side: SplitSide,
-  pane: PaneNode,
+  inserted: PaneNode,
 ): LayoutNode {
-  if (root.type === "pane") {
-    if (root.paneId !== targetPaneId) {
-      return root;
-    }
-    const paneComesFirst = side === "left" || side === "top";
+  const dir: SplitNode["dir"] =
+    side === "left" || side === "right" ? "row" : "col";
+  const before = side === "left" || side === "top";
+
+  if (node.type === "pane") {
+    if (node.paneId !== targetPaneId) return node;
     return {
       type: "split",
-      dir: splitDirection(side),
+      dir,
       sizes: [0.5, 0.5],
-      children: paneComesFirst ? [pane, root] : [root, pane],
+      children: before ? [inserted, node] : [node, inserted],
     };
   }
 
-  const directTargetIndex = root.children.findIndex(
-    (child) => child.type === "pane" && child.paneId === targetPaneId,
-  );
-  const direction = splitDirection(side);
-  if (root.dir === direction && directTargetIndex !== -1) {
-    const insertionIndex =
-      side === "left" || side === "top"
-        ? directTargetIndex
-        : directTargetIndex + 1;
-    const children = [...root.children];
-    children.splice(insertionIndex, 0, pane);
-    return { ...root, children, sizes: equalSizes(children.length) };
+  if (node.dir === dir) {
+    const directIdx = node.children.findIndex(
+      (child) => child.type === "pane" && child.paneId === targetPaneId,
+    );
+    if (directIdx !== -1) {
+      const at = before ? directIdx : directIdx + 1;
+      const children = [
+        ...node.children.slice(0, at),
+        inserted,
+        ...node.children.slice(at),
+      ];
+      return { ...node, children, sizes: uniformSizes(children.length) };
+    }
   }
 
-  const targetChildIndex = root.children.findIndex(
-    (child) => findPane(child, targetPaneId) !== null,
-  );
-  if (targetChildIndex === -1) {
-    return root;
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i];
+    if (child === undefined) continue;
+    const updated = insertRelativeToTarget(child, targetPaneId, side, inserted);
+    if (updated !== child) {
+      const children = [...node.children];
+      children[i] = updated;
+      return { ...node, children };
+    }
   }
-  return {
-    ...root,
-    children: root.children.map((child, index) =>
-      index === targetChildIndex
-        ? insertPane(child, targetPaneId, side, pane)
-        : child,
-    ),
-  };
+  return node;
+}
+
+function extractPane(
+  node: LayoutNode,
+  paneId: string,
+): { remaining: LayoutNode | null; extracted: PaneNode | null } {
+  if (node.type === "pane") {
+    return node.paneId === paneId
+      ? { remaining: null, extracted: node }
+      : { remaining: node, extracted: null };
+  }
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i];
+    if (child === undefined) continue;
+    const inner = extractPane(child, paneId);
+    if (inner.extracted === null) continue;
+    if (inner.remaining === null) {
+      const survivors = node.children.filter((_c, idx) => idx !== i);
+      if (survivors.length === 1) {
+        return { remaining: survivors[0] ?? null, extracted: inner.extracted };
+      }
+      return {
+        remaining: {
+          ...node,
+          children: survivors,
+          sizes: uniformSizes(survivors.length),
+        },
+        extracted: inner.extracted,
+      };
+    }
+    const children = [...node.children];
+    children[i] = inner.remaining;
+    return {
+      remaining: { ...node, children },
+      extracted: inner.extracted,
+    };
+  }
+  return { remaining: node, extracted: null };
 }
 
 export function splitPane(
@@ -170,14 +208,14 @@ export function splitPane(
   ) {
     return layout;
   }
-  const pane: PaneNode = {
+  const created: PaneNode = {
     type: "pane",
-    paneId: nextPaneId(layout.root),
+    paneId: allocatePaneId(layout.root),
     content,
   };
   return {
-    root: insertPane(layout.root, targetPaneId, side, pane),
-    focusedPaneId: pane.paneId,
+    root: insertRelativeToTarget(layout.root, targetPaneId, side, created),
+    focusedPaneId: created.paneId,
   };
 }
 
@@ -186,86 +224,34 @@ export function replacePaneContent(
   paneId: string,
   content: PaneContent,
 ): SplitLayout {
-  const pane = findPane(layout.root, paneId);
-  if (pane === null) {
+  const existing = findPane(layout.root, paneId);
+  if (existing === null) return layout;
+  if (existing.content === content && layout.focusedPaneId === paneId) {
     return layout;
   }
   return {
-    root: replacePaneNode(layout.root, paneId, { ...pane, content }),
+    root: updatePanes(layout.root, (pane) =>
+      pane.paneId === paneId ? { ...pane, content } : pane,
+    ),
     focusedPaneId: paneId,
   };
 }
 
-interface DetachResult {
-  node: LayoutNode | null;
-  detached: PaneNode | null;
-}
-
-function detachPane(node: LayoutNode, paneId: string): DetachResult {
-  if (node.type === "pane") {
-    return node.paneId === paneId
-      ? { node: null, detached: node }
-      : { node, detached: null };
-  }
-
-  for (let index = 0; index < node.children.length; index += 1) {
-    const child = node.children[index];
-    if (child === undefined) {
-      continue;
-    }
-    const result = detachPane(child, paneId);
-    if (result.detached === null) {
-      continue;
-    }
-    if (result.node === null) {
-      const children = node.children.filter(
-        (_candidate, childIndex) => childIndex !== index,
-      );
-      if (children.length === 1) {
-        return { node: children[0] ?? null, detached: result.detached };
-      }
-      return {
-        node: {
-          ...node,
-          children,
-          sizes: equalSizes(children.length),
-        },
-        detached: result.detached,
-      };
-    }
-    return {
-      node: {
-        ...node,
-        children: node.children.map((candidate, childIndex) =>
-          childIndex === index ? (result.node ?? candidate) : candidate,
-        ),
-      },
-      detached: result.detached,
-    };
-  }
-  return { node, detached: null };
-}
-
 export function removePane(layout: SplitLayout, paneId: string): SplitLayout {
-  const panesBefore = listPanes(layout.root);
-  const removedIndex = panesBefore.findIndex((pane) => pane.paneId === paneId);
-  if (panesBefore.length === 1 || removedIndex === -1) {
-    return layout;
-  }
-  const result = detachPane(layout.root, paneId);
-  if (result.node === null || result.detached === null) {
-    return layout;
-  }
-  const panesAfter = listPanes(result.node);
-  const fallbackPane =
-    panesAfter[Math.min(removedIndex, panesAfter.length - 1)];
-  return {
-    root: result.node,
-    focusedPaneId:
-      layout.focusedPaneId === paneId && fallbackPane !== undefined
-        ? fallbackPane.paneId
-        : layout.focusedPaneId,
-  };
+  const before = listPanes(layout.root);
+  const removedAt = before.findIndex((pane) => pane.paneId === paneId);
+  if (before.length <= 1 || removedAt === -1) return layout;
+
+  const { remaining, extracted } = extractPane(layout.root, paneId);
+  if (remaining === null || extracted === null) return layout;
+
+  const after = listPanes(remaining);
+  const focusedPaneId =
+    layout.focusedPaneId === paneId
+      ? (after[Math.min(removedAt, after.length - 1)]?.paneId ??
+        layout.focusedPaneId)
+      : layout.focusedPaneId;
+  return { root: remaining, focusedPaneId };
 }
 
 export function movePane(
@@ -281,12 +267,10 @@ export function movePane(
   ) {
     return layout;
   }
-  const result = detachPane(layout.root, paneId);
-  if (result.node === null || result.detached === null) {
-    return layout;
-  }
+  const { remaining, extracted } = extractPane(layout.root, paneId);
+  if (remaining === null || extracted === null) return layout;
   return {
-    root: insertPane(result.node, targetPaneId, side, result.detached),
+    root: insertRelativeToTarget(remaining, targetPaneId, side, extracted),
     focusedPaneId: paneId,
   };
 }
@@ -296,35 +280,23 @@ export function swapPanes(
   paneId: string,
   targetPaneId: string,
 ): SplitLayout {
-  if (paneId === targetPaneId) {
-    return layout;
-  }
-  const pane = findPane(layout.root, paneId);
-  const targetPane = findPane(layout.root, targetPaneId);
-  if (pane === null || targetPane === null) {
-    return layout;
-  }
-  const withFirstSwap = replacePaneNode(layout.root, paneId, {
-    ...pane,
-    content: targetPane.content,
-  });
+  if (paneId === targetPaneId) return layout;
+  const first = findPane(layout.root, paneId);
+  const second = findPane(layout.root, targetPaneId);
+  if (first === null || second === null) return layout;
   return {
-    root: replacePaneNode(withFirstSwap, targetPaneId, {
-      ...targetPane,
-      content: pane.content,
+    root: updatePanes(layout.root, (pane) => {
+      if (pane.paneId === paneId) return { ...pane, content: second.content };
+      if (pane.paneId === targetPaneId) {
+        return { ...pane, content: first.content };
+      }
+      return pane;
     }),
     focusedPaneId: targetPaneId,
   };
 }
 
-function equalSizes(count: number): number[] {
-  if (count === 0) {
-    return [];
-  }
-  return Array.from({ length: count }, () => 1 / count);
-}
-
-function normalizeSizes(
+function resolveUnitSizes(
   sizes: readonly number[],
   childCount: number,
 ): number[] {
@@ -332,87 +304,43 @@ function normalizeSizes(
     sizes.length !== childCount ||
     sizes.some((size) => !Number.isFinite(size) || size <= 0)
   ) {
-    return equalSizes(childCount);
+    return uniformSizes(childCount);
   }
   const total = sizes.reduce((sum, size) => sum + size, 0);
   if (!Number.isFinite(total) || total <= 0) {
-    return equalSizes(childCount);
+    return uniformSizes(childCount);
   }
-  const normalized = sizes.map((size) =>
-    Math.min(MAX_SIZE, Math.max(MIN_SIZE, size / total)),
-  );
-
-  for (let pass = 0; pass < childCount + 1; pass += 1) {
-    const currentTotal = normalized.reduce((sum, size) => sum + size, 0);
-    const difference = 1 - currentTotal;
-    if (Math.abs(difference) <= SIZE_EPSILON) {
-      break;
-    }
-    const adjustable = normalized
-      .map((size, index) => ({ index, size }))
-      .filter(({ size }) =>
-        difference > 0 ? size < MAX_SIZE : size > MIN_SIZE,
-      );
-    if (adjustable.length === 0) {
-      return equalSizes(childCount);
-    }
-    const adjustment = difference / adjustable.length;
-    for (const { index } of adjustable) {
-      const size = normalized[index];
-      if (size !== undefined) {
-        normalized[index] = Math.min(
-          MAX_SIZE,
-          Math.max(MIN_SIZE, size + adjustment),
-        );
-      }
-    }
-  }
-
-  const finalTotal = normalized.reduce((sum, size) => sum + size, 0);
-  const correctionIndex = normalized.findIndex((size) => {
-    const corrected = size + (1 - finalTotal);
-    return corrected >= MIN_SIZE && corrected <= MAX_SIZE;
-  });
-  if (correctionIndex !== -1) {
-    const size = normalized[correctionIndex];
-    if (size !== undefined) {
-      normalized[correctionIndex] = size + (1 - finalTotal);
-    }
-  }
-  return normalized;
+  return Math.abs(total - 1) <= SIZE_EPSILON
+    ? [...sizes]
+    : sizes.map((size) => size / total);
 }
 
-function updateSplitAtPath(
+function rewriteSplitNode(
   node: LayoutNode,
-  splitPath: SplitPath,
-  pathIndex: number,
-  update: (split: SplitNode) => SplitNode | null,
+  path: SplitPath,
+  depth: number,
+  mutate: (split: SplitNode) => SplitNode | null,
 ): LayoutNode | null {
-  if (pathIndex === splitPath.length) {
-    return node.type === "split" ? update(node) : null;
+  if (depth === path.length) {
+    return node.type === "split" ? mutate(node) : null;
   }
-  if (node.type === "pane") {
+  if (node.type !== "split") return null;
+  const index = path[depth];
+  if (
+    index === undefined ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= node.children.length
+  ) {
     return null;
   }
-  const childIndex = splitPath[pathIndex];
-  if (childIndex === undefined || node.children[childIndex] === undefined) {
-    return null;
-  }
-  const child = updateSplitAtPath(
-    node.children[childIndex],
-    splitPath,
-    pathIndex + 1,
-    update,
-  );
-  if (child === null) {
-    return null;
-  }
-  return {
-    ...node,
-    children: node.children.map((candidate, index) =>
-      index === childIndex ? child : candidate,
-    ),
-  };
+  const child = node.children[index];
+  if (child === undefined) return null;
+  const updated = rewriteSplitNode(child, path, depth + 1, mutate);
+  if (updated === null) return null;
+  const children = [...node.children];
+  children[index] = updated;
+  return { ...node, children };
 }
 
 export function resizeSplit(
@@ -421,10 +349,8 @@ export function resizeSplit(
   childIndex: number,
   fraction: number,
 ): SplitLayout {
-  if (!Number.isFinite(fraction)) {
-    return layout;
-  }
-  const root = updateSplitAtPath(layout.root, splitPath, 0, (split) => {
+  if (!Number.isFinite(fraction)) return layout;
+  const root = rewriteSplitNode(layout.root, splitPath, 0, (split) => {
     if (
       !Number.isInteger(childIndex) ||
       childIndex < 0 ||
@@ -432,24 +358,38 @@ export function resizeSplit(
     ) {
       return null;
     }
-    const sizes = normalizeSizes(split.sizes, split.children.length);
-    const first = sizes[childIndex];
-    const second = sizes[childIndex + 1];
-    if (first === undefined || second === undefined) {
-      return null;
-    }
-    const pairTotal = first + second;
-    const pairFraction = clampSplitPairFraction(fraction);
-    const nextSizes = [...sizes];
-    nextSizes[childIndex] = pairTotal * pairFraction;
-    nextSizes[childIndex + 1] = pairTotal * (1 - pairFraction);
-    return { ...split, sizes: nextSizes };
+    const base = resolveUnitSizes(split.sizes, split.children.length);
+    const left = base[childIndex];
+    const right = base[childIndex + 1];
+    if (left === undefined || right === undefined) return null;
+
+    const pairSum = left + right;
+    const nextLeft = pairSum * clampSplitPairFraction(fraction);
+    const nextRight = pairSum - nextLeft;
+    if (!(nextLeft > 0) || !(nextRight > 0)) return null;
+
+    const sizes = [...base];
+    sizes[childIndex] = nextLeft;
+    sizes[childIndex + 1] = nextRight;
+
+    const unchanged =
+      split.sizes.length === sizes.length &&
+      sizes.every((value, i) => {
+        const previous = split.sizes[i];
+        return (
+          previous !== undefined && Math.abs(value - previous) <= SIZE_EPSILON
+        );
+      });
+    return unchanged ? null : { ...split, sizes };
   });
   return root === null ? layout : { ...layout, root };
 }
 
 export function setFocus(layout: SplitLayout, paneId: string): SplitLayout {
-  if (findPane(layout.root, paneId) === null) {
+  if (
+    layout.focusedPaneId === paneId ||
+    findPane(layout.root, paneId) === null
+  ) {
     return layout;
   }
   return { ...layout, focusedPaneId: paneId };

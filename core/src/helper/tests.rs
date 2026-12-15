@@ -802,8 +802,13 @@ fn each_account_keeps_its_own_key_and_device() {
             launcher: None,
             restart: false,
             own: false,
+            computer: Some("a".repeat(64)),
         };
         super::configure(&preview, &connection, setup).unwrap();
+        assert_eq!(
+            super::private_json(&preview.join("config.json")).unwrap()["computer"],
+            super::sha256(format!("{account}:{}", "a".repeat(64)).as_bytes())
+        );
         (
             super::private_json(&preview.join("config.json")).unwrap()["device"].clone(),
             std::fs::read_to_string(preview.join("id_ed25519.pub")).unwrap(),
@@ -1140,6 +1145,8 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     seen.lock().unwrap().push((line.clone(), body));
                     if line.starts_with("get /v1/mac/jobs?") {
+                        assert!(!line.contains("&computer="));
+                        assert!(head.contains("x-cloudroom-picker: abc"));
                         // The longest job a real Core sends (up to 0.1.75, with its input inside), then a line longer
                         // than any job.
                         let longest = json!({"id": "streamed", "command": "\u{1}".repeat(65536),
@@ -1222,7 +1229,7 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
             .any(|(line, _)| line.contains("/stdin"))
     );
     // The longest real job is taken, and a line longer than any job ends the stream.
-    let ended = jobs.stream(&core, "mac", &mut false).await;
+    let ended = jobs.stream(&core, "mac", Some("abc"), &mut false).await;
     assert!(matches!(ended, Err(super::net::Error::Value(text)) if text == "Mac job is too large"));
     let taken = || {
         seen.lock().unwrap().iter().any(|(line, body)| {

@@ -615,8 +615,12 @@ export default async function plugin(room: RoomPluginApi) {
   const noteInUse = async (provider: Provider, id: string) => {
     const before = inUse[provider];
     inUse[provider] = id;
-    if (before !== undefined && before !== id)
-      await limited.switched(provider, id);
+    if (before === undefined || before === id) return;
+    // Reading the models notices the new login, lists again, and updates every open picker.
+    void Promise.resolve()
+      .then(() => room.sdk.system.executionOptions({ providerId: provider }))
+      .catch(() => {});
+    await limited.switched(provider, id);
   };
   let codexResumed: Promise<void> = Promise.resolve();
 
@@ -1504,6 +1508,11 @@ export default async function plugin(room: RoomPluginApi) {
         ? `Signed in as ${got}, expected ${expected}. Click Switch account at the bottom of Claude's page or open the link in a private window.`
         : `That is a different Claude account. Click Switch account at the bottom of Claude's page or open the link in a private window, then sign in with ${expected ?? "this account's email"}.`,
     );
+  // `claude auth status` can name no organization, as when a token in the shared settings.json wins over the login (#4668).
+  const unconfirmedLogin = () =>
+    new Error(
+      "Couldn't confirm which Claude account signed in. If ~/.claude/settings.json sets a token or key, such as ANTHROPIC_AUTH_TOKEN or apiKeyHelper, Claude Code uses it instead of this login. Remove it there, then try again.",
+    );
 
   // Checks that a full login matches the row being re-signed in: runs after Step 1 (before Tab 2) and re-checks on save.
   const assertTargetMatch = async (
@@ -1511,8 +1520,7 @@ export default async function plugin(room: RoomPluginApi) {
     signedIn: { email: string | null; orgId: string | null },
     resolveLegacyOrg: boolean,
   ) => {
-    if (!signedIn.orgId)
-      throw new Error("Couldn't confirm this account. Try again.");
+    if (!signedIn.orgId) throw unconfirmedLogin();
     if (existing.email && signedIn.email && !sameEmail(existing.email, signedIn.email))
       throw claudeMismatch(existing.email, signedIn.email);
     if (existing.email && !signedIn.email)
@@ -1536,7 +1544,13 @@ export default async function plugin(room: RoomPluginApi) {
   // Both sign-ins must be the same account: the full login runs Local threads, the one-year token runs Cloud.
   const save = async (state: Adding, token: string) => {
     const account = state.account!;
-    if (!account.orgId || account.orgId !== (await tokenOrganization(token)))
+    if (!account.orgId) throw unconfirmedLogin();
+    const approved = await tokenOrganization(token);
+    if (!approved)
+      throw new Error(
+        "Couldn't confirm which Claude account you approved. Try again.",
+      );
+    if (account.orgId !== approved)
       throw new Error(
         "Both sign-ins must use the same Claude account. Start again.",
       );
@@ -2196,6 +2210,9 @@ export default async function plugin(room: RoomPluginApi) {
               if (!target)
                 throw new Error("This account is no longer connected.");
               await assertTargetMatch(target, signedIn, true);
+            } else if (!signedIn.orgId) {
+              // A new account must name its organization too, before Tab 2 asks for a second sign-in.
+              throw unconfirmedLogin();
             } else if (
               // A plain add of an account already here would only refresh it, and no row appears (#2547).
               accounts.some(

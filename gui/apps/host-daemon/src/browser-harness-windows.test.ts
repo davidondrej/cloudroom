@@ -464,9 +464,10 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   },
 );
 
-// #3763: the launcher adds select_option to helpers.py once, as the macOS and Linux shim does. Runs patch() on any OS.
+// #3763: the launcher adds select_option and the open <select> menu timeout hint to helpers.py once, as the macOS
+// and Linux shim does; the hint goes on top of the #1233 dialog one. Runs patch() on any OS.
 it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
-  "adds select_option to helpers.py once (#3763)",
+  "adds select_option and the <select> timeout hint to helpers.py once (#3763)",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
     roots.push(root);
@@ -474,7 +475,15 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     const helpers = join(root, "helpers.py");
     writeFileSync(
       helpers,
-      '\n_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}\n',
+      [
+        "",
+        "    return _send(",
+        '        {"method": method, "params": params, "session_id": session_id},',
+        "        response_timeout=_response_timeout,",
+        '    ).get("result", {})',
+        '_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}',
+        "",
+      ].join("\n"),
     );
     const code =
       "import runpy, sys; from pathlib import Path; p = runpy.run_path(sys.argv[1])['patch']; p(Path(sys.argv[2])); p(Path(sys.argv[2]))";
@@ -487,6 +496,10 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     const src = readFileSync(helpers, "utf8");
     expect(src.split("def select_option(")).toHaveLength(2);
     expect(src).toMatch(/def select_option\([\s\S]*\n_CREDENTIAL_HEADERS = /);
+    expect(src.split("Cloudroom (#3763 timeout)")).toHaveLength(2);
+    expect(src).toMatch(
+      /Cloudroom \(#1233\)[\s\S]*Cloudroom \(#3763 timeout\)/,
+    );
   },
 );
 

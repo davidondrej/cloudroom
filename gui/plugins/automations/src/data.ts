@@ -805,6 +805,8 @@ export function updateAutomation(
     projectId: string;
     automationId: string;
     patch: UpdateAutomationInput;
+    /** A run's own write (backoff, --if-changed, report) keeps a failure pause's age: its quiet label and legacy retry window (#4147). */
+    keepPauseAge?: boolean;
   },
 ): AutomationRow | null {
   const existing = getAutomationForProject(db, args);
@@ -864,7 +866,10 @@ export function updateAutomation(
          WHEN @updateScript = 1 THEN @scriptAgents
          ELSE script_agents
        END,
-       updated_at = @now
+       updated_at = CASE
+         WHEN @keepPauseAge = 1 AND enabled = 0 AND pause_reason = 'failures' THEN updated_at
+         ELSE @now
+       END
      WHERE id = @automationId AND project_id = @projectId`,
   ).run({
     automationId: updated.id,
@@ -881,6 +886,7 @@ export function updateAutomation(
     updateScript: boolToInt(updateScript),
     scriptSource: stored.scriptSource ?? null,
     scriptAgents: stored.scriptAgentsJson ?? null,
+    keepPauseAge: boolToInt(Boolean(args.keepPauseAge)),
     now: updated.updatedAt,
   });
   return updated;
@@ -1477,10 +1483,16 @@ export function closeAutomationRun(
         automation && !args.keepFailureStreak && existing.trigger !== "schedule"
           ? pendingRetrySlot(db, automation, args.now)
           : null;
+      // A Run now on a recurring loop its failures paused leaves the pause, its retry and its count as they were (#4147).
+      // A one-time loop has no later slot, so its success clears them as before: no retry runs it again.
+      const keepFailurePause =
+        automation?.enabled === false &&
+        automation.pauseReason === "failures" &&
+        automation.triggerType !== "once";
       stmt(
         db,
         `UPDATE automations SET
-           consecutive_failures = CASE WHEN @keep THEN consecutive_failures ELSE 0 END,
+           consecutive_failures = CASE WHEN @keep OR @keepFailurePause THEN consecutive_failures ELSE 0 END,
            last_run_status = @status,
            last_finished_at = @now,
            last_run_thread_id = CASE
@@ -1490,29 +1502,29 @@ export function closeAutomationRun(
            next_run_at = COALESCE(@retrySlot, next_run_at, @restoredNextRunAt),
            pause_reason = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN pause_reason
              ELSE NULL
            END,
            pause_meta = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN pause_meta
              ELSE NULL
            END,
            retry_at = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN retry_at
              ELSE NULL
            END,
            last_error = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN last_error
              ELSE NULL
            END,
-           updated_at = @now
+           updated_at = CASE WHEN @keepFailurePause THEN updated_at ELSE @now END
          WHERE id = @automationId`,
       ).run({
         automationId: existing.automationId,
@@ -1522,6 +1534,7 @@ export function closeAutomationRun(
         retrySlot,
         preserveOutage: boolToInt(preserveOutage),
         keep: args.keepFailureStreak ? 1 : 0,
+        keepFailurePause: boolToInt(keepFailurePause),
         now: args.now,
       });
     }

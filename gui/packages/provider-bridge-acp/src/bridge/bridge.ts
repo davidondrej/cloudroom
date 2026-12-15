@@ -3829,16 +3829,18 @@ async function handleRequest(
         request.params.providerOptions,
       );
       const launchSpec = decodeLaunchSpec(request.params.providerOptions);
-      const { cwd, fresh } = request.params;
+      const { cwd, fresh, env } = request.params;
       // The agent refused a listed model, so its list changed (OpenCode's opencode/ ids became opencode-go/).
       if (fresh) invalidateSessionDiscoveredModels();
       await handleModelList(
         request.id,
         buildAcpModelListParams(
-          // Like thread start: list in the project, where its agent config applies (#1236).
-          launchSpec !== null && launchSpec.cwd === undefined && cwd
-            ? { ...launchSpec, cwd }
-            : launchSpec,
+          // Like thread start: list in the project, where its agent config applies (#1236), on the threads' login.
+          launchSpec && {
+            ...launchSpec,
+            cwd: launchSpec.cwd ?? cwd,
+            env: { ...launchSpec.env, ...env },
+          },
           modelPicker,
         ),
         decodeDialectId(request.params.providerOptions),

@@ -726,7 +726,7 @@ export default async function gpuPlugin(room: RoomPluginApi) {
     summary: "Rent a GPU box for heavy GPU work, after the user approves its Cloud Credits (beta)",
     commands: [
       { name: "list", summary: "GPU types, Cloud Credits per hour, and how many are free", usage: "room-cli gpu list" },
-      { name: "start", summary: "Ask the user to approve a GPU session, then start it", usage: "room-cli gpu start --gpu TYPE --purpose TEXT [--count N] [--hours H]" },
+      { name: "start", summary: "Ask the user to approve a GPU session, then start it", usage: "room-cli gpu start --gpu TYPE --purpose TEXT [--on-demand] [--count N] [--hours H]" },
       { name: "run", summary: "Run a shell command on the GPU box", usage: "room-cli gpu run ID [--cwd DIR] [--detach] -- COMMAND" },
       { name: "push", summary: "Copy a file or folder to the GPU box", usage: "room-cli gpu push ID LOCAL_PATH [REMOTE_DIR]" },
       { name: "pull", summary: "Copy a file or folder from the GPU box", usage: "room-cli gpu pull ID REMOTE_PATH [LOCAL_DIR]" },

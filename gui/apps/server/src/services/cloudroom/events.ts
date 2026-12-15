@@ -4,7 +4,7 @@ import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransacti
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
-import { noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
+import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
 import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
 import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
@@ -312,7 +312,7 @@ export function projectRecords(
   let cloudPlanLimit = false;
   let receiptPlanLimit = false;
   let turnedError = false;
-  const receiptErrors: { requestId: string; command: string; state: string; message: string }[] = [];
+  const receiptErrors: Parameters<typeof noteCloudReceiptError>[1][] = [];
   const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
     const held: { piece: AppendStoredThreadEventArgs | null } = { piece: null };
@@ -386,7 +386,10 @@ export function projectRecords(
       }
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state) && error && !projected.some((event) => event.type === "system/error" && event.message === error.message) && !sameError(JSON.parse(lastError()?.data ?? "{}"), error.message)) {
         emit({ type: "system/error", scope: threadScope(), threadId, ...error });
-        if (!showingEarlier.has(threadId)) receiptErrors.push({ requestId: receipt.request_id, command: receipt.command, state: receipt.state, message: error.message });
+        if (!showingEarlier.has(threadId)) receiptErrors.push({
+          requestId: receipt.request_id, command: receipt.command, state: receipt.state, message: error.message,
+          turn: cloudTurnFailure(db, threadId, roomRequestId(receipt.request_id), harness),
+        });
       }
       // Codex reports its own compaction; other harnesses only confirm it with this receipt.
       if (receipt.command === "compact" && receipt.state === "completed" && harness !== "codex" && saved.nativeId) {
@@ -539,7 +542,12 @@ export function projectRecords(
         const waiting = status !== "error" && status !== "stopping" && !saved.queuePaused && unstartedTurn(tx, threadId);
         // A wake or harness switch starts an idle thread's agent with nothing to run: it stays idle, so its row neither spins nor jumps up.
         const quietStart = (state === "resuming" || state === "starting" || state === "pending") && !waiting && getThread(tx, threadId)?.status === "idle";
-        const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, status === "error" ? coreFailure(state, data) : undefined, record.timestamp_ms);
+        const request = typeof data.request_id === "string" ? data.request_id : saved.turnId;
+        const failure = status === "error" ? {
+          ...coreFailure(state, data), step: "core",
+          turn: request ? cloudTurnFailure(db, threadId, roomRequestId(request), harness) : undefined,
+        } : undefined;
+        const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, failure, record.timestamp_ms);
         if (entered && status === "error") turnedError = true;
         if (entered && status === "error" && !cloudTurnsElsewhere.has(threadId) && ((typeof data.reason === "string" && data.reason.includes(CORE_PLAN_LIMIT)) || receiptPlanLimit)) {
           cloudPlanLimit = true;

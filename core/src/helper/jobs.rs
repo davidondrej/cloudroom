@@ -1204,6 +1204,7 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
                 .and_then(|config| text(config, "device"))
                 .unwrap_or_default()
                 .to_owned();
+            let computer = config.as_ref().and_then(|c| text(c, "computer"));
             for core in listed {
                 if streams
                     .get(&core.key)
@@ -1211,7 +1212,11 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
                 {
                     streams.insert(
                         core.key.clone(),
-                        tokio::spawn(jobs.clone().follow(core, device.clone())),
+                        tokio::spawn(jobs.clone().follow(
+                            core,
+                            device.clone(),
+                            computer.map(str::to_owned),
+                        )),
                     );
                 }
             }
@@ -1399,7 +1404,7 @@ impl Jobs {
         .await;
     }
 
-    async fn follow(self: Arc<Self>, core: Core, device: String) {
+    async fn follow(self: Arc<Self>, core: Core, device: String, computer: Option<String>) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
             if lid_asleep().await {
@@ -1410,7 +1415,9 @@ impl Jobs {
                 continue;
             }
             let mut opened = false;
-            let result = self.stream(&core, &device, &mut opened).await;
+            let result = self
+                .stream(&core, &device, computer.as_deref(), &mut opened)
+                .await;
             if opened {
                 delay = 2;
             }
@@ -1445,6 +1452,7 @@ impl Jobs {
         self: &Arc<Self>,
         core: &Core,
         device: &str,
+        computer: Option<&str>,
         opened: &mut bool,
     ) -> Result<()> {
         let os = if cfg!(target_os = "macos") {
@@ -1463,6 +1471,9 @@ impl Jobs {
             .client()
             .get(url)
             .header("Accept", "text/event-stream");
+        if let Some(tag) = computer {
+            request = request.header("X-Cloudroom-Picker", tag);
+        }
         for (name, value) in &core.headers {
             request = request.header(name, value);
         }
@@ -1993,7 +2004,16 @@ impl Jobs {
                 return json!({"state": "done", "code": 127, "stdout": "", "stderr": hex(error.to_string().as_bytes()), "truncated": false});
             }
         };
-        let login = login_shell().unwrap_or_else(|| "/bin/zsh".into());
+        let mut login = login_shell().unwrap_or_else(|| "/bin/zsh".into());
+        // Shells that can't parse the sh lines below run them through the system shell instead (#3989).
+        let name = login.rsplit('/').next().unwrap_or_default();
+        if ["xonsh", "nu", "csh", "tcsh", "elvish", "pwsh"].contains(&name) {
+            login = String::from(if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/sh"
+            });
+        }
         let fish = login.ends_with("/fish");
         // As in Local threads, Cloudroom's own tools come first, then the PATH the app read from an interactive login
         // shell, so tools set up in ~/.zshrc are found. On macOS that lookup always uses /bin/zsh, so other shells keep

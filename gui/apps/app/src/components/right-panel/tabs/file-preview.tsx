@@ -34,6 +34,9 @@ import {
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
 } from "@/lib/code-overflow-mode";
+import { getFilePreviewLeaseBaseUrl } from "@/lib/file-content-urls";
+import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
+import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import {
   CsvFilePreview,
@@ -150,7 +153,7 @@ function FilePreviewHeader({
   path,
   copyPath,
   rawContents,
-  externalUrl,
+  onOpenExternally,
   onOpenInEditor,
   onRevealInFinder,
   onDownload,
@@ -167,7 +170,7 @@ function FilePreviewHeader({
   path: string;
   copyPath: string | null;
   rawContents: string | null;
-  externalUrl: string | null;
+  onOpenExternally: (() => void) | null;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
   onDownload?: (path: string) => void;
@@ -279,7 +282,7 @@ function FilePreviewHeader({
               </Tooltip>
             ) : null}
 
-            {externalUrl !== null ? (
+            {onOpenExternally !== null ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -290,9 +293,7 @@ function FilePreviewHeader({
                       HEADER_ICON_BTN_CLASS,
                       "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
                     )}
-                    onClick={() =>
-                      openUrlInExternalBrowser(toAbsoluteUrl(externalUrl))
-                    }
+                    onClick={onOpenExternally}
                     aria-label="Open in external browser"
                   >
                     <Icon name="Globe" aria-hidden />
@@ -426,6 +427,7 @@ export interface FilePreviewProps {
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
   onRefresh?: () => void;
   isRefreshing?: boolean;
@@ -442,6 +444,7 @@ export function FilePreview({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   onDownload,
   onRefresh,
   isRefreshing = false,
@@ -464,6 +467,21 @@ export function FilePreview({
       : state.kind === "html"
         ? state.iframe.url
         : null;
+  // The system browser has no caller token, so this desktop's own server answers a thread file route
+  // 401 (#4686): open it through a short-lived preview lease instead. A lease URL, a browser tab's session, and a
+  // Connect Mac's URL (the browser can sign in to that Mac) keep the URL.
+  const absoluteExternalUrl =
+    externalUrl === null ? null : toAbsoluteUrl(externalUrl);
+  const onOpenExternally =
+    absoluteExternalUrl === null
+      ? null
+      : getRoomDesktopInfo() === null ||
+          getFilePreviewLeaseBaseUrl(absoluteExternalUrl) !== null ||
+          !isLocalOnlyUrl(absoluteExternalUrl)
+        ? () => void openUrlInExternalBrowser(absoluteExternalUrl)
+        : onOpenInBrowser && copyPath
+          ? () => onOpenInBrowser(copyPath)
+          : null;
 
   const [viewMode, setViewMode] = useState<FilePreviewViewMode>(() =>
     resolveInitialViewMode(toggleKind, lineRange),
@@ -516,7 +534,7 @@ export function FilePreview({
           path={path}
           copyPath={copyPath}
           rawContents={rawContents}
-          externalUrl={externalUrl}
+          onOpenExternally={onOpenExternally}
           onOpenInEditor={onOpenInEditor}
           onRevealInFinder={onRevealInFinder}
           onDownload={onDownload}
@@ -769,6 +787,7 @@ export function SecondaryPanelFilePreview({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   onDownload,
   onRefresh,
   statusLabel = null,
@@ -785,6 +804,7 @@ export function SecondaryPanelFilePreview({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
   onRefresh?: () => void;
   statusLabel?: WorkspaceFilePreviewStatusLabel | null;
@@ -817,6 +837,7 @@ export function SecondaryPanelFilePreview({
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
+      onOpenInBrowser={onOpenInBrowser}
       onDownload={onDownload}
       onRefresh={onRefresh}
       isRefreshing={isRefreshing}

@@ -131,5 +131,59 @@ describe("split layout persistence", () => {
     expect(
       deserializeSplitLayout(serializeSplitLayout(layoutWithPaneCount(9))),
     ).toBeNull();
+    expect(deserializeSplitLayout("")).toBeNull();
+    // Reject extra keys on envelope, layout, split, pane, and content objects.
+    expect(
+      deserializeSplitLayout(
+        JSON.stringify({
+          version: SPLIT_LAYOUT_SCHEMA_VERSION,
+          layout,
+          extra: 1,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      deserializeSplitLayout(
+        JSON.stringify({
+          version: SPLIT_LAYOUT_SCHEMA_VERSION,
+          layout: {
+            root: {
+              type: "pane",
+              paneId: "pane-1",
+              content: { kind: "new-thread", extra: true },
+            },
+            focusedPaneId: "pane-1",
+          },
+        }),
+      ),
+    ).toBeNull();
+    // Reject duplicate pane IDs.
+    expect(
+      deserializeSplitLayout(
+        JSON.stringify({
+          version: SPLIT_LAYOUT_SCHEMA_VERSION,
+          layout: {
+            root: {
+              type: "split",
+              dir: "row",
+              sizes: [0.5, 0.5],
+              children: [
+                {
+                  type: "pane",
+                  paneId: "pane-1",
+                  content: { kind: "new-thread" },
+                },
+                {
+                  type: "pane",
+                  paneId: "pane-1",
+                  content: { kind: "new-thread" },
+                },
+              ],
+            },
+            focusedPaneId: "pane-1",
+          },
+        }),
+      ),
+    ).toBeNull();
   });
 });

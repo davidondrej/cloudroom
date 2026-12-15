@@ -519,19 +519,21 @@ impl Manager {
     /// The next batch: the one a restart interrupted, exactly, or up to 4,096 records and 8 MB. Its end is saved before
     /// it is sent, so a retry always resends the same files. Records are read without holding the session lock.
     fn upload_batch(&self) -> io::Result<Vec<Record>> {
-        let (directory, saved, last, marked) = {
+        let (marked, sources) = {
             let local = self.local.lock().unwrap();
             let journal = &local.journal;
-            (
-                journal.directory().to_owned(),
-                journal.saved(),
-                journal.last(),
-                journal.uploading(),
-            )
+            let (saved, last, marked) = (journal.saved(), journal.last(), journal.uploading());
+            let end = marked.unwrap_or_else(|| last.min(saved + 4 * UPLOAD_RECORDS));
+            let sources = if saved < end {
+                journal.locate_range(saved + 1, end)
+            } else {
+                Vec::new()
+            };
+            (marked, sources)
         };
         let (mut batch, mut bytes) = (Vec::new(), 0);
-        for id in saved + 1..=marked.unwrap_or(last) {
-            let raw = outbox::Journal::read_written(&directory, id)?;
+        for source in sources {
+            let raw = source.read()?;
             bytes += raw.len();
             batch.push(serde_json::from_slice::<Record>(&raw).map_err(io::Error::other)?);
             if marked.is_none() && (batch.len() >= 4 * UPLOAD_RECORDS as usize || bytes >= 8 << 20)
@@ -564,6 +566,13 @@ impl Manager {
         .await;
         let result = pass.map(|(block, result)| {
             *next = block;
+            if let Some(done) = block.filter(|&b| b > 0) {
+                self.local
+                    .lock()
+                    .unwrap()
+                    .journal
+                    .prune_compacted_wals(done * outbox::SEGMENT);
+            }
             result
         });
         if let Ok(Err(error)) = &result {

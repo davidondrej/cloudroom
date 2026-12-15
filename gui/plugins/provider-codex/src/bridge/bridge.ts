@@ -1968,16 +1968,20 @@ function handleInitialize(id: string | number): void {
   sendResult(id, result);
 }
 
-async function handleModelList(id: string | number): Promise<void> {
+async function handleModelList(
+  id: string | number,
+  env: Record<string, string> | undefined,
+): Promise<void> {
   try {
-    const result = await withMaintenanceChild((connection) =>
-      connection.request({
+    const result = await withMaintenanceChild(async (connection) => {
+      await signInCloudroomAccount(connection, env);
+      return connection.request({
         method: "model/list",
         params: {},
         resultSchema: ignoredChildResultSchema,
         timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-      }),
-    );
+      });
+    });
     sendResult(id, {
       models: parseModelsResponse(result),
       selectedOnlyModels: [],
@@ -2781,7 +2785,7 @@ async function handleRequest(
       handleInitialize(request.id);
       break;
     case "model/list":
-      await handleModelList(request.id);
+      await handleModelList(request.id, request.params.env);
       break;
     case "provider/health":
       sendResult(request.id, await getCodexProviderHealth());

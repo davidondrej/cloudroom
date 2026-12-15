@@ -714,6 +714,7 @@ impl Manager {
                     harness["reasoning_levels"] =
                         json!([runtime::PI_REASONING_LEVELS, &["max"]].concat());
                     harness["provider_selection"] = json!(true);
+                    harness["teleport_provider"] = json!(true);
                     harness["steer"] = json!(true);
                     harness["compact"] = json!(true);
                     harness["service_tier"] = json!(false);

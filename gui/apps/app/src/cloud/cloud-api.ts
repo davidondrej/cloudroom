@@ -137,6 +137,7 @@ export interface CloudApi {
     body: Record<string, unknown>,
   ): Promise<T>;
   gpu<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
+  sandboxResize<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
   antigravity(
     body: Record<string, unknown>,
     signal?: AbortSignal,
@@ -287,6 +288,12 @@ export const cloudApi: CloudApi = {
     }),
   gpu: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
     request<T>("gpu", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  sandboxResize: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    request<T>("sandbox-resize", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),

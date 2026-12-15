@@ -439,6 +439,17 @@ def patch(pkg):
             raise _IPCResponseTimeout(f"{e}: a {d.get('type')} dialog is open on this tab and blocks it; answer it with cdp('Page.handleJavaScriptDialog', accept=True) (accept=False stays)") from None
         raise
 ''')], "Cloudroom (#1233)")
+    # #3763: a <select> menu left open stalled later mouse input. A mouse timeout with no dialog names that case and
+    # select_option, and sends nothing more.
+    swap(helpers, [('''(accept=False stays)") from None
+        raise
+''', '''(accept=False stays)") from None
+        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
+        # take the one-time tab-closed warning meant for the next command.
+        if method == "Input.dispatchMouseEvent":
+            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
+        raise
+''')], "Cloudroom (#3763 timeout)")
     # click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
     # which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly.
     swap(helpers, [('''    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)

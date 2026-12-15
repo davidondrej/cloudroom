@@ -858,6 +858,65 @@ describe("automation data access", () => {
     }
   });
 
+  it("a Run now that works keeps a failure pause and its retry (#4147)", () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000);
+    for (let now = 1; now <= 3; now += 1) {
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "script", now });
+      closeAutomationRun(db, { runId: run.id, status: "failed", error: `failed ${now}`, now });
+    }
+    const paused = getAutomation(db, automation.id)!;
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "script", now: 10 });
+    closeAutomationRun(db, { runId: run.id, status: "succeeded", now: 11 });
+    expect(getAutomation(db, automation.id)).toMatchObject({
+      enabled: false,
+      pauseReason: "failures",
+      retryAt: paused.retryAt,
+      consecutiveFailures: 3,
+      updatedAt: paused.updatedAt,
+      lastRunStatus: "succeeded",
+    });
+    expect(retryPausedAutomations(db, paused.retryAt!)).toEqual([paused.projectId]);
+    expect(getAutomation(db, automation.id)?.enabled).toBe(true);
+  });
+
+  it("a Run now that works on a failure-paused one-time loop clears the pause, so it never runs again (#4147)", () => {
+    const db = createTestDb();
+    const automation = createOnceAutomation(db, 1000);
+    for (let now = 1; now <= 3; now += 1) {
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now });
+      closeAutomationRun(db, { runId: run.id, status: "failed", error: `failed ${now}`, now });
+    }
+    const { retryAt } = getAutomation(db, automation.id)!;
+    expect(retryAt).not.toBeNull();
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 2000 });
+    closeAutomationRun(db, { runId: run.id, status: "succeeded", now: 2001 });
+    expect(getAutomation(db, automation.id)).toMatchObject({ pauseReason: null, retryAt: null });
+    expect(retryPausedAutomations(db, retryAt!)).toEqual([]);
+    expect(listDueAutomations(db, { now: retryAt!, limit: 10 })).toEqual([]);
+  });
+
+  it("a Run now's own writes keep a failure pause's age, so an old pause stays quiet (#4147)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000);
+    const execution = { ...JSON.parse(automation.execution), backoff: { maxMs: 86_400_000, streak: 3 } };
+    updateAutomation(db, { projectId: "proj_test", automationId: automation.id, patch: { execution } });
+    for (let now = 1; now <= 3; now += 1) {
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now });
+      closeAutomationRun(db, { runId: run.id, status: "failed", error: `failed ${now}`, now });
+    }
+    const base = createAutomationServiceRoom();
+    const spawn = async () => ({ id: "thr_run", archivedAt: null, deletedAt: null, status: "active" }) as never;
+    const cloudroom = { automations: async () => ({ reports: [] }), status: async () => ({ signedOut: false }) };
+    const bb = { ...base, sdk: { ...base.sdk, cloudroom, threads: { ...base.sdk.threads, spawn } } } as never;
+    const service = createAutomationService({ bb, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const { run } = await service.run({ projectId: "proj_test", automationId: automation.id });
+    await vi.waitFor(() => expect(getAutomationRun(db, run.id)?.threadId).toBe("thr_run"));
+    await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [] });
+    await closeAutomationRunForSettledThread(bb, db, { threadId: "thr_run", status: "idle" });
+    expect(getAutomation(db, automation.id)).toMatchObject({ enabled: false, pauseReason: "failures", updatedAt: 3 });
+  });
+
   it("never pauses for a refused run: it fails, retries, and keeps the failure count (ADR 20261119-091500)", () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
@@ -5119,7 +5178,7 @@ import json, os, subprocess, sys; sys.path.insert(0, sys.argv[1] + "/workflow-sc
 d = sys.argv[2]; os.mkdir(d + "/slices"); open(d + "/slices/slice-01.txt", "w").write("Repo: acme/x\\n")
 json.dump({"provider": "p", "model": "m", "all": [], "prompt": d + "/old-skills/cyber-scan/reader.md", "readers": {"01": {"id": "t1", "tries": 1}}}, open(d + "/readers.json", "w"))
 def cli(*a, **k):
-    if a[:2] == ("thread", "spawn"): print(a[a.index("--prompt") + 1], end="", file=sys.stderr)
+    if a[:2] == ("thread", "spawn"): print(a[a.index("--prompt") + 1] if "--prompt" in a else open(a[a.index("--prompt-file") + 1], encoding="utf-8").read(), end="", file=sys.stderr)  # Windows: --prompt-file
     return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "error"}] if a[:2] == ("thread", "list") else {"id": "t2"}), "")
 readers.cli = cli
 readers.wait(d, 20)`,
@@ -5131,6 +5190,42 @@ readers.wait(d, 20)`,
     expect(out.stderr).toBe(
       (await readFile(join(skills, "cyber-scan/reader.md"), "utf8")) +
         "Repo: acme/x\n",
+    );
+  });
+
+  it("spawn and wait name a reader prompt gone from both places instead of crashing (#3494)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3494-gone-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const gone = join(dir, "old-skills/no-such-skill/reader.md");
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import json, os, subprocess, sys; sys.path.insert(0, sys.argv[1]); import readers
+d, gone = sys.argv[2], sys.argv[3]; os.mkdir(d + "/slices"); open(d + "/slices/slice-01.txt", "w").write("Repo: acme/x\\n")
+readers.cli = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "error"}] if a[:2] == ("thread", "list") else {}), "")
+os.environ["SCAN_READER_PROMPT"] = gone
+try: readers.spawn(d, "p", "m")
+except SystemExit as e: print(e)
+json.dump({"provider": "p", "model": "m", "all": [], "title": "Cyber scan", "prompt": gone, "readers": {"01": {"id": "t1", "tries": 1}}}, open(d + "/readers.json", "w"))
+readers.wait(d, 20)`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+        dir,
+        gone,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toContain(
+      `Reader 01 could not start: No such file or directory: ${gone}`,
+    );
+    expect(out.stdout).toContain(
+      `Readers 01 could not run: No such file or directory: ${gone}`,
+    );
+    expect(await readFile(join(dir, "lines.txt"), "utf8")).toContain(
+      `not checked: No such file or directory: ${gone}`,
     );
   });
 });

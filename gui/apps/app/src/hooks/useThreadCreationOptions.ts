@@ -399,15 +399,20 @@ export function useThreadCreationOptions(
     poll: false,
   });
   // Uncensored writes a placeholder token so its Pi bridge boots before sign-in;
-  // never auto-select it without passing UncensoredGateDialog.
-  const queriedReadyProviderId = shouldResolveReadyProvider
-    ? providerStatesQuery.data?.providers.find(
+  // never auto-select it without passing UncensoredGateDialog. Prefer the user's
+  // own connected agents (Claude, Codex, Pi, etc.) before falling back to Cloudroom Agent.
+  const readyProviders = shouldResolveReadyProvider
+    ? (providerStatesQuery.data?.providers.filter(
         (provider) =>
           provider.status === "ready" &&
           provider.providerId !== "uncensored" &&
           visibleProvider(provider.providerId) !== "",
-      )?.providerId
-    : undefined;
+      ) ?? [])
+    : [];
+  const queriedReadyProviderId = (
+    readyProviders.find((provider) => provider.providerId !== "cloudroom-agent") ??
+    readyProviders[0]
+  )?.providerId;
   const readyProviderId =
     initialReadyProvider.status === "resolved"
       ? (initialReadyProvider.providerId ?? undefined)

@@ -690,8 +690,10 @@ class SetupTests(unittest.TestCase):
             folder, connection = Path(root) / 'preview', Path(root) / 'cloudroom.json'
             def sign_in(account):
                 connection.write_text(json.dumps({'account': {'id': account}, 'sandboxToken': 'token'})); connection.chmod(0o600)
-                preview.configure(folder, connection, False, None)
-                return preview.private_json(folder / 'config.json')['device'], (folder / 'id_ed25519.pub').read_text()
+                preview.configure(folder, connection, False, None, computer='a' * 64)
+                config = preview.private_json(folder / 'config.json')
+                self.assertEqual(config['computer'], hashlib.sha256((account + ':' + 'a' * 64).encode()).hexdigest())
+                return config['device'], (folder / 'id_ed25519.pub').read_text()
             first, second = str(uuid.uuid4()), str(uuid.uuid4())
             a, b = sign_in(first), sign_in(second)
             self.assertNotEqual(a[0], b[0])

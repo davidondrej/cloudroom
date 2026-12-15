@@ -7,50 +7,56 @@ export interface PaneRect {
   h: number;
 }
 
-const FULL_RECT: PaneRect = { x: 0, y: 0, w: 1, h: 1 };
+function splitWeights(sizes: readonly number[], count: number): number[] {
+  if (count <= 0) return [];
+  if (
+    sizes.length === count &&
+    sizes.every((size) => Number.isFinite(size) && size > 0)
+  ) {
+    const total = sizes.reduce((acc, size) => acc + size, 0);
+    if (Number.isFinite(total) && total > 0) {
+      return sizes.map((size) => size / total);
+    }
+  }
+  return Array.from({ length: count }, () => 1 / count);
+}
+
+function walkRects(
+  node: LayoutNode,
+  bounds: PaneRect,
+  rects: Map<string, PaneRect>,
+): void {
+  if (node.type === "pane") {
+    rects.set(node.paneId, bounds);
+    return;
+  }
+  const weights = splitWeights(node.sizes, node.children.length);
+  let cursor = 0;
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i];
+    const weight = weights[i];
+    if (child === undefined || weight === undefined) continue;
+    const childBounds: PaneRect =
+      node.dir === "row"
+        ? {
+            x: bounds.x + bounds.w * cursor,
+            y: bounds.y,
+            w: bounds.w * weight,
+            h: bounds.h,
+          }
+        : {
+            x: bounds.x,
+            y: bounds.y + bounds.h * cursor,
+            w: bounds.w,
+            h: bounds.h * weight,
+          };
+    walkRects(child, childBounds, rects);
+    cursor += weight;
+  }
+}
 
 export function computePaneRects(root: LayoutNode): Map<string, PaneRect> {
   const rects = new Map<string, PaneRect>();
-  collectPaneRects(root, FULL_RECT, rects);
+  walkRects(root, { x: 0, y: 0, w: 1, h: 1 }, rects);
   return rects;
-}
-
-function collectPaneRects(
-  node: LayoutNode,
-  rect: PaneRect,
-  out: Map<string, PaneRect>,
-): void {
-  if (node.type === "pane") {
-    out.set(node.paneId, rect);
-    return;
-  }
-  const childCount = node.children.length;
-  const total = node.sizes.reduce((sum, size) => sum + size, 0);
-  const usableTotal = Number.isFinite(total) && total > 0 ? total : childCount;
-  let offset = 0;
-  node.children.forEach((child, index) => {
-    const size = node.sizes[index];
-    const fraction =
-      usableTotal > 0 && size !== undefined && size > 0
-        ? size / usableTotal
-        : childCount > 0
-          ? 1 / childCount
-          : 1;
-    const childRect: PaneRect =
-      node.dir === "row"
-        ? {
-            x: rect.x + rect.w * offset,
-            y: rect.y,
-            w: rect.w * fraction,
-            h: rect.h,
-          }
-        : {
-            x: rect.x,
-            y: rect.y + rect.h * offset,
-            w: rect.w,
-            h: rect.h * fraction,
-          };
-    collectPaneRects(child, childRect, out);
-    offset += fraction;
-  });
 }

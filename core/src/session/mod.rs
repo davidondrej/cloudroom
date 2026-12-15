@@ -2754,14 +2754,21 @@ impl Manager {
                     "wait for the active turn to finish before switching models",
                 ));
             }
+            // Teleport can close a crashed session after copying its chat under the freeze.
+            let finish_move = command == "close"
+                && session.current_request.is_none()
+                && session
+                    .frozen
+                    .as_ref()
+                    .is_some_and(|(_, until)| *until > now_ms());
             // A model pick needs no agent, so it can rescue one that lost its agent to its model.
             if matches!(
                 session.state,
                 SessionState::Closed | SessionState::ProcessLost | SessionState::Failed
             ) && !retry_lost
                 && retry_start.is_none()
-                && !(command == "model" && session.state != SessionState::Closed)
-                && !(command == "clear" && session.state != SessionState::Closed)
+                && !(session.state != SessionState::Closed
+                    && (matches!(command, "model" | "clear") || finish_move))
             {
                 return Err(Error::Conflict(GONE));
             }
@@ -3601,15 +3608,20 @@ impl Manager {
                     None => prompt::clear_session_note(&self.config.state_dir, id),
                 }
             }
-            self.record_native(
-                id,
-                &replacement,
-                runtime::Event::Record {
-                    kind: "rewind_ready",
-                    data: json!({"id":native,"path":path,"cursor":{"offset":0}}),
-                    native: None,
-                },
-            )
+            {
+                let mut local = self.local.lock().unwrap();
+                self.record_native_locked(
+                    &mut local,
+                    id,
+                    &replacement,
+                    runtime::Event::Record {
+                        kind: "rewind_ready",
+                        data: json!({"id":native,"path":path,"cursor":{"offset":0}}),
+                        native: None,
+                    },
+                    None,
+                )
+            }
             .map_err(|_| {
                 RewindError::Unknown(io::Error::other("could not persist replacement identity"))
             })?;
@@ -3934,40 +3946,109 @@ impl Manager {
         }
     }
 
-    /// Forward one native event into the record path, shutting the harness on the first recording failure.
-    fn emit_native(
+    /// Forward a drained burst of native events into the record path, shutting the harness on the first failure.
+    fn emit_native_batch(
         self: &Arc<Self>,
         id: &str,
         handle: &runtime::Handle,
         failed: &mut bool,
-        event: runtime::Event,
+        events: Vec<runtime::Event>,
     ) {
-        // After a failed record, only the harness exit still matters: it settles the turn (core #55).
-        if *failed && !matches!(event, runtime::Event::Exited { .. }) {
+        let mut local = self.local.lock().unwrap();
+        if !local
+            .sessions
+            .get(id)
+            .and_then(|s| s.handle.as_ref())
+            .is_some_and(|current| current.same_process(handle))
+        {
             return;
         }
-        if self.record_native(id, handle, event).is_err() && !*failed {
-            *failed = true;
-            if let Some(handle) = self
-                .local
-                .lock()
-                .unwrap()
-                .sessions
-                .get(id)
-                .and_then(|s| s.handle.clone())
-            {
-                handle.request_shutdown();
+        let mut pending: Vec<(&'static str, Value, Option<String>)> = Vec::new();
+        let mut fail_harness = false;
+        let flush = |local: &mut Local,
+                     pending: &mut Vec<(&'static str, Value, Option<String>)>|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
             }
+            let (mut tokens, mut restored, harness, model, child) = {
+                let s = &local.sessions[id];
+                (
+                    s.tokens,
+                    s.tokens_restored,
+                    s.harness,
+                    s.model.clone(),
+                    s.parent_session.is_some(),
+                )
+            };
+            let mut written = Vec::with_capacity(pending.len());
+            let result = local.append_batch(id, std::mem::take(pending), &mut written);
+            for record in &written {
+                if record.kind == "usage"
+                    && let Some(totals) = tokens::Tokens::of(&record.data, harness)
+                {
+                    if !restored {
+                        let spent = totals.since(tokens);
+                        if spent != tokens::Tokens::default() {
+                            self.observability.record(Signal::Tokens {
+                                harness,
+                                model: crate::observability::public_model(model.as_deref()),
+                                child,
+                                tokens: spent,
+                            });
+                        }
+                    }
+                    tokens = totals;
+                    restored = false;
+                }
+            }
+            result?;
+            Ok(())
+        };
+        for event in events {
+            // After a failed record, only the harness exit still matters: it settles the turn (core #55).
+            if *failed && !matches!(event, runtime::Event::Exited { .. }) {
+                continue;
+            }
+            let batchable = !*failed
+                && matches!(&event, runtime::Event::Record { kind, .. } if *kind != "rewind_ready");
+            if !batchable && flush(&mut local, &mut pending).is_err() && !*failed {
+                *failed = true;
+                fail_harness = true;
+                if !matches!(event, runtime::Event::Exited { .. }) {
+                    continue;
+                }
+            }
+            if self
+                .record_native_locked(&mut local, id, handle, event, Some(&mut pending))
+                .is_err()
+                && !*failed
+            {
+                *failed = true;
+                fail_harness = true;
+            }
+        }
+        if !*failed && flush(&mut local, &mut pending).is_err() {
+            *failed = true;
+            fail_harness = true;
+        }
+        let shutdown = fail_harness
+            .then(|| local.sessions.get(id).and_then(|s| s.handle.clone()))
+            .flatten();
+        drop(local);
+        if let Some(handle) = shutdown {
+            handle.request_shutdown();
         }
     }
 
-    /// Forward native events into the record path, coalescing streaming deltas before journal fsync.
+    /// Forward native events into the record path, coalescing streaming deltas and draining bursts before journal fsync.
     fn watch_events(
         self: &Arc<Self>,
         id: String,
         handle: runtime::Handle,
         mut events: mpsc::Receiver<runtime::Event>,
     ) {
+        const MAX_DRAIN: usize = 64;
         let manager = self.clone();
         tokio::spawn(async move {
             let mut failed = false;
@@ -3979,7 +4060,12 @@ impl Manager {
                             Ok(item) => item,
                             Err(_) => {
                                 if let Some(event) = coalescer.flush() {
-                                    manager.emit_native(&id, &handle, &mut failed, event);
+                                    manager.emit_native_batch(
+                                        &id,
+                                        &handle,
+                                        &mut failed,
+                                        vec![event],
+                                    );
                                 }
                                 continue;
                             }
@@ -3989,20 +4075,48 @@ impl Manager {
                 };
                 let Some(event) = next else {
                     if !failed && let Some(event) = coalescer.flush() {
-                        manager.emit_native(&id, &handle, &mut failed, event);
+                        manager.emit_native_batch(&id, &handle, &mut failed, vec![event]);
                     }
                     break;
                 };
+                let mut batch = Vec::new();
                 if failed {
                     coalescer.clear();
-                    manager.emit_native(&id, &handle, &mut failed, event);
-                    continue;
+                    batch.push(event);
+                } else {
+                    batch.extend(coalescer.push(event));
                 }
-                for ready in coalescer.push(event) {
-                    manager.emit_native(&id, &handle, &mut failed, ready);
+                let mut received = 1usize;
+                let mut closed = false;
+                while received < MAX_DRAIN && batch.len() < MAX_DRAIN {
+                    match events.try_recv() {
+                        Ok(ev) if failed => {
+                            received += 1;
+                            coalescer.clear();
+                            batch.push(ev);
+                        }
+                        Ok(ev) => {
+                            received += 1;
+                            batch.extend(coalescer.push(ev));
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            if !failed && let Some(ev) = coalescer.flush() {
+                                batch.push(ev);
+                            }
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    manager.emit_native_batch(&id, &handle, &mut failed, batch);
                 }
                 if failed {
                     coalescer.clear();
+                }
+                if closed {
+                    break;
                 }
             }
         });
@@ -4314,13 +4428,14 @@ impl Manager {
         }
     }
 
-    fn record_native(
+    fn record_native_locked(
         self: &Arc<Self>,
+        local: &mut Local,
         id: &str,
         handle: &runtime::Handle,
         event: runtime::Event,
+        pending: Option<&mut Vec<(&'static str, Value, Option<String>)>>,
     ) -> Result<()> {
-        let mut local = self.local.lock().unwrap();
         if !local.sessions[id]
             .handle
             .as_ref()
@@ -4342,7 +4457,7 @@ impl Manager {
                 }
             }
             runtime::Event::ChildRequest(child) => {
-                self.start_child(&mut local, id, handle, child)?;
+                self.start_child(local, id, handle, child)?;
             }
             runtime::Event::Record {
                 kind: "rewind_ready",
@@ -4372,7 +4487,7 @@ impl Manager {
                     });
                 }
                 local.append(id, "rewind", data, None)?;
-                self.advance(&mut local, id, true);
+                self.advance(local, id, true);
             }
             runtime::Event::Record {
                 kind,
@@ -4428,9 +4543,16 @@ impl Manager {
                     self.clone()
                         .stop_for_credits(id.to_owned(), request, handle.clone());
                 }
-                local.append(id, kind, data, native)?;
-                if let Some(usage) = usage {
-                    self.append_usage(&mut local, id, usage);
+                if let Some(pending) = pending {
+                    pending.push((kind, data, native));
+                    if let Some(usage) = usage {
+                        pending.push(("usage", usage, None));
+                    }
+                } else {
+                    local.append(id, kind, data, native)?;
+                    if let Some(usage) = usage {
+                        self.append_usage(local, id, usage);
+                    }
                 }
             }
             runtime::Event::Background {
@@ -4459,10 +4581,10 @@ impl Manager {
                             .unwrap()
                             .error = Some("Context compaction failed; see native history".into());
                     }
-                    self.end_compaction(&mut local, id, &request, status, None)?;
+                    self.end_compaction(local, id, &request, status, None)?;
                     self.clone()
                         .snapshot_usage(id.to_owned(), handle.clone(), None);
-                    self.advance(&mut local, id, false);
+                    self.advance(local, id, false);
                 }
             }
             runtime::Event::Started {
@@ -4492,7 +4614,7 @@ impl Manager {
                     };
                     let receipt = serde_json::to_value(receipt).map_err(io::Error::other)?;
                     local.append(id, "receipt", receipt, None)?;
-                    self.begin_turn(&mut local, id, &request)?;
+                    self.begin_turn(local, id, &request)?;
                     // A guarded run's own continuation stops at once while its harness is known to be on credits.
                     let session = &local.sessions[id];
                     if session.guarded_turn && self.on_credits(session.harness) {
@@ -4645,7 +4767,7 @@ impl Manager {
                             );
                         }
                     }
-                    self.advance(&mut local, id, true);
+                    self.advance(local, id, true);
                 }
             }
             runtime::Event::Exited {
@@ -4728,7 +4850,7 @@ impl Manager {
                 let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
                 if session.releasing && session.close_request.is_none() {
                     session.leftover = session.handle.take().filter(|_| !cleaned_up);
-                    return self.slept(&mut local, id);
+                    return self.slept(local, id);
                 }
                 session.releasing = false;
                 let restoring = session.state == SessionState::Resuming
@@ -4793,7 +4915,7 @@ impl Manager {
                 // A compaction running, or waiting for this turn, ends with the agent, so it never holds the queue.
                 if let Some(request) = local.sessions[id].compact_request.clone() {
                     let reason = Some("the agent stopped".to_owned());
-                    self.end_compaction(&mut local, id, &request, "unknown_after_restart", reason)?;
+                    self.end_compaction(local, id, &request, "unknown_after_restart", reason)?;
                 }
                 if cleaned_up {
                     local.append(id, "harness", json!({"pid":null}), None)?;
@@ -4827,7 +4949,7 @@ impl Manager {
                 }
                 local.sessions.get_mut(id).unwrap().credits_stop = None;
                 if recover {
-                    self.schedule_resume(&mut local, id, true)?;
+                    self.schedule_resume(local, id, true)?;
                     // Set only once it is scheduled: the resume takes it first, after this lock, so no other sees it.
                     local.sessions.get_mut(id).unwrap().crash = Some(lost);
                 }

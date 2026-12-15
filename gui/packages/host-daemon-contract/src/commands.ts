@@ -957,6 +957,8 @@ const providerListModelsCommandSchema = z.object({
   restart: z.boolean().optional(),
   /** Skips the bridge's own cached list, as after the agent refused a listed model (#1236). Older hosts ignore it. */
   fresh: z.boolean().optional(),
+  /** The login this provider's threads run on (`providerLoginEnv`). Older hosts ignore it and use their own. */
+  env: z.record(z.string(), z.string()).default({}),
 });
 
 const providerHealthCommandSchema = z
@@ -1321,6 +1323,7 @@ const writeSkillResultSchema = z.discriminatedUnion("outcome", [
 const providerListModelsResultSchema = z.object({
   models: z.array(availableModelSchema),
   selectedOnlyModels: z.array(availableModelSchema),
+  signedOut: z.boolean().optional(),
 });
 
 const threadStartResultSchema = z.object({

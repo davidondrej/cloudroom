@@ -1,6 +1,11 @@
+import { readRegularFile } from "@cloudroom/config/chat-file-copies";
 import { COMPUTER, maskStoredShellEnvValues } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { BlockList } from "node:net";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   and,
   asc,
@@ -29,6 +34,7 @@ import {
 } from "@cloudroom/db";
 import type { AppDeps } from "../../types.js";
 import type { PromptInput, Thread } from "@cloudroom/domain";
+import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract";
 import { ApiError } from "../../errors.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
@@ -53,7 +59,7 @@ import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-con
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
-import { telemetryErrorCode } from "./protocol.js";
+import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
 import { SANDBOX_PREFIX } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import {
@@ -138,6 +144,36 @@ export function teleports(deps: AppDeps): Teleport {
     services.set(deps.db, service);
   }
   return service;
+}
+
+// A custom Pi provider can point to a server that stays on the user’s network.
+const localNetworks = [
+  ["0.0.0.0", 32], ["127.0.0.0", 8], ["10.0.0.0", 8], ["172.16.0.0", 12], ["192.168.0.0", 16], ["169.254.0.0", 16],
+  ["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10],
+] as const;
+const localAddresses = new BlockList();
+for (const [address, prefix] of localNetworks)
+  localAddresses.addSubnet(address, prefix, address.includes(":") ? "ipv6" : "ipv4");
+
+async function localPiEndpoint(provider: string) {
+  if (provider === "uncensored") return false; // The sandbox supplies this provider itself.
+  const home = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  const file = await readRegularFile(join(home, "models.json"), 4 * 1024 * 1024);
+  if (!file) return false;
+  let host;
+  try {
+    const url = JSON.parse(file.toString())?.providers?.[provider]?.baseUrl;
+    if (typeof url !== "string") return false;
+    host = new URL(url).hostname.replace(/^\[|\]$|\.$/gu, "");
+  } catch {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  const addresses = await Promise.race([
+    lookup(host, { all: true }).catch(() => []),
+    delay(2000, [], { ref: false }),
+  ]);
+  return addresses.some(({ address, family }) => localAddresses.check(address, family === 6 ? "ipv6" : "ipv4"));
 }
 
 // Path segments Core refuses (EXCLUDED in core/src/sync/files.py).
@@ -238,18 +274,41 @@ class Teleport {
     retry = false,
   ) {
     const harness = harnessOf(providerId)!;
-    const separator = execution.model.indexOf("/");
-    const check = async () => (
-      await cloudroom(this.deps).teleportClient(threadId)
-    ).checkTeleport({
-      harness,
-      model:
-        harness === "pi" && separator > 0
-          ? execution.model.slice(separator + 1)
-          : execution.model,
-      reasoning: execution.reasoning,
-      service_tier: execution.serviceTier,
-    });
+    const check = async () => {
+      const { model, reasoning, serviceTier } = execution;
+      const settings = { harness, model, reasoning, service_tier: serviceTier };
+      const pi = harness === "pi";
+      const named = pi || (harness === "opencode" && model.includes("/"));
+      const unavailable = { ok: false, code: "model_unavailable", error: `Cloud ${harness} does not offer ${model}.` } as const;
+      const [provider] = model.split("/");
+      if (named && isLocalProviderId(provider)) return unavailable;
+      if (pi && provider && await localPiEndpoint(provider)) return unavailable;
+
+      const client = await cloudroom(this.deps).teleportClient(threadId);
+      if (!named) return client.checkTeleport(settings);
+      const capabilities = capabilitiesSchema.parse(await client.capabilities(undefined, { harness }));
+      const profile = harnessProfile(capabilities, harness);
+      // Core names the missing harness itself.
+      if (!profile) return client.checkTeleport(settings);
+      if (!pi) {
+        // OpenCode keeps its full provider/model ID and can run without a catalog.
+        if (profile.models && !profile.models.some((row) => row.model === model)) return unavailable;
+        return client.checkTeleport(settings);
+      }
+
+      let pick;
+      try {
+        pick = coreModel(harness, model, capabilities);
+      } catch (error) {
+        if (error instanceof ApiError) return unavailable;
+        throw error;
+      }
+      if (profile.teleport_provider) return client.checkTeleport({ ...settings, ...pick });
+      // Older Cores reject a provider field and check only effort. `/v1/vm/run` can't see the keys saved in
+      // Cloud environment settings, so without a catalog the local-provider check above is the only gate.
+      if (profile.models && !profile.models.some((row) => row.model === model || (row.model === pick.model && (!pick.provider || profile.provider === pick.provider)))) return unavailable;
+      return client.checkTeleport({ ...settings, model: pick.model });
+    };
     // The check changes nothing, so a sandbox found asleep at its saved address is woken and checked once more (#1840).
     const result = await check().catch((error: unknown) => {
       // A thread back from Cloud keeps its old sandbox, which an archive since (say, from another device) may have

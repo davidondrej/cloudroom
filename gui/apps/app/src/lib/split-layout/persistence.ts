@@ -1,104 +1,131 @@
-import { z } from "zod";
-import { MAX_PANES, countPanes, listPanes } from "./ops";
-import type { LayoutNode, PaneNode, SplitLayout, SplitNode } from "./types";
+import { MAX_PANES } from "./ops";
+import type { LayoutNode, PaneContent, SplitLayout } from "./types";
 
 export const SPLIT_LAYOUT_SCHEMA_VERSION = 1;
 export const SPLIT_LAYOUT_STORAGE_KEY = "room.splitLayout";
 
-const paneContentSchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("thread"),
-      projectId: z.string().min(1),
-      threadId: z.string().min(1),
-    })
-    .strict(),
-  z.object({ kind: z.literal("new-thread") }).strict(),
-  z
-    .object({
-      kind: z.literal("plugin-panel"),
-      pluginId: z.string().min(1),
-      panelPath: z.string().min(1),
-      subPath: z.string(),
-    })
-    .strict(),
-]);
+const SIZE_SUM_TOLERANCE = 1e-9;
 
-const paneNodeSchema: z.ZodType<PaneNode> = z
-  .object({
-    type: z.literal("pane"),
-    paneId: z.string().min(1),
-    content: paneContentSchema,
-  })
-  .strict();
+function exactRecord(
+  raw: unknown,
+  keys: readonly string[],
+): Record<string, unknown> | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (Object.keys(record).length !== keys.length) return null;
+  return keys.every((key) => Object.hasOwn(record, key)) ? record : null;
+}
 
-const layoutNodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
-  z.union([paneNodeSchema, splitNodeSchema]),
-);
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
 
-const splitNodeSchema: z.ZodType<SplitNode> = z
-  .object({
-    type: z.literal("split"),
-    dir: z.enum(["row", "col"]),
-    sizes: z.array(z.number().positive()),
-    children: z.array(layoutNodeSchema).min(2),
-  })
-  .strict()
-  .superRefine((split, context) => {
-    if (split.sizes.length !== split.children.length) {
-      context.addIssue({
-        code: "custom",
-        message: "Split sizes must match its child count",
-        path: ["sizes"],
-      });
+function parsePaneContent(raw: unknown): PaneContent | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const kind = (raw as Record<string, unknown>).kind;
+  if (kind === "new-thread") {
+    return exactRecord(raw, ["kind"]) ? { kind: "new-thread" } : null;
+  }
+  if (kind === "thread") {
+    const rec = exactRecord(raw, ["kind", "projectId", "threadId"]);
+    if (
+      !rec ||
+      !nonEmptyString(rec.projectId) ||
+      !nonEmptyString(rec.threadId)
+    ) {
+      return null;
     }
-    const total = split.sizes.reduce((sum, size) => sum + size, 0);
-    if (Math.abs(total - 1) > 1e-9) {
-      context.addIssue({
-        code: "custom",
-        message: "Split sizes must sum to 1",
-        path: ["sizes"],
-      });
+    return { kind: "thread", projectId: rec.projectId, threadId: rec.threadId };
+  }
+  if (kind === "plugin-panel") {
+    const rec = exactRecord(raw, ["kind", "pluginId", "panelPath", "subPath"]);
+    if (
+      !rec ||
+      !nonEmptyString(rec.pluginId) ||
+      !nonEmptyString(rec.panelPath) ||
+      typeof rec.subPath !== "string"
+    ) {
+      return null;
     }
-  });
+    return {
+      kind: "plugin-panel",
+      pluginId: rec.pluginId,
+      panelPath: rec.panelPath,
+      subPath: rec.subPath,
+    };
+  }
+  return null;
+}
 
-const splitLayoutSchema: z.ZodType<SplitLayout> = z
-  .object({
-    root: layoutNodeSchema,
-    focusedPaneId: z.string().min(1),
-  })
-  .strict()
-  .superRefine((layout, context) => {
-    const panes = listPanes(layout.root);
-    if (countPanes(layout.root) > MAX_PANES) {
-      context.addIssue({
-        code: "custom",
-        message: `A split layout supports at most ${MAX_PANES} panes`,
-        path: ["root"],
-      });
-    }
-    if (!panes.some((pane) => pane.paneId === layout.focusedPaneId)) {
-      context.addIssue({
-        code: "custom",
-        message: "The focused pane must exist",
-        path: ["focusedPaneId"],
-      });
-    }
-    if (new Set(panes.map((pane) => pane.paneId)).size !== panes.length) {
-      context.addIssue({
-        code: "custom",
-        message: "Pane IDs must be unique",
-        path: ["root"],
-      });
-    }
-  });
+function parseLayoutNode(
+  raw: unknown,
+  paneIds: Set<string>,
+  depth: number,
+): LayoutNode | null {
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    Array.isArray(raw) ||
+    depth > MAX_PANES
+  ) {
+    return null;
+  }
+  const type = (raw as Record<string, unknown>).type;
 
-const storedSplitLayoutSchema = z
-  .object({
-    version: z.literal(SPLIT_LAYOUT_SCHEMA_VERSION),
-    layout: splitLayoutSchema,
-  })
-  .strict();
+  if (type === "pane") {
+    const rec = exactRecord(raw, ["type", "paneId", "content"]);
+    if (
+      !rec ||
+      !nonEmptyString(rec.paneId) ||
+      paneIds.has(rec.paneId) ||
+      paneIds.size >= MAX_PANES
+    ) {
+      return null;
+    }
+    const content = parsePaneContent(rec.content);
+    if (content === null) return null;
+    paneIds.add(rec.paneId);
+    return { type: "pane", paneId: rec.paneId, content };
+  }
+
+  if (type === "split") {
+    const rec = exactRecord(raw, ["type", "dir", "sizes", "children"]);
+    if (
+      !rec ||
+      (rec.dir !== "row" && rec.dir !== "col") ||
+      !Array.isArray(rec.children) ||
+      !Array.isArray(rec.sizes) ||
+      rec.children.length < 2 ||
+      rec.sizes.length !== rec.children.length
+    ) {
+      return null;
+    }
+    const sizes: number[] = [];
+    let sum = 0;
+    for (const entry of rec.sizes) {
+      if (typeof entry !== "number" || !Number.isFinite(entry) || entry <= 0) {
+        return null;
+      }
+      sizes.push(entry);
+      sum += entry;
+    }
+    if (Math.abs(sum - 1) > SIZE_SUM_TOLERANCE) return null;
+
+    const children: LayoutNode[] = [];
+    for (const rawChild of rec.children) {
+      const child = parseLayoutNode(rawChild, paneIds, depth + 1);
+      if (child === null) return null;
+      children.push(child);
+    }
+    return { type: "split", dir: rec.dir, sizes, children };
+  }
+
+  return null;
+}
 
 export function serializeSplitLayout(layout: SplitLayout): string {
   return JSON.stringify({ version: SPLIT_LAYOUT_SCHEMA_VERSION, layout });
@@ -107,14 +134,23 @@ export function serializeSplitLayout(layout: SplitLayout): string {
 export function deserializeSplitLayout(
   storedValue: string | null,
 ): SplitLayout | null {
-  if (storedValue === null) {
-    return null;
-  }
+  if (!storedValue) return null;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(storedValue);
-    const result = storedSplitLayoutSchema.safeParse(parsed);
-    return result.success ? result.data.layout : null;
+    parsed = JSON.parse(storedValue);
   } catch {
     return null;
   }
+  const envelope = exactRecord(parsed, ["version", "layout"]);
+  if (!envelope || envelope.version !== SPLIT_LAYOUT_SCHEMA_VERSION) {
+    return null;
+  }
+  const layoutRec = exactRecord(envelope.layout, ["root", "focusedPaneId"]);
+  if (!layoutRec || !nonEmptyString(layoutRec.focusedPaneId)) return null;
+
+  const paneIds = new Set<string>();
+  const root = parseLayoutNode(layoutRec.root, paneIds, 0);
+  if (root === null || !paneIds.has(layoutRec.focusedPaneId)) return null;
+
+  return { root, focusedPaneId: layoutRec.focusedPaneId };
 }

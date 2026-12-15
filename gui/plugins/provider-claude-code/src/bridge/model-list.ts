@@ -21,6 +21,7 @@ function buildModelProbeOptions(env: NodeJS.ProcessEnv): Options {
   const pathToClaudeCodeExecutable = resolveClaudeCodeExecutable({ env });
   return {
     cwd: process.cwd(),
+    env,
     maxTurns: 0,
     persistSession: false,
     allowDangerouslySkipPermissions: true,
@@ -51,6 +52,7 @@ export async function listClaudeCodeBridgeModels(
 ): Promise<{
   models: AvailableModel[];
   selectedOnlyModels: AvailableModel[];
+  signedOut?: boolean;
 }> {
   let session: ReturnType<typeof query>;
   try {
@@ -63,12 +65,16 @@ export async function listClaudeCodeBridgeModels(
   }
 
   try {
-    const initialization = await session.initializationResult();
-    return applyClaudeEffortSettings(
-      buildClaudeCodeModels(initialization.models),
-      await readClaudeEffortSettings(env),
-      initialization.models,
-    );
+    const { account, models } = await session.initializationResult();
+    return {
+      ...applyClaudeEffortSettings(
+        buildClaudeCodeModels(models),
+        await readClaudeEffortSettings(env),
+        models,
+      ),
+      // An expired login reads the same. Other backends, such as Bedrock, report no token source at all.
+      signedOut: account?.tokenSource === "none" && !account.apiKeySource,
+    };
   } catch (error) {
     throw translateMissingClaudeCliError(error);
   } finally {
@@ -96,43 +102,4 @@ export async function claudeModelCliVersionError(
     return null;
   }
   return `${entry.displayName} needs Claude Code ${minimum} or newer; this computer has ${version}. Update Claude Code, or run this thread in Cloud.`;
-}
-
-interface ClaudeCodeBridgeModelListMemoOptions {
-  list?: () => ReturnType<typeof listClaudeCodeBridgeModels>;
-  now?: () => number;
-  ttlMs: number;
-}
-
-export function createClaudeCodeBridgeModelListMemo({
-  list = listClaudeCodeBridgeModels,
-  now = Date.now,
-  ttlMs,
-}: ClaudeCodeBridgeModelListMemoOptions): () => ReturnType<
-  typeof listClaudeCodeBridgeModels
-> {
-  type Catalog = Awaited<ReturnType<typeof listClaudeCodeBridgeModels>>;
-  let settled: { catalog: Catalog; expiresAt: number } | null = null;
-  let pending: Promise<Catalog> | null = null;
-  return () => {
-    if (settled !== null && settled.expiresAt > now()) {
-      return Promise.resolve(settled.catalog);
-    }
-    settled = null;
-    if (pending !== null) {
-      return pending;
-    }
-    const probe = list()
-      .then((catalog) => {
-        settled = { catalog, expiresAt: now() + ttlMs };
-        return catalog;
-      })
-      .finally(() => {
-        if (pending === probe) {
-          pending = null;
-        }
-      });
-    pending = probe;
-    return probe;
-  };
 }

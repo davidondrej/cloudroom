@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { hostFilePreviewQueryKey } from "./query-keys";
 import { HEAVY_PAYLOAD_GC_TIME_MS } from "./query-policies";
-import { useHostFilePreview } from "./host-file-preview-query";
+import {
+  openHostFileInBrowser,
+  useHostFilePreview,
+} from "./host-file-preview-query";
 
 const filesSdk = vi.hoisted(() => ({
   createPreview: vi.fn(),
@@ -14,6 +17,14 @@ const filesSdk = vi.hoisted(() => ({
 
 vi.mock("@/lib/sdk", () => ({
   sdk: { files: filesSdk },
+}));
+
+const openUrlInExternalBrowser = vi.hoisted(() => vi.fn(async () => true));
+vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser }));
+
+const toastError = vi.hoisted(() => vi.fn());
+vi.mock("@/components/ui/app-toast", () => ({
+  appToast: { error: toastError },
 }));
 
 afterEach(() => {
@@ -193,5 +204,35 @@ describe("useHostFilePreview", () => {
         queryKey: hostFilePreviewQueryKey("host-1", "/tmp/example.txt"),
       }),
     ).toBeUndefined();
+  });
+});
+
+// The system browser has no caller token for thread file routes, so it gets a lease URL (#4686).
+describe("openHostFileInBrowser", () => {
+  it("opens the file through a lease on its folder", async () => {
+    filesSdk.createPreview.mockResolvedValue({
+      baseUrl: "/api/v1/file-previews/lease-1",
+      expiresAtMs: Date.now() + 60_000,
+    });
+
+    await openHostFileInBrowser("host-1", "C:\\Users\\me\\my report.html");
+
+    expect(filesSdk.createPreview).toHaveBeenCalledWith({
+      hostId: "host-1",
+      rootPath: "C:\\Users\\me",
+    });
+    expect(openUrlInExternalBrowser).toHaveBeenCalledWith(
+      `${window.location.origin}/api/v1/file-previews/lease-1/my%20report.html`,
+    );
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("says so when the lease fails", async () => {
+    filesSdk.createPreview.mockRejectedValue(new Error("offline"));
+
+    await openHostFileInBrowser("host-1", "/repo/index.html");
+
+    expect(openUrlInExternalBrowser).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
   });
 });

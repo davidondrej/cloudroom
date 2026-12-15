@@ -19,7 +19,7 @@ import { openUpgrade, splitUpgradeLink } from "@/lib/upgrade-prompt";
 // The 1-click Loops pop-up (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan):
 // - New paid buyers: "You're on Pro!"
 // - Existing paid users (<= 2 loops): "Put your Pro plan to work."
-// - Activated Free users (3+ unique active days, <= 2 loops): "Turn on your first Loop." (Local only)
+// - Activated Free users (Day 0-1 after local traction for 80%, 3+ active days for 20% holdout, <= 2 loops): "Turn on your first Loop." (Local only, once daily)
 // Memory lives per account in the database (`cloudroom_members.popups.plan_loops`). Desktop only.
 type Agent = { providerId: string; model: string; level: string };
 type Loop = { id: string; name: string; description: string; runsPerDay: number; needs: string };
@@ -63,20 +63,29 @@ export function PlanLoops() {
   }, [user, plan, refresh]);
   const offerMatchesPlan = offer !== null && (offer.mode === "free") === (plan === "free");
   const onboarding = useOnboardingOpen();
-  const sidebarProjects = useSidebarNavigation().data?.projects;
-  const repoRunning = sidebarProjects?.some((project) => project.threads.some((thread) => thread.status === "active" || thread.status === "starting")) === true;
-  const hadRunningRepo = useRef(false);
-  const refreshedForTraction = useRef<string | null>(null);
+  const sidebar = useSidebarNavigation().data;
+  const runningKey = [
+    ...(sidebar?.projects ?? []),
+    ...(sidebar?.personalProject ? [sidebar.personalProject] : []),
+  ]
+    .flatMap((project) => project.threads)
+    .filter((thread) => thread.status === "active" || thread.status === "starting")
+    .map((thread) => thread.id)
+    .sort()
+    .join(",");
+  const runningIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (repoRunning) {
-      hadRunningRepo.current = true;
-      return;
+    const next = new Set(runningKey ? runningKey.split(",") : []);
+    const prev = runningIdsRef.current;
+    runningIdsRef.current = next;
+    if (!user || plan !== "free" || offer !== null || onboarding) return;
+    for (const id of prev) {
+      if (!next.has(id)) {
+        refresh();
+        return;
+      }
     }
-    if (!hadRunningRepo.current || !user || plan !== "free" || offer !== null || onboarding) return;
-    if (refreshedForTraction.current === user) return;
-    refreshedForTraction.current = user;
-    refresh();
-  }, [repoRunning, user, plan, offer, onboarding, refresh]);
+  }, [runningKey, user, plan, offer, onboarding, refresh]);
   const { data, refetch, isFetching } = useQuery<PlanLoops | null>({
     queryKey: ["cloudroom-plan-loops", user, plan, offer?.mode, offer?.day, offer?.zeroOnly],
     enabled: !onboarding && getAppSurface() === "desktop" && user !== null && plan !== null && Boolean(NAMES[plan]) && offerMatchesPlan,
@@ -101,7 +110,7 @@ function Tickets({ data, save, done, refetch, checking }: {
   const here = useRoomContext().projectId;
   const isFree = data.mode === "free";
   const [picked, setPicked] = useState<string | null>(null);
-  // Free users start with 1 available loop ticked so their computer isn't hit with 42 runs/day at once.
+  // Free users start with 1 available loop ticked so their computer starts with a light daily loop.
   const [off, setOff] = useState<ReadonlySet<string>>(() => {
     if (!isFree) return new Set();
     const initial = data.projects.find((candidate) => candidate.id === here && candidate.on.length < data.loops.length) ?? data.projects[0];

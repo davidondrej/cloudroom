@@ -125,6 +125,7 @@ import { useCreateThreadInEnvironment } from "@/hooks/useCreateThreadInEnvironme
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
+import { openHostFileInBrowser } from "@/hooks/queries/host-file-preview-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-query-state";
 import {
@@ -2652,6 +2653,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     !isCloudThread && canRevealInFinder
       ? (path: string) => void revealPathInFinder({ lineNumber: null, path })
       : undefined;
+  const browserHostId = environment?.hostId ?? null;
+  const handleOpenInBrowser =
+    !isCloudThread && browserHostId !== null
+      ? (path: string) => void openHostFileInBrowser(browserHostId, path)
+      : undefined;
   const workspaceOpenPath = resolveThreadWorkspaceOpenPath({
     canOpenWorkspace: canOpenPreferredDirectoryTarget,
     environment,
@@ -3162,6 +3168,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onSelectionAddToChat={handleSelectionAddToChat}
             source={tab.source}
             statusLabel={tab.statusLabel}
@@ -3191,6 +3198,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenHostFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onDownload={isCloudThread ? openCloudFile : undefined}
             onSelectionAddToChat={handleSelectionAddToChat}
             threadId={thread.id}
@@ -3218,6 +3226,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenStorageFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onSelectionAddToChat={handleSelectionAddToChat}
             threadId={thread.id}
           />

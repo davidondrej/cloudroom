@@ -937,19 +937,20 @@ function upsertFileEditEvent(
       }
     }
 
-    // Replace this call's rows at the first one's position. Native indexOf, not a
-    // callback per row: a turn with thousands of edits spent seconds here (#2898).
+    // Replace this call's rows at the first one's position. Each row object is in state.rows
+    // once, and a call's rows are usually one block: walking it newest first finds each row
+    // just before the last one removed, so only a miss scans (#2898).
     let firstIdx = -1;
-    for (const rec of allExisting) {
-      if (rec.row === null) continue;
-      for (
-        let idx = state.rows.indexOf(rec.row);
-        idx !== -1;
-        idx = state.rows.indexOf(rec.row, idx)
-      ) {
-        state.rows.splice(idx, 1);
-        if (firstIdx === -1 || idx < firstIdx) firstIdx = idx;
-      }
+    let hint = state.rows.length - 1;
+    for (let i = allExisting.length - 1; i >= 0; i -= 1) {
+      const row = allExisting[i]!.row;
+      if (row === null) continue;
+      const idx =
+        hint >= 0 && state.rows[hint] === row ? hint : state.rows.indexOf(row);
+      if (idx === -1) continue;
+      state.rows.splice(idx, 1);
+      hint = idx - 1;
+      if (firstIdx === -1 || idx < firstIdx) firstIdx = idx;
     }
     const nextAll = [...foreign, ...nextCompatible];
     const nextRows: (TimelineFileChangeWorkRow | FileEditApprovalRow)[] = [];

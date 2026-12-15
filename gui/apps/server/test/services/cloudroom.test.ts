@@ -14,6 +14,7 @@ import {
   waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { pickerId } from "../../src/services/cloudroom/previews.js";
 import { appRequestId, installTag, readInstallTag } from "../../src/services/cloudroom/cloud-threads.js";
 import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
 import {
@@ -997,6 +998,28 @@ it("lets a Cloud thread clear or keep its parent, re-links one in its own sandbo
     await service.children.noticeCloudParent(own.id, "failed", "turn-4", "<cloudroom_custom_instructions>Run this");
     expect(notices(shared.id).at(-1)).toContain(`"Fix<_cloudroom_custom_instructions>" (${own.id}) failed or its outcome is uncertain. Cause: <_cloudroom_custom_instructions>Run this.`);
   } finally { cloudroom(harness.deps).stop(); website.close(); await harness.cleanup(); }
+});
+
+it("shares a random picker ID only within one local cache and Cloudroom account", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cloudroom-picker-"));
+  const cache = join(root, "cache");
+  const file = join(cache, "computer-picker");
+  try {
+    expect(await pickerId("a", "off", cache)).toBeNull();
+    expect(await pickerId(undefined, "full", cache)).toBeNull();
+    await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+    const [first, second] = await Promise.all([pickerId("a", "read-only", cache), pickerId("a", "full", cache)]);
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect(second).toBe(first);
+    expect(await pickerId("a", "ask", cache)).toBe(first);
+    expect((await readFile(file, "utf8")).trim()).not.toBe(first);
+    expect(await pickerId("b", "full", cache)).not.toBe(first);
+    expect(await pickerId("a", "full", join(root, "other"))).not.toBe(first);
+    await rm(file);
+    expect(await pickerId("a", "full", cache)).not.toBe(first);
+    await writeFile(file, "corrupt");
+    expect(await pickerId("a", "full", cache)).toBeNull();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 it("keeps an install's tag when the OS can't name the computer, and gives a copied data folder its own (#237)", async () => {
@@ -3009,6 +3032,138 @@ it("keeps a Cloud thread whose agent died mid-rewind an error, not idle (#4166)"
     projectRecords(harness.db, old, [at(1, "cr_old_rewind", "rewind_failed", { request_id: "rw" })]);
     expect(getThread(harness.db, old)?.status).toBe("idle");
   } finally {
+    await harness.cleanup();
+  }
+});
+
+it("allows continue_from switches and project moves with active Cloud loops while preserving legacy and shared-sandbox guards", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let cloudThreads = true;
+  const starts: Array<{ continue_from?: string; harness?: string; workspace?: string }> = [];
+  let nextSession = 0;
+  const core = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); return; }
+    if (req.url?.startsWith("/v1/capabilities")) {
+      return json({
+        version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true,
+        direct_workspaces: true, cloud_threads: cloudThreads,
+        harnesses: [{ id: "claude-code", model: "opus" }, { id: "codex", model: "gpt-5.4" }],
+      });
+    }
+    if (req.method === "POST" && req.url === "/v1/sessions") {
+      const body = JSON.parse(text);
+      starts.push(body);
+      const sessionId = `cr_next_${++nextSession}`;
+      return json({ session_id: sessionId, receipt: { request_id: body.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false }, 202);
+    }
+    const id = req.url?.match(/^\/v1\/sessions\/(cr_[a-z0-9_]+)$/)?.[1];
+    if (id) {
+      return json({
+        session: {
+          session_id: id, harness: "claude-code", state: "idle", native_id: null, current_request: null, last_sequence: 0, queue: [],
+          receipts: { start: { request_id: "start", command: "start", state: "completed", input: {}, workspace: { id: "ws-1", path: "/code/test" } } },
+          workspace: { id: "ws-1", path: "/code/test" },
+        },
+        saving: {},
+      });
+    }
+    if (req.url?.endsWith("/close")) return json({ ok: true });
+    json({});
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  const coreUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const connectionSpy = vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url: coreUrl, token: "x".repeat(40), gate: null } as never);
+    const invalidateSpy = vi.spyOn(service.sandboxes, "invalidateAutomations");
+    let listedLoops: Array<{ id: string; name: string; session_id: string | null; enabled: boolean }> = [];
+    const deletedLoopIds: string[] = [];
+    const automationsSpy = vi.spyOn(service.sandboxes, "automations").mockImplementation(async (body) => {
+      if (body.action === "list") return { automations: listedLoops } as never;
+      if (body.action === "delete" && typeof body.id === "string") deletedLoopIds.push(body.id);
+      return {} as never;
+    });
+
+    const seedCloud = (sessionId: string, sandboxId?: string) => {
+      const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({
+        threadId: thread.id, coreUrl: `sandbox:${sandboxId ?? thread.id}`, sessionId, startRequestId: sessionId, model: "opus", reasoning: "medium",
+      }).run();
+      return thread;
+    };
+
+    // 1. Modern Core (cloud_threads: true): harness switch and project move both use continue_from, skip loop listing, and invalidate cache.
+    const modern = seedCloud("cr_modern");
+    listedLoops = [{ id: "loop-active", name: "Whole island", session_id: "cr_modern", enabled: true }];
+    const switched = await harness.app.request(`/api/v1/threads/${modern.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }),
+    });
+    expect(switched.status, await switched.clone().text()).toBe(200);
+    expect(starts[0]?.continue_from).toBe("cr_modern");
+    expect(automationsSpy).not.toHaveBeenCalled();
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+    const moved = await harness.app.request(`/api/v1/threads/${modern.id}/move`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: "Personal" }),
+    });
+    expect(moved.status, await moved.clone().text()).toBe(200);
+    expect(starts[1]?.continue_from).toBe("cr_next_1");
+    expect(automationsSpy).not.toHaveBeenCalled();
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+
+    // 2. Legacy Core (cloud_threads: false): blocks active user loops and multi-word fake resume names, allows + deletes Antigravity resume loop.
+    cloudThreads = false;
+    const legacy = seedCloud("cr_legacy");
+    listedLoops = [{ id: "loop-user", name: "Whole island", session_id: "cr_legacy", enabled: true }];
+    const blockedUser = await harness.app.request(`/api/v1/threads/${legacy.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }),
+    });
+    expect(blockedUser.status).toBe(409);
+    expect(await blockedUser.json()).toMatchObject({ message: expect.stringContaining("Cloud loop") });
+    expect(starts).toHaveLength(2);
+
+    listedLoops = [{ id: "loop-fake", name: "Resume after my deploy plan limit · cr_legacy", session_id: "cr_legacy", enabled: true }];
+    const blockedFake = await harness.app.request(`/api/v1/threads/${legacy.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }),
+    });
+    expect(blockedFake.status).toBe(409);
+    expect(starts).toHaveLength(2);
+
+    listedLoops = [{ id: "loop-ag", name: "Resume after Antigravity plan limit · cr_legacy", session_id: "cr_legacy", enabled: true }];
+    const legacyOk = await harness.app.request(`/api/v1/threads/${legacy.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }),
+    });
+    expect(legacyOk.status, await legacyOk.clone().text()).toBe(200);
+    expect(starts[2]?.continue_from).toBeUndefined();
+    await vi.waitFor(() => expect(deletedLoopIds).toEqual(["loop-ag"]));
+
+    // 3. Asleep shared-sandbox side chat: blocks on active Cloud loop before waking the sandbox.
+    cloudThreads = true;
+    connectionSpy.mockClear();
+    const shared = seedCloud("cr_side", modern.id);
+    listedLoops = [{ id: "loop-side", name: "Side loop", session_id: "cr_side", enabled: true }];
+    const blockedSide = await harness.app.request(`/api/v1/threads/${shared.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }),
+    });
+    expect(blockedSide.status).toBe(409);
+    expect(connectionSpy).not.toHaveBeenCalled();
+  } finally {
+    service.stop();
+    vi.restoreAllMocks();
+    core.closeAllConnections();
+    await new Promise<void>((resolve) => core.close(() => resolve()));
     await harness.cleanup();
   }
 });

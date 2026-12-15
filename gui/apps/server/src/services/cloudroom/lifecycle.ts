@@ -609,13 +609,12 @@ export class CloudLifecycle {
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
       if (!isCloudProvider(target.providerId))
         throw unsupportedCloudProvider(target.providerId);
-      const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl);
+      const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl), sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
-      onStep?.("dependents");
-      const dependentsPromise = this.requireNoSessionDependents(saved, sandbox);
-      const clientPromise = !sandbox || this.rt.sandboxes.isAwake(sandbox) ? this.rt.client(saved) : null;
+      const dependentsPromise = sharedSandbox ? (onStep?.("dependents"), this.requireNoSessionDependents(saved, sandbox)) : null;
+      const clientPromise = !sharedSandbox || this.rt.sandboxes.isAwake(sandbox!) ? this.rt.client(saved) : null;
       void clientPromise?.catch(() => {});
-      const resumeLoops = await dependentsPromise;
+      let resumeLoops = dependentsPromise ? await dependentsPromise : [];
       onStep?.("client");
       const client = await (clientPromise ?? this.rt.client(saved));
       onStep?.("capabilities");
@@ -638,8 +637,8 @@ export class CloudLifecycle {
       const workspace = target.workspace ?? folder;
       if (target.providerId === "codex" && capabilities.codex_auth_import && !sandbox) await importCodexLogin(this.rt.host.deps);
       if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandbox));
-      const sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       continues.value = !sharedSandbox && feature(capabilities, "cloud_threads");
+      if (!continues.value && !sharedSandbox) { onStep?.("dependents"); resumeLoops = await this.requireNoSessionDependents(saved, sandbox); }
       const record = await prepare(!continues.value);
       // A child the website started stays one, so its Core alone reports its turns, as before the switch (#1579).
       const startRequestId = `${saved.startRequestId?.startsWith(WEBSITE_CHILD) ? WEBSITE_CHILD : ""}${randomUUID()}`;
@@ -665,6 +664,7 @@ export class CloudLifecycle {
         await drainCloudSession(this.rt.host.db, client, thread.id, oldSession);
         // Core saved the new agent on the website, so the change goes nowhere from here.
         this.rt.quietly(thread.id, () => saveSwitch(started.session_id));
+        this.rt.sandboxes.invalidateAutomations();
         continues.done = true;
         return true;
       }
@@ -722,7 +722,7 @@ export class CloudLifecycle {
     }).safeParse(await this.rt.sandboxes.automations({ action: "list", thread: sandbox }).catch(() => null));
     if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
     const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
-    const resume = own.filter((automation) => automation.id && /^Resume after (Claude |Codex |Cursor )?plan limit · /.test(automation.name));
+    const resume = own.filter((automation) => automation.id && /^Resume after (\w+ )?plan limit · /.test(automation.name));
     if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop. Pause or delete it, then switch.");
     return resume.map((automation) => automation.id);
   }

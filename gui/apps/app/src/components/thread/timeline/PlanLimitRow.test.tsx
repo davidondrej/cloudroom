@@ -28,6 +28,7 @@ const thread = () => ({
 });
 vi.mock("./plan-limit-agents", () => ({
   CLOUDROOM_AGENT_ID: "cloudroom-agent",
+  UNCENSORED_AGENT_ID: "uncensored",
   usePlanLimitAgents: () => ({
     thread: thread(),
     self: { name: "Uncensored" },
@@ -36,6 +37,7 @@ vi.mock("./plan-limit-agents", () => ({
     agentsLoaded: true,
     primary: null,
     cloudroomAgent: h.cloudroomAgent,
+    uncensoredAgent: null,
   }),
 }));
 vi.mock("./plan-limit-accounts", () => ({ usePlanLimitAccounts: () => ({ inUse: null, others: [], loaded: true }), reportLimitCardViewed: vi.fn(), switchAccount: vi.fn() }));
@@ -45,7 +47,7 @@ vi.mock("@/hooks/queries/system-queries", () => ({ useSystemConfig: () => ({}), 
 vi.mock("@/hooks/mutations/thread-state-mutations", () => ({ useUpdateThread: () => ({ mutate: h.updateMutate }) }));
 vi.mock("@/components/pickers/ModelUnavailable", () => ({ useProviderCliFix: () => null, restartProviderModels: vi.fn() }));
 vi.mock("@/lib/plugin-sdk-hooks", () => ({ callPluginRpc: vi.fn() }));
-vi.mock("react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("react-router", () => ({ useNavigate: () => vi.fn(), useInRouterContext: () => false }));
 
 import { PlanLimitRow } from "./PlanLimitRow";
 

@@ -97,6 +97,7 @@ pub struct Manifest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
+    pub provider: Option<String>,
     pub harness: runtime::Kind,
     pub model: String,
     pub reasoning: Option<String>,
@@ -354,6 +355,28 @@ impl Manager {
             let error =
                 format!("Cloud {harness} has no {name} mode; turn {name} off, then Teleport");
             return fail("setting_unavailable", error, None);
+        }
+        if check.harness == runtime::Kind::Pi {
+            let provider = check.provider.as_deref();
+            match runtime::pi::offers(&self.config, &self.storage, provider, &check.model).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let name = provider
+                        .map_or_else(|| check.model.clone(), |p| format!("{p}/{}", check.model));
+                    return fail(
+                        "model_unavailable",
+                        format!("Cloud Pi does not offer {name}."),
+                        None,
+                    );
+                }
+                Err(_) => {
+                    return fail(
+                        "models_unavailable",
+                        "Could not list Cloud Pi models.".into(),
+                        None,
+                    );
+                }
+            }
         }
         let reasoning = check.reasoning.as_deref();
         if matches!(

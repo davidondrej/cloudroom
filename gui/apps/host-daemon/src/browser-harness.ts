@@ -300,6 +300,28 @@ if src.count(ret) == 1:
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi
+# A <select> menu clicked open in a background Mac browser stalled every later mouse event into these timeouts (#3763).
+# A mouse timeout with no dialog now names that case and select_option. It sends nothing more. Swapped in by rename.
+if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (#3763 timeout)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path).read()
+old = '''(accept=False stays)") from None
+        raise
+'''
+new = '''(accept=False stays)") from None
+        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
+        # take the one-time tab-closed warning meant for the next command.
+        if method == "Input.dispatchMouseEvent":
+            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
+        raise
+'''
+if src.count(old) == 1:
+    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(old, new))
+    os.replace(path + ".tmp%d" % os.getpid(), path)
+PY
+fi
 # 0.1.16 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
 # which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly. Swapped in by rename.
 if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (click approach)' "$helpers"; then

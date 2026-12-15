@@ -1129,6 +1129,7 @@ export function createAutomationService(args: {
           projectId: automation.projectId,
           automationId: automation.id,
           patch: { execution: runExecution },
+          keepPauseAge: true,
         });
       }
       const { run, deduped } = createManualRun(db, {
@@ -1354,6 +1355,7 @@ export function createAutomationService(args: {
               ...(nextExec ? { execution: nextExec } : {}),
               ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
             },
+            keepPauseAge: true,
           });
           if (pacedNextRunAt !== undefined) onScheduleChange?.();
           publishAutomationChange(bb, automation.projectId, "automations-changed");

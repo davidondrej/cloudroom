@@ -2587,6 +2587,11 @@ export class SandboxDirectory {
     return this.call(body, "gpu");
   }
 
+  /** Elastic Machines V1 approval cards and decisions (ADR 20261215-164307). */
+  async sandboxResize(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "sandbox-resize");
+  }
+
   /** Hosting V1 lives on the website (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage`. */
   async hosting(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "hosting");

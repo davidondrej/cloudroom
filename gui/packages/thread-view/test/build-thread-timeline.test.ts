@@ -3204,6 +3204,36 @@ describe("buildThreadTimelineFromEvents", () => {
     );
   });
 
+  it("replaces a multi-file edit's rows once when other work lands before it completes", () => {
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const startedEvent = fileChangeItemEvent({
+      changes: paths.map((path) => ({ path, kind: "update" })),
+      seq: 1,
+      type: "item/started",
+    });
+    const events = [turnStartedEvent({ seq: 0 }), startedEvent];
+    const initialRows = collectFileChangeRows(buildTimelineRows(events));
+    const finalRows = collectFileChangeRows(
+      buildTimelineRows([
+        ...events,
+        toolCallItemEvent({ seq: 2, tool: "Read", type: "item/started" }),
+        fileChangeItemEvent({
+          changes: paths.map((path) => ({
+            path,
+            kind: "update",
+            diff: `+${path}`,
+          })),
+          seq: 3,
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(finalRows.map((row) => [row.id, row.change.diff])).toEqual(
+      initialRows.map((row) => [row.id, `+${row.change.path}`]),
+    );
+  });
+
   it("drops stale file-change rows that are missing from later provider changes", () => {
     const startedEvent = fileChangeItemEvent({
       changes: [

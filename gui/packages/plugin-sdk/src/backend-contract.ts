@@ -1828,7 +1828,7 @@ export interface PluginProviders {
 }
 
 export interface ExperimentalPluginProviderEnvContext {
-  /** The thread starting a turn. Absent for a helper call, such as thread naming, that runs the provider outside a thread. */
+  /** The thread starting a turn. Absent for a call outside a thread, such as naming one or listing models. */
   threadId?: string;
   projectId?: string;
   hostId: string;

@@ -1176,37 +1176,84 @@ impl Local {
         data: Value,
         native: Option<String>,
     ) -> io::Result<Record> {
-        if kind == "native_record" {
+        let mut applied = Vec::with_capacity(1);
+        self.append_batch(session, vec![(kind, data, native)], &mut applied)?;
+        Ok(applied.pop().unwrap())
+    }
+
+    /// Validates, writes, fsyncs, applies, and notifies a batch of records for one session in sequence order.
+    /// Chunks on atomic journal boundaries, pushes every applied chunk to `applied` (even if a later chunk fails),
+    /// and saves replay snapshots only after a complete chunk is applied.
+    pub(super) fn append_batch(
+        &mut self,
+        session: &str,
+        items: Vec<(&str, Value, Option<String>)>,
+        applied: &mut Vec<Record>,
+    ) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.iter().any(|(kind, _, _)| *kind == "native_record") {
             let current = self
                 .sessions
                 .get(session)
                 .ok_or_else(|| io::Error::other("native record has no session"))?;
-            runtime::checkpoint(
-                current.harness,
-                &current.native_cursor,
-                &data,
-                native.as_deref(),
-            )?;
+            let mut cursor = current.native_cursor.clone();
+            for (kind, data, native) in &items {
+                if *kind == "native_record" {
+                    cursor =
+                        runtime::checkpoint(current.harness, &cursor, data, native.as_deref())?;
+                }
+            }
         }
-        let record = Record {
-            sequence: self.journal.last() + 1,
-            session_id: session.into(),
-            kind: kind.into(),
-            timestamp_ms: Some(now_ms()),
-            data,
-            native,
-        };
-        (self.journal.append(&serde_json::to_vec(&record)?))
-            .map_err(|error| io::Error::new(error.kind(), Unwritten(error)))?;
-        if kind != "parent_report" && kind != "push_report" {
-            self.loud = record.sequence;
+        let now = now_ms();
+        let base = self.journal.last();
+        let mut records = Vec::with_capacity(items.len());
+        let mut encoded = Vec::with_capacity(items.len());
+        for (i, (kind, data, native)) in items.into_iter().enumerate() {
+            let record = Record {
+                sequence: base + 1 + i as u64,
+                session_id: session.into(),
+                kind: kind.into(),
+                timestamp_ms: Some(now),
+                data,
+                native,
+            };
+            encoded.push(serde_json::to_vec(&record)?);
+            records.push(record);
         }
-        self.apply(&record)?;
-        if record.sequence >= self.snapshot_at + SNAPSHOT_EVERY {
-            self.save_snapshot();
+        let mut idx = 0;
+        let mut last_applied = None;
+        let all_slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        let mut pending = records.into_iter();
+        while idx < all_slices.len() {
+            let take = self.journal.chunk_len(&all_slices[idx..]);
+            let end = idx + take;
+            if let Err(error) = self.journal.append_batch(&all_slices[idx..end]) {
+                if let Some(seq) = last_applied {
+                    self.changed.send_replace(seq);
+                }
+                return Err(io::Error::new(error.kind(), Unwritten(error)));
+            }
+            for record in pending.by_ref().take(take) {
+                if record.kind != "parent_report" && record.kind != "push_report" {
+                    self.loud = record.sequence;
+                }
+                self.apply(&record)?;
+                last_applied = Some(record.sequence);
+                applied.push(record);
+            }
+            if let Some(seq) = last_applied
+                && seq >= self.snapshot_at + SNAPSHOT_EVERY
+            {
+                self.snapshot(seq);
+            }
+            idx = end;
         }
-        self.changed.send_replace(record.sequence);
-        Ok(record)
+        if let Some(seq) = last_applied {
+            self.changed.send_replace(seq);
+        }
+        Ok(())
     }
 }
 
@@ -1642,5 +1689,77 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(actual, expected, "\n{actual}\n");
+    }
+
+    #[test]
+    fn batch_crossing_snapshot_boundary_replays_cleanly_and_reports_partial_prefix() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-snap-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local.journal.set_wal(true);
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "s",
+                "native_identity",
+                json!({"id":"native","path":"/native.jsonl"}),
+                None,
+            )
+            .unwrap();
+        // Fast-forward just short of SNAPSHOT_EVERY in WAL chunks so the next batch straddles 20,000.
+        let fill: Vec<_> = (0..19_993).map(|_| ("tick", json!({}), None)).collect();
+        local.append_batch("s", fill, &mut Vec::new()).unwrap();
+        let line = "{\"x\":1}\n";
+        let step = line.len() as u64;
+        let native_batch: Vec<_> = (0u64..10)
+            .map(|i| {
+                (
+                    "native_record",
+                    json!({"offset": i * step}),
+                    Some(line.to_owned()),
+                )
+            })
+            .collect();
+        let mut applied = Vec::new();
+        local.append_batch("s", native_batch, &mut applied).unwrap();
+        assert_eq!(applied.len(), 10);
+        assert_eq!(local.snapshot_at, local.journal.last());
+        drop(local);
+
+        // Reopening from the snapshot must preserve exact cursor/offset and accept the next native_record.
+        let mut reopened = Local::open(&dir).unwrap();
+        assert_eq!(reopened.snapshot_at, reopened.journal.last());
+        assert_eq!(reopened.sessions["s"].native_offset, 10 * step);
+        reopened
+            .append(
+                "s",
+                "native_record",
+                json!({"offset": 10 * step}),
+                Some(line.to_owned()),
+            )
+            .unwrap();
+
+        // A multi-chunk batch that fails on chunk 2 still returns chunk 1's applied records in `applied`.
+        reopened.journal.started();
+        reopened.journal.set_wal(false);
+        let second_file = dir.join(format!("{:020}.record", reopened.journal.last() + 2));
+        fs::create_dir(&second_file).unwrap();
+        let mut partial = Vec::new();
+        let err = reopened.append_batch(
+            "s",
+            vec![("usage", json!({}), None), ("tick", json!({}), None)],
+            &mut partial,
+        );
+        assert!(err.is_err());
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].kind, "usage");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

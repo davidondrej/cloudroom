@@ -2384,7 +2384,7 @@ class MacJobs:
                 self.wanted = set(listed)
                 for key, core in listed.items():
                     if key not in streams or not streams[key].is_alive():
-                        streams[key] = threading.Thread(target=self.follow, args=(core, config['device']), daemon=True)
+                        streams[key] = threading.Thread(target=self.follow, args=(core, config['device'], config.get('computer')), daemon=True)
                         streams[key].start()
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 self.end_unwanted()  # Also when the list failed: it ends only what no listed stream keeps.
@@ -2473,7 +2473,7 @@ class MacJobs:
             shell.kill()  # As in end_unwanted.
         end(self.mark)
 
-    def follow(self, core, device):
+    def follow(self, core, device, computer=None):
         delay = 2
         while core.key in self.wanted:
             if lid_asleep():
@@ -2485,6 +2485,8 @@ class MacJobs:
                 request = urllib.request.Request(core.url + '/v1/mac/jobs?device=' + device + '&boot=' + MAC_BOOT + '&fetch=true&name='
                                                  + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true',
                                                  headers={**core.headers, 'Accept': 'text/event-stream'})
+                if computer:
+                    request.add_header('X-Cloudroom-Picker', computer)
                 with NET['opener'].open(request, timeout=45 if WINDOWS else 60) as stream:
                     set_keepalive(stream)
                     opened, delay, event = True, 2, None
@@ -2598,6 +2600,9 @@ class MacJobs:
                 refused, sandboxed = f"This {'computer' if WINDOWS else 'Mac'} can't make sure a read-only command leaves nothing running, so it did not run.", False
             mark = f'{self.boot}.{uuid.uuid4().hex[:16]}' if sandboxed else None  # Never the job's ID, which a sandbox can pick.
             login = (git_bash() or '') if WINDOWS else pwd.getpwuid(os.getuid()).pw_shell or '/bin/zsh'
+            # Shells that can't parse the sh lines below run them through the system shell instead (#3989).
+            if not WINDOWS and os.path.basename(login) in ('xonsh', 'nu', 'csh', 'tcsh', 'elvish', 'pwsh'):
+                login = '/bin/zsh' if sys.platform == 'darwin' else '/bin/sh'
             if WINDOWS and not login and not refused:
                 refused = ("This Windows computer has no Git for Windows, which runs cloud agents' commands there, so the command "
                            'did not run. Ask the user to install it from https://git-scm.com/download/win, then restart Cloudroom.')
@@ -3255,10 +3260,11 @@ def parked(folder, account):
     return folder.with_name(folder.name + '-' + (str(uuid.UUID(account)) if account else 'none'))
 
 
-def configure(folder, connection_file, activate, allow_private, mac_access=None, launcher=None, restart=False, own=False, grant=True):
+def configure(folder, connection_file, activate, allow_private, mac_access=None, launcher=None, restart=False, own=False, grant=True, computer=None):
     connection = private_json(connection_file)
     # Sandbox-only accounts have no VM address; their cores come from the website while awake.
     binding = [(connection.get('url') or 'sandboxes').rstrip('/'), (connection.get('account') or {}).get('id')]
+    computer = hashlib.sha256(f'{binding[1]}:{computer}'.encode()).hexdigest() if binding[1] and computer else None
     old = private_json(folder / 'config.json') if (folder / 'config.json').exists() else None
     # The same account may move from its VM to sandboxes. Another account never reuses this setup's key or device: its folder
     # waits beside this one, and an account that signs in again gets its own back, so sandboxes that slept through the
@@ -3301,7 +3307,7 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
             and old.get('allowPrivateSsh', False) == allow_private and old.get('macAccess') == mac_access
             and old.get('launcher') == launcher and old.get('binary') == binary and old.get('ownThreads', False) == own
             and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli
-            and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
+            and old.get('computer') == computer and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
         if WINDOWS:
             if running(folder):
                 return {'enabled': True}
@@ -3316,6 +3322,7 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
         temporary.write_bytes(source.read_bytes()); temporary.chmod(0o600); temporary.replace(target)
     config = {'device': old['device'] if old else uuid.uuid4().hex, 'binding': binding, 'connectionFile': str(connection_file),
               'allowPrivateSsh': allow_private, 'macAccess': mac_access, 'launcher': launcher, 'binary': binary, **({'ownThreads': True} if own else {}),
+              **({'computer': computer} if computer else {}),
               **({'shellPath': shell_path} if shell_path else {}), **({'website': trusted} if trusted else {}),
               **({'serverUrl': server_url} if server_url else {}), **({'roomCli': room_cli} if room_cli else {}),
               **({'extraCaCerts': extra} if extra else {})}
@@ -3342,6 +3349,7 @@ def main():
     parser.add_argument('--mac-access', choices=['on', *MAC_LEVELS], help='How much cloud agents may do on this Mac (ADR 0113, 0186); on means full')
     parser.add_argument('--launcher', type=Path, help='Signed Cloudroom executable that starts the macOS helper in Node mode')
     parser.add_argument('--restart', action='store_true', help='Restart a running helper even if its setup is unchanged')
+    parser.add_argument('--computer', help='Account-specific code from the local random picker ID')
     parser.add_argument('--own-threads', action='store_true', help='Cloudroom Dev: use only the sandboxes of threads this app woke')
     args = parser.parse_args()
     folder = args.directory.expanduser().resolve()
@@ -3352,7 +3360,7 @@ def main():
             raise ValueError('--connection is required')
         print(json.dumps(configure(folder, args.connection.expanduser().resolve(strict=True), not args.no_start, args.allow_private_ssh,
                                    'full' if args.mac_access == 'on' else args.mac_access,
-                                   str(args.launcher.resolve(strict=True)) if args.launcher else None, args.restart, args.own_threads, grant)))
+                                   str(args.launcher.resolve(strict=True)) if args.launcher else None, args.restart, args.own_threads, grant, args.computer)))
     elif args.command == 'run':
         run(folder)
     elif args.command in {'stop', 'pause'}:

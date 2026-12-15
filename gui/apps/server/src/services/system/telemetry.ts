@@ -10,6 +10,7 @@ import type { AppSurface, RequestAppSurface } from "@cloudroom/config/app-surfac
 import type { ServerLogger } from "../../types.js";
 import { isPublicPlugin } from "../plugins/plugin-registration.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
+import turnOrigins from "./turn-origins.json" with { type: "json" };
 import { modelName } from "./usage-analytics.js";
 
 export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
@@ -17,6 +18,17 @@ export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
 const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000, FEATURE_FLUSH_MS = 60 * 60_000;
 
 const telemetryAppSurfaceStorage = new AsyncLocalStorage<RequestAppSurface>();
+
+// The app records its best estimate. Reports reapply the latest rules to the original codes.
+function turnOrigin(properties: Record<string, unknown>): string {
+  for (const [field, groups] of Object.entries(turnOrigins)) {
+    const code = String(properties[field] ?? "");
+    for (const [origin, codes] of Object.entries(groups)) {
+      if (origin !== "unknown" && codes.includes(code)) return origin;
+    }
+  }
+  return "unknown";
+}
 
 /** Where a thread runs: on this computer, in its own cloud sandbox, or on the older shared cloud VM. */
 export type TelemetryExecution = "local" | "cloud_sandbox" | "cloud_vm";
@@ -180,6 +192,7 @@ export type TelemetryEvent =
         execution: TelemetryExecution; is_child_thread: boolean; provider: string; error_category: string; error_message: string | null; first_agent?: true;
         /** The provider's HTTP status and code, when it gave them. */
         http_status?: number; provider_code?: string;
+        failure_stage?: "before_accept" | "before_output" | "after_output";
         /** Local Hermes failures, measured from the latest request. */
         hermes_stage?: "before_accept" | "before_output" | "after_output";
         ms?: number; attempt?: number; model?: string | null; local_engine?: DownloadableLocalEngineId | null;
@@ -599,6 +612,9 @@ export async function createTelemetryService(
       send(name, { ...properties, plugin_id: pluginId });
     },
     capture(event: TelemetryEvent): void {
+      if (event.name === "turn_silent" || (event.name === "turn_failed" && event.properties.error_category !== "stopped")) {
+        return send(event.name, { ...event.properties, failure_origin: turnOrigin(event.properties) });
+      }
       send(event.name, ("properties" in event ? event.properties : undefined) ?? {});
     },
   };

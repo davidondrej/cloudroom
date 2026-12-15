@@ -69,8 +69,8 @@ const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
 const EARLY_FREE_PROMPTS = 5;
 const EARLY_FREE_OPEN_DAYS = 2;
-let cache: { key: string; at: number; value: PopupState } | null = null;
-let earlyLoopsRecheckedFor: string | null = null;
+let cache: { key: string; at: number; value: PopupState; freeReady: boolean } | null = null;
+let earlyReload: { key: string; promise: Promise<PopupState | null> } | null = null;
 
 const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   closed: POPUPS.filter((popup) => value.closed.includes(popup)),
@@ -210,24 +210,35 @@ const cacheKey = (deps: AppDeps, userId: string | null) => userId ? `${userId}:$
 
 export async function popupState(deps: AppDeps, fresh = false): Promise<PopupState | null> {
   const account = await cloudroom(deps).sandboxes.account();
+  const isFree = account !== null && cloudroom(deps).sandboxes.currentPlan() === "free";
   const key = cacheKey(deps, account?.userId ?? null);
-  if (cache?.key !== key || Date.now() - cache.at > (fresh ? FRESH_MS : RECHECK_MS)) {
+  const cached = cache;
+  if (!cached || cached.key !== key || Date.now() - cached.at > (fresh ? FRESH_MS : RECHECK_MS)) {
+    const freeReady = (cached?.key === key && cached.freeReady) || (isFree ? await freePlanLoopsReady(deps) : true);
     const value = await load(deps, account !== null);
-    if (!value) return cache?.key === key ? cache.value : null;
-    cache = { key, at: Date.now(), value };
-  } else if (
-    account &&
-    cloudroom(deps).sandboxes.currentPlan() === "free" &&
-    cache.value.planLoops === null &&
-    earlyLoopsRecheckedFor !== account.userId &&
-    await freePlanLoopsReady(deps)
-  ) {
-    // Re-read the website once per app run after Day-0 traction unlocks so the offer doesn't wait 10 minutes.
-    earlyLoopsRecheckedFor = account.userId;
-    const value = await load(deps, true);
-    if (value) cache = { key, at: Date.now(), value };
+    if (!value) return cached?.key === key ? cached.value : null;
+    cache = { key, at: Date.now(), value, freeReady };
+    return value;
   }
-  return cache.value;
+  if (earlyReload?.key === key) return (await earlyReload.promise) ?? cached.value;
+  if (isFree && cached.value.planLoops === null && !cached.freeReady && await freePlanLoopsReady(deps)) {
+    if (earlyReload?.key === key) return (await earlyReload.promise) ?? cached.value;
+    if (!cached.freeReady) {
+      // Re-read the website once after Day-0 traction unlocks so the offer doesn't wait 10 minutes.
+      cached.freeReady = true;
+      const promise = load(deps, true)
+        .then((value) => {
+          if (value) cache = { key, at: Date.now(), value, freeReady: true };
+          return value;
+        })
+        .finally(() => {
+          if (earlyReload?.promise === promise) earlyReload = null;
+        });
+      earlyReload = { key, promise };
+      return (await promise) ?? cached.value;
+    }
+  }
+  return cached.value;
 }
 
 const iso = (at: number) => new Date(at).toISOString();

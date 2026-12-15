@@ -1807,6 +1807,96 @@ exit 0
   }
 });
 
+// A token in the shared settings.json leaves `claude auth status` with no org: Add stops after Step 1 and says why,
+// and only a real org mismatch says "same Claude account" (#4668).
+it("Claude Add says why it can't confirm the account instead of calling it a mismatch", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const bin = path.join(dataDir, "bin");
+  await fs.mkdir(bin, { recursive: true });
+  const argsLog = path.join(dataDir, "claude-args.log");
+  const status = path.join(dataDir, "status.json");
+  await fs.writeFile(
+    path.join(bin, "claude"),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${argsLog}"
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&state=test"
+  sleep 0.2
+  echo "Login successful"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then cat "${status}"; exit 0; fi
+if [ "$1" = "setup-token" ]; then
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&step=2"
+  sleep 0.2
+  echo "${["sk", "ant", "oat01", "test".repeat(6)].join("-")} "
+  sleep 0.2
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+  vi.stubEnv("HOME", dataDir);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(dataDir, "native"));
+  let tokenOrg: string | null = null;
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(null, {
+        headers: tokenOrg ? { "anthropic-organization-id": tokenOrg } : {},
+      }),
+  );
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+  });
+  const add = async () => {
+    const { sessionId } = (await harness.callRpc("claude.start", null)) as {
+      sessionId: string;
+    };
+    let polled = { status: "pending", message: null as string | null };
+    await vi.waitFor(
+      async () => {
+        polled = (await harness.callRpc("claude.poll", {
+          sessionId,
+        })) as typeof polled;
+        expect(polled.status).toBe("error");
+      },
+      { timeout: 5_000 },
+    );
+    return polled.message;
+  };
+  try {
+    await plugin(bb);
+    await fs.writeFile(
+      status,
+      '{"loggedIn":true,"authMethod":"oauth_token","email":null,"orgId":null}',
+    );
+    expect(await add()).toContain(
+      "If ~/.claude/settings.json sets a token or key",
+    );
+    expect(await fs.readFile(argsLog, "utf8")).not.toContain("setup-token");
+    await fs.writeFile(
+      status,
+      '{"loggedIn":true,"email":"me@example.com","orgId":"org_me"}',
+    );
+    expect(await add()).toBe(
+      "Couldn't confirm which Claude account you approved. Try again.",
+    );
+    tokenOrg = "org_other";
+    expect(await add()).toBe(
+      "Both sign-ins must use the same Claude account. Start again.",
+    );
+    expect((await bb.storage.kv.get("accounts:v1")) ?? []).toEqual([]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 // Windows can't run agy's terminal sign-in, so Add and Approve for Cloud say so, even when the agy lookup misses an
 // installed agy or This Computer's probe has no email (#3437).
 it("Antigravity Add on Windows says it is macOS and Linux only, never to install agy", async () => {

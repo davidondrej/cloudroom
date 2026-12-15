@@ -69,6 +69,7 @@ export function WorkspaceFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   source,
   statusLabel,
   threadId,
@@ -83,6 +84,7 @@ export function WorkspaceFilePreviewTabContent({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   source: EnvironmentFilePreviewSource | null;
   statusLabel: WorkspaceFilePreviewStatusLabel | null;
   threadId?: string | null;
@@ -207,6 +209,7 @@ export function WorkspaceFilePreviewTabContent({
           onOpenInEditor ? () => onOpenInEditor(activePath) : undefined
         }
         onRevealInFinder={onRevealInFinder}
+        onOpenInBrowser={onOpenInBrowser}
         threadId={threadId}
       />
     );
@@ -228,6 +231,7 @@ export function WorkspaceFilePreviewTabContent({
         onSelectionAddToChat={onSelectionAddToChat}
         onOpenInEditor={onOpenInEditor}
         onRevealInFinder={onRevealInFinder}
+        onOpenInBrowser={onOpenInBrowser}
         statusLabel={statusLabel}
       />
     </AgentFileEditContext.Provider>
@@ -324,6 +328,7 @@ export function HostFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   onDownload,
   threadId,
 }: {
@@ -336,6 +341,7 @@ export function HostFilePreviewTabContent({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
   threadId: string;
 }) {
@@ -367,6 +373,7 @@ export function HostFilePreviewTabContent({
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
+      onOpenInBrowser={onOpenInBrowser}
       onDownload={onDownload}
       statusLabel={null}
     />
@@ -423,6 +430,7 @@ export function ThreadStorageFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   threadId,
 }: {
   activePath: string;
@@ -433,6 +441,7 @@ export function ThreadStorageFilePreviewTabContent({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   threadId: string;
 }) {
   const q = useThreadStorageFilePreview(threadId, activePath, {
@@ -461,6 +470,7 @@ export function ThreadStorageFilePreviewTabContent({
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
+      onOpenInBrowser={onOpenInBrowser}
       statusLabel={null}
     />
   );

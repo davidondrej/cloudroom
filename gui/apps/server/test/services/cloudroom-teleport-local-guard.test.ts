@@ -1,3 +1,5 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { cloudroomThreads, projectSources, threads } from "@cloudroom/db";
@@ -5,8 +7,9 @@ import { ApiError } from "../../src/errors.js";
 import { CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { saveTeleportProgress } from "../../src/services/cloudroom/store.js";
-import { seedEnvironment, seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
+import { seedEnvironment, seedHost, seedPrimaryHost, seedThreadFixture, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
 
 vi.mock("../../src/services/cloudroom/teleport-local.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../src/services/cloudroom/teleport-local.js")>(),
@@ -108,5 +111,63 @@ it("Teleport to Local refuses with a clear 409 only when Core confirms an older 
     expect(await teleport()).not.toMatchObject({ message: expect.stringContaining("session is gone") });
     expect(client.sessionWorkspace).toHaveBeenCalled();
     expect(harness.db.select().from(threads).where(eq(threads.id, thread.id)).get()?.executionTarget).toBe("cloud");
+  });
+});
+
+it("checks the Cloud Pi and OpenCode models before stopping, including on older Cores (#4397)", async ({ onTestFinished }) => {
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  await withTestHarness(async (harness) => {
+    const home = harness.deps.config.dataDir;
+    vi.stubEnv("PI_CODING_AGENT_DIR", home);
+    const setup = (baseUrl: string) => writeFile(join(home, "models.json"), JSON.stringify({ providers: { "my-gpu": { baseUrl } } }));
+    const { thread, environment } = seedThreadFixture(harness, { thread: { providerId: "pi" } });
+    seedThreadRuntimeState(harness.deps, { threadId: thread.id, environmentId: environment.id, providerThreadId: "native", model: "llamacpp/qwen" });
+    const pi = { id: "pi", model: "default", provider_selection: true, teleport_provider: false };
+    const opencode = { id: "opencode", model: "default", models: [{ model: "openai/chat", reasoning_levels: ["high"] }] };
+    const client = {
+      capabilities: async () => ({ version: 1, repository: "/repo", stop: true, resume: true, launch_settings: true, harnesses: [pi, opencode] }),
+      checkTeleport: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    vi.spyOn(cloudroom(harness.deps), "teleportClient").mockResolvedValue(client as unknown as CloudroomClient);
+    const check = async (model?: string) => {
+      const result = harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(model ? { action: "check", model, reasoning: "high" } : { action: "start" }),
+      });
+      const size = await waitForQueuedCommand(harness, ({ command }) => command.type === "thread.teleport");
+      await reportQueuedCommandSuccess(harness, size, { files: [] });
+      const response = await result;
+      return { status: response.status, body: await response.json() };
+    };
+    const unavailable = { status: 409, body: { code: "teleport_model_unavailable" } };
+    await expect(check()).resolves.toMatchObject(unavailable);
+    await expect(check("ollama/qwen")).resolves.toMatchObject(unavailable);
+    await expect(check("no-provider")).resolves.toMatchObject(unavailable);
+    for (const host of [
+      "127.0.0.1:8080", "localhost", "0.0.0.0", "10.2.3.4", "172.16.0.1", "192.168.2.1", "169.254.1.2",
+      "[::]", "[::1]", "[::ffff:127.0.0.1]", "[fe80::1]", "[fc00::1]", "gpu.local",
+    ]) {
+      await setup(`http://${host}/v1`);
+      await expect(check("my-gpu/custom chat")).resolves.toMatchObject(unavailable);
+    }
+    expect(client.checkTeleport).not.toHaveBeenCalled();
+    await setup("https://172.32.0.1/v1");
+    await expect(check("my-gpu/custom chat")).resolves.toMatchObject({ status: 200 });
+    // An older Core without a catalog can't be asked: its VM commands can't see keys saved in Cloud environment settings.
+    await expect(check("openrouter/vendor/chat")).resolves.toMatchObject({ status: 200, body: { model: "openrouter/vendor/chat" } });
+    expect(client.checkTeleport.mock.lastCall?.[0]).not.toHaveProperty("provider");
+    Object.assign(pi, { models: [{ model: "anthropic/chat", reasoning_levels: ["high"] }] });
+    await expect(check("openrouter/vendor/chat")).resolves.toMatchObject(unavailable);
+    await expect(check("anthropic/chat")).resolves.toMatchObject({ status: 200 });
+    pi.teleport_provider = true;
+    client.checkTeleport.mockResolvedValueOnce({ ok: false, code: "model_unavailable", error: "Unavailable" });
+    await expect(check("openrouter/vendor/chat")).resolves.toMatchObject(unavailable);
+    expect(client.checkTeleport.mock.lastCall?.[0]).toMatchObject({ provider: "openrouter", model: "vendor/chat" });
+
+    harness.db.update(threads).set({ providerId: "acp-opencode" }).where(eq(threads.id, thread.id)).run();
+    await expect(check("ollama/qwen")).resolves.toMatchObject(unavailable);
+    await expect(check("missing/chat")).resolves.toMatchObject(unavailable);
+    await expect(check("openai/chat")).resolves.toMatchObject({ status: 200 });
+    await expect(check("acp-default")).resolves.toMatchObject({ status: 200 });
   });
 });

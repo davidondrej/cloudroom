@@ -509,7 +509,11 @@ pub(super) fn journal_bytes(directory: &Path) -> Option<u64> {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.ends_with(".record") || name.ends_with(".jsonl.gz") || name == "snapshot.json" {
+        if name.ends_with(".record")
+            || name.ends_with(".wal")
+            || name.ends_with(".jsonl.gz")
+            || name == "snapshot.json"
+        {
             bytes += entry.metadata().ok()?.blocks() * 512;
         }
     }

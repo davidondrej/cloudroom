@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 205
+
+Sandboxes grow while they run (2026-12-15)
+
+### Changes
+
+- Cloud agents can give their sandbox more CPU and memory in place with room-cli, once you approve.
+- When an agent refuses a request, one click continues the thread on Uncensored.
+- The Mac picker groups installs by computer and remembers your computer across reinstalls, and mac run works with xonsh, nu, and csh login shells.
+- File previews open local HTML files in your browser instead of an error page.
+- Security fixes.
+
 ## 204
 
 Loops follow the newest models (2026-12-15)

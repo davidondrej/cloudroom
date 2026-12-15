@@ -269,12 +269,14 @@ function UsageLine({
   prefix = null,
   usedPercent,
   detail,
+  trailingSlot = false,
 }: {
   last: boolean;
   label: string;
   prefix?: string | null;
   usedPercent: number;
   detail: string;
+  trailingSlot?: boolean;
 }) {
   return (
     <span className="@container flex items-center gap-[7px] whitespace-nowrap">
@@ -297,12 +299,13 @@ function UsageLine({
       >
         {Math.round(usedPercent)}%
       </span>
-      {/* Starts at the 10ch the bar leaves it, so a long detail truncates instead of squeezing the bar. */}
+      {/* Starts at the 10ch the bar leaves it, so a long detail truncates instead of squeezing the bar. A row's
+          chevron sits over the detail's last 20px, inside it, so every row sizes the same and its bar lines up (#3908). */}
       <span
         aria-hidden="true"
         className="ml-[1ch] min-w-0 grow basis-[10ch] truncate tabular-nums text-subtle-foreground"
       >
-        {detail}
+        {trailingSlot ? <span className="block truncate pr-5">{detail}</span> : detail}
       </span>
     </span>
   );
@@ -385,10 +388,7 @@ function UsageWindow({
   const row = (
     <button
       type="button"
-      className={cn(
-        "block rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
-        trailing ? "min-w-0 flex-1" : "w-full",
-      )}
+      className="block w-full rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
       title={`${window.label} · ${reset ?? "Reset time not reported"}`}
       aria-label={`${window.label}: ${value}. ${reset ?? "Reset time not reported"}`}
       aria-expanded={showReset}
@@ -400,6 +400,7 @@ function UsageWindow({
         prefix={prefix}
         usedPercent={window.usedPercent}
         detail={countdown ?? "—"}
+        trailingSlot={Boolean(trailing)}
       />
       {showReset ? (
         <span className="block whitespace-normal pl-3.5 text-subtle-foreground">
@@ -411,9 +412,9 @@ function UsageWindow({
   );
   if (!trailing) return row;
   return (
-    <div className="flex items-start">
+    <div className="relative">
       {row}
-      {trailing}
+      <div className="absolute right-0 top-0">{trailing}</div>
     </div>
   );
 }

@@ -1,18 +1,27 @@
+export type SplitSide = "left" | "right" | "top" | "bottom";
+export type SplitPath = readonly number[];
+
+export interface ThreadPaneContent {
+  kind: "thread";
+  projectId: string;
+  threadId: string;
+}
+
+export interface NewThreadPaneContent {
+  kind: "new-thread";
+}
+
+export interface PluginPanelPaneContent {
+  kind: "plugin-panel";
+  pluginId: string;
+  panelPath: string;
+  subPath: string;
+}
+
 export type PaneContent =
-  | {
-      kind: "thread";
-      projectId: string;
-      threadId: string;
-    }
-  | {
-      kind: "new-thread";
-    }
-  | {
-      kind: "plugin-panel";
-      pluginId: string;
-      panelPath: string;
-      subPath: string;
-    };
+  | ThreadPaneContent
+  | NewThreadPaneContent
+  | PluginPanelPaneContent;
 
 export interface PaneNode {
   type: "pane";
@@ -33,6 +42,3 @@ export interface SplitLayout {
   root: LayoutNode;
   focusedPaneId: string;
 }
-
-export type SplitSide = "left" | "right" | "top" | "bottom";
-export type SplitPath = readonly number[];

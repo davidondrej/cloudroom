@@ -93,6 +93,8 @@ def cli_error(e):
         errors = [line[7:].strip() for line in lines if line.startswith("Error: ") and line[7:].strip()]
         fallback = [line for line in lines if line != "Error:"]
         return errors[-1] if errors else (fallback[-1] if fallback else f"room-cli exited with status {e.returncode}")
+    if isinstance(e, OSError):  # a reader prompt or slice that is gone (#3494); its path, never its text
+        return f"{e.strerror or 'could not open'}: {e.filename}" if e.filename else str(e)
     return "room-cli returned unreadable output"
 
 
@@ -100,7 +102,7 @@ def start_all(d, state, names, status=None):
     for n in names:
         try:
             got = start(d, state, n)
-        except (subprocess.CalledProcessError, ValueError) as e:  # never print e: it holds the spawn command and its chat-containing prompt (#2376)
+        except (subprocess.CalledProcessError, ValueError, OSError) as e:  # never print e: it holds the spawn command and its chat-containing prompt (#2376)
             why = cli_error(e)
             fix = "Cloud readers need Cloudroom sign-in: ask the user to sign in, then run" if "sign in" in why.lower() and "cloudroom" in why.lower() else "Run"
             sys.exit(f"Reader {n} could not start: {why}\n{len(state['readers'])} reader threads created. {fix} the same command again: it starts only the missing readers.")
@@ -287,7 +289,7 @@ def wait(d, limit=540):
                 try:
                     status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
                     continue
-                except (subprocess.CalledProcessError, ValueError) as e:  # Cloud unreachable or start refused; never print e: it holds the prompt (#2376)
+                except (subprocess.CalledProcessError, ValueError, OSError) as e:  # Cloud unreachable, start refused or prompt gone; never print e: it holds the prompt (#2376)
                     stuck = True
                     r["refused"] = cli_error(e)
             # the last try: an answer with no line (a usage limit message) is a failed reader (#2515)

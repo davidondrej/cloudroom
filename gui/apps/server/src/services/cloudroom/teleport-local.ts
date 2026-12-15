@@ -54,7 +54,7 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread-storage.js";
 import { cloudroom } from "./commands.js";
-import { RECORD_VALUES, values, type CloudroomClient } from "./client.js";
+import { CloudroomError, RECORD_VALUES, values, type CloudroomClient } from "./client.js";
 import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
 import { sessionNotFound, telemetryErrorCode } from "./protocol.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -197,7 +197,15 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   await frozen?.check();
 
   onStage("stop");
-  await cloudroom(deps).control(threadId, "stop");
+  try {
+    await cloudroom(deps).control(threadId, "stop");
+  } catch (error) {
+    const cause = error instanceof ApiError ? error.cause : error;
+    if (!(cause instanceof CloudroomError && cause.status === 409 && cause.message.endsWith("process unavailable; history does not restore execution"))) throw error;
+    // Closed sessions get the same refusal. Only a crashed agent with no turn left can be rescued.
+    const session = await client.session(saved.sessionId);
+    if (session.current_request !== null || (session.state !== "process_lost" && session.state !== "failed")) throw error;
+  }
   await waitUntilStopped(client, saved.sessionId);
   onStage("download");
   step("downloading");

@@ -26,7 +26,7 @@ export type TeleportStatus = {
   output_started: boolean; error: string | null; error_detail?: string | null; workspace: string;
   files: { index: number; offset: number; complete: boolean; path: string | null }[];
 };
-export type TeleportCheck = { harness: Harness; model: string; reasoning: string | null; service_tier: string | null };
+export type TeleportCheck = { harness: Harness; model: string; provider?: string; reasoning: string | null; service_tier: string | null };
 export type TeleportCheckResult = { ok: true } | {
   ok: false; code: "harness_not_configured" | "login_required" | "models_unavailable" | "model_unavailable" | "setting_unavailable" | "probe_failed";
   error: string; models: { model: string; reasoning_levels: string[] }[] | null;

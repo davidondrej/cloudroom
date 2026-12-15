@@ -180,6 +180,7 @@ export const capabilitiesSchema = z.object({
     model: z.string(),
     provider: z.string().nullable().optional(),
     provider_selection: z.boolean().default(false),
+    teleport_provider: z.boolean().optional(),
     reasoning_levels: z.array(z.string()).default(["none", "minimal", "low", "medium", "high", "xhigh"]),
     models: z.array(z.object({
       model: z.string(),

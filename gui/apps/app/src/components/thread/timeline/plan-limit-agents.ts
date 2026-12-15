@@ -1,5 +1,6 @@
 import { createContext, type ComponentType, type CSSProperties } from "react";
 import { useQueries } from "@tanstack/react-query";
+import type { ModelInfo } from "@cloudroom/domain";
 import {
   reasoningLevelSchema,
   sameLevelModel,
@@ -33,6 +34,8 @@ export interface PlanLimitModel {
   modelLabel: string;
   reasoningLevel: ReasoningLevel;
   reasoningLabel: string;
+  /** Optional muted right-side hint in a model menu (e.g. "Recommended · ~3 cr"). */
+  detail?: string | null;
 }
 
 export interface PlanLimitAgent extends PlanLimitModel {
@@ -85,6 +88,11 @@ const SIGNED_OUT = new Set(["not_installed", "unauthenticated", "expired"]);
 /** Cloudroom's own agent (plugins/provider-cloudroom-agent, docs/scopes/cloudroom-agent.md). It needs no plan of the
  *  user's, so the card offers it with a button of its own, beside the agents they already pay for. */
 export const CLOUDROOM_AGENT_ID = "cloudroom-agent";
+/** Cloudroom's Uncensored harness (plugins/provider-uncensored, docs/scopes/uncensored.md): shown as its own split
+ *  button on refusals and plan limits, defaulting to DeepSeek 1214 and gated through UncensoredGateDialog. */
+export const UNCENSORED_AGENT_ID = "uncensored";
+export const UNCENSORED_DEFAULT_MODEL =
+  "uncensored/deepseek-v4-1-flash-1214-uncensored";
 
 /** Every other signed-in agent this thread can switch to, each on its matching model, the Claude ↔ Codex pair first. */
 export function usePlanLimitAgents(threadId: string) {
@@ -193,23 +201,47 @@ export function usePlanLimitAgents(threadId: string) {
         });
         if (!pick.selectedModel) return null;
         const label = pick.activeModel?.displayName || pick.selectedModel;
+        const isUncensored = provider.id === UNCENSORED_AGENT_ID;
         return {
           model: pick.selectedModel,
-          modelLabel: stripModelBrandPrefix(label, provider.strings?.brandPrefix),
+          modelLabel: isUncensored
+            ? uncensoredModelLabel(pick.selectedModel, label)
+            : stripModelBrandPrefix(label, provider.strings?.brandPrefix),
           reasoningLevel: pick.reasoningLevel,
           reasoningLabel: reasoningLevelLabel(pick.reasoningLevel, provider),
+          ...(isUncensored
+            ? {
+                detail: uncensoredModelDetail(
+                  pick.selectedModel,
+                  pick.activeModel?.modelInfo?.creditsPer1M,
+                ),
+              }
+            : {}),
         };
       };
-      // The same model when this agent has it (Opus 5.5 in Cursor or Antigravity), else the Claude ↔ Codex pair.
-      const same = models.find(
-        (entry) => baseModel(entry.model) === baseModel(currentModel),
-      )?.model;
-      const pick = option(
-        same ??
-          sameLevelModel(currentModel, providerId, provider.id, models) ??
-          "",
-      );
+      // Uncensored defaults to DeepSeek 1214 when offered; other agents prefer the same model or Claude ↔ Codex pair.
+      const preferredModel =
+        provider.id === UNCENSORED_AGENT_ID
+          ? (models.find((entry) => entry.model === UNCENSORED_DEFAULT_MODEL)
+              ?.model ?? "")
+          : (models.find(
+              (entry) => baseModel(entry.model) === baseModel(currentModel),
+            )?.model ??
+            sameLevelModel(currentModel, providerId, provider.id, models) ??
+            "");
+      const pick = option(preferredModel);
       if (!pick) return [];
+      const orderedModels =
+        provider.id === UNCENSORED_AGENT_ID
+          ? [
+              ...models.filter(
+                (entry) => entry.model === UNCENSORED_DEFAULT_MODEL,
+              ),
+              ...models.filter(
+                (entry) => entry.model !== UNCENSORED_DEFAULT_MODEL,
+              ),
+            ]
+          : models;
       return [
         {
           providerId: provider.id,
@@ -218,7 +250,7 @@ export function usePlanLimitAgents(threadId: string) {
           tint: getProviderIconTintStyle(provider),
           ...pick,
           resetsAt: resetOf(provider.id, pick.model),
-          models: models.flatMap((entry) => option(entry.model) ?? []),
+          models: orderedModels.flatMap((entry) => option(entry.model) ?? []),
         },
       ];
     })
@@ -232,7 +264,12 @@ export function usePlanLimitAgents(threadId: string) {
     (provider) => provider.id === CLOUDROOM_AGENT_ID,
   );
   const own = agents.find((agent) => agent.providerId === CLOUDROOM_AGENT_ID);
-  const planAgents = agents.filter((agent) => agent !== own);
+  const uncensored = agents.find(
+    (agent) => agent.providerId === UNCENSORED_AGENT_ID,
+  );
+  const planAgents = agents.filter(
+    (agent) => agent !== own && agent !== uncensored,
+  );
   return {
     thread,
     environmentId,
@@ -251,6 +288,8 @@ export function usePlanLimitAgents(threadId: string) {
     agents: planAgents,
     /** Cloudroom Agent, once the thread's own model is known: the switch keeps its reasoning level. */
     cloudroomAgent: currentModelLoaded ? (own ?? null) : null,
+    /** Uncensored harness, shown as its own split button on refusals and plan limits. */
+    uncensoredAgent: currentModelLoaded ? (uncensored ?? null) : null,
     /** Its plugin is on, but the agent is not installed on this computer yet: the card installs it first. */
     cloudroomAgentMissing:
       catalogs[ownIndex]?.data?.modelLoadError?.code === "missing_executable",
@@ -273,4 +312,31 @@ function baseModel(model: string): string {
 
 function providerIcon(provider: ProviderInfo): ProviderIconComponent {
   return getProviderIconInfo("agent", provider.id, provider).icon;
+}
+
+function uncensoredModelLabel(model: string, displayName: string): string {
+  if (model === UNCENSORED_DEFAULT_MODEL) return "DeepSeek 1214";
+  return displayName.replace(/\s+(?:Uncensored|Abliterated)$/iu, "").trim();
+}
+
+function uncensoredModelDetail(
+  model: string,
+  creditsPer1M: ModelInfo["creditsPer1M"] | undefined,
+): string | null {
+  const cost = creditsPer1M ? shortTurnCredits(creditsPer1M) : null;
+  if (model === UNCENSORED_DEFAULT_MODEL) {
+    return cost ? `Recommended · ${cost}` : "Recommended";
+  }
+  return cost;
+}
+
+function shortTurnCredits(
+  creditsPer1M: NonNullable<ModelInfo["creditsPer1M"]>,
+): string {
+  const raw =
+    creditsPer1M.input * 0.0018 +
+    creditsPer1M.output * 0.00075 +
+    (creditsPer1M.cachedInput ?? 0) * 0.005;
+  if (raw < 1) return "<1 cr";
+  return `~${Math.round(raw).toLocaleString("en-US")} cr`;
 }

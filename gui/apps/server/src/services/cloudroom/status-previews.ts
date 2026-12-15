@@ -214,7 +214,7 @@ export class CloudStatusPreviews {
     const epoch = this.rt.epoch;
     void this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch || !await previewsSetUp(this.rt.host.deps)) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch((error: unknown) => { if (epoch === this.rt.epoch) { this.previewIssue = publicError(error); this.previewFailedAt = Date.now(); } });
   }
@@ -226,7 +226,7 @@ export class CloudStatusPreviews {
     this.previewRetryAt = Date.now() + 30_000;
     return this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch(async (error: unknown) => {
       if (epoch !== this.rt.epoch) return;

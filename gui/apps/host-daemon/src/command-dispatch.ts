@@ -838,6 +838,7 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
     withResolvedBridgeLaunch(command, options, (args) =>
       options.listModels({
         ...args,
+        ...(Object.keys(command.env).length > 0 ? { env: command.env } : {}),
         ...(command.restart ? { restart: true } : {}),
         ...(command.fresh ? { fresh: true } : {}),
       }),
