@@ -89,7 +89,7 @@ Check one with `docker inspect room-<id> --format '{{.HostConfig.Runtime}}'`.
   The host only spends what the guest touches.
 - `/dev/shm` inside follows Docker's `ShmSize`, as under runc.
 - Each sandbox VM gets `default_vcpus` CPUs, 1 by default, while a runc sandbox can use all of the VM's CPUs.
-  Use 2: it halves a wake, and an agent's builds get a second CPU.
+  Use 2: wakes got much shorter (below), and an agent's builds get a second CPU.
   Copy `/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml` to `/etc/kata-containers/runtime-rs/configuration.toml` and set `default_vcpus = 2` there; it applies to sandboxes started after the change.
 - Waking a sandbox takes longer than under runc, since a kernel boots and Core starts on fewer CPUs.
   Measured on a 4-core VM with 2 vCPUs per sandbox: a resume takes about 7 s and a first wake about 10 s, against about 1 s and 2.5 s under runc.
