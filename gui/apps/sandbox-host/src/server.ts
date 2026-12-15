@@ -1,4 +1,5 @@
 // sandbox-host's HTTP server: the website's /api/desktop/* API for one user, plus the sign-in page.
+import { existsSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -29,6 +30,8 @@ import {
 /** Login uploads carry whole auth files; 1 MiB is ample. */
 const MAX_BODY = 1024 * 1024;
 const PREFIX = "/api/desktop/";
+/** Kata starts each sandbox as a VM through KVM. */
+export const KVM_DEVICE = "/dev/kvm";
 
 export type RunningServer = {
   host: Host;
@@ -40,7 +43,13 @@ export type RunningServer = {
 type Log = { path: string; action?: string; thread?: string };
 
 function health(host: Host): unknown {
-  return { ok: true, mode: host.config.mode, driver: host.config.driver };
+  return {
+    ok: true,
+    mode: host.config.mode,
+    driver: host.config.driver,
+    runtime: host.config.driver === "kata" ? host.config.kataRuntime : "runc",
+    kvm: existsSync(KVM_DEVICE),
+  };
 }
 
 async function route(

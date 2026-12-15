@@ -1,18 +1,27 @@
 // The Docker driver against a real Docker daemon. Skipped where /var/run/docker.sock is missing.
+// The kata cases run only where Docker lists a "kata" runtime (deploy/kata.md).
 import { createServer } from "node:net";
+import { release } from "node:os";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULTS } from "../src/config.js";
+import type { CreateOpts } from "../src/driver/index.js";
 import { DockerDriver, named } from "../src/driver/docker.js";
 import { hasDocker } from "./helpers.js";
 
-const NAME = `room-drivertest${process.pid}`;
-const RACE = [
-  `room-drivertesta${process.pid}`,
-  `room-drivertestb${process.pid}`,
-];
+const runtimes = hasDocker ? await new DockerDriver().runtimes() : [];
 
-describe.skipIf(!hasDocker)("Docker driver (runc)", () => {
-  const driver = new DockerDriver();
+function driverCases(runtime: "runc" | "kata") {
+  const NAME = `room-drivertest-${runtime}${process.pid}`;
+  const RACE = [
+    `room-drivertesta-${runtime}${process.pid}`,
+    `room-drivertestb-${runtime}${process.pid}`,
+  ];
+  const driver = new DockerDriver({ name: runtime });
+  const sandboxOpts: CreateOpts = {
+    image: DEFAULTS.image,
+    memoryBytes: 1024 ** 3,
+    ...(runtime === "kata" ? { runtime } : {}),
+  };
 
   beforeAll(async () => {
     await driver.pull(DEFAULTS.image);
@@ -23,8 +32,8 @@ describe.skipIf(!hasDocker)("Docker driver (runc)", () => {
   });
 
   it("gives two drivers' sandboxes different ports", async () => {
-    const other = new DockerDriver();
-    const opts = { image: DEFAULTS.image, memoryBytes: 1024 ** 3 };
+    const other = new DockerDriver({ name: runtime });
+    const opts = sandboxOpts;
     await Promise.all([
       driver.create(RACE[0]!, opts),
       other.create(RACE[1]!, opts),
@@ -41,7 +50,7 @@ describe.skipIf(!hasDocker)("Docker driver (runc)", () => {
   it.skipIf(process.platform !== "linux")(
     "moves a new sandbox to another port when its own was taken before the first start",
     async () => {
-      const opts = { image: DEFAULTS.image, memoryBytes: 1024 ** 3 };
+      const opts = sandboxOpts;
       await driver.create(RACE[0]!, opts);
       // Learn the lowest free port, make the sandbox again on it, then hold it as another program would.
       const planned = await driver.start(RACE[0]!);
@@ -65,7 +74,7 @@ describe.skipIf(!hasDocker)("Docker driver (runc)", () => {
   );
 
   it("creates, starts, execs, writes, reads, stops and removes a sandbox", async () => {
-    const opts = { image: DEFAULTS.image, memoryBytes: 1024 ** 3 };
+    const opts = sandboxOpts;
     expect(await driver.status(NAME)).toBe("missing");
     expect(await driver.create(NAME, opts)).toEqual({ created: true });
     expect(await driver.create(NAME, opts)).toEqual({ created: false });
@@ -145,7 +154,26 @@ describe.skipIf(!hasDocker)("Docker driver (runc)", () => {
     expect(await driver.status(NAME)).toBe("missing");
     await driver.remove(NAME);
   }, 120_000);
-});
+
+  // Under Kata the sandbox has its own kernel; under runc it shares the host's.
+  it("runs on its own kernel only under kata", async () => {
+    await driver.create(NAME, sandboxOpts);
+    try {
+      await driver.start(NAME);
+      const inside = (await driver.exec(NAME, "uname -r")).output?.trim();
+      expect(inside).toBeTruthy();
+      if (runtime === "kata") expect(inside).not.toBe(release());
+      else if (process.platform === "linux") expect(inside).toBe(release());
+    } finally {
+      await driver.remove(NAME);
+    }
+  }, 120_000);
+}
+
+describe.skipIf(!hasDocker)("Docker driver (runc)", () => driverCases("runc"));
+describe.skipIf(!runtimes.includes("kata"))("Docker driver (kata)", () =>
+  driverCases("kata"),
+);
 
 it("rejects names that are not sandbox names", () => {
   expect(() => named("room-../x")).toThrow("Invalid sandbox name");

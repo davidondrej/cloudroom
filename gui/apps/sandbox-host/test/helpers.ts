@@ -16,6 +16,10 @@ const passwordHash = hashPassword(PASSWORD);
 
 export const hasDocker = existsSync("/var/run/docker.sock");
 
+/** The driver real-Docker tests run under: SANDBOX_HOST_TEST_DRIVER=kata on a Kata host, else runc. */
+export const TEST_DRIVER: "runc" | "kata" =
+  process.env.SANDBOX_HOST_TEST_DRIVER === "kata" ? "kata" : "runc";
+
 export type TestHost = {
   url: string;
   account: Account;
@@ -37,6 +41,7 @@ export async function startHost(
   if (!options.dataDir) {
     await writeJson(join(dataDir, "config.json"), {
       ...DEFAULTS,
+      driver: TEST_DRIVER,
       listen: "127.0.0.1:0",
       publicOrigin: "http://127.0.0.1:8790",
       email: "owner@example.invalid",

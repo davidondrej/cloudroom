@@ -10,7 +10,7 @@ import { HttpError } from "../src/http.js";
 import { Logins } from "../src/logins.js";
 import { containerName } from "../src/sandboxes.js";
 import { FakeDriver } from "./fake-driver.js";
-import { hasDocker, startHost, type TestHost } from "./helpers.js";
+import { hasDocker, startHost, TEST_DRIVER, type TestHost } from "./helpers.js";
 
 // Fake, never valid.
 const CLAUDE = JSON.stringify({
@@ -161,14 +161,11 @@ it("writes the logins into a sandbox at wake, and a changed one into every awake
 /** Where Core keeps the Claude token: claude::token_path in core/src/runtime/claude.rs, under the image's state dir. */
 const CORE_CLAUDE_TOKEN = "/var/lib/cloudroom/history/claude-oauth-token";
 
-describe.skipIf(!hasDocker)("logins in a real sandbox (runc)", () => {
+describe.skipIf(!hasDocker)(`logins in a real sandbox (${TEST_DRIVER})`, () => {
   it("gives a new sandbox's Core the uploaded Claude token", async () => {
-    const driver = new DockerDriver();
+    const driver = new DockerDriver({ name: TEST_DRIVER });
     await driver.pull(DEFAULTS.image);
-    const host = await startHost(
-      { mode: "sandboxes", driver: "runc" },
-      { driver },
-    );
+    const host = await startHost({ mode: "sandboxes" }, { driver });
     hosts.push(host);
     const thread = `thr_login_docker${process.pid}`;
     try {

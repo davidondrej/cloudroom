@@ -1,7 +1,9 @@
 // sandbox-host's replies, judged by the app's own SandboxDirectory and its schemas.
+import { existsSync } from "node:fs";
 import { afterEach, expect, it } from "vitest";
 import { CloudroomError } from "../../server/src/services/cloudroom/client.js";
 import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.js";
+import { kataMissing } from "../src/config.js";
 import { STUBS } from "../src/contract/stubs.js";
 import { basic, desktopCall, startHost, type TestHost } from "./helpers.js";
 
@@ -123,11 +125,37 @@ it("accepts the VM Core token for onboarding and the preview helper only", async
 });
 
 it("serves health without auth", async () => {
-  const target = await host();
+  const target = await host({ driver: "runc" });
   const response = await fetch(`${target.url}/health`);
   expect(await response.json()).toEqual({
     ok: true,
     mode: "vm",
     driver: "runc",
+    runtime: "runc",
+    kvm: existsSync("/dev/kvm"),
   });
+});
+
+it("reports the Kata runtime in health", async () => {
+  const target = await host({ driver: "kata", kataRuntime: "kata-test" });
+  const response = await fetch(`${target.url}/health`);
+  expect(await response.json()).toMatchObject({
+    driver: "kata",
+    runtime: "kata-test",
+  });
+});
+
+it("names everything a kata host lacks before it starts", () => {
+  const kata = { driver: "kata" as const, kataRuntime: "kata" };
+  expect(kataMissing({ ...kata, driver: "runc" }, [], false)).toBeNull();
+  expect(kataMissing(kata, ["runc", "kata"], true)).toBeNull();
+  expect(kataMissing(kata, ["runc"], true)).toBe(
+    'driver "kata" cannot start: Docker has no "kata" runtime (it has: runc). See deploy/kata.md.',
+  );
+  expect(kataMissing(kata, ["runc", "kata"], false)).toBe(
+    'driver "kata" cannot start: /dev/kvm is missing, so this machine cannot run VMs. See deploy/kata.md.',
+  );
+  expect(kataMissing(kata, [], false)).toBe(
+    'driver "kata" cannot start: Docker has no "kata" runtime (it has: none); /dev/kvm is missing, so this machine cannot run VMs. See deploy/kata.md.',
+  );
 });

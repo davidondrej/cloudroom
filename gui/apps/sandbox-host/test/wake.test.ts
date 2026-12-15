@@ -6,20 +6,20 @@ import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.
 import { DEFAULTS } from "../src/config.js";
 import { DockerDriver } from "../src/driver/docker.js";
 import { containerName } from "../src/sandboxes.js";
-import { hasDocker, startHost, type TestHost } from "./helpers.js";
+import { hasDocker, startHost, TEST_DRIVER, type TestHost } from "./helpers.js";
 
 const PROJECT = { id: "proj_test", repository: null, folder: "test" };
 const THREAD_A = `thr_test_a${process.pid}`;
 const THREAD_B = `thr_test_b${process.pid}`;
 
-describe.skipIf(!hasDocker)("wake (runc)", () => {
-  const driver = new DockerDriver();
+describe.skipIf(!hasDocker)(`wake (${TEST_DRIVER})`, () => {
+  const driver = new DockerDriver({ name: TEST_DRIVER });
   let host: TestHost;
   let directory: SandboxDirectory;
 
   beforeAll(async () => {
     await driver.pull(DEFAULTS.image);
-    host = await startHost({ mode: "sandboxes", driver: "runc" }, { driver });
+    host = await startHost({ mode: "sandboxes" }, { driver });
     directory = new SandboxDirectory(async () => ({
       website: host.url,
       userId: host.account.id,

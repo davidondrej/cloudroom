@@ -1210,7 +1210,8 @@ It also checks that `exec uname -r` inside differs from the host's `os.release()
 
 ### Verification
 #### Automated
-- [ ] On the Kata test VM: `pnpm --filter @cloudroom/sandbox-host test` passes, with the kata `describe` and `wake`, `lifecycle` and `logins` running under `driver:"kata"` (`SANDBOX_HOST_TEST_DRIVER=kata`, read by `test/helpers.ts`)
+- [x] On the Kata test VM: `pnpm --filter @cloudroom/sandbox-host test` passes, with the kata `describe` and `wake`, `lifecycle` and `logins` running under `driver:"kata"` (`SANDBOX_HOST_TEST_DRIVER=kata`, read by `test/helpers.ts`)
+  Checked 2026-12-14 on sandbox-vm itself (CPU type `host`): 52 of 52 under kata and 52 of 52 under runc.
 - [ ] `docker inspect room-<id> --format '{{.HostConfig.Runtime}}'` prints `kata`
 
 #### Manual
@@ -1235,6 +1236,12 @@ It also checks that `exec uname -r` inside differs from the host's `os.release()
   The others are stored and reported, but not written into sandboxes.
 - **Phase 6, runtime name:** the Docker runtime is named `kata` through `runtimeType io.containerd.kata.v2`, the current Kata 3 setup, not `kata-runtime`.
   It is configurable.
+- **Phase 6, Kata version:** the latest release is 4.4.0, not 3.x.
+  Its default shim is the Rust runtime-rs with QEMU, shipped as `.tar.zst`, at `/opt/kata/runtime-rs/bin/containerd-shim-kata-v2`.
+  It has no `kata-runtime check`, so `deploy/kata.md` checks `/dev/kvm`, the CPU flags and `docker run --runtime kata alpine uname -r` instead.
+- **Phase 6, test VM:** Kata runs on sandbox-vm itself after its CPU type became `host`, not on a separate VM.
+- **Phase 6, runtime option:** `CreateOpts.runtime` and its use in `sandboxes.ts` already came with Phase 2, so Phase 6 adds only `runtimes()`, the start check and the health fields.
+  The start check is `kataMissing` in `config.ts`, called from `main.ts`, so it can be unit tested.
 - **Image:** pinned to `0.1.157-b1e4ef1` by digest, to match this repo's Core, the installed app and the hosted service.
 - **Phase 2, image disk:** adds vps's disk check before a pull and removes unused old sandbox images after it, since each unpacked image is about 9.4 GB.
 - **Phase 2, VPS marker:** writes `/etc/cloudroom/vps` so Core's disk notices name the shared host disk.

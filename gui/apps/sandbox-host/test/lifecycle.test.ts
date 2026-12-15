@@ -6,7 +6,7 @@ import { DockerDriver } from "../src/driver/docker.js";
 import { FORCE_AFTER_MS } from "../src/lifecycle.js";
 import { containerName } from "../src/sandboxes.js";
 import { FakeDriver } from "./fake-driver.js";
-import { hasDocker, startHost, type TestHost } from "./helpers.js";
+import { hasDocker, startHost, TEST_DRIVER, type TestHost } from "./helpers.js";
 
 const PROJECT = { id: "proj_test", repository: null, folder: "test" };
 const IDLE_MS = 1_000;
@@ -141,12 +141,12 @@ it("keeps a sandbox in use awake: proxied requests move lastActive", async () =>
   expect(record.state).toBe("awake");
 });
 
-describe.skipIf(!hasDocker)("lifecycle (runc)", () => {
+describe.skipIf(!hasDocker)(`lifecycle (${TEST_DRIVER})`, () => {
   it("sleeps, wakes, archives, restores and removes a real sandbox", async () => {
-    const driver = new DockerDriver();
+    const driver = new DockerDriver({ name: TEST_DRIVER });
     await driver.pull(DEFAULTS.image);
     const host = await startHost(
-      { mode: "sandboxes", driver: "runc", idleMs: IDLE_MS },
+      { mode: "sandboxes", idleMs: IDLE_MS },
       { driver },
     );
     const thread = `thr_life${process.pid}`;

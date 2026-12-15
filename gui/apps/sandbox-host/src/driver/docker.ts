@@ -185,6 +185,14 @@ export class DockerDriver implements Driver {
     return this.info;
   }
 
+  /** The runtimes Docker offers, such as runc and kata. Read fresh: a daemon restart can add one. */
+  async runtimes(): Promise<string[]> {
+    const info = json<{ Runtimes?: Record<string, unknown> }>(
+      await this.ok(this.api("GET", "/info"), "Info"),
+    );
+    return Object.keys(info.Runtimes ?? {});
+  }
+
   private async containers(): Promise<Container[]> {
     const filters = encodeURIComponent(JSON.stringify({ label: [LABEL] }));
     return json<Container[]>(

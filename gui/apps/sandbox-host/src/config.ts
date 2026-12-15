@@ -121,3 +121,23 @@ export function validate(config: Config): void {
     fail("memoryBytes", "must be a positive number");
   }
 }
+
+/** Why a kata host cannot start, naming everything missing, or null when it can (or the driver is runc). */
+export function kataMissing(
+  config: Pick<Config, "driver" | "kataRuntime">,
+  runtimes: string[],
+  kvm: boolean,
+): string | null {
+  if (config.driver !== "kata") return null;
+  const missing = [
+    ...(runtimes.includes(config.kataRuntime)
+      ? []
+      : [
+          `Docker has no "${config.kataRuntime}" runtime (it has: ${runtimes.join(", ") || "none"})`,
+        ]),
+    ...(kvm ? [] : ["/dev/kvm is missing, so this machine cannot run VMs"]),
+  ];
+  return missing.length
+    ? `driver "kata" cannot start: ${missing.join("; ")}. See deploy/kata.md.`
+    : null;
+}
