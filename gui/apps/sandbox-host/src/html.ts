@@ -44,6 +44,7 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #2a2a2a; 
 th { font-weight: 600; color: #aaa; font-size: 13px; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .actions form { margin: 0; display: inline-flex; gap: 6px; align-items: center; }
+.actions input[type=number] { width: 72px; margin: 0; padding: 6px 8px; }
 .actions label { font-size: 13px; color: #aaa; display: inline-flex; gap: 4px; align-items: center; }
 .muted { color: #aaa; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 12px; align-items: end; }

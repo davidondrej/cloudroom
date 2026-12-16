@@ -44,6 +44,11 @@ export type Dashboard = {
   csrf: string;
   users: User[];
   awake: (userId: string) => number;
+  /** The awake limit that applies to a user. */
+  cap: (user: User) => number;
+  /** Awake sandboxes across all users, and the most the host holds. */
+  total: number;
+  globalCap: number;
   notice?: Notice | undefined;
   /** An error to show, for a refused action. */
   error?: string | undefined;
@@ -97,6 +102,18 @@ function actions(actor: User, target: User, csrf: string): string {
       ),
     );
   }
+  if (can(actor, "set-cap", target)) {
+    out.push(
+      button(
+        csrf,
+        target.id,
+        "cap",
+        "Set cap",
+        "secondary",
+        `<input type="number" name="cap" min="0" max="10" step="1" value="${target.awakeCap ?? ""}" placeholder="default" aria-label="Awake cap for ${escape(target.email)}">`,
+      ),
+    );
+  }
   return `<div class="actions">${out.join("")}</div>`;
 }
 
@@ -123,12 +140,13 @@ function usersTable(view: Dashboard): string {
 <td data-label="Email">${escape(user.email)}</td>
 <td data-label="Role">${user.role}</td>
 <td data-label="Status">${status(user)}</td>
-<td data-label="Awake">${view.awake(user.id)}</td>
+<td data-label="Awake">${view.awake(user.id)} / ${view.cap(user)}</td>
 <td>${actions(view.actor, user, view.csrf)}</td>
 </tr>`,
     )
     .join("\n");
   return `<h2>Users</h2>
+<p class="muted">Awake sandboxes: ${view.total} of ${view.globalCap} the host can hold.</p>
 <table>
 <thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Awake</th><th></th></tr></thead>
 <tbody>

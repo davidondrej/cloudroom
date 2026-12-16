@@ -10,6 +10,7 @@ import type { Duplex } from "node:stream";
 import { handleAdmin, handleInvite } from "./admin/routes.js";
 import { Sessions } from "./admin/session.js";
 import { SignInCodes, vmTokenMatches } from "./auth.js";
+import { Capacity } from "./capacity.js";
 import type { Config } from "./config.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
@@ -165,6 +166,9 @@ export async function startServer(
   // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
   if (config.mode === "sandboxes") await sandboxes.init(users.owner().id);
   else await sandboxes.load(users.owner().id);
+  const lifecycle = new Lifecycle(config, sandboxes, driver);
+  const capacity = new Capacity(config, sandboxes, lifecycle);
+  sandboxes.admit = (user, key) => capacity.admit(user, key);
   const host: Host = {
     config,
     users,
@@ -173,7 +177,8 @@ export async function startServer(
     invites,
     sandboxes,
     logins,
-    lifecycle: new Lifecycle(config, sandboxes, driver),
+    lifecycle,
+    capacity,
   };
   host.lifecycle.start();
   const server = createServer((request, response) => {

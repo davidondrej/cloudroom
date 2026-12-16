@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hashPassword, newToken } from "../auth.js";
+import { globalCap } from "../config.js";
 import type { Host } from "../context.js";
 import { sendPage } from "../html.js";
 import { HttpError, readText } from "../http.js";
@@ -126,6 +127,9 @@ function view(
     csrf: session.csrf,
     users: host.users.list(),
     awake: (userId: string) => host.sandboxes.awakeRecords(userId).length,
+    cap: (user: User) => host.capacity.capOf(user),
+    total: host.sandboxes.awakeRecords().length,
+    globalCap: globalCap(host.config),
     notice,
     error,
   };

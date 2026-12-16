@@ -95,6 +95,24 @@ Check one with `docker inspect room-<id> --format '{{.HostConfig.Runtime}}'`.
   Measured on a 4-core VM with 2 vCPUs per sandbox: a resume takes about 7 s and a first wake about 10 s, against about 1 s and 2.5 s under runc.
   With 1 vCPU, wakes through the app took 13-16 s.
 
+## Memory budget
+
+`memoryBudgetBytes` in `config.json` is the memory all awake sandboxes may use together.
+The host holds `memoryBudgetBytes / memoryBytes` awake sandboxes, and each user has their own cap besides (see the admin page).
+The default is 12 GiB, which is 3 sandboxes of 4 GiB.
+
+Measured on the 4-core, 15.6 GiB VM (`free -m`), with 3 awake Kata sandboxes at `memoryBytes` 4 GiB, each just woken and idle:
+
+|           | MiB   |
+| --------- | ----- |
+| total     | 15615 |
+| used      | 1583  |
+| available | 14031 |
+
+Idle sandboxes touch about 0.5 GiB each, so the host has room.
+The 12 GiB default stays: it leaves 3.6 GiB of the VM for the host, and a sandbox under real load touches far more than an idle one.
+Measure again with 3 sandboxes each running a build, and raise `memoryBudgetBytes` only if `available` stays above 2 GiB.
+
 ## Undo
 
 Set `"driver": "runc"` in `config.json` and restart sandbox-host.

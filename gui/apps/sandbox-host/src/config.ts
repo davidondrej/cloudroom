@@ -26,6 +26,10 @@ export type Config = {
   image: string;
   idleMs: number;
   memoryBytes: number;
+  /** Sandboxes a user may have awake at once, unless the admin page sets theirs. */
+  defaultAwakeCap: number;
+  /** Memory for all awake sandboxes together; globalCap(config) of them fit. */
+  memoryBudgetBytes: number;
 };
 
 export const DEFAULTS = {
@@ -38,7 +42,14 @@ export const DEFAULTS = {
   maxUsers: 6,
   idleMs: 600_000,
   memoryBytes: 4 * 1024 ** 3,
+  defaultAwakeCap: 2,
+  memoryBudgetBytes: 3 * 4 * 1024 ** 3,
 } as const;
+
+/** How many sandboxes may be awake across all users. */
+export const globalCap = (
+  config: Pick<Config, "memoryBudgetBytes" | "memoryBytes">,
+): number => Math.floor(config.memoryBudgetBytes / config.memoryBytes);
 
 export const configPath = (dataDir: string) => join(dataDir, "config.json");
 
@@ -129,6 +140,19 @@ export function validate(config: Config): void {
   }
   if (!Number.isFinite(config.memoryBytes) || config.memoryBytes <= 0) {
     fail("memoryBytes", "must be a positive number");
+  }
+  if (
+    !Number.isInteger(config.defaultAwakeCap) ||
+    config.defaultAwakeCap < 1 ||
+    config.defaultAwakeCap > 10
+  ) {
+    fail("defaultAwakeCap", "must be an integer from 1 to 10");
+  }
+  if (
+    !Number.isFinite(config.memoryBudgetBytes) ||
+    config.memoryBudgetBytes < config.memoryBytes
+  ) {
+    fail("memoryBudgetBytes", "must be at least memoryBytes");
   }
 }
 

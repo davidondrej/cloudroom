@@ -107,6 +107,8 @@ export class Sandboxes {
 
   private readonly readyTimeoutMs: number;
   private readonly logins: LoginStore | null;
+  /** Set once Capacity exists, which needs this object first. */
+  admit: ((user: User, key: Key) => Promise<() => void>) | null = null;
 
   constructor(
     private readonly config: Config,
@@ -359,6 +361,8 @@ export class Sandboxes {
       return this.awakeView(record);
     }
 
+    // A sandbox that is already awake needs no slot; a start does.
+    const release = (await this.admit?.(owner, key)) ?? (() => {});
     const started = Date.now();
     try {
       const { created } = await this.driver.create(name, {
@@ -422,6 +426,8 @@ export class Sandboxes {
       throw error instanceof HttpError
         ? error
         : new HttpError(503, issue, "sandbox_outage");
+    } finally {
+      release();
     }
   }
 

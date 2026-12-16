@@ -322,6 +322,34 @@ describe("roles over HTTP", () => {
     });
   });
 
+  it("shows awake counts against each cap, and saves a cap", async () => {
+    const { host } = await sandboxHost();
+    const owner = await adminLogin(host);
+    await host.host.sandboxes.wake(host.member, "thr_cap");
+    const html = await page(host, owner);
+    expect(html).toContain("1 / 2");
+    expect(html).toContain("Awake sandboxes: 1 of 3");
+    const member = host.member.id;
+    expect(
+      (
+        await post(host, owner, `/admin/users/${member}`, {
+          op: "cap",
+          cap: "1",
+        })
+      ).status,
+    ).toBe(303);
+    expect(host.host.users.byId(member)!.awakeCap).toBe(1);
+    expect(await page(host, owner)).toContain("1 / 1");
+    // Empty means the host default again.
+    await post(host, owner, `/admin/users/${member}`, { op: "cap", cap: "" });
+    expect(host.host.users.byId(member)!.awakeCap).toBeNull();
+    const bad = await post(host, owner, `/admin/users/${member}`, {
+      op: "cap",
+      cap: "11",
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it("shows a plain user only their own panel", async () => {
     const { host } = await sandboxHost();
     const session = await adminLogin(host, MEMBER_EMAIL);
