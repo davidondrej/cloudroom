@@ -2,7 +2,13 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
-import { checkPassword, digest, hashPassword, newToken } from "./auth.js";
+import {
+  checkPassword,
+  digest,
+  hashPassword,
+  newToken,
+  SignInThrottle,
+} from "./auth.js";
 import type { Config } from "./config.js";
 import { HttpError } from "./http.js";
 import { readJson, writeJson } from "./state.js";
@@ -16,6 +22,8 @@ export type User = {
   sandboxToken: string; // 64 hex, the app's desktop token
   awakeCap: number | null; // null: config.defaultAwakeCap
   extraDomains: string[];
+  /** Sites that may resolve into the tailnet. Only staff edit this: a user's own list never opens it. */
+  tailnetDomains: string[];
   disabled: boolean;
   createdAt: number;
 };
@@ -31,6 +39,7 @@ let dummyHash: string | undefined;
  *  process replaced, and every write reloads the file first and changes only what it means to change. */
 export class Users {
   private users: User[] = [];
+  private readonly throttle = new SignInThrottle();
   private saving: Promise<void> = Promise.resolve();
   /** Identity of the users.json last read or written, to notice another process's write. */
   private stamp: string | null = null;
@@ -62,6 +71,12 @@ export class Users {
 
   /** Makes memory match `stored`, keeping the User objects callers hold. */
   private adopt(stored: User[]): void {
+    for (const user of stored) {
+      // Before tailnetDomains existed, a user's own tailnet names (.ts.net) were what opened the tailnet.
+      user.tailnetDomains ??= (user.extraDomains ?? []).filter((each) =>
+        each.endsWith(".ts.net"),
+      );
+    }
     const ids = new Set(stored.map((user) => user.id));
     this.users = this.users.filter((user) => ids.has(user.id));
     for (const user of stored) {
@@ -110,6 +125,7 @@ export class Users {
       sandboxToken,
       awakeCap: null,
       extraDomains: [],
+      tailnetDomains: [],
       disabled: false,
       createdAt: Date.now(),
     };
@@ -195,16 +211,22 @@ export class Users {
     return user && same && !user.disabled ? user : null;
   }
 
-  /** Null for an unknown, disabled or password-less user, or a wrong password. */
-  checkPassword(email: string, password: string): User | null {
+  /** Null for an unknown, disabled or password-less user, or a wrong password. Throws 429 after repeated
+   *  wrong passwords for the same email, until the wait is over. */
+  async checkPassword(email: string, password: string): Promise<User | null> {
+    const key = email.trim().toLowerCase();
+    this.throttle.check(key);
     const user = this.byEmail(email);
+    let ok = false;
     if (!user) {
       dummyHash ??= hashPassword("sandbox-host-dummy");
-      checkPassword(password, dummyHash);
-      return null;
+      await checkPassword(password, dummyHash);
+    } else if (!user.disabled && user.passwordHash) {
+      ok = await checkPassword(password, user.passwordHash);
     }
-    if (user.disabled || !user.passwordHash) return null;
-    return checkPassword(password, user.passwordHash) ? user : null;
+    if (ok) this.throttle.succeed(key);
+    else this.throttle.fail(key);
+    return ok ? (user ?? null) : null;
   }
 
   async create(email: string, role: Exclude<Role, "owner">): Promise<User> {
@@ -227,6 +249,7 @@ export class Users {
         sandboxToken: newToken(),
         awakeCap: null,
         extraDomains: [],
+        tailnetDomains: [],
         disabled: false,
         createdAt: Date.now(),
       };

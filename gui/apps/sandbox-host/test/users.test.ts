@@ -2,7 +2,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { hashPassword } from "../src/auth.js";
+import { hashPassword, SignInThrottle } from "../src/auth.js";
 import { DEFAULTS, type Config } from "../src/config.js";
 import { readJson, writeJson } from "../src/state.js";
 import { Users, type User } from "../src/users.js";
@@ -41,6 +41,7 @@ const stored = (id: string, email: string, role: User["role"]): User => ({
   sandboxToken: id.repeat(64).slice(0, 64),
   awakeCap: null,
   extraDomains: [],
+  tailnetDomains: [],
   disabled: false,
   createdAt: 0,
 });
@@ -121,25 +122,27 @@ it("checks email and password", async () => {
   const users = await loaded();
   const kid = await users.create("Kid@Example.invalid", "user");
   expect(kid.email).toBe("kid@example.invalid");
-  expect(users.checkPassword("owner@example.invalid", "right-password")).toBe(
-    users.owner(),
-  );
-  expect(users.checkPassword("OWNER@example.invalid", "right-password")).toBe(
-    users.owner(),
-  );
-  expect(users.checkPassword("owner@example.invalid", "wrong")).toBeNull();
   expect(
-    users.checkPassword("nobody@example.invalid", "right-password"),
+    await users.checkPassword("owner@example.invalid", "right-password"),
+  ).toBe(users.owner());
+  expect(
+    await users.checkPassword("OWNER@example.invalid", "right-password"),
+  ).toBe(users.owner());
+  expect(
+    await users.checkPassword("owner@example.invalid", "wrong"),
+  ).toBeNull();
+  expect(
+    await users.checkPassword("nobody@example.invalid", "right-password"),
   ).toBeNull();
   // An invited user has no password until they accept.
-  expect(users.checkPassword("kid@example.invalid", "")).toBeNull();
+  expect(await users.checkPassword("kid@example.invalid", "")).toBeNull();
   kid.passwordHash = hash;
-  expect(users.checkPassword("kid@example.invalid", "right-password")).toBe(
-    kid,
-  );
+  expect(
+    await users.checkPassword("kid@example.invalid", "right-password"),
+  ).toBe(kid);
   kid.disabled = true;
   expect(
-    users.checkPassword("kid@example.invalid", "right-password"),
+    await users.checkPassword("kid@example.invalid", "right-password"),
   ).toBeNull();
 });
 
@@ -174,7 +177,7 @@ it("keeps a user another process added when this one saves", async () => {
 
   // The service sees the new user and password without a restart.
   expect(
-    service.checkPassword("kid@example.invalid", "right-password")?.id,
+    (await service.checkPassword("kid@example.invalid", "right-password"))?.id,
   ).toBe(kid.id);
   // Its own save (a sign-out) does not erase the user.
   await service.rotateToken(service.owner());
@@ -201,4 +204,69 @@ it("forgets a user another process removed", async () => {
   expect(cli.byId(kid.id)).toBeDefined();
   await cli.remove(cli.byId(kid.id)!);
   expect(service.byId(kid.id)).toBeUndefined();
+});
+
+it("slows the try after five wrong passwords, for that email only, even a right one", async () => {
+  const users = await loaded();
+  const kid = await users.create("kid@example.invalid", "user");
+  kid.passwordHash = hash;
+  await users.update(kid);
+  for (let i = 0; i < 5; i += 1) {
+    expect(
+      await users.checkPassword("kid@example.invalid", "wrong"),
+    ).toBeNull();
+  }
+  await expect(
+    users.checkPassword("kid@example.invalid", "right-password"),
+  ).rejects.toMatchObject({ status: 429 });
+  // Someone else is not slowed.
+  expect(
+    await users.checkPassword("owner@example.invalid", "right-password"),
+  ).not.toBeNull();
+});
+
+it("waits longer each time, caps the wait, and forgets after a good sign-in or time", () => {
+  let now = 0;
+  const throttle = new SignInThrottle(() => now);
+  for (let i = 0; i < 4; i += 1) {
+    throttle.check("a");
+    throttle.fail("a");
+  }
+  throttle.check("a");
+  throttle.fail("a"); // the fifth wrong one: the next try waits 5 s
+  expect(() => throttle.check("a")).toThrow(/5 seconds/);
+  now += 5_000;
+  throttle.check("a");
+  throttle.fail("a"); // the sixth: 10 s
+  expect(() => throttle.check("a")).toThrow(/10 seconds/);
+  for (let i = 0; i < 10; i += 1) {
+    now += 61_000;
+    throttle.fail("a");
+  }
+  expect(() => throttle.check("a")).toThrow(/60 seconds/);
+  throttle.succeed("a");
+  throttle.check("a");
+  // Idle entries are forgotten.
+  for (let i = 0; i < 6; i += 1) throttle.fail("b");
+  now += 16 * 60_000;
+  throttle.fail("c");
+  throttle.check("b");
+});
+
+it("gives a user created before tailnet lists their own .ts.net names", async () => {
+  const before = await loaded();
+  const kid = await before.create("kid@example.invalid", "user");
+  kid.extraDomains = ["example.com", "nas.tail1234.ts.net"];
+  await before.update(kid);
+  // users.json as an older version wrote it: no tailnetDomains.
+  const stored = await readJson<{ users: Record<string, unknown>[] }>(
+    join(dataDir, "users.json"),
+  );
+  for (const each of stored!.users) delete each.tailnetDomains;
+  await writeJson(join(dataDir, "users.json"), stored);
+  const after = await loaded();
+  expect(after.byEmail("kid@example.invalid")?.tailnetDomains).toEqual([
+    "nas.tail1234.ts.net",
+  ]);
+  expect(after.owner().tailnetDomains).toEqual([]);
 });

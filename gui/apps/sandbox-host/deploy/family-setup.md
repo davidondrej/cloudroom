@@ -75,6 +75,10 @@ It works at once, with no restart.
 You can also type sites into "Allowed sites" yourself, one per line.
 Only add sites you trust.
 
+A site whose name points at a machine on the owner's tailnet, such as a model server, is refused even when it is on your list.
+Ask the owner to add it under "Tailnet sites" for your account.
+Only the owner and admins can do that, because it opens a path to machines on the tailnet.
+
 ## 9. Limits
 
 You can have a fixed number of threads awake at once.

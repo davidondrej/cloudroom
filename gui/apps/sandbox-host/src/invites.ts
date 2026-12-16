@@ -74,18 +74,21 @@ export class Invites {
     return found;
   }
 
-  /** Deletes the invite and returns its user: a link works once. */
+  /** Deletes the invite and returns its user: a link works once. The lookup and the delete are one step,
+   *  so two requests with the same link cannot both get the user. */
   async use(token: string): Promise<string | null> {
-    const invite = await this.find(token);
-    if (!invite) return null;
-    await this.mutate((invites) => {
-      invites.splice(
-        0,
-        invites.length,
-        ...invites.filter((each) => each.tokenHash !== invite.tokenHash),
+    if (!INVITE_TOKEN.test(token)) return null;
+    const wanted = Buffer.from(hashOf(token));
+    return this.mutate((invites) => {
+      const at = invites.findIndex(
+        (each) =>
+          each.expires > this.now() &&
+          timingSafeEqual(wanted, Buffer.from(each.tokenHash)),
       );
+      if (at < 0) return null;
+      const [invite] = invites.splice(at, 1);
+      return invite?.userId ?? null;
     });
-    return invite.userId;
   }
 
   async dropFor(userId: string): Promise<void> {

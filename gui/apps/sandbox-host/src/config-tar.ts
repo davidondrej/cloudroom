@@ -100,9 +100,12 @@ export function readConfigTar(gz: Buffer): TarEntry[] {
       throw new HttpError(400, `Bad tar header checksum at byte ${at}.`);
     }
     const name = text(header, 0, 100);
-    const prefix = /^ustar/.test(text(header, 257, 263))
-      ? text(header, 345, 500)
-      : "";
+    // Only POSIX ustar ("ustar\0" and version "00") has a path prefix. GNU tar reads those bytes as other
+    // fields in its own format ("ustar  \0"), so a prefix there would be checked here but never used on extraction.
+    const posix =
+      header.subarray(257, 263).equals(Buffer.from("ustar\0")) &&
+      header.subarray(263, 265).equals(Buffer.from("00"));
+    const prefix = posix ? text(header, 345, 500) : "";
     const full = prefix ? `${prefix}/${name}` : name;
     const flag = String.fromCharCode(header[156] || 0x30);
     const size = octal(header, 124, 136);

@@ -27,6 +27,7 @@ const user = (id: string, role: Role, disabled = false): User => ({
   sandboxToken: "t".repeat(64),
   awakeCap: null,
   extraDomains: [],
+  tailnetDomains: [],
   disabled,
   createdAt: 0,
 });
@@ -107,6 +108,17 @@ describe("can", () => {
     expect(can(member, "set-domains", owner)).toBe(false);
     expect(can(admin, "set-domains", member)).toBe(true);
     expect(can(owner, "set-domains", other)).toBe(true);
+  });
+
+  it("keeps the owner's cap and sites to the owner, and tailnet sites to staff", () => {
+    for (const action of ["set-cap", "set-domains", "set-tailnet"] as const) {
+      expect(can(owner, action, owner), action).toBe(true);
+      expect(can(admin, action, owner), action).toBe(false);
+      expect(can(member, action, owner), action).toBe(false);
+    }
+    expect(can(admin, "set-cap", member)).toBe(true);
+    expect(can(admin, "set-tailnet", member)).toBe(true);
+    expect(can(member, "set-tailnet", member)).toBe(false);
   });
 
   it("lets only the owner remove an unrestricted sandbox", () => {
@@ -229,7 +241,7 @@ it("lets the owner invite a user, who sets a password once and signs in", async 
   });
   expect(again.status).toBe(404);
 
-  const kid = host.host.users.checkPassword(
+  const kid = await host.host.users.checkPassword(
     "kid@example.invalid",
     "kid-password",
   );
@@ -417,9 +429,13 @@ it("signs a disabled user out and stops their sandbox", async () => {
     host.member,
   );
   expect(await refused.json()).toMatchObject({ code: "desktop_signed_out" });
-  expect(host.host.users.checkPassword(MEMBER_EMAIL, PASSWORD)).toBeNull();
+  expect(
+    await host.host.users.checkPassword(MEMBER_EMAIL, PASSWORD),
+  ).toBeNull();
   await post(host, session, `/admin/users/${host.member.id}`, { op: "enable" });
-  expect(host.host.users.checkPassword(MEMBER_EMAIL, PASSWORD)).not.toBeNull();
+  expect(
+    await host.host.users.checkPassword(MEMBER_EMAIL, PASSWORD),
+  ).not.toBeNull();
 });
 
 it("deletes a user with their sandboxes, logins and invite", async () => {
@@ -441,6 +457,21 @@ it("deletes a user with their sandboxes, logins and invite", async () => {
   expect(await readdir(loginsFolder)).not.toContain(`${host.member.id}.json`);
   expect(host.host.sandboxes.ownedBy(host.member.id)).toEqual([]);
 });
+
+it("slows repeated wrong passwords on the sign-in page, then lets the right one in", async () => {
+  const { host } = await sandboxHost();
+  const attempt = (password: string) =>
+    fetch(`${host.url}/admin/login`, {
+      method: "POST",
+      body: new URLSearchParams({ email: MEMBER_EMAIL, password }),
+      redirect: "manual",
+    });
+  for (let i = 0; i < 5; i += 1)
+    expect((await attempt("nope")).status).toBe(401);
+  const slowed = await attempt(PASSWORD);
+  expect(slowed.status).toBe(429);
+  expect(await slowed.text()).toContain("Too many wrong passwords");
+}, 30_000);
 
 it("changes a password after checking the current one, and ends other sessions", async () => {
   const { host } = await sandboxHost();
@@ -474,7 +505,7 @@ it("changes a password after checking the current one, and ends other sessions",
   ).text();
   expect(fresh).toContain("Your password is changed.");
   expect(
-    host.host.users.checkPassword(OWNER_EMAIL, "brand-new-pass"),
+    await host.host.users.checkPassword(OWNER_EMAIL, "brand-new-pass"),
   ).not.toBeNull();
 });
 
@@ -494,6 +525,19 @@ describe("invites", () => {
     const fresh = await invites.issue("u2");
     expect(await invites.use(fresh)).toBe("u2");
     expect(await invites.use(fresh)).toBeNull();
+  });
+
+  it("give the user to only one of two requests made together", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sandbox-host-invites-"));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const invites = new Invites(dir);
+    const token = await invites.issue("u1");
+    const results = await Promise.all([
+      invites.use(token),
+      invites.use(token),
+      invites.use(token),
+    ]);
+    expect(results.filter((each) => each === "u1")).toHaveLength(1);
   });
 });
 
@@ -589,6 +633,41 @@ describe("allowed sites", () => {
     });
     expect(other.status).toBe(403);
     expect(host.host.users.byId(host.owner.id)!.extraDomains).toEqual([]);
+  });
+
+  it("lets staff set a user's tailnet sites, and no one else, and Allow never does", async () => {
+    const host = await isolatedHost();
+    const owner = await adminLogin(host);
+    expect(await page(host, owner)).toContain("Tailnet sites");
+    expect(
+      (
+        await post(host, owner, `/admin/users/${host.member.id}`, {
+          op: "tailnet",
+          tailnet: "NAS.tail1234.ts.net",
+        })
+      ).status,
+    ).toBe(303);
+    expect(host.host.users.byId(host.member.id)!.tailnetDomains).toEqual([
+      "nas.tail1234.ts.net",
+    ]);
+    expect(
+      host.host.policy.allowedTailnet(host.member, "nas.tail1234.ts.net"),
+    ).toBe(true);
+    // The Allow button and the user's own list add a site, never a tailnet site.
+    await post(host, owner, `/admin/users/${host.member.id}`, {
+      op: "allow",
+      host: "evil.example.com",
+    });
+    expect(
+      host.host.policy.allowedTailnet(host.member, "evil.example.com"),
+    ).toBe(false);
+    const mine = await adminLogin(host, MEMBER_EMAIL);
+    expect(await page(host, mine)).not.toContain("Tailnet sites");
+    const own = await post(host, mine, `/admin/users/${host.member.id}`, {
+      op: "tailnet",
+      tailnet: "evil.example.com",
+    });
+    expect(own.status).toBe(403);
   });
 
   it("lets staff change the baseline and a plain user not", async () => {

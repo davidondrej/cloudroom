@@ -11,6 +11,7 @@ export type AdminAction =
   | "delete"
   | "set-cap"
   | "set-domains"
+  | "set-tailnet"
   | "set-baseline"
   | "remove-legacy";
 
@@ -27,9 +28,18 @@ export function can(actor: User, action: AdminAction, target?: User): boolean {
     // The owner may make their own reset link.
     return action === "invite" && actor.role === "owner";
   }
+  // The owner's cap and sites are the owner's to change: an admin could otherwise lock the owner out.
+  if (
+    target?.role === "owner" &&
+    ["set-cap", "set-domains", "set-tailnet"].includes(action)
+  ) {
+    return actor.role === "owner";
+  }
   switch (action) {
     case "set-domains":
       return isStaff(actor) || actor.id === target?.id;
+    case "set-tailnet":
+      return isStaff(actor);
     case "remove-legacy":
       return actor.role === "owner";
     case "demote":

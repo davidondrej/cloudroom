@@ -5,6 +5,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { hashPassword, newToken } from "../auth.js";
 import { globalCap } from "../config.js";
 import { MAX_EXTRA_DOMAINS, parseDomains } from "../egress/policy.js";
+
+const MAX_TAILNET_DOMAINS = 20;
 import type { Host } from "../context.js";
 import { sendPage } from "../html.js";
 import { HttpError, readText } from "../http.js";
@@ -205,7 +207,15 @@ async function login(
 ): Promise<void> {
   const fields = await form(request);
   const email = fields.get("email") ?? "";
-  const user = host.users.checkPassword(email, fields.get("password") ?? "");
+  let user;
+  try {
+    user = await host.users.checkPassword(email, fields.get("password") ?? "");
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 429) {
+      return loginView(response, 429, error.message, email);
+    }
+    throw error;
+  }
   if (!user) {
     await sleep(WRONG_PASSWORD_DELAY_MS);
     return loginView(response, 401, "Wrong email or password.", email);
@@ -333,6 +343,19 @@ async function userOp(
       await host.users.update(target);
       return done(`Saved the sites for ${target.email}.`);
     }
+    case "tailnet": {
+      allow("set-tailnet");
+      const domains = parseDomains(fields.get("tailnet") ?? "");
+      if (domains.length > MAX_TAILNET_DOMAINS) {
+        throw new HttpError(
+          400,
+          `At most ${MAX_TAILNET_DOMAINS} tailnet sites per user.`,
+        );
+      }
+      target.tailnetDomains = domains;
+      await host.users.update(target);
+      return done(`Saved the tailnet sites for ${target.email}.`);
+    }
     case "allow": {
       allow("set-domains");
       const site = (fields.get("host") ?? "").trim().toLowerCase();
@@ -372,7 +395,9 @@ async function changePassword(
   actor: User,
   fields: URLSearchParams,
 ): Promise<void> {
-  if (!host.users.checkPassword(actor.email, fields.get("current") ?? "")) {
+  if (
+    !(await host.users.checkPassword(actor.email, fields.get("current") ?? ""))
+  ) {
     await sleep(WRONG_PASSWORD_DELAY_MS);
     throw new HttpError(403, "The current password is wrong.");
   }
@@ -412,11 +437,14 @@ export async function handleInvite(
     if (!(error instanceof HttpError)) throw error;
     return show(400, invitePage(user.email, error.message));
   }
+  // Take the invite first: of two requests with the same link, only one gets it.
+  if ((await host.invites.use(token)) !== user.id) {
+    return show(404, inviteInvalid());
+  }
   user.passwordHash = hashPassword(fields.get("password") ?? "");
   // A new sign-in token ends any old sign-in of this user.
   user.sandboxToken = newToken();
   await host.users.update(user);
   host.sessions.endFor(user.id);
-  await host.invites.use(token);
   show(200, inviteDone(user.email));
 }

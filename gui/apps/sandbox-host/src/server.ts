@@ -12,7 +12,7 @@ import { Sessions } from "./admin/session.js";
 import { SignInCodes, vmTokenMatches } from "./auth.js";
 import { Capacity } from "./capacity.js";
 import type { Config } from "./config.js";
-import { CONFIG_LIMIT, ConfigStore } from "./config-sync.js";
+import { CONFIG_LIMIT, ConfigStore, Gate } from "./config-sync.js";
 import { readConfigTar } from "./config-tar.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
@@ -151,6 +151,9 @@ async function route(
   throw new HttpError(404, "Not supported by sandbox-host", "not_supported");
 }
 
+const UPLOAD_DEADLINE_MS = 2 * 60 * 1000;
+const uploads = new Gate(2);
+
 /** PUT /upload/<token>: the app's skills tarball. The link is the credential (the app sends no header): single use. */
 async function acceptConfig(
   host: Host,
@@ -160,10 +163,21 @@ async function acceptConfig(
 ): Promise<void> {
   const userId = host.configs.takeUpload(token);
   if (!userId) throw new HttpError(404, "Not found");
-  const body = await readBuffer(request, CONFIG_LIMIT);
-  const entries = readConfigTar(body);
-  await host.configs.save(userId, body, entries);
-  sendJson(response, 200, {});
+  // A few at a time: each holds up to 45 MiB and unpacks up to 200 MiB. A slow sender loses its turn.
+  await uploads.run(async () => {
+    const body = await Promise.race([
+      readBuffer(request, CONFIG_LIMIT),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new HttpError(408, "The upload took too long.")),
+          UPLOAD_DEADLINE_MS,
+        ).unref(),
+      ),
+    ]);
+    const entries = readConfigTar(body);
+    await host.configs.save(userId, body, entries);
+    sendJson(response, 200, {});
+  });
 }
 
 function parseListen(listen: string): { host: string; port: number } {

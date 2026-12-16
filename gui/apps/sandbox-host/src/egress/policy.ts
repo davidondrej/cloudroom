@@ -92,16 +92,18 @@ export class Policy {
     } satisfies Stored);
   }
 
-  /** The baseline plus the user's own extras. */
+  /** The baseline, the user's own extras, and the sites staff opened to the tailnet for them. */
   allowed(user: User, host: string): boolean {
     return (
       this.list.some((each) => matches(each, host)) ||
+      user.extraDomains.some((each) => matches(each, host)) ||
       this.allowedTailnet(user, host)
     );
   }
 
-  /** Only a site on the user's own list may resolve into the tailnet; the baseline never opens it. */
+  /** Only a site staff put on the user's tailnet list may resolve into the tailnet. The baseline, the user's
+   *  own list and the Allow button never open it: an attacker's domain could otherwise point at the tailnet. */
   allowedTailnet(user: User, host: string): boolean {
-    return user.extraDomains.some((each) => matches(each, host));
+    return user.tailnetDomains.some((each) => matches(each, host));
   }
 }

@@ -1,9 +1,12 @@
 import {
   createHash,
   randomBytes,
+  scrypt,
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
+import { promisify } from "node:util";
+import { HttpError } from "./http.js";
 
 export const newToken = () => randomBytes(32).toString("hex");
 
@@ -30,10 +33,26 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt.toString("hex")}$${key.toString("hex")}`;
 }
 
-export function checkPassword(password: string, stored: string): boolean {
+const scryptAsync = promisify(scrypt) as (
+  password: string,
+  salt: Buffer,
+  keylen: number,
+  options: typeof SCRYPT,
+) => Promise<Buffer>;
+
+/** Hashes on libuv's thread pool, so a burst of sign-ins does not stall the event loop (and the egress proxy with it). */
+export async function checkPassword(
+  password: string,
+  stored: string,
+): Promise<boolean> {
   const [scheme, salt, key] = stored.split("$");
   if (scheme !== "scrypt" || !salt || !key || key.length !== 64) return false;
-  const derived = scryptSync(password, Buffer.from(salt, "hex"), 32, SCRYPT);
+  const derived = await scryptAsync(
+    password,
+    Buffer.from(salt, "hex"),
+    32,
+    SCRYPT,
+  );
   return timingSafeEqual(derived, Buffer.from(key, "hex"));
 }
 
@@ -69,5 +88,52 @@ export class SignInCodes {
     return timingSafeEqual(Buffer.from(hashed), Buffer.from(entry.challenge))
       ? { userId: entry.userId }
       : null;
+  }
+}
+
+const FREE_TRIES = 5;
+const MAX_WAIT_MS = 60_000;
+const FORGET_MS = 15 * 60_000;
+const MAX_TRACKED = 5_000;
+
+/** Slows repeated wrong passwords for one email: after five in a row, the next try waits, and each further one longer (5 s,
+ *  10 s ... 60 s) until the person gets it right. Sign-in for that email is the only thing slowed. */
+export class SignInThrottle {
+  private readonly failures = new Map<
+    string,
+    { count: number; last: number; until: number }
+  >();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  /** Throws 429 while `key` must wait. */
+  check(key: string): void {
+    const entry = this.failures.get(key);
+    const wait = entry ? entry.until - this.now() : 0;
+    if (wait > 0) {
+      throw new HttpError(
+        429,
+        `Too many wrong passwords. Try again in ${Math.ceil(wait / 1000)} seconds.`,
+      );
+    }
+  }
+
+  fail(key: string): void {
+    const now = this.now();
+    for (const [each, entry] of this.failures) {
+      if (now - entry.last > FORGET_MS) this.failures.delete(each);
+    }
+    const entry = this.failures.get(key);
+    if (!entry && this.failures.size >= MAX_TRACKED) return;
+    const count = (entry?.count ?? 0) + 1;
+    const wait =
+      count >= FREE_TRIES
+        ? Math.min(MAX_WAIT_MS, 5_000 * 2 ** (count - FREE_TRIES))
+        : 0;
+    this.failures.set(key, { count, last: now, until: now + wait });
+  }
+
+  succeed(key: string): void {
+    this.failures.delete(key);
   }
 }

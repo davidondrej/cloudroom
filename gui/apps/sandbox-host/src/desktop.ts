@@ -67,7 +67,15 @@ export async function desktop(
   const signIn = signInFields((name) => fields.get(name));
   if (!signIn) return invalid(response);
   const email = fields.get("email") ?? "";
-  const user = host.users.checkPassword(email, fields.get("password") ?? "");
+  let user;
+  try {
+    user = await host.users.checkPassword(email, fields.get("password") ?? "");
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 429) {
+      return page(response, 429, form(signIn, email, error.message));
+    }
+    throw error;
+  }
   if (!user) {
     await sleep(WRONG_PASSWORD_DELAY_MS);
     return page(response, 401, form(signIn, email, "Wrong email or password."));

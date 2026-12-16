@@ -1,7 +1,7 @@
 // Each user's skills and instruction files, as the app uploads them: stored per user, and unpacked into that user's
 // sandboxes when they wake and when the app pushes a change.
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { newToken } from "./auth.js";
 import { SKILL_ROOTS, trustedPath, type TarEntry } from "./config-tar.js";
@@ -11,6 +11,29 @@ import { containerName, type SandboxRecord } from "./sandboxes.js";
 
 export const CONFIG_LIMIT = 45 * 1024 * 1024; // the app's own cap (S:206)
 const UPLOAD_TTL_MS = 10 * 60 * 1000;
+/** Upload links a user may hold at once; asking for another cancels the oldest. */
+const MAX_PENDING_UPLOADS = 3;
+
+/** Runs at most `limit` actions at once, the rest in turn. */
+export class Gate {
+  private active = 0;
+  private readonly waiting: (() => void)[] = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(action: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await action();
+    } finally {
+      this.active -= 1;
+      this.waiting.shift()?.();
+    }
+  }
+}
 
 export type StoredConfig = { gz: Buffer; digest: string; files: string[] };
 
@@ -32,13 +55,23 @@ export class ConfigStore {
   /** Single use, 10 minutes, bound to the user. */
   issueUpload(userId: string): string {
     const token = newToken();
+    for (const [each, upload] of this.uploads) {
+      if (upload.expires <= this.now()) this.uploads.delete(each);
+    }
+    // A Map keeps insertion order, so the first of a user's links is their oldest.
+    const mine = [...this.uploads].filter(
+      ([, upload]) => upload.userId === userId,
+    );
+    for (const [each] of mine.slice(
+      0,
+      Math.max(0, mine.length - MAX_PENDING_UPLOADS + 1),
+    )) {
+      this.uploads.delete(each);
+    }
     this.uploads.set(token, {
       userId,
       expires: this.now() + UPLOAD_TTL_MS,
     });
-    for (const [each, upload] of this.uploads) {
-      if (upload.expires <= this.now()) this.uploads.delete(each);
-    }
     return token;
   }
 
@@ -51,7 +84,9 @@ export class ConfigStore {
   async save(userId: string, gz: Buffer, entries: TarEntry[]): Promise<void> {
     const folder = this.folder(userId);
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    await writeFile(join(folder, "config.tgz"), gz, { mode: 0o600 });
+    const tmp = join(folder, `config.tgz.${newToken().slice(0, 8)}.tmp`);
+    await writeFile(tmp, gz, { mode: 0o600 });
+    await rename(tmp, join(folder, "config.tgz"));
     await writeJson(join(folder, "config.json"), {
       digest: createHash("sha256").update(gz).digest("hex"),
       files: entries

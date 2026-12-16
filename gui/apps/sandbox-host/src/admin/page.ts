@@ -219,12 +219,23 @@ ${hidden("csrf", csrf)}${hidden("op", "domains")}
 <textarea name="domains" rows="4" aria-label="Extra sites for ${escape(user.email)}" placeholder="One site per line, like example.com or *.example.com">${escape(user.extraDomains.join("\n"))}</textarea>
 <button type="submit" class="small">Save sites</button>
 </form>
+${can(actor, "set-tailnet", user) ? tailnetForm(user, csrf) : ""}
 <h4>Recently refused</h4>
 ${list}`;
   });
   return `<h2>Allowed sites</h2>
 <p class="muted">Sandboxes reach the baseline sites below plus the sites listed here. A name starting with *. covers its subdomains.</p>
 ${blocks.join("\n")}`;
+}
+
+/** Staff only: a site here may resolve to a tailnet address, which reaches machines on your tailnet. */
+function tailnetForm(user: User, csrf: string): string {
+  return `<form method="post" action="/admin/users/${escape(user.id)}">
+${hidden("csrf", csrf)}${hidden("op", "tailnet")}
+<label>Tailnet sites for ${escape(user.email)} <span class="muted">(staff only: these may reach machines on your tailnet)</span></label>
+<textarea name="tailnet" rows="2" aria-label="Tailnet sites for ${escape(user.email)}" placeholder="One site per line, like nas.example.ts.net">${escape(user.tailnetDomains.join("\n"))}</textarea>
+<button type="submit" class="small">Save tailnet sites</button>
+</form>`;
 }
 
 function baselineSection(view: Dashboard): string {

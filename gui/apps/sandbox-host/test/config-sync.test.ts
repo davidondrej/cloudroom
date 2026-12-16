@@ -9,7 +9,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.js";
 import { readConfigTar } from "../src/config-tar.js";
-import { CONFIG_LIMIT, ConfigStore } from "../src/config-sync.js";
+import { CONFIG_LIMIT, ConfigStore, Gate } from "../src/config-sync.js";
 import { readBuffer } from "../src/http.js";
 import { containerName } from "../src/sandboxes.js";
 import type { User } from "../src/users.js";
@@ -156,6 +156,62 @@ describe("ConfigStore", () => {
     now += 10 * 60 * 1000 + 1;
     expect(store.takeUpload(late)).toBeNull();
     expect(store.takeUpload("f".repeat(64))).toBeNull();
+  });
+});
+
+it("keeps three upload links per user, the newest, and limits how many unpack at once", async () => {
+  const store = new ConfigStore("/unused");
+  const tokens = [1, 2, 3, 4].map(() => store.issueUpload("u1"));
+  const other = store.issueUpload("u2");
+  expect(store.takeUpload(tokens[0]!)).toBeNull();
+  expect(store.takeUpload(tokens[3]!)).toBe("u1");
+  expect(store.takeUpload(tokens[1]!)).toBe("u1");
+  expect(store.takeUpload(other)).toBe("u2");
+
+  const gate = new Gate(2);
+  let active = 0;
+  let most = 0;
+  await Promise.all(
+    [1, 2, 3, 4, 5].map(() =>
+      gate.run(async () => {
+        active += 1;
+        most = Math.max(most, active);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active -= 1;
+      }),
+    ),
+  );
+  expect(most).toBe(2);
+});
+
+describe("tar prefix fields", () => {
+  /** A one-file archive with its header rewritten: `magic` at byte 257, `prefix` at 345. */
+  function withHeader(magic: string, version: string, prefix: string) {
+    const raw = gunzipSync(ustar([{ name: "pwned1", data: "x" }]));
+    raw.fill(0, 257, 265);
+    raw.write(magic, 257, "latin1");
+    raw.write(version, 263, "latin1");
+    raw.write(prefix, 345, "latin1");
+    raw.write("        ", 148);
+    let sum = 0;
+    for (const byte of raw.subarray(0, 512)) sum += byte;
+    raw.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    return gzipSync(raw);
+  }
+
+  it("uses the prefix of a POSIX ustar entry", () => {
+    expect(
+      readConfigTar(withHeader("ustar\0", "00", ".claude/skills")).map(
+        (entry) => entry.path,
+      ),
+    ).toEqual([".claude/skills/pwned1"]);
+  });
+
+  it("ignores the prefix bytes of a GNU entry, as GNU tar does, so the path is the bare name", () => {
+    // GNU tar would extract this to ./pwned1, so it must be judged as pwned1: outside the allowed roots.
+    expect(() =>
+      readConfigTar(withHeader("ustar ", " \0", ".claude/skills")),
+    ).toThrowError(expect.objectContaining({ status: 400 }));
   });
 });
 

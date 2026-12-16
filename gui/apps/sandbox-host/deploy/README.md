@@ -242,6 +242,10 @@ For several people on one host:
 The owner adds people on `/admin` and sends each an invite link.
 A link works once, then the person sets a password.
 The admin page also sets awake limits, allowed sites and the baseline list.
+Staff also set each user's "Tailnet sites": the only sites that may resolve to a tailnet address (`100.64.0.0/10`).
+A user's own list and the Allow button never open the tailnet.
+An existing user's `.ts.net` sites move to this list the first time the new version starts.
+Only the owner changes the owner's awake limit and sites.
 
 ## 6. Undo
 

@@ -89,6 +89,7 @@ function driverCases(runtime: "runc" | "kata") {
     const member = {
       id: "m",
       extraDomains: [],
+      tailnetDomains: [],
       disabled: false,
     } as unknown as User;
     let gateway = "";

@@ -20,7 +20,11 @@ import {
 import { EgressProxy, isPublic, isTailnet } from "../src/egress/proxy.js";
 import type { User } from "../src/users.js";
 
-const user = (id: string, extraDomains: string[] = []): User => ({
+const user = (
+  id: string,
+  extraDomains: string[] = [],
+  tailnetDomains: string[] = [],
+): User => ({
   id,
   email: `${id}@example.invalid`,
   role: "user",
@@ -28,6 +32,7 @@ const user = (id: string, extraDomains: string[] = []): User => ({
   sandboxToken: "t".repeat(64),
   awakeCap: null,
   extraDomains,
+  tailnetDomains,
   disabled: false,
   createdAt: 0,
 });
@@ -130,14 +135,18 @@ describe("Policy", () => {
     });
   });
 
-  it("opens the tailnet only for the user's own sites, never through the baseline", async () => {
+  it("opens the tailnet only for sites staff listed, never through the baseline or the user's own list", async () => {
     const { made } = await policy();
-    const member = user("m", ["nas.tail1234.ts.net"]);
+    const member = user("m", [], ["nas.tail1234.ts.net"]);
     expect(made.allowedTailnet(member, "nas.tail1234.ts.net")).toBe(true);
     expect(made.allowedTailnet(member, "github.com")).toBe(false);
     expect(made.allowedTailnet(user("other"), "nas.tail1234.ts.net")).toBe(
       false,
     );
+    // A site the user added themselves is allowed, but cannot resolve into the tailnet.
+    const own = user("o", ["evil.example.com"]);
+    expect(made.allowed(own, "evil.example.com")).toBe(true);
+    expect(made.allowedTailnet(own, "evil.example.com")).toBe(false);
   });
 });
 
@@ -304,9 +313,9 @@ describe("EgressProxy", () => {
   describe("tailnet addresses", () => {
     const tailnet = async () => ["100.100.1.1"];
 
-    it("are allowed for a site on the user's own list", async () => {
+    it("are allowed for a site staff put on the user's tailnet list", async () => {
       const { proxy } = await setup({
-        member: user("m", ["nas.tail1234.ts.net"]),
+        member: user("m", [], ["nas.tail1234.ts.net"]),
         resolve: tailnet,
       });
       expect((await tunnel(proxy.port, "nas.tail1234.ts.net:443")).status).toBe(
@@ -323,6 +332,17 @@ describe("EgressProxy", () => {
       expect(blocked.recent("m")[0]?.reason).toBe("private");
     });
 
+    it("are refused for a site the user added themselves", async () => {
+      const { proxy, blocked } = await setup({
+        member: user("m", ["evil.example.com"]),
+        resolve: tailnet,
+      });
+      expect((await tunnel(proxy.port, "evil.example.com:443")).status).toBe(
+        403,
+      );
+      expect(blocked.recent("m")[0]?.reason).toBe("private");
+    });
+
     it("are refused for another user, who lacks that site", async () => {
       const { proxy } = await setup({
         member: user("other"),
@@ -335,7 +355,7 @@ describe("EgressProxy", () => {
 
     it("do not open the other private ranges for that site", async () => {
       const { proxy } = await setup({
-        member: user("m", ["nas.tail1234.ts.net"]),
+        member: user("m", [], ["nas.tail1234.ts.net"]),
         resolve: async () => ["10.0.0.5"],
       });
       expect((await tunnel(proxy.port, "nas.tail1234.ts.net:443")).status).toBe(

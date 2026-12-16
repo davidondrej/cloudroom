@@ -514,16 +514,7 @@ export class DockerDriver implements Driver {
 
   async joinOnly(name: string, network: string): Promise<boolean> {
     try {
-      for (const each of await this.networksOf(name)) {
-        if (each === network) continue;
-        await this.ok(
-          this.api("POST", `/networks/${encodeURIComponent(each)}/disconnect`, {
-            Container: named(name),
-            Force: true,
-          }),
-          `Disconnect from ${each}`,
-        );
-      }
+      // Connect first: a failed connect leaves the sandbox where it was, never on no network at all.
       if (!(await this.networksOf(name)).includes(network)) {
         await this.ok(
           this.api("POST", `/networks/${encodeURIComponent(network)}/connect`, {
@@ -531,6 +522,27 @@ export class DockerDriver implements Driver {
           }),
           `Connect to ${network}`,
         );
+      }
+      try {
+        for (const each of await this.networksOf(name)) {
+          if (each === network) continue;
+          await this.ok(
+            this.api(
+              "POST",
+              `/networks/${encodeURIComponent(each)}/disconnect`,
+              { Container: named(name), Force: true },
+            ),
+            `Disconnect from ${each}`,
+          );
+        }
+      } catch (error) {
+        // Still on the old network too: undo the connect so it stays as it was (and legacy), not on both.
+        await this.api(
+          "POST",
+          `/networks/${encodeURIComponent(network)}/disconnect`,
+          { Container: named(name), Force: true },
+        ).catch(() => {});
+        throw error;
       }
       return true;
     } catch (error) {
