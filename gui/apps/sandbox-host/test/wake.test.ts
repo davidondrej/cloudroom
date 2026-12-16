@@ -29,14 +29,14 @@ describe.skipIf(!hasDocker)(`wake (${TEST_DRIVER})`, () => {
 
   afterAll(async () => {
     for (const thread of [THREAD_A, THREAD_B]) {
-      const record = host?.host.sandboxes.record(thread);
+      const record = host?.host.sandboxes.record(host?.owner.id, thread);
       if (record) await driver.remove(containerName(record));
     }
     await host?.stop();
   });
 
   const nameOf = (thread: string) =>
-    containerName(host.host.sandboxes.record(thread)!);
+    containerName(host.host.sandboxes.record(host.owner.id, thread)!);
 
   it("gives each thread its own Core, and the same one on a second wake", async () => {
     const a = await directory.connection(THREAD_A, PROJECT, true);

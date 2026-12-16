@@ -15,7 +15,7 @@ function threadOf(input: Record<string, unknown>): string {
 
 export async function handleSandboxes(
   host: Host,
-  _user: User,
+  user: User,
   action: string,
   input: Record<string, unknown>,
 ): Promise<unknown> {
@@ -67,7 +67,7 @@ export async function handleSandboxes(
       };
     case "awake":
       return {
-        sandboxes: host.sandboxes.awake(),
+        sandboxes: host.sandboxes.awake(user.id),
         runs: [],
         recheck_ms: 60_000,
       };
@@ -77,18 +77,18 @@ export async function handleSandboxes(
       if (host.config.mode !== "sandboxes") {
         throw new HttpError(503, "Sandboxes are off", "sandbox_outage");
       }
-      return host.sandboxes.wake(thread);
+      return host.sandboxes.wake(user, thread);
     }
     case "lookup":
-      return host.sandboxes.view(threadOf(input));
+      return host.sandboxes.view(user.id, threadOf(input));
     // In either mode: a thread that got a sandbox keeps it after a switch to vm.
     case "archive":
-      return host.lifecycle.archive(threadOf(input));
+      return host.lifecycle.archive(user.id, threadOf(input));
     case "restore":
       // `session` names the session the user restored; Core resumes its own loops at the next wake.
-      return host.lifecycle.restore(threadOf(input));
+      return host.lifecycle.restore(user.id, threadOf(input));
     case "remove":
-      return host.lifecycle.remove(threadOf(input));
+      return host.lifecycle.remove(user.id, threadOf(input));
     default:
       throw new HttpError(
         404,

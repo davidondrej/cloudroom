@@ -1,7 +1,7 @@
 import type { SignInCodes } from "./auth.js";
 import type { Config } from "./config.js";
 import type { Lifecycle } from "./lifecycle.js";
-import type { Logins } from "./logins.js";
+import type { LoginStore } from "./logins.js";
 import type { Sandboxes } from "./sandboxes.js";
 import type { Users } from "./users.js";
 
@@ -11,6 +11,6 @@ export type Host = {
   users: Users;
   codes: SignInCodes;
   sandboxes: Sandboxes;
-  logins: Logins;
+  logins: LoginStore;
   lifecycle: Lifecycle;
 };

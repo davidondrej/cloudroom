@@ -7,7 +7,7 @@ import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.
 import { DEFAULTS } from "../src/config.js";
 import { DockerDriver } from "../src/driver/docker.js";
 import { HttpError } from "../src/http.js";
-import { Logins } from "../src/logins.js";
+import { LoginStore, type UserLogins } from "../src/logins.js";
 import { containerName } from "../src/sandboxes.js";
 import { FakeDriver } from "./fake-driver.js";
 import { hasDocker, startHost, TEST_DRIVER, type TestHost } from "./helpers.js";
@@ -27,12 +27,20 @@ afterEach(async () => {
   );
 });
 
-async function store(): Promise<{ logins: Logins; dir: string }> {
+const USER = "u1";
+
+/** A fresh store in a temp folder, with user `u1`'s logins. */
+async function store(): Promise<{ logins: UserLogins; dir: string }> {
   const dir = await mkdtemp(join(tmpdir(), "sandbox-host-logins-"));
   folders.push(dir);
-  const logins = new Logins(dir);
-  await logins.load();
-  return { logins, dir };
+  return { logins: await open(dir), dir };
+}
+
+/** A store started again on the same folder, as after a restart. */
+async function open(dir: string, user = USER): Promise<UserLogins> {
+  const logins = new LoginStore(dir);
+  await logins.load(USER);
+  return logins.forUser(user);
 }
 
 it("stores a login encrypted, reads it back after a restart, and removes it", async () => {
@@ -41,20 +49,20 @@ it("stores a login encrypted, reads it back after a restart, and removes it", as
   expect(await logins.put("claude", CLAUDE)).toBe(false);
   expect(logins.get("claude")).toBe(CLAUDE);
 
-  const file = await readFile(join(dir, "logins.json"), "utf8");
+  const file = await readFile(join(dir, "logins", `${USER}.json`), "utf8");
   expect(file).not.toContain("sk-ant-");
   expect(file).not.toContain("a".repeat(40));
-  expect((await stat(join(dir, "logins.json"))).mode & 0o777).toBe(0o600);
+  expect((await stat(join(dir, "logins", `${USER}.json`))).mode & 0o777).toBe(
+    0o600,
+  );
   expect((await stat(join(dir, "logins.key"))).mode & 0o777).toBe(0o600);
 
-  const again = new Logins(dir);
-  await again.load();
+  const again = await open(dir);
   expect(again.get("claude")).toBe(CLAUDE);
   expect(again.status()).toMatchObject({ claude: true, codex: false });
 
   await again.remove("claude");
-  const third = new Logins(dir);
-  await third.load();
+  const third = await open(dir);
   expect(third.get("claude")).toBeNull();
 });
 
@@ -69,8 +77,7 @@ it("drops logins it can no longer decrypt, and keeps working", async () => {
   const { logins, dir } = await store();
   await logins.put("codex", "{}");
   await rm(join(dir, "logins.key"));
-  const fresh = new Logins(dir);
-  await fresh.load();
+  const fresh = await open(dir);
   expect(fresh.get("codex")).toBeNull();
   expect(await fresh.put("codex", "{}")).toBe(true);
 });
@@ -114,7 +121,7 @@ it("writes the logins into a sandbox at wake, and a changed one into every awake
       { id: "proj_test", repository: null, folder: "test" },
       true,
     );
-    const record = host.host.sandboxes.record("thr_login_a")!;
+    const record = host.host.sandboxes.record(host.owner.id, "thr_login_a")!;
     const posts = driver.sandboxes.get(`room-${record.id}`)!.posts;
     expect(posts.map((each) => each.path)).toEqual([
       "/v1/accounts/claude/token",
@@ -180,13 +187,15 @@ describe.skipIf(!hasDocker)(`logins in a real sandbox (${TEST_DRIVER})`, () => {
         { id: "proj_test", repository: null, folder: "test" },
         true,
       );
-      const name = containerName(host.host.sandboxes.record(thread)!);
+      const name = containerName(
+        host.host.sandboxes.record(host.owner.id, thread)!,
+      );
       const token = await driver.readFile(name, CORE_CLAUDE_TOKEN);
       expect(
         token?.toString().startsWith(`sk-ant-oat01-${"a".repeat(40)}`),
       ).toBe(true);
     } finally {
-      const record = host.host.sandboxes.record(thread);
+      const record = host.host.sandboxes.record(host.owner.id, thread);
       if (record) await driver.remove(containerName(record));
     }
   }, 900_000);

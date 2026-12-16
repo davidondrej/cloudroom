@@ -13,7 +13,7 @@ import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
 import type { Driver } from "./driver/index.js";
 import { Lifecycle } from "./lifecycle.js";
-import { Logins } from "./logins.js";
+import { LoginStore } from "./logins.js";
 import { Sandboxes } from "./sandboxes.js";
 import { Users } from "./users.js";
 import { handleLogins } from "./contract/logins.js";
@@ -141,8 +141,8 @@ export async function startServer(
     new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });
   const users = new Users(config);
   await users.load();
-  const logins = new Logins(config.dataDir);
-  await logins.load();
+  const logins = new LoginStore(config.dataDir);
+  await logins.load(users.owner().id);
   const sandboxes = new Sandboxes(config, driver, {
     logins,
     ...(options.readyTimeoutMs
@@ -150,8 +150,8 @@ export async function startServer(
       : {}),
   });
   // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
-  if (config.mode === "sandboxes") await sandboxes.init();
-  else await sandboxes.load();
+  if (config.mode === "sandboxes") await sandboxes.init(users.owner().id);
+  else await sandboxes.load(users.owner().id);
   const host: Host = {
     config,
     users,

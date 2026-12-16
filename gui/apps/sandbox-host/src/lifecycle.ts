@@ -4,6 +4,8 @@ import type { Config } from "./config.js";
 import type { Driver } from "./driver/index.js";
 import {
   containerName,
+  keyOf,
+  recordKey,
   type SandboxRecord,
   type Sandboxes,
   type View,
@@ -53,9 +55,9 @@ export class Lifecycle {
     for (const record of this.sandboxes.awakeRecords()) {
       const idle = now - record.lastActive;
       if (idle <= this.config.idleMs) continue;
-      if ((this.retryAt.get(record.thread) ?? 0) > now) continue;
+      if ((this.retryAt.get(recordKey(record)) ?? 0) > now) continue;
       await this.sandboxes
-        .serial(record.thread, async () => {
+        .serial(recordKey(record), async () => {
           // A wake or a request while waiting for the turn makes it busy again.
           if (record.state !== "awake") return;
           const stillIdle = now - record.lastActive;
@@ -66,8 +68,8 @@ export class Lifecycle {
             false,
             now,
           );
-          if (slept) this.retryAt.delete(record.thread);
-          else this.retryAt.set(record.thread, now + this.config.idleMs);
+          if (slept) this.retryAt.delete(recordKey(record));
+          else this.retryAt.set(recordKey(record), now + this.config.idleMs);
         })
         .catch((error: unknown) =>
           console.error(
@@ -144,42 +146,52 @@ export class Lifecycle {
   }
 
   /** Stops the sandbox even if busy, and keeps it archived until restore. */
-  archive(thread: string): Promise<View> {
-    return this.sandboxes.serial(thread, async () => {
-      const record = this.sandboxes.record(thread);
+  archive(owner: string, thread: string): Promise<View> {
+    return this.sandboxes.serial(keyOf(owner, thread), async () => {
+      const record = this.sandboxes.record(owner, thread);
       if (!record)
         return { thread, state: "archived", generation: 0, issue: null };
       await this.sleep(record, true, true);
       record.state = "archived";
       await this.sandboxes.save(record);
-      this.retryAt.delete(thread);
-      return this.sandboxes.view(thread);
+      this.retryAt.delete(keyOf(owner, thread));
+      return this.sandboxes.view(owner, thread);
     });
   }
 
   /** An archived sandbox becomes asleep, so the next message wakes it. Other states stay as they are. */
-  restore(thread: string): Promise<View> {
-    return this.sandboxes.serial(thread, async () => {
-      const record = this.sandboxes.record(thread);
+  restore(owner: string, thread: string): Promise<View> {
+    return this.sandboxes.serial(keyOf(owner, thread), async () => {
+      const record = this.sandboxes.record(owner, thread);
       if (record?.state === "archived") {
         record.state = "asleep";
         await this.sandboxes.save(record);
       }
-      return this.sandboxes.view(thread);
+      return this.sandboxes.view(owner, thread);
     });
   }
 
   /** Deletes the container with its disk, and the record. An unknown thread gets the same reply. */
-  remove(thread: string): Promise<{ thread: string; state: "deleted" }> {
-    return this.sandboxes.serial(thread, async () => {
-      const record = this.sandboxes.record(thread);
+  remove(
+    owner: string,
+    thread: string,
+  ): Promise<{ thread: string; state: "deleted" }> {
+    return this.sandboxes.serial(keyOf(owner, thread), async () => {
+      const record = this.sandboxes.record(owner, thread);
       if (record) {
         await this.driver.remove(containerName(record));
         await this.sandboxes.forget(record);
-        this.retryAt.delete(thread);
+        this.retryAt.delete(keyOf(owner, thread));
         console.log(JSON.stringify({ removed: thread }));
       }
       return { thread, state: "deleted" as const };
     });
+  }
+
+  /** Removes every sandbox of one user: their containers, disks and records. */
+  async removeAll(owner: string): Promise<void> {
+    for (const record of this.sandboxes.ownedBy(owner)) {
+      await this.remove(owner, record.thread);
+    }
   }
 }

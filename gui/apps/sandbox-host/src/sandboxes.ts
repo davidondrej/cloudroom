@@ -7,8 +7,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Config } from "./config.js";
 import type { Driver } from "./driver/index.js";
 import { HttpError } from "./http.js";
-import { applyLogins, type Logins } from "./logins.js";
+import { applyLogins, type LoginStore } from "./logins.js";
 import { readJson, writeJson } from "./state.js";
+import type { User } from "./users.js";
 
 export type ViewState =
   | "new"
@@ -19,6 +20,8 @@ export type ViewState =
   | "failed";
 
 export type SandboxRecord = {
+  /** The id of the user the sandbox belongs to. */
+  owner: string;
   /** The app's thread id, such as thr_n2jdvnxhnk. */
   thread: string;
   /** 20 hex: container room-<id>, host <id>.<sandboxDomain>. */
@@ -53,6 +56,13 @@ const PULL_GRACE_MS = 2_000;
 const CORE_ENV = "/etc/cloudroom/core.env";
 const START = "/usr/local/lib/cloudroom/sandbox-start.sh";
 const START_FAILED = "Core did not start in the sandbox.";
+
+/** A sandbox is found by its owner and the app's thread id: two users can have the same thread id. */
+export type Key = `${string}/${string}`;
+export const keyOf = (owner: string, thread: string): Key =>
+  `${owner}/${thread}`;
+export const recordKey = (record: Pick<SandboxRecord, "owner" | "thread">) =>
+  keyOf(record.owner, record.thread);
 
 export const containerName = (record: Pick<SandboxRecord, "id">) =>
   `room-${record.id}`;
@@ -89,19 +99,19 @@ type Pull =
   | { state: "failed"; error: string };
 
 export class Sandboxes {
-  private readonly records = new Map<string, SandboxRecord>();
-  private readonly wakes = new Map<string, Promise<View>>();
-  private readonly chains = new Map<string, Promise<void>>();
+  private readonly records = new Map<Key, SandboxRecord>();
+  private readonly wakes = new Map<Key, Promise<View>>();
+  private readonly chains = new Map<Key, Promise<void>>();
   private pullState: Pull = { state: "pulling" };
   private pulling: Promise<void> = Promise.resolve();
 
   private readonly readyTimeoutMs: number;
-  private readonly logins: Logins | null;
+  private readonly logins: LoginStore | null;
 
   constructor(
     private readonly config: Config,
     private readonly driver: Driver,
-    options: { readyTimeoutMs?: number; logins?: Logins } = {},
+    options: { readyTimeoutMs?: number; logins?: LoginStore } = {},
   ) {
     this.readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
     this.logins = options.logins ?? null;
@@ -117,30 +127,30 @@ export class Sandboxes {
 
   /** Drops a removed sandbox's record, in memory and on disk. */
   async forget(record: SandboxRecord): Promise<void> {
-    this.records.delete(record.thread);
+    this.records.delete(recordKey(record));
     await rm(join(this.folder, `${record.id}.json`), { force: true });
   }
 
-  /** Runs one action for a thread after the ones before it: wake, sleep, archive, restore and remove never overlap. */
-  serial<T>(thread: string, action: () => Promise<T>): Promise<T> {
-    const before = this.chains.get(thread) ?? Promise.resolve();
+  /** Runs one action for a sandbox after the ones before it: wake, sleep, archive, restore and remove never overlap. */
+  serial<T>(key: Key, action: () => Promise<T>): Promise<T> {
+    const before = this.chains.get(key) ?? Promise.resolve();
     const next = before.then(action, action);
     const settled = next.then(
       () => {},
       () => {},
     );
-    this.chains.set(thread, settled);
+    this.chains.set(key, settled);
     void settled.then(() => {
-      if (this.chains.get(thread) === settled) this.chains.delete(thread);
+      if (this.chains.get(key) === settled) this.chains.delete(key);
     });
     return next;
   }
 
   /** Loads records, starts the image pull, marks records whose container is no longer running as asleep,
-   *  and writes the stored logins into the ones still running. */
-  async init(): Promise<void> {
+   *  and writes the stored logins into the ones still running. `ownerId` takes records saved before users existed. */
+  async init(ownerId: string): Promise<void> {
     this.startPull();
-    await this.load();
+    await this.load(ownerId);
     await this.reconcile().catch((error: unknown) =>
       console.error(JSON.stringify({ reconcile_failed: String(error) })),
     );
@@ -151,10 +161,14 @@ export class Sandboxes {
       record.lastActive = Math.max(record.lastActive, started);
     }
     // Sandboxes that ran through a restart may have missed a login change; in the background.
-    const logins = this.logins;
-    if (logins) {
+    const store = this.logins;
+    if (store) {
       for (const record of this.awakeRecords()) {
-        void applyLogins({ port: record.port, token: record.token }, logins);
+        void store
+          .forUser(record.owner)
+          .then((logins) =>
+            applyLogins({ port: record.port, token: record.token }, logins),
+          );
       }
     }
   }
@@ -173,7 +187,8 @@ export class Sandboxes {
     );
   }
 
-  async load(): Promise<void> {
+  /** A record without an owner was made before users existed: it belongs to `ownerId`. */
+  async load(ownerId: string): Promise<void> {
     let names: string[] = [];
     try {
       names = await readdir(this.folder);
@@ -184,7 +199,12 @@ export class Sandboxes {
       /^[a-f0-9]{20}\.json$/.test(each),
     )) {
       const record = await readJson<SandboxRecord>(join(this.folder, name));
-      if (record) this.records.set(record.thread, record);
+      if (!record) continue;
+      if (!record.owner) {
+        record.owner = ownerId;
+        await this.save(record);
+      }
+      this.records.set(recordKey(record), record);
     }
   }
 
@@ -216,8 +236,8 @@ export class Sandboxes {
   }
 
   /** A thread's state, never with its origin or token. An unknown thread is new. */
-  view(thread: string): View {
-    const record = this.records.get(thread);
+  view(owner: string, thread: string): View {
+    const record = this.records.get(keyOf(owner, thread));
     if (!record) return { thread, state: "new", generation: 0, issue: null };
     return {
       thread,
@@ -227,25 +247,32 @@ export class Sandboxes {
     };
   }
 
-  awake(): { thread: string; origin: string; token: string }[] {
-    return [...this.records.values()]
-      .filter((record) => record.state === "awake")
-      .map((record) => ({
-        thread: record.thread,
-        origin: this.origin(record),
-        token: record.token,
-      }));
+  awake(owner: string): { thread: string; origin: string; token: string }[] {
+    return this.awakeRecords(owner).map((record) => ({
+      thread: record.thread,
+      origin: this.origin(record),
+      token: record.token,
+    }));
   }
 
-  /** Every sandbox Core is running in now. */
-  awakeRecords(): SandboxRecord[] {
+  /** Every sandbox Core is running in now, or only `owner`'s. */
+  awakeRecords(owner?: string): SandboxRecord[] {
     return [...this.records.values()].filter(
-      (record) => record.state === "awake",
+      (record) =>
+        record.state === "awake" &&
+        (owner === undefined || record.owner === owner),
     );
   }
 
-  record(thread: string): SandboxRecord | undefined {
-    return this.records.get(thread);
+  record(owner: string, thread: string): SandboxRecord | undefined {
+    return this.records.get(keyOf(owner, thread));
+  }
+
+  /** Every sandbox of one user, in any state. */
+  ownedBy(owner: string): SandboxRecord[] {
+    return [...this.records.values()].filter(
+      (record) => record.owner === owner,
+    );
   }
 
   /** The sandbox behind host <id>.<sandboxDomain>. */
@@ -257,13 +284,14 @@ export class Sandboxes {
   }
 
   /** Starts the thread's sandbox if needed and returns where its Core answers. Calls during a wake share it. */
-  wake(thread: string): Promise<View> {
-    const running = this.wakes.get(thread);
+  wake(owner: User, thread: string): Promise<View> {
+    const key = keyOf(owner.id, thread);
+    const running = this.wakes.get(key);
     if (running) return running;
-    const next = this.serial(thread, () => this.doWake(thread)).finally(() =>
-      this.wakes.delete(thread),
+    const next = this.serial(key, () => this.doWake(owner, thread)).finally(
+      () => this.wakes.delete(key),
     );
-    this.wakes.set(thread, next);
+    this.wakes.set(key, next);
     return next;
   }
 
@@ -280,7 +308,7 @@ export class Sandboxes {
     };
   }
 
-  private async doWake(thread: string): Promise<View> {
+  private async doWake(owner: User, thread: string): Promise<View> {
     // An image already here is confirmed within moments of startup; only a real download makes the app wait.
     if (this.pullState.state === "pulling") {
       await Promise.race([this.pulling, sleep(PULL_GRACE_MS)]);
@@ -301,10 +329,12 @@ export class Sandboxes {
         "sandbox_outage",
       );
     }
-    let record = this.records.get(thread);
+    const key = keyOf(owner.id, thread);
+    let record = this.records.get(key);
     if (!record) {
       const now = Date.now();
       record = {
+        owner: owner.id,
         thread,
         id: randomBytes(10).toString("hex"),
         token: randomBytes(32).toString("hex"),
@@ -315,7 +345,7 @@ export class Sandboxes {
         lastActive: now,
         createdAt: now,
       };
-      this.records.set(thread, record);
+      this.records.set(key, record);
       await this.save(record);
     }
     const name = containerName(record);
@@ -361,7 +391,10 @@ export class Sandboxes {
       // Before answering, so the thread's first prompt already has the logins. A resume gets them again,
       // since they may have changed while the sandbox slept.
       if (this.logins) {
-        await applyLogins({ port, token: record.token }, this.logins);
+        await applyLogins(
+          { port, token: record.token },
+          await this.logins.forUser(record.owner),
+        );
       }
       record.state = "awake";
       record.generation += 1;

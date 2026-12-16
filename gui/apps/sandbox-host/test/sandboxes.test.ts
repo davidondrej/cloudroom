@@ -34,7 +34,7 @@ it("wakes a sandbox, writes its config, and starts Core in it", async () => {
   expect(connection?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
   expect(connection?.token).toMatch(/^[a-f0-9]{64}$/);
 
-  const record = host.host.sandboxes.record("thr_fake_a")!;
+  const record = host.host.sandboxes.record(host.owner.id, "thr_fake_a")!;
   const fake = driver.sandboxes.get(`room-${record.id}`)!;
   const env = fake.files.get("/etc/cloudroom/core.env")!;
   expect(env.mode).toBe(0o600);
@@ -90,7 +90,7 @@ it("restarts a stopped sandbox as a resume and lists only awake ones", async () 
     action: "wake",
     thread: "thr_fake_c",
   });
-  const record = host.host.sandboxes.record("thr_fake_c")!;
+  const record = host.host.sandboxes.record(host.owner.id, "thr_fake_c")!;
   await driver.stop(`room-${record.id}`);
   const resumed = await (
     await desktopCall(host, "sandboxes", {
@@ -131,12 +131,14 @@ it("keeps records across a restart, and marks a stopped container asleep", async
     action: "wake",
     thread: "thr_fake_d",
   });
-  const id = first.host.sandboxes.record("thr_fake_d")!.id;
+  const id = first.host.sandboxes.record(first.owner.id, "thr_fake_d")!.id;
   await first.stop({ keepData: true });
   await driver.stop(`room-${id}`);
   const second = await startHost({}, { driver, dataDir: first.dataDir });
   cleanup.push(() => second.stop());
-  expect(second.host.sandboxes.view("thr_fake_d")).toMatchObject({
+  expect(
+    second.host.sandboxes.view(second.owner.id, "thr_fake_d"),
+  ).toMatchObject({
     state: "asleep",
     generation: 1,
   });
@@ -162,7 +164,7 @@ it("marks a sandbox failed when Core never answers", async () => {
     error: "Core did not start in the sandbox.",
     code: "sandbox_outage",
   });
-  expect(host.host.sandboxes.view("thr_fake_e")).toMatchObject({
+  expect(host.host.sandboxes.view(host.owner.id, "thr_fake_e")).toMatchObject({
     state: "failed",
     issue: "Core did not start in the sandbox.",
     generation: 0,
@@ -195,6 +197,7 @@ it("waits briefly for the image check, and asks the app to retry during a downlo
 
 it("fills only the Core keys image.env lacks", () => {
   const record = {
+    owner: "u1",
     thread: "t",
     id: "a".repeat(20),
     token: "b".repeat(64),

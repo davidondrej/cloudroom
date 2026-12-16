@@ -40,7 +40,7 @@ async function fakeHost() {
 it("sleeps an idle sandbox, and wakes it again as a resume", async () => {
   const { host, driver, directory } = await fakeHost();
   const first = await directory.connection("thr_life_a", PROJECT, true);
-  const record = host.host.sandboxes.record("thr_life_a")!;
+  const record = host.host.sandboxes.record(host.owner.id, "thr_life_a")!;
 
   // Not idle long enough yet.
   await host.host.lifecycle.sweep(record.lastActive + IDLE_MS / 2);
@@ -49,7 +49,7 @@ it("sleeps an idle sandbox, and wakes it again as a resume", async () => {
   await host.host.lifecycle.sweep(record.lastActive + IDLE_MS + 1);
   expect(await directory.state("thr_life_a")).toBe("asleep");
   expect(await driver.status(containerName(record))).toBe("stopped");
-  expect(host.host.sandboxes.awake()).toEqual([]);
+  expect(host.host.sandboxes.awake(host.owner.id)).toEqual([]);
 
   // The app drops a thread's cached connection once the thread leaves the awake list; a fresh directory has none.
   const again = await directoryFor(host).connection(
@@ -64,7 +64,7 @@ it("sleeps an idle sandbox, and wakes it again as a resume", async () => {
 it("keeps a busy sandbox awake, tries again after another idle period, and stops it after two hours", async () => {
   const { host, driver, directory } = await fakeHost();
   await directory.connection("thr_life_b", PROJECT, true);
-  const record = host.host.sandboxes.record("thr_life_b")!;
+  const record = host.host.sandboxes.record(host.owner.id, "thr_life_b")!;
   const name = containerName(record);
   driver.drainAnswer = { drained: false, reason: "background_jobs" };
   const start = record.lastActive;
@@ -92,7 +92,7 @@ it("keeps a busy sandbox awake, tries again after another idle period, and stops
 it("archives with an archive drain, restores to asleep, and removes the container and record", async () => {
   const { host, driver, directory } = await fakeHost();
   await directory.connection("thr_life_c", PROJECT, true);
-  const record = host.host.sandboxes.record("thr_life_c")!;
+  const record = host.host.sandboxes.record(host.owner.id, "thr_life_c")!;
   const name = containerName(record);
   // Busy does not stop an archive.
   driver.drainAnswer = { drained: false, reason: "session_busy" };
@@ -112,7 +112,9 @@ it("archives with an archive drain, restores to asleep, and removes the containe
   await directory.remove("thr_life_c");
   expect(await driver.status(name)).toBe("missing");
   expect(await directory.state("thr_life_c")).toBe("new");
-  expect(host.host.sandboxes.record("thr_life_c")).toBeUndefined();
+  expect(
+    host.host.sandboxes.record(host.owner.id, "thr_life_c"),
+  ).toBeUndefined();
   // An unknown thread gets the same replies.
   await directory.remove("thr_life_unknown");
   await directory.archive("thr_life_unknown");
@@ -121,11 +123,17 @@ it("archives with an archive drain, restores to asleep, and removes the containe
 it("counts a host restart as activity for the sandboxes still running", async () => {
   const { host, driver, directory } = await fakeHost();
   await directory.connection("thr_life_e", PROJECT, true);
-  const before = host.host.sandboxes.record("thr_life_e")!.lastActive;
+  const before = host.host.sandboxes.record(
+    host.owner.id,
+    "thr_life_e",
+  )!.lastActive;
   await host.stop({ keepData: true });
   const restarted = await startHost({}, { driver, dataDir: host.dataDir });
   cleanup.push(() => restarted.stop());
-  const record = restarted.host.sandboxes.record("thr_life_e")!;
+  const record = restarted.host.sandboxes.record(
+    restarted.owner.id,
+    "thr_life_e",
+  )!;
   expect(record.lastActive).toBeGreaterThanOrEqual(before);
   await restarted.host.lifecycle.sweep(before + IDLE_MS + 1);
   expect(record.state).toBe("awake");
@@ -134,7 +142,7 @@ it("counts a host restart as activity for the sandboxes still running", async ()
 it("keeps a sandbox in use awake: proxied requests move lastActive", async () => {
   const { host, directory } = await fakeHost();
   await directory.connection("thr_life_d", PROJECT, true);
-  const record = host.host.sandboxes.record("thr_life_d")!;
+  const record = host.host.sandboxes.record(host.owner.id, "thr_life_d")!;
   const later = record.lastActive + IDLE_MS + 1;
   record.lastActive = later;
   await host.host.lifecycle.sweep(later + 10);
@@ -151,7 +159,7 @@ describe.skipIf(!hasDocker)(`lifecycle (${TEST_DRIVER})`, () => {
     );
     const thread = `thr_life${process.pid}`;
     cleanup.push(async () => {
-      const record = host.host.sandboxes.record(thread);
+      const record = host.host.sandboxes.record(host.owner.id, thread);
       if (record) await driver.remove(containerName(record));
       await host.stop();
     });
@@ -165,7 +173,7 @@ describe.skipIf(!hasDocker)(`lifecycle (${TEST_DRIVER})`, () => {
     });
 
     const first = await directory.connection(thread, PROJECT, true);
-    const record = host.host.sandboxes.record(thread)!;
+    const record = host.host.sandboxes.record(host.owner.id, thread)!;
     const name = containerName(record);
     await driver.writeFiles(name, [
       {

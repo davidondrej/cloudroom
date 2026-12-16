@@ -28,6 +28,7 @@ function record(
   state: "awake" | "asleep",
 ): SandboxRecord {
   return {
+    owner: "u1",
     thread: `thr_${id.slice(0, 4)}`,
     id,
     token: "c".repeat(64),
@@ -87,7 +88,7 @@ beforeAll(async () => {
   ]) {
     await writeJson(join(host.dataDir, "sandboxes", `${each.id}.json`), each);
   }
-  await host.host.sandboxes.load();
+  await host.host.sandboxes.load(host.owner.id);
 });
 
 afterAll(async () => {
