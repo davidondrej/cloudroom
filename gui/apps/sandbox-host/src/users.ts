@@ -1,4 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { checkPassword, digest, hashPassword, newToken } from "./auth.js";
@@ -25,10 +26,14 @@ const EMAIL = /^[^\s@]+@[^\s@]+$/;
 /** Checked against when the email is unknown, so timing does not reveal which emails exist. */
 let dummyHash: string | undefined;
 
-/** The family's users: `${dataDir}/users.json`. The owner is the user whose email is `config.email`. */
+/** The family's users: `${dataDir}/users.json`. The owner is the user whose email is `config.email`.
+ *  The service and the CLI both write that file, so neither trusts its memory: reads pick up a file another
+ *  process replaced, and every write reloads the file first and changes only what it means to change. */
 export class Users {
   private users: User[] = [];
   private saving: Promise<void> = Promise.resolve();
+  /** Identity of the users.json last read or written, to notice another process's write. */
+  private stamp: string | null = null;
 
   constructor(private readonly config: Config) {}
 
@@ -39,9 +44,45 @@ export class Users {
   /** Reads users.json, migrates a legacy account.json when it is missing, and enforces the owner rule. */
   async load(): Promise<void> {
     const stored = await readJson<Stored>(this.path);
-    if (stored) this.users = stored.users;
-    else await this.migrateLegacy();
-    if (this.enforceOwner() || !stored) await this.save();
+    if (stored) {
+      this.stamp = this.fileStamp();
+      this.adopt(stored.users);
+    } else await this.migrateLegacy();
+    if (this.enforceOwner() || !stored) await this.mutate(() => {});
+  }
+
+  private fileStamp(): string | null {
+    try {
+      const stat = statSync(this.path);
+      return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Makes memory match `stored`, keeping the User objects callers hold. */
+  private adopt(stored: User[]): void {
+    const ids = new Set(stored.map((user) => user.id));
+    this.users = this.users.filter((user) => ids.has(user.id));
+    for (const user of stored) {
+      const existing = this.users.find((each) => each.id === user.id);
+      if (existing) Object.assign(existing, user);
+      else this.users.push(user);
+    }
+  }
+
+  /** Reads users.json again when another process replaced it, or always with `force`. Writes are atomic renames. */
+  private refresh(force = false): void {
+    const stamp = this.fileStamp();
+    if (stamp === null || (!force && stamp === this.stamp)) return;
+    try {
+      const stored = JSON.parse(readFileSync(this.path, "utf8")) as Stored;
+      this.stamp = stamp;
+      this.adopt(stored.users);
+      this.enforceOwner();
+    } catch {
+      // Unreadable for a moment: keep what is in memory.
+    }
   }
 
   private async migrateLegacy(): Promise<void> {
@@ -52,7 +93,7 @@ export class Users {
     this.users = [
       this.newOwner(this.config.passwordHash, saved?.id, saved?.sandboxToken),
     ];
-    await this.save();
+    await this.mutate(() => {});
     if (saved) await rename(legacyPath, `${legacyPath}.migrated`);
   }
 
@@ -100,28 +141,43 @@ export class Users {
     return changed;
   }
 
-  private save(): Promise<void> {
-    const next = this.saving.then(() =>
-      writeJson(this.path, { version: 1, users: this.users } satisfies Stored),
+  /** Runs one change after the ones before it: reload the file, apply `change`, write. */
+  private mutate<T>(change: () => T): Promise<T> {
+    const next = this.saving.then(async () => {
+      this.refresh(true);
+      const result = change();
+      await writeJson(this.path, {
+        version: 1,
+        users: this.users,
+      } satisfies Stored);
+      this.stamp = this.fileStamp();
+      return result;
+    });
+    this.saving = next.then(
+      () => {},
+      () => {},
     );
-    this.saving = next.catch(() => {});
     return next;
   }
 
   list(): User[] {
+    this.refresh();
     return [...this.users];
   }
 
   byId(id: string): User | undefined {
+    this.refresh();
     return this.users.find((user) => user.id === id);
   }
 
   byEmail(email: string): User | undefined {
+    this.refresh();
     const lowered = email.trim().toLowerCase();
     return this.users.find((user) => user.email === lowered);
   }
 
   owner(): User {
+    this.refresh();
     const owner = this.users.find((user) => user.role === "owner");
     if (!owner) throw new Error("users.json has no owner");
     return owner;
@@ -156,45 +212,53 @@ export class Users {
     if (lowered.length > 254 || !EMAIL.test(lowered)) {
       throw new HttpError(400, "Enter a valid email address.");
     }
-    if (this.byEmail(lowered)) {
-      throw new HttpError(409, "That email already has a user.");
-    }
-    if (this.users.length >= this.config.maxUsers) {
-      throw new HttpError(409, "The host already has its most users.");
-    }
-    const user: User = {
-      id: randomUUID(),
-      email: lowered,
-      role,
-      passwordHash: "",
-      sandboxToken: newToken(),
-      awakeCap: null,
-      extraDomains: [],
-      disabled: false,
-      createdAt: Date.now(),
-    };
-    this.users.push(user);
-    await this.save();
-    return user;
+    return this.mutate(() => {
+      if (this.users.some((user) => user.email === lowered)) {
+        throw new HttpError(409, "That email already has a user.");
+      }
+      if (this.users.length >= this.config.maxUsers) {
+        throw new HttpError(409, "The host already has its most users.");
+      }
+      const user: User = {
+        id: randomUUID(),
+        email: lowered,
+        role,
+        passwordHash: "",
+        sandboxToken: newToken(),
+        awakeCap: null,
+        extraDomains: [],
+        disabled: false,
+        createdAt: Date.now(),
+      };
+      this.users.push(user);
+      return user;
+    });
   }
 
-  /** Saves the user's current fields. */
+  /** Saves the user's current fields, leaving every other user as the file has them. */
   async update(user: User): Promise<void> {
-    if (!this.users.includes(user)) throw new Error("unknown user");
-    await this.save();
+    const fields = { ...user };
+    await this.mutate(() => {
+      const target = this.users.find((each) => each.id === user.id);
+      if (!target) throw new Error("unknown user");
+      Object.assign(target, fields);
+    });
   }
 
   async remove(user: User): Promise<void> {
     if (user.role === "owner") {
       throw new HttpError(403, "The owner cannot be removed.");
     }
-    this.users = this.users.filter((other) => other !== user);
-    await this.save();
+    await this.mutate(() => {
+      this.users = this.users.filter((other) => other.id !== user.id);
+    });
   }
 
   /** Ends the app's sign-in: the old token stops working at once. */
   async rotateToken(user: User): Promise<void> {
-    user.sandboxToken = newToken();
-    await this.save();
+    await this.mutate(() => {
+      const target = this.users.find((each) => each.id === user.id);
+      if (target) target.sandboxToken = newToken();
+    });
   }
 }

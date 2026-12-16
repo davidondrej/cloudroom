@@ -163,3 +163,42 @@ it("never removes the owner", async () => {
     status: 403,
   });
 });
+
+// The service and the CLI are two processes on one users.json.
+it("keeps a user another process added when this one saves", async () => {
+  const service = await loaded();
+  const cli = await loaded();
+  const kid = await cli.create("kid@example.invalid", "user");
+  kid.passwordHash = hash;
+  await cli.update(kid);
+
+  // The service sees the new user and password without a restart.
+  expect(
+    service.checkPassword("kid@example.invalid", "right-password")?.id,
+  ).toBe(kid.id);
+  // Its own save (a sign-out) does not erase the user.
+  await service.rotateToken(service.owner());
+  expect((await loaded()).byEmail("kid@example.invalid")?.id).toBe(kid.id);
+  expect(service.byId(kid.id)?.passwordHash).toBe(hash);
+});
+
+it("keeps this process's own change when another process saved first", async () => {
+  const service = await loaded();
+  const cli = await loaded();
+  await cli.create("kid@example.invalid", "user");
+  const owner = service.owner();
+  owner.awakeCap = 5;
+  await service.update(owner);
+  const again = await loaded();
+  expect(again.owner().awakeCap).toBe(5);
+  expect(again.byEmail("kid@example.invalid")).toBeDefined();
+});
+
+it("forgets a user another process removed", async () => {
+  const service = await loaded();
+  const cli = await loaded();
+  const kid = await service.create("kid@example.invalid", "user");
+  expect(cli.byId(kid.id)).toBeDefined();
+  await cli.remove(cli.byId(kid.id)!);
+  expect(service.byId(kid.id)).toBeUndefined();
+});
