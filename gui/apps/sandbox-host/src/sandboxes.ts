@@ -170,6 +170,12 @@ export class Sandboxes {
     return next;
   }
 
+  /** Like `serial`, but only when nothing is queued for `key`: undefined when it is busy.
+   *  For callers that must not wait, such as eviction inside the admission queue, which a busy wake could be waiting on. */
+  serialIfIdle<T>(key: Key, action: () => Promise<T>): Promise<T> | undefined {
+    return this.chains.has(key) ? undefined : this.serial(key, action);
+  }
+
   /** Loads records, starts the image pull, marks records whose container is no longer running as asleep,
    *  and writes the stored logins into the ones still running. `ownerId` takes records saved before users existed. */
   async init(ownerId: string): Promise<void> {
@@ -194,16 +200,26 @@ export class Sandboxes {
     const store = this.logins;
     if (store) {
       for (const record of this.awakeRecords()) {
-        void store.forUser(record.owner).then((logins) =>
-          applyLogins(
-            {
-              ...(record.address ? { address: record.address } : {}),
-              port: record.port,
-              token: record.token,
-            },
-            logins,
-          ),
-        );
+        void store
+          .forUser(record.owner)
+          .then((logins) =>
+            applyLogins(
+              {
+                ...(record.address ? { address: record.address } : {}),
+                port: record.port,
+                token: record.token,
+              },
+              logins,
+            ),
+          )
+          .catch((error: unknown) =>
+            console.error(
+              JSON.stringify({
+                logins_apply_failed: record.thread,
+                error: String(error),
+              }),
+            ),
+          );
       }
     }
   }
@@ -485,6 +501,8 @@ export class Sandboxes {
       record.state = "failed";
       record.issue = issue;
       await this.save(record);
+      // A failed record counts toward no cap, so the container must not keep running at full memory.
+      await this.driver.stop(name).catch(() => {});
       throw error instanceof HttpError
         ? error
         : new HttpError(503, issue, "sandbox_outage");

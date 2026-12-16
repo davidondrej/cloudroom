@@ -1,4 +1,6 @@
 // Awake caps: a user's own, and the host's memory budget. FakeDriver, 1 GiB sandboxes, a 3 GiB budget: 3 slots.
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { CloudroomError } from "../../server/src/services/cloudroom/client.js";
 import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.js";
@@ -171,4 +173,94 @@ it("shows usage and the limit per user", async () => {
     body: JSON.stringify({ action: "usage" }),
   });
   expect(await response.json()).toMatchObject({ agents: 1, agents_limit: 5 });
+});
+
+it("uses the user's own eviction to make room when the host is full too", async () => {
+  const { host, wake, status } = await fakeHost();
+  await wake(host.owner, "o1", 1_000);
+  await wake(host.member, "m1", 2_000);
+  await wake(host.member, "m2", 3_000);
+  // 3 of 3 slots are taken and the member is at their cap of 2: sleeping m1 frees one for m3.
+  await wake(host.member, "m3", 4_000);
+  expect(await status(host.member, "m1")).toBe("stopped");
+  expect(await status(host.member, "m3")).toBe("running");
+  expect(await status(host.owner, "o1")).toBe("running");
+});
+
+it("does not sleep anything when the host is full of other people's sandboxes", async () => {
+  const { host, wake, status } = await fakeHost();
+  await wake(host.owner, "o1", 1_000);
+  await wake(host.owner, "o2", 2_000);
+  await wake(host.member, "m1", 3_000);
+  // The member is under their cap of 2, so nothing of theirs is put to sleep for a slot that is not theirs.
+  await full(host.host.sandboxes.wake(host.member, "m2"));
+  expect(await status(host.member, "m1")).toBe("running");
+});
+
+it("does not wait on a sandbox that is busy, so two wakes cannot block each other", async () => {
+  const driver = new FakeDriver();
+  const host = await startHost(
+    { mode: "sandboxes", memoryBytes: GIB, memoryBudgetBytes: 6 * GIB },
+    { driver, readyTimeoutMs: 1_000 },
+  );
+  cleanup.push(
+    () => host.stop(),
+    () => driver.close(),
+  );
+  const sandboxes = host.host.sandboxes;
+  const user = host.member;
+  await sandboxes.wake(user, "t1");
+  sandboxes.record(user.id, "t1")!.lastActive = 1;
+  await sandboxes.wake(user, "t2");
+  sandboxes.record(user.id, "t2")!.lastActive = 2;
+  // t1 is marked awake but its Core is gone, so waking it waits for Core and fails.
+  const dead = sandboxes.record(user.id, "t1")!;
+  driver.sandboxes.get(containerName(dead))!.coreUp = false;
+  // Make t1's wake reach the admission queue after t3's.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (
+    url: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ) => {
+    if (String(url).includes(`:${dead.port}/v1/ready`)) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return realFetch(url, init);
+  }) as typeof fetch;
+  try {
+    const timeout = new Promise<string>((resolve) =>
+      setTimeout(() => resolve("TIMEOUT"), 8_000),
+    );
+    const both = Promise.allSettled([
+      sandboxes.wake(user, "t1"),
+      sandboxes.wake(user, "t3"),
+    ]).then(() => "done");
+    expect(await Promise.race([both, timeout])).toBe("done");
+    // Another user is not stuck behind them.
+    await sandboxes.wake(host.owner, "o1");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}, 20_000);
+
+it("does not bring a removed thread back when its sleep was the one chosen", async () => {
+  const { host, driver, wake } = await fakeHost();
+  const sandboxes = host.host.sandboxes;
+  const user = host.member;
+  await wake(user, "t1", 1_000);
+  await wake(user, "t2", 2_000);
+  const first = sandboxes.record(user.id, "t1")!;
+  const remove = driver.remove.bind(driver);
+  driver.remove = async (name: string) => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return remove(name);
+  };
+  await Promise.allSettled([
+    host.host.lifecycle.remove(user.id, "t1"),
+    sandboxes.wake(user, "t3"),
+  ]);
+  expect(sandboxes.record(user.id, "t1")).toBeUndefined();
+  expect(
+    existsSync(join(host.host.config.dataDir, "sandboxes", `${first.id}.json`)),
+  ).toBe(false);
 });

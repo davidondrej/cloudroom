@@ -339,6 +339,23 @@ function driverCases(runtime: "runc" | "kata") {
     }
   }, 120_000);
 
+  it("gives sandboxes no raw sockets, even to root", async () => {
+    await driver.create(NAME, sandboxOpts);
+    try {
+      await driver.start(NAME);
+      for (const root of [false, true]) {
+        const bounding = (
+          await driver.exec(NAME, "grep CapBnd /proc/self/status", { root })
+        ).output?.match(/CapBnd:\s+([0-9a-f]+)/)?.[1];
+        expect(bounding).toBeTruthy();
+        const NET_RAW = 1n << 13n;
+        expect(BigInt(`0x${bounding}`) & NET_RAW).toBe(0n);
+      }
+    } finally {
+      await driver.remove(NAME);
+    }
+  }, 120_000);
+
   // Under Kata the sandbox has its own kernel; under runc it shares the host's.
   it("runs on its own kernel only under kata", async () => {
     await driver.create(NAME, sandboxOpts);

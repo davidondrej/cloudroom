@@ -379,6 +379,8 @@ async function changePassword(
   checkNewPassword(fields.get("password") ?? "", fields.get("confirm") ?? "");
   actor.passwordHash = hashPassword(fields.get("password") ?? "");
   await host.users.update(actor);
+  // The app's sign-in ends with the old password: a stolen password must not keep the app's token alive.
+  await host.users.rotateToken(actor);
   // Every other session of this user ends; this one carries on.
   host.sessions.endFor(actor.id);
   const next = host.sessions.create(actor.id);

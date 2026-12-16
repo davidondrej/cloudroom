@@ -334,6 +334,8 @@ export class DockerDriver implements Driver {
         ...(isolated ? {} : { ExposedPorts: { [CORE_PORT]: {} } }),
         HostConfig: {
           Init: true,
+          // No raw sockets: an agent with sudo could otherwise forge another sandbox's address to the egress proxy.
+          CapDrop: ["NET_RAW"],
           ...(isolated
             ? { NetworkMode: opts.network }
             : {

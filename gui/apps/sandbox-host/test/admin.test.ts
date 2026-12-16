@@ -452,12 +452,19 @@ it("changes a password after checking the current one, and ends other sessions",
     confirm: "brand-new-pass",
   });
   expect(wrong.status).toBe(403);
+  const tokenBefore = host.owner.sandboxToken;
   const done = await post(host, first, "/admin/password", {
     current: PASSWORD,
     password: "brand-new-pass",
     confirm: "brand-new-pass",
   });
   expect(done.status).toBe(303);
+  // The app's sign-in ends too: the old token stops working.
+  expect(
+    host.host.users.authenticate(
+      `Basic ${Buffer.from(`${host.owner.id}:${tokenBefore}`).toString("base64")}`,
+    ),
+  ).toBeNull();
   // The other session is gone, the new cookie works, and the new password signs in.
   const stale = await page(host, second);
   expect(stale).not.toContain("Sign out");

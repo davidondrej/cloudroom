@@ -1,7 +1,7 @@
 // The wake flow against a fake driver, judged by the app's SandboxDirectory: runs anywhere, no Docker needed.
 import { afterEach, expect, it } from "vitest";
 import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.js";
-import { coreEnv, imageEnvKeys } from "../src/sandboxes.js";
+import { containerName, coreEnv, imageEnvKeys } from "../src/sandboxes.js";
 import { FakeDriver } from "./fake-driver.js";
 import { desktopCall, startHost, type TestHost } from "./helpers.js";
 
@@ -169,6 +169,9 @@ it("marks a sandbox failed when Core never answers", async () => {
     issue: "Core did not start in the sandbox.",
     generation: 0,
   });
+  // The container it started is stopped, so a failed wake does not keep its memory.
+  const record = host.host.sandboxes.record(host.owner.id, "thr_fake_e")!;
+  expect(await driver.status(containerName(record))).toBe("stopped");
 });
 
 it("waits briefly for the image check, and asks the app to retry during a download", async () => {

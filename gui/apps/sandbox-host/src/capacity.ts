@@ -2,7 +2,12 @@
 import { globalCap, type Config } from "./config.js";
 import { HttpError } from "./http.js";
 import type { Lifecycle } from "./lifecycle.js";
-import { recordKey, type Key, type Sandboxes } from "./sandboxes.js";
+import {
+  recordKey,
+  type Key,
+  type SandboxRecord,
+  type Sandboxes,
+} from "./sandboxes.js";
 import type { User } from "./users.js";
 
 export class Capacity {
@@ -48,26 +53,32 @@ export class Capacity {
         ([each, who]) => each !== key && (owner === undefined || who === owner),
       ).length,
     });
+    const mine = () => {
+      const own = others(user.id);
+      return { count: own.records.length + own.waking, records: own.records };
+    };
+    // Sleeping the user's own sandboxes down to their cap frees host slots too, so count that before refusing.
     const all = others();
-    if (all.records.length + all.waking >= globalCap(this.config)) {
+    const evictions = Math.max(0, mine().count - cap + 1);
+    if (all.records.length + all.waking - evictions >= globalCap(this.config)) {
       throw new HttpError(
         503,
         "Every sandbox slot is in use. Try again soon.",
         "sandbox_full",
       );
     }
-    const mine = () => {
-      const own = others(user.id);
-      return { count: own.records.length + own.waking, records: own.records };
-    };
     while (mine().count >= cap) {
       const oldest = mine().records.sort((a, b) => a.lastActive - b.lastActive);
       let slept = false;
       for (const record of oldest) {
-        slept = await this.sandboxes.serial(recordKey(record), () =>
-          this.lifecycle.sleep(record, false),
+        // A sandbox with work queued (a wake, a remove) is skipped: waiting for it here could wait on this very queue.
+        const turn = this.sandboxes.serialIfIdle(recordKey(record), () =>
+          this.sleepIfAwake(record),
         );
-        if (slept) break;
+        if (turn && (await turn)) {
+          slept = true;
+          break;
+        }
       }
       if (!slept) {
         throw new HttpError(
@@ -81,5 +92,12 @@ export class Capacity {
     return () => {
       this.waking.delete(key);
     };
+  }
+
+  /** Sleeps a sandbox that is still there and awake. One removed or archived meanwhile already gave its slot back. Call inside serial(). */
+  private async sleepIfAwake(record: SandboxRecord): Promise<boolean> {
+    const current = this.sandboxes.record(record.owner, record.thread);
+    if (current !== record || record.state !== "awake") return true;
+    return this.lifecycle.sleep(record, false);
   }
 }
