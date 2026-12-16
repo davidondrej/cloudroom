@@ -111,17 +111,21 @@ sudo ufw allow from <CADDY_IP> to any port 8790 proto tcp
 With the `network` block set, the sandbox network's gateway address (for example `172.30.0.1`) is the VM itself.
 Anything on the VM that listens on `0.0.0.0` can be reached from a sandbox through it: ssh, port 8790 and so on.
 sandbox-host drops its own connections from `network.subnet`, but nothing else on the VM does.
-Add a firewall rule that lets sandboxes reach the egress proxy and nothing else on the VM.
-Replace `172.30.0.0/24`, `172.30.0.1` and `3128` with your `network` values.
-The allow rule must come first:
+Install a rule that lets sandboxes reach the egress proxy and nothing else on the VM.
+
+`sandbox-guard.nft` is its own `nftables` table, so Docker's rules and the rest of the VM are not touched.
+It does not need `ufw`, which may be installed but not enabled (`sudo ufw status` says `inactive`).
+Edit the subnet, gateway and port in the file to match your `network` block, then:
 
 ```sh
-sudo ufw allow from 172.30.0.0/24 to 172.30.0.1 port 3128 proto tcp
-sudo ufw deny from 172.30.0.0/24
-sudo ufw status numbered
+sudo install -D -m 0644 sandbox-guard.nft /etc/sandbox-host/sandbox-guard.nft
+sudo install -m 0644 sandbox-guard.service /etc/systemd/system/sandbox-guard.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now sandbox-guard
+sudo nft list table inet sandbox_guard
 ```
 
-These rules only filter traffic that sandboxes start toward the VM.
+The rules only filter traffic that sandboxes start toward the VM.
 The VM reaching Core inside a sandbox, and the shared folders (bind mounts, not network), are not affected.
 
 Check from a thread, or with `docker exec <room-...> ...` on the VM:
@@ -131,7 +135,11 @@ curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://172.30.0.1:8790/health   #
 curl -sS -m 10 -o /dev/null -w '%{http_code}\n' -x http://172.30.0.1:3128 https://api.github.com/zen   # 200
 ```
 
-To undo, run `sudo ufw status numbered` and `sudo ufw delete <number>` for the two rules.
+To undo: `sudo systemctl disable --now sandbox-guard`.
+
+If `sudo ufw status` says `inactive`, the VM has no host firewall, and `ufw allow from <CADDY_IP> ... 8790` above does nothing.
+Port 8790 is then open to whatever can reach the VM.
+Enabling `ufw` is a separate decision: allow ssh and the Tailscale interface first, or you can lock yourself out.
 
 The log shows `{"listening":"0.0.0.0:8790","mode":"sandboxes"}` and, once the sandbox image is here, `{"image":"ready"}`.
 The first start downloads the image (about 9.5 GB).

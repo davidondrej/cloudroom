@@ -1,0 +1,16 @@
+# Keeps sandboxes off the VM itself. Replace 172.30.0.0/24, 172.30.0.1 and 3128 with your `network` values.
+# Only traffic that sandboxes start toward the VM is filtered. The VM reaching Core inside a sandbox is not.
+# It touches only its own table, so Docker's rules and anything else on the VM stay as they are.
+table inet sandbox_guard
+delete table inet sandbox_guard
+
+table inet sandbox_guard {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		# Answers to connections the VM started, such as host to Core on port 9840.
+		ip saddr 172.30.0.0/24 ct state established,related accept
+		# The egress proxy is the one thing on the VM a sandbox may use.
+		ip saddr 172.30.0.0/24 ip daddr 172.30.0.1 tcp dport 3128 accept
+		ip saddr 172.30.0.0/24 counter drop
+	}
+}

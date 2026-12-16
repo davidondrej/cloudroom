@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep sandboxes off the VM (nftables table sandbox_guard)
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/sandbox-host/sandbox-guard.nft
+ExecStop=/usr/sbin/nft delete table inet sandbox_guard
+
+[Install]
+WantedBy=multi-user.target
