@@ -48,6 +48,8 @@ export const appSettingsSchema = z
     macCommandReviewEnabled: z.boolean().default(true),
     agentQuestionsEnabled: z.boolean().default(true),
     stripAiCoAuthorsEnabled: z.boolean().default(true),
+    /** Tips, suggestion cards, and nudges. Off: Cloudroom updates show only in the sidebar Updates badge, like harness CLIs. */
+    tipsEnabled: z.boolean().default(true),
     /** Raw Codex CLI `model_context_window` override (100k–872k), or null for Codex's default. */
     codexContextWindow: codexContextWindowSchema.default(null),
     providerAutoUpdate: z.array(z.string().min(1)).default([]),
@@ -87,6 +89,7 @@ export const defaultAppSettings: AppSettings = {
   macCommandReviewEnabled: true,
   agentQuestionsEnabled: true,
   stripAiCoAuthorsEnabled: true,
+  tipsEnabled: true,
   codexContextWindow: null,
   providerAutoUpdate: [],
   hiddenProviderIds: [],
@@ -105,6 +108,7 @@ export const appSettingsUpdateSchema = z.union([
     macCommandReviewEnabled: z.boolean().optional(),
     agentQuestionsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
+    tipsEnabled: z.boolean().optional(),
     codexContextWindow: codexContextWindowSchema.optional(),
     providerAutoUpdate: z.array(z.string().min(1)).optional(),
     hiddenProviderIds: z.array(z.string().min(1)).optional(),
@@ -121,6 +125,7 @@ export const appSettingsUpdateSchema = z.union([
     macCommandReviewEnabled: z.boolean().optional(),
     agentQuestionsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
+    tipsEnabled: z.boolean().optional(),
     codexContextWindow: codexContextWindowSchema.optional(),
     providerAutoUpdate: z.array(z.string().min(1)).optional(),
     hiddenProviderIds: z.array(z.string().min(1)).optional(),

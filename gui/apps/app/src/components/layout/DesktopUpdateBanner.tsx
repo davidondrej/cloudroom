@@ -14,7 +14,7 @@ import { useHostDesktopUpdate } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { rawStringLocalStorage } from "@/lib/browser-storage";
-import { useCard } from "@/lib/popups";
+import { useCard, useTipsEnabled } from "@/lib/popups";
 import { observeSharedResize } from "@/lib/shared-resize-observer";
 import { localHostStatusAtom } from "@/lib/system-config-atoms";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
@@ -193,11 +193,13 @@ function useDesktopUpdate() {
 }
 
 // App-wide notice: Restart once the in-app update is ready; the website link only when the app can't update itself.
+// With tips off it stays hidden: the sidebar Updates badge offers the same update, like it does for harness CLIs.
 export function DesktopUpdateBanner() {
   const { desktopInfo, version, ready, failed, offered, restarting, restart, download } =
     useDesktopUpdate();
   const dismissal = useDismissal(version);
-  if (!offered || !version || dismissal.hidden) return null;
+  const tips = useTipsEnabled();
+  if (!tips || !offered || !version || dismissal.hidden) return null;
   const dismiss = () => dismissal.dismiss(version);
 
   return (

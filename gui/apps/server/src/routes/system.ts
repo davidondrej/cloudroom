@@ -305,6 +305,7 @@ export function registerSystemRoutes(
       macCommandReviewEnabled: settings.macCommandReviewEnabled ?? current.macCommandReviewEnabled,
       agentQuestionsEnabled: settings.agentQuestionsEnabled ?? current.agentQuestionsEnabled,
       stripAiCoAuthorsEnabled: settings.stripAiCoAuthorsEnabled ?? current.stripAiCoAuthorsEnabled,
+      tipsEnabled: settings.tipsEnabled ?? current.tipsEnabled,
       codexContextWindow:
         settings.codexContextWindow !== undefined
           ? settings.codexContextWindow
