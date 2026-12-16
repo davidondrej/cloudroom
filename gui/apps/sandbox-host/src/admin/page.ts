@@ -53,6 +53,8 @@ export type Dashboard = {
   globalCap: number;
   /** True when `network` is set: sandboxes are isolated and the allowlist applies. */
   isolated: boolean;
+  /** Names of the read-only folders new sandboxes see at /shared/<name>. */
+  shares: string[];
   baseline: string[];
   /** The hosts a user's sandboxes were refused, newest first. */
   blocked: (
@@ -166,6 +168,21 @@ ${rows}
 </table>`;
 }
 
+/** Where the shared folders are, so people know where to look. Read-only. */
+function sharedFolders(view: Dashboard): string {
+  const items = view.shares
+    .map(
+      (name) =>
+        `<li><code>${escape(name)}</code> at <code>/shared/${escape(name)}</code></li>`,
+    )
+    .join("\n");
+  return `<h2>Shared folders</h2>
+<p class="muted">Every new sandbox sees these read-only. Existing threads see them after their sandbox is removed and made again.</p>
+<ul>
+${items}
+</ul>`;
+}
+
 const REASONS: Record<Blocked["reason"], string> = {
   "not-listed": "not on the list",
   private: "resolves to a private address",
@@ -272,6 +289,7 @@ export function dashboardPage(view: Dashboard): string {
 ${noticeHtml(view.notice, view.error)}
 ${all ? usersTable(view) : ""}
 ${can(actor, "create") ? addUser(view) : ""}
+${view.shares.length ? sharedFolders(view) : ""}
 ${view.isolated ? sites(view) : ""}
 ${view.isolated && can(actor, "set-baseline") ? baselineSection(view) : ""}
 ${view.isolated && all && view.legacy.length ? legacySection(view) : ""}

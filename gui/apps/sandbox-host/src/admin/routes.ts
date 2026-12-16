@@ -132,6 +132,7 @@ function view(
     total: host.sandboxes.awakeRecords().length,
     globalCap: globalCap(host.config),
     isolated: host.config.network !== undefined,
+    shares: host.config.shares.map((share) => share.name),
     baseline: host.policy.baseline(),
     blocked: (userId: string) => host.blocked.summary(userId),
     legacy: host.sandboxes.legacyRecords(),

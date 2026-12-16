@@ -411,6 +411,13 @@ export class Sandboxes {
           ? { runtime: this.config.kataRuntime }
           : {}),
         ...(network ? { network: network.name } : {}),
+        ...(this.config.shares.length > 0
+          ? {
+              binds: this.config.shares.map(
+                (share) => `${share.hostPath}:/shared/${share.name}:ro`,
+              ),
+            }
+          : {}),
         env: [],
       });
       const wasRunning = (await this.driver.status(name)) === "running";

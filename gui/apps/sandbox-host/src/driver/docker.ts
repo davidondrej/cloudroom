@@ -316,6 +316,12 @@ export class DockerDriver implements Driver {
     this.pending.add(mine);
     const next = creating.then(async () => {
       if ((await this.status(name)) !== "missing") return { created: false };
+      const binds = opts.binds ?? [];
+      for (const bind of binds) {
+        if (!bind.endsWith(":ro")) {
+          throw new Error(`Bind ${bind} must be read-only (end it with :ro).`);
+        }
+      }
       // On an isolated network nothing is published: the host reaches Core by the sandbox's own address.
       const isolated = opts.network !== undefined;
       const port = isolated ? 0 : await this.freePort(opts.avoidPorts ?? []);
@@ -337,6 +343,7 @@ export class DockerDriver implements Driver {
                   ],
                 },
               }),
+          ...(binds.length > 0 ? { Binds: binds } : {}),
           ShmSize: SHM_BYTES,
           Memory: opts.memoryBytes,
           OomScoreAdj: OOM_SCORE_ADJ,
@@ -419,7 +426,11 @@ export class DockerDriver implements Driver {
           Env: string[] | null;
           Labels: Record<string, string>;
         };
-        HostConfig: { Memory: number; Runtime?: string };
+        HostConfig: {
+          Memory: number;
+          Runtime?: string;
+          Binds?: string[] | null;
+        };
       }>(
         await this.ok(
           this.api("GET", `/containers/${named(name)}/json`),
@@ -449,6 +460,9 @@ export class DockerDriver implements Driver {
             ? { runtime: info.HostConfig.Runtime }
             : {}),
           avoidPorts: avoid,
+          ...(info.HostConfig.Binds?.length
+            ? { binds: info.HostConfig.Binds }
+            : {}),
         });
         continue;
       }

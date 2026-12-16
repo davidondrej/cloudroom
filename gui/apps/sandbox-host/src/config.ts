@@ -32,6 +32,8 @@ export type Config = {
   memoryBudgetBytes: number;
   /** Isolated sandbox network and its egress proxy. Unset: sandboxes use Docker's default bridge, unrestricted. */
   network?: { name: string; subnet: string; egressPort: number };
+  /** Host folders every new sandbox sees read-only at /shared/<name>. */
+  shares: { name: string; hostPath: string }[];
 };
 
 export const DEFAULTS = {
@@ -46,6 +48,7 @@ export const DEFAULTS = {
   memoryBytes: 4 * 1024 ** 3,
   defaultAwakeCap: 2,
   memoryBudgetBytes: 3 * 4 * 1024 ** 3,
+  shares: [] as { name: string; hostPath: string }[],
 } as const;
 
 /** How many sandboxes may be awake across all users. */
@@ -141,6 +144,7 @@ export function validate(config: Config): void {
     fail("maxUsers", "must be an integer from 1 to 50");
   }
   if (config.network) validateNetwork(config.network, fail);
+  validateShares(config.shares, fail);
   if (!Number.isFinite(config.memoryBytes) || config.memoryBytes <= 0) {
     fail("memoryBytes", "must be a positive number");
   }
@@ -157,6 +161,37 @@ export function validate(config: Config): void {
   ) {
     fail("memoryBudgetBytes", "must be at least memoryBytes");
   }
+}
+
+function validateShares(
+  shares: Config["shares"],
+  fail: (field: string, why: string) => never,
+): void {
+  if (!Array.isArray(shares)) fail("shares", "must be a list");
+  const seen = new Set<string>();
+  shares.forEach((share, i) => {
+    const at = `shares[${i}]`;
+    if (
+      typeof share?.name !== "string" ||
+      !/^[a-z0-9-]{1,32}$/.test(share.name)
+    ) {
+      fail(`${at}.name`, "use 1 to 32 of a-z, 0-9 and -");
+    }
+    if (seen.has(share.name)) fail(`${at}.name`, "must be unique");
+    seen.add(share.name);
+    const path = share.hostPath;
+    if (
+      typeof path !== "string" ||
+      !path.startsWith("/") ||
+      path.split("/").includes("..") ||
+      /[:,\0]/.test(path)
+    ) {
+      fail(
+        `${at}.hostPath`,
+        "must be an absolute path without .. , a colon or a comma",
+      );
+    }
+  });
 }
 
 function validateNetwork(

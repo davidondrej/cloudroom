@@ -1,5 +1,5 @@
 // sandbox-host's HTTP server: the website's /api/desktop/* API for the family's users, plus the sign-in page.
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -176,6 +176,11 @@ export async function startServer(
   config: Config,
   options: { driver?: Driver; readyTimeoutMs?: number } = {},
 ): Promise<RunningServer> {
+  config.shares.forEach((share, i) => {
+    if (!statSync(share.hostPath, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`config.shares[${i}].hostPath: not a folder`);
+    }
+  });
   const driver =
     options.driver ??
     new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });

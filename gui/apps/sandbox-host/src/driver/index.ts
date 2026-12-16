@@ -19,6 +19,8 @@ export type CreateOpts = {
   avoidPorts?: number[];
   /** An isolated network to join instead of Docker's default bridge: no published port, Core is reached by its address. */
   network?: string;
+  /** Host folders to mount, each `host:container:ro`. Anything not read-only is refused. */
+  binds?: string[];
 };
 export type SandboxFile = {
   path: string;

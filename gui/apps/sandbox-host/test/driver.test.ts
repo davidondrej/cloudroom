@@ -1,7 +1,7 @@
 // The Docker driver against a real Docker daemon. Skipped where /var/run/docker.sock is missing.
 // The kata cases run only where Docker lists a "kata" runtime (deploy/kata.md).
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -293,6 +293,50 @@ function driverCases(runtime: "runc" | "kata") {
     await driver.remove(NAME);
     expect(await driver.status(NAME)).toBe("missing");
     await driver.remove(NAME);
+  }, 120_000);
+
+  it("mounts a host folder read-only and refuses a bind that is not", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bind-"));
+    await writeFile(join(dir, "a.txt"), "hello");
+    await chmod(dir, 0o755);
+    await chmod(join(dir, "a.txt"), 0o644);
+    try {
+      await expect(
+        driver.create(NAME, { ...sandboxOpts, binds: [`${dir}:/shared/t`] }),
+      ).rejects.toThrow(/read-only/);
+      await expect(
+        driver.create(NAME, { ...sandboxOpts, binds: [`${dir}:/shared/t:rw`] }),
+      ).rejects.toThrow(/read-only/);
+      expect(await driver.status(NAME)).toBe("missing");
+
+      await driver.create(NAME, {
+        ...sandboxOpts,
+        binds: [`${dir}:/shared/t:ro`],
+      });
+      await driver.start(NAME);
+      expect(await driver.exec(NAME, "cat /shared/t/a.txt")).toMatchObject({
+        exitCode: 0,
+        output: "hello",
+      });
+      for (const root of [false, true]) {
+        for (const command of [
+          "touch /shared/t/b",
+          "rm /shared/t/a.txt",
+          "echo x > /shared/t/a.txt",
+        ]) {
+          const result = await driver.exec(NAME, command, { root });
+          expect(
+            result.exitCode,
+            `${command} as ${root ? "root" : "agent"}`,
+          ).toBeGreaterThan(0);
+          expect(result.output).toMatch(/Read-only file system/);
+        }
+      }
+      expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("hello");
+    } finally {
+      await driver.remove(NAME);
+      await rm(dir, { recursive: true, force: true });
+    }
   }, 120_000);
 
   // Under Kata the sandbox has its own kernel; under runc it shares the host's.
