@@ -19,6 +19,8 @@ Commands:
   preview       Show a web app through the user's browser
   computer-use  Control this sandbox's screen
   gpu           Rent a GPU box
+  deploy        Deploy a static web app to *.cloudroom.page
+  storage       Upload and manage hosted app files
   usage         Show the account's Cloud Credits
   feedback      Send Cloudroom a bug, friction, or idea
 
@@ -74,6 +76,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().map(String::as_str) == Some("terminal") {
         std::process::exit(cloudroom::runtime::terminal::local_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--compute-exec") {
+        std::process::exit(cloudroom::compute::cli_exec(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--compute-file") {
+        std::process::exit(cloudroom::compute::cli_file(&args[1..]));
     }
     // Everything else runs on the async runtime; the short commands above, which the app runs often, skip its start.
     tokio::runtime::Builder::new_multi_thread()
@@ -224,8 +232,39 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("sandbox") {
+        match cloudroom::sandbox::cli(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.first().map(String::as_str) == Some("deploy") {
+        match cloudroom::hosting::cli_deploy(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.first().map(String::as_str) == Some("storage") {
+        match cloudroom::hosting::cli_storage(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("--gpu-skill") {
         print!("{}", cloudroom::gpu::SKILL);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--hosting-skill") {
+        print!("{}", cloudroom::hosting::SKILL);
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--director-scan-skill") {

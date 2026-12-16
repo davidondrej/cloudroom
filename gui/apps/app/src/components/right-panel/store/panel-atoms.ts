@@ -13,6 +13,7 @@ import type { TerminalCreateTarget } from "@cloudroom/server-contract";
 import type { SyncStorage } from "@/lib/browser-storage";
 import { panelFeatureKey, recordFeatureUse } from "@/lib/feature-usage";
 import { hasThreadId } from "@/lib/thread-id";
+import { wsManager } from "@/lib/ws";
 import { useThreadTabs } from "@/hooks/queries/thread-tabs-query";
 import {
   areThreadTabListsEquivalent,
@@ -163,6 +164,33 @@ export function useFixedPanelTabsState(
   const tabsQuery = useThreadTabs(resolvedThreadId ?? "", {
     enabled: resolvedThreadId !== null,
   });
+  const pendingRevealTabIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    pendingRevealTabIdRef.current = null;
+    if (resolvedThreadId === null) return;
+    return wsManager.onChanged((message) => {
+      if (
+        message.entity !== "thread" ||
+        message.id !== resolvedThreadId ||
+        !message.changes.includes("tabs-changed") ||
+        !message.metadata?.revealTabId
+      ) {
+        return;
+      }
+      const tabId = message.metadata.revealTabId;
+      const current = store.get(stateAtom);
+      if (current.secondary.tabs.some((tab) => tab.id === tabId)) {
+        pendingRevealTabIdRef.current = null;
+        setState({
+          ...current,
+          secondary: { ...current.secondary, isOpen: true, activeTabId: tabId },
+        });
+      } else {
+        pendingRevealTabIdRef.current = tabId;
+      }
+    });
+  }, [resolvedThreadId, setState, stateAtom, store]);
 
   useEffect(() => {
     if (resolvedThreadId === null || tabsQuery.data === undefined) return;
@@ -176,9 +204,20 @@ export function useFixedPanelTabsState(
       return;
     }
     const current = store.get(stateAtom);
-    const next = ensureOpenFixedPanelHasActiveTab(
+    let next = ensureOpenFixedPanelHasActiveTab(
       reconcileFixedPanelTabsState(current, tabsQuery.data.tabs),
     );
+    const revealTabId = pendingRevealTabIdRef.current;
+    if (
+      revealTabId !== null &&
+      next.secondary.tabs.some((tab) => tab.id === revealTabId)
+    ) {
+      pendingRevealTabIdRef.current = null;
+      next = {
+        ...next,
+        secondary: { ...next.secondary, isOpen: true, activeTabId: revealTabId },
+      };
+    }
     if (next !== current) setState(next);
   }, [
     queryClient,

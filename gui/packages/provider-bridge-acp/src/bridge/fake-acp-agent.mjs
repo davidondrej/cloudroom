@@ -155,6 +155,14 @@ const steerMeta = process.env.FAKE_ACP_STEER_META;
 const sessionNewDelayMs = Number(
   process.env.FAKE_ACP_SESSION_NEW_DELAY_MS ?? "0",
 );
+// Test-only flags (#1236): `--agent-info=<name>/<version>` names the agent in initialize; `--late-models=<ids>`
+// sends that list after session/new, as OpenCode 2 does once its plugins load.
+const flag = (name) =>
+  process.argv
+    .find((arg) => arg.startsWith(`--${name}=`))
+    ?.slice(name.length + 3);
+const [agentName, agentVersion] = flag("agent-info")?.split("/") ?? [];
+const lateModels = flag("late-models");
 const updatesWithSessionResponse =
   process.env.FAKE_ACP_UPDATES_WITH_SESSION_RESPONSE === "1";
 const ignoreCancel = process.env.FAKE_ACP_IGNORE_CANCEL === "1";
@@ -817,6 +825,20 @@ async function handlePrompt(message) {
     // Antigravity's quota notice: a plain reply, split mid-heading, then end_turn.
     notifyUpdate(messageChunk("\n⚠ Individual quota"));
     notifyUpdate(messageChunk(" reached. Resets in 24m24s."));
+  } else if (text.includes("media-budget-mid-turn")) {
+    // Antigravity hits the 24 MiB inline media limit mid-turn after a tool call, then ends with end_turn.
+    notifyUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "read-1",
+      title: "File /tmp/big.mov",
+      kind: "read",
+      status: "completed",
+    });
+    notifyUpdate(
+      messageChunk(
+        "\n⚠ agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n",
+      ),
+    );
   } else if (text.includes("reply:")) {
     // Replies with the prompt's rest, verbatim, then end_turn.
     notifyUpdate(messageChunk(text.slice(text.indexOf("reply:") + 6)));
@@ -923,6 +945,9 @@ async function handleMessage(message) {
           ...(authMethods.length > 0
             ? { authMethods: authMethods.map((id) => ({ id })) }
             : {}),
+          ...(agentName
+            ? { agentInfo: { name: agentName, version: agentVersion } }
+            : {}),
         },
       });
       return;
@@ -972,6 +997,23 @@ async function handleMessage(message) {
         sessionId: activeSessionId,
         ...configState(),
       });
+      if (lateModels !== undefined) {
+        // A selection echo resends the same list first.
+        const notifyOptions = () =>
+          notifyUpdate({
+            sessionUpdate: "config_option_update",
+            configOptions: configOptions(),
+          });
+        await sleep(50);
+        notifyOptions();
+        await sleep(100);
+        fakeModels.splice(
+          0,
+          fakeModels.length,
+          ...lateModels.split(",").map((value) => ({ value, name: value })),
+        );
+        notifyOptions();
+      }
       return;
     case "session/load":
       if (!requireAuthenticated(message)) {

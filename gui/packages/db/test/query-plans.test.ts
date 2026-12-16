@@ -24,6 +24,7 @@ import {
   hasTimelineGroupingContextRowsInRange,
   listStoredEventRowsInSequenceRange,
   insertEvents,
+  latestContextResetSequence,
   listActiveBackgroundTaskCountsByThreadIds,
   listItemEventSpansByItems,
   listOpenTurnInputAcceptedRowsByThreadIds,
@@ -440,6 +441,46 @@ describe("slow query index plans", () => {
     const details = captured.map((query) => queryPlanDetails({ db, ...query })).join("\n");
     expect(details).toMatch(/events_thread_type_sequence_idx \(thread_id=\? AND type=\? AND sequence>\?\)/u);
     expect(details).toMatch(/events_thread_type_item_kind_sequence_idx \(thread_id=\? AND type=\? AND item_kind=\? AND sequence>\?\)/u);
+    expect(details).not.toMatch(/events_thread_sequence_idx/u);
+
+    db.$client.close();
+  });
+
+  it("finds the latest context reset on send through the type indexes, not a whole-thread walk (#4567)", () => {
+    const { db, thread } = setup();
+    const reset = (
+      sequence: number,
+      turn: string,
+      type: string,
+      parentToolCallId: string | null = null,
+    ) => ({
+      data: "{}",
+      itemId: null,
+      itemKind: type === "item/completed" ? "contextCompaction" : null,
+      parentToolCallId,
+      scope: turnScope(turn),
+      sequence,
+      threadId: thread.id,
+      type,
+    });
+    insertEvents(db, noopNotifier, [
+      reset(1, "turn_a", "thread/compacted"),
+      reset(2, "turn_b", "item/completed"),
+      reset(3, "turn_c", "thread/context/cleared"),
+      reset(4, "turn_nested", "turn/started", "tool_1"),
+      reset(5, "turn_nested", "thread/compacted"),
+      reset(6, "turn_d", "thread/compacted", "tool_2"),
+    ] as Parameters<typeof insertEvents>[2]);
+
+    const captured = captureStatements(db, () => {
+      expect(latestContextResetSequence(db, thread.id)).toBe(3);
+    });
+    const details = captured
+      .map((query) => queryPlanDetails({ db, ...query }))
+      .join("\n");
+    expect(details).toMatch(
+      /events_thread_type_item_kind_sequence_idx \(thread_id=\? AND type=\? AND item_kind=\?\)/u,
+    );
     expect(details).not.toMatch(/events_thread_sequence_idx/u);
 
     db.$client.close();

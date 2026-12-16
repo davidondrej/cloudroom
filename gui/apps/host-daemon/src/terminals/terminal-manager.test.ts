@@ -987,9 +987,19 @@ describe("TerminalManager", () => {
     vi.stubEnv("ROOM_HOST_DAEMON_PORT", "38887");
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("OPENAI_API_KEY", "external-secret");
+    vi.stubEnv("CURL_SSL_BACKEND", "secure-transport");
 
     const harness = createHarness();
-    await openTerminal(harness);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", {
+      ...platform,
+      value: "darwin",
+    });
+    try {
+      await openTerminal(harness);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
 
     const env = harness.adapter.spawned[0]?.args.env;
     expect(env).toMatchObject({
@@ -1000,6 +1010,7 @@ describe("TerminalManager", () => {
     expect(env?.ROOM_DATA_DIR).toBeUndefined();
     expect(env?.ROOM_HOST_DAEMON_PORT).toBeUndefined();
     expect(env?.NODE_ENV).toBeUndefined();
+    expect(env?.CURL_SSL_BACKEND).toBeUndefined();
   });
 
   posixOnly("gives a terminal this account's home when the daemon's HOME is empty (#1984)", async () => {

@@ -20,7 +20,7 @@ import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 import { resolvePluginProviderEnvHealth } from "../plugins/plugin-agent-contributions.js";
 import { isSuspendedHostUnavailableError } from "../lib/lifecycle-api-errors.js";
-import { cloudClaudeLoginEnvironment } from "../hosts/host-environment.js";
+import { providerLoginEnvironment } from "../hosts/host-environment.js";
 import { cloudroom } from "../cloudroom/commands.js";
 
 function unknownProviderState(
@@ -82,6 +82,10 @@ async function getProviderState(
       displayName: args.provider.displayName,
       ...result.health,
     };
+    // Cloudroom Agent writes a placeholder token so Pi boots before sign-in; don't report ready when signed out.
+    if (args.provider.id === "cloudroom-agent" && health.status === "ready" && (await cloudroom(deps).sandboxes.account()) === null) {
+      return { ...health, status: "unauthenticated", statusMessage: "Sign in to Cloudroom to use Cloudroom Agent.", accountEmail: null, planLabel: null };
+    }
     if (health.status !== "unauthenticated" && health.status !== "expired") {
       return health;
     }
@@ -89,29 +93,19 @@ async function getProviderState(
       providerId: args.provider.id,
       hostId: args.hostId,
     });
-    const codexAccount =
-      args.provider.id === "codex"
-        ? await cloudroom(deps).codexAccounts.selected()
-        : null;
-    if (codexAccount)
-      return {
-        ...health,
-        status: "ready",
-        statusMessage: `Using Codex account ${codexAccount}.`,
-        accountEmail: null,
-        planLabel: null,
-        loginCommand: null,
-      };
     if (contributed === null) {
-      const cloud = cloudClaudeLoginEnvironment(deps, {
-        hostId: args.hostId,
-        providerId: args.provider.id,
-      });
-      if (!cloud.length) return health;
+      // This computer's own login is out, but threads run on one Cloudroom passes in: a picked account or the cloud login.
+      const login = (
+        await providerLoginEnvironment(deps, {
+          hostId: args.hostId,
+          providerId: args.provider.id,
+        })
+      ).find((entry) => entry.value !== "");
+      if (login === undefined) return health;
       return {
         ...health,
         status: "ready",
-        statusMessage: "Using your cloud Claude login.",
+        statusMessage: `Using ${login.reason}.`,
         accountEmail: null,
         planLabel: null,
         loginCommand: null,

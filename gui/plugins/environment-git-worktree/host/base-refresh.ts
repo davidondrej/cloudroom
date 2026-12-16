@@ -19,14 +19,6 @@ const WAIT_MS = 1_200;
 // never exits, so it can't hold the worker forever.
 const GIVE_UP_MS = 90_000;
 const SLOW = Symbol("slow");
-// A fetch that may finish in the background must never ask for a login. The
-// app's own background fetch uses the same settings.
-const NO_PROMPT = {
-  GIT_ASKPASS: "false",
-  SSH_ASKPASS: "false",
-  SSH_ASKPASS_REQUIRE: "never",
-  GCM_INTERACTIVE: "never",
-};
 
 /** Lets work outlive the host call that started it. */
 export interface BackgroundWork {
@@ -214,10 +206,8 @@ export async function refreshRemoteBase(args: {
         baseBranch,
         onProgress: undefined,
         signal: background.signal,
-        env:
-          cached === null
-            ? background.env
-            : { ...background.env, ...NO_PROMPT },
+        env: background.env,
+        noPrompt: cached !== null,
         // The app's own fetch may have finished while this one waited for
         // the lock; then there's nothing left to fetch.
         skipIf: async () =>

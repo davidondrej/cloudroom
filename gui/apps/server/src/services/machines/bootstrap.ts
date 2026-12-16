@@ -19,10 +19,30 @@ trap 'rm -f "$installer_file"' EXIT HUP INT TERM
 # A stalled or cut download is retried. Run it only when complete: --output lets
 # curl overwrite a partial file, and the end marker catches a body cut without error.
 attempt=1
-until printf '%s' "$bundle" | node -e 'for (const [name,value] of Object.entries(JSON.parse(require("node:fs").readFileSync(0, "utf8")).headers ?? {})) console.log("header = " + JSON.stringify(name + ": " + value))' | curl --config - --fail --silent --show-error --location --connect-timeout 10 --max-time 30 --output "$installer_file" "$installer_url" &&
+until download=$(printf '%s' "$bundle" | node -e 'for (const [name,value] of Object.entries(JSON.parse(require("node:fs").readFileSync(0, "utf8")).headers ?? {})) console.log("header = " + JSON.stringify(name + ": " + value))' | curl --config - --fail --silent --show-error --location --write-out '%{http_code} %{num_redirects} %{url_effective}' --connect-timeout 10 --max-time 30 --output "$installer_file" "$installer_url") &&
   [ "$(tail -n 1 "$installer_file")" = "# end of install.sh" ]; do
   if [ "$attempt" -ge 4 ]; then
-    echo "The installer download failed or was cut off 4 times" >&2
+    # Say which server refused, by origin only: a redirect's path or query can carry a token (#4541).
+    # Only shell expansion touches the final URL, which can be too long for a command argument.
+    http_status=\${download%% *}
+    redirects=\${download#* }
+    final_url=\${redirects#* }
+    redirects=\${redirects%% *}
+    case $http_status in
+      401|403)
+        via=
+        if [ "$redirects" != 0 ]; then
+          via=" after a redirect"
+          case $final_url in
+            *://*)
+              authority=\${final_url#*://}
+              authority=\${authority%%[/?#]*}
+              via="$via to \${final_url%%://*}://\${authority##*@}" ;;
+          esac
+        fi
+        echo "The installer download from $installer_url was refused with HTTP $http_status$via. If this server address is wrong, check Settings → Machines → Advanced → Connection method." >&2 ;;
+    esac
+    echo "The installer download from $installer_url failed or was cut off 4 times" >&2
     exit 1
   fi
   attempt=$((attempt + 1))

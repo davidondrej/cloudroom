@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { refreshPiHealth } from "@/hooks/queries/system-queries";
 import { SYSTEM_EXECUTION_OPTIONS_QUERY_KEY } from "@/hooks/queries/query-keys";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { SystemExecutionOptionsQuery } from "@cloudroom/server-contract";
@@ -68,6 +69,7 @@ export function useBackgroundLocalDownload(): LocalModelDownloadSnapshot | undef
   // local harnesses' model lists, show "ready" for a moment, then forget it.
   useEffect(() => {
     if (!finishedId) return;
+    void refreshPiHealth(queryClient, undefined, true);
     void queryClient.invalidateQueries({
       predicate: ({ queryKey }) =>
         queryKey[0] === SYSTEM_EXECUTION_OPTIONS_QUERY_KEY &&
@@ -126,6 +128,7 @@ async function findProviderModel(
   engine?: LocalEngineId | null,
 ): Promise<string | undefined> {
   const result = await restartProviderModels(queryClient, providerId, routing);
+  const models = [...result.models, ...result.selectedOnlyModels];
   const target = localModelId.toLowerCase();
   const bareTarget = target.replace(/\.gguf$/iu, "");
   const matchesTarget = (model: string) => {
@@ -139,7 +142,7 @@ async function findProviderModel(
   };
   if (engine) {
     const engineLower = engine.toLowerCase();
-    const engineScoped = result.models.filter(
+    const engineScoped = models.filter(
       (m) =>
         m.routeProviderId?.toLowerCase() === engineLower ||
         m.model.toLowerCase().startsWith(`${engineLower}/`) ||
@@ -148,8 +151,8 @@ async function findProviderModel(
     const engineMatch = engineScoped.find((m) => matchesTarget(m.model));
     if (engineMatch) return engineMatch.model;
   }
-  const matched = result.models.find((m) => matchesTarget(m.model));
-  return (matched ?? result.models[0])?.model;
+  const matched = models.find((m) => matchesTarget(m.model));
+  return (matched ?? models[0])?.model;
 }
 
 export function LocalModelInstaller({

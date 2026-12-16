@@ -27,7 +27,7 @@ export function useUpdateExperiments() {
     meta: {
       errorMessage: "Failed to update experiments.",
     },
-    mutationFn: (experiments: Experiments) =>
+    mutationFn: (experiments: Partial<Experiments>) =>
       sdk.system.updateExperiments(experiments),
     onSuccess: () => {
       invalidateSystemConfig({ queryClient });

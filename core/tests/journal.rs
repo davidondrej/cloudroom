@@ -176,6 +176,7 @@ fn an_oversized_segment_fails_without_being_decompressed_whole() {
 fn gaps_and_uncertain_writes_fail_closed() {
     let dir = Directory::new();
     let mut journal = Journal::open(&dir.0).unwrap();
+    journal.set_wal(false);
     journal.append(b"preserved").unwrap();
     // A write that fails before its rename (a full disk) changes nothing, so the next write may go ahead.
     fs::create_dir(dir.0.join("pending.tmp")).unwrap();
@@ -190,6 +191,7 @@ fn gaps_and_uncertain_writes_fail_closed() {
     assert!(journal.append(b"must not retry silently").is_err());
     drop(journal);
     let mut journal = Journal::open(&dir.0).unwrap();
+    journal.set_wal(false);
     assert_eq!(journal.read(1).unwrap(), b"preserved");
     assert_eq!(journal.append(b"explicit recovery").unwrap(), 3);
     drop(journal);
@@ -267,4 +269,222 @@ fn a_full_disk_tells_the_user_the_way_in() {
             .message()
             .contains("room-cli")
     );
+}
+
+#[test]
+fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
+    use flate2::Crc;
+    use std::io::Write;
+    let dir = Directory::new();
+    let mut journal = Journal::open(&dir.0).unwrap();
+    journal.set_wal(true);
+    assert_eq!(
+        journal
+            .append_batch(&[b"r1", b"r2", b"r3", b"r4", b"r5"])
+            .unwrap(),
+        5
+    );
+    drop(journal);
+    let wal = dir.0.join("00000000000000000001.wal");
+    let clean_len = fs::metadata(&wal).unwrap().len();
+
+    // 1. Truncated header at EOF truncates cleanly.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(b"CRW1\x06")
+        .unwrap();
+    let mut j = Journal::open(&dir.0).unwrap();
+    assert_eq!(j.last(), 5);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    assert_eq!(j.read(5).unwrap(), b"r5");
+    drop(j);
+
+    // 2. Valid header (valid hdr_crc) with truncated payload at EOF truncates cleanly.
+    let mut prefix = [0u8; 16];
+    prefix[..4].copy_from_slice(b"CRW1");
+    prefix[4..12].copy_from_slice(&6u64.to_le_bytes());
+    prefix[12..16].copy_from_slice(&100u32.to_le_bytes());
+    let mut hdr_crc = Crc::new();
+    hdr_crc.update(&prefix);
+    let mut partial = Vec::new();
+    partial.extend_from_slice(&prefix);
+    partial.extend_from_slice(&hdr_crc.sum().to_le_bytes());
+    partial.extend_from_slice(&0u32.to_le_bytes());
+    partial.extend_from_slice(b"short");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(&partial)
+        .unwrap();
+    assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+
+    // 3. Zero-filled trailing bytes at EOF truncate cleanly.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(&[0u8; 64])
+        .unwrap();
+    assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+
+    // 4. Corrupt checksum on the exact last frame above saved truncates that frame.
+    let mut j = Journal::open(&dir.0).unwrap();
+    j.set_wal(true);
+    assert_eq!(j.append(b"r6-tail").unwrap(), 6);
+    drop(j);
+    let mut bytes = fs::read(&wal).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    fs::write(&wal, &bytes).unwrap();
+    assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+
+    // 5. Corrupt byte in frame 2's length fails closed via hdr_crc without truncating frames 3..5.
+    let clean_bytes = fs::read(&wal).unwrap();
+    let frame2_len_offset = (24 + 2) + 12; // after frame 1 (24-byte hdr + 2-byte "r1") + len field offset
+    let mut bad_len = clean_bytes.clone();
+    bad_len[frame2_len_offset + 1] ^= 0x10;
+    fs::write(&wal, &bad_len).unwrap();
+    assert!(Journal::open(&dir.0).is_err());
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    fs::write(&wal, &clean_bytes).unwrap();
+
+    // 6. Torn tail frame at or below saved or uploading cursor fails closed without truncating disk.
+    let mut j = Journal::open(&dir.0).unwrap();
+    j.acknowledge(4).unwrap();
+    j.begin_upload(5).unwrap();
+    drop(j);
+    let mut bad_tail = clean_bytes.clone();
+    *bad_tail.last_mut().unwrap() ^= 0xff;
+    fs::write(&wal, &bad_tail).unwrap();
+    assert!(Journal::open(&dir.0).is_err());
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    fs::write(&wal, &clean_bytes).unwrap();
+
+    // 7. Mixed journal (WAL + 2 legacy .record files): snapshot open still rejects corrupted WAL.
+    let mut j = Journal::open(&dir.0).unwrap();
+    j.set_wal(false);
+    assert_eq!(j.append(b"r6-legacy").unwrap(), 6);
+    assert_eq!(j.append(b"r7-legacy").unwrap(), 7);
+    drop(j);
+    let mut corrupt_mid = clean_bytes.clone();
+    corrupt_mid[24] ^= 0xff;
+    fs::write(&wal, &corrupt_mid).unwrap();
+    assert!(Journal::open_from(&dir.0, || 7).is_err());
+
+    // 8. 8 MiB WAL segment cap rotates both sequential and batched 5 MiB records into <= 8 MiB WALs.
+    let cap_dir = Directory::new();
+    let five_mb = vec![b'a'; 5 << 20];
+    let mut cap = Journal::open(&cap_dir.0).unwrap();
+    cap.set_wal(true);
+    assert_eq!(cap.append(&five_mb).unwrap(), 1);
+    assert_eq!(cap.append(&five_mb).unwrap(), 2);
+    assert_eq!(cap.append_batch(&[&five_mb, &five_mb]).unwrap(), 4);
+    for first in [1u64, 2, 3, 4] {
+        let p = cap_dir.0.join(format!("{first:020}.wal"));
+        assert!(p.is_file(), "expected separate WAL at {first}");
+        assert!(fs::metadata(&p).unwrap().len() <= 8 << 20);
+    }
+    assert_eq!(cap.read(4).unwrap().len(), 5 << 20);
+}
+
+#[test]
+fn wal_mixed_legacy_compaction_and_sigkill_recovery() {
+    const CHILD_WAL_DIR: &str = "CLOUDROOM_JOURNAL_WAL_CHILD";
+    if let Some(directory) = std::env::var_os(CHILD_WAL_DIR) {
+        let mut journal = Journal::open(&PathBuf::from(directory)).unwrap();
+        journal.set_wal(true);
+        for n in 1u64..=u64::MAX {
+            let payload = format!("{{\"sequence\":{n},\"kind\":\"tick\"}}");
+            journal.append(payload.as_bytes()).unwrap();
+            if n == 5 {
+                let _ = fs::write(journal.directory().join("ready"), b"ok");
+            }
+        }
+        return;
+    }
+
+    // Mixed legacy .record + .wal across a 1,024-record block boundary, compacted cleanly.
+    let dir = Directory::new();
+    let rec = |id: u64| format!("{{\"sequence\":{id}}}").into_bytes();
+    let mut journal = Journal::open(&dir.0).unwrap();
+    journal.set_wal(false);
+    for id in 1..=10 {
+        assert_eq!(journal.append(&rec(id)).unwrap(), id);
+    }
+    journal.set_wal(true);
+    let batch: Vec<Vec<u8>> = (11..=1030).map(rec).collect();
+    let slices: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+    assert_eq!(journal.append_batch(&slices).unwrap(), 1030);
+    assert!(dir.0.join("00000000000000000011.wal").is_file());
+    assert!(dir.0.join("00000000000000001025.wal").is_file());
+    journal.acknowledge(1025).unwrap();
+    drop(journal);
+
+    let mut next = None;
+    Journal::compact(&dir.0, &mut next, 1025).unwrap();
+    assert_eq!(next, Some(1));
+    assert!(!dir.0.join("00000000000000000001.record").exists());
+    assert!(!dir.0.join("00000000000000000011.wal").exists());
+    assert!(dir.0.join("00000000000000001025.wal").is_file());
+
+    let mut reopened = Journal::open(&dir.0).unwrap();
+    assert_eq!((reopened.saved(), reopened.last()), (1025, 1030));
+    for id in [1, 10, 11, 500, 1024, 1025, 1030] {
+        assert_eq!(reopened.read(id).unwrap(), rec(id));
+    }
+    reopened.set_wal(true);
+    assert_eq!(reopened.append(&rec(1031)).unwrap(), 1031);
+    drop(reopened);
+
+    // SIGKILL during active WAL writes recovers cleanly with contiguous valid records.
+    let kill_dir = Directory::new();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(CHILD_WAL_DIR, &kill_dir.0)
+        .env("CLOUDROOM_JOURNAL_WAL", "1")
+        .args([
+            "--exact",
+            "wal_mixed_legacy_compaction_and_sigkill_recovery",
+            "--nocapture",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !kill_dir.0.join("ready").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "wal writer exited early"
+        );
+        assert!(Instant::now() < deadline, "wal writer did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(15));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "wal writer must still be running when killed"
+    );
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let mut recovered = Journal::open(&kill_dir.0).unwrap();
+    assert!(
+        recovered.last() >= 5,
+        "expected at least 5 durable WAL records"
+    );
+    for id in [1, 5, recovered.last()] {
+        let got = recovered.read(id).unwrap();
+        assert_eq!(
+            got,
+            format!("{{\"sequence\":{id},\"kind\":\"tick\"}}").as_bytes()
+        );
+    }
+    recovered.set_wal(true);
+    let next_id = recovered.last() + 1;
+    assert_eq!(recovered.append(b"after-kill").unwrap(), next_id);
 }

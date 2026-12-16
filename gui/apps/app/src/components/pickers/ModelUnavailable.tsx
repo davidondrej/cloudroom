@@ -1,8 +1,10 @@
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
+  PiSetupEvent,
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsQuery,
+  SystemExecutionOptionsResponse,
 } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -16,11 +18,13 @@ import { providerCliJobKey } from "@/components/provider-cli/provider-cli-instal
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import {
   providerModelsRoute,
+  refreshPiHealth,
   useHostProviderCliStatus,
   useSystemConfig,
   useSystemProviderUsageLimits,
 } from "@/hooks/queries/system-queries";
 import {
+  allSystemProviderStatesQueryKeyPrefix,
   hostProviderCliStatusQueryKey,
   systemExecutionOptionsQueryKey,
 } from "@/hooks/queries/query-keys";
@@ -28,6 +32,7 @@ import {
   modelCatalogCacheKey,
   writeCachedModelCatalog,
 } from "@/lib/model-catalog-cache";
+import { fetchWithAppSurface } from "@/lib/app-surface";
 import { sdk } from "@/lib/sdk";
 import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
 import {
@@ -55,6 +60,19 @@ function withInlineCode(text: string): ReactNode[] {
       part
     ),
   );
+}
+
+export function reportPiSetup(step: PiSetupEvent["step"], outcome: PiSetupEvent["outcome"]) {
+  void fetchWithAppSurface("/api/v1/cloudroom/pi-setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ step, outcome }),
+  }).catch(() => {});
+}
+
+function modelFailure(error: SystemExecutionOptionsModelLoadError) {
+  if (error.updateHint !== undefined) return "unsupported_version";
+  return error.hostUnavailable ? "host_unavailable" : error.code;
 }
 
 const signInsInProgress = new Set<string>();
@@ -114,6 +132,9 @@ export async function restartProviderModels(
     providerId,
     ...providerModelsRoute(queryClient, routing ?? {}, providerId),
   };
+  if (providerId === "pi") {
+    signInsInProgress.delete(`pi:${identity.environmentId ?? identity.hostId ?? ""}`);
+  }
   const queryKey = systemExecutionOptionsQueryKey(identity);
   await queryClient.cancelQueries({ queryKey, exact: true });
   const result = await sdk.providers.restartModelDiscovery({
@@ -126,12 +147,41 @@ export async function restartProviderModels(
     ...(identity.projectId ? { projectId: identity.projectId } : {}),
   });
   queryClient.setQueryData(queryKey, result);
-  if (!result.modelLoadError && result.models.length > 0)
+  if (providerId === "pi") {
+    if (identity.environmentId) {
+      void queryClient.invalidateQueries({ queryKey: allSystemProviderStatesQueryKeyPrefix(), refetchType: "none" });
+    } else {
+      void refreshPiHealth(queryClient, identity.hostId ?? undefined, true);
+    }
+  }
+  if (!result.modelLoadError && availableModelCount(result) > 0)
     writeCachedModelCatalog(modelCatalogCacheKey(identity), {
       models: result.models,
       selectedOnlyModels: result.selectedOnlyModels,
     });
   return result;
+}
+
+export function availableModelCount(result: SystemExecutionOptionsResponse, hideLocalOnly = false) {
+  const { models, selectedOnlyModels } = result;
+  if (!hideLocalOnly) return models.length + selectedOnlyModels.length;
+  return models.filter((m) => !m.localOnly).length + selectedOnlyModels.filter((m) => !m.localOnly).length;
+}
+
+// A clean terminal exit alone doesn't tell us whether Pi can see a model.
+export async function refreshLoginModels(
+  queryClient: QueryClient,
+  providerId: string,
+  routing?: SystemExecutionOptionsQuery,
+  hideLocalOnly = false,
+) {
+  try {
+    const result = await restartProviderModels(queryClient, providerId, routing);
+    if (result.modelLoadError) return modelFailure(result.modelLoadError);
+    return availableModelCount(result, hideLocalOnly) > 0 ? "ready" : "empty";
+  } catch {
+    return "check_failed";
+  }
 }
 
 export function ModelUnavailable({
@@ -145,6 +195,7 @@ export function ModelUnavailable({
   signInCommand,
   signInHint,
   onSignIn,
+  onShowLocalModels,
   onAntigravityCloudSignIn,
   onDownloaded,
   hideLocalOnly = false,
@@ -160,6 +211,7 @@ export function ModelUnavailable({
   signInHint?: string;
   /** Runs `signInCommand` on the machine this route checks models on. */
   onSignIn?: () => void;
+  onShowLocalModels?: () => void;
   /** Opens Cloud Antigravity sign-in directly from the picker. */
   onAntigravityCloudSignIn?: (mode: AntigravityCloudDialogMode) => void;
   /** Called with the new model ID right after a local starter model finishes downloading. */
@@ -172,6 +224,18 @@ export function ModelUnavailable({
     providerId,
     ...providerModelsRoute(queryClient, routing ?? {}, providerId),
   };
+  const reported = useRef<string | null>(null);
+  const outcome = error ? modelFailure(error) : failed ? "failed" : "empty";
+  useEffect(() => {
+    if (providerId !== "pi" || reported.current === outcome) return;
+    // A login can replace the empty list before the picker has rendered the new models.
+    const live = queryClient.getQueryData<SystemExecutionOptionsResponse>(
+      systemExecutionOptionsQueryKey({ providerId, ...providerModelsRoute(queryClient, routing ?? {}, providerId) }),
+    );
+    if (live && !live.modelLoadError && availableModelCount(live, hideLocalOnly)) return;
+    reported.current = outcome;
+    reportPiSetup("models", outcome);
+  }, [providerId, outcome, queryClient, routing, hideLocalOnly]);
   const signInKey = `${providerId}:${identity.environmentId ?? identity.hostId ?? ""}`;
   const [signInOpened, setSignInOpened] = useState(() =>
     signInsInProgress.has(signInKey),
@@ -226,7 +290,7 @@ export function ModelUnavailable({
           }),
         );
       }
-      if (result.models.length === 0) {
+      if (availableModelCount(result, hideLocalOnly) === 0) {
         throw new Error(`${providerLabel} still returned no models.`);
       }
       signInsInProgress.delete(signInKey);
@@ -255,6 +319,56 @@ export function ModelUnavailable({
     setSignInOpened(true);
     onSignIn?.();
   };
+
+  if (providerId === "pi" && error?.updateHint) {
+    return (
+      <div className="flex min-h-40 flex-col justify-center gap-3 p-4 text-sm">
+        <span className="font-semibold">Pi needs an update</span>
+        <span className="text-muted-foreground">
+          {update ? "Update Pi before you can connect a model." : "Update Pi with your package manager, then check again."}
+        </span>
+        {update ? (
+          <Button size="sm" disabled={update.installing} onClick={update.install}>
+            {update.installing ? "Updating…" : "Update Pi"}
+          </Button>
+        ) : (
+          <Button size="sm" variant="outline" onClick={() => retryLoad(true)} disabled={retry.isPending}>
+            Check again
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  if (providerId === "pi" && needsSignIn && onSignIn) {
+    return (
+      <div className="flex flex-col gap-3 p-4 text-[13px]">
+        <span className="flex items-center gap-2.5 text-sm font-semibold">
+          {ProviderIcon && <ProviderIcon className="size-4" />}
+          Pi is installed
+        </span>
+        <span className="leading-5 text-muted-foreground">
+          {!onShowLocalModels
+            ? "Sign in to load models from your provider."
+            : "Sign in to use models from your provider, or run one on this computer."}
+        </span>
+        <Button size="sm" aria-label="Sign in to Pi" onClick={startSignIn}>
+          Sign in to a provider
+          <Icon name="ArrowRight" className="size-3.5" />
+        </Button>
+        {onShowLocalModels && (
+          <button
+            type="button"
+            className="flex h-7 items-center justify-center gap-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={onShowLocalModels}
+          >
+            <Icon name="Download" className="size-3.5" />
+            Download a local model
+          </button>
+        )}
+      </div>
+    );
+  }
 
   if (
     !hideLocalOnly &&
@@ -435,10 +549,13 @@ export function MissingModelsNote({
   modelIds: readonly string[];
 }) {
   const newest = NEWEST_MODELS[providerId];
+  const realModelIds = modelIds.filter(
+    (id) => id !== "" && id !== "acp-default",
+  );
   const missing =
     newest !== undefined &&
-    modelIds.length > 0 &&
-    !modelIds.some((id) => id.startsWith(newest.idPrefix));
+    realModelIds.length > 0 &&
+    !realModelIds.some((id) => id.startsWith(newest.idPrefix));
   const update = useProviderCliFix(providerId, routing, missing, true);
   const hostId = useRoutedHostId(routing, missing);
   const usage = useSystemProviderUsageLimits({

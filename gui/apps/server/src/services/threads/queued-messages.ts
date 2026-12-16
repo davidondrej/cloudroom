@@ -11,6 +11,7 @@ import {
   getThread,
   isOrdinaryTurnEndQueuedMessage,
   isThreadQueueAutoSendPaused,
+  listActiveBackgroundTaskCountsByThreadIds,
   listQueuedThreadMessages,
   releaseQueuedMessageClaim,
   releaseStaleQueuedMessageClaims,
@@ -33,6 +34,7 @@ import {
 } from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
+  PromptInput,
   QueuedMessageWaitingOn,
   Thread,
   ThreadQueuedMessage,
@@ -161,6 +163,7 @@ export function createAutomaticQueuedMessageEligibility(
     return !retryQueued;
   };
   let hardQueueHeld: boolean | undefined;
+  let workflowHeld: boolean | undefined;
   return (row, queue) => {
     if (row.failureReason !== null) return false;
     // A claim by ID lists no queue: its dispatch checks this instead.
@@ -176,6 +179,12 @@ export function createAutomaticQueuedMessageEligibility(
       if (hardQueueHeld) return false;
     }
     const waitingOn = parseStoredQueuedThreadMessageWaitingOn(row);
+    // A host-offline notice still goes, so delivery's workflow hold turns it
+    // into a thread-busy one the workflow's end releases (#4543).
+    if (row.systemNotice !== null && waitingOn?.kind !== "host-offline") {
+      workflowHeld ??= isNoticeHeldByWorkflow(deps.db, args.thread);
+      if (workflowHeld) return false;
+    }
     switch (waitingOn?.kind) {
       case undefined:
         return args.thread.status !== "error" || failedAndReleasable;
@@ -367,6 +376,55 @@ function respectsManualStopPause(
     !args.sendNow &&
     isOrdinaryTurnEndQueuedMessage(args.queuedMessage)
   );
+}
+
+/** How long another thread's message waits in a Local queue before its turn says when it was sent, as in Core. */
+const LATE_TELL_MS = 10 * 60_000;
+
+/**
+ * Core's note on when a text-only message from another thread was sent, once it waited 10+ min (#2633, #4421). Only
+ * the agent gets it, after the dispatch policy approved the message as queued. A row changed since it was queued
+ * (requeued, so maybe scheduled, edited, or released) gets none, nor do Pi, files, skills, slash commands, scheduled
+ * sends, retries, input with agent-only context, and prompts over 64 KiB.
+ */
+function sentTimeNote(
+  claimed: ClaimedQueuedThreadMessageRow,
+  queuedMessage: ThreadQueuedMessage,
+  providerId: string,
+  now: number,
+): PromptInput | undefined {
+  const input = queuedMessage.content;
+  const waited = now - queuedMessage.createdAt;
+  const textOnly =
+    input.length > 0 &&
+    input.every(
+      (part) =>
+        part.type === "text" &&
+        part.visibility === undefined &&
+        part.mentions.length === 0,
+    );
+  const first = input[0];
+  if (
+    claimed.changedSinceQueued !== false ||
+    queuedMessage.initiator !== "agent" ||
+    queuedMessage.payload.kind !== "inline" ||
+    queuedMessage.sendAt !== null ||
+    providerId === "pi" ||
+    waited < LATE_TELL_MS ||
+    !textOnly ||
+    (first?.type === "text" && first.text.trimStart().startsWith("/")) ||
+    Buffer.byteLength(JSON.stringify(input)) > 64 * 1024
+  ) {
+    return undefined;
+  }
+  const minutes = Math.floor(waited / 60_000);
+  const ago =
+    minutes < 60
+      ? `${minutes} min`
+      : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  const clock = new Date(queuedMessage.createdAt).toISOString().slice(11, 16);
+  const text = `[Cloudroom] This message was sent at ${clock} UTC, ${ago} ago, and waited until now. Newer messages may replace it.`;
+  return { type: "text", text, mentions: [], visibility: "agent-only" };
 }
 
 function sendQueuedMessagePayload(
@@ -633,6 +691,12 @@ async function sendClaimedQueuedMessageForThread(
       claimed: args.queuedMessage,
       respectManualStopPause: respectsManualStopPause(args),
       sendNow: args.sendNow,
+      sentTimeNote: sentTimeNote(
+        claimed,
+        queuedMessage,
+        args.thread.providerId,
+        Date.now(),
+      ),
     },
     queuePayload: queuedMessage.payload,
     pluginSubmission: null,
@@ -890,6 +954,10 @@ export async function sendNextQueuedMessageIfPresent(
     return false;
   }
 
+  // A notice's wake doesn't wake a thread its workflow holds (#4543).
+  if (args.notices && isNoticeHeldByWorkflow(deps.db, initialThread)) {
+    return false;
+  }
   const nextQueuedMessage = claimNextQueuedThreadMessage(
     deps.db,
     deps.hub,
@@ -979,6 +1047,23 @@ export async function sendNextQueuedMessageIfPresent(
  */
 export function isNoticeWakeStatus(status: Thread["status"]): boolean {
   return status === "idle" || status === "error";
+}
+
+/**
+ * A notice that would start a turn waits while the thread's workflow runs,
+ * since a new turn can end one that polls its child (#4543). Background
+ * commands and agents, such as a dev server, hold nothing.
+ */
+export function isNoticeHeldByWorkflow(
+  db: DbQueryConnection,
+  thread: Pick<Thread, "id" | "status">,
+): boolean {
+  return (
+    thread.status !== "active" &&
+    listActiveBackgroundTaskCountsByThreadIds(db, {
+      threadIds: [thread.id],
+    }).some((row) => row.activeWorkflowCount > 0)
+  );
 }
 
 /** Waits a fresh notice's wake may clear; others belong to their own drain. */

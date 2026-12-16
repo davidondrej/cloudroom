@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { piVisibilityMetadata } from "../visibility.js";
 import { handleLine } from "./bridge.js";
 import { PI_BRIDGE_ARGS_ENV, PI_BRIDGE_COMMAND_ENV } from "./rpc-child.js";
 import {
@@ -231,6 +232,18 @@ it("a steer's ack precedes the event pi wrote in the same chunk as the prompt re
   await harness.startThread(threadId);
   turnStart(threadId, "/hold", "creq_ab23456789");
   await harness.waitForDelta(threadId, (d) => d.kind === "turn.open");
+  // Queue updates are internal. Observe the acceptance at each update before filtering.
+  const describe = piVisibilityMetadata.describeRawEvent;
+  const acceptedAtUpdate: boolean[] = [];
+  using observer = vi.spyOn(piVisibilityMetadata, "describeRawEvent").mockImplementation((event) => {
+    const description = describe(event);
+    if (description.kind === "sdk/queue_update") {
+      acceptedAtUpdate.push(harness.deltasOf(threadId).some(
+        (d) => d.kind === "input.accepted" && d.clientRequestId === "creq_cd23456789",
+      ));
+    }
+    return description;
+  });
   const steer = await harness.request((nextId += 1), "turn/steer", {
     threadId,
     providerThreadId: providerThreadIdFor(threadId),
@@ -241,32 +254,8 @@ it("a steer's ack precedes the event pi wrote in the same chunk as the prompt re
   });
   expect(steer.result).toMatchObject({ threadId });
   await harness.waitForDelta(threadId, (d) => d.kind === "turn.boundary");
-  const deltas = harness.deltasOf(threadId);
-  const queued = deltas.findIndex(
-    (d) => queueUpdateSteering(d)?.includes("take the left path") === true,
-  );
-  const accepted = deltas.findIndex(
-    (d) =>
-      d.kind === "input.accepted" && d.clientRequestId === "creq_cd23456789",
-  );
-  const consumed = deltas.findIndex(
-    (d, index) => index > queued && queueUpdateSteering(d)?.length === 0,
-  );
-  expect(queued).toBeGreaterThan(-1);
-  expect(accepted).toBeGreaterThan(queued);
-  expect(consumed).toBeGreaterThan(accepted);
+  expect(acceptedAtUpdate).toEqual([false, true]);
 }, 90_000);
-
-function queueUpdateSteering(delta: Record<string, unknown>): unknown[] | null {
-  if (delta.kind !== "unhandled") return null;
-  const raw = delta.raw as
-    | { params?: { message?: { type?: unknown; steering?: unknown } } }
-    | undefined;
-  const message = raw?.params?.message;
-  if (message?.type !== "queue_update" || !Array.isArray(message.steering))
-    return null;
-  return message.steering;
-}
 
 it("a steer still queued when the run ends is reported dropped through the delivery barrier, not a timer", async () => {
   vi.stubEnv("FAKE_PI_DROP_STEER_AT_END", "1");

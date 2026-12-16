@@ -20,6 +20,7 @@ import {
   providerInstallationRunResultSchema,
   providerInstallationStatusSchema,
   providerUsageResultSchema,
+  sessionReplacedNotificationSchema,
   THREAD_DELTA_NOTIFICATION_METHOD,
   ThreadEventGrammar,
   threadIdentityResultSchema,
@@ -389,9 +390,22 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   >();
   const turnSilenceThresholdMs =
     options.turnSilenceWatchdog?.thresholdMs ?? 10 * 60_000;
+  const turnWatchdogIntervalMs =
+    options.turnStartWatchdog?.intervalMs ?? 15_000;
+  let lastWatchdogTickMs = Date.now();
   const turnStartWatchdogTimer = setInterval(() => {
     const nowMs = Date.now();
-    warnSilentTurns(nowMs);
+    // A late tick means this process slept or froze, and timers run before the output that waited meanwhile is
+    // read. That time is no provider's silence, so the silence warning doesn't count it (#4495). Skip the whole
+    // gap past 2x interval so repeated short DarkWakes do not each charge one interval toward the 10-minute limit.
+    // The turn-start clock keeps wall time: its Stop must come before the start request's own timeout.
+    const elapsedMs = nowMs - lastWatchdogTickMs;
+    const lateMs =
+      elapsedMs > turnWatchdogIntervalMs * 2
+        ? elapsedMs
+        : Math.max(0, elapsedMs - turnWatchdogIntervalMs);
+    lastWatchdogTickMs = nowMs;
+    warnSilentTurns(nowMs, lateMs);
     for (const [threadId, entry] of pendingTurnStarts) {
       const waitedMs = nowMs - entry.sinceMs;
       if (waitedMs >= turnStartStopAfterMs && !entry.stopping) {
@@ -411,10 +425,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         threadId,
         scope: { kind: "thread" },
         code: "provider_turn_start_timeout",
-        message: `The provider did not start this turn within ${Math.round(turnStartWatchdogThresholdMs / 1000)}s. ${describePendingTurnStart(entry)} The request may be stalled; stopping the thread interrupts it.`,
+        message: `The provider did not start this turn within ${Math.round(waitedMs / 1000)}s. ${describePendingTurnStart(entry)} The request may be stalled; stopping the thread interrupts it.`,
       });
     }
-  }, options.turnStartWatchdog?.intervalMs ?? 15_000);
+  }, turnWatchdogIntervalMs);
   turnStartWatchdogTimer.unref?.();
   const threadOperationCounts = new Map<string, number>();
   const stagedThreadRewinds = new Map<string, StagedThreadRewind>();
@@ -1052,15 +1066,18 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   /**
    * Warns once per silence period when an open turn has sent nothing but
    * retries for the threshold (#977, #1853). Running tools, pending requests,
-   * and background work are real waits, so they restart the clock. The turn
-   * is never ended here: a slow provider may still answer.
+   * and background work are real waits, so they restart the clock, and
+   * `lateMs`, the time this process slept or froze, is not counted (#4495).
+   * The turn is never ended here: a slow provider may still answer.
    */
-  function warnSilentTurns(nowMs: number): void {
+  function warnSilentTurns(nowMs: number, lateMs: number): void {
     for (const [threadId, entry] of openTurnActivity) {
-      if (turnState.getActiveTurnId(threadId) === null) {
+      const activeTurnId = turnState.getActiveTurnId(threadId);
+      if (activeTurnId === null) {
         openTurnActivity.delete(threadId);
         continue;
       }
+      entry.lastEventMs = Math.min(nowMs, entry.lastEventMs + lateMs);
       if (
         entry.runningItemIds.size > 0 ||
         toolCalls.hasThread(threadId) ||
@@ -1078,7 +1095,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       options.onEvent({
         type: "system/error",
         threadId,
-        scope: { kind: "thread" },
+        scope: { kind: "turn", turnId: activeTurnId },
         code: "provider_turn_silent",
         message: `The provider ${entry.retries > 0 ? `has made no progress for ${minutes} minutes, only ${entry.retries} retries (last: ${entry.lastRetry})` : `has sent nothing for ${minutes} minutes`}. It may be stalled. Stop the thread, then send the message again.`,
       });
@@ -1094,6 +1111,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     threadId: string,
     entry: { accepted: boolean; lastReason: string },
   ): Promise<void> {
+    const pi = threadRuntimeConfigs.get(threadId)?.providerId === "pi";
     try {
       await runtime.stopThread({ threadId });
     } catch (error) {
@@ -1101,14 +1119,28 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         `Could not stop thread "${threadId}" after its turn never started: ${error instanceof Error ? error.message : String(error)}`,
         threadId,
       );
+      if (pi && pendingTurnStarts.get(threadId) === entry) {
+        pendingTurnStarts.delete(threadId);
+        markHostedProviderSessionIdle(threadId);
+        options.onEvent({
+          type: "system/error",
+          threadId,
+          scope: { kind: "thread" },
+          code: "provider_turn_start_failed",
+          message: "Pi did not start the turn and could not be stopped. Check the thread before sending the message again.",
+        });
+      }
       return;
     }
+    const next = pi
+      ? "Check the thread before sending the message again."
+      : "Retry the thread to send the message again.";
     options.onEvent({
       type: "system/error",
       threadId,
       scope: { kind: "thread" },
       code: "provider_turn_start_failed",
-      message: `The provider did not start this turn within ${Math.round(turnStartStopAfterMs / 60_000)} minutes, so it was stopped. ${describePendingTurnStart(entry)} Retry the thread to send the message again.`,
+      message: `The provider did not start this turn within ${Math.round(turnStartStopAfterMs / 60_000)} minutes, so it was stopped. ${describePendingTurnStart(entry)} ${next}`,
     });
   }
 
@@ -1620,6 +1652,20 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       });
       return;
     }
+    // A rebuild ends the agent's running work and a quiet one shows the thread nothing, so log why (#4475).
+    if (args.parsed.method === BRIDGE_NOTIFICATION_METHODS.sessionReplaced) {
+      const replaced = sessionReplacedNotificationSchema.safeParse(
+        args.parsed.params,
+      );
+      if (
+        replaced.success &&
+        args.proc.identity.threadIds.has(replaced.data.threadId)
+      ) {
+        options.onWarning?.(
+          `Provider "${args.proc.providerId}" replaced the session of thread "${replaced.data.threadId}": ${replaced.data.reason}`,
+        );
+      }
+    }
     emitTranslatedEvents({
       events: args.proc.adapter.translateEvent(args.parsed),
       proc: args.proc,
@@ -1640,8 +1686,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         threadId: sourceThreadId,
         scope: { kind: "thread" },
         code: "provider_turn_start_failed",
-        message:
-          "The provider failed before starting this turn. Retry the thread to send the message again.",
+        message: args.proc.providerId === "pi"
+          ? "Pi failed while starting this turn. Check the thread before sending the message again."
+          : "The provider failed before starting this turn. Retry the thread to send the message again.",
         ...(detail === undefined ? {} : { detail }),
       });
     }
@@ -2367,8 +2414,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             providerId: pid,
           });
           assertThreadCanStartTurn(threadId);
+          // Pi can consume the prompt after the normal RPC deadline. Keep the
+          // request alive until the watchdog stops the session or the user stops it.
+          const waitForPi = pid === "pi" && proc.adapter.stopsUnopenedTurns;
           const pendingStart = {
             sinceMs: Date.now(),
+            ...(waitForPi
+              ? { warnAtMs: Date.now() + Math.min(30_000, turnStartWatchdogThresholdMs) }
+              : {}),
             watchdogFired: false,
             stopping: false,
             accepted: false,
@@ -2377,7 +2430,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           pendingTurnStarts.set(threadId, pendingStart);
           markProviderSessionNotIdle(threadId);
           try {
-            const turnTimeoutMs = providerRpcTimeoutMs(pid);
+            const turnTimeoutMs = waitForPi
+              ? turnStartStopAfterMs + 30_000
+              : providerRpcTimeoutMs(pid);
             await sendCommand({
               proc,
               message: cmd,
@@ -2392,6 +2447,12 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
               },
             });
             pendingStart.accepted = true;
+            if (waitForPi && pendingStart.stopping) {
+              throw Object.assign(new Error("Pi acknowledged this turn after the start deadline. Check the thread before sending it again."), {
+                code: "provider_turn_start_failed",
+              });
+            }
+            if (waitForPi && threadRuntimeConfigs.get(threadId) !== currentConfig) return;
             setThreadRuntimeConfig(threadId, {
               ...currentConfig,
               contributedEnv: resolvedContributedEnv,
@@ -2409,8 +2470,22 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
               });
             }
           } catch (error) {
-            pendingTurnStarts.delete(threadId);
-            markHostedProviderSessionIdle(threadId);
+            if (pendingTurnStarts.get(threadId) === pendingStart) {
+              pendingTurnStarts.delete(threadId);
+              markHostedProviderSessionIdle(threadId);
+            }
+            // The start watchdog stopped Pi after the prompt went out. Report a
+            // failed start, never "stopped before send", which requeues it.
+            if (
+              waitForPi &&
+              pendingStart.stopping &&
+              (error as { code?: unknown } | null)?.code !== "provider_turn_start_failed"
+            ) {
+              throw Object.assign(
+                new Error("Pi did not start this turn in time and was stopped. Check the thread before sending the message again."),
+                { code: "provider_turn_start_failed" },
+              );
+            }
             throw error;
           }
         },
@@ -2744,7 +2819,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       });
     },
 
-    async listModels({ providerId, bridgeLaunch, cwd, restart, fresh }) {
+    async listModels({ providerId, bridgeLaunch, cwd, restart, fresh, env }) {
       if (restart) {
         const processKey = resolveProviderProcessKey({
           bridgeLaunch,
@@ -2772,6 +2847,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           type: "model/list",
           ...(cwd !== undefined ? { cwd } : {}),
           ...(fresh ? { fresh: true } : {}),
+          ...(env ? { env } : {}),
         }),
         providerId,
       });
@@ -2903,6 +2979,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     async reapIdleProviderSessions({
       endBackgroundWork,
       idleForMs,
+      keepsSession,
       nowMs,
       runThreadExclusive,
       threadId: only,
@@ -2930,7 +3007,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           }
           if (
             endBackgroundWork !== true &&
-            backgroundWorkState.hasOpenThreadWork(candidate.threadId)
+            (backgroundWorkState.hasOpenThreadWork(candidate.threadId) ||
+              keepsSession?.(candidate.threadId) === true)
           ) {
             return null;
           }

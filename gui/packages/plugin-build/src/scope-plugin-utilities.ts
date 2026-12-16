@@ -10,6 +10,7 @@ const RECURSIVE_AT_RULES = new Set([
 interface CssNode {
   head: string;
   body: string | null;
+  children: CssNode[];
 }
 
 export function pluginScopeRoots(pluginId: string): string {
@@ -25,25 +26,33 @@ function scanQuoted(css: string, start: number): number {
   throw new Error("Unterminated string in compiled plugin CSS.");
 }
 
-function scanBlockEnd(css: string, openBrace: number): number {
-  let depth = 0;
-  for (let i = openBrace; i < css.length; i += 1) {
-    const ch = css[i];
-    if (ch === "\\") i += 1;
-    else if (ch === '"' || ch === "'") i = scanQuoted(css, i);
-    else if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  throw new Error("Unbalanced braces in compiled plugin CSS.");
+interface CssFrame {
+  head: string;
+  ignoredBraceDepth: number;
+  nodes: CssNode[];
+  openBrace: number;
+  parens: number;
+  parent: CssFrame | null;
+  segStart: number;
 }
 
 function parseCssNodes(css: string): CssNode[] {
-  const nodes: CssNode[] = [];
-  let segStart = 0;
-  let parens = 0;
+  const root: CssFrame = {
+    head: "",
+    ignoredBraceDepth: 0,
+    nodes: [],
+    openBrace: -1,
+    parens: 0,
+    parent: null,
+    segStart: 0,
+  };
+  let frame = root;
+  const appendRest = (end: number) => {
+    const rest = css.slice(frame.segStart, end);
+    if (rest.trim().length > 0) {
+      frame.nodes.push({ head: rest, body: null, children: [] });
+    }
+  };
 
   for (let i = 0; i < css.length; i += 1) {
     const ch = css[i];
@@ -52,26 +61,48 @@ function parseCssNodes(css: string): CssNode[] {
     } else if (ch === '"' || ch === "'") {
       i = scanQuoted(css, i);
     } else if (ch === "(") {
-      parens += 1;
+      frame.parens += 1;
     } else if (ch === ")") {
-      parens -= 1;
-    } else if (parens === 0 && ch === ";") {
-      nodes.push({ head: css.slice(segStart, i + 1), body: null });
-      segStart = i + 1;
-    } else if (parens === 0 && ch === "{") {
-      const close = scanBlockEnd(css, i);
-      nodes.push({
-        head: css.slice(segStart, i),
-        body: css.slice(i + 1, close),
+      frame.parens -= 1;
+    } else if (ch === "{" && frame.parens !== 0) {
+      // These braces close the enclosing block scan without creating CSS nodes.
+      frame.ignoredBraceDepth += 1;
+    } else if (ch === "}" && frame.ignoredBraceDepth > 0) {
+      frame.ignoredBraceDepth -= 1;
+    } else if (frame.parens === 0 && ch === ";") {
+      frame.nodes.push({
+        head: css.slice(frame.segStart, i + 1),
+        body: null,
+        children: [],
       });
-      i = close;
-      segStart = i + 1;
+      frame.segStart = i + 1;
+    } else if (frame.parens === 0 && ch === "{") {
+      frame = {
+        head: css.slice(frame.segStart, i),
+        ignoredBraceDepth: 0,
+        nodes: [],
+        openBrace: i,
+        parens: 0,
+        parent: frame,
+        segStart: i + 1,
+      };
+    } else if (ch === "}" && frame.parent !== null) {
+      appendRest(i);
+      const parent = frame.parent;
+      parent.nodes.push({
+        head: frame.head,
+        body: css.slice(frame.openBrace + 1, i),
+        children: frame.nodes,
+      });
+      frame = parent;
+      frame.segStart = i + 1;
     }
   }
-
-  const rest = css.slice(segStart);
-  if (rest.trim().length > 0) nodes.push({ head: rest, body: null });
-  return nodes;
+  if (frame.parent !== null) {
+    throw new Error("Unbalanced braces in compiled plugin CSS.");
+  }
+  appendRest(css.length);
+  return root.nodes;
 }
 
 function splitSelectors(raw: string): string[] {
@@ -111,21 +142,62 @@ function selectorHasSibling(sel: string): boolean {
   return hit;
 }
 
-function bodyHasNestedSibling(body: string): boolean {
-  return parseCssNodes(body).some((node) => {
-    if (node.body === null) return false;
-    const trimmed = node.head.trim();
-    if (trimmed.startsWith("@")) {
-      return (
-        RECURSIVE_AT_RULES.has(atRuleName(trimmed)) &&
-        bodyHasNestedSibling(node.body)
-      );
+// "split": nested rules that can be emitted once per arm; "join": keep the list.
+interface NestedRuleAnalysis {
+  hasSibling: boolean;
+  mode: "none" | "split" | "join";
+}
+
+// Analyze every subtree once, bottom-up, instead of recursively reparsing it.
+function analyzeNestedRules(
+  roots: CssNode[],
+): WeakMap<CssNode, NestedRuleAnalysis> {
+  const analyses = new WeakMap<CssNode, NestedRuleAnalysis>();
+  const pending: Array<{ node: CssNode; visited: boolean }> = [];
+  for (let i = roots.length - 1; i >= 0; i -= 1) {
+    pending.push({ node: roots[i]!, visited: false });
+  }
+  while (pending.length > 0) {
+    const { node, visited } = pending.pop()!;
+    if (!visited) {
+      pending.push({ node, visited: true });
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        pending.push({ node: node.children[i]!, visited: false });
+      }
+      continue;
     }
-    return (
-      splitSelectors(trimmed).some(selectorHasSibling) ||
-      bodyHasNestedSibling(node.body)
-    );
-  });
+
+    let hasSibling = false;
+    let mode: NestedRuleAnalysis["mode"] = "none";
+    for (const child of node.children) {
+      if (child.body === null) continue;
+      const trimmed = child.head.trim();
+      const childAnalysis = analyses.get(child)!;
+      if (!trimmed.startsWith("@")) {
+        const selectors = splitSelectors(trimmed);
+        hasSibling ||=
+          selectors.some(selectorHasSibling) || childAnalysis.hasSibling;
+        const childMode = selectors.some(selectorCrossesParent)
+          ? "join"
+          : childAnalysis.mode === "join"
+            ? "join"
+            : "split";
+        if (childMode === "join") {
+          mode = "join";
+        } else if (mode === "none") {
+          mode = "split";
+        }
+      } else if (RECURSIVE_AT_RULES.has(atRuleName(trimmed))) {
+        hasSibling ||= childAnalysis.hasSibling;
+        if (childAnalysis.mode === "join") mode = "join";
+        else if (childAnalysis.mode === "split" && mode === "none") {
+          mode = "split";
+        }
+      }
+    }
+    analyses.set(node, { hasSibling, mode });
+  }
+  return analyses;
 }
 
 // Splitting is only safe when & appears once, outside any function but :where().
@@ -148,66 +220,70 @@ function selectorCrossesParent(sel: string): boolean {
   return false;
 }
 
-// "split": nested rules that can be emitted once per arm; "join": keep the list.
-function nestedRuleMode(body: string): "none" | "split" | "join" {
-  let mode: "none" | "split" | "join" = "none";
-  for (const node of parseCssNodes(body)) {
+function ensureNoLeakedClassRule(root: CssNode): void {
+  const pending = [root];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
     if (node.body === null) continue;
     const trimmed = node.head.trim();
-    let child: "none" | "split" | "join";
     if (!trimmed.startsWith("@")) {
-      child =
-        splitSelectors(trimmed).some(selectorCrossesParent) ||
-        nestedRuleMode(node.body) === "join"
-          ? "join"
-          : "split";
-    } else if (RECURSIVE_AT_RULES.has(atRuleName(trimmed))) {
-      child = nestedRuleMode(node.body);
-    } else {
-      child = "none";
+      if (trimmed.includes(".")) {
+        throw new Error(
+          `Compiled plugin CSS has a class rule outside the utilities layer (${trimmed.slice(0, 80)}). Its utilities would leak into the host page; check the Tailwind version against buildTailwindCss()'s input.`,
+        );
+      }
+      continue;
     }
-    if (child === "join") return "join";
-    if (child === "split") mode = "split";
+    if (RECURSIVE_AT_RULES.has(atRuleName(trimmed))) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        pending.push(node.children[i]!);
+      }
+    }
   }
-  return mode;
-}
-
-function ensureNoLeakedClassRule(node: CssNode): void {
-  if (node.body === null) return;
-  const trimmed = node.head.trim();
-  if (!trimmed.startsWith("@")) {
-    if (!trimmed.includes(".")) return;
-    throw new Error(
-      `Compiled plugin CSS has a class rule outside the utilities layer (${trimmed.slice(0, 80)}). Its utilities would leak into the host page; check the Tailwind version against buildTailwindCss()'s input.`,
-    );
-  }
-  if (!RECURSIVE_AT_RULES.has(atRuleName(trimmed))) return;
-  for (const child of parseCssNodes(node.body)) ensureNoLeakedClassRule(child);
 }
 
 function rewriteScopedBlock(css: string, scopePrefix: string): string {
-  return parseCssNodes(css)
-    .map((node) => {
-      if (node.body === null) return node.head;
-      const trimmed = node.head.trim();
-      if (trimmed.startsWith("@")) {
-        const inner = RECURSIVE_AT_RULES.has(atRuleName(trimmed))
-          ? rewriteScopedBlock(node.body, scopePrefix)
-          : node.body;
-        return `${node.head}{${inner}}`;
+  const roots = parseCssNodes(css);
+  const analyses = analyzeNestedRules(roots);
+  const pending: Array<CssNode | string> = [...roots].reverse();
+  let output = "";
+  while (pending.length > 0) {
+    const item = pending.pop()!;
+    if (typeof item === "string") {
+      output += item;
+      continue;
+    }
+    const node = item;
+    if (node.body === null) {
+      output += node.head;
+      continue;
+    }
+    const trimmed = node.head.trim();
+    if (trimmed.startsWith("@")) {
+      output += `${node.head}{`;
+      if (RECURSIVE_AT_RULES.has(atRuleName(trimmed))) {
+        pending.push("}");
+        for (let i = node.children.length - 1; i >= 0; i -= 1) {
+          pending.push(node.children[i]!);
+        }
+      } else {
+        output += `${node.body}}`;
       }
-      const nestedSib = bodyHasNestedSibling(node.body);
-      const scoped = splitSelectors(trimmed).flatMap((sel) =>
-        nestedSib || selectorHasSibling(sel)
-          ? [`${scopePrefix} ${sel}`]
-          : [`${scopePrefix} ${sel}`, `${scopePrefix}${sel}`],
-      );
-      // Nesting a list flattens to :is(a,b):hover, which Chromium can't bucket by class.
-      return nestedRuleMode(node.body) === "split"
+      continue;
+    }
+    const analysis = analyses.get(node)!;
+    const scoped = splitSelectors(trimmed).flatMap((sel) =>
+      analysis.hasSibling || selectorHasSibling(sel)
+        ? [`${scopePrefix} ${sel}`]
+        : [`${scopePrefix} ${sel}`, `${scopePrefix}${sel}`],
+    );
+    // Nesting a list flattens to :is(a,b):hover, which Chromium can't bucket by class.
+    output +=
+      analysis.mode === "split"
         ? scoped.map((sel) => `${sel}{${node.body}}`).join("")
         : `${scoped.join(",")}{${node.body}}`;
-    })
-    .join("");
+  }
+  return output;
 }
 
 export function scopePluginUtilities(css: string, scopeRoots: string): string {

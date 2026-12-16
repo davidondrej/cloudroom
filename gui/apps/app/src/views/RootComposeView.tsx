@@ -1867,11 +1867,34 @@ function RootComposeSurface({
     },
     [openWorkspaceFile],
   );
+  const [isPhoneSearchOpen, setPhoneSearchOpen] = useState(false);
+  const closePhoneSearch = useCallback(() => setPhoneSearchOpen(false), []);
+  // Widening past the phone breakpoint closes it, so nothing stays hidden behind it.
+  useEffect(() => {
+    if (!isCompactViewport) setPhoneSearchOpen(false);
+  }, [isCompactViewport]);
   const showPinnedToggle =
     !isHidden &&
     (paneContext?.secondaryPanelHost ?? null) === null &&
     (!isSecondaryPanelOpen || isCompactViewport);
-  const rootPanelToggle = showPinnedToggle ? (
+  // A phone's home has search where the desktop has the right panel toggle (its terminal and browser need the Mac's
+  // screen, not a phone's).
+  const rootPanelToggle = showPinnedToggle && isCompactViewport ? (
+    <div
+      className={`fixed z-40 mt-[var(--room-update-banner-height,0px)] ${ROOT_COMPOSE_PINNED_PANEL_TOGGLE_POSITION_CLASS}`}
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className={HEADER_ICON_BUTTON_CLASS}
+        aria-label="Search threads"
+        onClick={() => setPhoneSearchOpen(true)}
+      >
+        <Icon name="Search" />
+      </Button>
+    </div>
+  ) : showPinnedToggle ? (
     <div
       className={`fixed z-40 mt-[var(--room-update-banner-height,0px)] ${ROOT_COMPOSE_PINNED_PANEL_TOGGLE_POSITION_CLASS} ${
         isSecondaryPanelOpen ? "pointer-events-none invisible" : ""
@@ -2110,6 +2133,8 @@ function RootComposeSurface({
                 isCompactViewport ? (
                   <RootComposeMobileRecents
                     highlightedThreadId={lastCreatedThreadId}
+                    isSearchOpen={isPhoneSearchOpen}
+                    onCloseSearch={closePhoneSearch}
                     projectNamesById={mobileRecentProjectNamesById}
                     providersById={mobileRecentProvidersById}
                     showCreatingRow={isSubmitting}

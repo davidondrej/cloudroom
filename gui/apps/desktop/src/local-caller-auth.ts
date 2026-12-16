@@ -48,17 +48,13 @@ interface CompletedDetails {
   webContentsId?: number;
 }
 
-// Every reply from this computer's server must prove it is this user's Cloudroom. Caller proofs to it go through
-// this too, so the app writes no proof file for a program that took the port and passes on another service's challenge.
+// Every reply from this computer's server, and from its host daemon, must prove it is this user's Cloudroom. Caller
+// proofs go through this too, so the app writes no proof file for a program that took the port, or a helper port from
+// localHelperPorts, and passes on another service's challenge (#4455).
 export const serverProofFetch = createServerProofFetch(appDataDir, (input, init) =>
   fetch(input, init),
 );
 export const localServerFetch = createCallerProofFetch(serverProofFetch);
-
-// The helper daemons don't sign their replies, so only the server's proofs check them.
-function proofFetch(target: CallerTokenTarget): typeof fetch {
-  return target.proofPath === undefined ? serverProofFetch : fetch;
-}
 
 function httpOrigin(url: string): string | null {
   try {
@@ -176,7 +172,7 @@ export function createLocalCallerAuth(args: {
   ): Promise<string | null> {
     return withTimeout(
       callerTokenFor(target.origin, {
-        fetch: proofFetch(target),
+        fetch: serverProofFetch,
         force,
         proofPath: target.proofPath,
       }),
@@ -197,6 +193,7 @@ export function createLocalCallerAuth(args: {
     clear(): void {
       origins = { ...origins, app: null, server: null };
     },
+    daemonOrigins: (): ReadonlySet<string> => origins.daemons,
     refreshDaemons,
     beforeSendHeaders(
       details: HeaderDetails,
@@ -277,7 +274,7 @@ export function createLocalCallerAuth(args: {
             target.origin,
             previous,
             target.proofPath,
-            proofFetch(target),
+            serverProofFetch,
           ),
           null,
         );
@@ -323,8 +320,14 @@ const GATE_HEADERS = new Set([SERVER_CHALLENGE_HEADER, "cache-control", "pragma"
  * A refused reply also blocks the port: from then on every request to it is
  * cancelled (`blocks`), so that program reads no more prompts or secrets, until
  * a check with a server proof passes (`unblock`).
+ *
+ * Replies from the helper daemons (`daemonOrigins`, from localHelperPorts) need
+ * the same proof, as the host daemon signs with the same key, so a program on a
+ * free helper port can't pose as this computer's daemon (#4455). A refused one
+ * is only dropped: it never blocks the server's port.
  */
 export function createLocalServerGate(args: {
+  daemonOrigins?(): ReadonlySet<string>;
   dataDir(): string;
   serverUrl(): string;
 }) {
@@ -333,6 +336,15 @@ export function createLocalServerGate(args: {
   const isLocal = (url: string) => {
     const origin = httpOrigin(url);
     return origin !== null && origin === httpOrigin(args.serverUrl());
+  };
+  // The origin whose proof a reply needs, or null when the gate leaves it alone.
+  const gatedOrigin = (url: string): string | null => {
+    const origin = httpOrigin(url);
+    return origin !== null &&
+      (origin === httpOrigin(args.serverUrl()) ||
+        args.daemonOrigins?.().has(origin) === true)
+      ? origin
+      : null;
   };
   return {
     get blocked(): boolean {
@@ -346,7 +358,7 @@ export function createLocalServerGate(args: {
       blocked = false;
     },
     beforeSendHeaders(details: GatedRequest): void {
-      if (!isLocal(details.url)) return;
+      if (gatedOrigin(details.url) === null) return;
       for (const name of Object.keys(details.requestHeaders)) {
         if (GATE_HEADERS.has(name.toLowerCase())) delete details.requestHeaders[name];
       }
@@ -363,7 +375,8 @@ export function createLocalServerGate(args: {
     },
     /** False: refuse this reply. */
     headersReceived(details: GatedReply): boolean {
-      if (!isLocal(details.url)) return true;
+      const origin = gatedOrigin(details.url);
+      if (origin === null) return true;
       const challenge = challenges.get(details.id);
       // A redirect asks again with a new challenge.
       challenges.delete(details.id);
@@ -373,9 +386,9 @@ export function createLocalServerGate(args: {
           challenge,
           dataDir: args.dataDir(),
           proof: headerValue(details.responseHeaders, SERVER_PROOF_HEADER),
-          serverUrl: args.serverUrl(),
+          serverUrl: origin,
         });
-      if (!proven) blocked = true;
+      if (!proven && isLocal(details.url)) blocked = true;
       return proven;
     },
     finished(id: number): void {

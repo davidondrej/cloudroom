@@ -7,7 +7,7 @@ import { isCloudGithubLoginError } from "@cloudroom/domain";
 import { sdk } from "@/lib/sdk";
 import { isCloudGithubLoginMissing } from "@/components/thread/timeline/CloudLoginRow";
 import { createRoomDesktopApi } from "@/test/room-desktop-test-utils";
-import { clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace, useSignInLinkOpener } from "./cloudroom-queries";
+import { canCloudChangeModelInSession, clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace, useSignInLinkOpener } from "./cloudroom-queries";
 
 vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { threadWorkspace: vi.fn() } } }));
 const clients: QueryClient[] = [];
@@ -119,4 +119,28 @@ it("keeps only the latest sign-in link the system browser failed to open, and tr
   } finally {
     delete window.roomDesktop;
   }
+});
+
+it("requires set_model on loaded Cloud capabilities for busy in-session model swaps", () => {
+  const status = cloudroomStatusSchema.parse({
+    ready: true,
+    projectId: null,
+    repository: "/code/test",
+    model: "gpt-6-astra",
+    error: null,
+    harnesses: [
+      { id: "claude-code", set_model: false, idle_set_model: true, reasoning_levels: ["medium"] },
+      { id: "hermes", set_model: true, idle_set_model: false, reasoning_levels: ["medium"] },
+      { id: "codex", set_model: false, idle_set_model: false, reasoning_levels: ["medium"] },
+    ],
+  });
+  // Matches server messaging.ts:282-287: idle_set_model alone does not allow live set_model.
+  expect(canCloudChangeModelInSession(status, "claude-code", "sess-1")).toBe(false);
+  expect(canCloudChangeModelInSession(status, "acp-hermes-agent", "sess-1")).toBe(true);
+  expect(canCloudChangeModelInSession(status, "codex", "sess-1")).toBe(false);
+  expect(canCloudChangeModelInSession(status, "acp-hermes-agent", null)).toBe(false);
+  // Before capabilities load, keep Claude/Hermes unblocked without gating on login state.
+  expect(canCloudChangeModelInSession(undefined, "claude-code", "sess-1")).toBe(true);
+  expect(canCloudChangeModelInSession(undefined, "acp-hermes-agent", "sess-1")).toBe(true);
+  expect(canCloudChangeModelInSession(undefined, "codex", "sess-1")).toBe(false);
 });

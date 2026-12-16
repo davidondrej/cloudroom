@@ -212,7 +212,8 @@ export interface PromptBoxProps {
   suppressPluginComposerCustomizations?: boolean;
   editorLayout?: ComposerEditorLayout;
   onCollapse?: () => void;
-  compact?: { isCompact: boolean; placeholder?: string };
+  /** `withPlus`: the compact row keeps the + menu at its start (the phone home's slim composer). */
+  compact?: { isCompact: boolean; placeholder?: string; withPlus?: boolean };
   containerCompactPlaceholder?: string;
   heightAnimationKey?: string | number;
   history?: HistoryConfig;

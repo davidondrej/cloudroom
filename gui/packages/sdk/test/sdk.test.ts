@@ -229,6 +229,43 @@ describe("@cloudroom/sdk", () => {
     ).resolves.toEqual(events);
   });
 
+  it("skips install keepalive lines and throws a streamed failure as its HTTP error", async () => {
+    const started = {
+      type: "started",
+      provider: "codex",
+      command: "npm install --global @openai/codex",
+    };
+    const failure = {
+      error: {
+        status: 502,
+        body: { code: "host_offline", message: "The machine went away" },
+      },
+    };
+    const sdk = createRoomSdk({
+      transport: createHttpTransport({
+        baseUrl: "http://bb.test",
+        fetch: async () =>
+          new Response(
+            `\n\n${JSON.stringify(started)}\n${JSON.stringify(failure)}\n`,
+          ),
+        runtime: "node",
+      }),
+    });
+
+    await expect(
+      sdk.hosts.installProviderCli({
+        hostId: "host_test",
+        provider: "codex",
+        actionKind: "install",
+      }),
+    ).rejects.toMatchObject({
+      name: "RoomHttpError",
+      status: 502,
+      code: "host_offline",
+      message: "HTTP 502: The machine went away",
+    });
+  });
+
   it("sends thread pane presentation actions through the typed transport", async () => {
     const queue = createFetchQueue([{ body: { delivered: 3 } }]);
     const sdk = createRoomSdk({

@@ -2371,6 +2371,41 @@ describe("codex error and warning translation", () => {
       "Codex gave an error that Cloudroom does not show.",
     );
   });
+
+  it("names a failed MCP OAuth refresh, but not a server named after OAuth", () => {
+    const reason = (name: string, error: string) =>
+      codexMcpStartupReason({ name, error });
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: failed to refresh OAuth tokens for server docs: OAuth token refresh failed: invalid_grant",
+      ),
+    ).toBe("Its OAuth sign-in failed or expired.");
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: timed out after 30s refreshing OAuth tokens for server docs",
+      ),
+    ).toBe("It took too long to start.");
+    expect(
+      reason(
+        "docs",
+        'MCP client for `docs` failed to start: handshaking with MCP server failed: unexpected content type text/html: <a href="https://login.example.com/oauth/authorize">',
+      ),
+    ).toBe("It stopped while starting.");
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: 502 Bad Gateway for url (https://oauth.example.com/mcp)",
+      ),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      reason(
+        "oauth-proxy",
+        "MCP client for `oauth-proxy` failed to start: 502 Bad Gateway",
+      ),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+  });
 });
 
 describe("codex account rate-limit translation", () => {

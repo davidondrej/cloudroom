@@ -207,10 +207,11 @@ Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
 The "Streamer mode" toggle in Settings → General hides every `customModels`
-entry from `~/.bb/config.json` in all model lists: the web and mobile pickers,
-`bb provider models`, and `sdk.providers.models`. Turn it on before a screen
-share so a private or early-access model id does not appear. It defaults to
-off. The entries stay in `config.json`, and a thread that names a hidden model
+entry from `~/.bb/config.json`, and every listed model that isn't public yet, in
+all model lists: the web and mobile pickers, `bb provider models`, and
+`sdk.providers.models`. Turn it on before a screen share so a private or
+early-access model id does not appear. A new Claude model also stays hidden
+until `MODEL_LEVELS` knows it. It defaults to off. The entries stay in `config.json`, and a thread that names a hidden model
 explicitly still runs with it. Default model resolution for a new thread also
 keeps the full list, so a provider whose only models are custom still starts.
 A composer whose stored selection is a hidden model treats it as unavailable
@@ -687,6 +688,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `sidebar.chronologicalSort`       | `updated`, `created`, `alpha`, or `none`            |
 | `sidebar.sectionSorts`            | Sort per section id; falls back to the global sort  |
 | `sidebar.sectionOrder`            | Section id list for **By project**                  |
+| `sidebar.autoLiftActiveProjects`  | Move active projects to the top (default `false`)    |
 | `sidebar.manualSectionOrder`      | Section id list for **Manually**                    |
 | `sidebar.machineSectionOrder`     | Section id list for **By machine**                  |
 | `sidebar.harnessSectionOrder`     | Section id list for **By harness**                  |

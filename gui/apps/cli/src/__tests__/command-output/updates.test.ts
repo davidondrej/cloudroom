@@ -230,6 +230,26 @@ describe("room-cli updates command output", () => {
     );
   });
 
+  it("room-cli updates --json reports no protocol update for a host from a server without lastRejectedProtocolVersion", async () => {
+    const { lastRejectedProtocolVersion: _omitted, ...legacy } = hosts[1]!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+      String(input).endsWith("/install/version")
+        ? Response.json({ protocolVersion: 241 })
+        : Response.json({}, { status: 404 }),
+    );
+    stubServerApi({
+      "v1.system.version.$get": vi.fn(async () => version),
+      "v1.hosts.$get": vi.fn(async () => [legacy]),
+    });
+
+    await runCommand(["updates", "--json"], register);
+    const payload = JSON.parse(
+      String(vi.mocked(console.log).mock.calls[0]?.[0]),
+    );
+    // Before #3730 this read as "server needs update" with no daemon version.
+    expect(payload.machines[0].protocolUpdate).toBeNull();
+  });
+
   it("room-cli updates apply runs each available provider update", async () => {
     const install = vi.fn(
       async () =>

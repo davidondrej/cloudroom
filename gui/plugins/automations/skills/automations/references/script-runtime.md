@@ -48,8 +48,14 @@ If it cannot find `room-cli`, the script still starts with a warning. A later
 
 - An automation has at most one active run. A duplicate tick or manual request
   uses the active run.
-- Failed recurring runs retry after 30 seconds and then 60 seconds. The third
-  consecutive failure pauses the automation.
+- A scheduled run of a recurring Local loop that fails retries after 1 minute, then 15 minutes.
+  Other failed runs (Run now, a run its agent reports failed, Cloud runs)
+  usually wait for the next scheduled time.
+- The third consecutive failure pauses the automation. A Local recurring loop
+  that fails because Cloudroom is down stays on and keeps retrying instead.
+- A loop paused by failures retries on its own after 1 hour, 6 hours, then
+  every 24 hours. One more failure pauses it again. After 10 consecutive
+  failures the timed retries stop. A loop you pause yourself stays off.
 - A successful or skipped run clears the failure count. A resume command also
   clears the count.
 - A missing or deleted target thread disables every automation that targets

@@ -12,6 +12,11 @@ import time
 import uuid
 
 args = sys.argv[1:]
+if args == ['--list-models']:
+    print('provider    model           context  max-out  thinking  images')
+    for provider, model in [('fixture','fixture'), ('openrouter','vendor/model'), ('venice','chat'), ('uncensored','cloud chat'), ('ollama','chat')]:
+        print(f'{provider:12}{model:16}128K     8K       yes       no')
+    raise SystemExit(0)
 if args == ['--version']:
     print('0.85.1')
     raise SystemExit(0)

@@ -56,6 +56,7 @@ function listModels(harness: TestAppHarness, hostId: string, timeoutMs: number) 
     timeoutMs,
     command: {
       type: "provider.list_models",
+      env: {},
       providerId: "codex",
       bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
     },
@@ -127,6 +128,7 @@ describe("host online RPC retry semantics", () => {
           timeoutMs: 1_000,
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
           },
@@ -199,6 +201,7 @@ describe("host online RPC retry semantics", () => {
             timeoutMs: speaks ? 4_000 : 1_000,
             command: {
               type: "provider.list_models",
+              env: {},
               providerId,
               bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
             },
@@ -273,6 +276,7 @@ describe("host online RPC retry semantics", () => {
           timeoutMs: 1_000,
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
           },
@@ -304,6 +308,7 @@ describe("host online RPC retry semantics", () => {
           timeoutMs: 1_000,
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
           },
@@ -430,6 +435,7 @@ describe("host online RPC retry semantics", () => {
             signal: abort.signal,
             command: {
               type: "provider.list_models",
+              env: {},
               providerId: "codex",
               bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
             },
@@ -597,6 +603,7 @@ describe("host online RPC retry semantics", () => {
             timeoutMs: 10,
             command: {
               type: "provider.list_models",
+              env: {},
               providerId: "codex",
               bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
             },
@@ -641,6 +648,7 @@ describe("host online RPC retry semantics", () => {
           timeoutMs: 10,
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
           },
@@ -696,6 +704,7 @@ describe("host online RPC retry semantics", () => {
           timeoutMs: 1_000,
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
           },

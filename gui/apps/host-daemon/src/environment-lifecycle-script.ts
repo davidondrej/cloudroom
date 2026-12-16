@@ -14,6 +14,7 @@ import {
   supportsProcessGroups,
   normalizeWindowsEnv,
   type ProcessStopResult,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import {
   findGitBashProcessGroup,
@@ -277,7 +278,7 @@ async function runPrivateScriptCopy(
   const env = operationEnvironment(
     args.contributedEnv ?? [],
     {
-      ...(args.env ?? process.env),
+      ...withoutSecureTransportCurl(args.env ?? process.env),
       ...(args.shellPath !== undefined ? { PATH: args.shellPath } : {}),
     },
     true,

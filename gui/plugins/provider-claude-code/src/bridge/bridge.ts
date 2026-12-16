@@ -59,7 +59,7 @@ import {
 import { SdkSession, type SdkSessionOptions } from "./sdk-session.js";
 import {
   claudeModelCliVersionError,
-  createClaudeCodeBridgeModelListMemo,
+  listClaudeCodeBridgeModels,
 } from "./model-list.js";
 import {
   claudeThreadForkParamsSchema,
@@ -830,11 +830,6 @@ async function applyLiveSessionSettings(
   threadSession.attachment.liveSettings = next;
 }
 
-const MODEL_LIST_MEMO_TTL_MS = 2 * 60_000;
-const listModelsMemoized = createClaudeCodeBridgeModelListMemo({
-  ttlMs: MODEL_LIST_MEMO_TTL_MS,
-});
-
 function sendThreadDeltas(
   threadId: string,
   deltas: readonly ThreadDelta[],
@@ -1497,13 +1492,23 @@ function buildTrackedSessionOptions(
 }
 
 function replaceThreadSession(args: ReplaceThreadSessionArgs): ThreadSession {
+  // A live Claude's restart ends its background work: say so, even when the
+  // restart is otherwise quiet (#4559). Read first: the settlement marks it stopped.
+  const restart =
+    !args.threadSession.streamEnded &&
+    args.threadSession.translator.runningTaskIds(args.threadId).length > 0
+      ? {
+          reason: `${args.restart.reason.replace(/\.?$/, ".")} Claude's running background commands and agents were stopped.`,
+          showRuntimeNote: true,
+        }
+      : args.restart;
   args.threadSession.closing = true;
-  args.threadSession.closeReason = args.restart.reason;
-  resolvePendingSessionWork(args.threadSession, args.restart.reason);
+  args.threadSession.closeReason = restart.reason;
+  resolvePendingSessionWork(args.threadSession, restart.reason);
   emitSessionReplacement({
     providerThreadId: args.providerThreadId,
-    reason: args.restart.reason,
-    showRuntimeNote: args.restart.showRuntimeNote,
+    reason: restart.reason,
+    showRuntimeNote: restart.showRuntimeNote,
     threadId: args.threadId,
     threadSession: args.threadSession,
   });
@@ -2670,7 +2675,12 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
       sendResult(request.id, result);
       break;
     case "model/list":
-      sendResult(request.id, await listModelsMemoized());
+      sendResult(
+        request.id,
+        await listClaudeCodeBridgeModels(
+          buildSessionEnv(request.params.env ?? {}, true),
+        ),
+      );
       break;
     case "provider/health":
       sendResult(request.id, await getClaudeProviderHealth());

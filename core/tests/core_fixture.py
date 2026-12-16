@@ -247,6 +247,8 @@ def codex():
                     Path("fork-ready").touch()
                     while not Path("release-fork").exists():
                         time.sleep(.01)
+                if Path("crash-fork").exists():
+                    os.kill(os.getpid(), signal.SIGTERM)  # The harness dies before it answers (#4166).
                 forked = str(uuid.uuid4())
                 forked_path = Path(os.environ["CODEX_HOME"]) / "sessions" / (forked + ".jsonl")
                 forked_path.write_text('{"fixture":"fork"}\n')
@@ -330,7 +332,7 @@ class ReplayTests(unittest.TestCase):
         until(lambda: api('GET', '/v1/accounts/codex')['state'] == 'connected', 'verified cloud login', 6)
         self.assertEqual(api('GET', '/v1/accounts/codex')['email'], 'fixture@example.invalid')
         self.assertIsNone(api('GET', '/v1/accounts/codex')['user_code'])
-        self.assertEqual(list(self.state.glob('*.record')), [], 'Login must not create sessions or conversation records')
+        self.assertEqual(list(self.state.glob('*.record')) + list(self.state.glob('*.wal')), [], 'Login must not create sessions or conversation records')
         for file in self.state.rglob('*.jsonl'):
             self.assertNotIn('TEST-1234', file.read_text())
             self.assertNotIn('PRIVATE-AUTH-ERROR-CANARY', file.read_text())
@@ -545,11 +547,11 @@ class ReplayTests(unittest.TestCase):
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
 
-        # ...and an explicit session start needs no model probe.
+        # ...and an explicit session start needs no model probe (an exact ID; a bare family name like `fixture` is resolved).
         (self.repo / 'models-fail').unlink()
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
-        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 202)
+        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture-exact', 'reasoning': 'high'}, 202)
         self.assertEqual(calls(), 4)
 
     def test_restart_limits_concurrent_startup_not_loaded_sessions(self):
@@ -1049,7 +1051,14 @@ class RecoveryTests(unittest.TestCase):
         self.env.update(CLOUDROOM_PI_HOME=str(home),
                         CLOUDROOM_PI_BINARY=str(Path(__file__).with_name('pi_fixture.py').resolve()),
                         CLOUDROOM_PI_MODEL='changed-model', CLOUDROOM_PI_PROVIDER='changed-provider')
-        sequence = len(list(self.state.glob('*.record'))) + 1
+        import struct
+        last = max((int(p.stem) for p in self.state.glob('*.record')), default=0)
+        for wal in self.state.glob('*.wal'):
+            raw, pos = wal.read_bytes(), 0
+            while pos + 24 <= len(raw):
+                seq, length = struct.unpack_from('<QI', raw, pos + 4)
+                last, pos = max(last, seq), pos + 24 + length
+        sequence = last + 1
         (self.state / f'{sequence:020}.record').write_text(json.dumps({
             'sequence': sequence, 'session_id': 'cr_configured', 'kind': 'receipt', 'data': {
                 'request_id': 'configured', 'command': 'start', 'input': {'harness': 'pi'},
@@ -1082,6 +1091,7 @@ class RecoveryTests(unittest.TestCase):
     def test_journal_failure_is_unhealthy_until_explicit_recovery(self):
         from workspaces import WorkspaceTests
         WorkspaceTests.api(self)
+        self.env['CLOUDROOM_JOURNAL_WAL'] = '0'  # Exercises legacy pending.tmp / .record rename failures.
         self.seed(); self.start(); self.ready()
         self.wait(lambda:self.service.request('GET','/v1/health')['saving']['pending_records']==0,'saved baseline')
         self.assertTrue(self.service.request('GET','/v1/ready')['ready'])
@@ -1119,8 +1129,9 @@ class RecoveryTests(unittest.TestCase):
         self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id": "pending", "text": "different"}, 409)
         self.service.stop()
         # Historical logs with a separate enqueue record must not double-queue.
-        for p in self.state.glob("*.record"):
-            p.unlink()
+        for pattern in ("*.record", "*.wal"):
+            for p in self.state.glob(pattern):
+                p.unlink()
         (self.state / "saved").unlink(missing_ok=True)
         path = Path(self.env["CLOUDROOM_CODEX_HOME"]) / "sessions"
         shutil.rmtree(path)
@@ -1842,6 +1853,25 @@ for line in sys.stdin:
         self.assertEqual(self.status()["native_id"], forked)
         self.assertEqual((self.repo / (forked + ".requests")).read_text().splitlines(), ["corrected"])
 
+    def test_rewind_whose_agent_dies_never_blocks_the_thread(self):
+        # #4166: the agent dies before answering the fork; the edit ends unknown and the thread is lost, never idle.
+        self.seed(); self.start(); self.ready()
+        self.prompt("original", "hello")
+        self.wait(lambda: self.status()["receipts"]["original"]["state"] == "completed", "original")
+        (self.repo / "crash-fork").touch()
+        body = {"request_id": "rewind", "before": "original-turn", "replacement": {"request_id": "corrected", "text": "corrected"}}
+        self.service.request("POST", "/v1/sessions/cr_seed/rewind", body, 202)
+        self.wait(lambda: self.status()["receipts"]["rewind"]["state"] == "unknown_after_restart", "rewind ended")
+        self.wait(lambda: self.status()["state"] == "process_lost", "lost")
+        settled = [r["data"].get("state") for r in self.service.records("cr_seed") if r["kind"] == "rewind_failed"]
+        self.assertEqual(settled, ["process_lost"])  # Never idle, even before the exit's own state (#4166).
+        (self.repo / "crash-fork").unlink()
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "resume"}, 202)
+        self.wait(lambda: self.status()["state"] == "idle", "resumed")
+        self.assertEqual(self.status()["native_id"], self.native)
+        self.prompt("after", "hello again")
+        self.wait(lambda: self.status()["receipts"]["after"]["state"] == "completed", "next turn")
+
     def test_antigravity_lists_models_its_saved_list_lacks(self):
         # #3350: the sign-in sandbox saved only Hydrogen; this login's CLI also offers Neon.
         agy_home = self.root / "home" / ".gemini" / "antigravity-cli"
@@ -1864,11 +1894,14 @@ for line in sys.stdin:
         (home / ".gemini" / "antigravity-cli" / "conversations").mkdir(parents=True, exist_ok=True)
         agy = home / ".local" / "bin" / "agy"
         agy.write_text(f"""#!{sys.executable}
-import json, pathlib, sys, uuid
+import json, os, pathlib, sys, time, uuid
 fail = pathlib.Path({str(fail_next)!r})
 if fail.exists():
     fail.unlink()
+    if fail.with_suffix(".kill").exists():  # #4166: the live agent dies while its replacement starts.
+        os.kill(int(fail.with_suffix(".pid").read_text()), 9); time.sleep(1)
     sys.exit(1)
+fail.with_suffix(".pid").write_text(str(os.getpid()))
 sid = str(uuid.uuid4())
 n = 0
 for line in sys.stdin:
@@ -1937,6 +1970,13 @@ for line in sys.stdin:
         self.service.request("POST", f"/v1/sessions/{sid}/prompts", {"request_id": "t3_ok", "text": "still alive"}, 202)
         until(lambda: state()["state"] == "idle" and state()["receipts"]["t3_ok"]["state"] == "completed", "after failed rewind", 20)
         self.assertEqual(state()["native_id"], third_native)
+        # #4166: the agent dies, then its replacement fails: the edit ends and the thread stays lost, not stuck on it.
+        fail_next.write_text("1"); fail_next.with_suffix(".kill").touch()
+        self.service.request("POST", f"/v1/sessions/{sid}/rewind", {"request_id": "rw_lost", "before": "t3_ok", "replacement": {"request_id": "lost_edit", "text": "never sent"}}, 202)
+        until(lambda: state()["receipts"]["rw_lost"]["state"] == "failed", "orphaned rewind", 20)
+        self.assertEqual(state()["state"], "process_lost")
+        refused = self.service.request("POST", f"/v1/sessions/{sid}/resume", {"request_id": "after_lost"}, 409)
+        self.assertIn("saved conversation", refused["error"])  # This fake agent can't resume; no longer the rewind.
 
     def test_reused_pid_never_kills_unrelated_process(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", self.env["CLOUDROOM_CODEX_BINARY"]],

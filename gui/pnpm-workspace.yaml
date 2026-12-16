@@ -4,6 +4,8 @@ packages:
   - "tests/*"
   - "plugins/*"
   - "!**/.bundled-stage-*"
+  # The native app (phone roadmap Phase 5): its own install and lockfile, so React Native never enters the GUI lockfile.
+  - "!apps/mobile"
   # Bundled and example plugins are workspace members so their declared
   # dependencies are installed into each plugin's own node_modules — plugins
   # bring their own dependencies.

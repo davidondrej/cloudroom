@@ -45,6 +45,7 @@ function searchEmojis(groups: EmojiGroups, query: string): Emoji[] {
 interface EmojiPickerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  autoFocusSearch: boolean;
   searchRef: RefObject<HTMLInputElement | null>;
   shortcut: AppShortcutPresentation;
   onPick: (emoji: string) => void;
@@ -54,6 +55,7 @@ interface EmojiPickerProps {
 export function EmojiPicker({
   open,
   onOpenChange,
+  autoFocusSearch,
   searchRef,
   shortcut,
   onPick,
@@ -146,9 +148,10 @@ export function EmojiPicker({
         mobileTitle="Insert emoji"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          // Mouse and shortcut opens keep the cursor in the name; a keyboard
-          // open from the focused button moves to search so Tab can't close it.
-          if (document.activeElement === triggerRef.current) {
+          if (
+            autoFocusSearch ||
+            document.activeElement === triggerRef.current
+          ) {
             searchRef.current?.focus();
           }
         }}

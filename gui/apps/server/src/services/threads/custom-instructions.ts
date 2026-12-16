@@ -15,6 +15,7 @@ import { getAppSettings, getInstalledPlugin, latestContextResetSequence, listThr
 import { renderTemplate } from "@cloudroom/templates";
 import { ApiError } from "../../errors.js";
 import { listPluginInstructionContributions } from "../plugins/plugin-agent-contributions.js";
+import { appendTargetedSystemPromptRules } from "./targeted-system-prompts.js";
 
 export const CUSTOM_INSTRUCTIONS_PLUGIN_ID = "custom-instructions";
 export const PLUGIN_INSTRUCTION_MAX_CHARS = 4096;
@@ -29,23 +30,30 @@ type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
  * `vps`: the account has its own VPS connected (ADR 0319), so its Cloud threads may run there.
  * `uncensored`: the thread runs the Uncensored harness, which bills Cloud Credits (docs/scopes/uncensored.md).
  */
-export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean } = {}): string | undefined {
+export function cloudroomSystemPrompt(
+  db: DbConnection,
+  kind: "local" | "cloud",
+  options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean; harness?: string; model?: string } = {},
+): string | undefined {
   const settings = getAppSettings(db);
-  return settings.systemPromptEnabled
-    ? renderTemplate("standardAgentAppendInstructions", {
-        local: kind === "local" ? "on" : "",
-        cloud: kind === "cloud" ? "on" : "",
-        // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106).
-        sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
-        ownCore: kind === "cloud" && options.ownCore ? "on" : "",
-        bugReports: settings.bugReportsEnabled ? "on" : "",
-        mac: process.platform === "win32" ? "" : "on",
-        windows: process.platform === "win32" ? "on" : "",
-        vps: options.vps ? "on" : "",
-        director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
-        uncensored: options.uncensored ? "on" : "",
-      })
-    : undefined;
+  if (!settings.systemPromptEnabled) return undefined;
+  const base = renderTemplate("standardAgentAppendInstructions", {
+    local: kind === "local" ? "on" : "",
+    cloud: kind === "cloud" ? "on" : "",
+    // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106).
+    sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
+    ownCore: kind === "cloud" && options.ownCore ? "on" : "",
+    bugReports: settings.bugReportsEnabled ? "on" : "",
+    mac: process.platform === "win32" ? "" : "on",
+    windows: process.platform === "win32" ? "on" : "",
+    vps: options.vps ? "on" : "",
+    director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
+    uncensored: options.uncensored ? "on" : "",
+  });
+  // Cloud applies targeted rules in Core at spawn time so loops, snapshots, and cross-harness children stay exact.
+  return kind === "local"
+    ? appendTargetedSystemPromptRules(base, options.harness, options.model)
+    : base;
 }
 type Input = { input: PromptInput[]; inputGroups?: PromptInput[][] };
 

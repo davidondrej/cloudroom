@@ -225,6 +225,20 @@ impl Derived {
     }
 }
 
+/// A journal write that failed, told apart from a record refused before it (`recover_native`). Same kind and text.
+#[derive(Debug)]
+struct Unwritten(io::Error);
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Unwritten {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl Local {
     /// Opens the journal and rebuilds the sessions: from a usable snapshot, then the records after it.
     /// A missing, unreadable, older or too-new snapshot means a full replay.
@@ -275,6 +289,54 @@ impl Local {
             }
         }
         Ok(local)
+    }
+
+    /// Saves the native records an agent wrote while Core was stopped. History that can't be read loses the
+    /// conversation; a journal write that fails (a full disk) is Core's, so it fails the start and loses nothing (#4442).
+    pub(super) fn recover_native(
+        &mut self,
+        session: &Session,
+        recover: impl FnOnce(&mut dyn FnMut(runtime::Event) -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut unwritten = None;
+        let Err(error) = recover(&mut |event| {
+            if let runtime::Event::Record { kind, data, native } = event {
+                // Only the journal write is Core's: a record that fails its cursor check is the history's.
+                self.append(&session.session_id, kind, data, native)
+                    .map_err(|error| {
+                        if error.get_ref().is_some_and(|e| e.is::<Unwritten>()) {
+                            io::Error::from(unwritten.insert(error).kind())
+                        } else {
+                            error
+                        }
+                    })?;
+            }
+            Ok(())
+        }) else {
+            return Ok(());
+        };
+        if let Some(error) = unwritten {
+            return Err(error);
+        }
+        let reason = format!("native history missing, changed or unreadable: {error}");
+        self.append(
+            &session.session_id,
+            "native_history_unavailable",
+            json!({"reason":reason}),
+            None,
+        )?;
+        if session.can_resume() {
+            // The reason goes with the state too: apps show a lost session's reason, not this record.
+            self.append(
+                &session.session_id,
+                "state",
+                json!({"state":SessionState::ProcessLost,"reason":format!("The agent's saved conversation could not be reopened, so this thread can't continue ({reason}).")}),
+                None,
+            )?;
+            self.fail_pending(&session.session_id)
+                .map_err(|_| io::Error::other("cannot record native recovery failure"))?;
+        }
+        Ok(())
     }
 
     /// Saves the replayed state. A failure only costs a longer replay at the next start.
@@ -359,6 +421,19 @@ impl Local {
         receipt.state = state.into();
         if error.is_some() {
             receipt.error = error;
+        }
+        // A top-level thread's failed prompt tells the phone its error (relay.rs `next_push`), whether the harness
+        // reported it or Core failed it before it started. So does a turn lost with an error (its agent died).
+        let session = &self.sessions[id];
+        let lost = state.starts_with("unknown") && receipt.error.is_some();
+        if (state == "failed" || lost)
+            && receipt.command == "prompt"
+            && receipt.input.get("push").is_none()
+            && session.parent_session.is_none()
+            && session.parent_thread().is_none()
+        {
+            let error = receipt.error.as_deref().unwrap_or("");
+            receipt.input["push"] = json!(super::relay::first_line(error, 180));
         }
         // A turn its parent hears of keeps when it ended, after any other of its turns, also within a millisecond: the
         // parent's reports keep the order the turns ended in, and a self-started one says when the child went quiet (#217).
@@ -465,6 +540,7 @@ impl Local {
                     | "native_identity"
                     | "native_history_unavailable"
                     | "parent_report"
+                    | "push_report"
                     | "child_state"
                     | "child_start_state"
                     | "own_child"
@@ -769,6 +845,9 @@ impl Local {
                     SessionState::StartingTurn => record.timestamp_ms,
                     _ => None,
                 };
+                if request.is_some() && session.current_request.as_deref() != request {
+                    session.turn_progress = (record.timestamp_ms, 0, None);
+                }
                 session.current_request = record.data["request_id"].as_str().map(str::to_owned);
                 session.current_turn = record.data["turn_id"].as_str().map(str::to_owned);
                 // Dispatching a queued prompt removes it from the pending queue.
@@ -786,6 +865,20 @@ impl Local {
                 }
             }
             "enqueue" => {} // Legacy queue membership is already reconstructed from its receipt.
+            "item_started" => {
+                // Claude and Pi name a tool, ACP agents (Cursor, OpenCode…) title it, Codex's own frame types it.
+                let data = &record.data;
+                let tool = if data["method"] == "item/started" {
+                    codex_tool(record.native.as_deref())
+                } else {
+                    let tool = data["tool_name"].as_str();
+                    tool.or(data["tool"]["title"].as_str()).map(str::to_owned)
+                };
+                if let Some(tool) = tool.filter(|t| !t.is_empty()) {
+                    session.turn_progress.1 += 1;
+                    session.turn_progress.2 = Some(tool.chars().take(200).collect());
+                }
+            }
             "harness" => {
                 session.harness_pid = record.data["pid"].as_u64().map(|pid| pid as u32);
             }
@@ -835,9 +928,12 @@ impl Local {
             }
             "rewind_failed" => {
                 session.rewind_request = None;
-                session.state = SessionState::Idle;
+                // A rewind settled after its agent died keeps the thread's state (#4166); older records read as idle.
+                session.state = record.data["state"]
+                    .as_str()
+                    .map_or(SessionState::Idle, |state| state.to_owned().into());
             }
-            "context_cleared" => {
+            "context_cleared" | "session_reset" => {
                 session.fresh_context = true;
                 session.native_id = None;
                 session.native_path = None;
@@ -845,8 +941,13 @@ impl Local {
                 session.native_offset = 0;
                 session.checkpoint = None;
                 session.has_dispatched = false;
-                session.queue_paused = false;
-                session.agent_paused = false;
+                if record.kind == "context_cleared" {
+                    session.queue_paused = false;
+                    session.agent_paused = false;
+                } else {
+                    session.current_request = None;
+                    session.current_turn = None;
+                }
                 session.failure = None;
                 session.startup_error = None;
                 session.startup_reason = None;
@@ -869,7 +970,10 @@ impl Local {
                     }
                 }
             }
-            "detach" => session.parent_session = None,
+            "detach" => {
+                session.parent_session = None;
+                session.kept_from = record.data["from"].as_str().map(str::to_owned);
+            }
             "title" => {
                 session.title = record.data["title"].as_str().map(str::to_owned);
                 session.titles += 1;
@@ -1001,6 +1105,10 @@ impl Local {
                     session.told_reply = reply.as_str().map(str::to_owned);
                 }
             }
+            "push_report" => {
+                let ended = record.data["ended"].as_u64().unwrap_or(0);
+                session.pushed_until = session.pushed_until.max(ended);
+            }
             "usage_limited" => {
                 session.usage_limited = true;
                 session.resume_plan_only = record.data["plan_only"] == true;
@@ -1068,37 +1176,104 @@ impl Local {
         data: Value,
         native: Option<String>,
     ) -> io::Result<Record> {
-        if kind == "native_record" {
+        let mut applied = Vec::with_capacity(1);
+        self.append_batch(session, vec![(kind, data, native)], &mut applied)?;
+        Ok(applied.pop().unwrap())
+    }
+
+    /// Validates, writes, fsyncs, applies, and notifies a batch of records for one session in sequence order.
+    /// Chunks on atomic journal boundaries, pushes every applied chunk to `applied` (even if a later chunk fails),
+    /// and saves replay snapshots only after a complete chunk is applied.
+    pub(super) fn append_batch(
+        &mut self,
+        session: &str,
+        items: Vec<(&str, Value, Option<String>)>,
+        applied: &mut Vec<Record>,
+    ) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.iter().any(|(kind, _, _)| *kind == "native_record") {
             let current = self
                 .sessions
                 .get(session)
                 .ok_or_else(|| io::Error::other("native record has no session"))?;
-            runtime::checkpoint(
-                current.harness,
-                &current.native_cursor,
-                &data,
-                native.as_deref(),
-            )?;
+            let mut cursor = current.native_cursor.clone();
+            for (kind, data, native) in &items {
+                if *kind == "native_record" {
+                    cursor =
+                        runtime::checkpoint(current.harness, &cursor, data, native.as_deref())?;
+                }
+            }
         }
-        let record = Record {
-            sequence: self.journal.last() + 1,
-            session_id: session.into(),
-            kind: kind.into(),
-            timestamp_ms: Some(now_ms()),
-            data,
-            native,
-        };
-        self.journal.append(&serde_json::to_vec(&record)?)?;
-        if kind != "parent_report" {
-            self.loud = record.sequence;
+        let now = now_ms();
+        let base = self.journal.last();
+        let mut records = Vec::with_capacity(items.len());
+        let mut encoded = Vec::with_capacity(items.len());
+        for (i, (kind, data, native)) in items.into_iter().enumerate() {
+            let record = Record {
+                sequence: base + 1 + i as u64,
+                session_id: session.into(),
+                kind: kind.into(),
+                timestamp_ms: Some(now),
+                data,
+                native,
+            };
+            encoded.push(serde_json::to_vec(&record)?);
+            records.push(record);
         }
-        self.apply(&record)?;
-        if record.sequence >= self.snapshot_at + SNAPSHOT_EVERY {
-            self.save_snapshot();
+        let mut idx = 0;
+        let mut last_applied = None;
+        let all_slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        let mut pending = records.into_iter();
+        while idx < all_slices.len() {
+            let take = self.journal.chunk_len(&all_slices[idx..]);
+            let end = idx + take;
+            if let Err(error) = self.journal.append_batch(&all_slices[idx..end]) {
+                if let Some(seq) = last_applied {
+                    self.changed.send_replace(seq);
+                }
+                return Err(io::Error::new(error.kind(), Unwritten(error)));
+            }
+            for record in pending.by_ref().take(take) {
+                if record.kind != "parent_report" && record.kind != "push_report" {
+                    self.loud = record.sequence;
+                }
+                self.apply(&record)?;
+                last_applied = Some(record.sequence);
+                applied.push(record);
+            }
+            if let Some(seq) = last_applied
+                && seq >= self.snapshot_at + SNAPSHOT_EVERY
+            {
+                self.snapshot(seq);
+            }
+            idx = end;
         }
-        self.changed.send_replace(record.sequence);
-        Ok(record)
+        if let Some(seq) = last_applied {
+            self.changed.send_replace(seq);
+        }
+        Ok(())
     }
+}
+
+/// The tool a Codex `item/started` frame starts (#4402): its command or tool name, else its type; none for a message.
+fn codex_tool(native: Option<&str>) -> Option<String> {
+    let frame: Value = serde_json::from_str(native?).ok()?;
+    let item = &frame["params"]["item"];
+    let kind = item["type"].as_str()?;
+    let tools = [
+        "commandExecution",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "collabAgentToolCall",
+        "fileChange",
+        "webSearch",
+        "imageView",
+    ];
+    tools.contains(&kind).then_some(())?;
+    let name = item["command"].as_str().or(item["tool"].as_str());
+    Some(name.unwrap_or(kind).to_owned())
 }
 
 #[cfg(test)]
@@ -1356,6 +1531,73 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_full_disk_during_native_recovery_fails_the_start_and_loses_nothing() {
+        use super::super::outbox::tests::FULL_WRITES;
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-native-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"claude-code"}});
+        local.append("s", "receipt", start, None).unwrap();
+        let native = json!({"id":"native","path":"/native.jsonl"});
+        local.append("s", "native_identity", native, None).unwrap();
+        let prompt = json!({"request_id":"p1","command":"prompt","state":"accepted","input":{}});
+        local.append("s", "receipt", prompt, None).unwrap();
+        local.save_snapshot();
+        let last = local.journal.last();
+        let session = local.sessions["s"].clone();
+        assert!(session.can_resume() && session.queue == ["p1"]);
+        // The freed snapshot is smaller than the record, so its retry fails too (#4442).
+        FULL_WRITES.set(2);
+        let line = "x".repeat(64 << 10);
+        let error = (local.recover_native(&session, |emit| {
+            emit(runtime::Event::Record {
+                kind: "native_record",
+                data: json!({"offset":0}),
+                native: Some(line),
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!((FULL_WRITES.get(), local.journal.last()), (0, last));
+        drop(local);
+        let mut local = Local::open(&dir).unwrap();
+        let s = &local.sessions["s"];
+        assert!(s.state != SessionState::ProcessLost && s.queue == ["p1"]);
+        assert_eq!(s.receipts["p1"].state, "accepted");
+        // History that can't be read still loses the conversation and fails its queued prompt.
+        let session = s.clone();
+        (local.recover_native(&session, |_| Err(io::ErrorKind::NotFound.into()))).unwrap();
+        let s = &local.sessions["s"];
+        assert!(s.state == SessionState::ProcessLost && s.queue.is_empty());
+        assert_eq!(s.receipts["p1"].state, "failed");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pi_entry_without_an_id_still_loses_only_its_own_conversation() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-pi-no-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"pi"}});
+        local.append("s", "receipt", start, None).unwrap();
+        let native = json!({"id":"native","path":"/native.jsonl"});
+        local.append("s", "native_identity", native, None).unwrap();
+        let session = local.sessions["s"].clone();
+        // Its cursor check refuses it before any journal write: the history's fault, so the start goes on.
+        (local.recover_native(&session, |emit| {
+            emit(runtime::Event::Record {
+                kind: "native_record",
+                data: json!({"harness":"pi","cursor":{"entry":""}}),
+                native: Some("{}\n".into()),
+            })
+        }))
+        .unwrap();
+        assert_eq!(local.sessions["s"].state, SessionState::ProcessLost);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Today's answers for every state and the side fields they combine with. A type change must keep each one.
     #[test]
     fn a_model_pick_survives_a_restart_and_resumes_on_its_model_and_effort() {
@@ -1447,5 +1689,77 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(actual, expected, "\n{actual}\n");
+    }
+
+    #[test]
+    fn batch_crossing_snapshot_boundary_replays_cleanly_and_reports_partial_prefix() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-snap-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local.journal.set_wal(true);
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "s",
+                "native_identity",
+                json!({"id":"native","path":"/native.jsonl"}),
+                None,
+            )
+            .unwrap();
+        // Fast-forward just short of SNAPSHOT_EVERY in WAL chunks so the next batch straddles 20,000.
+        let fill: Vec<_> = (0..19_993).map(|_| ("tick", json!({}), None)).collect();
+        local.append_batch("s", fill, &mut Vec::new()).unwrap();
+        let line = "{\"x\":1}\n";
+        let step = line.len() as u64;
+        let native_batch: Vec<_> = (0u64..10)
+            .map(|i| {
+                (
+                    "native_record",
+                    json!({"offset": i * step}),
+                    Some(line.to_owned()),
+                )
+            })
+            .collect();
+        let mut applied = Vec::new();
+        local.append_batch("s", native_batch, &mut applied).unwrap();
+        assert_eq!(applied.len(), 10);
+        assert_eq!(local.snapshot_at, local.journal.last());
+        drop(local);
+
+        // Reopening from the snapshot must preserve exact cursor/offset and accept the next native_record.
+        let mut reopened = Local::open(&dir).unwrap();
+        assert_eq!(reopened.snapshot_at, reopened.journal.last());
+        assert_eq!(reopened.sessions["s"].native_offset, 10 * step);
+        reopened
+            .append(
+                "s",
+                "native_record",
+                json!({"offset": 10 * step}),
+                Some(line.to_owned()),
+            )
+            .unwrap();
+
+        // A multi-chunk batch that fails on chunk 2 still returns chunk 1's applied records in `applied`.
+        reopened.journal.started();
+        reopened.journal.set_wal(false);
+        let second_file = dir.join(format!("{:020}.record", reopened.journal.last() + 2));
+        fs::create_dir(&second_file).unwrap();
+        let mut partial = Vec::new();
+        let err = reopened.append_batch(
+            "s",
+            vec![("usage", json!({}), None), ("tick", json!({}), None)],
+            &mut partial,
+        );
+        assert!(err.is_err());
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].kind, "usage");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -47,7 +47,12 @@ export async function projectLoopSettings(deps: Deps, projectId: string, vps: bo
     repository, workspace: workspaceId(project.id), folder: workspaceName(project.name), project_name: project.name,
     ...(env === null ? {} : { env }),
     ...(autoCompactWindow && autoCompactWindow >= 100_000 ? { auto_compact_window: autoCompactWindow } : {}),
-    start: { command_guard_enabled: settings.commandGuardEnabled, strip_ai_co_authors: settings.stripAiCoAuthorsEnabled, ...(systemPrompt ? { system_prompt: systemPrompt } : {}) },
+    start: {
+      command_guard_enabled: settings.commandGuardEnabled,
+      strip_ai_co_authors: settings.stripAiCoAuthorsEnabled,
+      ...(settings.codexContextWindow !== null ? { codex_context_window: settings.codexContextWindow } : {}),
+      ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
+    },
   };
 }
 

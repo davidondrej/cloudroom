@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +20,7 @@ import {
   readClaudeToken,
   readOpenedUrl,
   spawnInTerminal,
+  summarizeClaudeOutput,
   type ClaudeExitCode,
 } from "@cloudroom/process-utils/claude-token";
 import type { UsageWindow } from "./contract.js";
@@ -35,7 +36,7 @@ const USAGE_THROTTLE_MAX_MS = 90 * 60_000;
 const FALLBACK_CLAUDE_VERSION = "2.1.280";
 
 // The same lookup as Harness detection, so every install it finds (~/.npm-global/bin, #1686) works here too.
-const claudeBinary = () => findCliExecutable("claude");
+export const claudeBinary = () => findCliExecutable("claude");
 
 const cliVersionCacheSchema = z.object({
   command: z.string().min(1),
@@ -194,13 +195,23 @@ export class ClaudeSignInError extends Error {
   }
 }
 
+const URL_TIMEOUT_MS = 15_000;
+const URL_POLL_MS = 250;
+const NO_SIGN_IN_PAGE = "Claude did not open its sign-in page.";
+
 interface Run {
   url: string | null;
   result: string | null;
   error: string | null;
   code: ClaudeExitCode | null;
   detail: string | null;
+  checkUrl?: () => void;
   stop: () => void;
+}
+
+interface LoginSession {
+  run: Run;
+  stopped: boolean;
 }
 
 // Safe single-token email for `claude auth login --email`: skips whitespace, control chars, and leading dashes.
@@ -215,18 +226,26 @@ function windowsLogin(
   binary: string,
   profile: string,
   dataDir: string,
-  email?: string,
+  options: {
+    email?: string;
+    urlTimeoutMs: number;
+    onWarn: (message: string) => void;
+    onSettled?: (run: Run) => void;
+  },
 ): Run {
   const { dir, browser } = createBrowserOpener(dataDir);
+  const urlFile = path.join(dir, "open.url");
   const child = spawnPortableProcess({
     command: binary,
-    args: ["auth", "login", "--claudeai", ...(email ? ["--email", email] : [])],
+    args: ["auth", "login", "--claudeai", ...(options.email ? ["--email", options.email] : [])],
+    cwd: os.homedir(),
     env: { ...profileEnv(profile), BROWSER: browser },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
   const run: Run = { url: null, result: null, error: null, code: null, detail: null, stop: () => {} };
   let done = false;
+  let output = "";
   const finish = (
     error: string | null,
     code: ClaudeExitCode | null = null,
@@ -240,20 +259,40 @@ function windowsLogin(
     if (done) return;
     done = true;
     clearTimeout(timer);
+    clearTimeout(urlTimer);
     clearInterval(poll);
     void killPortableProcess(child, "SIGKILL").finally(() =>
       rmSync(dir, { recursive: true, force: true }),
     );
+    options.onSettled?.(run);
   };
   run.stop = () => finish("Claude sign-in was cancelled.");
   const timer = setTimeout(
     () => finish("Claude sign-in timed out. Try again."),
     10 * 60_000,
   );
-  const poll = setInterval(() => {
-    run.url ??= readOpenedUrl(dir);
-  }, 250);
-  let output = "";
+  const checkUrl = () => {
+    if (run.url !== null) return true;
+    const found = readOpenedUrl(dir);
+    if (!found) return false;
+    run.url = found;
+    clearTimeout(urlTimer);
+    clearInterval(poll);
+    return true;
+  };
+  run.checkUrl = () => {
+    if (!done) checkUrl();
+  };
+  const poll = setInterval(checkUrl, URL_POLL_MS);
+  const urlTimer = setTimeout(() => {
+    if (done || checkUrl() || run.result !== null || run.error !== null) return;
+    const opener = existsSync(urlFile) ? "unparsed" : "missing";
+    const summary = summarizeClaudeOutput(output);
+    options.onWarn(
+      `Claude sign-in did not open a URL within ${Math.round(options.urlTimeoutMs / 1000)}s (platform=${process.platform}, mode=login, opener=${opener}): ${summary ?? "<no output>"}`,
+    );
+    finish(NO_SIGN_IN_PAGE);
+  }, options.urlTimeoutMs);
   const append = (chunk: Buffer) => {
     output = (output + chunk.toString()).slice(-65536);
   };
@@ -261,6 +300,7 @@ function windowsLogin(
   child.stderr?.on("data", append);
   child.on("error", () => finish("Could not start Claude Code."));
   child.on("close", (exitCode) => {
+    if (!done) checkUrl();
     if (exitCode === 0 || output.includes("Login successful"))
       run.result ??= profile;
     if (run.result === null && run.error === null) {
@@ -274,7 +314,7 @@ function windowsLogin(
 }
 
 export class ClaudeLogin {
-  private readonly runs = new Map<string, Run>();
+  private readonly runs = new Map<string, LoginSession>();
 
   /** `dataDir` holds the sign-in opener: Claude runs it outside any sandbox, so it never goes in the OS temp folder. */
   constructor(
@@ -283,11 +323,35 @@ export class ClaudeLogin {
       | PluginClaudeSetupTokenRun
       | undefined = () => undefined,
     private readonly onWarn: (message: string) => void = () => {},
+    private readonly urlTimeoutMs: number = URL_TIMEOUT_MS,
   ) {}
 
   private windowsToken(): Run {
     const token = this.setupToken();
     if (!token) throw new Error("Update Cloudroom, then try again.");
+    let timedOut: string | null = null;
+    let done = false;
+    const clearTimers = () => {
+      if (done) return;
+      done = true;
+      clearInterval(poll);
+      clearTimeout(urlTimer);
+    };
+    const poll = setInterval(() => {
+      if (token.url || token.token || token.error) clearTimers();
+    }, URL_POLL_MS);
+    const urlTimer = setTimeout(() => {
+      if (done || token.url || token.token || token.error) {
+        clearTimers();
+        return;
+      }
+      timedOut = NO_SIGN_IN_PAGE;
+      clearTimers();
+      this.onWarn(
+        `Claude sign-in did not open a URL within ${Math.round(this.urlTimeoutMs / 1000)}s (platform=${process.platform}, mode=token)`,
+      );
+      token.stop();
+    }, this.urlTimeoutMs);
     return {
       get url() {
         return token.url;
@@ -296,45 +360,35 @@ export class ClaudeLogin {
         return token.token;
       },
       get error() {
-        return token.error;
+        return timedOut ?? token.error;
       },
       code: null,
       detail: null,
-      stop: () => token.stop(),
+      stop: () => {
+        clearTimers();
+        token.stop();
+      },
     };
   }
 
-  private async startWindows(
+  private launch(
     binary: string,
-    profile?: string,
-    email?: string,
-  ): Promise<{ sessionId: string; authorizeUrl: string }> {
-    const run = profile
-      ? windowsLogin(binary, profile, this.dataDir, email)
-      : this.windowsToken();
-    const sessionId = randomUUID();
-    this.runs.set(sessionId, run);
-    for (
-      let waited = 0;
-      !run.url && !run.error && waited < 15_000;
-      waited += 250
-    )
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    if (run.url) return { sessionId, authorizeUrl: run.url };
-    const error = run.error ?? "Claude did not open its sign-in page.";
-    const { code, detail } = run;
-    run.stop();
-    this.runs.delete(sessionId);
-    throw code ? new ClaudeSignInError(error, code, false, detail) : new Error(error);
-  }
-
-  private async launch(
-    binary: string,
-    profile?: string,
-    email?: string,
-  ): Promise<{ sessionId: string; authorizeUrl: string }> {
-    if (windows) return this.startWindows(binary, profile, email);
+    profile: string | undefined,
+    email: string | undefined,
+    onSettled?: (run: Run) => void,
+  ): Run {
+    if (windows) {
+      return profile
+        ? windowsLogin(binary, profile, this.dataDir, {
+            email,
+            urlTimeoutMs: this.urlTimeoutMs,
+            onWarn: this.onWarn,
+            onSettled,
+          })
+        : this.windowsToken();
+    }
     const { dir, browser } = createBrowserOpener(this.dataDir);
+    const urlFile = `${browser}.url`;
     const command = profile
       ? email
         ? 'stty cols 1000; exec "$CLAUDE_BIN" auth login --claudeai --email "$CLAUDE_LOGIN_EMAIL"'
@@ -350,8 +404,10 @@ export class ClaudeLogin {
       rmSync(dir, { recursive: true, force: true });
       throw new Error(NO_TERMINAL);
     }
-    const sessionId = randomUUID();
     const run: Run = { url: null, result: null, error: null, code: null, detail: null, stop: () => {} };
+    let done = false;
+    let output = "";
+    let signedIn = false;
     const finish = (
       error: string | null,
       code: ClaudeExitCode | null = null,
@@ -362,19 +418,48 @@ export class ClaudeLogin {
         run.code = code;
         run.detail = detail;
       }
+      if (done) return;
+      done = true;
       clearTimeout(timer);
+      clearTimeout(urlTimer);
+      clearInterval(poll);
       try {
         process.kill(-child.pid!);
       } catch {}
       rmSync(dir, { recursive: true, force: true });
+      onSettled?.(run);
     };
     run.stop = () => finish("Claude sign-in was cancelled.");
     const timer = setTimeout(
       () => finish("Claude sign-in timed out. Try again."),
       10 * 60_000,
     );
-    let output = "";
-    let signedIn = false;
+    const checkUrl = () => {
+      if (run.url !== null) return true;
+      try {
+        const found = readFileSync(urlFile, "utf8").trim() || null;
+        if (!found) return false;
+        run.url = found;
+        clearTimeout(urlTimer);
+        clearInterval(poll);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    run.checkUrl = () => {
+      if (!done) checkUrl();
+    };
+    const poll = setInterval(checkUrl, URL_POLL_MS);
+    const urlTimer = setTimeout(() => {
+      if (done || checkUrl() || run.result !== null || run.error !== null) return;
+      const opener = existsSync(urlFile) ? "unparsed" : "missing";
+      const summary = summarizeClaudeOutput(output);
+      this.onWarn(
+        `Claude sign-in did not open a URL within ${Math.round(this.urlTimeoutMs / 1000)}s (platform=${process.platform}, mode=${profile ? "login" : "token"}, opener=${opener}): ${summary ?? "<no output>"}`,
+      );
+      finish(NO_SIGN_IN_PAGE);
+    }, this.urlTimeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
       output = (output + chunk.toString()).slice(-65536);
       if (profile) {
@@ -389,6 +474,7 @@ export class ClaudeLogin {
     });
     child.on("error", () => finish("Could not start Claude Code."));
     child.on("close", () => {
+      if (!done) checkUrl();
       if (profile && signedIn) run.result ??= profile;
       if (run.result === null && run.error === null) {
         const diagnosis = diagnoseClaudeExit(output);
@@ -397,58 +483,55 @@ export class ClaudeLogin {
       }
       finish(null);
     });
-    this.runs.set(sessionId, run);
-    for (
-      let waited = 0;
-      !run.url && !run.error && waited < 15_000;
-      waited += 250
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      try {
-        run.url = readFileSync(`${browser}.url`, "utf8").trim() || null;
-      } catch {}
-    }
-    if (!run.url) {
-      const error = run.error ?? "Claude did not open its sign-in page.";
-      const { code, detail } = run;
-      run.stop();
-      this.runs.delete(sessionId);
-      throw code ? new ClaudeSignInError(error, code, false, detail) : new Error(error);
-    }
-    return { sessionId, authorizeUrl: run.url };
+    return run;
   }
 
-  async start(
+  /** Starts Claude sign-in without waiting for its browser link; `poll()` delivers the link once Claude opens it. */
+  start(
     profile?: string,
     email?: string | null,
-  ): Promise<{ sessionId: string; authorizeUrl: string }> {
+  ): { sessionId: string; authorizeUrl: string | null } {
     const binary = claudeBinary();
     if (!binary)
       throw new Error("Install Claude Code on this computer, then try again.");
     const hint = profile ? loginEmail(email) : undefined;
-    try {
-      if (!hint) return await this.launch(binary, profile);
-      try {
-        return await this.launch(binary, profile, hint);
-      } catch (error) {
-        // Older or changed Claude CLIs that reject `--email` exit before printing a URL: fall back cleanly.
-        if (error instanceof ClaudeSignInError && !error.openedUrl)
-          return await this.launch(binary, profile);
-        throw error;
+    const sessionId = randomUUID();
+    const logEarlyExit = (run: Run) => {
+      if (!run.url && run.code && run.detail)
+        this.onWarn(`Claude sign-in exited before opening a URL (${run.code}): ${run.detail}`);
+    };
+    const session: LoginSession = {
+      run: undefined as unknown as Run,
+      stopped: false,
+    };
+    const onFirstSettled = (run: Run) => {
+      if (session.stopped || session.run !== run) return;
+      // Older or changed Claude CLIs that reject `--email` exit before printing a URL: fall back cleanly.
+      if (hint && !run.url && run.code && run.result === null) {
+        try {
+          session.run = this.launch(binary, profile, undefined, logEarlyExit);
+          return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          session.run = { url: null, result: null, error: message, code: null, detail: null, stop: () => {} };
+          return;
+        }
       }
-    } catch (error) {
-      if (error instanceof ClaudeSignInError && !error.openedUrl && error.detail)
-        this.onWarn(`Claude sign-in exited before opening a URL (${error.telemetryCode}): ${error.detail}`);
-      throw error;
-    }
+      logEarlyExit(run);
+    };
+    session.run = this.launch(binary, profile, hint, hint ? onFirstSettled : logEarlyExit);
+    this.runs.set(sessionId, session);
+    return { sessionId, authorizeUrl: session.run.url };
   }
 
-  poll(sessionId: string): string | null {
-    const run = this.runs.get(sessionId);
-    if (!run) throw new Error("This sign-in expired. Start again.");
+  poll(sessionId: string): { result: string | null; url: string | null } {
+    const session = this.runs.get(sessionId);
+    if (!session) throw new Error("This sign-in expired. Start again.");
+    const { run } = session;
+    run.checkUrl?.();
     if (run.result) {
       this.runs.delete(sessionId);
-      return run.result;
+      return { result: run.result, url: run.url };
     }
     if (run.error) {
       this.runs.delete(sessionId);
@@ -456,7 +539,19 @@ export class ClaudeLogin {
         ? new ClaudeSignInError(run.error, run.code, Boolean(run.url), run.detail)
         : new Error(run.error);
     }
-    return null;
+    return { result: null, url: run.url };
+  }
+
+  stop(sessionId: string): void {
+    const session = this.runs.get(sessionId);
+    if (!session) return;
+    session.stopped = true;
+    this.runs.delete(sessionId);
+    session.run.stop();
+  }
+
+  stopAll(): void {
+    for (const sessionId of [...this.runs.keys()]) this.stop(sessionId);
   }
 }
 

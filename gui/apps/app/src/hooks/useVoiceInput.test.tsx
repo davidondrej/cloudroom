@@ -545,6 +545,110 @@ describe("useVoiceInput", () => {
     expect(appToast.error).not.toHaveBeenCalled();
   });
 
+  it("stops a runaway recording at the size limit like Stop, transcribes it, and says why (#3708)", async () => {
+    let recorder: FakeMediaRecorder | undefined;
+    vi.stubGlobal(
+      "MediaRecorder",
+      class extends FakeMediaRecorder {
+        start() {
+          recorder = this;
+          super.start();
+        }
+      },
+    );
+    const onTranscript = vi.fn();
+    const onTranscribe = vi.fn(async (_args: { file: File }) => ({
+      text: "long talk",
+      source: "primary" as const,
+    }));
+    const { result } = renderHook(() =>
+      useVoiceInput({ onTranscript, onTranscribe }),
+    );
+    await act(() => result.current.start());
+    vi.advanceTimersByTime(1_500);
+    const limit = 24 * 1024 * 1024;
+    const emit = (bytes: number) =>
+      recorder?.ondataavailable?.({
+        data: new Blob([new Uint8Array(bytes)]),
+      } as BlobEvent);
+
+    // One byte short of the limit (start already sent "voice-bytes"): still recording.
+    act(() => emit(limit - "voice-bytes".length - 1));
+    expect(recorder?.state).toBe("recording");
+    expect(onTranscribe).not.toHaveBeenCalled();
+
+    await act(async () => {
+      emit(1);
+      await vi.runAllTimersAsync();
+    });
+    expect(onTranscribe.mock.calls[0]?.[0].file.size).toBe(limit);
+    expect(onTranscript).toHaveBeenCalledWith(
+      "long talk",
+      expect.objectContaining({ submit: false }),
+    );
+    expect(appToast.warning).toHaveBeenCalledWith(
+      "Voice recording stopped at the length limit",
+      expect.anything(),
+    );
+    expect(result.current.state).toBe("idle");
+  });
+
+  it.each([
+    ["with earlier chunks", true, true],
+    ["with no earlier chunks", false, true],
+    ["when stop never comes", true, false],
+  ])(
+    "an interrupted recording keeps its final chunk %s (#4478)",
+    async (_case, earlier, stops) => {
+      let recorder: FakeMediaRecorder | undefined;
+      vi.stubGlobal(
+        "MediaRecorder",
+        class extends FakeMediaRecorder {
+          start() {
+            recorder = this;
+            if (earlier) super.start();
+            else this.state = "recording";
+          }
+        },
+      );
+      vi.mocked(startVoiceRecording).mockReturnValueOnce(
+        earlier ? 4_478 : 4_479,
+      );
+      const onTranscribe = vi.fn(async (_args: { file: File }) => ({
+        text: "ok",
+      }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
+      );
+      await act(() => result.current.start());
+      // Spec: a fatal error makes the recorder inactive, then fires error, the last chunk, and stop.
+      act(() => {
+        if (!recorder) return;
+        recorder.state = "inactive";
+        recorder.onerror?.();
+        recorder.ondataavailable?.({ data: new Blob(["tail"]) } as BlobEvent);
+        if (stops) recorder.onstop?.();
+      });
+      if (!stops) {
+        expect(appToast.error).not.toHaveBeenCalled();
+        act(() => vi.advanceTimersByTime(1_000));
+      }
+      expect(vi.getTimerCount()).toBe(0);
+      expect(appToast.error).toHaveBeenCalledOnce();
+      const toast = vi.mocked(appToast.error).mock.calls[0]?.[1];
+      expect(toast?.description).toBe(
+        "Voice recording was interrupted. Your partial audio was saved.",
+      );
+      await act(async () => {
+        toast?.action?.onClick({} as never);
+        await vi.runAllTimersAsync();
+      });
+      expect(onTranscribe.mock.calls[0]?.[0].file.size).toBe(
+        (earlier ? "voice-bytes".length : 0) + "tail".length,
+      );
+    },
+  );
+
   it("transcribes a saved recording in the background while the mic opens", async () => {
     vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
       { id: 5, file: new File(["x"], "r.webm") },

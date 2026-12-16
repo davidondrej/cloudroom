@@ -9,6 +9,7 @@ import {
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
 import { AntigravityLogin, readAgyLogin } from "./src/antigravity.js";
+import { limitMark } from "./src/limit-mark.js";
 
 const dirs: string[] = [];
 afterEach(() =>
@@ -1202,6 +1203,40 @@ it.each(["added", "local"])("reconciles %s Claude warnings on Reload", async (lo
   }
 });
 
+// Codex's last reading in a turn can predate the rejection, so no window reads 100%: a 5-hour hit then marked the
+// weekly reset (#4450). Full windows still all have to reset. A guess skips past resets and holds at least 5 minutes.
+it("a limit with no full window waits for a near-full window or the soonest reset ahead, 5 minutes at least", () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const [hour, week] = [now + 3_600_000, now + 6 * 86_400_000];
+  const limits = (...windows: ["allowed" | "warning" | "blocked", number][]) =>
+    limitMark({
+      providerId: "codex",
+      status: "blocked",
+      kind: "subscription-window",
+      windows: windows.map(([status, resetsAtMs], i) => ({
+        providerKey: `w${i}`,
+        label: null,
+        status,
+        resetsAtMs,
+      })),
+      reachedReason: null,
+      overageStatus: null,
+      overageReason: null,
+    });
+  try {
+    expect(limits(["warning", hour], ["allowed", week])).toBe(hour);
+    expect(limits(["blocked", hour], ["blocked", week])).toBe(week);
+    expect(limits(["allowed", hour], ["warning", week])).toBe(week);
+    expect(limits(["allowed", now - 1_000], ["allowed", hour])).toBe(hour);
+    expect(limits(["warning", now + 20_000], ["allowed", week])).toBe(
+      now + 5 * 60_000,
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 // A Local thread A's limit stopped never continues on B after the user picks B when B's last read said a Local turn there
 // fails: its key was rejected (401), or its full login can't be renewed. It keeps waiting for the next switch (#2678).
 // A rejected one-year token alone doesn't count when the Local turn runs on a full login Claude Code renews.
@@ -1395,13 +1430,267 @@ it("This Mac's Codex bars read this computer's own login, never the saved accoun
     // Every read, before and after the host-id exists, shows in the calls checked below: none is ever unnamed.
     await fs.writeFile(path.join(dataDir, "host-id"), "h");
     await thisMac();
-    await vi.waitFor(async () => expect(await thisMac()).toEqual(bars(5)));
+    await vi.waitFor(async () =>
+      expect(await thisMac()).toMatchObject(bars(5)),
+    );
     expect(usageLimits.mock.calls).toEqual([
       [{ providerId: "codex", hostId: "h" }],
     ]);
   } finally {
     await harness.dispose();
     vi.unstubAllEnvs();
+  }
+});
+
+// Reload waits for a new This Mac read, even within 5 minutes of the last (#4447). A failed read keeps the last bars
+// with their check time, so the page greys them once old.
+it("Codex Reload reads This Mac again and a failed read keeps its bars' check time", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("CODEX_HOME", dataDir);
+  await fs.writeFile(path.join(dataDir, "host-id"), "h");
+  let codex: unknown = {
+    status: "ok",
+    accountEmail: null,
+    planLabel: null,
+    windows: [{ label: "Weekly limit", usedPercent: 10, resetsAt: null }],
+  };
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: {
+      system: { usageLimits: async () => ({ codex }) },
+      cloudroom: {
+        codexAccounts: async () => ({ signedIn: true, accounts: [] }),
+      },
+      plugins: { callRpc: async () => null },
+    },
+  });
+  const reload = async () =>
+    (
+      (await harness.callRpc("accounts.list", {
+        provider: "codex",
+        refresh: true,
+      })) as {
+        id: string;
+        windows: { usedPercent: number; checkedAt?: number | null }[];
+      }[]
+    ).find((entry) => entry.id === "local")!.windows;
+  try {
+    await plugin(bb);
+    const first = await reload();
+    expect(first).toMatchObject([
+      { usedPercent: 10, checkedAt: expect.any(Number) },
+    ]);
+    codex = {
+      status: "ok",
+      accountEmail: null,
+      planLabel: null,
+      windows: [{ label: "Weekly limit", usedPercent: 60, resetsAt: null }],
+    };
+    expect(await reload()).toMatchObject([{ usedPercent: 60 }]);
+    const read = (await reload())[0]!.checkedAt;
+    codex = { status: "error", message: "offline" };
+    expect(await reload()).toMatchObject([
+      { usedPercent: 60, checkedAt: read },
+    ]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllEnvs();
+  }
+});
+
+// Reload reads Claude accounts not in use, without a reply, at most every 5 minutes (#4447). One whose 8-hour login
+// lapsed can't be read for free: it keeps its bars and their old check time, so the page greys them. One read at a
+// time, so a failed Keychain read stops the rest.
+it("Claude Reload reads idle full logins for free and never spends a reply on them", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+  });
+  const home = path.join(dataDir, "plugins", "accounts");
+  await fs.mkdir(path.join(home, "secrets"), { recursive: true });
+  for (const id of ["a", "b", "c", "d"])
+    await fs.writeFile(
+      path.join(home, "secrets", `${id}.json`),
+      JSON.stringify({ accessToken: id, refreshToken: "", expiresAt: null }),
+    );
+  for (const [profile, expiresAt] of [
+    ["pb", null],
+    ["pc", 1],
+    ["pd", null],
+  ] as const) {
+    await fs.mkdir(path.join(home, "profiles", profile), { recursive: true });
+    await fs.writeFile(
+      path.join(home, "profiles", profile, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: `${profile}-full`,
+          refreshToken: "r",
+          expiresAt,
+        },
+      }),
+    );
+  }
+  await bb.storage.kv.set("accounts:v1", [
+    account("a"),
+    { ...account("b"), profile: "pb", tier: null },
+    { ...account("c"), profile: "pc", tier: null },
+    { ...account("d"), profile: "pd", tier: null },
+  ]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b", "c", "d"] });
+  const old = Date.now() - 17 * 3_600_000;
+  const saved = (usedPercent: number) => [
+    { label: "Weekly limit", usedPercent, resetsAt: null, checkedAt: old },
+  ];
+  await bb.storage.kv.set("usage:v1", {
+    b: saved(20),
+    c: saved(30),
+    d: saved(20),
+  });
+  let used = 40;
+  let open = 0;
+  let most = 0;
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/api/oauth/profile"))
+      return new Response(null, { status: 503 });
+    asked.push(
+      `${url.split("/").pop()} ${new Headers(init.headers).get("authorization")!.slice(7)}`,
+    );
+    if (url.endsWith("/api/oauth/usage")) {
+      most = Math.max(most, ++open);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      open--;
+      return Response.json({
+        seven_day: { utilization: used, resets_at: null },
+      });
+    }
+    return new Response("{}", {
+      headers: { "anthropic-ratelimit-unified-7d-utilization": "0.1" },
+    });
+  });
+  const reload = async () =>
+    Object.fromEntries(
+      (
+        (await harness.callRpc("accounts.list", {
+          provider: "claude-code",
+          refresh: true,
+        })) as {
+          id: string;
+          windows: {
+            label: string;
+            usedPercent: number;
+            checkedAt?: number | null;
+          }[];
+        }[]
+      ).map((row) => [
+        row.id,
+        row.windows.find((window) => window.label === "Weekly limit"),
+      ]),
+    );
+  try {
+    await plugin(bb);
+    await vi.waitFor(() => expect(asked).toContain("usage pd-full"));
+    used = 100;
+    asked.length = 0;
+    // Read at start, under 5 minutes ago: Reload doesn't ask again.
+    expect((await reload()).b).toMatchObject({ usedPercent: 40 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    expect(await reload()).toMatchObject({
+      b: { usedPercent: 100, checkedAt: Date.now() },
+      c: { usedPercent: 30, checkedAt: old },
+      d: { usedPercent: 100 },
+    });
+    expect(asked.filter((call) => !call.endsWith(" a"))).toEqual([
+      "usage pb-full",
+      "usage pd-full",
+    ]);
+    expect(most).toBe(1);
+  } finally {
+    vi.useRealTimers();
+    await harness.dispose();
+    vi.unstubAllGlobals();
+  }
+});
+
+// A slow idle read can't hold Reload past 20 s: the usage card gives up at 40 s (#4447). It still lands afterwards.
+it("Claude Reload stops waiting for a slow idle read after 20 seconds", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const { bb, harness } = createFakePluginHost({ pluginId: "accounts", dataDir });
+  const home = path.join(dataDir, "plugins", "accounts");
+  await fs.mkdir(path.join(home, "secrets"), { recursive: true });
+  for (const id of ["a", "b"])
+    await fs.writeFile(
+      path.join(home, "secrets", `${id}.json`),
+      JSON.stringify({ accessToken: id, refreshToken: "", expiresAt: null }),
+    );
+  await fs.mkdir(path.join(home, "profiles", "pb"), { recursive: true });
+  await fs.writeFile(
+    path.join(home, "profiles", "pb", ".credentials.json"),
+    JSON.stringify({ claudeAiOauth: { accessToken: "pb-full", refreshToken: "r", expiresAt: null } }),
+  );
+  await bb.storage.kv.set("accounts:v1", [account("a"), { ...account("b"), profile: "pb", tier: null }]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b"] });
+  await bb.storage.kv.set("usage:v1", {
+    b: [{ label: "Weekly limit", usedPercent: 20, resetsAt: null, checkedAt: 1 }],
+  });
+  let slow = false;
+  let started = () => {};
+  const waiting = new Promise<void>((resolve) => (started = resolve));
+  let release = () => {};
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/api/oauth/profile")) return new Response(null, { status: 503 });
+    const token = new Headers(init.headers).get("authorization")!.slice(7);
+    if (url.endsWith("/api/oauth/usage") && token === "pb-full") {
+      if (slow) {
+        started();
+        await new Promise<void>((resolve) => (release = resolve));
+      }
+      return Response.json({ seven_day: { utilization: slow ? 70 : 40, resets_at: null } });
+    }
+    return new Response("{}", {
+      headers: { "anthropic-ratelimit-unified-7d-utilization": "0.1" },
+    });
+  });
+  const weekly = async (reload: boolean) =>
+    (
+      (await harness.callRpc("accounts.list", {
+        provider: "claude-code",
+        ...(reload ? { refresh: true } : {}),
+      })) as { id: string; windows: { label: string; usedPercent: number }[] }[]
+    )
+      .find((row) => row.id === "b")!
+      .windows.find((window) => window.label === "Weekly limit")!.usedPercent;
+  try {
+    await plugin(bb);
+    await vi.waitFor(async () => expect(await weekly(false)).toBe(40));
+    slow = true;
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    let answered = false;
+    const reload = weekly(true).then((percent) => {
+      answered = true;
+      return percent;
+    });
+    // The idle read is waiting on Claude, so Reload's 20 s timer is set.
+    await waiting;
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(answered).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await reload).toBe(40);
+    vi.useRealTimers();
+    release();
+    await vi.waitFor(async () => expect(await weekly(false)).toBe(70));
+  } finally {
+    vi.useRealTimers();
+    release();
+    await harness.dispose();
+    vi.unstubAllGlobals();
   }
 });
 
@@ -1462,17 +1751,22 @@ exit 0
     // 1. Modern account: --email passed, wrong account caught immediately after Step 1, setup-token never runs.
     const modern = (await harness.callRpc("claude.start", { id: "modern" })) as {
       sessionId: string;
+      authorizeUrl: string | null;
     };
+    expect(modern.authorizeUrl).toBeNull();
     let polled: { status: string; message: string | null; authorizeUrl?: string | null } = {
       status: "pending",
       message: null,
     };
-    await vi.waitFor(async () => {
-      polled = (await harness.callRpc("claude.poll", {
-        sessionId: modern.sessionId,
-      })) as typeof polled;
-      expect(polled.status).toBe("error");
-    });
+    await vi.waitFor(
+      async () => {
+        polled = (await harness.callRpc("claude.poll", {
+          sessionId: modern.sessionId,
+        })) as typeof polled;
+        expect(polled.status).toBe("error");
+      },
+      { timeout: 5_000 },
+    );
     expect(polled.message).toContain("Signed in as wrong@example.com, expected right@example.com.");
     expect(polled.authorizeUrl).toBeNull();
     const firstLog = await fs.readFile(argsLog, "utf8");
@@ -1483,13 +1777,18 @@ exit 0
     await fs.writeFile(rejectEmailFlag, "1");
     const legacy = (await harness.callRpc("claude.start", { id: "legacy" })) as {
       sessionId: string;
+      authorizeUrl: string | null;
     };
-    await vi.waitFor(async () => {
-      polled = (await harness.callRpc("claude.poll", {
-        sessionId: legacy.sessionId,
-      })) as typeof polled;
-      expect(polled.status).toBe("error");
-    });
+    expect(legacy.authorizeUrl).toBeNull();
+    await vi.waitFor(
+      async () => {
+        polled = (await harness.callRpc("claude.poll", {
+          sessionId: legacy.sessionId,
+        })) as typeof polled;
+        expect(polled.status).toBe("error");
+      },
+      { timeout: 5_000 },
+    );
     expect(polled.message).toContain("Signed in as wrong@example.com, expected legacy@example.com.");
     const fullLog = await fs.readFile(argsLog, "utf8");
     expect(fullLog).toContain("auth login --claudeai --email legacy@example.com");
@@ -1501,6 +1800,96 @@ exit 0
       ["modern", "right@example.com"],
       ["legacy", "legacy@example.com"],
     ]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+// A token in the shared settings.json leaves `claude auth status` with no org: Add stops after Step 1 and says why,
+// and only a real org mismatch says "same Claude account" (#4668).
+it("Claude Add says why it can't confirm the account instead of calling it a mismatch", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const bin = path.join(dataDir, "bin");
+  await fs.mkdir(bin, { recursive: true });
+  const argsLog = path.join(dataDir, "claude-args.log");
+  const status = path.join(dataDir, "status.json");
+  await fs.writeFile(
+    path.join(bin, "claude"),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${argsLog}"
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&state=test"
+  sleep 0.2
+  echo "Login successful"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then cat "${status}"; exit 0; fi
+if [ "$1" = "setup-token" ]; then
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&step=2"
+  sleep 0.2
+  echo "${["sk", "ant", "oat01", "test".repeat(6)].join("-")} "
+  sleep 0.2
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+  vi.stubEnv("HOME", dataDir);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(dataDir, "native"));
+  let tokenOrg: string | null = null;
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(null, {
+        headers: tokenOrg ? { "anthropic-organization-id": tokenOrg } : {},
+      }),
+  );
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+  });
+  const add = async () => {
+    const { sessionId } = (await harness.callRpc("claude.start", null)) as {
+      sessionId: string;
+    };
+    let polled = { status: "pending", message: null as string | null };
+    await vi.waitFor(
+      async () => {
+        polled = (await harness.callRpc("claude.poll", {
+          sessionId,
+        })) as typeof polled;
+        expect(polled.status).toBe("error");
+      },
+      { timeout: 5_000 },
+    );
+    return polled.message;
+  };
+  try {
+    await plugin(bb);
+    await fs.writeFile(
+      status,
+      '{"loggedIn":true,"authMethod":"oauth_token","email":null,"orgId":null}',
+    );
+    expect(await add()).toContain(
+      "If ~/.claude/settings.json sets a token or key",
+    );
+    expect(await fs.readFile(argsLog, "utf8")).not.toContain("setup-token");
+    await fs.writeFile(
+      status,
+      '{"loggedIn":true,"email":"me@example.com","orgId":"org_me"}',
+    );
+    expect(await add()).toBe(
+      "Couldn't confirm which Claude account you approved. Try again.",
+    );
+    tokenOrg = "org_other";
+    expect(await add()).toBe(
+      "Both sign-ins must use the same Claude account. Start again.",
+    );
+    expect((await bb.storage.kv.get("accounts:v1")) ?? []).toEqual([]);
   } finally {
     await harness.dispose();
     vi.unstubAllGlobals();

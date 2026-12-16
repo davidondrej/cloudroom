@@ -13,7 +13,6 @@ import { fetchWithAppSurface } from "@/lib/app-surface";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { moveThreadDetailBootstrap } from "@/hooks/cache-owners/thread-detail-cache-owner";
-import { useMediaQuery } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
 import { useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
 import { useNavigate } from "react-router";
@@ -126,6 +125,7 @@ import { useCreateThreadInEnvironment } from "@/hooks/useCreateThreadInEnvironme
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
+import { openHostFileInBrowser } from "@/hooks/queries/host-file-preview-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-query-state";
 import {
@@ -1139,8 +1139,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     });
   }, [navigate, selectionPromptDraft]);
   // Mobile PWA header is tight; show only the bug icon so the title keeps its room.
-  const isStandaloneApp = useMediaQuery("(display-mode: standalone)");
-  const showReportBugIconOnly = renderSecondaryPanelAsDrawer && isStandaloneApp;
   const [sentMessageEditSession, setSentMessageEditSession] =
     useState<SentMessageEditSession | null>(null);
   const [sentMessageEditHostElement, setSentMessageEditHostElement] =
@@ -2655,6 +2653,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     !isCloudThread && canRevealInFinder
       ? (path: string) => void revealPathInFinder({ lineNumber: null, path })
       : undefined;
+  const browserHostId = environment?.hostId ?? null;
+  const handleOpenInBrowser =
+    !isCloudThread && browserHostId !== null
+      ? (path: string) => void openHostFileInBrowser(browserHostId, path)
+      : undefined;
   const workspaceOpenPath = resolveThreadWorkspaceOpenPath({
     canOpenWorkspace: canOpenPreferredDirectoryTarget,
     environment,
@@ -2962,9 +2965,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         gitActions.threadGitActionDialog.onOpen(action.target);
       },
     }));
+  // A phone's header keeps its room for the title: Report a bug moves into the ⋯ menu.
   const responsiveHeaderActions = [
     ...responsiveWorkspaceActions,
     ...responsiveGitActions,
+    ...(renderSecondaryPanelAsDrawer
+      ? [{ icon: "Bug" as const, label: "Report a bug", onSelect: reportBug }]
+      : []),
   ];
   const timelineHeader = (
     <ThreadDetailHeader
@@ -2990,17 +2997,18 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       }
       shareButton={
         <>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
-            onClick={reportBug}
-            aria-label={showReportBugIconOnly ? "Report a bug" : undefined}
-          >
-            <Icon name="Bug" className="size-3.5" />
-            {showReportBugIconOnly ? null : "Report a bug"}
-          </Button>
+          {renderSecondaryPanelAsDrawer ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+              onClick={reportBug}
+            >
+              <Icon name="Bug" className="size-3.5" />
+              Report a bug
+            </Button>
+          )}
           <ThreadShareButton threadId={thread.id} />
         </>
       }
@@ -3160,6 +3168,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onSelectionAddToChat={handleSelectionAddToChat}
             source={tab.source}
             statusLabel={tab.statusLabel}
@@ -3189,6 +3198,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenHostFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onDownload={isCloudThread ? openCloudFile : undefined}
             onSelectionAddToChat={handleSelectionAddToChat}
             threadId={thread.id}
@@ -3216,6 +3226,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenStorageFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onSelectionAddToChat={handleSelectionAddToChat}
             threadId={thread.id}
           />

@@ -4,7 +4,7 @@ import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransacti
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
-import { noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
+import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
 import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
 import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
@@ -124,7 +124,14 @@ function switchContinuation(db: DbQueryConnection, threadId: string, provider: s
 
 function promptRequestedEvent(db: DbQueryConnection, saved: Binding, request: Command, steeredTurnId?: string, hidden = false): ThreadEvent {
   const stored = effectivePrompt(db, saved.threadId, request.id);
-  const input = Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }];
+  const content = Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }];
+  // A phone with the Mac off names its photos and files only in `attachments` (Core would read them twice from both):
+  // they show from there when the content has none.
+  const local = content.some((part: { type?: unknown }) => part?.type === "localImage" || part?.type === "localFile");
+  const attached = local || !Array.isArray(stored.attachments) ? [] : (stored.attachments as { kind?: unknown; path?: unknown }[])
+    .filter(item => typeof item?.path === "string" && item.path)
+    .map(item => ({ type: item.kind === "image" ? "localImage" : "localFile", path: item.path as string }));
+  const input = [...content, ...attached];
   const initial = request.id === `first_${saved.threadId}`;
   const sender = typeof stored.sender_thread_id === "string" ? stored.sender_thread_id : null;
   return threadEventSchema.parse({
@@ -305,7 +312,7 @@ export function projectRecords(
   let cloudPlanLimit = false;
   let receiptPlanLimit = false;
   let turnedError = false;
-  const receiptErrors: { requestId: string; command: string; state: string; message: string }[] = [];
+  const receiptErrors: Parameters<typeof noteCloudReceiptError>[1][] = [];
   const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
     const held: { piece: AppendStoredThreadEventArgs | null } = { piece: null };
@@ -379,7 +386,10 @@ export function projectRecords(
       }
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state) && error && !projected.some((event) => event.type === "system/error" && event.message === error.message) && !sameError(JSON.parse(lastError()?.data ?? "{}"), error.message)) {
         emit({ type: "system/error", scope: threadScope(), threadId, ...error });
-        if (!showingEarlier.has(threadId)) receiptErrors.push({ requestId: receipt.request_id, command: receipt.command, state: receipt.state, message: error.message });
+        if (!showingEarlier.has(threadId)) receiptErrors.push({
+          requestId: receipt.request_id, command: receipt.command, state: receipt.state, message: error.message,
+          turn: cloudTurnFailure(db, threadId, roomRequestId(receipt.request_id), harness),
+        });
       }
       // Codex reports its own compaction; other harnesses only confirm it with this receipt.
       if (receipt.command === "compact" && receipt.state === "completed" && harness !== "codex" && saved.nativeId) {
@@ -406,9 +416,28 @@ export function projectRecords(
       }
     }
     if (record.kind === "receipt" && data.command === "rewind" && data.state === "accepted") saveStatus(tx, threadId, "starting");
-    if (record.kind === "rewind_failed") saveStatus(tx, threadId, "idle");
+    // A rewind whose agent died carries the thread's state (#4166): a lost thread stays an error, so the next message resumes it.
+    if (record.kind === "rewind_failed") {
+      const kept = typeof data.state === "string" ? statusOf(data.state) : null;
+      if (kept !== "error") saveStatus(tx, threadId, kept ?? "idle");
+    }
     if (record.kind === "native_identity" && typeof data.id === "string") {
       saveBinding(tx, threadId, { nativeId: data.id });
+    }
+    if (record.kind === "session_reset") {
+      saveBinding(tx, threadId, { nativeId: null, turnId: null, error: null });
+      markCustomInstructionsLost(tx, threadId);
+      emit({
+        type: "system/operation",
+        scope: threadScope(),
+        threadId,
+        operation: "session_recovery",
+        operationId: `session-reset:${record.sequence}`,
+        status: "completed",
+        message: typeof data.message === "string" && data.message
+          ? data.message
+          : "Continued in a fresh text-only session.",
+      });
     }
     if (record.kind === "context_cleared") {
       saveBinding(tx, threadId, { nativeId: null, turnId: null, queuePaused: false, error: null });
@@ -498,7 +527,8 @@ export function projectRecords(
           const switched = switchContinuation(tx, threadId, harness, request);
           if (switched) emit({ type: "system/operation", scope: threadScope(), threadId, operation: THREAD_ACCOUNT_SWITCH_OPERATION, operationId: `account-switch:${data.request_id}`,
             status: "completed", message: `Continued on ${switched.to}.`, metadata: switched });
-          emit(promptRequestedEvent(tx, saved, request, undefined, switched !== null));
+          const hidden = switched !== null || data.request_id.startsWith("media_recover_");
+          emit(promptRequestedEvent(tx, saved, request, undefined, hidden));
         }
         if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && saved.nativeId) {
           const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(data.request_id) };
@@ -512,7 +542,12 @@ export function projectRecords(
         const waiting = status !== "error" && status !== "stopping" && !saved.queuePaused && unstartedTurn(tx, threadId);
         // A wake or harness switch starts an idle thread's agent with nothing to run: it stays idle, so its row neither spins nor jumps up.
         const quietStart = (state === "resuming" || state === "starting" || state === "pending") && !waiting && getThread(tx, threadId)?.status === "idle";
-        const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, status === "error" ? coreFailure(state, data) : undefined, record.timestamp_ms);
+        const request = typeof data.request_id === "string" ? data.request_id : saved.turnId;
+        const failure = status === "error" ? {
+          ...coreFailure(state, data), step: "core",
+          turn: request ? cloudTurnFailure(db, threadId, roomRequestId(request), harness) : undefined,
+        } : undefined;
+        const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, failure, record.timestamp_ms);
         if (entered && status === "error") turnedError = true;
         if (entered && status === "error" && !cloudTurnsElsewhere.has(threadId) && ((typeof data.reason === "string" && data.reason.includes(CORE_PLAN_LIMIT)) || receiptPlanLimit)) {
           cloudPlanLimit = true;

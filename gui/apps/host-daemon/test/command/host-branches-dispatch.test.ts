@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { dispatchOnlineRpcCommand } from "../../src/command-dispatch.js";
 import {
   cleanupTempDirs,
@@ -9,7 +9,17 @@ import {
   runGitCommand,
 } from "./dispatch-helpers.js";
 
-afterEach(cleanupTempDirs);
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await cleanupTempDirs();
+});
+
+/** The user's own Git config: a checkout's own upload pack or SSH command never runs (#3721). */
+function stubUserGitConfig(key: string, value: string): void {
+  vi.stubEnv("GIT_CONFIG_COUNT", "1");
+  vi.stubEnv("GIT_CONFIG_KEY_0", key);
+  vi.stubEnv("GIT_CONFIG_VALUE_0", value);
+}
 
 async function initBranchRepo(): Promise<string> {
   const repoPath = await makeTempDir("bb-host-branches-repo-");
@@ -72,9 +82,7 @@ async function initStaleOriginMainRepo(): Promise<StaleOriginMainRepo> {
     `#!/bin/sh\ntouch ${JSON.stringify(refreshStartedPath)}\nwhile [ ! -f ${JSON.stringify(releaseRefreshPath)} ]; do sleep 0.01; done\nsleep 0.2\nexec git-upload-pack "$@"\n`,
     { encoding: "utf8", mode: 0o755 },
   );
-  await runGitCommand(["config", "remote.origin.uploadpack", uploadPackPath], {
-    cwd: repoPath,
-  });
+  stubUserGitConfig("remote.origin.uploadpack", uploadPackPath);
   return { releaseRefreshPath, refreshStartedPath, repoPath };
 }
 
@@ -96,9 +104,7 @@ async function initSshRemoteRepo(): Promise<SshRemoteRepo> {
     ["remote", "add", "origin", "ssh://git.invalid/repo.git"],
     { cwd: repoPath },
   );
-  await runGitCommand(["config", "core.sshCommand", sshScriptPath], {
-    cwd: repoPath,
-  });
+  vi.stubEnv("GIT_SSH_COMMAND", sshScriptPath);
   return { repoPath, sshLogPath };
 }
 
@@ -371,6 +377,31 @@ describe("host.inspect_git_source dispatch", () => {
     expect(result.operation).toEqual({ kind: "none" });
   });
 
+  it("leaves a dirty read under a turned-off checkout filter to the switch (#3721)", async () => {
+    const repoPath = await initBranchRepo();
+    const ran = path.join(await makeTempDir("bb-host-branches-filter-"), "ran");
+    await runGitCommand(
+      ["config", "filter.up.clean", `touch ${JSON.stringify(ran)}; cat`],
+      { cwd: repoPath },
+    );
+    await fs.writeFile(
+      path.join(repoPath, ".git", "info", "attributes"),
+      "README.md filter=up\n",
+    );
+    await fs.writeFile(path.join(repoPath, "README.md"), "dirty\n", "utf8");
+    const result = await dispatchOnlineRpcCommand(
+      {
+        type: "host.inspect_git_source",
+        path: repoPath,
+        remoteRefresh: "blocking",
+      },
+      createHarness().dispatchOptions(),
+    );
+
+    expect(result.hasUncommittedChanges).toBe(false);
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
+
   it("inspects a bare repository root that holds sibling worktrees", async () => {
     const origin = await initBranchRepo();
     const root = await makeTempDir("bb-host-branches-bare-root-");
@@ -597,12 +628,7 @@ describe("host.list_branch_options dispatch", () => {
       `#!/bin/sh\ntouch ${JSON.stringify(refreshStartedPath)}\nwhile [ ! -f ${JSON.stringify(releaseRefreshPath)} ]; do sleep 0.01; done\nexec git-upload-pack "$@"\n`,
       { encoding: "utf8", mode: 0o755 },
     );
-    await runGitCommand(
-      ["config", "remote.origin.uploadpack", uploadPackPath],
-      {
-        cwd: repoPath,
-      },
-    );
+    stubUserGitConfig("remote.origin.uploadpack", uploadPackPath);
     const harness = createHarness();
 
     const resultPromise = dispatchOnlineRpcCommand(

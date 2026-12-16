@@ -6,6 +6,7 @@ import {
   createDebouncedCallbackScheduler,
 } from "@cloudroom/domain";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
+import { repoConfigSafety } from "room-environment-provider-host/git";
 import {
   RootSubscription,
   type ParcelWatcherEventBatch,
@@ -61,9 +62,15 @@ interface WorkspaceRootWatchSpecArgs {
   rootPath: string;
 }
 
-function runGitIgnoredMatchingStatus(
+async function runGitIgnoredMatchingStatus(
   args: GitStatusCommandArgs,
 ): Promise<GitStatusCommandResult> {
+  const { env } = await repoConfigSafety(args.cwd, {
+    // Never fetches a partial clone's missing objects, so the checkout's SSH or proxy program can't start (#2189).
+    env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" },
+    // Nor runs its clean filters or other programs (#3721).
+    timeoutMs: WORKSPACE_ROOT_IGNORE_STATUS_TIMEOUT_MS,
+  });
   return new Promise<GitStatusCommandResult>((resolve, reject) => {
     execFile(
       "git",
@@ -82,12 +89,7 @@ function runGitIgnoredMatchingStatus(
       {
         cwd: args.cwd,
         encoding: "utf8",
-        // Never fetches a partial clone's missing objects, so the checkout's SSH or proxy program can't start (#2189).
-        env: {
-          ...process.env,
-          GIT_NO_LAZY_FETCH: "1",
-          GIT_ALLOW_PROTOCOL: "none",
-        },
+        env,
         maxBuffer: WORKSPACE_ROOT_IGNORE_STATUS_MAX_BUFFER_BYTES,
         timeout: WORKSPACE_ROOT_IGNORE_STATUS_TIMEOUT_MS,
         windowsHide: true,

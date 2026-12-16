@@ -39,6 +39,7 @@ const maximalThreadMetadata: ThreadChangeMetadata = {
   eventTypes: [...threadEventTypeValues],
   hasPendingInteraction: true,
   projectId: "proj_1",
+  revealTabId: "hosted:demo",
   statusChange: {
     status: "active",
     runtime: { displayStatus: "active", hostReconnectGraceExpiresAt: null },

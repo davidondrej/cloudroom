@@ -659,6 +659,11 @@
   }
 }
 
+/* Keep the handoff actions clear of the composer and its Send button. */
+[data-sonner-toaster][data-y-position="bottom"]:has(.room-handoff-toast[data-visible="true"]) {
+  bottom: min(10rem, 30vh);
+}
+
 /* Keep the pill anchored as it opens, without widening the other toasts. */
 .room-app-toast:has(> .room-copied-pill) {
   right: 0;

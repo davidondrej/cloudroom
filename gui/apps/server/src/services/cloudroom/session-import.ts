@@ -1,14 +1,15 @@
 import { execFile } from "node:child_process";
-import { constants, createReadStream, existsSync } from "node:fs";
+import { constants, createReadStream, existsSync, readdirSync } from "node:fs";
 import { copyFile, mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, win32 } from "node:path";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { pipeline } from "node:stream";
 import { createZstdDecompress } from "node:zlib";
 import { randomUUID } from "node:crypto";
 import { isNotNull } from "drizzle-orm";
+import { areHostPathsEqual, isHostPathWithin } from "@cloudroom/domain";
 import { gitSafetyArgs } from "@cloudroom/host-workspace";
 import { events, findOrCreateProjectByLocalPathSource, getThread, listProjectSourcesByProjectIds, listPublicProjects, type StoredEventRow } from "@cloudroom/db";
 import { ApiError } from "../../errors.js";
@@ -20,7 +21,7 @@ import { assertUsableHostId } from "../hosts/primary-host.js";
 import { parseStoredEvent } from "../threads/thread-data.js";
 import { createClientTurnRequestId } from "../threads/thread-events.js";
 import { requireThisComputer, waitForStart } from "./bb-import.js";
-import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, moreSessions, moreTurns, t3Claims, type MoreHarness } from "./session-import-more.js";
+import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, moreSessions, moreTurns, scanT3, type MoreHarness } from "./session-import-more.js";
 
 export type SessionHarness = "claude-code" | "codex" | MoreHarness;
 export interface NativeSession { harness: SessionHarness; id: string; title: string; cwd: string; updatedAt: number }
@@ -31,6 +32,7 @@ export interface SessionImportResult {
 
 // Chats discovery leaves out (#2314): one by one when a person may expect them, else a count per reason, so none vanish silently.
 export interface LeftOut {
+  t3Error?: string;
   skipped: (SessionImportResult["skipped"][number] & { updatedAt: number })[];
   leftOut: { harness: SessionHarness; reason: string; count: number }[];
 }
@@ -53,7 +55,8 @@ interface CodexLine { at: number; model?: string; user: string | null; reply: st
 let queue: Promise<unknown> = Promise.resolve();
 
 export async function listNativeSessions(deps: AppDeps, claudeDir?: string, left?: LeftOut): Promise<NativeSession[]> {
-  const found = await findSessions(deps, await claudeSource(claudeDir), left);
+  const { sessions: found, t3Error } = await findSessions(deps, await claudeSource(claudeDir), left);
+  if (left && t3Error) left.t3Error = t3Error;
   left?.skipped.sort((a, b) => b.updatedAt - a.updatedAt);
   left?.leftOut.sort((a, b) => b.count - a.count);
   return found.map(({ path: _path, native: _native, project: _project, projectName: _projectName, ...session }) => session);
@@ -115,26 +118,28 @@ export function importConductorExport(deps: AppDeps, hostId: string, path: strin
     const { sessions, cleanup } = await conductorExport(deps, path);
     try {
       const fresh = await unimported(deps, sessions);
-      return await run(deps, hostId, fresh.map(({ harness, id }) => ({ harness, id })), async () => fresh);
+      return await run(deps, hostId, fresh.map(({ harness, id }) => ({ harness, id })), async () => ({ sessions: fresh }));
     } finally {
       await cleanup();
     }
   });
 }
 
-async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], sessions: () => Promise<Found[]>, allOrNothing = false): Promise<SessionImportResult> {
+async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], scan: () => Promise<{ sessions: Found[]; t3Error?: string }>, allOrNothing = false): Promise<SessionImportResult> {
   requireNonDestroyedHostWithStatus(deps, hostId);
   assertUsableHostId(deps, { hostId });
   requireThisComputer(deps, hostId);
   await deps.providerRegistry.whenRegistrationsSettled();
   const mapPath = join(deps.config.dataDir, "session-imports.json");
   const map: Record<string, string> = existsSync(mapPath) ? JSON.parse(await readFile(mapPath, "utf8")) : {};
-  const found = new Map((await sessions()).map((session) => [`${session.harness}:${session.id}`, session]));
+  const { sessions, t3Error } = await scan();
+  const missing = (harness: SessionHarness) => harness === "t3code" && t3Error ? t3Error : "Not found, or already in Cloudroom.";
+  const found = new Map(sessions.map((session) => [`${session.harness}:${session.id}`, session]));
   if (allOrNothing) {
     const blocked: string[] = [];
     for (const { harness, id } of wanted) {
       const session = found.get(`${harness}:${id}`);
-      const ready = session ? await prepare(session, false).catch((error) => ({ reason: error instanceof Error ? error.message : String(error) })) : { reason: "Not found, or already in Cloudroom." };
+      const ready = session ? await prepare(session, false).catch((error) => ({ reason: error instanceof Error ? error.message : String(error) })) : { reason: missing(harness) };
       if ("reason" in ready) blocked.push(`${id}: ${ready.reason}`);
     }
     if (blocked.length) throw new ApiError(409, "import_not_found", `Nothing was imported. ${blocked.join(" ")}`);
@@ -147,7 +152,7 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
     handled.add(key);
     const session = found.get(key);
     const skip = (reason: string) => result.skipped.push({ harness, id, title: session?.title ?? id, reason });
-    if (!session) { skip("Not found, or already in Cloudroom."); continue; }
+    if (!session) { skip(missing(harness)); continue; }
     try {
       const ready = await prepare(session, true);
       if ("reason" in ready) { skip(ready.reason); continue; }
@@ -174,13 +179,14 @@ async function prepare(session: Found, copy: boolean): Promise<{ reason: string 
   return conflict ? { reason: conflict } : { turns };
 }
 
-async function findSessions(deps: AppDeps, claudeDir: string, left?: LeftOut): Promise<Found[]> {
+async function findSessions(deps: AppDeps, claudeDir: string, left?: LeftOut) {
   const [claude, codex] = await Promise.all([claudeFiles(claudeDir), codexFiles()]);
   const files = new Map<string, string>([
     ...claude.map((path) => [`claude-code:${basename(path, ".jsonl")}`, path] as const),
     ...codex.map((path) => [`codex:${basename(path.replace(/\.zst$/, ""), ".jsonl").slice(-36)}`, path] as const),
   ]);
-  const sessions = [...await claudeSessions(claude, left), ...await codexSessions(codex, left), ...await moreSessions(deps)];
+  const t3 = scanT3(deps);
+  const sessions = [...await claudeSessions(claude, left), ...await codexSessions(codex, left, t3.error), ...t3.sessions, ...await moreSessions(deps)];
   for (const { native } of sessions) if (native?.id) native.path = files.get(`${native.harness}:${native.id}`);
   // Claude can keep one session under a folder alias and its real path. Keep one copy: one with a typed message, then the
   // newest whose folder still exists. Each chat then gets exactly one outcome, counted once.
@@ -192,14 +198,15 @@ async function findSessions(deps: AppDeps, claudeDir: string, left?: LeftOut): P
     if (!kept || better(session, kept)) once.set(key, session);
   }
   const unique = [...once.values()];
-  const claimed = new Set([...t3Claims(deps), ...conductorClaims(deps)]);
+  const claimed = new Set([...t3.claimed, ...conductorClaims(deps)]);
   const fresh = new Set(await unimported(deps, unique));
-  return unique.filter((session) => {
+  const available = unique.filter((session) => {
     if (!fresh.has(session)) return leaveOut(left, session.harness, "already in Cloudroom");
     if (claimed.has(`${session.harness}:${session.id}`)) return leaveOut(left, session.harness, "listed under T3 Code or Conductor");
     if (session.skip) left?.skipped.push({ harness: session.harness, id: session.id, title: session.title, reason: session.skip, updatedAt: session.updatedAt });
     return !session.skip;
   });
+  return { sessions: available, t3Error: t3.error };
 }
 
 async function unimported(deps: AppDeps, sessions: Found[]): Promise<Found[]> {
@@ -251,11 +258,28 @@ async function claudeSessions(files: string[], left?: LeftOut): Promise<Found[]>
     const updatedAt = await lastMessageAt(path, (line) => line.isSidechain !== true && (line.type === "assistant" || claudeUserText(line) !== null));
     // Claude replied, but to slash commands, images, or other agents only: the import would bring over nothing, so say why.
     const skip = first ? undefined : "No message typed by a person, only slash commands, images, or messages from other agents or apps.";
-    return { harness: "claude-code", id, title: shorten(title ?? first ?? id), cwd, updatedAt, path, ...skip ? { skip } : {} };
+    return { harness: "claude-code", id, title: shorten(title ?? first ?? id), cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(cwd)), updatedAt, path, ...skip ? { skip } : {} };
   }));
 }
 
-async function codexSessions(files: string[], left?: LeftOut): Promise<Found[]> {
+// Rust's fs::canonicalize() (used by Codex on Windows) writes \\?\C:\... paths, which host-path validation rejects.
+export function stripWindowsVerbatimPrefix(path: string): string {
+  return path.replace(/^[\\/]{2}\?[\\/](?=[A-Za-z]:(?:[\\/]|$))/, "");
+}
+
+// Claude Desktop on Windows moved its folders from %APPDATA%\Claude to %LOCALAPPDATA%\Claude-Data\<package>, so older chats
+// name a folder that is gone (#2314). Use the same folder in its new place when exactly one exists. Claude resumes a session
+// from any project folder, so the chat keeps its history there. Tests pass `fs`, as Windows paths can't exist elsewhere.
+const disk = { exists: (path: string) => existsSync(path), list: (dir: string) => { try { return readdirSync(dir); } catch { return []; } } };
+export function movedClaudeFolder(cwd: string, platform = process.platform, env = process.env, fs = disk): string {
+  if (platform !== "win32" || !env.APPDATA || !env.LOCALAPPDATA) return cwd;
+  const old = win32.join(env.APPDATA, "Claude", "\\"), path = win32.normalize(cwd), base = win32.join(env.LOCALAPPDATA, "Claude-Data");
+  if (path.length <= old.length || !path.toLowerCase().startsWith(old.toLowerCase()) || fs.exists(cwd)) return cwd;
+  const found = fs.list(base).map((name) => win32.join(base, name, path.slice(old.length))).filter((folder) => fs.exists(folder));
+  return found.length === 1 ? found[0]! : cwd;
+}
+
+async function codexSessions(files: string[], left?: LeftOut, t3Error?: string): Promise<Found[]> {
   const names = new Map<string, string>();
   for (const line of (await readFile(join(codexHome(), "session_index.jsonl"), "utf8").catch(() => "")).split("\n")) {
     const entry = parseLine(line);
@@ -264,8 +288,10 @@ async function codexSessions(files: string[], left?: LeftOut): Promise<Found[]> 
   return compact(await mapLimit(files, async (path): Promise<Found | null> => {
     let lines = await headLines(path, 512 * 1024);
     const meta = lines[0]?.type === "session_meta" ? lines[0].payload : null;
-    if (!meta?.id || !meta.cwd) return leaveOut(left, "codex", EMPTY);
-    if (!["cli", "vscode"].includes(meta.source) || OWN_CODEX_ORIGINATORS.test(meta.originator ?? "")) return leaveOut(left, "codex", SCRIPT);
+    if (!meta?.id || typeof meta.cwd !== "string" || !meta.cwd) return leaveOut(left, "codex", EMPTY);
+    if (!["cli", "vscode", "appServer"].includes(meta.source) || OWN_CODEX_ORIGINATORS.test(meta.originator ?? "")) return leaveOut(left, "codex", SCRIPT);
+    // Without T3's database we can't tell which of its transcripts belong to deleted chats or subagents.
+    if (t3Error && /^t3[ _-]?code$/i.test(meta.originator ?? "")) return leaveOut(left, "codex", "from T3 Code while its database is unreadable");
     let first = await firstCodexUser(lines);
     // A big pasted image or log can push the first message past the short head, so retry with up to 4 MB.
     if (!first && (path.endsWith(".zst") || (await stat(path)).size > 512 * 1024)) { lines = await headLines(path, 4 * 1024 * 1024); first = await firstCodexUser(lines); }
@@ -273,7 +299,7 @@ async function codexSessions(files: string[], left?: LeftOut): Promise<Found[]> 
     if (!first && !lines.some((line) => line.type === "turn_context")) return leaveOut(left, "codex", EMPTY);
     // On Windows the mtime often stays at the session start while Codex appends. Compressed files fall back to it.
     const updatedAt = await lastMessageAt(path, (line) => (["event", "response"] as const).some((format) => codexMessage(line, "UserMessage", format) || codexMessage(line, "AgentMessage", format)));
-    return { harness: "codex", id: meta.id, title: shorten(names.get(meta.id) ?? first ?? "Untitled Codex chat"), cwd: meta.cwd, updatedAt, path };
+    return { harness: "codex", id: meta.id, title: shorten(names.get(meta.id) ?? first ?? "Untitled Codex chat"), cwd: stripWindowsVerbatimPrefix(meta.cwd), updatedAt, path };
   }));
 }
 
@@ -400,7 +426,7 @@ async function createImportedThread(deps: AppDeps, hostId: string, session: Foun
   history.forEach(parseStoredEvent);
   linkExportFolder(deps, hostId, session);
   const folder = await projectFolder(deps, hostId, session);
-  session.project = folder === session.cwd ? undefined : folder;
+  session.project = areHostPathsEqual(folder, session.cwd) || folder === session.cwd ? undefined : folder;
   const { project } = findOrCreateProjectByLocalPathSource(deps.db, deps.hub, {
     name: session.projectName ?? (basename(folder) || folder),
     source: { type: "local_path", hostId, path: folder },
@@ -429,14 +455,15 @@ async function projectFolder(deps: AppDeps, hostId: string, session: Found): Pro
     .then(({ stdout }) => stdout.trim().split("\n").map((line) => normalize(line.trim())), () => []);
   const [common, top] = lines;
   const repo = lines.length === 2 && isAbsolute(common!) && isAbsolute(top!) ? (basename(common!) === ".git" ? dirname(common!) : top!) : start;
-  const real = (path: string) => realpath(path).catch(() => path);
+  const real = (path: string) => realpath(path).then(stripWindowsVerbatimPrefix, () => stripWindowsVerbatimPrefix(path));
   const [root, cwd] = await Promise.all([real(repo), real(session.cwd)]);
-  const within = (path: string, parent: string) => path === parent || path.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+  const same = (a: string, b: string) => areHostPathsEqual(a, b) || a === b;
+  const within = (path: string, parent: string) => isHostPathWithin({ rootPath: parent, candidatePath: path });
   const sources = listProjectSourcesByProjectIds(deps.db, listPublicProjects(deps.db, "all").map((project) => project.id))
     .filter((source) => source.hostId === hostId);
   const matches = await Promise.all(sources.map(async ({ path }) => ({ path, real: await real(path) })));
   const best = matches
-    .filter((match) => match.real === root || (within(match.real, root) && within(cwd, match.real)))
+    .filter((match) => same(match.real, root) || (within(match.real, root) && within(cwd, match.real)))
     .sort((a, b) => b.real.length - a.real.length)[0];
   return best?.path ?? (existsSync(repo) ? repo : start);
 }

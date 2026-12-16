@@ -103,8 +103,12 @@ import {
   hermesLoginRow,
   CloudLoginRow,
   cloudLoginRowProvider,
+  failedStart,
   findLatestCloudLoginRowId,
+  hasNewerStart,
+  NewerStartContext,
   LatestCloudLoginRowIdContext,
+  ThreadRunningContext,
 } from "./CloudLoginRow.js";
 import {
   AuthFailureRow,
@@ -1288,7 +1292,8 @@ function TimelineSystemDetailBlock({
       size="base"
       streaming={streaming}
       contentKey={detail}
-      className="overflow-hidden rounded-lg border border-border bg-card"
+      // Neutral hairline, not --border: the Default theme tints --border lime (olive on dark).
+      className="overflow-hidden rounded-lg border border-[color:color-mix(in_oklch,var(--ink)_11%,var(--canvas))] bg-card"
     >
       <pre className="whitespace-pre-wrap break-words px-4 py-3 font-mono text-xs leading-tight text-subtle-foreground opacity-70">
         {detail}
@@ -1675,6 +1680,11 @@ function TimelineRowView({
   const latestPlanLimitRowId = useContext(LatestPlanLimitRowIdContext);
   const latestCloudLoginRowId = useContext(LatestCloudLoginRowIdContext);
   const latestAuthFailureRowId = useContext(LatestAuthFailureRowIdContext);
+  // An older failed start stays out of sight while the thread runs or starts again; it comes back as history after.
+  const threadRunning = useContext(ThreadRunningContext);
+  const newerStart = useContext(NewerStartContext);
+  const runningAgain = threadRunning || newerStart;
+  if (runningAgain && failedStart(row)) return null;
 
   const errorRow =
     row.kind === "system" && row.systemKind === "error" ? row : null;
@@ -1727,6 +1737,7 @@ function TimelineRowView({
         rowId={row.id}
         rowAt={row.createdAt}
         threadId={row.threadId}
+        limitProvider={errorRow?.planLimitProvider}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
         title={errorRow?.title}
@@ -1748,7 +1759,7 @@ function TimelineRowView({
   if (errorRow?.planLimit || errorRow?.refusal) {
     return (
       <PlanLimitPastRow
-        threadId={row.threadId}
+        provider={errorRow.planLimitProvider}
         rowAt={row.createdAt}
         refusal={errorRow.refusal}
         title={errorRow.title}
@@ -2567,6 +2578,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLatestCloudLoginRowId(rows) ?? null,
     [rows],
   );
+  const newerStart = useMemo(() => hasNewerStart(rows) === true, [rows]);
   const latestAuthFailureRowId = useMemo(
     () => findLatestAuthFailureRowId(rows, scopeActive),
     [rows, scopeActive],
@@ -2836,6 +2848,8 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                       value={props.timelineWindowingEnabled ?? false}
                     >
                       <AutoHeightContainer snapRevision={heightSnapRevision}>
+                        <ThreadRunningContext.Provider value={scopeActive}>
+                        <NewerStartContext.Provider value={newerStart}>
                         <LatestCloudLoginRowIdContext.Provider
                           value={latestCloudLoginRowId}
                         >
@@ -2869,6 +2883,8 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         </LatestPlanLimitRowIdContext.Provider>
                         </LatestAuthFailureRowIdContext.Provider>
                         </LatestCloudLoginRowIdContext.Provider>
+                        </NewerStartContext.Provider>
+                        </ThreadRunningContext.Provider>
                       </AutoHeightContainer>
                     </TimelineWindowingEnabledContext.Provider>
                   </TimelineWindowingMeasurementsContext.Provider>

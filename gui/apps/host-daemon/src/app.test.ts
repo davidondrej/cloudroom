@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { AgentRuntime, AgentRuntimeOptions } from "@cloudroom/agent-runtime";
 import {
   threadScope,
@@ -26,6 +27,7 @@ import {
 import {
   createHostDaemonApp,
   startIdleProviderSessionReaper,
+  threadAwaitsWake,
   type HostDaemonApp,
 } from "./app.js";
 import type { HostDaemonLogger } from "./logger.js";
@@ -566,6 +568,7 @@ describe("createHostDaemonApp", () => {
         requestId: "provider-models-app-test",
         command: {
           type: "provider.list_models",
+          env: {},
           providerId: "cursor",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         },
@@ -603,6 +606,7 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-app-test-again",
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "cursor",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
@@ -671,6 +675,7 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-startup-env-test",
           command: {
             type: "provider.list_models",
+            env: {},
             providerId: "codex",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
@@ -810,6 +815,53 @@ describe("createHostDaemonApp", () => {
     expect(timer.clear).toHaveBeenCalledTimes(1);
     triggerTick();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an idle session while a wake waits to prompt its thread (#4475)", async () => {
+    const dataDir = await makeTempDir("room-host-daemon-wake-");
+    const logger = createLogger();
+    expect(threadAwaitsWake(dataDir, "thr_wake", logger)).toBe(false);
+    await fs.mkdir(path.join(dataDir, "plugins", "automations"), {
+      recursive: true,
+    });
+    const loops = new DatabaseSync(
+      path.join(dataDir, "plugins", "automations", "data.db"),
+    );
+    loops.exec(
+      "CREATE TABLE automations (id TEXT, target_thread_id TEXT, enabled INTEGER, trigger_type TEXT);" +
+        "INSERT INTO automations VALUES ('wake', 'thr_wake', 1, 'once'), ('fired', 'thr_fired', 0, 'once'), ('cron', 'thr_cron', 1, 'schedule');",
+    );
+    loops.close();
+    expect(
+      ["thr_wake", "thr_fired", "thr_cron", "thr_other"].map((id) =>
+        threadAwaitsWake(dataDir, id, logger),
+      ),
+    ).toEqual([true, false, false, false]);
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    let tick = (): void => {};
+    const reapIdleProviderSessions = vi.fn(async () => ({
+      reapedSessions: [],
+    }));
+    const keepsSession = (threadId: string) =>
+      threadAwaitsWake(dataDir, threadId, logger);
+    const reaper = startIdleProviderSessionReaper({
+      keepsSession,
+      logger,
+      nowMs: () => 1_000,
+      runtimeManager: { reapIdleProviderSessions },
+      setIntervalFn: (callback) => {
+        tick = callback;
+        return { clear: vi.fn(), unref: vi.fn() };
+      },
+    });
+    tick();
+    reaper.stop();
+    expect(reapIdleProviderSessions).toHaveBeenCalledWith({
+      idleForMs: 1_800_000,
+      keepsSession,
+      nowMs: 1_000,
+    });
   });
 
   it("reconnects through the server connection when event posting sees an inactive session", async () => {

@@ -39,6 +39,7 @@ import {
   providerRoutingForEnvironment,
   requireOfferedModel,
   type OfferedModelsRead,
+  requireKeptReasoningLevel,
   requireReasoningLevel,
   requireServiceTier,
   resolvePermissionMode,
@@ -79,7 +80,7 @@ import {
   validateOnceDefinition,
   validateScheduleDefinition,
 } from "./schedule-helpers.js";
-import { listLiveProjects } from "./scheduler.js";
+import { listLiveProjects, loopWaitingReason } from "./scheduler.js";
 import type { ScriptRunScope } from "./script-runner.js";
 
 type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
@@ -322,10 +323,16 @@ function requireCanonicalAutomationForWrite(
 
 function toStoredAutomationReadResult(
   room: Pick<ServiceApi, "log">,
+  db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
   const decoded = decodeAutomationRow(row);
-  if (!("error" in decoded)) return decoded.automation;
+  if (!("error" in decoded)) {
+    const waitingReason = loopWaitingReason(db, row);
+    return waitingReason === undefined
+      ? decoded.automation
+      : { ...decoded.automation, waitingReason };
+  }
   if (decoded.automation.problem === "invalid-stored-data") {
     room.log.warn(
       `Malformed stored automation ${row.id}: ${decoded.error.message}`,
@@ -339,7 +346,7 @@ function toEditableAutomationReadResult(
   db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
-  const automation = toStoredAutomationReadResult(room, row);
+  const automation = toStoredAutomationReadResult(room, db, row);
   if ("problem" in automation || automation.execution.mode !== "script") {
     return automation;
   }
@@ -464,6 +471,8 @@ function applyAgentExecutionUpdate(
   } else if (update.serviceTier !== undefined) {
     next.serviceTier = update.serviceTier;
   }
+  if (update.pinModel) next.pinModel = true;
+  else if (update.pinModel === false) delete next.pinModel;
   if (update.ifChanged === null) {
     delete next.ifChanged;
   } else if (update.ifChanged !== undefined) {
@@ -684,7 +693,7 @@ export function createAutomationService(args: {
       for (const row of listAllAutomations(db)) {
         const projectName = projects.get(row.projectId);
         if (projects.size > 0 && projectName === undefined) continue;
-        const automation = toStoredAutomationReadResult(bb, row);
+        const automation = toStoredAutomationReadResult(bb, db, row);
         const agents = await resolveOverviewScriptAgents(
           row,
           automation,
@@ -704,7 +713,7 @@ export function createAutomationService(args: {
 
     list(input) {
       return listAutomationsForProject(db, input.projectId).map((row) =>
-        toStoredAutomationReadResult(bb, row),
+        toStoredAutomationReadResult(bb, db, row),
       );
     },
 
@@ -907,10 +916,37 @@ export function createAutomationService(args: {
           updatedExecution,
           currentExecution,
         );
+        // A new model keeps the loop's reasoning level only if it offers it (#4498). A same-thread loop's model never runs.
+        const checkedLevel =
+          input.agent.reasoningLevel === undefined &&
+          input.agent.agents === undefined &&
+          updatedExecution.targetThreadId === undefined &&
+          currentExecution.mode === "agent" &&
+          (updatedExecution.providerId !== currentExecution.providerId ||
+            updatedExecution.model !== currentExecution.model) &&
+          (await requireKeptReasoningLevel(
+            bb,
+            updatedExecution,
+            updatedExecution.environment,
+            input.projectId,
+          ));
         // A run may have saved a newer commit or streak during the checks, so the edit goes onto the row as it is now.
         const latest = decodeAutomationRow(
           requireProjectAutomation(db, input),
         ).automation;
+        // An agent changed during a check that ran is refused, never saved unchecked. A skipped check saves as before.
+        if (
+          checkedLevel &&
+          currentExecution.mode === "agent" &&
+          (!("execution" in latest) ||
+            latest.execution.mode !== "agent" ||
+            latest.execution.providerId !== currentExecution.providerId ||
+            latest.execution.model !== currentExecution.model ||
+            latest.execution.reasoningLevel !== currentExecution.reasoningLevel)
+        )
+          throw new Error(
+            "The loop changed while checking its model. Run the update again.",
+          );
         patch.execution =
           "execution" in latest
             ? applyAgentExecutionUpdate(latest.execution, input.agent)
@@ -1093,6 +1129,7 @@ export function createAutomationService(args: {
           projectId: automation.projectId,
           automationId: automation.id,
           patch: { execution: runExecution },
+          keepPauseAge: true,
         });
       }
       const { run, deduped } = createManualRun(db, {
@@ -1318,6 +1355,7 @@ export function createAutomationService(args: {
               ...(nextExec ? { execution: nextExec } : {}),
               ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
             },
+            keepPauseAge: true,
           });
           if (pacedNextRunAt !== undefined) onScheduleChange?.();
           publishAutomationChange(bb, automation.projectId, "automations-changed");

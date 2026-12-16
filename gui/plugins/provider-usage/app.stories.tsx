@@ -303,3 +303,29 @@ export function SidebarWidths() {
     </StoryCard>
   );
 }
+
+/** Antigravity's 3P chevron sits on its 7d row; the bars still line up with the 5h row at every width (#3908). */
+export function AntigravityThirdParty() {
+  const antigravity: UsageProvider = {
+    ...local("acp-antigravity", 21, 74),
+    displayName: "Antigravity",
+  };
+  const usage = antigravity.usage as ProviderUsage & { status: "ok" };
+  usage.windows.push({ label: "Weekly · 3P", usedPercent: 40, resetsAt: futureIso(100), cost: null });
+  const snapshot: UsageStoreSnapshot = {
+    data: { machines: [machine("host-mbp", "macbook", [antigravity])] },
+    error: null,
+    isRefreshing: false,
+  };
+  return (
+    <StoryCard labelWidth="180px">
+      {[303, 220, 200].map((width) => (
+        <StoryRow key={width} label={`${width}px`} hint="The 3P chevron takes room from the countdown, not the bar.">
+          <div style={{ width }} className="overflow-hidden rounded-xl border border-sidebar-border bg-sidebar text-sidebar-foreground">
+            <ProviderUsageStatusContent dismiss={() => {}} snapshot={snapshot} threadMachineId={null} plan={null} refreshEnabled={false} />
+          </div>
+        </StoryRow>
+      ))}
+    </StoryCard>
+  );
+}

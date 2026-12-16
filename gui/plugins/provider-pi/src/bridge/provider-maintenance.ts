@@ -1,4 +1,5 @@
-import { open, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, open, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -20,6 +21,7 @@ import {
   experimental_versionFrom as versionFrom,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import { piAgentDir } from "./catalog.js";
 import { resolvePiLaunch } from "./rpc-child.js";
 
 export const PI_MINIMUM_SUPPORTED_VERSION = "0.84.0";
@@ -156,6 +158,47 @@ function piSelfUpdates(currentVersion: string | null): boolean {
   );
 }
 
+/**
+ * False when `pi update` would refuse the copy Cloudroom runs: Pi can't write
+ * its own folder, as with Omarchy's pacman install in /usr/lib (#4537). Pi runs
+ * a configured update command instead, wherever it lives.
+ */
+async function piCanUpdateItself(executablePath: string): Promise<boolean> {
+  if (process.env.PI_SELF_UPDATE_COMMAND?.trim()) return true;
+  const configured = await readFile(
+    path.join(piAgentDir(process.env), "settings.json"),
+    "utf8",
+  )
+    .then(
+      (raw) =>
+        z
+          .object({ selfUpdateCommand: z.array(z.string()).min(1) })
+          .safeParse(JSON.parse(raw.replace(/^\uFEFF/u, ""))).success,
+    )
+    .catch(() => false);
+  if (configured) return true;
+  // A wrapper script (Omarchy's /usr/bin/pi) execs the real Pi.
+  const target = await realpath(
+    (await shellExecTarget(executablePath)) ?? executablePath,
+  ).catch(() => null);
+  // Only Pi's own file shows where Pi lives. A shim (mise, asdf, `env`), a
+  // second wrapper, or no file keeps offering `pi update`, as before.
+  if (
+    target === null ||
+    (await shellExecTarget(target)) !== null ||
+    !(
+      ["pi", "pi.exe"].includes(path.basename(target).toLowerCase()) ||
+      target.split(/[/\\]/u).includes("pi-coding-agent")
+    )
+  ) {
+    return true;
+  }
+  return access(path.dirname(target), constants.W_OK).then(
+    () => true,
+    () => false,
+  );
+}
+
 /** The version `pi update` installs: pi.dev's, else npm's. */
 async function piLatestVersion(): Promise<string | null> {
   try {
@@ -270,8 +313,15 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
       : needsUpdate || versionUnsupported
         ? "update"
         : null;
+  // A system package's Pi is the user's to update, like Claude's (#4537).
+  const updateRefused =
+    actionKind === "update" &&
+    piSelfUpdates(currentVersion) &&
+    launch.args.length === 0 &&
+    resolvedExecutable !== null &&
+    !(await piCanUpdateItself(resolvedExecutable));
   const installAction: ProviderInstallationStatus["installAction"] =
-    actionKind === null
+    actionKind === null || updateRefused
       ? null
       : {
           kind: actionKind,
@@ -335,9 +385,8 @@ const WINDOWS_CONSOLE_STDIN = String.raw`const tty=require('tty');if(!tty.isatty
  * What the Log in terminal runs. With no `pi` on PATH Cloudroom runs its
  * bundled CLI, so run that one, as Node, the way the bridge does.
  */
-function piLoginCommand(): string {
-  const launch = resolvePiLaunch(process.env);
-  if (!launch.bundled) return "pi";
+function piLoginCommand(launch: ReturnType<typeof resolvePiLaunch>, args: string[] = []): string {
+  if (!launch.bundled) return formatCommand("pi", args);
   const env = Object.entries(launch.envOverrides ?? {});
   if (process.platform === "win32") {
     // Windows terminals run PowerShell, which doesn't wait for a GUI-subsystem
@@ -346,6 +395,7 @@ function piLoginCommand(): string {
       launch.command,
       ...(env.length > 0 ? ["-e", WINDOWS_CONSOLE_STDIN] : []),
       ...launch.args,
+      ...args,
     ];
     return [
       ...env.map(
@@ -358,7 +408,7 @@ function piLoginCommand(): string {
   return [
     "/usr/bin/env",
     ...env.map(([name, value]) => `${name}=${formatCommand(value, [])}`),
-    formatCommand(launch.command, launch.args),
+    formatCommand(launch.command, [...launch.args, ...args]),
   ].join(" ");
 }
 
@@ -371,9 +421,19 @@ export function piHealthResult(
     | "unknown",
   args: {
     installedVersion?: string | null;
+    modelCount?: number;
+    providerId?: string;
+    localOnly?: boolean;
     statusMessage?: string | null;
   } = {},
 ): ProviderHealthResult {
+  const launch = resolvePiLaunch(process.env);
+  // Keep the plain command for older clients and Pi's full /login menu.
+  const directLogin = args.providerId === "pi" && (status === "unauthenticated" || args.localOnly) &&
+    args.installedVersion && compareVersions(args.installedVersion, "1.8.0") >= 0;
+  const login = (label: string, ...args: string[]) => ({
+    label, command: piLoginCommand(launch, ["auth", "login", ...args]),
+  });
   return {
     supported: true,
     health: {
@@ -382,10 +442,23 @@ export function piHealthResult(
       accountEmail: null,
       planLabel: null,
       installedVersion: args.installedVersion ?? null,
+      ...(args.localOnly && { localOnly: true }),
+      ...(args.modelCount !== undefined ? { modelCount: args.modelCount } : {}),
       minimumSupportedVersion: PI_MINIMUM_SUPPORTED_VERSION,
       canInstall: true,
       canUpdate: status !== "not_installed",
-      loginCommand: status === "not_installed" ? null : piLoginCommand(),
+      loginCommand: status === "not_installed" ? null : piLoginCommand(launch),
+      ...(directLogin && {
+        loginOptions: [
+          login("ChatGPT", "openai-codex"),
+          login("Claude", "anthropic"),
+          login("GitHub Copilot", "github-copilot"),
+          login("OpenRouter", "openrouter"),
+          login("OpenAI API key", "openai", "--api-key"),
+          login("Anthropic API key", "anthropic", "--api-key"),
+          login("Google Gemini API key", "google", "--api-key"),
+        ],
+      }),
     },
   };
 }

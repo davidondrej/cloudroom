@@ -77,6 +77,7 @@ import {
 } from "./app-paths.js";
 import {
   ensureRoomCliShim,
+  ensureWindowsRoomCliShims,
   resolveBundledRoomCliPath,
 } from "./room-cli-shim.js";
 import {
@@ -487,8 +488,9 @@ const localCallerAuth = createLocalCallerAuth({
   localServerUrl: () => currentRuntime?.serverUrl ?? builtinServerUrl,
   reloadAppWindows: () => reloadApplicationWindows(),
 });
-// The app session's check that each reply from this computer's server proves it is this user's Cloudroom.
+// The app session's check that each reply from this computer's server, and its host daemon, proves it is this user's Cloudroom.
 const localServerGate = createLocalServerGate({
+  daemonOrigins: () => localCallerAuth.daemonOrigins(),
   dataDir: appDataDir,
   serverUrl: () => builtinServerUrl,
 });
@@ -3353,17 +3355,25 @@ async function runDesktopApp(): Promise<void> {
 
   const paths = createDesktopPathContext();
   const appImagePath = process.env.APPIMAGE?.trim() ?? "";
-  if (
-    paths.isPackaged &&
-    (process.platform === "darwin" || process.platform === "linux")
-  ) {
-    void ensureRoomCliShim({
-      appImagePath: process.platform === "linux" ? appImagePath : undefined,
-      cliPath: resolveBundledRoomCliPath(paths.appPath),
-      homeDir: homedir(),
-    })
-      .then((result) => {
-        if (result.kind !== "unchanged") {
+  if (paths.isPackaged) {
+    const cliPath = resolveBundledRoomCliPath(paths.appPath);
+    void (
+      process.platform === "win32"
+        ? ensureWindowsRoomCliShims({
+            cliPath,
+            homeDir: homedir(),
+            path: process.env.PATH,
+          })
+        : ensureRoomCliShim({
+            appImagePath:
+              process.platform === "linux" ? appImagePath : undefined,
+            cliPath,
+            homeDir: homedir(),
+          }).then((result) => [result])
+    )
+      .then((results) => {
+        for (const result of results) {
+          if (result.kind === "unchanged") continue;
           desktopLogger.info(
             `[desktop] ${result.shimPath}: ${result.kind === "skipped" ? `left alone (${result.reason})` : result.kind}`,
           );
@@ -3533,7 +3543,8 @@ async function runDesktopApp(): Promise<void> {
       return;
     }
     callback({ cancel: true });
-    onUnprovenLocalReply(details);
+    // A helper port's refused reply is only dropped (createLocalServerGate).
+    if (localServerGate.blocks(details.url)) onUnprovenLocalReply(details);
   });
   session.defaultSession.webRequest.onResponseStarted((details) => otherMacRequestLog.answered(details));
   session.defaultSession.webRequest.onErrorOccurred((details) => {

@@ -4,8 +4,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  credentialArgsWithoutSelector,
   describeGitFailure,
   gitSafetyArgs,
+  repoConfigSafety,
+  WorkspaceError as ProviderWorkspaceError,
 } from "room-environment-provider-host/git";
 import {
   createGitBranchQueries,
@@ -246,15 +249,26 @@ export async function runGit(
   if (options.signal?.aborted) {
     throw createGitCommandCancelledError(args, options.signal.reason);
   }
-  const gitArgs = [...gitSafetyArgs(options.hooks), ...args];
   try {
+    let env = resolveGitProcessEnv({
+      env: options.env,
+      shellPath: options.shellPath,
+    });
+    // A failed config read fails the command below, as Git itself would on that config.
+    if (options.hooks !== true) {
+      ({ env } = await repoConfigSafety(options.cwd, {
+        env,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.timeoutMs !== undefined
+          ? { timeoutMs: options.timeoutMs }
+          : {}),
+      }));
+    }
+    const gitArgs = [...gitSafetyArgs(options.hooks), ...args];
     const processOptions = {
       cwd: options.cwd,
       encoding: "utf8",
-      env: resolveGitProcessEnv({
-        env: options.env,
-        shellPath: options.shellPath,
-      }),
+      env,
       maxBuffer: options.maxBufferBytes ?? DEFAULT_BUFFER_BYTES,
       signal: options.signal,
       timeout: options.timeoutMs,
@@ -288,6 +302,9 @@ export async function runGit(
       exitCode: 0,
     };
   } catch (error) {
+    if (error instanceof ProviderWorkspaceError) {
+      throw new WorkspaceError(error.code, error.message, { cause: error });
+    }
     if (options.signal?.aborted) {
       throw createGitCommandCancelledError(args, error);
     }
@@ -472,7 +489,7 @@ async function probeGitRepoKind(
       launchError: result.launchError,
     };
   }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split("\n");
+  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
   if (insideWorkTree === "true") {
     return { kind: "work-tree", stderr: "" };
   }
@@ -825,23 +842,47 @@ async function fetchRemoteBranchesNonInteractively(
   cwd: string,
   options: GitTimeoutOptions,
 ): Promise<FetchRemoteBranchesResult> {
-  const args = [...gitSafetyArgs(), "fetch", "--all", "--prune", "--quiet"];
+  let env = resolveGitProcessEnv({
+    shellPath: options.shellPath,
+    env: {
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_ASKPASS: "false",
+      SSH_ASKPASS: "false",
+      SSH_ASKPASS_REQUIRE: "never",
+      GCM_INTERACTIVE: "never",
+    },
+  });
+  try {
+    ({ env } = await repoConfigSafety(cwd, {
+      env,
+      ...(options.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+    }));
+  } catch {
+    return { status: "failed" };
+  }
+  // Reads the helpers with the checkout's own already off and keeps their order, so it can't bring one back (#3721).
+  const credentialArgs = await credentialArgsWithoutSelector({
+    cwd,
+    ...options,
+  });
+  if (credentialArgs === null) return { status: "failed" };
+  const args = [
+    ...gitSafetyArgs(),
+    ...credentialArgs,
+    "fetch",
+    "--all",
+    "--prune",
+    "--quiet",
+  ];
   return new Promise((resolve) => {
     const child = spawn("git", args, {
       cwd,
       detached: supportsProcessGroups(),
       windowsHide: true,
       stdio: "ignore",
-      env: resolveGitProcessEnv({
-        shellPath: options.shellPath,
-        env: {
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_ASKPASS: "false",
-          SSH_ASKPASS: "false",
-          SSH_ASKPASS_REQUIRE: "never",
-          GCM_INTERACTIVE: "never",
-        },
-      }),
+      env,
     });
     const timeout =
       options.timeoutMs === undefined
@@ -987,15 +1028,16 @@ export async function readGitBlob(
   }
 
   const args = [...gitSafetyArgs(), "cat-file", "blob", target];
+  // A partial clone fetches a missing blob, with no transport program the checkout picks (#3721).
+  const { env } = await repoConfigSafety(cwd, {
+    env: resolveGitProcessEnv({ env: undefined, shellPath: options.shellPath }),
+  });
   try {
     const result = await execFileAsync("git", args, {
       cwd,
       windowsHide: true,
       encoding: "buffer",
-      env: resolveGitProcessEnv({
-        env: undefined,
-        shellPath: options.shellPath,
-      }),
+      env,
       maxBuffer: maxBytes,
     });
     const contents = Buffer.from(result.stdout);

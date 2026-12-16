@@ -342,6 +342,10 @@ impl Manager {
         if self.mac.waiting() > 0 {
             return json!({"drained":false,"reason":"mac_command"});
         }
+        // A `/v1/vm/run` command (the Compute API's exec, `room-cli vm run`) ends with the stop: wait for it.
+        if self.mac.vm_running() > 0 {
+            return json!({"drained":false,"reason":"vm_command"});
+        }
         // ADR 0031: background jobs keep the sandbox awake. The website stops it two hours after the last activity.
         if local.agent_counts().background > 0 {
             return json!({"drained":false,"reason":"background_jobs"});

@@ -1,6 +1,9 @@
 import { expect, it } from "vitest";
-import { extractInspectedThreadIds, extractToldThreadIds, focusThreads, type Row } from "./pick.js";
+import { extractInspectedThreadIds, parseDirectorCommands } from "./parse.js";
+import { focusThreads, type Row } from "./pick.js";
 import { buildPing, candidateLine, oneLine, titleOf, type PingCandidate } from "./prompt.js";
+import type { SyncedState } from "./prompt.js";
+import { syncedStateSchema } from "./cloud.js";
 
 /** Every line break a model may read. */
 const lines = (text: string) => text.split(/\r\n|[\n\r\v\f\u{85}\u{2028}\u{2029}]/u);
@@ -14,6 +17,7 @@ const ping = (candidates: PingCandidate[]) =>
     turn: 1,
     goal: 30,
     focusLabel: "all projects",
+    focusScope: { source: "desktop", pinnedOnly: false, projectIds: null },
     prompt: "",
     lessons: [],
     candidates,
@@ -103,5 +107,68 @@ it("extracts inspected and told thread IDs without picking up IDs quoted inside 
   expect(extractInspectedThreadIds(loopCmd, "thr_dir")).toEqual(["thr_a", "thr_b", "thr_c"]);
   const tellCmd = 'room-cli thread output thr_a && room-cli thread tell thr_a "check @thread:thr_other"';
   expect(extractInspectedThreadIds(tellCmd, "thr_dir")).toEqual(["thr_a"]);
-  expect(extractToldThreadIds(tellCmd, "thr_dir")).toEqual(["thr_a"]);
+  expect(parseDirectorCommands(`/bin/bash -lc '${tellCmd}'`)).toMatchObject([{ kind: "unblocked", threadId: "thr_a", sent: "check @thread:thr_other" }]);
+});
+
+it("sweeps fresh when the focus source, pinned mode or projects change, never for a label alone (#4609)", () => {
+  const cloud = { ...candidate("Cloud work", "App"), id: "thr_cloud" };
+  const local = { ...cloud, id: "thr_local", target: "Local" as const };
+  type Scope = Parameters<typeof buildPing>[0]["focusScope"];
+  const at = (label: string, focusScope: Scope, prev: SyncedState | null) =>
+    buildPing({
+      threadId: "thr_dir",
+      now: 1,
+      mode: "auto",
+      turn: 31,
+      goal: 30,
+      focusLabel: label,
+      focusScope,
+      prompt: "",
+      lessons: [],
+      candidates: focusScope.source === "cloud" ? [cloud] : [local, cloud],
+      prev,
+    });
+  const mine = {
+    source: "desktop",
+    pinnedOnly: true,
+    projectIds: ["p1"],
+  } as const;
+  const desktop = at("pinned threads in Web", mine, null);
+  // Desktop hands over to Cloud cron: a fresh Cloud-only list, then light pings.
+  const cron = at("Cloud", { ...mine, source: "cloud" }, desktop.nextSynced);
+  expect(cron.isDeep).toBe(true);
+  expect(Object.keys(cron.nextSynced.sweepThreads)).toEqual(["thr_cloud"]);
+  // The phone moves the focus from project A to B under the same label.
+  for (const pinnedOnly of [true, false]) {
+    let prev = cron.nextSynced;
+    for (const projectIds of [["pa"], ["pb"]]) {
+      const moved = at(
+        "Cloud",
+        { source: "cloud", pinnedOnly, projectIds },
+        prev,
+      );
+      expect(moved.isDeep).toBe(true);
+      expect(moved.text).toContain("Focus: Cloud");
+      prev = moved.nextSynced;
+      expect(
+        at("Cloud", { source: "cloud", pinnedOnly, projectIds }, prev).isDeep,
+      ).toBe(false);
+    }
+  }
+  // A renamed project only re-sends the label.
+  const renamed = at("pinned threads in Site", mine, desktop.nextSynced);
+  expect([
+    renamed.isDeep,
+    renamed.text.includes("Focus: pinned threads in Site"),
+  ]).toEqual([false, true]);
+  // The key survives a round trip, and a snapshot from before it compares labels.
+  const synced = syncedStateSchema.parse(
+    JSON.parse(JSON.stringify(cron.nextSynced)),
+  );
+  expect(synced.focusKey).toBe(cron.nextSynced.focusKey);
+  const { focusKey: _, ...old } = desktop.nextSynced;
+  expect(
+    at("pinned threads in Web", mine, syncedStateSchema.parse(old)).isDeep,
+  ).toBe(false);
+  expect(at("Cloud", { ...mine, source: "cloud" }, old).isDeep).toBe(true);
 });

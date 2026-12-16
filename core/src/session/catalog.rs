@@ -18,6 +18,8 @@ const CATALOG_REFRESH_TTL: Duration = Duration::from_secs(60);
 const SLOW_CATALOG_PROBE_MS: u64 = 5_000;
 /// Cap `/v1/capabilities` probing below the app's 30 s HTTP timeout so slow CLIs never fail the whole request.
 const CAPABILITIES_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a start waits for a model list to follow a family (`followed`): past it, the model stays as asked.
+const FOLLOW_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What starting Claude with an exact model its catalog omits found for that model (#1059).
 #[derive(Clone)]
@@ -215,7 +217,8 @@ impl Manager {
             "capabilities":{"settings":true,"updates":false},
             "sessionCount":sessions.len(),"agents":local.agent_counts(),"sessions":summaries,
             "terminals":self.terminals.summary(),"previews":{"lastActivity":self.previews.last_activity()},
-            "mac":{"waiting":self.mac.waiting()}})
+            "mac":{"waiting":self.mac.waiting()},
+            "vm":{"running":self.mac.vm_running(),"lastActivity":self.mac.vm_last()}})
     }
 
     /// The latest 1,000 sessions, newest activity first. Prompts, receipts and records stay
@@ -262,6 +265,36 @@ impl Manager {
 
     pub(super) async fn model_catalog(&self, kind: runtime::Kind) -> Result<Vec<runtime::Model>> {
         self.catalog(kind, CachePolicy::Standard, false).await
+    }
+
+    /// The model a start runs (ADR 20261214-222358): a family name (`astra`), or a pick the caller follows (a loop's,
+    /// unless pinned), runs as the newest of its family this harness lists here. Any other pick, a family the list
+    /// lacks, or a list that can't be read in time stays as asked, so a start never waits long or fails for this.
+    /// Only Codex and Antigravity need a bare name resolved: Claude Code takes its own, and `default` is no family. A
+    /// followed version moves up only to one that takes `reasoning`, as Local runs do.
+    pub async fn followed(
+        &self,
+        harness: Option<runtime::Kind>,
+        model: String,
+        follow: bool,
+        reasoning: Option<&str>,
+    ) -> String {
+        let kind = harness.unwrap_or(self.config.default_harness);
+        let named = !model.contains('-')
+            && model != "default"
+            && matches!(kind, runtime::Kind::Codex | runtime::Kind::Antigravity);
+        if !follow && !named {
+            return model;
+        }
+        let listed = tokio::time::timeout(FOLLOW_TIMEOUT, self.model_catalog(kind)).await;
+        let models = listed.ok().and_then(Result::ok).unwrap_or_default();
+        let takes = |newer: &String| {
+            let levels = runtime::reasoning_levels(kind, &models, newer);
+            reasoning.is_none_or(|r| levels.is_none_or(|levels| levels.contains(&r)))
+        };
+        runtime::follow_model(&models, &model)
+            .filter(|newer| named || takes(newer))
+            .unwrap_or(model)
     }
 
     pub(super) async fn saved_catalog(&self, kind: runtime::Kind) -> Result<Vec<runtime::Model>> {
@@ -681,6 +714,7 @@ impl Manager {
                     harness["reasoning_levels"] =
                         json!([runtime::PI_REASONING_LEVELS, &["max"]].concat());
                     harness["provider_selection"] = json!(true);
+                    harness["teleport_provider"] = json!(true);
                     harness["steer"] = json!(true);
                     harness["compact"] = json!(true);
                     harness["service_tier"] = json!(false);
@@ -830,6 +864,7 @@ mod tests {
             model: "test-model".into(),
             reasoning_levels: vec!["high".into()],
             service_tiers: vec![],
+            hidden: false,
         }]
     }
 

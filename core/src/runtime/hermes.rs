@@ -834,6 +834,7 @@ fn parse_session_models(session: &Value) -> Vec<Model> {
             model,
             reasoning_levels: levels.clone(),
             service_tiers: Vec::new(),
+            hidden: false,
         })
         .collect()
 }

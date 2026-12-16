@@ -21,7 +21,7 @@ import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { sanitizeInheritedChildProcessEnv } from "./index.js";
+import { findCliExecutable, sanitizeInheritedChildProcessEnv } from "./index.js";
 import { readProcessIdentity } from "./process-info.js";
 import { hermesHome } from "./windows.js";
 
@@ -1871,12 +1871,6 @@ const ENGINE_DISPLAY_NAMES: Record<DownloadableLocalEngineId, string> = {
 const engineStartInFlight = new Map<DownloadableLocalEngineId, Promise<boolean>>();
 const ensuredOllamaContextModels = new Set<string>();
 
-function ollamaModelIdFromSpec(model: string | null | undefined): string | null {
-  const match = model?.trim().match(/^(?:custom:)?ollama[:/](.+)$/iu);
-  const id = match?.[1]?.trim();
-  return id ? id : null;
-}
-
 /** Modern Ollama (>= 0.14) picks a large VRAM-based default context on >= 48 GB machines. */
 const OLLAMA_VRAM_CTX_MIN_VERSION = "0.14.0";
 
@@ -1965,11 +1959,10 @@ export async function ensureLocalEngineForModel(
   if (!started) {
     throw new Error(`Could not start ${ENGINE_DISPLAY_NAMES[engine]}.`);
   }
+  // Only probe llama.cpp on explicit selection. Sending must stay stoppable while the model loads.
   if (engine === "ollama") {
-    const ollamaModelId = ollamaModelIdFromSpec(model);
-    if (ollamaModelId) {
-      await ensureOllamaModelContextBestEffort(ollamaModelId, signal).catch(() => {});
-    }
+    const id = model?.trim().match(/^(?:custom:)?ollama[:/](.+)$/iu)?.[1]?.trim();
+    if (id) await ensureOllamaModelContextBestEffort(id, signal).catch(() => {});
   }
   return engine;
 }
@@ -1989,10 +1982,12 @@ async function startLocalEngineUncached(
       return (await fetchJson(`${origin}/api/tags`, options)) !== null;
     }
     if (await waitForUrlOk(`${origin}/api/tags`, 500, signal)) return true;
+    if (signal?.aborted) return false;
     const bin = findOnPath("ollama");
+    let server: ChildProcess | undefined;
     if (bin) {
       const ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3));
-      const child = spawn(bin, ["serve"], {
+      server = spawn(bin, ["serve"], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
@@ -2004,18 +1999,28 @@ async function startLocalEngineUncached(
               : undefined,
         ),
       });
-      child.unref();
+      // waitForUrlOk watches startup. A late spawn error still needs a listener.
+      server.on("error", () => {});
+      server.unref();
     } else if (process.platform === "darwin" && existsSync("/Applications/Ollama.app")) {
       const child = spawn("open", ["-a", "Ollama"], {
         detached: true,
         stdio: "ignore",
         env: localEngineEnv(),
       });
+      child.on("error", () => {});
       child.unref();
     } else {
       throw new Error("Ollama is not installed.");
     }
-    return waitForUrlOk(`${origin}/api/tags`, 10_000, signal);
+    const url = `${origin}/api/tags`;
+    if (await waitForUrlOk(url, 30_000, signal, server)) return true;
+    if (signal?.aborted) return false;
+    // Another instance may have won the port while our child was starting.
+    if (await waitForUrlOk(url, 500, signal)) return true;
+    throw new Error(server && (server.exitCode !== null || server.signalCode !== null || !server.pid)
+      ? "Ollama exited during startup. Check that Ollama can start on this computer."
+      : "Ollama did not respond within 30 seconds. Wait for it to start and try again.");
   }
   if (engine === "lmstudio") {
     if (await waitForUrlOk("http://127.0.0.1:1234/v1/models", 500, signal)) return true;
@@ -2038,7 +2043,8 @@ export async function startLocalEngine(
   engine: DownloadableLocalEngineId,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  if (signal) return startLocalEngineUncached(engine, signal);
+  if (signal?.aborted) return false;
+  if (signal && engine !== "ollama") return startLocalEngineUncached(engine, signal);
   let pending = engineStartInFlight.get(engine);
   if (!pending) {
     pending = startLocalEngineUncached(engine).finally(() => {
@@ -2046,7 +2052,13 @@ export async function startLocalEngine(
     });
     engineStartInFlight.set(engine, pending);
   }
-  return pending;
+  if (!signal) return pending;
+  // A cancelled download stops waiting without cancelling another caller's server.
+  return new Promise<boolean>((resolve, reject) => {
+    const cancel = () => resolve(false);
+    signal.addEventListener("abort", cancel, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+  });
 }
 
 let managedLlamaStartInFlight: Promise<boolean> | null = null;
@@ -2164,6 +2176,8 @@ async function stopManagedLlamaServerNow(onlyFromDir?: string): Promise<void> {
   }
 }
 
+let managedLlamaChild: ChildProcess | undefined;
+
 function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
   const stop = managedLlamaShutdown.signal;
   return queueManagedLlama(() =>
@@ -2187,9 +2201,16 @@ async function startManagedLlamaServerNow(
     const child = spawn(bin, args, {
       cwd: dirname(bin),
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
       env: localEngineEnv(),
+    });
+    // The router forwards worker diagnostics on stdout. Keep no log text.
+    child.stdout.resume();
+    if ("unref" in child.stdout && typeof child.stdout.unref === "function") child.stdout.unref();
+    managedLlamaChild = child;
+    child.once("close", () => {
+      if (managedLlamaChild === child) managedLlamaChild = undefined;
     });
     child.on("error", () => {});
     child.unref();
@@ -2738,12 +2759,102 @@ async function assertLmStudioCanLoad(
   );
 }
 
+function loadFailureHint(text: string): string | undefined {
+  if (/out of (?:device )?memory|outofdevicememory|cannot allocate memory|bad allocation|requires more system memory|insufficient memory/iu.test(text)) {
+    return "There is not enough memory. Close other models or choose a smaller model.";
+  }
+  if (/gguf_init.*(?:failed to read|invalid)|invalid (?:gguf|magic)|unexpected end of file/iu.test(text)) {
+    return "The model file appears incomplete or damaged. Download it again.";
+  }
+  return undefined;
+}
+
+async function checkModelLoad(
+  engine: "llamacpp" | "ollama",
+  model: string,
+  signal?: AbortSignal,
+  port = LLAMACPP_PORT,
+): Promise<void> {
+  const llama = engine === "llamacpp";
+  const name = ENGINE_DISPLAY_NAMES[engine];
+  const output = llama && port === LLAMACPP_PORT ? managedLlamaChild?.stdout : null;
+  let hint: string | undefined;
+  let tail = "";
+  const observe = (chunk: Buffer) => {
+    if (hint) return;
+    const text = tail + chunk.toString();
+    hint = loadFailureHint(text);
+    tail = text.slice(-256);
+  };
+  output?.on("data", observe);
+  try {
+    // The router acknowledges /models/load before loading. Tokenizing waits for
+    // the selected worker without generating a reply. Ollama accepts an empty prompt.
+    const url = llama ? `http://127.0.0.1:${port}/tokenize` : `${ollamaOrigin()}/api/generate`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(llama ? { model, content: "hi" } : { model, stream: false }),
+      signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
+    });
+    const text = await response.text();
+    if (response.ok) {
+      try {
+        const result = JSON.parse(text);
+        if (llama ? Array.isArray(result?.tokens) : result?.done === true) return;
+      } catch {
+        throw new LocalModelLoadError(`${name} returned an invalid response while loading ${model}.`, false);
+      }
+    }
+    hint ??= loadFailureHint(text);
+    throw new LocalModelLoadError(
+      hint ?? `${name} could not load ${model}. Check the model in ${name} or choose another model.`,
+      false,
+    );
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof LocalModelLoadError) throw error;
+    const timeout = error instanceof Error && error.name === "TimeoutError";
+    throw new LocalModelLoadError(hint ?? (timeout
+      ? `${name} did not finish loading ${model} within two minutes.`
+      : `${name} disconnected while loading ${model}. Restart ${name} and try again.`), false);
+  } finally {
+    output?.off("data", observe);
+  }
+}
+
+async function verifyLlamaLoad(model: string, signal?: AbortSignal): Promise<void> {
+  const stop = managedLlamaShutdown.signal;
+  const active = signal ? AbortSignal.any([signal, stop]) : stop;
+  let receivedList = false;
+  for (const port of [LLAMACPP_PORT, 8080]) {
+    const list = await fetchJson<{ data?: { id: string; status?: { value?: string } }[] }>(
+      `http://127.0.0.1:${port}/v1/models`, { timeoutMs: 2_000, signal: active },
+    );
+    active.throwIfAborted();
+    if (!Array.isArray(list?.data)) continue;
+    receivedList = true;
+    const entry = list.data.find((item) => item.id === model);
+    if (!entry) continue;
+    // Standalone servers have already loaded their model and do not report router status.
+    if (!entry.status?.value || entry.status.value === "loaded") return;
+    // Our router holds one model. Leave switching to the actual prompt if another model is in use.
+    if (list.data.some((item) => item.id !== model &&
+      (item.status?.value === "loaded" || item.status?.value === "loading"))) return;
+    return checkModelLoad("llamacpp", model, active, port);
+  }
+  throw new LocalModelLoadError(receivedList
+    ? "llama.cpp no longer lists this model. Refresh the model list."
+    : "Could not read the llama.cpp model list. Check that the server is running.", false);
+}
+
 /** Verifies an already-downloaded external engine model can actually load before selecting it. */
 export async function verifyLocalModelLoadable(
   engine: LocalEngineId,
   modelId: string,
   options: { starter?: StarterLocalModel; signal?: AbortSignal } = {},
 ): Promise<void> {
+  if (engine === "llamacpp") return verifyLlamaLoad(modelId, options.signal);
   if (engine === "lmstudio") {
     const raw = await probeLmStudioRaw(1_500);
     if (!raw.running) {
@@ -2781,6 +2892,9 @@ export async function verifyLocalModelLoadable(
   }
   if (engine === "ollama" && options.starter) {
     await ensureOllamaContext(modelId, options.starter.contextWindow, options.signal);
+  }
+  if (engine === "ollama" && isLocalOrigin(ollamaOrigin())) {
+    await checkModelLoad("ollama", modelId, options.signal);
   }
 }
 
@@ -3077,9 +3191,11 @@ function findExistingProviderKeys(yaml: string): Set<string> {
  * settings or user-configured entries.
  */
 export async function syncHermesLocalProvidersConfig(
-  detection: LocalInferenceState,
-  configPath = join(hermesHome(), "config.yaml"),
+  detection?: LocalInferenceState,
+  configPath = findCliExecutable("hermes") ? join(hermesHome(), "config.yaml") : undefined,
 ): Promise<boolean> {
+  if (!configPath) return false;
+  detection ??= await detectLocalInference({ autoStartManaged: true });
   const dir = dirname(configPath);
   if (!existsSync(dir)) {
     if (detection.models.length === 0) return false;

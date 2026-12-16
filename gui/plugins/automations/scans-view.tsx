@@ -136,8 +136,12 @@ export function ScansView() {
   }, [rpc]);
   const free = plan === "free";
   const upgrade = (kind: ScanKind) => free && state !== null && state[kind].used;
+  // The iOS and Android app never points at buying (App Review 3.1.3(f)).
+  const native = "cloudroomNative" in window;
+  const upgradeLabel = native ? "Paid plans only" : "Upgrade to scan";
   const start = (kind: ScanKind, confirmed = false) => {
     if (upgrade(kind)) {
+      if (native) return;
       rpc.call("scans_upgrade_clicked", null).catch(() => {});
       return navigate.openUrl("https://www.cloudroom.dev/billing?from=scans");
     }
@@ -166,7 +170,7 @@ export function ScansView() {
       kind,
       running: running !== null,
       disabled: running === null && (starting !== null || plan === undefined || state === null || (kind === "workflow" && !agents?.length)),
-      cta: running ? "Open your scan" : upgrade(kind) ? "Upgrade to scan" : starting === kind ? "Starting…" : kind === "workflow" ? "Scan my workflow" : "Cyber scan",
+      cta: running ? "Open your scan" : upgrade(kind) ? upgradeLabel : starting === kind ? "Starting…" : kind === "workflow" ? "Scan my workflow" : "Cyber scan",
       onClick: () => (running ? navigate.toThread(running) : start(kind)),
     };
   };

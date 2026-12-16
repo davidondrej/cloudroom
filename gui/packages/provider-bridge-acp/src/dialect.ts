@@ -3,7 +3,9 @@ import type { DeltaItemShape } from "@cloudroom/provider-bridge-protocol";
 import { basename } from "node:path";
 import { z } from "zod";
 import {
+  ANTIGRAVITY_EXECUTOR_ERROR_PREFIX,
   ANTIGRAVITY_VERIFY_NOTICE,
+  antigravityExecutorError,
   antigravityVerifyError,
   moveAntigravitySession,
   prepareAntigravityLaunch,
@@ -112,7 +114,7 @@ export interface AcpDialect {
   // A held notice that is no limit: the turn fails with this error instead. `agent` is the agent's PID and HOME.
   noticeError?(notice: string, agent: { pid: number | undefined; home: string | undefined }): string | undefined;
   // False once a held reply can no longer become a limit notice, so it streams as it comes.
-  mayBeLimitNotice?(reply: string): boolean;
+  mayBeLimitNotice?(reply: string, raw?: string): boolean;
   // A clearer error when the agent fails to start; `command` is the launched executable.
   startError?(message: string, command: string): string | undefined;
   // Hold a recognized diagnostic until the prompt settles. Only replace it on a matching RPC failure.
@@ -121,6 +123,8 @@ export interface AcpDialect {
     message: string;
     httpStatus: number | undefined;
   }): string | undefined;
+  // Turns a final assistant message at `end_turn` into a turn failure, even after earlier tool calls.
+  endTurnError?(reply: string): string | undefined;
   // A clearer error when a turn fails with an opaque JSON-RPC error response.
   formatTurnError?(message: string): string | undefined;
   // Switch model/reasoning in place via session/set_model without tearing down the session.
@@ -453,6 +457,7 @@ export function compactionOutcomeForEndTurn(
     const rest = text.replace(/^\s*⚠?\s*/u, "");
     if (
       dialect.limitNotices?.some((notice) => rest.startsWith(notice)) ||
+      dialect.endTurnError?.(text) !== undefined ||
       ANTIGRAVITY_COMPACTION_FAILURE_PATTERN.test(text)
     ) {
       return { status: "failed", error: text };
@@ -669,14 +674,28 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   defaultReasoningLevel: "high",
   // agy 1.5.12 lists no models when its own model list failed to load, yet takes one a second later, effort included.
   unlistedModelConfigId: "model",
-  // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
-  // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
-  limitNotices: ["Individual quota reached", "Third-party quota reached", ANTIGRAVITY_VERIFY_NOTICE],
+  // agy reports its quota and executor errors as plain replies ("⚠ Individual quota reached. …",
+  // "⚠ agent executor error: …"), not ACP errors, so hold them at turn start and check `endTurnError` after tool calls.
+  limitNotices: [
+    "Individual quota reached",
+    "Third-party quota reached",
+    ANTIGRAVITY_VERIFY_NOTICE,
+    ANTIGRAVITY_EXECUTOR_ERROR_PREFIX,
+  ],
   limitError: antigravityLimitError,
-  // Only the notice alone is Google's check: a reply that goes on after it streams as it comes.
-  mayBeLimitNotice: (reply) => !reply.startsWith(ANTIGRAVITY_VERIFY_NOTICE) || reply.trim() === ANTIGRAVITY_VERIFY_NOTICE,
-  noticeError: (notice, agent) =>
-    notice.trim() === ANTIGRAVITY_VERIFY_NOTICE ? antigravityVerifyError(agent) : undefined,
+  // Only the notice alone is Google's check or executor failure: a reply that goes on after it streams as it comes.
+  // Executor errors require the leading "⚠" just like Core's `antigravity::executor_error` and `endTurnError`.
+  mayBeLimitNotice: (reply, raw) =>
+    (!reply.startsWith(ANTIGRAVITY_VERIFY_NOTICE) || reply.trim() === ANTIGRAVITY_VERIFY_NOTICE) &&
+    (!reply.startsWith(ANTIGRAVITY_EXECUTOR_ERROR_PREFIX) ||
+      (!reply.trim().includes("\n") && (raw === undefined || /^\s*⚠/u.test(raw)))),
+  noticeError: (notice, agent) => {
+    const trimmed = notice.trim();
+    if (trimmed === ANTIGRAVITY_VERIFY_NOTICE) return antigravityVerifyError(agent);
+    if (trimmed.startsWith(ANTIGRAVITY_EXECUTOR_ERROR_PREFIX)) return trimmed;
+    return undefined;
+  },
+  endTurnError: antigravityExecutorError,
 };
 
 // Agent Zero runs on its own server and reaches the thread's folder only through its `a0` bridge's host tools, which

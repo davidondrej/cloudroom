@@ -1,14 +1,21 @@
 // @vitest-environment jsdom
 
 import { createStore } from "jotai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closePanesForThreadsAtom,
   maximizedPaneIdAtom,
   MAXIMIZED_PANE_STORAGE_KEY,
   splitLayoutAtom,
 } from "./atoms";
-import { countPanes, findPaneByThread, splitPane } from "./ops";
+import { openPaneContentInSplit } from "./openPaneContentInSplit";
+import { openThreadInSplit } from "./openThreadInSplit";
+import {
+  countPanes,
+  findPaneByContent,
+  findPaneByThread,
+  splitPane,
+} from "./ops";
 import { serializeSplitLayout, SPLIT_LAYOUT_STORAGE_KEY } from "./persistence";
 import type { SplitLayout } from "./types";
 
@@ -188,5 +195,125 @@ describe("closePanesForThreadsAtom", () => {
       focusedRoute: null,
     });
     expect(countPanes(store.get(splitLayoutAtom)!.root)).toBe(2);
+  });
+});
+
+describe("openPaneContentInSplit and openThreadInSplit", () => {
+  function eightPaneLayout(): SplitLayout {
+    let layout = singlePane("thread-1");
+    for (let i = 2; i <= 8; i += 1) {
+      layout = splitPane(layout, layout.focusedPaneId, "right", {
+        kind: "thread",
+        projectId: "project-1",
+        threadId: `thread-${i}`,
+      });
+    }
+    return layout;
+  }
+
+  it("opens plugin-panel content in a split, focuses existing ignoring subPath, and respects the cap", () => {
+    const store = createStore();
+    const navigate = vi.fn();
+    store.set(splitLayoutAtom, singlePane("thread-1"));
+
+    openPaneContentInSplit({
+      store,
+      navigate,
+      content: {
+        kind: "plugin-panel",
+        pluginId: "notes",
+        panelPath: "notes",
+        subPath: "a.md",
+      },
+      route: "/plugins/notes/notes/a.md",
+      enabled: true,
+    });
+    expect(countPanes(store.get(splitLayoutAtom)!.root)).toBe(2);
+    expect(navigate).toHaveBeenLastCalledWith("/plugins/notes/notes/a.md");
+
+    // Re-opening the same plugin panel with a different subPath focuses the existing pane.
+    openPaneContentInSplit({
+      store,
+      navigate,
+      content: {
+        kind: "plugin-panel",
+        pluginId: "notes",
+        panelPath: "notes",
+        subPath: "b.md",
+      },
+      route: "/plugins/notes/notes/b.md",
+      enabled: true,
+    });
+    expect(countPanes(store.get(splitLayoutAtom)!.root)).toBe(2);
+    expect(navigate).toHaveBeenLastCalledWith("/plugins/notes/notes/b.md", {
+      replace: true,
+    });
+
+    // At the 8-pane cap, replaces the focused pane instead of growing past 8.
+    store.set(splitLayoutAtom, eightPaneLayout());
+    openPaneContentInSplit({
+      store,
+      navigate,
+      content: { kind: "new-thread" },
+      route: "/",
+      enabled: true,
+    });
+    const atCap = store.get(splitLayoutAtom)!;
+    expect(countPanes(atCap.root)).toBe(8);
+    expect(findPaneByContent(atCap.root, { kind: "new-thread" })?.paneId).toBe(
+      atCap.focusedPaneId,
+    );
+    expect(navigate).toHaveBeenLastCalledWith("/");
+  });
+
+  it("openThreadInSplit delegates through the shared open helper with exact route and compact handling", () => {
+    const store = createStore();
+    const navigate = vi.fn();
+    store.set(splitLayoutAtom, twoPanes());
+
+    // Already open: focuses existing pane and navigates with replace: true.
+    openThreadInSplit({
+      store,
+      navigate,
+      projectId: "project-1",
+      threadId: "thread-1",
+      isCompact: false,
+    });
+    expect(store.get(splitLayoutAtom)?.focusedPaneId).toBe("pane-1");
+    expect(navigate).toHaveBeenLastCalledWith(
+      "/projects/project-1/threads/thread-1",
+      {
+        replace: true,
+      },
+    );
+
+    // New thread: splits right and calls navigate with a single argument.
+    navigate.mockClear();
+    openThreadInSplit({
+      store,
+      navigate,
+      projectId: "project-1",
+      threadId: "thread-9",
+      isCompact: false,
+    });
+    expect(countPanes(store.get(splitLayoutAtom)!.root)).toBe(3);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate.mock.calls[0]).toEqual([
+      "/projects/project-1/threads/thread-9",
+    ]);
+
+    // Compact viewport: plain-navigates without modifying layout.
+    const beforeCompact = store.get(splitLayoutAtom);
+    openThreadInSplit({
+      store,
+      navigate,
+      projectId: "project-1",
+      threadId: "thread-10",
+      isCompact: true,
+    });
+    expect(store.get(splitLayoutAtom)).toBe(beforeCompact);
+    expect(navigate).toHaveBeenLastCalledWith(
+      "/projects/project-1/threads/thread-10",
+    );
   });
 });

@@ -170,4 +170,54 @@ describe("CloudSync agent pins", () => {
       );
     });
   });
+
+  it("delivers remote awake nudges for applied rows even when a later row in the page fails, and skips initial backfill", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-sync-awake" });
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: "/tmp/sync-awake" });
+      const nudged: string[][] = [];
+      let rows: ThreadChange[] = [makeRow({ thread: "thr_init", session: "cr_init", project: project.id, sandbox: "awake" })];
+      const sandboxes = {
+        account: async () => ({ userId: "user_1" }),
+        followsThreads: async () => true,
+        noteRemoteAwake: (ids: Iterable<string>) => { nudged.push([...ids]); },
+        threads: async (): Promise<ThreadPage> => ({
+          threads: rows,
+          next: "2026-11-21T19:00:00.000Z~",
+          more: false,
+          recheck_ms: 3_600_000,
+          recheck_offline_ms: 600_000,
+        }),
+      } as unknown as SandboxDirectory;
+      const sync = new CloudSync(harness.deps, {
+        sandboxes,
+        threadStates: new CloudThreadStates(join(harness.deps.config.dataDir, "cloudroom-thread-state.json")),
+        me: async () => "tag_1234567890ab",
+        quietly: (_id, apply) => apply(),
+        isHome: () => true,
+        restoredSince: () => false,
+        detach: () => {},
+        adopted: () => {},
+        resendLabel: () => {},
+      });
+
+      // Initial full sync (`first: true`) must not fire remote-wake nudges.
+      await sync.run();
+      expect(nudged).toEqual([]);
+
+      // Incremental sync: first row applies cleanly, second row throws; first row still triggers noteRemoteAwake.
+      rows = [
+        makeRow({ thread: "thr_ok_awake", session: "cr_ok", project: project.id, sandbox: "awake", updated_at: "2026-11-21T20:00:00.000Z" }),
+        makeRow({ thread: "thr_fail", session: "cr_fail", project: project.id, sandbox: "awake", updated_at: "2026-11-21T20:01:00.000Z" }),
+      ];
+      const realTx = harness.db.transaction.bind(harness.db);
+      let txCount = 0;
+      harness.db.transaction = ((...args: Parameters<typeof harness.db.transaction>) => {
+        if (++txCount === 2) throw new Error("SQLITE_BUSY");
+        return realTx(...args);
+      }) as typeof harness.db.transaction;
+      await sync.run();
+      expect(nudged).toEqual([["thr_ok_awake"]]);
+    });
+  });
 });

@@ -1,25 +1,15 @@
 import { getThreadRoutePath } from "@/lib/route-paths";
-import { decideThreadDrop } from "@/lib/split-drag";
-import { splitLayoutAtom } from "./atoms";
 import {
-  countPanes,
-  findPaneByThread,
-  MAX_PANES,
-  replacePaneContent,
-  setFocus,
-  splitPane,
-  type PaneContent,
-  type SplitLayout,
-} from "./index";
+  openPaneContentInSplit,
+  type SplitLayoutStore,
+} from "./openPaneContentInSplit";
 
-interface SplitLayoutStore {
-  get(atom: typeof splitLayoutAtom): SplitLayout | null;
-  set(atom: typeof splitLayoutAtom, value: SplitLayout): void;
-}
-
-interface OpenThreadInSplitArgs {
+export interface OpenThreadInSplitArgs {
   store: SplitLayoutStore;
-  navigate: (route: string, options?: { replace?: boolean }) => void;
+  navigate: (
+    route: string,
+    options?: { replace?: boolean },
+  ) => void | Promise<void>;
   projectId: string;
   threadId: string;
   isCompact: boolean;
@@ -32,33 +22,11 @@ export function openThreadInSplit({
   threadId,
   isCompact,
 }: OpenThreadInSplitArgs): void {
-  const route = getThreadRoutePath({ projectId, threadId });
-  const layout = store.get(splitLayoutAtom);
-  if (isCompact || layout === null) {
-    navigate(route);
-    return;
-  }
-  const existing = findPaneByThread(layout.root, threadId);
-  if (existing !== null) {
-    const next = setFocus(layout, existing.paneId);
-    if (next !== layout) {
-      store.set(splitLayoutAtom, next);
-    }
-    navigate(route, { replace: true });
-    return;
-  }
-  const decision = decideThreadDrop({
-    zone: "right",
-    threadAlreadyOpen: false,
-    atMaxPanes: countPanes(layout.root) >= MAX_PANES,
+  openPaneContentInSplit({
+    store,
+    navigate,
+    content: { kind: "thread", projectId, threadId },
+    route: getThreadRoutePath({ projectId, threadId }),
+    enabled: !isCompact,
   });
-  const content: PaneContent = { kind: "thread", projectId, threadId };
-  const next =
-    decision.zone === "center"
-      ? replacePaneContent(layout, layout.focusedPaneId, content)
-      : splitPane(layout, layout.focusedPaneId, "right", content);
-  if (next !== layout) {
-    store.set(splitLayoutAtom, next);
-  }
-  navigate(route);
 }

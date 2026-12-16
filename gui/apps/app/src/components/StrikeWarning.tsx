@@ -1,21 +1,21 @@
 import { useRef, useState, type ReactNode } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { useQueryClient } from "@tanstack/react-query";
 import { emptyPromptDraftState } from "@cloudroom/client-core";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { usePortalScopeProps } from "@cloudroom/shared-ui/lib/portal-scope";
-import { canTeleportLocalThread } from "@/components/thread/ThreadActionsMenu";
+import { canTeleportLocalThread, CURSOR_ONE_WAY, oneWayToLocal } from "@/components/thread/ThreadActionsMenu";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
-import { appToast } from "@/components/ui/app-toast";
+import { useTeleportDirection, useTeleportLocal } from "@/hooks/queries/cloudroom-queries";
+import { useThread } from "@/hooks/queries/thread-queries";
 import { useBrowserDimmingModal } from "@/hooks/useBrowserDimmingModal";
 import { useThisComputer } from "@/hooks/useHostDaemon";
-import { useThread } from "@/hooks/queries/thread-queries";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import { useLocalHandoff, usePopupSlot, useStrikeWarning, type LocalHandoff } from "@/lib/popups";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
+import { getThreadDisplayTitle } from "@/lib/thread-title";
 
 const TERMS_URL = "https://www.cloudroom.dev/terms";
 
@@ -55,13 +55,22 @@ async function lastUserPrompt(threadId: string): Promise<string> {
 function LocalHandoffBand({ handoff, dismiss }: { handoff: LocalHandoff; dismiss: () => void }) {
   const scope = usePortalScopeProps();
   const navigate = useRouteNavigate();
-  const queryClient = useQueryClient();
   const setRootComposeProjectId = useSetRootComposeProjectId();
   const computer = useThisComputer();
   const machine = computer.replace(/^this\s+/i, "");
-  const threadQuery = useThread(handoff.threadId ?? "", { enabled: Boolean(handoff.threadId) });
+  const threadId = handoff.threadId ?? "";
+  const threadQuery = useThread(threadId);
   const thread = threadQuery.data ?? null;
   const canTeleport = Boolean(thread && canTeleportLocalThread(thread));
+  const movingToLocal = useTeleportDirection(thread ?? { id: threadId }) === "local";
+  const openThread = () => {
+    if (thread) navigate(getThreadRoutePath({ projectId: thread.projectId, threadId: thread.id }));
+  };
+  const teleport = useTeleportLocal(threadId, thread ? {
+    threadName: getThreadDisplayTitle(thread),
+    computer,
+    openThread,
+  } : undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -69,27 +78,22 @@ function LocalHandoffBand({ handoff, dismiss }: { handoff: LocalHandoff; dismiss
     if (!thread) { dismiss(); return; }
     if (thread.executionTarget === "local") {
       dismiss();
-      navigate(getThreadRoutePath({ projectId: thread.projectId, threadId: thread.id }));
+      openThread();
+      return;
+    }
+    if (canTeleport) {
+      if (!movingToLocal) teleport.mutate();
+      dismiss();
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      if (canTeleport) {
-        const { conflicts } = await sdk.cloudroom.teleportLocal(thread.id);
-        dismiss();
-        void queryClient.invalidateQueries();
-        appToast.success(conflicts
-          ? `Moved to ${computer}. ${conflicts} files could not be merged safely; the cloud versions are in .cloudroom/teleport/.`
-          : `Moved to ${computer}.`);
-        navigate(getThreadRoutePath({ projectId: thread.projectId, threadId: thread.id }));
-      } else {
-        const text = await lastUserPrompt(thread.id);
-        if (text) getPromptDraftAccessor({ kind: "new-thread" }).setDraft({ ...emptyPromptDraftState(), text });
-        setRootComposeProjectId(thread.projectId);
-        dismiss();
-        navigate(getRootComposeRoutePath());
-      }
+      const text = await lastUserPrompt(thread.id);
+      if (text) getPromptDraftAccessor({ kind: "new-thread" }).setDraft({ ...emptyPromptDraftState(), text });
+      setRootComposeProjectId(thread.projectId);
+      dismiss();
+      navigate(getRootComposeRoutePath());
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : "Could not switch this thread to Local.");
     } finally {
@@ -133,6 +137,7 @@ function LocalHandoffBand({ handoff, dismiss }: { handoff: LocalHandoff; dismiss
                   <span className="ml-auto text-[13px] text-muted-foreground">{canTeleport ? "keeps chat & files" : "new Local thread"}</span>
                 </li>
               </ul>
+              {canTeleport && thread && oneWayToLocal(thread) && <p className="mt-4 text-[13px] text-muted-foreground">{CURSOR_ONE_WAY}</p>}
               {error && <p className="mt-4 text-[13px] text-destructive-text">{error}</p>}
               <div className="mt-7 flex items-center gap-6">
                 <Button type="button" className="h-11 gap-2 px-6 text-[15px] font-semibold" disabled={busy || (Boolean(handoff.threadId) && threadQuery.isLoading)} onClick={() => void switchToLocal()}>

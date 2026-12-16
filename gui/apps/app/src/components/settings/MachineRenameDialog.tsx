@@ -1,4 +1,10 @@
-import { useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+} from "react";
 import type { Host } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -9,37 +15,68 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
+import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
-import { useRenameDialogAutoFocus } from "@/components/dialogs/useRenameDialogAutoFocus.js";
+import { useRenameHost } from "@/hooks/mutations/host-mutations";
+import { getMutationErrorMessage } from "@/lib/mutation-errors";
 
 const HOST_NAME_MAX_LENGTH = 100;
 
 interface MachineRenameDialogProps {
   target: Host | null;
-  pending: boolean;
-  errorMessage: string | null;
   onOpenChange: (open: boolean) => void;
-  onRename: (host: Host, name: string) => void;
 }
 
 export function MachineRenameDialog({
   target,
-  pending,
-  errorMessage,
   onOpenChange,
-  onRename,
 }: MachineRenameDialogProps) {
-  const { inputRef, handleOpenAutoFocus } = useRenameDialogAutoFocus();
+  const renameHost = useRenameHost();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const isPointerCoarse = usePointerCoarse();
+  const handleOpenAutoFocus = useCallback(
+    (event: Event) => {
+      event.preventDefault();
+      if (isPointerCoarse) return;
+
+      const input = inputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    },
+    [isPointerCoarse],
+  );
+  const errorMessage = renameHost.isError
+    ? getMutationErrorMessage({
+        error: renameHost.error,
+        fallbackMessage: "Couldn't rename the machine.",
+      })
+    : null;
+
   return (
-    <Dialog open={target !== null} onOpenChange={onOpenChange}>
+    <Dialog
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open && !renameHost.isPending) {
+          renameHost.reset();
+          onOpenChange(false);
+        }
+      }}
+    >
       <DialogContent onOpenAutoFocus={handleOpenAutoFocus}>
         {target ? (
           <MachineRenameDialogContent
             key={target.id}
             target={target}
-            pending={pending}
+            pending={renameHost.isPending}
             errorMessage={errorMessage}
-            onRename={onRename}
+            onRename={(host, name) =>
+              renameHost.mutate(
+                { hostId: host.id, name },
+                { onSuccess: () => onOpenChange(false) },
+              )
+            }
             inputRef={inputRef}
           />
         ) : null}
@@ -59,7 +96,7 @@ function MachineRenameDialogContent({
   pending: boolean;
   errorMessage: string | null;
   onRename: (host: Host, name: string) => void;
-  inputRef: ReturnType<typeof useRenameDialogAutoFocus>["inputRef"];
+  inputRef: RefObject<HTMLInputElement | null>;
 }) {
   const [nextName, setNextName] = useState(target.name);
 

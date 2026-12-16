@@ -32,6 +32,7 @@ import { agentSessions, agentSessionsSchema } from "./agent-sessions.js";
 import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import { offeredAgent } from "../templates.js";
+import { readyAgents, UNCENSORED_DEEPSEEK_1214 } from "../lib/template-agents.js";
 import {
   forgetCloud,
   loopThreads,
@@ -44,7 +45,7 @@ import {
 const cloudAutomationInputSchema = z
   .object({
     // "history": a Jev loop's runs for its dialog; they start no thread, so Review has none of them.
-    action: z.enum(["list", "create", "update", "run", "delete", "hook", "settings", "history"]),
+    action: z.enum(["list", "create", "update", "run", "delete", "hook", "settings", "history", "experimental_agents"]),
   })
   .passthrough();
 
@@ -431,7 +432,7 @@ export function createRpcHandlers(
       const result = await sdk.cloudroom.automations(
         input as Parameters<Cloud["automations"]>[0],
       );
-      if (input.action !== "list") forgetCloud();
+      if (input.action !== "list" && input.action !== "experimental_agents") forgetCloud();
       return input.action === "list"
         ? withCloudAgents(sdk.threads, result)
         : result;
@@ -473,7 +474,7 @@ export function createRpcHandlers(
             reasoning: input.reasoningLevel,
           };
       return sdk.cloudroom.automations({
-        action: "create",
+        action: "create", experimental_template: true,
         // A Cloud loop belongs to its project; no thread hosts it (ADR 20261101-004659).
         project: input.projectId,
         name: input.name,
@@ -564,18 +565,22 @@ export function createRpcHandlers(
         sdk.cloudroom.claudeAuth().catch(() => null),
         sdk.cloudroom.codexAuth().catch(() => null),
       ]);
+      // Prefer frontier models (Claude Code → Codex → Antigravity); fall back to Uncensored DeepSeek 1214 only if none is ready (ADR 20261215-173216).
+      let preferred: { providerId: string; model: string; reasoningLevel: "high" | "xhigh" };
+      if (connected(claude)) {
+        preferred = { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
+      } else if (connected(codex)) {
+        preferred = { providerId: "codex", model: "gpt-6.1-sol", reasoningLevel: "xhigh" };
+      } else {
+        const ready = await readyAgents(sdk, false).catch(() => new Set<string>());
+        preferred = ready.has("acp-antigravity")
+          ? { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" }
+          : ready.has("uncensored")
+            ? { providerId: UNCENSORED_DEEPSEEK_1214.providerId, model: UNCENSORED_DEEPSEEK_1214.model, reasoningLevel: "high" }
+            : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
+      }
       const lead = await offeredAgent(
-        !connected(claude) && connected(codex)
-          ? {
-              providerId: "codex",
-              model: "gpt-6.1-sol",
-              reasoningLevel: "xhigh" as const,
-            }
-          : {
-              providerId: "claude-code",
-              model: "claude-opus-5-5",
-              reasoningLevel: "xhigh" as const,
-            },
+        preferred,
         (providerId) => sdk.system.executionOptions({ providerId }),
       );
       const computerChecks = process.platform === "darwin";

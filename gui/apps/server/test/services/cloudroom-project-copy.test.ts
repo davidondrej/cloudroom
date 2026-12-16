@@ -1,12 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, packSkills, projectRemote, refreshProjectRemote, repoPlace, skillFiles } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
@@ -188,6 +188,64 @@ it("sends a Cloud loop run's child no .env files when the run didn't pick them (
     // Without this heartbeat, `room-cli files wait` can't tell that this computer went offline (#2168).
     expect(beats).toContain("w");
   } finally {
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it("a large project Cloud can't clone sends its skills with its .env files, so its slash commands work (#4243)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-")), outside = mkdtempSync(join(tmpdir(), "cloudroom-outside-"));
+  try {
+    execFileSync("bash", ["-c", "git init -q && git remote add origin https://git.example.com/acme/app.git"], { cwd: root });
+    for (const path of [".claude/skills/deploy/SKILL.md", ".agents/skills/review/SKILL.md", ".claude/settings.json", "big1.bin", "big2.bin"]) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), "x");
+    }
+    // Over the 50 MB a whole upload allows.
+    for (const path of ["big1.bin", "big2.bin"]) truncateSync(join(root, path), 30 * 1024 * 1024);
+    const { deps } = harness, { host } = seedHostSession(deps, { id: "host_skills" });
+    seedPrimaryHost(deps, host.id);
+    const thread = createThread(deps.db, deps.hub, { executionTarget: "cloud", projectId: seedProjectWithSource(deps, { hostId: host.id, path: root }).project.id, providerId: "claude", status: "idle" });
+    const pieces: Buffer[] = [], skills = [".agents/skills/review/SKILL.md", ".claude/skills/deploy/SKILL.md"];
+    const client = {
+      workspace: async () => ({ path: "/code/app" }),
+      runOnVm: async (_input: unknown, _signal?: AbortSignal, bytes?: Uint8Array) => { if (bytes?.length) pieces.push(Buffer.from(bytes)); return { code: 0, stdout: "", stderr: "" }; },
+    } as unknown as CloudroomClient;
+    // Skills alone are worth a copy, without any .env file.
+    const job = await planProjectCopyOrThrow(deps, client, thread.id, "w", { key: "skills" });
+    expect(job).toMatchObject({ repository: null, clone: false, copyAll: false });
+    writeFileSync(join(root, ".env"), "S=1\n");
+    await new Promise<void>((resolve) => copyProject(deps, client, job!, () => resolve()));
+    // The .env files first, then the skills in their own archive.
+    expect(pieces.map((piece) => execFileSync("tar", ["-tz"], { input: piece }).toString().split("\n").filter(Boolean).sort())).toEqual([[".env"], skills]);
+    // A checkout Git can't list sends none, rather than walk past its ignores.
+    writeFileSync(join(root, ".git/index"), "bad");
+    expect(await skillFiles(root)).toEqual([]);
+    // A folder without Git lists them too, but never through a link out of the project.
+    rmSync(join(root, ".git"), { recursive: true });
+    const paths = async () => (await skillFiles(root)).map((file) => file.path).sort();
+    expect(await paths()).toEqual(skills);
+    // A checkout nested in a skill folder is skipped whole, since its ignores aren't read.
+    mkdirSync(join(root, ".claude/skills/vendored/.git"), { recursive: true });
+    writeFileSync(join(root, ".claude/skills/vendored/SKILL.md"), "x");
+    expect(await paths()).toEqual(skills);
+    // A file that grew since it was listed is left out, so the cap holds.
+    const archive = join(outside, "skills.tgz"), listed = await skillFiles(root);
+    writeFileSync(join(root, ".agents/skills/review/SKILL.md"), "xx");
+    expect(await packSkills(root, archive, listed)).toBe(true);
+    expect(execFileSync("tar", ["-tzf", archive]).toString().trim()).toBe(".claude/skills/deploy/SKILL.md");
+    rmSync(archive);
+    // So is a `.agents` that is its own checkout.
+    mkdirSync(join(root, ".agents/.git"));
+    expect(await paths()).toEqual([".claude/skills/deploy/SKILL.md"]);
+    rmSync(join(root, ".agents/skills"), { recursive: true });
+    mkdirSync(join(outside, "review"), { recursive: true });
+    writeFileSync(join(outside, "review/SKILL.md"), "x");
+    symlinkSync(outside, join(root, ".agents/skills"));
+    expect(await paths()).toEqual([".claude/skills/deploy/SKILL.md"]);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
     await harness.cleanup();
   }

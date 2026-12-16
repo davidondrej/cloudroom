@@ -1,10 +1,11 @@
-import { and, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, or } from "drizzle-orm";
 import {
   THREAD_SEARCH_LIMIT_PER_GROUP_DEFAULT,
   THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
   countClaimedQueuedThreadMessages,
   countNonDeletedAssignedChildThreads,
   countThreads,
+  environments as environmentsTable,
   getEnvironment,
   getThread,
   getThreadSectionById,
@@ -18,7 +19,12 @@ import {
   type ThreadSearchResultGroup as DbThreadSearchResultGroup,
   type UpdateThreadInput,
 } from "@cloudroom/db";
-import type { Environment, Thread, ThreadListEntry } from "@cloudroom/domain";
+import {
+  DIRECTOR_PLUGIN_ID,
+  type Environment,
+  type Thread,
+  type ThreadListEntry,
+} from "@cloudroom/domain";
 import { toEnvironmentResponse } from "../../services/environments/environment-response.js";
 import {
   threadIncludeOptionSchema,
@@ -72,6 +78,7 @@ import { applyThreadExecutionOverride } from "../../services/threads/thread-exec
 import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
 import { normalizeCloudProvider } from "../../services/cloudroom/events.js";
 import { binding, cloudExecutions } from "../../services/cloudroom/store.js";
+import { asleepSince } from "../../services/cloudroom/cloud-sync.js";
 import {
   requireSwitchableThread,
   switchThreadHarness,
@@ -81,6 +88,8 @@ import {
   assertMachineThreadAllowed,
   assertMachineThreadCreateAllowed,
   assertMachineThreadForkAllowed,
+  getCallerMachineHostId,
+  threadBelongsToHost,
 } from "../../machine-access-guard.js";
 
 function parseThreadIncludes(query: ThreadGetQuery): Set<ThreadIncludeOption> {
@@ -237,12 +246,28 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   const routes = publicApiRoutes.threads;
 
   get(routes.count, (context, query) => {
+    const machineHostId = getCallerMachineHostId(deps, context);
+    if (
+      machineHostId !== null &&
+      query.hostId !== undefined &&
+      query.hostId !== machineHostId
+    ) {
+      throw new ApiError(
+        403,
+        "machine_host_scope_forbidden",
+        "Remote hosts can only count threads on their own host",
+      );
+    }
     if (query.projectId) {
       requirePublicProject(deps.db, query.projectId);
     }
+    const effectiveHostId = machineHostId ?? query.hostId;
     const result = countThreads(deps.db, {
       ...(query.status !== undefined ? { status: query.status } : {}),
-      ...(query.hostId !== undefined ? { hostId: query.hostId } : {}),
+      ...(effectiveHostId !== undefined ? { hostId: effectiveHostId } : {}),
+      ...(machineHostId !== null
+        ? { excludeCloud: true, excludeOriginPluginId: DIRECTOR_PLUGIN_ID }
+        : {}),
       ...(query.providerId !== undefined
         ? { providerId: query.providerId }
         : {}),
@@ -274,18 +299,42 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   get(routes.running, (context) => {
-    return context.json(
-      listRunningThreadsWithIntendedHosts(deps) satisfies ThreadRunningResponse,
-    );
+    const machineHostId = getCallerMachineHostId(deps, context);
+    const running = listRunningThreadsWithIntendedHosts(deps);
+    if (machineHostId === null) {
+      return context.json(running satisfies ThreadRunningResponse);
+    }
+    const scoped = running.filter((row) => {
+      if (row.hostId !== machineHostId) return false;
+      const thread = getThread(deps.db, row.id);
+      return (
+        thread !== null &&
+        thread.executionTarget !== "cloud" &&
+        thread.originPluginId !== DIRECTOR_PLUGIN_ID
+      );
+    });
+    return context.json(scoped satisfies ThreadRunningResponse);
   });
 
   get(routes.byRequestId, (context, query) => {
+    const machineHostId = getCallerMachineHostId(deps, context);
     requirePublicProject(deps.db, query.projectId);
     const { state, thread } = findThreadByRequestId(
       deps,
       query.projectId,
       query.requestId,
     );
+    if (
+      machineHostId !== null &&
+      thread !== null &&
+      !threadBelongsToHost(deps.db, thread, machineHostId)
+    ) {
+      return context.json({
+        state: "none",
+        threadId: null,
+        thread: null,
+      } satisfies ThreadRequestLookupResponse);
+    }
     return context.json({
       state,
       threadId: thread?.id ?? null,
@@ -315,6 +364,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     if (query.sectionId) {
       requireThreadSection(deps, query.sectionId);
     }
+    const machineHostId = getCallerMachineHostId(deps, context);
     const threads = listThreadsWithPendingInteractionState(deps.db, {
       ...(query.status ? { status: query.status } : {}),
       ...(query.providerId ? { providerId: query.providerId } : {}),
@@ -331,6 +381,13 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(query.unsectioned === "true" ? { unsectioned: true } : {}),
       ...(query.originKind ? { originKind: query.originKind } : {}),
       ...(query.originPluginId ? { originPluginId: query.originPluginId } : {}),
+      ...(machineHostId !== null
+        ? {
+            hostId: machineHostId,
+            excludeCloud: true,
+            excludeOriginPluginId: DIRECTOR_PLUGIN_ID,
+          }
+        : {}),
       includeHidden: query.includeHidden === "true",
       includeMentionableHidden: query.includeMentionableHidden === "true",
       archived:
@@ -361,6 +418,10 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
             thread?.reasoningLevelOverride ??
             (isCloud ? null : (thread?.lastTurnReasoningLevel ?? null)),
           ...cloudRuns.get(entry.id),
+          // Thread cleanup archives a Cloud thread only after a day asleep (#4458).
+          ...(isCloud && asleepSince.has(entry.id)
+            ? { asleepSince: asleepSince.get(entry.id)! }
+            : {}),
         };
       }) satisfies ThreadListEntry[],
     );
@@ -379,32 +440,71 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     if (query.projectId) {
       requirePublicProject(deps.db, query.projectId);
     }
+    const machineHostId = getCallerMachineHostId(deps, context);
     const filterOpts = {
       ...(query.projectId ? { projectId: query.projectId } : {}),
       ...(query.hasParent ? { hasParent: query.hasParent === "true" } : {}),
+      ...(machineHostId !== null
+        ? {
+            hostId: machineHostId,
+            excludeCloud: true,
+            excludeOriginPluginId: DIRECTOR_PLUGIN_ID,
+          }
+        : {}),
     };
     const filterThreadIds =
       deps.searchIndex &&
-      (query.projectId !== undefined || query.hasParent !== undefined)
-        ? deps.db
-            .select({ id: threadsTable.id })
-            .from(threadsTable)
-            .where(
-              and(
-                isNull(threadsTable.deletedAt),
-                eq(threadsTable.visibility, "visible"),
-                query.projectId
-                  ? eq(threadsTable.projectId, query.projectId)
-                  : undefined,
-                query.hasParent === "true"
-                  ? isNotNull(threadsTable.parentThreadId)
-                  : query.hasParent === "false"
-                    ? isNull(threadsTable.parentThreadId)
-                    : undefined,
-              ),
-            )
-            .all()
-            .map((row) => row.id)
+      (machineHostId !== null ||
+        query.projectId !== undefined ||
+        query.hasParent !== undefined)
+        ? (machineHostId !== null
+            ? deps.db
+                .select({ id: threadsTable.id })
+                .from(threadsTable)
+                .innerJoin(
+                  environmentsTable,
+                  eq(environmentsTable.id, threadsTable.environmentId),
+                )
+                .where(
+                  and(
+                    isNull(threadsTable.deletedAt),
+                    eq(threadsTable.visibility, "visible"),
+                    eq(environmentsTable.hostId, machineHostId),
+                    ne(threadsTable.executionTarget, "cloud"),
+                    or(
+                      isNull(threadsTable.originPluginId),
+                      ne(threadsTable.originPluginId, DIRECTOR_PLUGIN_ID),
+                    ),
+                    query.projectId
+                      ? eq(threadsTable.projectId, query.projectId)
+                      : undefined,
+                    query.hasParent === "true"
+                      ? isNotNull(threadsTable.parentThreadId)
+                      : query.hasParent === "false"
+                        ? isNull(threadsTable.parentThreadId)
+                        : undefined,
+                  ),
+                )
+                .all()
+            : deps.db
+                .select({ id: threadsTable.id })
+                .from(threadsTable)
+                .where(
+                  and(
+                    isNull(threadsTable.deletedAt),
+                    eq(threadsTable.visibility, "visible"),
+                    query.projectId
+                      ? eq(threadsTable.projectId, query.projectId)
+                      : undefined,
+                    query.hasParent === "true"
+                      ? isNotNull(threadsTable.parentThreadId)
+                      : query.hasParent === "false"
+                        ? isNull(threadsTable.parentThreadId)
+                        : undefined,
+                  ),
+                )
+                .all()
+          ).map((row) => row.id)
         : undefined;
     const workerMatches = deps.searchIndex
       ? await deps.searchIndex.search(searchQuery, {
@@ -433,7 +533,14 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.resolveMentions, (context, payload) => {
-    const uniqueThreadIds = [...new Set(payload.threadIds)];
+    const machineHostId = getCallerMachineHostId(deps, context);
+    const uniqueThreadIds = [...new Set(payload.threadIds)].filter((threadId) => {
+      if (machineHostId === null) return true;
+      const thread = getThread(deps.db, threadId);
+      return (
+        thread !== null && threadBelongsToHost(deps.db, thread, machineHostId)
+      );
+    });
     const rowsById = new Map(
       listThreadMentionRowsByIds(deps.db, uniqueThreadIds).map((thread) => [
         thread.id,

@@ -142,7 +142,7 @@ export {
   replaceStoredUiPreference,
   type StoredUiPreference,
 } from "./ui-preferences.js";
-export { getExperiments, setExperiments } from "./experiments.js";
+export { getExperimentOverrides, getExperiments, setExperiments } from "./experiments.js";
 export {
   deleteInstalledPlugin,
   getInstalledPlugin,
@@ -519,7 +519,6 @@ export {
   DATABASE_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
   DATABASE_INCREMENTAL_VACUUM_MAX_PAGES,
   DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS,
-  getDatabaseCompactionStats,
   getDatabaseFreelistStats,
   getDatabaseMaintenanceActivity,
   isDatabaseMaintenanceIdle,

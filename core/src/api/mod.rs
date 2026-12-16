@@ -29,6 +29,7 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .merge(crate::preview::routes())
         .merge(crate::runtime::terminal::routes())
         .merge(crate::mac::routes())
+        .merge(crate::compute::routes())
         .merge(crate::secrets::routes())
         .merge(crate::session::thread::routes())
         .merge(crate::session::relay::routes())
@@ -709,7 +710,10 @@ struct Start {
     workspace_name: Option<String>,
     command_guard_enabled: Option<bool>,
     strip_ai_co_authors: Option<bool>,
+    codex_context_window: Option<u64>,
     system_prompt: Option<String>,
+    /// Runs the newest model of `model`'s family this harness lists (a loop's run, ADR 20261214-222358).
+    follow_model: Option<bool>,
     /// Starts a child thread in this parent's folder; it inherits the parent's settings.
     parent_session: Option<String>,
     /// The app's parent thread in another sandbox, which this session reports its turns to (relay.rs).
@@ -1073,8 +1077,11 @@ async fn wake_session(
 async fn detach(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    manager.detach(&id)?;
+    // The app's own detach once it saw a parent archived keeps the link that archive saved (#4451).
+    let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+    manager.detach(&id, body["after_archive"] == true)?;
     Ok((StatusCode::ACCEPTED, Json(json!({"detached":true}))))
 }
 
@@ -1084,7 +1091,7 @@ async fn health(State(manager): State<Arc<Manager>>) -> Json<Value> {
 async fn start(
     State(manager): State<Arc<Manager>>,
     headers: HeaderMap,
-    Json(body): Json<Start>,
+    Json(mut body): Json<Start>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     manager.mac.expect();
@@ -1117,6 +1124,15 @@ async fn start(
     {
         return Err(session::Error::Conflict("invalid system prompt"));
     }
+    if let Some(model) = body.model.take() {
+        let follow = body.follow_model == Some(true);
+        let reasoning = body.reasoning.as_deref();
+        body.model = Some(
+            manager
+                .followed(body.harness, model, follow, reasoning)
+                .await,
+        );
+    }
     if let Some(from) = body.continue_from {
         if body.fork.is_some()
             || body.parent_session.is_some()
@@ -1124,6 +1140,7 @@ async fn start(
             || body.title.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some()
         {
@@ -1156,6 +1173,7 @@ async fn start(
             || body.workspace_name.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some();
         let disallowed_copy = !fork.fresh
@@ -1197,6 +1215,7 @@ async fn start(
             || body.provider.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some()
             || body.thread_id.is_some()
@@ -1231,6 +1250,14 @@ async fn start(
             "prompt and title require parent_session",
         ));
     }
+    if body
+        .codex_context_window
+        .is_some_and(|w| !(100_000..=872_000).contains(&w))
+    {
+        return Err(session::Error::Conflict(
+            "codex_context_window must be between 100000 and 872000",
+        ));
+    }
     let (id, receipt) = manager
         .start(
             body.request_id,
@@ -1242,6 +1269,7 @@ async fn start(
                 body.provider,
                 body.command_guard_enabled,
                 body.strip_ai_co_authors,
+                body.codex_context_window,
                 body.system_prompt,
                 body.parent_thread,
                 (body.thread_id, body.project_id),

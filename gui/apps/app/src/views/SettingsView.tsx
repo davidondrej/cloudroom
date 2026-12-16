@@ -2,6 +2,7 @@ import { AgentTip } from "@/components/settings/AgentTip";
 import { AutoDeleteSettingsSection } from "@/components/settings/AutoDeleteSettingsSection";
 import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
+import { CodexContextWindowSection } from "@/components/settings/CodexContextWindowSection";
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { useMemo, useRef, useState, type ReactNode } from "react";
@@ -19,6 +20,7 @@ import {
   defaultAppSettings,
   defaultAppTheme,
   managedBranchPrefixSchema,
+  type AppSettings,
   type AppTheme,
   type FaviconColorPreference,
   type PluginThemeMeta,
@@ -69,6 +71,7 @@ import {
 } from "@/components/settings/ProvidersSettingsSection";
 import { CodeRendererSettings } from "@/components/settings/CodeRendererSettings";
 import {
+  AutoLiftActiveProjectsSetting,
   CollapseSubagentsSetting,
   LoopMarkSetting,
   SidebarArchivedSetting,
@@ -80,6 +83,10 @@ import { SidebarNavigationSetting } from "@/components/settings/SidebarNavigatio
 import { SplitDimmingSetting } from "@/components/settings/SplitDimmingSetting";
 import { OneClickScansSetting } from "@/components/ActivationChecklist";
 import { HarnessIconsSetting } from "@/components/settings/HarnessIconsSetting";
+import {
+  SETTINGS_DROPDOWN_CONTENT_CLASS,
+  SettingsDropdown,
+} from "@/components/settings/settings-dropdown";
 import { useSettingsNavState } from "@/components/settings/settings-nav";
 import { useRevealSettingsTarget } from "@/components/settings/settings-search";
 import {
@@ -260,12 +267,6 @@ const THEME_PREFERENCE_OPTIONS: ReadonlyArray<ThemePreferenceOption> = [
   { label: "Dark", value: "dark" },
 ];
 
-const THEME_PREFERENCE_LABELS: Record<ThemePreference, string> = {
-  dark: "Dark",
-  light: "Light",
-  system: "System",
-};
-
 const FAVICON_COLOR_OPTIONS: ReadonlyArray<FaviconColorOption> = [
   { label: "Default", value: "default" },
   { label: "Red", value: "red" },
@@ -278,22 +279,8 @@ const FAVICON_COLOR_OPTIONS: ReadonlyArray<FaviconColorOption> = [
   { label: "Pink", value: "pink" },
 ];
 
-const FAVICON_COLOR_LABELS: Record<FaviconColorPreference, string> = {
-  blue: "Blue",
-  default: "Default",
-  green: "Green",
-  orange: "Orange",
-  pink: "Pink",
-  purple: "Purple",
-  red: "Red",
-  teal: "Teal",
-  yellow: "Yellow",
-};
-
-const SETTINGS_DROPDOWN_TRIGGER_CLASS =
+const SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS =
   "h-7 w-full justify-between border-border/60 bg-card px-2 text-xs sm:w-36";
-const SETTINGS_DROPDOWN_CONTENT_CLASS =
-  "min-w-[var(--radix-dropdown-menu-trigger-width)]";
 
 const CREATE_CUSTOM_PALETTE_PROMPT =
   "Create a custom Cloudroom palette. First run `room-cli theme dir` to find the custom theme directory. Ask me for the palette name and visual direction, then create `<theme-dir>/<name>/theme.css` with light and dark theme variables compatible with Cloudroom's theme tokens.";
@@ -359,50 +346,18 @@ function FaviconColorSettingsControl({
       label="Favicon color"
       description="Tint browser tabs to tell instances apart."
     >
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="outline"
-            size="sm"
-            className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-            aria-label="Favicon color"
-            disabled={disabled}
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <FaviconColorPreview value={faviconColor} />
-              <span className="min-w-0 truncate">
-                {FAVICON_COLOR_LABELS[faviconColor]}
-              </span>
-            </span>
-            <Icon
-              name="ChevronDown"
-              className="size-3.5 text-muted-foreground"
-            />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-        >
-          {FAVICON_COLOR_OPTIONS.map((option) => (
-            <DropdownMenuItem
-              key={option.value}
-              onSelect={() => onFaviconColorChange(option.value)}
-            >
-              <FaviconColorPreview value={option.value} />
-              {option.label}
-              <Icon
-                name="Check"
-                className={cn(
-                  "ml-auto",
-                  faviconColor !== option.value && "opacity-0",
-                  COARSE_POINTER_ICON_SIZE_CLASS,
-                )}
-              />
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <SettingsDropdown
+        label="Favicon color"
+        disabled={disabled}
+        triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+        triggerLeading={<FaviconColorPreview value={faviconColor} />}
+        options={FAVICON_COLOR_OPTIONS.map((option) => ({
+          ...option,
+          leading: <FaviconColorPreview value={option.value} />,
+        }))}
+        selected={faviconColor}
+        onSelect={onFaviconColorChange}
+      />
     </SettingsWithControl>
   );
 }
@@ -416,43 +371,13 @@ function CornersSetting() {
   const [corners, setCorners] = useCorners();
   return (
     <SettingsWithControl label="Corners">
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="outline"
-            size="sm"
-            className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-            aria-label="Corners"
-          >
-            {corners === "sharp" ? "Sharp" : "Rounded"}
-            <Icon
-              name="ChevronDown"
-              className="size-3.5 text-muted-foreground"
-            />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-        >
-          {CORNERS_OPTIONS.map((option) => (
-            <DropdownMenuItem
-              key={option.value}
-              onSelect={() => setCorners(option.value)}
-            >
-              {option.label}
-              <Icon
-                name="Check"
-                className={cn(
-                  "ml-auto",
-                  corners !== option.value && "opacity-0",
-                  COARSE_POINTER_ICON_SIZE_CLASS,
-                )}
-              />
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <SettingsDropdown
+        label="Corners"
+        triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+        options={CORNERS_OPTIONS}
+        selected={corners}
+        onSelect={setCorners}
+      />
     </SettingsWithControl>
   );
 }
@@ -484,55 +409,31 @@ function CloudIconSetting() {
       label="Cloud icon"
       description="Color of the Cloud icon in the composer and sidebar."
     >
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="outline"
-            size="sm"
-            className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-            aria-label="Cloud icon"
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <Icon
-                name="Cloud"
-                className={cn("size-3.5 shrink-0", active.iconClassName)}
-                aria-hidden
-              />
-              <span className="min-w-0 truncate">{active.label}</span>
-            </span>
+      <SettingsDropdown
+        label="Cloud icon"
+        triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+        triggerLabel={active.label}
+        triggerLeading={
+          <Icon
+            name="Cloud"
+            className={cn("size-3.5 shrink-0", active.iconClassName)}
+            aria-hidden
+          />
+        }
+        options={CLOUD_ICON_OPTIONS.map((option) => ({
+          label: option.label,
+          value: option.value,
+          leading: (
             <Icon
-              name="ChevronDown"
-              className="size-3.5 text-muted-foreground"
+              name="Cloud"
+              className={cn("size-3.5 shrink-0", option.iconClassName)}
+              aria-hidden
             />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-        >
-          {CLOUD_ICON_OPTIONS.map((option) => (
-            <DropdownMenuItem
-              key={option.value}
-              onSelect={() => setCloudIcon(option.value)}
-            >
-              <Icon
-                name="Cloud"
-                className={cn("size-3.5 shrink-0", option.iconClassName)}
-                aria-hidden
-              />
-              {option.label}
-              <Icon
-                name="Check"
-                className={cn(
-                  "ml-auto",
-                  cloudIcon !== option.value && "opacity-0",
-                  COARSE_POINTER_ICON_SIZE_CLASS,
-                )}
-              />
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+          ),
+        }))}
+        selected={cloudIcon}
+        onSelect={setCloudIcon}
+      />
     </SettingsWithControl>
   );
 }
@@ -634,63 +535,29 @@ function LocalOpenTargetPreferenceControl({
 
   return (
     <SettingsWithControl label={definition.label}>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="outline"
-            size="sm"
-            className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-            aria-label={definition.label}
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              {selectedTargetId ? (
-                <WorkspaceOpenTargetIcon
-                  {...(resolvedTarget
-                    ? { target: resolvedTarget }
-                    : { targetId: selectedTargetId })}
-                  className="size-5"
-                />
-              ) : null}
-              <span className="min-w-0 truncate">{buttonLabel}</span>
-            </span>
-            <Icon
-              name="ChevronDown"
-              className="size-3.5 text-muted-foreground"
+      <SettingsDropdown
+        label={definition.label}
+        triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+        triggerLabel={buttonLabel}
+        triggerLeading={
+          selectedTargetId ? (
+            <WorkspaceOpenTargetIcon
+              {...(resolvedTarget
+                ? { target: resolvedTarget }
+                : { targetId: selectedTargetId })}
+              className="size-5"
             />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-        >
-          {unavailableMessage ? (
-            <div
-              role="note"
-              className="px-2 py-[0.3125rem] text-xs leading-snug text-foreground"
-            >
-              {unavailableMessage}
-            </div>
-          ) : (
-            compatibleTargets.map((target) => (
-              <DropdownMenuItem
-                key={target.id}
-                onSelect={() => onTargetChange(target.id)}
-              >
-                <WorkspaceOpenTargetIcon target={target} className="size-5" />
-                <span className="min-w-0 truncate">{target.label}</span>
-                <Icon
-                  name="Check"
-                  className={cn(
-                    "ml-auto",
-                    resolvedTarget?.id !== target.id && "opacity-0",
-                    COARSE_POINTER_ICON_SIZE_CLASS,
-                  )}
-                />
-              </DropdownMenuItem>
-            ))
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
+          ) : undefined
+        }
+        emptyMessage={unavailableMessage}
+        options={compatibleTargets.map((target) => ({
+          value: target.id,
+          label: target.label,
+          leading: <WorkspaceOpenTargetIcon target={target} className="size-5" />,
+        }))}
+        selected={resolvedTarget?.id ?? null}
+        onSelect={onTargetChange}
+      />
     </SettingsWithControl>
   );
 }
@@ -787,13 +654,13 @@ const DIAGNOSTIC_EVENTS_SETTING_LABEL = "Show diagnostic events";
 const FOLLOW_UP_BEHAVIOR_SETTING_LABEL = "Default thread followup behavior";
 const FOLLOW_UP_BEHAVIOR_OPTIONS = [
   {
-    steerOnEnter: false,
+    value: "queue",
     label: "Queue",
     description:
       "Enter adds a follow-up. It runs when the agent stops. Command+Enter (Ctrl+Enter on Windows and Linux) steers the run.",
   },
   {
-    steerOnEnter: true,
+    value: "steer",
     label: "Steer",
     description:
       "Enter steers the run now. Command+Enter (Ctrl+Enter on Windows and Linux) adds a follow-up for later.",
@@ -908,49 +775,20 @@ export function AppearanceSettingsSection({
         />
         <SidebarThreadListSetting />
         <SidebarNavigationSetting />
+        <AutoLiftActiveProjectsSetting />
         <CollapseSubagentsSetting />
         <SubagentBarSetting />
         <SidebarArchivedSetting />
         <HarnessIconsSetting />
         <CodeRendererSettings />
         <SettingsWithControl label="Theme">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="outline"
-                size="sm"
-                className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-                aria-label="Theme"
-              >
-                {THEME_PREFERENCE_LABELS[themePreference]}
-                <Icon
-                  name="ChevronDown"
-                  className="size-3.5 text-muted-foreground"
-                />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-            >
-              {THEME_PREFERENCE_OPTIONS.map((option) => (
-                <DropdownMenuItem
-                  key={option.value}
-                  onSelect={() => onThemePreferenceChange(option.value)}
-                >
-                  {option.label}
-                  <Icon
-                    name="Check"
-                    className={cn(
-                      "ml-auto",
-                      themePreference !== option.value && "opacity-0",
-                      COARSE_POINTER_ICON_SIZE_CLASS,
-                    )}
-                  />
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SettingsDropdown
+            label="Theme"
+            triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+            options={THEME_PREFERENCE_OPTIONS}
+            selected={themePreference}
+            onSelect={onThemePreferenceChange}
+          />
         </SettingsWithControl>
         <CornersSetting />
         <BrandMarkSetting />
@@ -978,7 +816,7 @@ export function AppearanceSettingsSection({
               <Button
                 variant="outline"
                 size="sm"
-                className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
+                className={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
                 aria-label="Palette"
                 disabled={appearanceDisabled}
               >
@@ -1140,53 +978,17 @@ export function GeneralSettingsSection({
             label={FOLLOW_UP_BEHAVIOR_SETTING_LABEL}
             description="What Enter does in the prompt box while the thread runs."
           >
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-                  disabled={generalSettingsDisabled}
-                  aria-label={FOLLOW_UP_BEHAVIOR_SETTING_LABEL}
-                >
-                  {steerActiveThreadOnEnter ? "Steer" : "Queue"}
-                  <Icon
-                    name="ChevronDown"
-                    className="size-3.5 text-muted-foreground"
-                  />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent
-                align="end"
-                className={cn(SETTINGS_DROPDOWN_CONTENT_CLASS, "max-w-72")}
-              >
-                {FOLLOW_UP_BEHAVIOR_OPTIONS.map((option) => (
-                  <DropdownMenuItem
-                    key={option.label}
-                    className="items-start"
-                    onSelect={() =>
-                      onSteerActiveThreadOnEnterChange(option.steerOnEnter)
-                    }
-                  >
-                    <span className="min-w-0">
-                      <span className="block">{option.label}</span>
-                      <span className="block text-2xs leading-snug text-subtle-foreground">
-                        {option.description}
-                      </span>
-                    </span>
-                    <Icon
-                      name="Check"
-                      className={cn(
-                        "ml-auto",
-                        steerActiveThreadOnEnter !== option.steerOnEnter &&
-                          "opacity-0",
-                        COARSE_POINTER_ICON_SIZE_CLASS,
-                      )}
-                    />
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <SettingsDropdown
+              label={FOLLOW_UP_BEHAVIOR_SETTING_LABEL}
+              disabled={generalSettingsDisabled}
+              triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+              contentClassName={cn(SETTINGS_DROPDOWN_CONTENT_CLASS, "max-w-72")}
+              options={FOLLOW_UP_BEHAVIOR_OPTIONS}
+              selected={steerActiveThreadOnEnter ? "steer" : "queue"}
+              onSelect={(value) =>
+                onSteerActiveThreadOnEnterChange(value === "steer")
+              }
+            />
           </SettingsWithControl>
         </div>
       </SettingsSection>
@@ -1254,7 +1056,7 @@ export function PrivacySettingsSection({
       <div className="space-y-5">
         <SettingsWithControl
           label={STREAMER_MODE_SETTING_LABEL}
-          description="Hide the custom models from config.json in every model picker, so a screen share does not show them."
+          description="Hide custom models from config.json and models that aren't public yet in every model picker, so a screen share does not show them."
         >
           <Switch
             checked={streamerMode}
@@ -1267,9 +1069,10 @@ export function PrivacySettingsSection({
         <SettingsWithControl
           label="Share usage data and setup errors"
           description={
-            telemetryAllowed
-              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), hourly app responsiveness numbers (window freezes, memory use, thread open times), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, Director counts (pings, actions by type, clicks, mode changes, and a daily settings summary — never lessons, prompts, or thread names), background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), agent CLI install and auto-update outcomes (public agent name, versions, exit/failure code, timing, and scrubbed error output — custom agents are masked with no error text), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, the stage, elapsed time, attempt number, public model and recognized local engine for Local Hermes failures, or, when Cloudroom's background process is replaced during a Local turn, what restarted (computer, app, or that process), how long it was gone, its connection's close code, and, if it died, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs (with recent renderer/GPU memory, renderer count, app uptime, and free and total memory when a window or helper crashes), setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, and which upgrade offers, billing buttons, and Uncensored unlock/confirmation choices you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. You can manage emails separately in Settings on the web. Details: cloudroom.dev/privacy.`
-              : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
+            (telemetryAllowed
+              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), hourly app responsiveness numbers (window freezes, memory use, thread open times), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, Director counts (pings, actions by type, clicks, mode changes, and a daily settings summary — never lessons, prompts, or thread names), background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), Pi sign-in attempts, cancellations, results and model loading problems (fixed codes only), agent CLI install and auto-update outcomes (public agent name, versions, exit/failure code, timing, and scrubbed error output — custom agents are masked with no error text), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), a cause label for failed or silent turns (Cloudroom, provider, setup or unknown) and the stage and provider error code of Local and Cloud failures when available, scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, elapsed time, attempt number, public model and recognized local engine for Local Hermes failures, or, when Cloudroom's background process is replaced during a Local turn, what restarted (computer, app, or that process), how long it was gone, its connection's close code, and, if it died, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs (with recent renderer/GPU memory, renderer count, app uptime, and free and total memory when a window or helper crashes), setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, and which upgrade offers, failed renewal warnings, billing buttons, and Uncensored unlock/confirmation choices you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. You can manage emails separately in Settings on the web.`
+              : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server.") +
+            " Cloud servers separately record why cached skills and instructions needed a refresh, download speeds, install times, overlapping installs, and bandwidth use during startup. When computer access is on, Cloudroom sends a code based on a local random value to list your computer once. The code differs by account and works independently of usage reporting. See cloudroom.dev/privacy."
           }
         >
           <Switch
@@ -1399,6 +1202,16 @@ export function SettingsView() {
   const generalSettings =
     systemConfigQuery.data?.generalSettings ?? defaultAppSettings;
   const updateGeneralSettingsMutation = useUpdateGeneralSettings();
+  const generalSettingsDisabled =
+    systemConfigQuery.data === undefined ||
+    updateGeneralSettingsMutation.isPending;
+  const setGeneralSetting =
+    <K extends keyof AppSettings>(key: K) =>
+    (value: AppSettings[K]) =>
+      updateGeneralSettingsMutation.mutate({
+        ...generalSettings,
+        [key]: value,
+      });
   const appearance = systemConfigQuery.data?.appearance ?? defaultAppTheme;
   const updateAppearanceMutation = useUpdateAppearance();
   const appThemePreview = useAppThemePreview();
@@ -1449,16 +1262,8 @@ export function SettingsView() {
           >
             <Switch
               checked={generalSettings.commandGuardEnabled}
-              disabled={
-                systemConfigQuery.data === undefined ||
-                updateGeneralSettingsMutation.isPending
-              }
-              onCheckedChange={(enabled) =>
-                updateGeneralSettingsMutation.mutate({
-                  ...generalSettings,
-                  commandGuardEnabled: enabled,
-                })
-              }
+              disabled={generalSettingsDisabled}
+              onCheckedChange={setGeneralSetting("commandGuardEnabled")}
               aria-label="Command Guard"
             />
           </SettingsWithControl>
@@ -1471,6 +1276,7 @@ export function SettingsView() {
   } else if (activeSection === "limits") {
     content = (
       <>
+        <CodexContextWindowSection />
         <SettingsSection
           title="Auto-compact"
           description="Automatically compact threads between turns when context hits a percentage or token limit."
@@ -1503,10 +1309,7 @@ export function SettingsView() {
   } else if (activeSection === "providers") {
     content = (
       <ProvidersSettingsSection
-        disabled={
-          systemConfigQuery.data === undefined ||
-          updateGeneralSettingsMutation.isPending
-        }
+        disabled={generalSettingsDisabled}
         generalSettings={generalSettings}
         onGeneralSettingsChange={(next) =>
           updateGeneralSettingsMutation.mutateAsync(next)
@@ -1525,16 +1328,10 @@ export function SettingsView() {
         customThemes={systemConfigQuery.data?.customThemes ?? []}
         pluginThemes={systemConfigQuery.data?.pluginThemes ?? []}
         faviconColor={appearance.faviconColor}
-        generalSettingsDisabled={
-          systemConfigQuery.data === undefined ||
-          updateGeneralSettingsMutation.isPending
-        }
-        onAgentQuestionsEnabledChange={(enabled) =>
-          updateGeneralSettingsMutation.mutate({
-            ...generalSettings,
-            agentQuestionsEnabled: enabled,
-          })
-        }
+        generalSettingsDisabled={generalSettingsDisabled}
+        onAgentQuestionsEnabledChange={setGeneralSetting(
+          "agentQuestionsEnabled",
+        )}
         themePreference={themePreference}
         onAppearanceThemeChange={(themeId) =>
           updateAppearanceMutation.mutate(
@@ -1605,8 +1402,8 @@ export function SettingsView() {
         <SettingsWithControl label="Cloudroom system prompt" description="Recommended. Turn off only if your own instructions cover this.">
           <Switch
             checked={generalSettings.systemPromptEnabled}
-            disabled={systemConfigQuery.data === undefined || updateGeneralSettingsMutation.isPending}
-            onCheckedChange={(enabled) => updateGeneralSettingsMutation.mutate({ ...generalSettings, systemPromptEnabled: enabled })}
+            disabled={generalSettingsDisabled}
+            onCheckedChange={setGeneralSetting("systemPromptEnabled")}
             aria-label="Cloudroom system prompt"
           />
         </SettingsWithControl>
@@ -1628,10 +1425,7 @@ export function SettingsView() {
       <>
         <GeneralSettingsSection
           desktopBrowserAvailable={desktopBrowserAvailable}
-          generalSettingsDisabled={
-            systemConfigQuery.data === undefined ||
-            updateGeneralSettingsMutation.isPending
-          }
+          generalSettingsDisabled={generalSettingsDisabled}
           managedBranchPrefix={generalSettings.managedBranchPrefix}
           onManagedBranchPrefixChange={async (prefix) => {
             await updateGeneralSettingsMutation.mutateAsync({
@@ -1648,12 +1442,9 @@ export function SettingsView() {
           onOpenLinksInAppBrowserChange={setOpenLinksInAppBrowser}
           onRewriteLocalhostLinksChange={setRewriteLocalhostLinks}
           onRichTextEditingChange={setRichTextEditing}
-          onSteerActiveThreadOnEnterChange={(enabled) =>
-            updateGeneralSettingsMutation.mutate({
-              ...generalSettings,
-              steerActiveThreadOnEnter: enabled,
-            })
-          }
+          onSteerActiveThreadOnEnterChange={setGeneralSetting(
+            "steerActiveThreadOnEnter",
+          )}
           worktreeDiskUse={<WorktreeDiskUse />}
         />
         <CliSkillsSettingsSection />
@@ -1666,44 +1457,18 @@ export function SettingsView() {
         <PrivacySettingsSection
           telemetryAllowed={systemConfigQuery.data?.telemetryAllowed !== false}
           telemetryEnabled={generalSettings.telemetryEnabled}
-          onTelemetryEnabledChange={(enabled) =>
-            updateGeneralSettingsMutation.mutate({
-              ...generalSettings,
-              telemetryEnabled: enabled,
-            })
-          }
+          onTelemetryEnabledChange={setGeneralSetting("telemetryEnabled")}
           bugReportsEnabled={generalSettings.bugReportsEnabled}
-          onBugReportsEnabledChange={(enabled) =>
-            updateGeneralSettingsMutation.mutate({
-              ...generalSettings,
-              bugReportsEnabled: enabled,
-            })
-          }
+          onBugReportsEnabledChange={setGeneralSetting("bugReportsEnabled")}
           macCommandReviewEnabled={generalSettings.macCommandReviewEnabled}
-          onMacCommandReviewEnabledChange={(enabled) =>
-            updateGeneralSettingsMutation.mutate({
-              ...generalSettings,
-              macCommandReviewEnabled: enabled,
-            })
-          }
+          onMacCommandReviewEnabledChange={setGeneralSetting(
+            "macCommandReviewEnabled",
+          )}
           streamerMode={generalSettings.streamerMode}
-          onStreamerModeChange={(enabled) =>
-            updateGeneralSettingsMutation.mutate({
-              ...generalSettings,
-              streamerMode: enabled,
-            })
-          }
+          onStreamerModeChange={setGeneralSetting("streamerMode")}
           enabled={generalSettings.showDiagnosticEvents}
-          disabled={
-            systemConfigQuery.data === undefined ||
-            updateGeneralSettingsMutation.isPending
-          }
-          onEnabledChange={(enabled) =>
-            updateGeneralSettingsMutation.mutate({
-              ...generalSettings,
-              showDiagnosticEvents: enabled,
-            })
-          }
+          disabled={generalSettingsDisabled}
+          onEnabledChange={setGeneralSetting("showDiagnosticEvents")}
         />
         <AboutSettingsSection />
       </>

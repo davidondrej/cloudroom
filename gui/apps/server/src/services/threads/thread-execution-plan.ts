@@ -90,17 +90,25 @@ export function resolveExistingThreadPermissionMode(
   deps: Pick<AppDeps, "db" | "providerRegistry"> &
     Partial<Pick<AppDeps, "historyStore">>,
   threadId: string,
+  options?: { providerId?: string },
 ): PermissionMode {
   const thread = getThread(deps.db, threadId);
   if (!thread) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
   }
+  const effectiveThread =
+    options?.providerId !== undefined &&
+    options.providerId !== thread.providerId
+      ? { ...thread, providerId: options.providerId }
+      : thread;
   rehydrateThreadJournalToSqlite(deps.db, thread.id, deps.historyStore);
   const projectDefaults = getProjectExecutionDefaults(deps.db, {
     projectId: thread.projectId,
   });
   const projectExecution =
-    projectDefaults?.providerId === thread.providerId ? projectDefaults : null;
+    projectDefaults?.providerId === effectiveThread.providerId
+      ? projectDefaults
+      : null;
   const parentThread =
     thread.parentThreadId !== null
       ? getThread(deps.db, thread.parentThreadId)
@@ -125,14 +133,14 @@ export function resolveExistingThreadPermissionMode(
             ? getLastExecutionOptions(deps, parentThread.id)?.permissionMode
             : undefined,
         projectExecutionPermissionMode: projectExecution?.permissionMode,
-        thread,
+        thread: effectiveThread,
       },
     ),
-    providerId: thread.providerId,
+    providerId: effectiveThread.providerId,
   });
   validateProviderPermissionMode(
     deps.providerRegistry,
-    thread.providerId,
+    effectiveThread.providerId,
     permissionMode,
   );
   return permissionMode;

@@ -610,6 +610,9 @@ export function createDesktopBrowserViewManager(
       return existing;
     }
     const browserSession = session.fromPartition(tabPartition);
+    // Debugger navigations skip will-frame-navigate, so the session itself refuses file: for
+    // every frame and initiator: an agent's CDP must not read files its sandbox hides (#2191).
+    browserSession.protocol.handle("file", () => Response.error());
     const permissions = createBrowserPermissionHandlers();
     browserSession.setPermissionRequestHandler(permissions.request);
     browserSession.setPermissionCheckHandler(permissions.check);

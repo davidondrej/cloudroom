@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { appToast } from "@/components/ui/app-toast";
+import { nativeHaptic } from "@/lib/native-app";
 
 interface CopyToClipboardOptions {
   successMessage?: string | null;
@@ -211,6 +212,8 @@ export async function copyToClipboardWithToast(
       ? await copyTextAndHtmlToClipboard(text, html)
       : await copyTextToClipboard(text);
   if (copied) {
+    // The native app's tap for a copy that worked; nothing in a browser.
+    nativeHaptic("light");
     if (chatMessage) document.dispatchEvent(new CustomEvent("cloudroom:chat-copied", { detail: text }));
     if (successMessage === undefined) appToast.copied();
     else if (successMessage) appToast.success(successMessage);

@@ -2,10 +2,11 @@
 //! for Local threads (the app runs its bundled copy) and Cloud threads (the app runs it in the sandbox). Prints JSON in
 //! the app's own shapes (`WorkspaceStatus` and the diff types in `@cloudroom/domain`).
 //!
-//! Reads never change the repository: no hooks (also Git 2.54+ config hooks), no textconv or external diff, no optional
-//! locks, and no lazy fetches in partial clones, so only objects already here are read. Untracked files are diffed
-//! through a throwaway copy of the index, marked intent-to-add, with its own object folder. Untracked files over 1 MiB,
-//! or past 8 MiB in all, are listed but never read. Only `commit` writes, with the user's own Git settings and hooks.
+//! Reads never change the repository: no hooks (Git 2.54+ config hooks off by name), no textconv or external diff, no
+//! optional locks, and no lazy fetches in partial clones, so only objects already here are read. Untracked files are
+//! diffed through a throwaway copy of the index, marked intent-to-add, with its own object folder. Untracked files over
+//! 1 MiB, or past 8 MiB in all, are listed but never read. Only `commit` writes, with the user's own Git settings and
+//! hooks.
 //!
 //! Plain `std` and `serde_json`, so it also builds for Windows.
 use serde_json::{Value, json};
@@ -147,6 +148,12 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let repo = Repo::open()?;
+    // The Commit button runs the user's own hooks, as their own `git commit` would.
+    let repo = if command == "commit" {
+        repo
+    } else {
+        repo.without_config_hooks()?
+    };
     let output = match command {
         "status" => status(
             &repo,
@@ -340,6 +347,8 @@ impl Drop for Scratch {
 struct Repo {
     top: PathBuf,
     scratch: Option<Arc<Scratch>>,
+    /// Settings that keep each config hook (Git 2.54+) off by name, which `NO_HOOKS` doesn't reach.
+    hooks_off: Arc<Vec<String>>,
 }
 
 pub(crate) fn git_command() -> Command {
@@ -370,7 +379,69 @@ impl Repo {
         Ok(Self {
             top: PathBuf::from(top),
             scratch: None,
+            hooks_off: Arc::default(),
         })
+    }
+
+    /// Every config hook off by name, whoever set it. `hook.<event>.enabled=false` (`READ_ONLY`) misses a hook with
+    /// another name on Git 2.54, and from Git 2.55 a hook named after the event makes it turn off only that one.
+    fn without_config_hooks(mut self) -> Result<Self> {
+        let output = git_command()
+            .args([
+                "config",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^(hook\.|core\.unsetenvvars$)",
+            ])
+            .envs(READ_ENV.iter().copied())
+            // `git config` alone reads GIT_CONFIG's file in place of the repository's.
+            .env_remove("GIT_CONFIG")
+            .current_dir(&self.top)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| not_started(error, &self.top))?;
+        // 1: no hook is set.
+        if output.status.code() == Some(1) {
+            return Ok(self);
+        }
+        if !output.status.success() {
+            return fail(FAILED, text(&output.stderr));
+        }
+        let mut settings = Vec::new();
+        for key in output.stdout.split(|byte| *byte == 0) {
+            // Git for Windows drops the variables it names, and these settings with them, before it starts another Git.
+            if key == b"core.unsetenvvars" {
+                settings.push("core.unsetEnvVars=PERL5LIB".to_owned());
+                continue;
+            }
+            // `hook.jobs` has no name. `-c` names a key up to its first "=", and only as text.
+            let name = std::str::from_utf8(key).map(|key| {
+                key.strip_prefix("hook.")
+                    .and_then(|rest| rest.rsplit_once('.'))
+                    .map(|(name, _)| name)
+            });
+            match name {
+                Ok(None) => {}
+                Ok(Some(name)) if !name.contains('=') => {
+                    settings.push(format!("hook.{name}.enabled=false"));
+                }
+                _ => {
+                    return fail(
+                        FAILED,
+                        format!(
+                            "Git config sets {}, a hook Cloudroom can't turn off, so Cloudroom reads nothing here. \
+                             Rename the hook or remove it.",
+                            lossy(key)
+                        ),
+                    );
+                }
+            }
+        }
+        settings.sort();
+        settings.dedup();
+        self.hooks_off = Arc::new(settings);
+        Ok(self)
     }
 
     fn git(&self) -> Command {
@@ -378,6 +449,11 @@ impl Repo {
         command
             .args(["-c", NO_HOOKS])
             .args(READ_ONLY.split_whitespace())
+            .args(
+                self.hooks_off
+                    .iter()
+                    .flat_map(|setting| ["-c", setting.as_str()]),
+            )
             .envs(READ_ENV.iter().copied())
             .current_dir(&self.top);
         if let Some(scratch) = &self.scratch {
@@ -692,8 +768,8 @@ impl Repo {
             Err(error) => return Err(error.into()),
         }
         let marked = Self {
-            top: self.top.clone(),
             scratch: Some(Arc::new(scratch)),
+            ..self.clone()
         };
         loop {
             let Err(error) = marked.out_with(

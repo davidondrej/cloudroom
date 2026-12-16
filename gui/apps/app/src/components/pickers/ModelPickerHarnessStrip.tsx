@@ -33,8 +33,6 @@ import {
 } from "@cloudroom/shared-ui/tooltip";
 import type { ProviderPickerOption } from "./model-brand-prefix";
 
-const FADE_PX = 28;
-
 /** Fades a scroll area's edge only while more content is hidden past it. */
 export function useEdgeFade(
   ref: RefObject<HTMLElement | null>,
@@ -52,7 +50,8 @@ export function useEdgeFade(
     setFade((f) => (f.start === start && f.end === end ? f : { start, end }));
   };
   useLayoutEffect(measure);
-  const mask = `linear-gradient(to ${axis === "x" ? "right" : "bottom"}, transparent, #000 ${fade.start ? FADE_PX : 0}px, #000 calc(100% - ${fade.end ? FADE_PX : 0}px), transparent)`;
+  const fadePx = axis === "x" ? 8 : 28;
+  const mask = `linear-gradient(to ${axis === "x" ? "right" : "bottom"}, transparent, #000 ${fade.start ? fadePx : 0}px, #000 calc(100% - ${fade.end ? fadePx : 0}px), transparent)`;
   return { measure, style: { maskImage: mask, WebkitMaskImage: mask } };
 }
 
@@ -94,18 +93,24 @@ function revealHarness(
   button?.scrollIntoView({ block: "nearest", inline, behavior: "instant" });
 }
 
+type Indicator = { label: string; count: number } | null;
+
 /** Harness icons in one row that scrolls sideways; the open harness shows its name. Drag one to reorder. */
 export function ModelPickerHarnessStrip({
   options,
   activeId,
   activeButtonRef,
   onSelect,
+  disabledOtherReason,
+  indicatorFor,
   children,
 }: {
   options: readonly ProviderPickerOption[];
+  indicatorFor?: (providerId: string) => Indicator;
   activeId: string;
   activeButtonRef: RefObject<HTMLButtonElement | null>;
   onSelect: (id: string) => void;
+  disabledOtherReason?: string | undefined;
   children: ReactNode;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -160,8 +165,12 @@ export function ModelPickerHarnessStrip({
                   key={option.value}
                   option={option}
                   active={option.value === activeId}
+                  indicator={option.value !== activeId ? indicatorFor?.(option.value) : null}
                   activeButtonRef={activeButtonRef}
                   canReorder={canReorder && options.length > 1}
+                  disabledReason={
+                    option.value === activeId ? undefined : disabledOtherReason
+                  }
                   onSelect={(value) => {
                     if (!draggedRef.current) onSelect(value);
                   }}
@@ -178,74 +187,93 @@ export function ModelPickerHarnessStrip({
 
 function HarnessButton({
   option: { value, label, icon: Logo },
+  indicator,
   active,
   activeButtonRef,
   canReorder,
+  disabledReason,
   onSelect,
 }: {
   option: ProviderPickerOption;
+  indicator: Indicator | undefined;
   active: boolean;
   activeButtonRef: RefObject<HTMLButtonElement | null>;
   canReorder: boolean;
+  disabledReason?: string | undefined;
   onSelect: (id: string) => void;
 }) {
+  const description = indicator ? `${label} · ${indicator.label}` : label;
+  const isDisabled = !active && Boolean(disabledReason);
   // Only pointer listeners: Enter and Space still pick the harness.
   const { setNodeRef, listeners, transform, transition, isDragging } =
-    useSortable({ id: value, disabled: !canReorder });
+    useSortable({ id: value, disabled: !canReorder || isDisabled });
+  const button = (
+    <button
+      type="button"
+      ref={(node) => {
+        setNodeRef(node);
+        if (active) activeButtonRef.current = node;
+      }}
+      aria-label={description}
+      aria-pressed={active}
+      disabled={isDisabled}
+      {...(isDisabled ? {} : listeners)}
+      style={{ transform: sortableTranslate(transform), transition }}
+      onFocus={(event) => revealHarness(event.currentTarget, "nearest")}
+      onMouseDown={(event) => {
+        if (isDisabled) return;
+        // dnd-kit skips a press that's already default-prevented.
+        listeners?.onMouseDown?.(event);
+        event.preventDefault();
+      }}
+      onClick={() => {
+        if (!isDisabled) onSelect(value);
+      }}
+      className={cn(
+        "flex h-7 shrink-0 items-center rounded-lg px-1.5 text-xs outline-none pointer-coarse:h-10 pointer-coarse:px-2.5",
+        indicator && "relative",
+        active
+          ? "bg-state-hover font-medium text-foreground"
+          : isDisabled
+            ? "cursor-not-allowed text-subtle-foreground opacity-45"
+            : "text-subtle-foreground hover:bg-state-hover hover:text-foreground focus-visible:bg-state-hover focus-visible:text-foreground",
+        isDragging && "relative z-10 cursor-grabbing bg-state-hover",
+      )}
+    >
+      {indicator && (
+        <span aria-hidden className={cn("absolute top-0.5 right-0.5 size-1.5 rounded-full ring-2 ring-popover", indicator.count ? "bg-primary" : "bg-warning-text")} />
+      )}
+      {Logo ? (
+        <Logo className="size-4 shrink-0 pointer-coarse:size-5" />
+      ) : (
+        <span className="w-4 text-center font-medium">
+          {label.charAt(0)}
+        </span>
+      )}
+      <span
+        className={cn(
+          "grid transition-[grid-template-columns,opacity] duration-200 ease-out motion-reduce:transition-none",
+          active
+            ? "grid-cols-[1fr] opacity-100"
+            : "grid-cols-[0fr] opacity-0",
+        )}
+      >
+        <span className="overflow-hidden whitespace-nowrap">
+          <span className="pl-1.5 pr-1">{label}</span>
+        </span>
+      </span>
+    </button>
+  );
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <button
-          type="button"
-          ref={(node) => {
-            setNodeRef(node);
-            if (active) activeButtonRef.current = node;
-          }}
-          aria-label={label}
-          aria-pressed={active}
-          {...listeners}
-          style={{ transform: sortableTranslate(transform), transition }}
-          onFocus={(event) => revealHarness(event.currentTarget, "nearest")}
-          onMouseDown={(event) => {
-            // dnd-kit skips a press that's already default-prevented.
-            listeners?.onMouseDown?.(event);
-            event.preventDefault();
-          }}
-          onClick={() => {
-            onSelect(value);
-          }}
-          className={cn(
-            "flex h-7 shrink-0 items-center rounded-lg px-1.5 text-xs outline-none pointer-coarse:h-10 pointer-coarse:px-2.5",
-            active
-              ? "bg-state-hover font-medium text-foreground"
-              : "text-subtle-foreground hover:bg-state-hover hover:text-foreground focus-visible:bg-state-hover focus-visible:text-foreground",
-            isDragging && "relative z-10 cursor-grabbing bg-state-hover",
-          )}
-        >
-          {Logo ? (
-            <Logo className="size-4 shrink-0 pointer-coarse:size-5" />
-          ) : (
-            <span className="w-4 text-center font-medium">
-              {label.charAt(0)}
-            </span>
-          )}
-          <span
-            className={cn(
-              "grid transition-[grid-template-columns,opacity] duration-200 ease-out motion-reduce:transition-none",
-              active
-                ? "grid-cols-[1fr] opacity-100"
-                : "grid-cols-[0fr] opacity-0",
-            )}
-          >
-            <span className="overflow-hidden whitespace-nowrap">
-              <span className="pl-1.5 pr-1">{label}</span>
-            </span>
-          </span>
-        </button>
+        {isDisabled ? <span className="inline-flex">{button}</span> : button}
       </TooltipTrigger>
       {/* The open harness already shows its name; no tooltip mid-drag. */}
       {active || isDragging ? null : (
-        <TooltipContent side="top">{label}</TooltipContent>
+        <TooltipContent side="top">
+          {isDisabled ? `${description} — ${disabledReason}` : description}
+        </TooltipContent>
       )}
     </Tooltip>
   );

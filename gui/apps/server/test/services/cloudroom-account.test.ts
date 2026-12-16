@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { once } from "node:events";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { cloudroomThreads, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
@@ -212,6 +212,28 @@ it("tells a signed-out user to sign in to Cloudroom when they add a Codex accoun
     expect(response.status).not.toBe(500);
     expect((await response.json()).message).toContain("Sign in to Cloudroom");
   } finally {
+    await harness.cleanup();
+  }
+});
+
+it("passes the website's Snippets errors through: 409 stays 409, a website 500 is 400, no website is 503 (#3791)", async () => {
+  const harness = await createTestAppHarness();
+  let reply = { status: 409, error: "The library changed during this operation. Retry with its current version." };
+  const website = createServer((_req, res) => { res.writeHead(reply.status, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: reply.error })); });
+  try {
+    const url = await listen(website);
+    const account = vi.spyOn(cloudroom(harness.deps).sandboxes, "account").mockResolvedValue({ website: url, userId: "user-fixture", token: "fake-token" });
+    const sync = async () => {
+      const response = await harness.app.request("/api/v1/cloudroom/account/snippets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "exchange" }) });
+      return [response.status, (await response.json()).message];
+    };
+    expect(await sync()).toEqual([409, reply.error]);
+    reply = { status: 500, error: "Storage did not return a revision." };
+    expect(await sync()).toEqual([400, reply.error]);
+    account.mockResolvedValue({ website: "http://127.0.0.1:9", userId: "user-fixture", token: "fake-token" });
+    expect((await sync())[0]).toBe(503);
+  } finally {
+    await close(website);
     await harness.cleanup();
   }
 });

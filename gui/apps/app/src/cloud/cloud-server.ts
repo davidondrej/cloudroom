@@ -1,6 +1,7 @@
 import {
   COMPUTER,
   DEFAULT_PROMPT_SUGGESTION_PROMPT,
+  DIRECTOR_PLUGIN_ID,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
 } from "@cloudroom/domain";
@@ -9,6 +10,7 @@ import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/app-query-client";
 import { getAppSurface } from "@/lib/app-surface";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
+import { formatRelativeTime } from "@/lib/relative-time";
 import { wsManager } from "@/lib/ws";
 import {
   cloudApi,
@@ -23,6 +25,7 @@ import {
 } from "./cloud-api";
 import { CloudAttachments } from "./cloud-attachments";
 import { CloudAutomations } from "./cloud-automations";
+import { CloudDirector } from "./cloud-director";
 import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
 import { CloudPlugins } from "./cloud-plugins";
@@ -58,6 +61,8 @@ type ThreadEntry = Json & {
 type Project = Json & { id: string; threads: ThreadEntry[] };
 type Sidebar = Json & { projects: Project[]; personalProject: Project };
 
+/** Claude's and Codex's limits from the Mac (the provider-usage plugin). The service worker saves its answers. */
+const PROVIDER_USAGE = "/api/v1/plugins/provider-usage/rpc/getUsage";
 const THREAD = /^\/api\/v1\/threads\/(thr_[a-z0-9]+)(\/.*)?$/;
 const UI_PREFERENCE = /^\/api\/v1\/preferences\/ui\/([^/]+)$/;
 const PLUGIN_ASSET = /^\/api\/v1\/plugins\/[^/]+\/assets\//;
@@ -172,6 +177,14 @@ const newProject = (
   threads: [],
 });
 
+const NO_ACTIVITY = {
+  activeBackgroundAgentCount: 0,
+  activeBackgroundCommandCount: 0,
+  activeGoalCount: 0,
+  activePlanModeCount: 0,
+  activeWorkflowCount: 0,
+};
+
 interface ReadState {
   baseline: number;
   read: Record<string, number>;
@@ -266,7 +279,7 @@ const cloudEntry = (
   const lastTurnAt = parseMs(thread.last_turn_at);
   // Prefer actual turn completion time for unread/attention; fall back to woke_at only for older Cores without last_turn_at.
   const attentionAt = lastTurnAt || wokeAt;
-  const at = Math.max(wokeAt, lastTurnAt);
+  const at = Math.max(wokeAt, lastTurnAt) || parseMs(thread.created_at);
   const pinnedAt = parseMs(thread.pinned_at) || null;
   const status = statusFromSummary(thread);
   return {
@@ -294,13 +307,7 @@ const cloudEntry = (
     queuedWork: "none",
     pinSortKey: null,
     hasPendingInteraction: thread.turn_state === "waiting",
-    activity: {
-      activeBackgroundAgentCount: 0,
-      activeBackgroundCommandCount: 0,
-      activeGoalCount: 0,
-      activePlanModeCount: 0,
-      activeWorkflowCount: 0,
-    },
+    activity: NO_ACTIVITY,
     environmentBranchName: null,
     environmentHostId: null,
     environmentName: null,
@@ -634,6 +641,7 @@ class CloudServer {
   private readonly attachments = new CloudAttachments();
   private readonly interactions: CloudInteractions;
   private readonly automations: CloudAutomations;
+  private readonly director: CloudDirector;
   private readonly promptSuggestions: CloudPromptSuggestions;
   private busy = 0;
   private warmedAt = 0;
@@ -662,6 +670,14 @@ class CloudServer {
     this.automations = new CloudAutomations({
       getThreadSummary: (id) => this.summaryById.get(id),
       getProjectName: (projectId) => this.projectNameById.get(projectId) ?? null,
+    });
+    this.director = new CloudDirector({
+      readAtFor: (id) => this.readAtFor(id),
+      statusFor: (id, summary) =>
+        this.threads.get(id)?.events.working ? "active" : statusFromSummary(summary),
+      listProjects: async () =>
+        (await this.cloudProjects()).map((p) => ({ id: p.project_id, name: p.name })),
+      onChanged: () => this.notifyDirectorChanged(),
     });
     this.promptSuggestions = new CloudPromptSuggestions({
       getPreferences: async () => {
@@ -723,6 +739,26 @@ class CloudServer {
         changes,
       }),
     );
+    if (this.director.isThread(id) && changes.includes("status-changed")) {
+      this.notifyDirectorChanged();
+    }
+  }
+
+  private notifyDirectorChanged(invalidate = false): void {
+    if (invalidate) this.director.invalidate();
+    if (!this.director.hasLoaded()) return;
+    wsManager.handleIncomingMessage(
+      JSON.stringify({
+        type: "plugin-signal",
+        pluginId: DIRECTOR_PLUGIN_ID,
+        channel: "changed",
+        payload: null,
+      }),
+    );
+  }
+
+  private summaryFor(id: string): CloudThreadSummary | undefined {
+    return this.summaryById.get(id) ?? this.director.summaryFor(id);
   }
 
   install() {
@@ -792,6 +828,7 @@ class CloudServer {
       connectEvents();
       this.list = null;
       this.refreshSidebar();
+      this.notifyDirectorChanged(true);
       for (const thread of this.threads.values()) thread.refresh();
     });
   }
@@ -801,6 +838,10 @@ class CloudServer {
     this.signalTimer = setTimeout(() => {
       this.list = null;
       this.refreshSidebar();
+      this.notifyDirectorChanged(true);
+      for (const thread of this.threads.values()) {
+        if (!thread.streaming) thread.refresh();
+      }
     }, SIGNAL_DEBOUNCE_MS);
   }
 
@@ -813,6 +854,7 @@ class CloudServer {
   private markRead(id: string, at: number): void {
     this.readState.read[id] = at;
     saveReadState(this.readState);
+    if (this.director.isThread(id)) this.notifyDirectorChanged();
   }
 
   private refreshSidebar() {
@@ -825,6 +867,7 @@ class CloudServer {
     const path = url.pathname;
     const thread = THREAD.exec(path);
     const cloudThread = CLOUD_THREAD.exec(path);
+    if (path === PROVIDER_USAGE && request.method === "POST") return json(await this.savedProviderUsage());
     if (request.method === "GET") {
       if (path === "/api/v1/sidebar-bootstrap")
         return json(await this.sidebar());
@@ -1042,7 +1085,7 @@ class CloudServer {
       if (!title && !model && !reasoning) return needsMac();
       if (title) {
         await cloudApi.rename(thread[1], title);
-        const summary = this.summaryById.get(thread[1]);
+        const summary = this.summaryFor(thread[1]);
         if (summary) summary.title = title;
       }
       if (model || reasoning) {
@@ -1050,7 +1093,7 @@ class CloudServer {
           ...(model ? { model } : {}),
           ...(reasoning ? { reasoning } : {}),
         });
-        const summary = this.summaryById.get(thread[1]);
+        const summary = this.summaryFor(thread[1]);
         if (summary) {
           if (model) summary.model = model;
           if (reasoning) summary.reasoning = reasoning;
@@ -1116,6 +1159,10 @@ class CloudServer {
       if (pluginId === "automations") {
         const rpcInput = await request.json().catch(() => null);
         return this.automations.handleRpc(method, rpcInput);
+      }
+      if (pluginId === DIRECTOR_PLUGIN_ID) {
+        const rpcInput = await request.json().catch(() => null);
+        return this.director.handleRpc(method, rpcInput);
       }
       return needsMac();
     }
@@ -1348,11 +1395,60 @@ class CloudServer {
     return { ...options, models, modelLoadError: null };
   }
 
+  private usage: { value: Json | null; next: number } | null = null;
+
+  /** The account's Cloud Credits from the website, so they match the Mac's (phone roadmap Phase 5c). Asked again after
+   *  the website's `recheck_seconds`, like the Mac. Undefined when the website didn't answer: the saved card stays. */
+  private async liveUsage(): Promise<Json | null | undefined> {
+    if (this.usage && Date.now() < this.usage.next) return this.usage.value;
+    try {
+      const usage = await cloudApi.usage();
+      const value =
+        usage.plan && typeof usage.credits_limit === "number"
+          ? {
+              plan: usage.plan,
+              credits: usage.credits ?? null,
+              creditsLimit: usage.credits_limit,
+              resetsAt: usage.resets_at ?? null,
+              extraCredits: usage.extra_credits ?? 0,
+              extraCreditsTotal: usage.extra_credits_total ?? 0,
+            }
+          : null;
+      this.usage = { value, next: Date.now() + Math.max(usage.recheck_seconds ?? 600, 60) * 1000 };
+      return value;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Claude's and Codex's limits come from the Mac's CLIs: with it off, the last answer the phone saved, its computers
+   *  marked offline with the answer's age. Never numbers the Mac didn't send. */
+  private async savedProviderUsage(): Promise<Json> {
+    const saved = await this.copy(PROVIDER_USAGE, SAVED_TIMEOUT_MS);
+    const body = object(await saved?.json().catch(() => null));
+    const machines = object(body.result).machines;
+    if (body.ok !== true || !Array.isArray(machines)) return { ok: true, result: { machines: [] } };
+    const at = Date.parse(saved?.headers.get("date") ?? "");
+    const age = Number.isFinite(at) ? formatRelativeTime({ timestamp: at, now: Date.now() }) : null;
+    return {
+      ok: true,
+      result: {
+        machines: machines.map((machine) => ({
+          ...object(machine),
+          status: "disconnected",
+          error: age ? `Saved from your ${COMPUTER} ${age}.` : null,
+        })),
+      },
+    };
+  }
+
   private async account(): Promise<Json> {
-    const saved = await this.saved("/api/v1/cloudroom/account");
+    const [saved, usage] = await Promise.all([this.saved("/api/v1/cloudroom/account"), this.liveUsage()]);
+    const live = usage === undefined ? {} : { planUsage: usage, ...(usage ? { plan: object(usage).plan } : {}) };
     if (saved?.account)
       return {
         ...saved,
+        ...live,
         ready: true,
         error: null,
         previews: undefined,
@@ -1371,6 +1467,7 @@ class CloudServer {
       signInError: null,
       macAccess: false,
       copyLogins: false,
+      ...live,
     };
   }
 
@@ -1403,7 +1500,7 @@ class CloudServer {
   }
 
   private live(entry: ThreadEntry): ThreadEntry {
-    const summary = this.summaryById.get(entry.id);
+    const summary = this.summaryFor(entry.id);
     const status = this.status(entry.id);
     const readAt = this.readAtFor(entry.id);
     const cachedPin = typeof entry.pinnedAt === "number" ? entry.pinnedAt : null;
@@ -1457,13 +1554,14 @@ class CloudServer {
   private status(id: string): "active" | "error" | "idle" {
     const open = this.threads.get(id);
     if (open?.events.working) return "active";
-    return statusFromSummary(this.summaryById.get(id));
+    return statusFromSummary(this.summaryFor(id));
   }
 
   private cloudThreads(): Promise<CloudThreadSummary[]> {
     if (!this.list || Date.now() - this.list.at > LIST_TTL_MS) {
       const value = cloudApi.threads().then((items) => {
         this.summaryById.clear();
+        this.listedOnce = true;
         for (const item of items) this.summaryById.set(item.thread_id, item);
         return items;
       });
@@ -1505,6 +1603,7 @@ class CloudServer {
       const boot = cloudApi.bootstrap();
       const threadsValue = boot.then(({ threads }) => {
         this.summaryById.clear();
+        this.listedOnce = true;
         for (const item of threads) this.summaryById.set(item.thread_id, item);
         return threads;
       });
@@ -1561,6 +1660,12 @@ class CloudServer {
   }
 
   private macCache: Promise<Cache | null> | null = null;
+  private listedOnce = false;
+
+  /** The last good Cloud list (kept current by archives and new threads), or null before any list arrived. */
+  private lastCloud(): CloudThreadSummary[] | null {
+    return this.listedOnce ? [...this.summaryById.values()] : null;
+  }
 
   private async openSavedCache(): Promise<Cache | null> {
     const mac = await startupMac();
@@ -1591,16 +1696,70 @@ class CloudServer {
   }
 
   private async sidebar(): Promise<Sidebar> {
-    const [saved, [cloud, syncedProjects]] = await Promise.all([
+    // A failed list keeps the last good one, or with none, the saved Cloud rows: a blip must not empty the sidebar.
+    const [saved, [listed, syncedProjects]] = await Promise.all([
       this.saved("/api/v1/sidebar-bootstrap"),
-      this.loadSidebarCloud(),
+      this.loadSidebarCloud().catch(
+        (failure: unknown): [CloudThreadSummary[] | null, CloudProjectSummary[]] => {
+          if (failure instanceof SignedOutError) throw failure;
+          return [this.lastCloud(), []];
+        },
+      ),
     ]);
+    const cloud = listed ?? [];
     const ids = new Set(cloud.map((thread) => thread.thread_id));
+    const parents = new Map(
+      cloud.map((thread) => [thread.thread_id, thread.parent_thread_id]),
+    );
+    const localIds = new Set(
+      [saved?.personalProject, ...((saved?.projects as Project[]) ?? [])]
+        .flatMap((project) => (project as Project | undefined)?.threads ?? [])
+        .filter((entry) => entry.executionTarget !== "cloud")
+        .map((entry) => entry.id),
+    );
+    const shown = (id: unknown): id is string =>
+      typeof id === "string" && (ids.has(id) || localIds.has(id));
+    const listedParent = (id: string) => {
+      const parent = parents.get(id) ?? null;
+      return shown(parent) ? parent : null;
+    };
+    // Local threads stay in their place from the Mac's last list, idle and read-only, so the phone keeps the shape
+    // of the user's work. Cloud ones the website no longer lists (archived, deleted, moved to the Mac) drop out.
     const keep = (project: Project): Project => ({
       ...project,
-      threads: project.threads
-        .filter((entry) => ids.has(entry.id))
-        .map((entry) => this.live({ ...entry, executionTarget: "cloud" })),
+      threads: project.threads.flatMap((entry) =>
+        ids.has(entry.id)
+          ? [
+              this.live({
+                ...entry,
+                executionTarget: "cloud",
+                // The saved parent only while it's still shown; else the website's.
+                parentThreadId: shown(entry.parentThreadId)
+                  ? (entry.parentThreadId as string)
+                  : listedParent(entry.id),
+              }),
+            ]
+          : entry.executionTarget === "cloud"
+            ? listed
+              ? []
+              : // Not confirmed by any list: shown read-only, like a Local row, so no action reaches a thread
+                // that may have moved to the Mac.
+                [{ ...this.live(entry), executionTarget: "local" }]
+            : [
+                {
+                  ...entry,
+                  status: "idle",
+                  runtime: {
+                    displayStatus: "idle",
+                    hostReconnectGraceExpiresAt: null,
+                  },
+                  hasPendingInteraction: false,
+                  queuedWork: "none",
+                  activity: NO_ACTIVITY,
+                  teleport: null,
+                },
+              ],
+      ),
     });
     const sidebar = saved as Sidebar | undefined;
     const personal = keep(sidebar?.personalProject ?? newProject(null, null));
@@ -1650,14 +1809,14 @@ class CloudServer {
         project = newProject(projectId, thread.project_name);
         projects.set(projectId!, project);
       }
-      // A subagent sits under its parent, as on the desktop, when the parent is listed too.
-      const parent = thread.parent_thread_id ?? null;
+      // A subagent sits under its parent, as on the desktop, when the parent is listed too: a Cloud thread, or a
+      // Local one kept from the Mac's saved list.
       project.threads.push(
         this.live(
           cloudEntry(
             thread,
             project.id,
-            parent && ids.has(parent) ? parent : null,
+            listedParent(thread.thread_id),
             this.readAtFor(thread.thread_id),
           ),
         ),
@@ -1665,7 +1824,7 @@ class CloudServer {
     }
     return {
       ...sidebar,
-      sections: [],
+      sections: Array.isArray(sidebar?.sections) ? sidebar.sections : [],
       projects: [...projects.values()],
       personalProject: personal,
       mentionableHiddenThreads: [],
@@ -1682,22 +1841,40 @@ class CloudServer {
       timeoutMs === undefined
         ? await this.sidebar()
         : await withTimeout(this.sidebar(), timeoutMs);
-    if (!sidebar) return null;
-    return (
-      [sidebar.personalProject, ...sidebar.projects]
-        .flatMap((project) => project.threads)
-        .find((entry) => entry.id === id) ?? null
-    );
+    const listed = sidebar
+      ? ([sidebar.personalProject, ...sidebar.projects]
+          .flatMap((project) => project.threads)
+          .find((entry) => entry.id === id) ?? null)
+      : null;
+    if (listed) return listed;
+    const directorSummary = await this.director.resolveSummary(id);
+    if (!directorSummary) return null;
+    return {
+      ...cloudEntry(
+        directorSummary,
+        directorSummary.project_id || PERSONAL_PROJECT_ID,
+        null,
+        this.readAtFor(id),
+      ),
+      title: directorSummary.title || "Director",
+      visibility: "hidden",
+      originPluginId: DIRECTOR_PLUGIN_ID,
+    };
   }
 
+  // Same rule as the sidebar: listed by the website means Cloud. Otherwise the saved sidebar row decides, then the
+  // saved thread, so an older saved Cloud thread can't send a prompt for a thread that moved to the Mac.
   private async onMac(id: string): Promise<Response | null> {
+    // A thread in the last good list is Cloud at once, so a slow list never holds up Send or Stop; the list refreshes
+    // behind it. Otherwise wait at most 3 s for a fresh one. A thread moved to the Mac since is refused by the website.
+    if (this.summaryFor(id)) return null;
+    const fresh = await withTimeout(this.cloudThreads().catch(() => null), 3000);
+    if (fresh?.some((thread) => thread.thread_id === id)) return null;
+    if (await withTimeout(this.director.resolveSummary(id).catch(() => undefined), 3000)) return null;
     const saved =
-      ((await this.saved(`/api/v1/threads/${id}`)) as
-        | ThreadEntry
-        | undefined) ?? (await this.savedEntry(id));
+      (await this.savedEntry(id)) ??
+      ((await this.saved(`/api/v1/threads/${id}`)) as ThreadEntry | null);
     if (!saved || saved.executionTarget === "cloud") return null;
-    const cloud = await this.cloudThreads().catch(() => []);
-    if (cloud.some((thread) => thread.thread_id === id)) return null;
     return needsMac(
       `This thread runs on your ${COMPUTER}. Open it again when your ${COMPUTER} is on.`,
     );
@@ -1742,7 +1919,8 @@ class CloudServer {
     rest: string,
     url: URL,
   ): Promise<Response> {
-    const onMac = await this.onMac(id);
+    // Tabs answer from the saved copy even for a Mac thread: its 422 would pop a "Couldn't sync tabs" error.
+    const onMac = rest === "/tabs" ? null : await this.onMac(id);
     if (onMac) return onMac;
     if (rest === "") {
       const entry = (await this.entry(id)) ?? (await this.savedEntry(id));
@@ -1838,7 +2016,7 @@ class CloudServer {
       });
     }
     if (rest === "/default-execution-options") {
-      const summary = this.summaryById.get(id);
+      const summary = this.summaryFor(id);
       const saved = await this.saved(`/api/v1/threads/${id}/default-execution-options`);
       const model =
         this.threads.get(id)?.events.model ||
@@ -1913,7 +2091,7 @@ class CloudServer {
     }
     const saved = await this.saved(`/api/v1/cloudroom/threads/${id}${rest}`);
     if (rest === "") {
-      const summary = this.summaryById.get(id);
+      const summary = this.summaryFor(id);
       const model = this.threads.get(id)?.events.model || summary?.model || "";
       return json({
         authRequired: false,

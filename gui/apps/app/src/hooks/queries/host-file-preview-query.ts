@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { decodeBase64Bytes, encodeBase64Bytes } from "@/lib/base64-bytes";
+import { appToast } from "@/components/ui/app-toast";
 import { sdk } from "@/lib/sdk";
+import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import {
   buildFilePreview,
   getMediaFilePreviewType,
@@ -27,6 +29,28 @@ function splitAbsoluteHostFilePath(path: string): {
     rootPath = `${rootPath}${path[lastSeparatorIndex] ?? "\\"}`;
   }
   return { name, rootPath };
+}
+
+/** Opens a host file in the system browser through a short-lived preview lease (#4686). The browser has no
+ *  caller token for thread file routes, and the lease keeps the HTML sandbox and the folder-root check. */
+export async function openHostFileInBrowser(
+  hostId: string,
+  path: string,
+): Promise<void> {
+  const { name, rootPath } = splitAbsoluteHostFilePath(path);
+  try {
+    const lease = await sdk.files.createPreview({ hostId, rootPath });
+    const url = new URL(
+      `${lease.baseUrl}/${encodeURIComponent(name)}`,
+      window.location.origin,
+    ).toString();
+    if (await openUrlInExternalBrowser(url)) return;
+  } catch {
+    // Shown below.
+  }
+  appToast.error("Couldn't open the file in your browser", {
+    description: "Try again, or open it from Finder or your editor.",
+  });
 }
 
 export function useHostFilePreview(

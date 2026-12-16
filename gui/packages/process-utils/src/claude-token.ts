@@ -75,15 +75,33 @@ function scrubDetailLine(line: string): string {
   return scrubbed.length > 200 ? `${scrubbed.slice(0, 199)}…` : scrubbed;
 }
 
+function extractOutputLines(output: string, conpty = false): string[] {
+  return screenText(output, conpty)
+    .split("\n")
+    .map((line) => line.replace(/[✢✳✶✻✽·]/g, "").trim())
+    .filter((line) => line.length > 0 && !/^[\s─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼-]+$/.test(line));
+}
+
+/**
+ * Scrubbed tail of Claude Code's output (up to 3 non-empty lines, capped at 300 chars) for timeout diagnostics,
+ * or null when Claude printed nothing useful.
+ */
+export function summarizeClaudeOutput(output: string, conpty = false): string | null {
+  const lines = extractOutputLines(output, conpty)
+    .slice(-3)
+    .map(scrubDetailLine)
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  const joined = lines.join(" | ");
+  return joined.length > 300 ? `${joined.slice(0, 299)}…` : joined;
+}
+
 /**
  * Classifies an unexpected exit of `claude auth login` or `claude setup-token` from its terminal output alone
  * (macOS/Linux `spawnInTerminal` ends the shell with SIGTERM via `kill 0`, so exit codes aren't reliable).
  */
 export function diagnoseClaudeExit(output: string, conpty = false): ClaudeExitDiagnosis {
-  const lines = screenText(output, conpty)
-    .split("\n")
-    .map((line) => line.replace(/[✢✳✶✻✽·]/g, "").trim())
-    .filter((line) => line.length > 0 && !/^[\s─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼-]+$/.test(line));
+  const lines = extractOutputLines(output, conpty);
   // Skip stack frames and Node's `Node.js vX.Y.Z` footer so the detail is the real error line.
   const nonFrame = [...lines].reverse().find((line) => !/^at\s+\S|^Node\.js v\d/.test(line));
   const rawDetail = nonFrame ?? lines.at(-1) ?? null;

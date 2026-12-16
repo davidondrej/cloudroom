@@ -541,6 +541,37 @@ it("recovers Director sandbox reach across transient failures and wake-seeded ou
         expect(await readLocal()).toMatchObject({ output: { id: local.id } });
         expect(secretsCalls).toBe(3);
 
+        // One woken elsewhere (phone, Loop, restored after eviction) is found through the awake list, without reach: its
+        // stream's connect confirms it before any request, so a later outage doesn't block it, and a reconnect asks nothing.
+        const { stream } = service as unknown as {
+          stream: { onStreamConnected(...args: unknown[]): Promise<void> };
+        };
+        const connected = () =>
+          stream.onStreamConnected(
+            binding(harness.db, dir.id),
+            {},
+            new AbortController().signal,
+            true,
+            () => ({ actFrom: 0 }),
+          );
+        awakeToken = "tok_restored";
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await awakeList();
+        secretsCalls = 0;
+        secretsQueue.push([200, confirmed]);
+        await service.sandboxes.connection(
+          dir.id,
+          { id: project.id, repository: null, folder: "project" },
+          false,
+        );
+        expect(secretsCalls).toBe(0);
+        await connected();
+        await vi.waitFor(() => expect(secretsCalls).toBe(1));
+        expect(await readLocal()).toMatchObject({ output: { id: local.id } });
+        await connected();
+        expect(await readLocal()).toMatchObject({ output: { id: local.id } });
+        expect(secretsCalls).toBe(1);
+
         // 4. Token rotation via `awake` invalidates tok_2's cache so a restricted sandbox is refused immediately.
         awakeToken = "tok_3";
         await new Promise((resolve) => setTimeout(resolve, 5));

@@ -65,9 +65,11 @@ export interface CommandDispatchOptions {
     providerId: string;
     bridgeLaunch: AgentRuntimeBridgeLaunch;
     cwd?: string;
+    env?: Record<string, string>;
   }) => Promise<{
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
+    signedOut?: boolean;
   }>;
   providerHealth: (args: {
     providerId: string;

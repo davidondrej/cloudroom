@@ -354,3 +354,60 @@ it("denies the desktop app's profiles and other machine installs, never this dat
   // Only profiles that exist: no sandbox leaves a placeholder where a later one would go.
   expect(paths.some((path) => path.includes("Cloudroom Nightly"))).toBe(false);
 });
+
+it("denies Pi bridge session transcripts in the data folder, default home, legacy home, and custom env dir (#4488)", async () => {
+  const home = await realpath(await makeRoot(tmpdir()));
+  for (const name of ["HOME", "USERPROFILE"]) vi.stubEnv(name, home);
+  const customEnvDir = join(home, "custom-pi-sessions");
+  vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", customEnvDir);
+
+  // Non-default dataDir (e.g. Dev build): pre-creates its own pi-bridge-sessions and also denies ~/.gui-cloudroom and ~/.bb copies.
+  const devDataDir = join(home, ".gui-cloudroom-dev");
+  const defaultSessions = join(home, ".gui-cloudroom", "pi-bridge-sessions");
+  const legacySessions = join(home, ".bb", "pi-bridge-sessions");
+  await mkdir(devDataDir, { recursive: true });
+  await mkdir(defaultSessions, { recursive: true });
+  await mkdir(legacySessions, { recursive: true });
+  await mkdir(customEnvDir, { recursive: true });
+  await writeFile(join(defaultSessions, "thr_private_uncensored.jsonl"), "secret\n");
+
+  const paths = privateDataPaths(devDataDir);
+  const devSessions = join(devDataDir, "pi-bridge-sessions");
+  expect(paths).toEqual(
+    expect.arrayContaining([
+      devSessions,
+      defaultSessions,
+      legacySessions,
+      customEnvDir,
+    ]),
+  );
+  const info = await stat(devSessions);
+  expect(info.isDirectory()).toBe(true);
+  if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o700);
+  expect(new Set(paths).size).toBe(paths.length);
+
+  // A missing dataDir still lists its pi-bridge-sessions without creating the dataDir.
+  const missing = join(home, "missing-data");
+  expect(privateDataPaths(missing)).toContain(
+    join(missing, "pi-bridge-sessions"),
+  );
+  await expect(stat(missing)).rejects.toThrow();
+
+  // Never denies dataDir itself even if ROOM_PI_BRIDGE_SESSION_DIR points at dataDir or an ancestor.
+  vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", home);
+  const guarded = privateDataPaths(devDataDir);
+  expect(guarded).not.toContain(home);
+  expect(guarded).not.toContain(devDataDir);
+
+  // Absent external pi-bridge-sessions folders are not created or listed.
+  await rm(join(home, ".gui-cloudroom"), { recursive: true, force: true });
+  await rm(join(home, ".bb"), { recursive: true, force: true });
+  vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", join(home, "absent-pi-sessions"));
+  const withoutExternal = privateDataPaths(devDataDir);
+  expect(withoutExternal).toContain(devSessions);
+  expect(withoutExternal).not.toContain(defaultSessions);
+  expect(withoutExternal).not.toContain(legacySessions);
+  expect(withoutExternal).not.toContain(join(home, "absent-pi-sessions"));
+  await expect(stat(join(home, ".gui-cloudroom"))).rejects.toThrow();
+  await expect(stat(join(home, ".bb"))).rejects.toThrow();
+});

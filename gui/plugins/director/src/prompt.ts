@@ -77,7 +77,9 @@ Pings come in two forms:
 - Fresh sweep (first ping, every 5th ping, or after compaction): lists stopped threads in your focus. Pick what matters most, preferring stuck or failed threads, and skip repeats unless changed.
 - Light ping (most pings): reuse your recent check from this conversation and unblock the next obvious thread (plus any newly stopped thread listed).
 - If no listed thread needs action, check earlier threads from this chat or run \`room-cli director threads\` first.
-- Reply "No action" only when none of them need anything.
+- In autonomous mode, decide on one thread per ping. A read alone leaves a thread for later.
+- If you deliberately skip a thread under the user's rules, reply **Skipped** @thread:<id> and give the reason. It stays quiet until it changes.
+- Reply "No action" only if no candidates remain. It closes nothing.
 
 For each thread you inspect:
 1. Read it with \`room-cli thread log <id>\` (add \`--all\` if needed) and \`room-cli thread output <id>\`. Locally, \`room-cli thread show <id> --json\` and \`room-cli thread queue list <id>\` also work.
@@ -85,7 +87,7 @@ For each thread you inspect:
    - Finished: leave it alone.
    - Blocked and the next move is obvious: send one short message with \`room-cli thread tell <id> --mode queue "<message>"\`. On a failed Local thread (locally), use \`room-cli thread retry <id>\`. From Cloud or on Cloud threads, tell it to continue.
    - Needs the user: leave it alone. That covers product, design, or architecture choices, irreversible or costly actions (deleting, deploying, production, force-push, merging, releases, money, credentials), taste choices, and personal questions.
-3. Reply in 1 to 3 short lines per thread: @thread:<id>, what you saw, and what you did or why you left it. Start each with **Unblocked**, **Needs you**, or **Finished**.
+3. Give your decision in 1 to 3 short lines. Start with **Unblocked**, **Needs you**, **Finished**, or **Skipped**, then @thread:<id> and why.
 
 ${LEARNING_COMMANDS}
 
@@ -137,6 +139,8 @@ export interface SyncedState {
   at: number;
   mode: "learning" | "auto" | "off";
   focus: string;
+  /** Hash of the focus source, pinned mode and project IDs (#4609). Snapshots from before it have none. */
+  focusKey?: string;
   promptHash: string;
   lessons: Record<string, string>;
   pingsSinceSweep: number;
@@ -189,7 +193,9 @@ const capSweepThreads = (entries: readonly [string, number][]): Record<string, n
  * Build a cache-friendly ping message:
  * - Sends mode, focus criteria, custom prompt, and lessons on turn 1 / post-compaction, and only 1-line deltas on
  *   change (plus a 1-line mode reminder on every fresh sweep). Every 4th sweep repeats all but the lessons.
- * - Sends a compact thread list on 1 of 5 pings (fresh sweep) and a 1-sentence ping (+ newly stopped only) on 4 of 5.
+ * - Sends a compact thread list on 1 of 5 pings (fresh sweep) or when the focus changes, and a short ping (+ newly
+ *   stopped only) otherwise. The focus changes with its source (Desktop or Cloud cron), pinned mode or project IDs,
+ *   never with a label alone (a renamed project).
  * - Never bulk-marks untouched candidates seen; threads are marked seen only once actually checked or acted on.
  */
 export function buildPing(input: {
@@ -199,6 +205,11 @@ export function buildPing(input: {
   turn: number;
   goal: number;
   focusLabel: string;
+  focusScope: {
+    source: "desktop" | "cloud";
+    pinnedOnly: boolean;
+    projectIds: readonly string[] | null;
+  };
   prompt: string;
   lessons: readonly LessonLike[];
   candidates: readonly PingCandidate[];
@@ -207,7 +218,25 @@ export function buildPing(input: {
 }): { text: string; nextSynced: SyncedState; isDeep: boolean; listedIds: string[] } {
   const { threadId, now, mode, turn, goal, focusLabel, candidates } = input;
   const prev = input.prev !== null && input.prev.threadId === threadId ? input.prev : null;
-  const isDeep = prev === null || input.forceDeep === true || prev.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
+  const { source, pinnedOnly, projectIds } = input.focusScope;
+  const focusKey = shortHash(
+    JSON.stringify([
+      source,
+      pinnedOnly,
+      projectIds && [...new Set(projectIds)].sort(),
+    ]),
+  );
+  // A new focus replaces the earlier sweep list. A snapshot from before `focusKey` compares labels.
+  const focusChanged =
+    prev !== null &&
+    (prev.focusKey === undefined
+      ? prev.focus !== focusLabel
+      : prev.focusKey !== focusKey);
+  const isDeep =
+    prev === null ||
+    input.forceDeep === true ||
+    focusChanged ||
+    prev.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
   const prevSweeps = prev && typeof prev.sweepsSinceBaseline === "number" ? prev.sweepsSinceBaseline : 0;
   const periodicBaseline = prev !== null && isDeep && prevSweeps + 1 >= SWEEPS_PER_BASELINE;
   const isFresh = prev === null || periodicBaseline;
@@ -218,6 +247,9 @@ export function buildPing(input: {
   const lessons = mode === "off" ? {} : lessonHashesOf(input.lessons);
 
   const updates: string[] = [];
+  if (input.forceDeep && mode !== "learning") {
+    updates.push("Manual rescan. Reconsider threads listed earlier without a decision. Avoid repeating actions on unchanged threads.");
+  }
   const turnTag = turn <= goal ? ` (${turn}/${goal})` : "";
   if (isFresh || isDeep || prev.mode !== mode) {
     updates.push(
@@ -228,7 +260,7 @@ export function buildPing(input: {
           : "Mode: autonomous (learning off).",
     );
   }
-  if (isFresh || prev.focus !== focusLabel) {
+  if (isFresh || focusChanged || prev.focus !== focusLabel) {
     updates.push(`Focus: ${focusLabel} (1 thread per ping).`);
   }
   if (customPrompt && (isFresh || prev.promptHash !== promptHash)) {
@@ -252,11 +284,12 @@ export function buildPing(input: {
   let sweepsSinceBaseline: number;
   let sweepThreads: Record<string, number>;
   let listedIds: string[];
+  const verdict = "Otherwise report Finished, Needs you or Skipped with @thread:<id> and why.";
   if (isDeep) {
     const lead =
       mode === "learning"
         ? `[Director ping] Fresh sweep${turnTag}: pick 1 new stopped thread to propose.`
-        : "[Director ping] Fresh sweep: pick 1 stopped thread below and unblock it if the next move is obvious.";
+        : `[Director ping] Fresh sweep: pick 1 thread below. Unblock it if obvious. ${verdict}`;
     body = `${lead}\n${candidates.map((c) => candidateLine(c, now)).join("\n")}`;
     pingsSinceSweep = 0;
     sweepsSinceBaseline = isFresh ? 0 : prev.sweepsSinceBaseline + 1;
@@ -266,7 +299,7 @@ export function buildPing(input: {
     const lead =
       mode === "learning"
         ? `[Director ping] Learning${turnTag}: continue from your last check and pick 1 new thread to propose.`
-        : `[Director ping] ${DEFAULT_PING}`;
+        : `[Director ping] ${DEFAULT_PING} ${verdict}`;
     const newlyStopped = candidates.filter((c) => prev.sweepThreads[c.id] !== c.stoppedAt);
     body = newlyStopped.length > 0 ? `${lead}\nNewly stopped:\n${newlyStopped.map((c) => candidateLine(c, now)).join("\n")}` : lead;
     pingsSinceSweep = prev.pingsSinceSweep + 1;
@@ -279,7 +312,18 @@ export function buildPing(input: {
 
   return {
     text: updateBlock + body,
-    nextSynced: { threadId, at: now, mode, focus: focusLabel, promptHash, lessons, pingsSinceSweep, sweepsSinceBaseline, sweepThreads },
+    nextSynced: {
+      threadId,
+      at: now,
+      mode,
+      focus: focusLabel,
+      focusKey,
+      promptHash,
+      lessons,
+      pingsSinceSweep,
+      sweepsSinceBaseline,
+      sweepThreads,
+    },
     isDeep,
     listedIds,
   };

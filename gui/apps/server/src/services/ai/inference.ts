@@ -12,7 +12,7 @@ import type { Static, TSchema, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { AppDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { providerLoginEnvironment } from "../hosts/host-environment.js";
+import { providerLoginEnv } from "../hosts/host-environment.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import {
@@ -392,16 +392,11 @@ async function completeWithAiService<T extends TSchema>(
   const run = async (): Promise<Static<T> | null> => {
     if (args.signal?.aborted) throw createAbortError();
     // An AI service shares its provider's id, so helper calls run on the login that provider's threads use.
-    const login = await providerLoginEnvironment(deps, {
+    const env = await providerLoginEnv(deps, {
       hostId,
       providerId: service.id,
     });
     if (args.signal?.aborted) throw createAbortError();
-    const env = Object.fromEntries(
-      login.flatMap((entry) =>
-        typeof entry.value === "string" ? [[entry.name, entry.value]] : [],
-      ),
-    );
     const result = await service.completeInference(
       {
         serviceId: service.id,

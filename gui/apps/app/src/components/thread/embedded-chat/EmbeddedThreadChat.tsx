@@ -87,6 +87,7 @@ import {
   useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
 import {
+  canCloudChangeModelInSession,
   cloudCanRunHarness,
   cloudHarness,
   cloudOpenCodeCatalog,
@@ -355,12 +356,29 @@ function EmbeddedThreadChatWithComposer({
     .filter((entry) => typeof entry.variables?.model === "string")
     .at(-1);
   const pendingSwitch = pendingSwitchEntry?.variables;
+  const threadStatus = threadQuery.data?.status;
+  const isThreadBusyForSwitch =
+    threadStatus !== undefined &&
+    threadStatus !== "idle" &&
+    threadStatus !== "error";
+  const canQueueCloudModelChange = canCloudChangeModelInSession(
+    cloudConnection.data,
+    threadProviderId,
+    cloudState.data?.sessionId,
+  );
+  const providerSwitchDisabledReason = isThreadBusyForSwitch
+    ? "Wait until the agent finishes to switch agents."
+    : undefined;
+  const modelSwitchDisabledReason =
+    isThreadBusyForSwitch && isCloud && !canQueueCloudModelChange
+      ? "Wait until the agent finishes to switch models."
+      : undefined;
   const isCloudSessionModelSwitchPending =
     isCloud &&
     Boolean(cloudState.data?.sessionId) &&
     pendingSwitch?.model !== undefined &&
     pendingSwitch.model !== cloudState.data?.model &&
-    !cloudHarness(cloudConnection.data, threadProviderId)?.idle_set_model;
+    !canQueueCloudModelChange;
   const isHarnessSwitchPending =
     (pendingSwitch?.providerId !== undefined &&
       pendingSwitch.providerId !== threadProviderId) ||
@@ -527,19 +545,39 @@ function EmbeddedThreadChatWithComposer({
         }
         if (selection.model === cloudState.data?.model) return;
       }
-      const level = selection.reasoningLevel ?? followUpReasoningLevel;
+      const cloudBaseLevel = selection.reasoningLevel ?? followUpReasoningLevel;
+      const fallbackLevel =
+        selection.reasoningLevel ??
+        selection.previewReasoningLevel ??
+        followUpReasoningLevel;
       const cloudLevels = isCloud
         ? cloudReasoningLevels(cloudConnection.data, selection.providerId, selection.model)
         : [];
       const supported = reasoningLevelSchema.options.filter((option) =>
         cloudLevels.includes(option),
       );
+      const optimisticLevel = isCloud
+        ? supported.length > 0
+          ? reconcileReasoningLevel(cloudBaseLevel, supported)
+          : fallbackLevel
+        : fallbackLevel;
       const next = {
-        ...selection,
-        reasoningLevel:
-          supported.length > 0
-            ? reconcileReasoningLevel(level, supported)
-            : level,
+        providerId: selection.providerId,
+        model: selection.model,
+        reasoningLevel: optimisticLevel,
+      };
+      const payload = {
+        id: threadId,
+        providerId: selection.providerId,
+        model: selection.model,
+        ...(isCloud
+          ? {
+              reasoningLevel:
+                selection.reasoningLevel === null ? null : optimisticLevel,
+            }
+          : selection.reasoningLevel !== undefined
+            ? { reasoningLevel: selection.reasoningLevel }
+            : {}),
       };
       const previous = {
         providerId: threadProviderId,
@@ -548,7 +586,7 @@ function EmbeddedThreadChatWithComposer({
       };
       setProviderModelReasoning(next);
       updateExecution(
-        { id: threadId, ...next },
+        payload,
         {
           // Show the new model and effort at once, so a quick send can't carry the old ones.
           onSuccess: async () => {
@@ -588,12 +626,20 @@ function EmbeddedThreadChatWithComposer({
       ? snapshotPermissionMode
       : permissionMode;
 
+  const omitInheritedReasoningDuringLocalSwitch =
+    !isCloud &&
+    isHarnessSwitchPending &&
+    pendingSwitch?.reasoningLevel === undefined &&
+    !saveReasoning.isPending;
+
   const executionRequestFields = useMemo(
     () => ({
       ...(selectedExecutionModel.length > 0 || isCloud
         ? {
             ...(isCloud ? {} : { model: selectedExecutionModel }),
-            reasoningLevel: followUpReasoningLevel,
+            ...(omitInheritedReasoningDuringLocalSwitch
+              ? {}
+              : { reasoningLevel: followUpReasoningLevel }),
             ...(selectedExecutionServiceTier
               ? { serviceTier: selectedExecutionServiceTier }
               : {}),
@@ -607,6 +653,7 @@ function EmbeddedThreadChatWithComposer({
       effectivePermissionMode,
       followUpReasoningLevel,
       isCloud,
+      omitInheritedReasoningDuringLocalSwitch,
       selectedExecutionModel,
       selectedExecutionServiceTier,
     ],
@@ -1202,6 +1249,8 @@ function EmbeddedThreadChatWithComposer({
       providerRouting: executionOptionsRouting,
       disabled: isHarnessSwitchPending,
       switching: isHarnessSwitchPending,
+      providerSwitchDisabledReason,
+      modelSwitchDisabledReason,
       hideLocalOnly: isCloud,
       onSelectModel: handleSelectModel,
       selectModel: ({
@@ -1250,6 +1299,8 @@ function EmbeddedThreadChatWithComposer({
       hasMultipleProviders,
       isCloud,
       isHarnessSwitchPending,
+      providerSwitchDisabledReason,
+      modelSwitchDisabledReason,
       isLoadingModels,
       modelLoadFailed,
       modelLoadError,

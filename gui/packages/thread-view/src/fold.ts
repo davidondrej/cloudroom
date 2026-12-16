@@ -34,6 +34,7 @@ import {
   buildAcceptedClientRequestById,
   buildRejectedClientRequestById,
   dropRecoveredHostLossEndings,
+  dropRecoveredStallWarnings,
   getEventParentToolCallId,
   getEventProviderThreadId,
   getEventTurnId,
@@ -1408,7 +1409,9 @@ export interface ThreadTimelineFromEventsResult {
 export function buildThreadTimelineFromEvents(
   args: BuildThreadTimelineFromEventsArgs,
 ): ThreadTimelineFromEventsResult {
-  const ordered = dropRecoveredHostLossEndings(orderEvents(args.events));
+  const ordered = dropRecoveredStallWarnings(
+    dropRecoveredHostLossEndings(orderEvents(args.events)),
+  );
   const folded =
     ordered.length === 0
       ? {
@@ -1498,7 +1501,9 @@ export type ThreadTimelineTurnDetailsFromEventsResult =
 export function buildThreadTimelineTurnDetailsFromEvents(
   args: BuildThreadTimelineTurnDetailsFromEventsArgs,
 ): ThreadTimelineTurnDetailsFromEventsResult {
-  const ordered = dropRecoveredHostLossEndings(orderEvents(args.events));
+  const ordered = dropRecoveredStallWarnings(
+    dropRecoveredHostLossEndings(orderEvents(args.events)),
+  );
   const folded =
     ordered.length === 0
       ? {

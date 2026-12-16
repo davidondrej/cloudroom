@@ -196,6 +196,8 @@ function renderPicker({
   splitPane = false,
   muted = false,
   onSelectModel,
+  providerSwitchDisabledReason,
+  modelSwitchDisabledReason,
 }: {
   onSelectedProviderChange?: ((value: string) => void) | null;
   onModelChange?: (value: string) => void;
@@ -215,6 +217,8 @@ function renderPicker({
   splitPane?: boolean;
   muted?: boolean;
   onSelectModel?: (selection: ModelReasoningPickerSelection) => void;
+  providerSwitchDisabledReason?: string;
+  modelSwitchDisabledReason?: string;
 } = {}) {
   const { queryClient, wrapper } = createQueryClientTestHarness();
   queryClient.setQueryData(
@@ -257,6 +261,8 @@ function renderPicker({
         muted={muted}
         modal={false}
         onSelectModel={onSelectModel}
+        providerSwitchDisabledReason={providerSwitchDisabledReason}
+        modelSwitchDisabledReason={modelSwitchDisabledReason}
       />
       <button type="button">Composer action</button>
     </div>
@@ -463,7 +469,7 @@ describe("ModelReasoningPicker", () => {
       },
     ];
     const piState = (
-      state: Pick<SystemProviderState, "status" | "loginCommand">,
+      state: Pick<SystemProviderState, "status" | "loginCommand" | "loginOptions">,
     ) => ({
       providers: [{ providerId: "pi", ...state } as SystemProviderState],
     });
@@ -500,24 +506,27 @@ describe("ModelReasoningPicker", () => {
         signal: expect.any(AbortSignal),
       });
       await waitFor(() =>
-        expect(providerLogin.start).toHaveBeenCalledWith("pi", "Pi", "host_pi"),
+        expect(providerLogin.start).toHaveBeenCalledWith("pi", "pi", "Pi", "host_pi", undefined),
       );
     });
 
     it("runs that machine's own login command, like the bundled Pi", async () => {
       const bundled =
         "/usr/bin/env ELECTRON_RUN_AS_NODE=1 /Applications/Cloudroom.app/Contents/MacOS/Cloudroom /bundle/cli.js";
+      const loginOptions = [{ label: "ChatGPT", command: `${bundled} auth login openai-codex` }];
       vi.mocked(sdk.system.providerStates).mockResolvedValue(
-        piState({ status: "unauthenticated", loginCommand: bundled }),
+        piState({ status: "unauthenticated", loginCommand: bundled, loginOptions }),
       );
       openEmptyPiPicker();
       fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
 
       await waitFor(() =>
         expect(providerLogin.start).toHaveBeenCalledWith(
+          "pi",
           bundled,
           "Pi",
           "host_pi",
+          loginOptions,
         ),
       );
     });
@@ -538,7 +547,7 @@ describe("ModelReasoningPicker", () => {
       openEmptyPiPicker();
       fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
       await waitFor(() =>
-        expect(providerLogin.start).toHaveBeenCalledWith("pi", "Pi", "host_pi"),
+        expect(providerLogin.start).toHaveBeenCalledWith("pi", "pi", "Pi", "host_pi", undefined),
       );
     });
 
@@ -604,9 +613,11 @@ describe("ModelReasoningPicker", () => {
       );
 
       expect(providerLogin.start).toHaveBeenCalledExactlyOnceWith(
+        "pi",
         "latest",
         "Pi",
         "host_pi",
+        undefined,
       );
     });
 
@@ -631,13 +642,13 @@ describe("ModelReasoningPicker", () => {
         { wrapper },
       );
 
-      act(() => result.current.start("pi", "Pi"));
-      act(() => result.current.start("pi", "Pi"));
+      act(() => result.current.start("pi", "pi", "Pi"));
+      act(() => result.current.start("pi", "pi", "Pi"));
       await act(async () => opens[0]!.resolve(terminal("term_old")));
       await act(async () => opens[1]!.resolve(terminal("term_new")));
       expect(closed()).toEqual(["term_old"]);
 
-      act(() => result.current.start("pi", "Pi"));
+      act(() => result.current.start("pi", "pi", "Pi"));
       unmount();
       await act(async () => opens[2]!.resolve(terminal("term_late")));
       expect(closed()).toEqual(["term_old", "term_new", "term_late"]);
@@ -985,7 +996,7 @@ describe("ModelReasoningPicker", () => {
     expect(onSelectModel).toHaveBeenCalledExactlyOnceWith({
       providerId: "claude-code",
       model: "claude-haiku",
-      reasoningLevel: "high",
+      previewReasoningLevel: "high",
     });
     expect(onModelChange).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -1420,5 +1431,157 @@ describe("buildModelNavRows", () => {
       reasoningValue: "none",
     });
     expect(screen.queryByRole("button", { name: /^Reasoning effort:/u })).toBeNull();
+  });
+
+  it("disables only blocked switches while busy and keeps allowed picks active", () => {
+    const onSelectModel = vi.fn();
+    renderPicker({
+      onSelectedProviderChange: null,
+      onSelectModel,
+      modelOptions: manyCodexModels,
+      modelValue: "gpt-5.5",
+      providerSwitchDisabledReason:
+        "Wait until the agent finishes to switch agents.",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    const claudeTab = screen.getByRole("button", { name: "Claude Code" });
+    expect((claudeTab as HTMLButtonElement).disabled).toBe(true);
+    expect(claudeTab.getAttribute("title")).toBeNull();
+    fireEvent.click(claudeTab);
+    expect(onSelectModel).not.toHaveBeenCalled();
+
+    // Same-harness model picks stay enabled when modelSwitchDisabledReason is unset.
+    fireEvent.click(screen.getByText("5.2"));
+    expect(onSelectModel).toHaveBeenCalledExactlyOnceWith({
+      providerId: "codex",
+      model: "gpt-5.2",
+    });
+
+    cleanup();
+    onSelectModel.mockClear();
+
+    renderPicker({
+      onSelectedProviderChange: null,
+      onSelectModel,
+      modelOptions: manyCodexModels,
+      modelValue: "gpt-5.5",
+      providerSwitchDisabledReason:
+        "Wait until the agent finishes to switch agents.",
+      modelSwitchDisabledReason:
+        "Wait until the agent finishes to switch models.",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    expect(
+      screen.getByText("Wait until the agent finishes to switch models."),
+    ).toBeTruthy();
+    const otherModelRow = screen
+      .getByText("5.2")
+      .closest("button") as HTMLButtonElement;
+    expect(otherModelRow.disabled).toBe(true);
+    expect(otherModelRow.getAttribute("title")).toBe(
+      "Wait until the agent finishes to switch models.",
+    );
+    fireEvent.click(otherModelRow);
+    expect(onSelectModel).not.toHaveBeenCalled();
+  });
+
+  it("consumes owned cycle shortcuts without changing selection when switches are blocked", () => {
+    const onModelChange = vi.fn();
+    const onSelectedProviderChange = vi.fn();
+    renderPicker({
+      onModelChange,
+      onSelectedProviderChange,
+      modelOptions: manyCodexModels,
+      modelValue: "gpt-5.5",
+      providerSwitchDisabledReason:
+        "Wait until the agent finishes to switch agents.",
+      modelSwitchDisabledReason:
+        "Wait until the agent finishes to switch models.",
+    });
+    const target = screen.getByRole("button", { name: "Composer action" });
+
+    expect(commandHandlers.get("modelPicker.cycleModel")?.({ target })).toBe(
+      true,
+    );
+    expect(commandHandlers.get("modelPicker.cycleProvider")?.({ target })).toBe(
+      true,
+    );
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(onSelectedProviderChange).not.toHaveBeenCalled();
+
+    // Outside editable targets are still not owned.
+    const outsideTarget = document.createElement("textarea");
+    document.body.append(outsideTarget);
+    expect(
+      commandHandlers.get("modelPicker.cycleModel")?.({
+        target: outsideTarget,
+      }),
+    ).toBe(false);
+    expect(
+      commandHandlers.get("modelPicker.cycleProvider")?.({
+        target: outsideTarget,
+      }),
+    ).toBe(false);
+    outsideTarget.remove();
+  });
+
+  it("resets stale preview browsing state when the thread becomes busy", async () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    const alternateModels = [
+      "claude-opus-4-7",
+      "claude-sonnet-4-7",
+      "claude-haiku-4-6",
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+      "claude-haiku-4-5",
+    ].map((value, index) =>
+      availableModel({ value, label: value, isDefault: index === 0 }),
+    );
+    queryClient.setQueryData(
+      systemExecutionOptionsQueryKey({
+        environmentId: null,
+        hostId: null,
+        providerId: "claude-code",
+      }),
+      executionOptions({ models: alternateModels }),
+    );
+    const ui = (providerSwitchDisabledReason?: string) => (
+      <div data-app-composer>
+        <ModelReasoningPicker
+          providerOptions={providerOptions}
+          selectedProviderId="codex"
+          hasMultipleProviders
+          modelValue="gpt-5.5"
+          modelOptions={manyCodexModels}
+          onModelChange={vi.fn()}
+          reasoningValue="medium"
+          reasoningOptions={reasoningOptions}
+          onReasoningChange={vi.fn()}
+          serviceTier="default"
+          onServiceTierChange={vi.fn()}
+          showServiceTiers={false}
+          modal={false}
+          onSelectModel={vi.fn()}
+          providerSwitchDisabledReason={providerSwitchDisabledReason}
+        />
+      </div>
+    );
+
+    const { rerender } = render(ui(undefined), { wrapper });
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Claude Code" }));
+    const search = (await screen.findByRole("combobox", {
+      name: "Search models",
+    })) as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "haiku" } });
+    expect(search.value).toBe("haiku");
+
+    rerender(ui("Wait until the agent finishes to switch agents."));
+    const resetSearch = screen.getByRole("combobox", {
+      name: "Search models",
+    }) as HTMLInputElement;
+    expect(resetSearch.value).toBe("");
+    expect(screen.getByText("5.2")).toBeTruthy();
   });
 });

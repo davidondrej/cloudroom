@@ -6,6 +6,7 @@ import { useInstallPercent } from "@/components/ClaudeConnection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { RoomHttpError, sdk } from "@/lib/sdk";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
 const eventName = "cloudroom:connect-codex";
@@ -110,6 +111,10 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
     onSettled: () => queryClient.invalidateQueries({ queryKey }),
   });
   const state = auth.data?.state;
+  useEffect(() => {
+    if (open && signedIn && state === "connected")
+      window.dispatchEvent(new CustomEvent(CLOUD_LOGIN_FIXED_EVENT, { detail: cursor ? "acp-cursor" : "codex" }));
+  }, [open, signedIn, state, cursor]);
   // Sign-in installs a missing Codex first, and says so (ADR 20261111-123959).
   const installing = useInstallPercent(cursor ? null : auth.data?.installing_since);
   // A sign-in started from a child's login fix row continues the task by itself, once.

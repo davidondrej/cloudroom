@@ -28,6 +28,109 @@ fn unique() -> String {
     )
 }
 
+async fn local_endpoint(provider: &Value) -> bool {
+    let Some(url) = provider["baseUrl"]
+        .as_str()
+        .and_then(|s| reqwest::Url::parse(s).ok())
+    else {
+        return false;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return true;
+    }
+    // lookup_host handles address literals directly. A DNS failure alone doesn't imply a LAN server.
+    let lookup = tokio::net::lookup_host((host, 0));
+    let Ok(Ok(mut addresses)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), lookup).await
+    else {
+        return false;
+    };
+    addresses.any(|addr| match addr.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+        }
+    })
+}
+
+/// Pi lists models with credentials, including custom providers, without starting a session.
+pub(crate) async fn offers(
+    config: &Config,
+    storage: &crate::workspace::storage::Guard,
+    provider: Option<&str>,
+    model: &str,
+) -> io::Result<bool> {
+    // Local provider settings can be copied to Cloud even though the server stays on the Mac.
+    const LOCAL: &[&str] = &[
+        "llamacpp",
+        "llama.cpp",
+        "ollama",
+        "lmstudio",
+        "lm-studio",
+        "vllm",
+        "mlx",
+        "localai",
+        "local",
+    ];
+    let local = |name: &str| LOCAL.contains(&name.to_ascii_lowercase().as_str());
+    if provider.is_some_and(local) {
+        return Ok(false);
+    }
+    let profile = &config.harnesses[&super::Kind::Pi];
+    // Read the same file as Pi, with the agent’s permissions. A listed provider may be a copied LAN server.
+    let identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
+    let models: Value =
+        match super::files::open(&profile.home, &profile.home.join("models.json"), identity) {
+            Ok(file) => serde_json::from_reader(file.take(4 * 1024 * 1024))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(error),
+        };
+    let mut command = child_command(&profile.binary, config);
+    command
+        .current_dir(&config.account_home)
+        .env("PI_CODING_AGENT_DIR", &profile.home)
+        .env("PI_OFFLINE", "1")
+        .env("PI_TELEMETRY", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .arg("--list-models");
+    let (child, _workload) = storage.spawn_writer(&mut command)?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        .await??;
+    if !output.status.success() {
+        return Err(io::Error::other("Pi model list unavailable"));
+    }
+    // Pi pads columns with at least two spaces. IDs can contain spaces and slashes.
+    // Older apps send only the model, so match it under any non-local provider.
+    let table = String::from_utf8_lossy(&output.stdout);
+    for line in table.lines().skip(1) {
+        let Some((name, rest)) = line.split_once("  ") else {
+            continue;
+        };
+        let Some((id, _)) = rest.trim_start().split_once("  ") else {
+            continue;
+        };
+        if id == model
+            && provider.is_none_or(|p| p == name)
+            && !local(name)
+            && !local_endpoint(&models["providers"][name]).await
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn command(
     config: &Config,
     profile: &HarnessConfig,

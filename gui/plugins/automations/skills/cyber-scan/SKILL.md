@@ -27,9 +27,9 @@ Cheap readers review GitHub repos in the cloud.
 1. **Collect**, on this computer:
    ```
    d=$(mktemp -d); s="<this skill's folder>"
-   for py in "$ROOM_PYTHON" python3 python py; do "$py" -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null && break; py=; done
+   for py in "$ROOM_PYTHON" python3 python py; do "$py" -B -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null && break; py=; done
    echo "py=${py:?no working Python 3.8+}"
-   "$py" "$s/collect.py" "$d"
+   "$py" -B "$s/collect.py" "$d"
    ```
    When the prompt says `Free plan: at most N readers`, add `--max-readers N` (0 means no readers).
    Every step below runs scripts with this `$py`.
@@ -44,31 +44,32 @@ Cheap readers review GitHub repos in the cloud.
 2. **Readers:** if `$d/slices` has slice files, start one reader per GitHub repo. Use your own agent's small model:
    ```
    SCAN_READER_PROMPT="$s/reader.md" SCAN_TITLE="Cyber scan" SCAN_READER_REASONING=medium \
-     "$py" "$s/../workflow-scan/readers.py" spawn "$d" claude-code claude-haiku-5-5
+     "$py" -B "$s/../workflow-scan/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    On Codex, use `codex gpt-6.1-terra`.
-   On another agent (Antigravity, Cursor, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
+   On another agent (Antigravity, Cursor, Uncensored, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
    Else use Codex's.
    A Codex reader uses only a model that `room-cli provider models codex` lists.
    Cloud refuses other Codex models.
    A refused reader still uses one of the plan's new Cloud threads.
    No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
-   Neither agent has a reader model: start no readers, as with no slice files below.
-   Name each GitHub repo in `scope` as not checked: no Claude Code or Codex reader model.
+   Neither Claude Code nor Codex has a reader model: if `room-cli provider models uncensored` lists `uncensored/deepseek-v4-1-flash-1214-uncensored`, use `uncensored uncensored/deepseek-v4-1-flash-1214-uncensored` (with `SCAN_READER_REASONING=high`).
+   None of those has a reader model: start no readers, as with no slice files below.
+   Name each GitHub repo in `scope` as not checked: no Claude Code, Codex, or Uncensored reader model.
    If it fails partway, run the same command again.
    No slice files: run `room-cli loop scan-progress --data '{"stage":"patterns"}'` and skip to step 4.
    While readers work, check the computer findings yourself (step 4).
-3. **Wait:** run `"$py" "$s/../workflow-scan/readers.py" wait "$d"` with a 10-minute command timeout.
+3. **Wait:** run `"$py" -B "$s/../workflow-scan/readers.py" wait "$d"` with a 10-minute command timeout.
    Repeat until it prints `done`.
    Read `$d/lines.txt`. Each reader's lines sit under its repo's heading.
    A heading with `not checked: <reason>` wasn't reviewed. Name each such repo and its reason in the report's `scope`. Never call it clean.
-   Then run `"$py" "$s/../workflow-scan/readers.py" archive "$d"`.
+   Then run `"$py" -B "$s/../workflow-scan/readers.py" archive "$d"`.
 4. **Judge:** keep only real problems.
    - Computer: FileVault off, firewall off, pending security updates, an outdated browser, ports open to the network, unknown startup items, unprotected keys or tokens.
    - Match the recent exploited CVEs against the apps and versions installed.
    - Repos: package CVEs with a fix, leaked secrets, reader findings.
    - Drop dev-only and test-only noise unless it is critical.
-5. **Report:** write `$d/report.json` (format in `report.py`), then run `"$py" "$s/report.py" "$d"`.
+5. **Report:** write `$d/report.json` (format in `report.py`), then run `"$py" -B "$s/report.py" "$d"`.
    Put the line it prints on its own line in your reply.
    Under it, write 2-3 short plain-English sentences: the biggest risk and the first fix.
    On `Free plan`, if "Not fully checked" lists GitHub repos with no code review, add one line: Pro reviews the code of up to 8 repos.

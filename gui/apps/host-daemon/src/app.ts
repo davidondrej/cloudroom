@@ -1,4 +1,6 @@
 import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { startDesktopBrowserBroker } from "./desktop-browser-broker.js";
 import { MachineEnvironment } from "./machine-environment.js";
 import { CommandRouter } from "./command-router.js";
@@ -97,6 +99,7 @@ interface IdleProviderSessionReaperRuntimeManager {
 }
 
 interface StartIdleProviderSessionReaperArgs {
+  keepsSession?: (threadId: string) => boolean;
   logger: HostDaemonLogger;
   nowMs: () => number;
   runtimeManager: IdleProviderSessionReaperRuntimeManager;
@@ -166,6 +169,7 @@ export function startIdleProviderSessionReaper(
       .reapIdleProviderSessions({
         idleForMs: IDLE_PROVIDER_SESSION_REAP_AFTER_MS,
         nowMs: args.nowMs(),
+        ...(args.keepsSession ? { keepsSession: args.keepsSession } : {}),
       })
       .then((result) => {
         if (result.reapedSessions.length === 0) {
@@ -202,6 +206,44 @@ export function startIdleProviderSessionReaper(
       timer.clear();
     },
   };
+}
+
+/**
+ * A thread a one-time loop will prompt again (`room-cli wake`, `loop create --in/--at`) keeps its idle session: agents
+ * set a wake to check work they left running, and a reaped session ends that work (#4475). The Loops plugin keeps its
+ * loops in its own database, only read here, as the server's archive does (#3458). No database, or unreadable: none.
+ */
+export function threadAwaitsWake(
+  dataDir: string,
+  threadId: string,
+  logger: HostDaemonLogger,
+): boolean {
+  let loops: DatabaseSync;
+  try {
+    loops = new DatabaseSync(
+      join(dataDir, "plugins", "automations", "data.db"),
+      { readOnly: true },
+    );
+  } catch {
+    return false;
+  }
+  try {
+    return (
+      loops
+        .prepare(
+          "SELECT 1 FROM automations WHERE enabled = 1 AND trigger_type = 'once' AND target_thread_id = ? LIMIT 1",
+        )
+        .get(threadId) !== undefined
+    );
+  } catch (error) {
+    logger.warn(
+      { ...runtimeErrorLogFields(error), threadId },
+      "Reading pending wakes failed; releasing the idle session as if none",
+    );
+    return false;
+  } finally {
+    loops.close();
+  }
 }
 
 interface SessionRequestArgs<TResult> {
@@ -749,6 +791,8 @@ export async function createHostDaemonApp(
     );
   };
   const idleProviderSessionReaper = startIdleProviderSessionReaper({
+    keepsSession: (threadId) =>
+      threadAwaitsWake(options.dataDir, threadId, options.logger),
     logger: options.logger,
     nowMs: Date.now,
     runtimeManager,

@@ -2369,6 +2369,42 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
+  it("names the agent on an older plan limit from the switch that followed it", () => {
+    const limit = { category: "rate-limit" as const, providerCode: null, httpStatusCode: null };
+    const inTurn = (turnId: string, e: ThreadEventWithMeta): ThreadEventWithMeta =>
+      ({ ...e, event: { ...e.event, scope: turnScope(turnId) } }) as ThreadEventWithMeta;
+    const rows = collectSystemRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 1 }),
+        providerErrorEvent({ errorInfo: limit, seq: 2 }),
+        turnCompletedEvent({ seq: 3, status: "failed" }),
+        inTurn("turn-2", turnStartedEvent({ seq: 4 })),
+        inTurn("turn-2", providerErrorEvent({ errorInfo: limit, seq: 5 })),
+        inTurn("turn-2", turnCompletedEvent({ seq: 6, status: "failed" })),
+        systemOperationEvent({
+          message: "Switched",
+          operation: "harness_switch",
+          metadata: { from: "acp-kimi", to: "codex", resend: true },
+          seq: 7,
+        }),
+        systemOperationEvent({
+          message: "Switched",
+          operation: "harness_switch",
+          metadata: { from: "codex", to: "claude-code", resend: false },
+          seq: 8,
+        }),
+      ]),
+    ).filter((row) => row.systemKind === "error");
+
+    // Both limits were Kimi's; only the last stopped turn gets the takeover note.
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ planLimitProvider: "acp-kimi" });
+    expect(rows[0]).not.toHaveProperty("planLimitSwitch");
+    expect(rows[1]).toMatchObject({
+      planLimitSwitch: { from: "acp-kimi", to: "claude-code" },
+    });
+  });
+
   it("drops only the plan-limit echo and catches every limit wording", () => {
     const said = "You've hit your Fable limit · resets 3pm (UTC)";
     const event = createTimelineEventFactory({ threadId: "thread-1" });
@@ -3165,6 +3201,36 @@ describe("buildThreadTimelineFromEvents", () => {
 
     expect(fileChangeRowIdByPath(finalRows)).toEqual(
       fileChangeRowIdByPath(initialRows),
+    );
+  });
+
+  it("replaces a multi-file edit's rows once when other work lands before it completes", () => {
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const startedEvent = fileChangeItemEvent({
+      changes: paths.map((path) => ({ path, kind: "update" })),
+      seq: 1,
+      type: "item/started",
+    });
+    const events = [turnStartedEvent({ seq: 0 }), startedEvent];
+    const initialRows = collectFileChangeRows(buildTimelineRows(events));
+    const finalRows = collectFileChangeRows(
+      buildTimelineRows([
+        ...events,
+        toolCallItemEvent({ seq: 2, tool: "Read", type: "item/started" }),
+        fileChangeItemEvent({
+          changes: paths.map((path) => ({
+            path,
+            kind: "update",
+            diff: `+${path}`,
+          })),
+          seq: 3,
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(finalRows.map((row) => [row.id, row.change.diff])).toEqual(
+      initialRows.map((row) => [row.id, `+${row.change.path}`]),
     );
   });
 

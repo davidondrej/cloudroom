@@ -176,7 +176,6 @@ async function loadLocalCandidates(
           providerId,
         ),
         providerId,
-        writeLastKnown: false,
       }),
     )
     .catch(() => null);

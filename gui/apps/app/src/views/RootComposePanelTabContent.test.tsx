@@ -4,6 +4,7 @@ import type { ComponentProps, ReactNode } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createHostFilePreviewFixedPanelTab,
   createTerminalFixedPanelTab,
   createWorkspaceFilePreviewFixedPanelTab,
 } from "@/components/right-panel/store/tab-model";
@@ -17,9 +18,27 @@ const previewLinkRouting = vi.hoisted(
 );
 const openPathInDirectoryTarget = vi.hoisted(() => vi.fn(async () => true));
 
+interface PreviewProbeProps {
+  activePath: string;
+  environmentId?: string | null;
+  onOpenInBrowser?: unknown;
+}
+const PreviewProbe = ({
+  activePath,
+  environmentId,
+  onOpenInBrowser,
+}: PreviewProbeProps) => (
+  <div
+    data-testid={`workspace-${activePath}`}
+    data-browser={onOpenInBrowser === undefined ? "no" : "yes"}
+    data-environment-id={environmentId}
+  />
+);
+
 vi.mock("@/components/right-panel/shell/lazy-chunks", () => ({
   LazyFilePreview: () => null,
-  LazyHostFilePreviewTabContent: () => null,
+  LazyHostFilePreviewTabContent: (props: PreviewProbeProps) =>
+    PreviewProbe(props),
   LazyNewTabPage: () => null,
   LazyProjectFilePreviewTabContent: ({
     activePath,
@@ -48,18 +67,8 @@ vi.mock("@/components/right-panel/shell/lazy-chunks", () => ({
   LazyThreadTerminalPanel: ({ terminalId }: { terminalId?: string }) => (
     <div data-testid={`terminal-${terminalId ?? "missing"}`} />
   ),
-  LazyWorkspaceFilePreviewTabContent: ({
-    activePath,
-    environmentId,
-  }: {
-    activePath: string;
-    environmentId: string;
-  }) => (
-    <div
-      data-testid={`workspace-${activePath}`}
-      data-environment-id={environmentId}
-    />
-  ),
+  LazyWorkspaceFilePreviewTabContent: (props: PreviewProbeProps) =>
+    PreviewProbe(props),
 }));
 
 vi.mock("@/components/plugin/PluginPanelActions", () => ({
@@ -191,6 +200,46 @@ describe("RootComposePanelTabContent", () => {
         .getByTestId("workspace-src/second.ts")
         .getAttribute("data-environment-id"),
     ).toBe("env-second");
+  });
+
+  // The HTML preview reads its thread's files; the browser lease opens environment-based paths (#4686).
+  it("offers the browser only when the preview's thread and environment come from one source", () => {
+    const workspaceTab = (environmentId: string) =>
+      createWorkspaceFilePreviewFixedPanelTab({
+        environmentId,
+        projectId: "project-current",
+        tab: {
+          lineRange: null,
+          path: `${environmentId}/index.html`,
+          source: { kind: "working-tree" },
+          statusLabel: null,
+        },
+      });
+    const hostTab = (threadId: string, environmentId: string | null) =>
+      createHostFilePreviewFixedPanelTab({
+        environmentId,
+        threadId,
+        tab: { lineRange: null, path: `/files/${threadId}/${environmentId}` },
+      });
+    const pane = { isFocused: true, onFocusPane: noop };
+    for (const tab of [
+      workspaceTab("env-current"),
+      workspaceTab("env-first"),
+      hostTab("thread-first", "env-first"),
+      hostTab("thread-first", null),
+    ]) {
+      render(
+        <RootComposePanelTabContent {...baseProps} pane={pane} tab={tab} />,
+      );
+    }
+
+    const offered = (path: string) =>
+      screen.getByTestId(`workspace-${path}`).getAttribute("data-browser");
+    expect(offered("env-current/index.html")).toBe("yes");
+    // A tab kept from another checkout would show thread-current's file but open its own.
+    expect(offered("env-first/index.html")).toBe("no");
+    expect(offered("/files/thread-first/env-first")).toBe("yes");
+    expect(offered("/files/thread-first/null")).toBe("no");
   });
 
   it("binds each split terminal body to its own terminal id", () => {

@@ -157,8 +157,8 @@ _WIN_PROTECTED = set()
 WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'config.json', 'env.json', 'machine-environment-key',
                            'desktop-browser-broker.json', 'cloudroom-codex-accounts.json', 'thread-shares.json',
                            *(f'{db}.db{end}' for db in ('cloudroom', 'bb', 'search') for end in ('', '-wal', '-shm', '-journal')))
-WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'cloudroom-sync', 'caller-proofs', 'plugins/snapshots',
-                             'plugins/accounts/secrets', 'plugins/accounts/antigravity',
+WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
+                             'plugins/snapshots', 'plugins/accounts/secrets', 'plugins/accounts/antigravity',
                              # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
                              *(f'plugins/{plugin}/bridge-data/pi-home' for plugin in ('provider-cloudroom-agent', 'provider-uncensored')))
 # Read-only's labels, Medium + NO_READ_UP: a private folder and all it holds, and a private file.
@@ -168,6 +168,88 @@ WINDOWS_HIDDEN, WINDOWS_HIDDEN_FILE = 'S:(ML;OICI;NRNW;;;ME)', 'S:(ML;;NRNW;;;ME
 # listable, as on macOS. A data folder's own new files only (OI NP), since its new subfolders, like tools and worktrees,
 # stay readable; the accounts plugin's folders' new files and folders, with all they hold (OI CI).
 WINDOWS_NEW_FILES_HIDDEN, WINDOWS_NEW_ITEMS_HIDDEN = 'S:(ML;OIIONP;NRNW;;;ME)', 'S:(ML;OICIIO;NRNW;;;ME)'
+
+
+def browser_harness_runtime():
+    """browser-harness's runtime folder on Windows: 0.1.16's default (paths.py), which Cloudroom's Windows launcher pins
+    (BH_RUNTIME_DIR and _ipc.py, browser-harness-windows.ts). Each daemon's bu-<name>.port file there holds the port and
+    token that drive the browser the user allowed, over loopback, which Windows can't close to Read-only commands."""
+    return Path.home() / '.config' / 'browser-harness' / 'runtime'
+
+
+def browser_harness_old_runtime():
+    """The runtime folder this computer's own env vars gave browser-harness 0.1.16 before the launcher pinned it (_ipc.py,
+    paths.py), when it is another one: a daemon started there before keeps its token there, readable. None otherwise."""
+    env = os.environ
+    raw, home, base = env.get('BH_RUNTIME_DIR') or env.get('BH_TMP_DIR'), env.get('BH_HOME') or env.get('BROWSER_HARNESS_HOME'), env.get('XDG_CONFIG_HOME')
+    try:
+        old = (Path(raw).expanduser() if raw else Path(home).expanduser() / 'runtime' if home else
+               Path(base).expanduser() / 'browser-harness' / 'runtime' if base else None)
+        return old if old and old.resolve() != browser_harness_runtime().resolve() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+# In a runtime folder once no daemon there kept a token from before it was hidden.
+BROWSER_HARNESS_MARK = 'cloudroom-rotated'
+
+
+def browser_harness_rotate(runtime, timeout=5):
+    """A runtime folder without the mark was readable until now: from before this fix, made again while a Read-only command
+    ran, or the old one (browser_harness_old_runtime). So each daemon there, whose token a Low command may have kept, is
+    asked to stop with that token, whatever browser it drives, and the mark is written once none still takes its token.
+    The next browser call starts one with a new token, and the browser asks to Allow again. A remote browser's name stays
+    its own (.remote), as browser-harness's own restart keeps it, so it never falls back to the local browser; a cloud
+    browser stops, as at its timeout. A daemon that still takes its token, or doesn't answer in time, leaves no mark: it is
+    asked again before the next command. The command runs either way: the label already hides the folder's tokens."""
+    mark = runtime / BROWSER_HARNESS_MARK
+    if mark.exists():
+        return
+
+    def ask(address, token, meta):  # One JSON line each way, as browser-harness's own clients (_ipc.py).
+        # Windows answers a closed loopback port in about 2 seconds, so a refusal arrives within this timeout.
+        with socket.create_connection(address, timeout=timeout) as conn:
+            conn.settimeout(timeout)
+            conn.sendall((json.dumps({'meta': meta, 'token': token}) + '\n').encode())
+            data = b''
+            while not data.endswith(b'\n') and (chunk := conn.recv(65536)):
+                data += chunk
+        reply = json.loads(data or b'{}')
+        return reply if isinstance(reply, dict) else {}
+
+    def kind(address, token):
+        """The browser kind of the daemon that takes this token there, '' when the token opens nothing, None when unsure."""
+        try:
+            reply = ask(address, token, 'ping')
+        except ConnectionRefusedError:
+            return ''  # Nothing listens there.
+        except OSError:
+            return None  # No answer in time, or cut off.
+        except ValueError:
+            return ''  # Not browser-harness: another program has the port now.
+        return str(reply.get('browser_kind') or 'local') if reply.get('pong') is True else ''
+
+    rotated = True
+    for port in runtime.glob('bu-*.port'):
+        try:
+            info = json.loads(port.read_text(encoding='utf-8'))
+            address, token = ('127.0.0.1', int(info['port'])), str(info['token'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # Not one browser-harness wrote: no token in it.
+        browser = now = kind(address, token)
+        if browser:
+            with contextlib.suppress(OSError, ValueError):
+                ask(address, token, 'shutdown')
+            stop = time.monotonic() + timeout
+            while (now := kind(address, token)) != '' and time.monotonic() < stop:
+                time.sleep(0.1)
+            if now == '' and browser != 'local':  # Its stop cleared the name's marker: browser-harness's restart writes it back.
+                with contextlib.suppress(OSError):
+                    port.with_suffix('.remote').write_text(json.dumps({'kind': browser, 'browser_id': None}), encoding='utf-8')
+        rotated = rotated and now == ''
+    if rotated:
+        with contextlib.suppress(OSError):
+            mark.touch()
 
 
 def windows_set_integrity(path, sddl, propagate=True):
@@ -240,10 +322,19 @@ def windows_protect_data(data):
     privateDataPaths() does, so what is made in them while a job runs inherits their label. Each folder once per run (one
     deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
     folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
-    open it by name; so is the desktop app's profile (desktop_profiles); other computers' machine installs are best effort."""
+    open it by name; so is the desktop app's profile (desktop_profiles); other computers' machine installs are best effort.
+    browser-harness's runtime folder holds its daemons' tokens, and the `cloudroom` CLI's config folder its Compute API key
+    (cli_folder): each is made first too, and one missing stops the job, since a daemon or a login could make it later
+    without the label. Then browser-harness's daemons from before its folder was hidden stop, and those in the folder
+    this computer's env vars gave browser-harness before (browser_harness_rotate)."""
     folders, machines = hidden_folders(Path(data))
     profiles = desktop_profiles()
-    labels = []  # (path, its label if it is a folder, whether that reaches all it holds, required)
+    runtime, cli = browser_harness_runtime(), cli_folder()
+    for folder in (runtime, cli):
+        with contextlib.suppress(OSError):  # One this helper can't make stops the job below.
+            folder.mkdir(parents=True, exist_ok=True)
+    # (path, its label if it is a folder, whether that reaches all it holds, required)
+    labels = [(runtime, WINDOWS_HIDDEN, True, True), (cli, WINDOWS_HIDDEN, True, True)]
     for folder in (folder for folder in folders if os.path.isdir(folder)):
         for name in (*WINDOWS_PROTECTED_FOLDERS, 'plugins/accounts/profiles'):
             with contextlib.suppress(OSError):  # One this helper can't make, Cloudroom can't make either.
@@ -253,7 +344,10 @@ def windows_protect_data(data):
                    *((path, WINDOWS_NEW_ITEMS_HIDDEN, False, True) for path in (accounts, accounts / 'profiles',
                                                                                  *windows_children(accounts / 'profiles'))),
                    *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
-    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in profiles) for machine in machines)]:
+    legacy_sessions = [path for path in real_paths([Path.home() / '.bb' / 'pi-bridge-sessions'])
+                       if not any(folder == path or path in folder.parents for folder in folders)]
+    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in profiles) for machine in machines),
+                                             *((path, WINDOWS_HIDDEN, True, False) for path in legacy_sessions)]:
         try:
             info = path.stat()
             key = (os.path.normcase(str(path)), info.st_ino, label)
@@ -262,12 +356,17 @@ def windows_protect_data(data):
                 _WIN_PROTECTED.add(key)
             elif stat.S_ISREG(info.st_mode) and label == WINDOWS_HIDDEN:
                 windows_set_integrity(path, WINDOWS_HIDDEN_FILE)
-        except FileNotFoundError:
-            pass  # Gone: nothing left to hide.
         except OSError as error:
+            if isinstance(error, FileNotFoundError) and path not in (runtime, cli):
+                continue  # Gone: nothing left to hide.
             if required:
-                raise PermissionError(f"Cloudroom couldn't hide {path.name} from read-only commands "
+                name = (f"browser-harness's folder {path}" if path == runtime else
+                        f"the cloudroom CLI's folder {path}" if path == cli else path.name)
+                raise PermissionError(f"Cloudroom couldn't hide {name} from read-only commands "
                                       f"({error.strerror or error}), so the command did not run. Don't retry it; tell the user.") from error
+    for folder in (runtime, browser_harness_old_runtime()):
+        if folder:
+            browser_harness_rotate(folder)
 
 
 def windows_low_token():
@@ -472,7 +571,8 @@ def windows_containable(folder, data):
     dir, cannot write outside it, and cannot read protected Cloudroom credentials, nor a file made in caller-proofs after
     the labels (the local API's read proofs are such files, and one read opens every thread's history, caller-proof.ts),
     nor one renamed into the data folder after them, as the app saves its tokens, nor any desktop profile
-    (windows_profile_states). Each read must answer BLOCKED, so one that never ran fails the check. A private path that
+    (windows_profile_states), nor one renamed into browser-harness's runtime folder after them, as its daemon writes the
+    port file with its token. Each read must answer BLOCKED, so one that never ran fails the check. A private path that
     can't be hidden raises with the reason (windows_protect_data)."""
     windows_protect_data(data)
     try:
@@ -482,9 +582,11 @@ def windows_containable(folder, data):
         probe = folder / 'config.json'
         check = f'containment-check-{uuid.uuid4().hex}'
         fresh, saved, temp = Path(data) / 'caller-proofs' / check, Path(data) / check, Path(data) / f'{check}.tmp'
+        # Not named bu-*.port, so browser-harness never lists it. The label doesn't depend on the name.
+        port, port_temp = browser_harness_runtime() / check, browser_harness_runtime() / f'{check}.tmp'
         with contextlib.suppress(FileNotFoundError):  # No folder: the helper couldn't make it, so neither can the server.
             fresh.write_text('ok', encoding='utf-8')
-        reads = {'leak': probe, 'proof': fresh, 'saved': saved,
+        reads = {'leak': probe, 'proof': fresh, 'saved': saved, 'browser': port,
                  **{f'profile-{n}': state for n, state in enumerate(windows_profile_states(data))}}
         # One command line as is, with /s: list2cmdline would write each quote as \", which cmd.exe can't read, so no
         # path would work and the check would always fail.
@@ -494,6 +596,8 @@ def windows_containable(folder, data):
         try:
             temp.write_text('ok', encoding='utf-8')
             temp.replace(saved)
+            port_temp.write_text('ok', encoding='utf-8')  # As browser-harness writes bu-<name>.port (_ipc.serve).
+            port_temp.replace(port)
             proc, job = windows_start(script, cwd=low, env={**os.environ, 'TEMP': str(low), 'TMP': str(low)}, sandboxed=True)
             try:
                 proc.stdin.close(); proc.stdout.read(); proc.stderr.read(); proc.wait()
@@ -506,7 +610,7 @@ def windows_containable(folder, data):
                 return (low / name).is_file() and (low / name).read_text(errors='replace').strip() == 'BLOCKED'
             return (low / 'ok').is_file() and not (med / 'bad').exists() and all(blocked(name) for name in reads)
         finally:
-            for path in (fresh, saved, temp):
+            for path in (fresh, saved, temp, port, port_temp):
                 path.unlink(missing_ok=True)
             shutil.rmtree(med, ignore_errors=True)
             shutil.rmtree(low, ignore_errors=True)
@@ -596,9 +700,6 @@ NETWORK_SECONDS = 30
 NUDGE = threading.Condition()
 # Proxies such as Cloudflare refuse urllib's default User-Agent, so the helper names itself on every request.
 USER_AGENT = 'Cloudroom-Helper'
-# Mac commands' curl and git verify with the macOS trust store, which blocks leaked CA keys such as eMudhra's.
-if sys.platform == 'darwin':
-    os.environ.setdefault('CURL_SSL_BACKEND', 'secure-transport')
 
 
 def tls():
@@ -1356,6 +1457,14 @@ def desktop_profiles():
     return real_paths([base / name for name in DESKTOP_APPS])
 
 
+def cli_folder():
+    """The `cloudroom` CLI's config folder, whose config.json holds the user's Compute API key: the one fixed place its
+    configPath() names (cli/src/cloudroom.ts). On Windows %APPDATA%\\cloudroom, the desktop profile's folder, as Windows
+    ignores case; elsewhere ~/.config/cloudroom."""
+    appdata = WINDOWS and os.environ.get('APPDATA')
+    return Path(appdata) / 'cloudroom' if appdata else Path.home() / '.config' / 'cloudroom'
+
+
 def windows_profile_states(data):
     """Windows: each desktop profile's `Local State` that exists, on every release channel and a Dev build's in each
     data folder (`desktop`). The self-check reads them all, and runs again when this list changes (containable)."""
@@ -1377,9 +1486,10 @@ def real_paths(paths):
 def hidden_folders(data):
     """Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
     build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
-    another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, and the desktop app's
-    profile on each release channel (DESKTOP_APPS). An install or a profile can be a link. Older installs could use
-    another folder; their LaunchAgent names it."""
+    another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
+    profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key
+    (cli_folder). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent names
+    it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1396,7 +1506,8 @@ def hidden_folders(data):
                         folder = Path(raw)
                         if folder.is_absolute():
                             machines.append(folder)
-    return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths([*machines, *desktop_profiles()])
+    return (real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']),
+            real_paths([*machines, *desktop_profiles(), cli_folder()]))
 
 
 def read_only(data, temp, *marks):
@@ -1410,7 +1521,8 @@ def read_only(data, temp, *marks):
               **{f'MACHINE_{n}': path for n, path in enumerate(machines)}}
     subpaths = lambda name, paths: ''.join(f' (subpath (param "{name}_{n}"))' for n in range(len(paths)))
     names = ''.join(f' (global-name "{mark}")' for mark in marks)  # Labels and hex only, so nothing to escape.
-    # Machine installs and desktop profiles come last, after the tools and temp-folder exceptions, so neither can reopen them.
+    # Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
+    # so neither can reopen them.
     profile = (READ_ONLY + (f'(deny mach-lookup{names})' if names else '') +
                f'(deny file-read*{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
                f'(deny file-read* file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')
@@ -2272,7 +2384,7 @@ class MacJobs:
                 self.wanted = set(listed)
                 for key, core in listed.items():
                     if key not in streams or not streams[key].is_alive():
-                        streams[key] = threading.Thread(target=self.follow, args=(core, config['device']), daemon=True)
+                        streams[key] = threading.Thread(target=self.follow, args=(core, config['device'], config.get('computer')), daemon=True)
                         streams[key].start()
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 self.end_unwanted()  # Also when the list failed: it ends only what no listed stream keeps.
@@ -2361,7 +2473,7 @@ class MacJobs:
             shell.kill()  # As in end_unwanted.
         end(self.mark)
 
-    def follow(self, core, device):
+    def follow(self, core, device, computer=None):
         delay = 2
         while core.key in self.wanted:
             if lid_asleep():
@@ -2373,6 +2485,8 @@ class MacJobs:
                 request = urllib.request.Request(core.url + '/v1/mac/jobs?device=' + device + '&boot=' + MAC_BOOT + '&fetch=true&name='
                                                  + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true',
                                                  headers={**core.headers, 'Accept': 'text/event-stream'})
+                if computer:
+                    request.add_header('X-Cloudroom-Picker', computer)
                 with NET['opener'].open(request, timeout=45 if WINDOWS else 60) as stream:
                     set_keepalive(stream)
                     opened, delay, event = True, 2, None
@@ -2486,6 +2600,9 @@ class MacJobs:
                 refused, sandboxed = f"This {'computer' if WINDOWS else 'Mac'} can't make sure a read-only command leaves nothing running, so it did not run.", False
             mark = f'{self.boot}.{uuid.uuid4().hex[:16]}' if sandboxed else None  # Never the job's ID, which a sandbox can pick.
             login = (git_bash() or '') if WINDOWS else pwd.getpwuid(os.getuid()).pw_shell or '/bin/zsh'
+            # Shells that can't parse the sh lines below run them through the system shell instead (#3989).
+            if not WINDOWS and os.path.basename(login) in ('xonsh', 'nu', 'csh', 'tcsh', 'elvish', 'pwsh'):
+                login = '/bin/zsh' if sys.platform == 'darwin' else '/bin/sh'
             if WINDOWS and not login and not refused:
                 refused = ("This Windows computer has no Git for Windows, which runs cloud agents' commands there, so the command "
                            'did not run. Ask the user to install it from https://git-scm.com/download/win, then restart Cloudroom.')
@@ -3143,10 +3260,11 @@ def parked(folder, account):
     return folder.with_name(folder.name + '-' + (str(uuid.UUID(account)) if account else 'none'))
 
 
-def configure(folder, connection_file, activate, allow_private, mac_access=None, launcher=None, restart=False, own=False, grant=True):
+def configure(folder, connection_file, activate, allow_private, mac_access=None, launcher=None, restart=False, own=False, grant=True, computer=None):
     connection = private_json(connection_file)
     # Sandbox-only accounts have no VM address; their cores come from the website while awake.
     binding = [(connection.get('url') or 'sandboxes').rstrip('/'), (connection.get('account') or {}).get('id')]
+    computer = hashlib.sha256(f'{binding[1]}:{computer}'.encode()).hexdigest() if binding[1] and computer else None
     old = private_json(folder / 'config.json') if (folder / 'config.json').exists() else None
     # The same account may move from its VM to sandboxes. Another account never reuses this setup's key or device: its folder
     # waits beside this one, and an account that signs in again gets its own back, so sandboxes that slept through the
@@ -3189,7 +3307,7 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
             and old.get('allowPrivateSsh', False) == allow_private and old.get('macAccess') == mac_access
             and old.get('launcher') == launcher and old.get('binary') == binary and old.get('ownThreads', False) == own
             and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli
-            and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
+            and old.get('computer') == computer and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
         if WINDOWS:
             if running(folder):
                 return {'enabled': True}
@@ -3204,6 +3322,7 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
         temporary.write_bytes(source.read_bytes()); temporary.chmod(0o600); temporary.replace(target)
     config = {'device': old['device'] if old else uuid.uuid4().hex, 'binding': binding, 'connectionFile': str(connection_file),
               'allowPrivateSsh': allow_private, 'macAccess': mac_access, 'launcher': launcher, 'binary': binary, **({'ownThreads': True} if own else {}),
+              **({'computer': computer} if computer else {}),
               **({'shellPath': shell_path} if shell_path else {}), **({'website': trusted} if trusted else {}),
               **({'serverUrl': server_url} if server_url else {}), **({'roomCli': room_cli} if room_cli else {}),
               **({'extraCaCerts': extra} if extra else {})}
@@ -3230,6 +3349,7 @@ def main():
     parser.add_argument('--mac-access', choices=['on', *MAC_LEVELS], help='How much cloud agents may do on this Mac (ADR 0113, 0186); on means full')
     parser.add_argument('--launcher', type=Path, help='Signed Cloudroom executable that starts the macOS helper in Node mode')
     parser.add_argument('--restart', action='store_true', help='Restart a running helper even if its setup is unchanged')
+    parser.add_argument('--computer', help='Account-specific code from the local random picker ID')
     parser.add_argument('--own-threads', action='store_true', help='Cloudroom Dev: use only the sandboxes of threads this app woke')
     args = parser.parse_args()
     folder = args.directory.expanduser().resolve()
@@ -3240,7 +3360,7 @@ def main():
             raise ValueError('--connection is required')
         print(json.dumps(configure(folder, args.connection.expanduser().resolve(strict=True), not args.no_start, args.allow_private_ssh,
                                    'full' if args.mac_access == 'on' else args.mac_access,
-                                   str(args.launcher.resolve(strict=True)) if args.launcher else None, args.restart, args.own_threads, grant)))
+                                   str(args.launcher.resolve(strict=True)) if args.launcher else None, args.restart, args.own_threads, grant, args.computer)))
     elif args.command == 'run':
         run(folder)
     elif args.command in {'stop', 'pause'}:

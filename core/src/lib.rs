@@ -2,6 +2,8 @@
 #[cfg(unix)]
 pub mod api;
 #[cfg(unix)]
+pub mod compute;
+#[cfg(unix)]
 pub mod computer_use;
 #[cfg(unix)]
 pub mod config;
@@ -12,6 +14,8 @@ pub mod gpu;
 #[cfg(unix)]
 pub mod helper;
 #[cfg(unix)]
+pub mod hosting;
+#[cfg(unix)]
 pub mod mac;
 #[cfg(unix)]
 mod observability;
@@ -19,6 +23,8 @@ mod observability;
 pub mod preview;
 #[cfg(unix)]
 pub mod runtime;
+#[cfg(unix)]
+pub mod sandbox;
 #[cfg(unix)]
 pub mod secrets;
 #[cfg(unix)]
@@ -54,6 +60,7 @@ pub const FEATURES: &[&str] = &[
     "system_prompt",
     "computer_use",
     "gpu",
+    "hosting",
     "codex_auth",
     "codex_auth_import",
     "cursor_auth",
@@ -79,6 +86,7 @@ pub const FEATURES: &[&str] = &[
     "compact_after_turn",
     "clear_context",
     "auto_compact_window",
+    "codex_context_window",
     "goal",
     "usage",
     "subagents",
@@ -96,6 +104,8 @@ pub const FEATURES: &[&str] = &[
     "loop_runs",
     // `room-cli loop report --next` and `--if-changed`/`--backoff` (ADR 20261203-111112).
     "loop_pacing",
+    // A start's `follow_model`, and a family name (`astra`) as its model (ADR 20261214-222358).
+    "follow_model",
     "mac_device",
     "credits_usage",
     "room_ids",
@@ -104,6 +114,12 @@ pub const FEATURES: &[&str] = &[
     "fs",
     "local_terminal",
     "director_scan",
+    // A running `/v1/vm/run` keeps the sandbox awake (dashboard `vm`, drain): the Compute API's exec needs it.
+    "vm_busy",
+    // Native Compute API data-plane routes (`POST /v1/exec`, `GET`/`PUT /v1/files`).
+    "compute",
+    // Elastic Machines V1 (`room-cli sandbox status|resize`, ADR 20261215-164307).
+    "sandbox_resize",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the

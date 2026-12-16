@@ -205,6 +205,7 @@ interface ThreadSession {
   session: PiRpcSession;
   sessionSerial: number;
   closing: boolean;
+  starting?: { stopped: boolean };
   providerThreadId: string;
   cwd: string;
   construction: PiSessionParams;
@@ -672,9 +673,11 @@ async function handleModelList(
         ? "Could not find the pi CLI on this host. Install @earendil-works/pi-coding-agent and retry."
         : (gate.statusMessage ?? "Pi is not supported on this host."),
       // A spawn ENOENT's code, so a spawn is refused before its thread exists (#2226).
-      gate.status === "not_installed" && gate.launchMissing
-        ? { reason: "missing_executable" }
-        : undefined,
+      gate.status === "unsupported_version"
+        ? { reason: "cli_outdated" }
+        : gate.status === "not_installed" && gate.launchMissing
+          ? { reason: "missing_executable" }
+          : undefined,
     );
     return;
   }
@@ -696,7 +699,7 @@ async function handleModelList(
 
 async function handleProviderHealth(
   id: string | number,
-  params: { cwd?: string },
+  params: { cwd?: string; providerId: string },
 ): Promise<void> {
   const gate = await getPiInstallGate();
   if (!gate.ok) {
@@ -710,16 +713,16 @@ async function handleProviderHealth(
       requireExtensionPath(),
     );
     await catalog.probe();
-    const models = await catalog.rawModels();
-    sendResult(
-      id,
-      models.length > 0
-        ? piHealthResult("ready", { installedVersion })
-        : piHealthResult("unauthenticated", {
-            installedVersion,
-            statusMessage: "Pi has no authenticated model provider available.",
-          }),
-    );
+    const { models, selectedOnlyModels } = await catalog.listModels();
+    const modelCount = models.length + selectedOnlyModels.length;
+    const localOnly = modelCount > 0 && !models.some((m) => !m.localOnly) && !selectedOnlyModels.some((m) => !m.localOnly);
+    sendResult(id, piHealthResult(modelCount ? "ready" : "unauthenticated", {
+      providerId: params.providerId,
+      installedVersion,
+      modelCount,
+      localOnly,
+      statusMessage: modelCount ? null : "Pi has no authenticated model provider available.",
+    }));
   } catch (error) {
     sendResult(
       id,
@@ -814,6 +817,7 @@ async function constructPiThreadSession(
   threadId: string,
   providerThreadId: string,
   params: PiSessionParams,
+  previous?: ThreadSession,
 ): Promise<ThreadSession> {
   repointSessionCwd(providerThreadId, params.cwd);
   const sessionSerial = nextSessionSerial();
@@ -823,6 +827,9 @@ async function constructPiThreadSession(
     threadId,
     sessionSerial,
   });
+  if (previous && (previous.closing || sessions.get(threadId) !== previous)) {
+    throw new Error("Pi session stopped");
+  }
   const session = new PiRpcSession(
     sessionOptions,
     createForwardToolCall(() => threadId),
@@ -837,6 +844,8 @@ async function constructPiThreadSession(
     cwd: usablePersistedSessionCwd(providerThreadId) ?? params.cwd,
     construction: params,
     constructionModel: sessionOptions.model,
+    // Stop must reach the same pending turn while its replacement starts.
+    ...(previous?.starting && { starting: previous.starting }),
     retired: [],
   };
   sessions.set(threadId, threadSession);
@@ -889,6 +898,7 @@ async function rebuildThreadSession(
       threadId,
       previous.providerThreadId,
       params,
+      previous,
     );
   } catch (error) {
     if (!sessions.has(threadId) && !previous.closing) {
@@ -1186,7 +1196,7 @@ async function handleTurnStart(
     sendError(id, -32000, "Pi exited", { reason: "no_active_session" });
     return;
   }
-  if (liveSession.session.onAutoCompaction) {
+  if (liveSession.starting) {
     sendError(id, -32000, "Pi is still starting a turn.", {
       reason: "turn_busy",
     });
@@ -1199,7 +1209,11 @@ async function handleTurnStart(
       params: { threadId, requestId: id, active },
     });
   let current = liveSession;
-  if (nativePi) current.session.onAutoCompaction = progress;
+  const starting = { stopped: false };
+  if (nativePi) {
+    current.starting = starting;
+    current.session.onAutoCompaction = progress;
+  }
   try {
     // Keep the request in Cloudroom's existing lane until Pi finishes the
     // previous turn. Pi's follow-up queue can run it after Stop (#4196).
@@ -1209,7 +1223,7 @@ async function handleTurnStart(
       if (current.closing) throw new Error("Pi session stopped");
     }
     current = await reconcileTurnOptions(threadId, liveSession, params.options);
-    if (nativePi && (current.closing || sessions.get(threadId) !== current)) {
+    if (nativePi && (starting.stopped || current.closing || sessions.get(threadId) !== current)) {
       throw new Error("Pi session stopped");
     }
     if (isStandaloneBuiltinCompactCommand(params.input)) {
@@ -1227,11 +1241,12 @@ async function handleTurnStart(
       }
       if (nativePi) current.session.onAutoCompaction = progress;
       await startPiPrompt(current, threadId, input.text, input.images);
+      // Pi consumed this input even if Stop arrived with the acknowledgement.
       recordAcceptedTurnInput(params);
     }
     sendResult(id, { threadId });
   } catch (error) {
-    if (nativePi && current.closing) {
+    if (nativePi && (starting.stopped || current.closing)) {
       sendError(id, -32000, "Stopped before message was sent.", {
         reason: "stopped_before_send",
       });
@@ -1243,8 +1258,10 @@ async function handleTurnStart(
       );
     }
   } finally {
-    delete liveSession.session.onAutoCompaction;
-    delete current.session.onAutoCompaction;
+    for (const owner of [liveSession, current]) {
+      if (owner.starting === starting) delete owner.starting;
+      if (owner.session.onAutoCompaction === progress) delete owner.session.onAutoCompaction;
+    }
   }
 }
 
@@ -1334,7 +1351,8 @@ function handleParsedMessage(parsed: unknown): void {
   const stop = stopRequested.safeParse(parsed);
   if (stop.success) {
     const thread = sessions.get(stop.data.params.threadId);
-    if (thread?.session.onAutoCompaction && !thread.closing) {
+    if (thread?.starting && !thread.closing) {
+      thread.starting.stopped = true;
       thread.closing = true;
       thread.session.kill();
     }

@@ -84,7 +84,7 @@ function model(
   };
 }
 
-// Its plugin is off by default (docs/scopes/cloudroom-agent.md): only the rows that turn it on list it.
+// Cloudroom Agent (docs/scopes/cloudroom-agent.md): only the rows that test it list it here.
 const cloudroomAgent = makeProviderInfo({
   id: "cloudroom-agent",
   displayName: "Cloudroom Agent",

@@ -1219,6 +1219,9 @@ importers:
       '@parcel/watcher':
         specifier: 2.5.6
         version: 2.5.6
+      room-environment-provider-host:
+        specifier: workspace:*
+        version: link:../environment-provider-host
     devDependencies:
       '@cloudroom/test-helpers':
         specifier: workspace:*

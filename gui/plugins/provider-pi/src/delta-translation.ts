@@ -1029,7 +1029,10 @@ const PI_HTTP_STATUS_CATEGORY = {
   402: "billing",
   403: "unauthorized",
   429: "rate-limit",
+  500: "internal",
+  502: "internal",
   503: "overloaded",
+  504: "internal",
   529: "overloaded",
 } as const;
 const PI_CONTEXT_WINDOW_ERROR =

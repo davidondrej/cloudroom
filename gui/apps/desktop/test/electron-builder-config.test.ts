@@ -857,10 +857,12 @@ describe("electron-builder signing config", () => {
     const config = JSON.parse(result.stdout);
     expect(config.mac.identity).toBe("-");
     expect(config.mac.notarize).toBe(false);
+    // No .pyc filter: the precompiled stdlib ships, so Python never writes bytecode into the signed app (#4556).
+    // The app's seal covers each .pyc; codesigning ~1,080 of them one by one would only slow release signing.
+    expect(config.mac.signIgnore).toEqual(["\\.pyc$"]);
     expect(config.mac.extraResources).toContainEqual({
       from: ".bundled-runtimes/python",
       to: "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
-      filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"],
     });
     expect(config.mac.extraResources).toContainEqual({ from: ".bundled-runtimes/git", to: "git" });
     expect(config.publish).toBeNull();

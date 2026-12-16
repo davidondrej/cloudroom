@@ -214,7 +214,7 @@ export class CloudStatusPreviews {
     const epoch = this.rt.epoch;
     void this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch || !await previewsSetUp(this.rt.host.deps)) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch((error: unknown) => { if (epoch === this.rt.epoch) { this.previewIssue = publicError(error); this.previewFailedAt = Date.now(); } });
   }
@@ -226,7 +226,7 @@ export class CloudStatusPreviews {
     this.previewRetryAt = Date.now() + 30_000;
     return this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch(async (error: unknown) => {
       if (epoch !== this.rt.epoch) return;
@@ -277,7 +277,7 @@ export class CloudStatusPreviews {
           steer: capabilities?.steer ?? false, rewind: capabilities?.rewind ?? false, attachments: capabilities?.attachments ?? false,
           compact: capabilities?.compact ?? false, queue_edit: capabilities?.queue_edit ?? false, queue_cancel: capabilities?.queue_cancel ?? false,
           queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudQueueAt: this.rt.sandboxes.cloudQueueAt(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
-          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
+          plan: this.rt.sandboxes.currentPlan(), failedRenewal: this.rt.sandboxes.failedRenewal(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
         };
       }
       const connection = await this.rt.connection();

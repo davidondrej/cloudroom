@@ -3,6 +3,7 @@ import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { markMacOff } from "@/cloud/cloud-mode";
 import { AppErrorBoundary, reloadForMissingCode } from "./AppErrorBoundary";
 
 afterEach(() => {
@@ -131,6 +132,78 @@ describe("AppErrorBoundary", () => {
     );
     root = await show();
     expect(reload).toHaveBeenCalledTimes(3);
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  it("drops the saved code before reloading when a saved chunk doesn't fit the build, but never offline", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let reloaded = Promise.withResolvers<void>();
+    const reload = vi.fn(() => reloaded.resolve());
+    vi.stubGlobal("location", { ...window.location, reload });
+    const dropped: string[] = [];
+    vi.stubGlobal("caches", {
+      delete: async (name: string) => dropped.push(name),
+      open: async (name: string) => ({
+        delete: async (key: string) => dropped.push(`${name}${key}`),
+      }),
+    });
+    const update = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      serviceWorker: { getRegistration: async () => ({ update }) },
+    });
+    sessionStorage.clear();
+    const container = document.createElement("div");
+    const Screen = lazy(() =>
+      Promise.reject(
+        new SyntaxError("Importing binding name 'a' is not found."),
+      ),
+    );
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(
+        <AppErrorBoundary>
+          <Suspense fallback={null}>
+            <Screen />
+          </Suspense>
+        </AppErrorBoundary>,
+      ),
+    );
+    await reloaded.promise;
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Couldn't load this screen");
+    // Only the app's files, plugin bundles and saved page: saved answers and the Mac marker stay.
+    expect(dropped.sort()).toEqual([
+      "cloudroom-assets",
+      "cloudroom-plugins",
+      "cloudroom-shell/",
+    ]);
+    expect(update).toHaveBeenCalledTimes(1);
+
+    // The Reload button drops them again without the limit; offline it only reloads.
+    dropped.length = 0;
+    reloaded = Promise.withResolvers<void>();
+    const button = () =>
+      [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "Reload Cloudroom",
+      );
+    act(() => button()?.click());
+    await reloaded.promise;
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(dropped).toHaveLength(3);
+    dropped.length = 0;
+    vi.stubGlobal("navigator", { onLine: false });
+    act(() => button()?.click());
+    expect(reload).toHaveBeenCalledTimes(3);
+    expect(dropped).toEqual([]);
+    // With the Mac off only the app's files can come back: plugin bundles and the saved page stay.
+    vi.stubGlobal("navigator", { onLine: true });
+    markMacOff();
+    reloaded = Promise.withResolvers<void>();
+    act(() => button()?.click());
+    await reloaded.promise;
+    expect(dropped).toEqual(["cloudroom-assets"]);
     act(() => root.unmount());
     vi.unstubAllGlobals();
   });

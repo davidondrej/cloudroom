@@ -72,6 +72,8 @@ pub struct Manifest {
     pub command_guard_enabled: Option<bool>,
     #[serde(default)]
     pub strip_ai_co_authors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_context_window: Option<u64>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     /// The app's IDs for the thread and its project, exported to the agent's shells (#199).
@@ -95,6 +97,7 @@ pub struct Manifest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
+    pub provider: Option<String>,
     pub harness: runtime::Kind,
     pub model: String,
     pub reasoning: Option<String>,
@@ -352,6 +355,28 @@ impl Manager {
             let error =
                 format!("Cloud {harness} has no {name} mode; turn {name} off, then Teleport");
             return fail("setting_unavailable", error, None);
+        }
+        if check.harness == runtime::Kind::Pi {
+            let provider = check.provider.as_deref();
+            match runtime::pi::offers(&self.config, &self.storage, provider, &check.model).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let name = provider
+                        .map_or_else(|| check.model.clone(), |p| format!("{p}/{}", check.model));
+                    return fail(
+                        "model_unavailable",
+                        format!("Cloud Pi does not offer {name}."),
+                        None,
+                    );
+                }
+                Err(_) => {
+                    return fail(
+                        "models_unavailable",
+                        "Could not list Cloud Pi models.".into(),
+                        None,
+                    );
+                }
+            }
         }
         let reasoning = check.reasoning.as_deref();
         if matches!(
@@ -832,7 +857,7 @@ impl Manager {
         let receipt = Receipt {
             request_id: id.into(),
             command: "start".into(),
-            input: json!({"harness":manifest.harness,"reasoning":manifest.reasoning,"teleport":id,"fork":manifest.fork,"command_guard_enabled":manifest.command_guard_enabled,"strip_ai_co_authors":manifest.strip_ai_co_authors,"system_prompt":manifest.system_prompt,"thread_id":manifest.thread_id,"project_id":manifest.project_id}),
+            input: json!({"harness":manifest.harness,"reasoning":manifest.reasoning,"teleport":id,"fork":manifest.fork,"command_guard_enabled":manifest.command_guard_enabled,"strip_ai_co_authors":manifest.strip_ai_co_authors,"codex_context_window":manifest.codex_context_window,"system_prompt":manifest.system_prompt,"thread_id":manifest.thread_id,"project_id":manifest.project_id}),
             state: "completed".into(),
             model: Some(manifest.model.clone()),
             provider: manifest.provider.clone(),

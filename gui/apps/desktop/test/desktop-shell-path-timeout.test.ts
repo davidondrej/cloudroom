@@ -73,8 +73,9 @@ it.skipIf(process.platform === "win32")(
 it.skipIf(process.platform === "win32")(
   "returns at shell exit when a background job keeps the output pipe open",
   async () => {
+    // The fake shell runs the real PATH command it is given ("-ilc" COMMAND).
     const { env, result, ms } = await probeWithShell(
-      'sleep 5 &\nPATH=/held/bin /bin/sh -c "$2"',
+      'sleep 5 &\nPATH=/held/bin\neval "$2"',
     );
     expect(ms).toBeLessThan(2_000);
     expect(result).toEqual({ kind: "updated", path: "/held/bin" });

@@ -50,8 +50,10 @@ function buildDeps(envMod: typeof import("./context-env.js")): CommandGroupDeps 
 
 async function dispatchPluginCli(name: string, getUrl: () => string): Promise<number | undefined> {
   const proxy = await import("./plugin-cli-proxy.js");
+  const tail = process.argv.slice(3);
+  const waitOutRefusals = tail.length > 0 && !tail.some((a) => a === "--help" || a === "-h");
   const loadList = async (once: boolean) => {
-    const res = await proxy.fetchPluginCliContributions(getUrl(), undefined, { once });
+    const res = await proxy.fetchPluginCliContributions(getUrl(), undefined, { once, waitOutRefusals });
     if (res.outcome === "unreachable") {
       console.error(proxy.describeUnreachableServer(getUrl(), res.cause, res.lastTimeoutMs, res.attempts));
       return undefined;
@@ -95,7 +97,6 @@ async function dispatchPluginCli(name: string, getUrl: () => string): Promise<nu
     return 1;
   }
 
-  const tail = process.argv.slice(3);
   const snip = hit.pluginId === "snippets" ? proxy.snippetArguments(tail) : undefined;
   if (hit.rendersHelp !== true && (snip ? snip.help && !snip.command : isCommandHelp(tail))) {
     const helpMod = await import("./plugin-cli-help.js");

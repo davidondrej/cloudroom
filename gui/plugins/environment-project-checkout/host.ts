@@ -1,7 +1,7 @@
 import { experimental_defineHostEntry } from "@cloudroom/plugin-sdk/host";
 import { createHostProgress } from "room-environment-provider-host/progress";
 import { checkoutHostContract, checkoutHostSignals } from "./contract.js";
-import { attachCheckout, inspectCheckout } from "./host/checkout.js";
+import { attachCheckout, inspectCheckout } from "./host/git-checkout.js";
 
 export function createCheckoutHostEntry() {
   return experimental_defineHostEntry({
@@ -29,9 +29,8 @@ export function createCheckoutHostEntry() {
           } as const;
         }
       },
-      async inspectCheckout(input) {
-        return await inspectCheckout({ path: input.path });
-      },
+      inspectCheckout: (input, context) =>
+        inspectCheckout({ path: input.path, signal: context.signal }),
     },
   });
 }

@@ -8,9 +8,10 @@ const TELEMETRY_OPT_OUT_VARS = [
   "CLOUDROOM_TELEMETRY",
   "ROOM_TELEMETRY",
 ] as const;
-// Login and logout scripts can print to stdout before and after the probe.
-const SHELL_PATH_COMMAND =
-  'printf "\\0%s\\0%s\\0%s\\0%s\\0" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"';
+// Login profiles can print a banner (MOTD) before the values and logout scripts can print after them (#4611).
+const SHELL_PATH_START_MARKER = "__CLOUDROOM_SHELL_PATH_START__";
+const SHELL_PATH_END_MARKER = "__CLOUDROOM_SHELL_PATH_END__";
+const SHELL_PATH_COMMAND = `printf "${SHELL_PATH_START_MARKER}\\0%s\\0%s\\0%s\\0%s\\0${SHELL_PATH_END_MARKER}" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"`;
 const SHELL_PATH_TIMEOUT_MS = 4_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const EXIT_DRAIN_MS = 250;
@@ -58,7 +59,12 @@ interface ShellPathSkippedResult {
 
 interface ShellPathUnchangedResult {
   kind: "unchanged";
-  reason: "empty-output" | "non-zero-status" | "shell-error" | "signal";
+  reason:
+    | "empty-output"
+    | "missing-marker"
+    | "non-zero-status"
+    | "shell-error"
+    | "signal";
 }
 
 interface ShellPathUpdatedResult {
@@ -242,7 +248,15 @@ export async function ensurePackagedUserShellPath(
     return { kind: "unchanged", reason: "non-zero-status" };
   }
 
-  const [, rawPath = "", ...optOutValues] = result.stdout.split("\0");
+  const start = result.stdout.indexOf(`${SHELL_PATH_START_MARKER}\0`);
+  const end = result.stdout.indexOf(`\0${SHELL_PATH_END_MARKER}`, start);
+  if (start < 0 || end < 0) {
+    warnShellPathFallback(args, "shell output had no PATH markers");
+    return { kind: "unchanged", reason: "missing-marker" };
+  }
+  const [rawPath = "", ...optOutValues] = result.stdout
+    .slice(start + SHELL_PATH_START_MARKER.length + 1, end)
+    .split("\0");
   const shellPath = rawPath.trim();
   if (shellPath.length === 0) {
     warnShellPathFallback(args, "shell returned an empty PATH");

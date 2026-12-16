@@ -142,6 +142,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("appearance", "Appearance", [
     ["Sidebar", "thread list"],
     ["Navigation", "sidebar"],
+    ["Auto-lift active projects", "sidebar sort order recent activity top"],
     ["Collapse subagents", "sidebar child threads subthreads fold hide expand"],
     ["Subagent bar", "child threads subthreads top bar header hide show"],
     ["Archived threads", "sidebar archive line footer hide show"],
@@ -194,7 +195,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["API keys", "secrets environment variables env tokens"],
     ["Skills", "cloud skills"],
     ["MCP servers", "mcp tools model context protocol cloud"],
-    ["GitHub repos", "clone repositories sandbox"],
+    ["Extra GitHub repos", "github repos clone repositories sandbox"],
     ["Setup script", "install sandbox startup cli clis tools"],
     ["Commit email", "git author email private noreply github work company commits"],
     ["Commit signing", "git sign ssh gpg verified commits signature key"],
@@ -255,6 +256,9 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Retry", "provider retry overload rate limit wait reset loops fallback"],
     ["Maximum automatic wait", "retry subscription limit reset hours wait"],
     ["Switch provider at a limit", "loops fallback claude codex subscription limit"],
+  ]),
+  ...entries("limits", "Codex context window", [
+    ["Codex context window", "codex context window 258k 272k 475k 500k 828k 872k 1m model_context_window tokens"],
   ]),
   ...entries("limits", "Auto-compact", [
     ["Auto-compact", "compact context window tokens threshold limit percentage"],

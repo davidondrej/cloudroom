@@ -35,6 +35,7 @@ import { recordFeatureUse } from "@/lib/feature-usage";
 import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import { useComposerInputLock } from "@/lib/plugin-sdk-hooks";
+import { nativeHaptic } from "@/lib/native-app";
 import { AttachmentPreview, useUploadingImageCount } from "./AttachmentPreview";
 import { blurPromptEditor, ComposerEditorSlot } from "./ComposerEditorSlot";
 import type {
@@ -272,6 +273,8 @@ export function PromptBoxInternal({
     if (typeahead.guardSubmit(submitAfterRender) || !canSubmit) return;
     onSubmit();
     if (isPointerCoarse) popSentControl(formRef.current);
+    // The native app's tap on Send (phone roadmap Phase 5c); nothing in a browser.
+    nativeHaptic("light");
     if (blur) blurPromptEditor(doc.ref.current);
   };
   const latestSubmit = useLatest(submit);
@@ -577,6 +580,17 @@ export function PromptBoxInternal({
                 className="pl-4 pr-14 pt-3"
               >
                 {header}
+              </div>
+            ) : null}
+            {isCompact && compact.withPlus ? (
+              <div className="shrink-0 pl-1.5">
+                <ComposerPlusMenuSlot
+                  actions={promptActions}
+                  isAttaching={isAttaching}
+                  onAttach={onAttachFiles ? () => fileInputRef.current?.click() : undefined}
+                  onAction={typeahead.insertAction}
+                  includePluginContributions={!suppressPluginComposerCustomizations}
+                />
               </div>
             ) : null}
             {isCompact ? (

@@ -21,7 +21,7 @@ import { useChecklistHides, useHiddenUntil } from "@/lib/popups";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { getPluginConfigurationRoutePath, getRootComposeRoutePath, getSkillsRoutePath, getThreadRoutePath, LEGACY_PROJECT_COMPOSE_ROUTE_PATH } from "@/lib/route-paths";
-import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { selectCloudForNewThreads } from "@/components/promptbox/NewThreadComposer";
 
 type Step = "cloud" | "skill" | "loop" | "subagents" | "phone";
@@ -175,7 +175,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   const door = (kind: ScanKind, label: string) => {
     const thread = state[kind].thread;
     if (thread) return { cta: "Open your scan", onClick: () => open(thread) };
-    if (upgrade(kind)) return { cta: "Upgrade to scan", onClick: () => openUpgrade("one_click_scan") };
+    if (upgrade(kind)) return inNativeApp() ? { cta: "Paid plans only", onClick: () => {} } : { cta: "Upgrade to scan", onClick: () => openUpgrade("one_click_scan") };
     return { cta: starting === kind ? "Starting…" : label, onClick: () => start(kind) };
   };
   const days = top?.days.slice(-63) ?? [], max = Math.max(...(top?.days ?? []), 1);

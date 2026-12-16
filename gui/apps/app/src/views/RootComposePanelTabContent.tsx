@@ -31,6 +31,7 @@ import {
   type FileOpenerOriginalTab,
 } from "@/components/plugin/file-opener-tabs";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { openHostFileInBrowser } from "@/hooks/queries/host-file-preview-query";
 import { useThreadStorageViewer } from "@/components/right-panel/tabs/thread-storage";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
@@ -398,6 +399,32 @@ function RootComposeFilePreviewTabContent({
   const onRevealInFinder = canRevealInFinder
     ? (path: string) => void revealPathInFinder({ lineNumber: null, path })
     : undefined;
+  // The preview reads its thread's files on that thread's host, while copyPath and the browser lease's
+  // host come from `environment`. A tab kept across a compose switch can mix the two, so offer the
+  // browser only when both come from one source: the composer, the opener, or the tab (#4686).
+  const previewThreadId =
+    tab.kind === "workspace-file-preview"
+      ? imageThreadId
+      : fileOpenerSource === null
+        ? (tab.threadId ?? rootPanelThreadId)
+        : fileOpenerSource.threadId;
+  const ownSource =
+    fileOpenerSource ?? (tab.kind === "workspace-file-preview" ? null : tab);
+  const previewMatchesEnvironment =
+    previewThreadId !== null &&
+    environmentId !== null &&
+    [
+      [rootPanelThreadId, rootPanelEnvironmentId],
+      [ownSource?.threadId, ownSource?.environmentId],
+    ].some(
+      ([threadId, envId]) =>
+        threadId === previewThreadId && envId === environmentId,
+    );
+  const browserHostId = environment?.hostId ?? null;
+  const onOpenInBrowser =
+    browserHostId === null || !previewMatchesEnvironment
+      ? undefined
+      : (path: string) => void openHostFileInBrowser(browserHostId, path);
   const workspaceRootPath = environment?.path ?? null;
   const relativeFileRootPath =
     tab.kind === "workspace-file-preview"
@@ -556,6 +583,7 @@ function RootComposeFilePreviewTabContent({
             markdownLinkRouting={markdownLinkRouting}
             onOpenInEditor={onOpenInEditor}
             onRevealInFinder={onRevealInFinder}
+            onOpenInBrowser={onOpenInBrowser}
             onSelectionAddToChat={onSelectionAddToChat}
             source={tab.source}
             statusLabel={tab.statusLabel}
@@ -589,10 +617,7 @@ function RootComposeFilePreviewTabContent({
       break;
     }
     case "host-file-preview": {
-      const threadId =
-        fileOpenerSource === null
-          ? (tab.threadId ?? rootPanelThreadId)
-          : fileOpenerSource.threadId;
+      const threadId = previewThreadId;
       original =
         threadId && environmentId ? (
           <LazyHostFilePreviewTabContent
@@ -603,6 +628,7 @@ function RootComposeFilePreviewTabContent({
             lineRange={tab.lineRange}
             onOpenInEditor={onOpenInEditor}
             onRevealInFinder={onRevealInFinder}
+            onOpenInBrowser={onOpenInBrowser}
             onSelectionAddToChat={onSelectionAddToChat}
             threadId={threadId}
           />
@@ -631,6 +657,7 @@ function RootComposeFilePreviewTabContent({
           markdownLinkRouting={markdownLinkRouting}
           onOpenInEditor={onOpenInEditor}
           onRevealInFinder={onRevealInFinder}
+          onOpenInBrowser={onOpenInBrowser}
           onSelectionAddToChat={onSelectionAddToChat}
           threadId={storageThreadId}
         />

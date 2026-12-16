@@ -323,6 +323,8 @@ export async function runProviderCliInstall(
     provider: string;
     actionKind: ProviderCliInstallActionKind;
     automatic?: boolean;
+    /** Runs once the provider and its bridge check out, before the install waits in the host's queue. */
+    onAccepted?: () => void;
   },
 ) {
   await deps.providerRegistry.whenProviderRegistered(args.provider);
@@ -342,22 +344,19 @@ export async function runProviderCliInstall(
       `Provider bridge is unavailable for ${args.provider}`,
     );
   }
+  args.onAccepted?.();
   const result = await serializeProviderInstallation(
     deps,
     args.hostId,
     async () => {
-      // A queued automatic install must respect opt-out and machine suspension.
-      if (args.automatic) {
-        const host = getNonDestroyedHost(deps.db, args.hostId);
-        const settings = getAppSettings(deps.db);
-        const blocked =
-          host?.phase !== "active" ||
-          (args.actionKind === "install"
-            ? settings.hiddenProviderIds.includes(args.provider)
-            : !settings.providerAutoUpdate.includes(args.provider));
-        if (blocked) {
-          return { events: [] };
-        }
+      // Recheck the machine and update preference after waiting in the queue.
+      if (
+        args.automatic &&
+        (args.actionKind !== "update" ||
+          getNonDestroyedHost(deps.db, args.hostId)?.phase !== "active" ||
+          !getAppSettings(deps.db).providerAutoUpdate.includes(args.provider))
+      ) {
+        return { events: [] };
       }
       return callHostOnlineRpcForWork(deps, {
         hostId: args.hostId,

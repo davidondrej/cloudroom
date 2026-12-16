@@ -341,7 +341,14 @@ async function claudeNativeTags(): Promise<{
 }
 
 // Package managers whose installs Cloudroom leaves to the user (#54).
-const CLAUDE_MANUAL_MANAGERS = ["homebrew", "winget", "apt", "dnf", "apk"];
+const CLAUDE_MANUAL_MANAGERS = [
+  "homebrew",
+  "winget",
+  "apt",
+  "dnf",
+  "apk",
+  "pacman",
+];
 
 function claudeDoctor(
   value: string | null,
@@ -351,6 +358,7 @@ function claudeDoctor(
   installMethod: "native" | "npm-global" | "package-manager" | "unknown" | null;
   running: string | null;
   updateChannel: "latest" | "stable" | null;
+  updatesDisabled: boolean;
 } {
   const running =
     value === null ? null : /^Running:\s+([^\s(]+)/mu.exec(value)?.[1];
@@ -389,6 +397,10 @@ function claudeDoctor(
     running: running ?? null,
     updateChannel:
       channel === "latest" || channel === "stable" ? channel : null,
+    // `DISABLE_UPDATES=1` (Omarchy's pacman wrapper exports it) makes `claude
+    // update` exit 0 with "Updates are disabled by your administrator" (#4537).
+    // `DISABLE_AUTOUPDATER` only stops background updates, so it doesn't count.
+    updatesDisabled: /^Auto-updates:.*\bDISABLE_UPDATES\b/mu.test(value ?? ""),
   };
 }
 
@@ -422,10 +434,11 @@ async function claudeUpdatePlan(
   const doctor = claudeDoctor(doctorOutput, executablePath, platform);
   const homebrew = await homebrewUpgradeCommand(executablePath, platform);
   // Claude's own updater handles native, npm, and unknown installs. Other
-  // package managers (winget, apt, dnf, apk) need the user, often with sudo.
+  // package managers (winget, apt, dnf, apk, pacman) need the user, often with
+  // sudo, as do installs whose `claude update` is turned off.
   const update =
     homebrew ??
-    (doctor.installMethod === "package-manager"
+    (doctor.installMethod === "package-manager" || doctor.updatesDisabled
       ? null
       : {
           command,

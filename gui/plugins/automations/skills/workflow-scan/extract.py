@@ -249,19 +249,38 @@ def opencode(cutoff):
     if not os.path.exists(path):
         return
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    for sid, cwd, title, created in db.execute("select id, directory, title, time_created from session where parent_id is null and time_created >= ?", (cutoff * 1000,)):
-        users, reply = [], None
+    tables = {n for (n,) in db.execute("select name from sqlite_master where type = 'table'")}
+    load = lambda data: json.loads(data or "{}") or {}
+
+    def v1(sid):  # OpenCode 1: session, message, part
         for mid, data in db.execute("select id, data from message where session_id = ? order by time_created", (sid,)):
-            role = (json.loads(data or "{}") or {}).get("role")
-            parts = [json.loads(d or "{}") for (d,) in db.execute("select data from part where message_id = ? order by time_created", (mid,))]
-            t = " ".join(p.get("text", "") for p in parts if p.get("type") == "text" and not p.get("synthetic"))
-            if role == "user" and t.strip():
-                users.append(t)
-            elif role == "assistant" and t.strip():
-                reply = t
-        r = record("opencode", sid, path, parse_ts(created), cwd, title, users, reply)
-        if r:
-            yield r
+            yield load(data).get("role"), [load(d) for (d,) in db.execute("select data from part where message_id = ? order by time_created", (mid,))]
+
+    def v2(sid):  # OpenCode 2: session_v2, session_message, session_part; older rows keep assistant text inline
+        for mid, kind, data in db.execute("select id, type, data from session_message where session_id = ? and type in ('user', 'assistant') order by seq", (sid,)):
+            m = load(data)
+            if kind == "user":
+                yield kind, [{"type": "text", "text": m.get("text") or ""}]
+                continue
+            rows = db.execute("select data from session_part where message_id = ? order by ordinal", (mid,)) if "session_part" in tables else []
+            yield kind, [load(d) for (d,) in rows] + list(m.get("content") or [])
+
+    # OpenCode 2 copies OpenCode 1's sessions into session_v2 under the same IDs: read each one once.
+    sources = [("session_v2", "", v2)] if "session_v2" in tables else []
+    if "session" in tables:
+        sources.append(("session", " and id not in (select id from session_v2)" if sources else "", v1))
+    for table, skip, messages in sources:
+        for sid, cwd, title, created in db.execute(f"select id, directory, title, time_created from {table} where parent_id is null and time_created >= ?{skip}", (cutoff * 1000,)):
+            users, reply = [], None
+            for role, ps in messages(sid):
+                t = " ".join(p.get("text", "") for p in ps if isinstance(p, dict) and p.get("type") == "text" and not p.get("synthetic"))
+                if role == "user" and t.strip():
+                    users.append(t)
+                elif role == "assistant" and t.strip():
+                    reply = t
+            r = record("opencode", sid, path, parse_ts(created), cwd, title, users, reply)
+            if r:
+                yield r
 
 
 def hermes(cutoff):

@@ -1,19 +1,20 @@
 import Database from "better-sqlite3";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listProjectSourcesByProjectIds } from "@cloudroom/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "../../src/services/cloudroom/session-import.js";
+import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
 import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import { threadMessages } from "../../src/services/threads/thread-transcript.js";
 import { reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
+import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { textInput } from "../helpers/prompt-input.js";
 import { seedHostSession, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
@@ -488,6 +489,21 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     });
   });
 
+  it("finds a Claude Desktop chat's folder where Windows Claude Desktop moved it, only when exactly one matches (#2314)", () => {
+    const env = { APPDATA: "C:\\Users\\me\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" }, base = "C:\\Users\\me\\AppData\\Local\\Claude-Data";
+    const fs = (packages: string[], existing: string[]) => ({ exists: (path: string) => existing.includes(path), list: (dir: string) => (dir === base ? packages : []) });
+    const old = "c:/users/me/appdata/roaming/claude/scratch/abc", moved = (pkg: string) => `${base}\\${pkg}\\scratch\\abc`;
+    expect(movedClaudeFolder(old, "win32", env, fs(["pkg", "other"], [moved("pkg")]))).toBe(moved("pkg"));
+    for (const [cwd, packages, existing, platform] of [
+      [old, ["pkg", "other"], [moved("pkg"), moved("other")], "win32"],
+      [old, ["pkg"], [], "win32"],
+      [old, ["pkg"], [old, moved("pkg")], "win32"],
+      ["C:\\Users\\me\\AppData\\Roaming\\Claude\\..\\Code\\abc", ["pkg"], [`${base}\\Code\\abc`], "win32"],
+      ["C:\\Users\\me\\AppData\\Roaming\\Claude-Old\\scratch\\abc", ["pkg"], [moved("pkg")], "win32"],
+      [old, ["pkg"], [moved("pkg")], "darwin"],
+    ] as [string, string[], string[], NodeJS.Platform][]) expect(movedClaudeFolder(cwd, platform, env, fs(packages, existing))).toBe(cwd);
+  });
+
   it("names the chats it leaves out: one by one when a person may expect them, else a count per reason (#2314)", async () => {
     const root = await mkdtemp(join(tmpdir(), "import-left-out-"));
     const claudeDir = join(root, "claude", "projects", "p"), codexDir = join(root, "codex", "sessions");
@@ -588,6 +604,60 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
         // Codex chats the T3 import brought over count as already in Cloudroom, not as T3 Code's.
         ["claude-code", "run by a script or another app, Cloudroom included", 2], ["codex", "already in Cloudroom", 3], ["codex", "listed under T3 Code or Conductor", 2], ["t3code", "already in Cloudroom", 7],
       ]);
+    });
+  }, 60_000);
+
+  it("reads T3 Code's older state.sqlite, and reports an unreadable database instead of an empty list", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-t3-legacy-"));
+    const project = join(root, "project");
+    const codexDir = join(root, "codex", "sessions", "2026", "10", "01");
+    for (const dir of [project, codexDir, join(root, "t3", "userdata")]) await mkdir(dir, { recursive: true });
+    for (const name of ["CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "HERMES_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CODEX_HOME", join(root, "codex"));
+    vi.stubEnv("T3CODE_HOME", join(root, "t3"));
+    const codexId = "0199a000-0000-7000-8000-0000000000a1";
+    await writeFile(join(codexDir, `rollout-2026-10-01T10-00-00-${codexId}.jsonl`), [
+      { type: "session_meta", payload: { id: codexId, cwd: project, source: "vscode", originator: "T3 Code" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Native Codex text" }] } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    const db = new Database(join(root, "t3", "userdata", "state.sqlite"));
+    db.exec(`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, worktree_path TEXT, updated_at TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE provider_session_runtime (thread_id TEXT PRIMARY KEY, provider_name TEXT NOT NULL, resume_cursor_json TEXT);`);
+    db.prepare("INSERT INTO projection_projects VALUES ('p1', ?, NULL)").run(project);
+    const thread = db.prepare("INSERT INTO projection_threads VALUES (?, 'p1', ?, NULL, '2026-10-01T10:00:00.000Z', ?)");
+    const message = db.prepare("INSERT INTO projection_thread_messages VALUES (?, ?, ?, ?, ?)");
+    thread.run("old-codex", "Old chat", null);
+    message.run("m0", "old-codex", "user", "Old question", "2026-10-01T10:00:00.000Z");
+    message.run("m1", "old-codex", "assistant", "Old answer", "2026-10-01T10:00:01.000Z");
+    db.prepare("INSERT INTO provider_session_runtime VALUES ('old-codex', 'codex', ?)").run(JSON.stringify({ threadId: codexId }));
+    thread.run("old-deleted", "Deleted", "2026-10-02T00:00:00.000Z");
+    message.run("m2", "old-deleted", "user", "Gone", "2026-10-01T10:00:00.000Z");
+    db.close();
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-t3-legacy" });
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      expect((await listNativeSessions(harness.deps, undefined, left)).map(({ harness: app, id, title, cwd }) => [app, id, title, cwd])).toEqual([["t3code", "old-codex", "Old chat", project]]);
+      expect(left.t3Error).toBeUndefined();
+      expect(left.leftOut).toContainEqual({ harness: "codex", reason: "listed under T3 Code or Conductor", count: 1 });
+
+      // A damaged newer database wins over the old copy, and its failure shows instead of an empty T3 list.
+      await writeFile(join(root, "t3", "userdata", "statev2.sqlite"), "not a database");
+      const broken: LeftOut = { skipped: [], leftOut: [] };
+      expect(await listNativeSessions(harness.deps, undefined, broken)).toEqual([]);
+      expect(broken.t3Error).toBe("Cloudroom couldn’t read your T3 Code chats. Check that T3 Code can open them.");
+      expect(broken.leftOut).toContainEqual({ harness: "codex", reason: "from T3 Code while its database is unreadable", count: 1 });
+      const result = await importAll(harness, host.id, [{ harness: "t3code", id: "old-codex" }]);
+      expect(result.skipped.map(({ reason }) => reason)).toEqual([broken.t3Error]);
+
+      await rm(join(root, "t3", "userdata", "statev2.sqlite"));
+      const legacy = await importAll(harness, host.id, [{ harness: "t3code", id: "old-codex" }]);
+      expect(legacy.skipped).toEqual([]);
+      const threadId = legacy.imported[0]!.threadId;
+      expect(getThread(harness.deps.db, threadId)!.providerId).toBe("codex");
+      expect(pendingImportFork(harness.deps.db, threadId)).toEqual({ sourceProviderThreadId: codexId });
+      expect(threadMessages(harness.deps.db, threadId)).toEqual([{ role: "user", text: "Old question" }, { role: "agent", text: "Old answer" }]);
     });
   }, 60_000);
 
@@ -802,6 +872,63 @@ describe("Claude Code and Codex chat import", () => {
       expect(new Set(threads.map((thread) => thread.projectId)).size).toBe(1);
       expect(listProjectSourcesByProjectIds(harness.deps.db, [threads[0]!.projectId]).map((source) => source.path)).toEqual([repo]);
       expect(threads.map((thread) => getEnvironment(harness.deps.db, thread.environmentId!)!.path)).toEqual([sub, claudeTree, repo, worktree]);
+    });
+  }, 60_000);
+
+  it("imports Codex chats without a live codex CLI, accepts appServer sessions, and strips Windows verbatim paths", async () => {
+    expect(stripWindowsVerbatimPrefix("\\\\?\\C:\\Users\\me\\repo")).toBe("C:\\Users\\me\\repo");
+    expect(stripWindowsVerbatimPrefix("\\\\?\\c:\\")).toBe("c:\\");
+    expect(stripWindowsVerbatimPrefix("\\\\?\\UNC\\server\\share\\repo")).toBe("\\\\?\\UNC\\server\\share\\repo");
+    expect(stripWindowsVerbatimPrefix("/Users/me/repo")).toBe("/Users/me/repo");
+
+    const root = await mkdtemp(join(tmpdir(), "import-codex-nocli-"));
+    const codexDir = join(root, "codex", "sessions", "2026", "11", "28");
+    await mkdir(codexDir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CODEX_HOME", join(root, "codex"));
+    const id = "0199c000-0000-7000-8000-000000000001";
+    const ownId = "0199c000-0000-7000-8000-000000000002";
+    const writeRollout = (sid: string, originator: string, text: string) => writeFile(join(codexDir, `rollout-2026-11-28T09-00-00-${sid}.jsonl`), [
+      { type: "session_meta", payload: { id: sid, cwd: root, source: "appServer", originator } },
+      { type: "turn_context", payload: { model: "gpt-5.4" } },
+      { type: "event_msg", payload: { type: "item_completed", item: { type: "UserMessage", content: [{ text }] } } },
+      { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", content: [{ text: "Fixed." }] } } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await writeRollout(id, "codex_desktop", "Import without CLI");
+    await writeRollout(ownId, "bb", "Cloudroom own thread");
+
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, { id: "host-import-codex-nocli" });
+      const rpc = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) => {
+          if (request.command.type === "provider.list_models") {
+            return { ok: false, errorCode: "provider_cli_missing", errorMessage: "codex not found" };
+          }
+          if (request.command.type === "project.inspect") {
+            return { ok: true, result: { path: request.command.path, gitRemoteUrl: null } };
+          }
+          if (request.command.type === "environment.attach") {
+            return { ok: true, result: { path: request.command.path, isGitRepo: true, isWorktree: false, branchName: "main", defaultBranch: "main", transcript: [] } };
+          }
+          throw new Error(`Unexpected RPC command ${request.command.type}`);
+        },
+      });
+      try {
+        expect((await listNativeSessions(harness.deps)).map(({ id: sid }) => sid)).toEqual([id]);
+        const result = await importNativeSessions(harness.deps, host.id, [{ harness: "codex", id }]);
+        expect(result.skipped).toEqual([]);
+        expect(result.imported).toHaveLength(1);
+        expect(rpc.requests.filter((req) => req.command.type === "provider.list_models")).toEqual([]);
+        expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([
+          { role: "user", text: "Import without CLI" },
+          { role: "agent", text: "Fixed." },
+        ]);
+        expect(getLastExecutionOptions(harness.deps, result.imported[0]!.threadId)?.model).toBe("gpt-5.4");
+      } finally {
+        rpc.unregister();
+      }
     });
   }, 60_000);
 });

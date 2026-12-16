@@ -2404,6 +2404,7 @@ describe("thread command dispatch", () => {
       {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         type: "provider.list_models",
+        env: {},
         providerId: "fake",
         cwd: "/tmp/worktree",
       },

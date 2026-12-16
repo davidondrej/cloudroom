@@ -9,6 +9,8 @@ import type {
 } from "@cloudroom/server-contract";
 import { type CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import {
+  MODEL_LEVELS,
+  newestModel,
   reasoningEffortsForLevels,
   type AvailableModel,
   type ProviderInfo,
@@ -20,6 +22,7 @@ import {
   callHostRetryableOnlineRpc,
   hostUnavailableReason,
 } from "../hosts/online-rpc.js";
+import { isPublicModel } from "./telemetry.js";
 import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
 import {
   requireConnectedHostSession,
@@ -370,7 +373,11 @@ export async function resolveSystemProviderModels(
     cwd: args.cwd ?? null,
     hostId: args.hostId,
     provider,
-    access: { kind: "validation", requiredModel: args.requiredModel ?? null },
+    access: {
+      kind: "validation",
+      requiredModel: args.requiredModel ?? null,
+      ...(args.requiredModel ? { failOnUnverifiedRefresh: true } : {}),
+    },
   });
   // No built-in fallback (Codex): a failed or slow listing reuses what this host listed last,
   // even before an app update changed the catalog's fingerprint (#1399).
@@ -397,13 +404,16 @@ export async function resolveSystemProviderModels(
   };
 }
 
-function listVisibleCustomModels(
-  deps: Pick<LoggedWorkSessionDeps, "config" | "db">,
-): CustomProviderModel[] {
-  if (deps.config.customModels.length === 0) {
-    return deps.config.customModels;
-  }
-  return getAppSettings(deps.db).streamerMode ? [] : deps.config.customModels;
+/** Streamer mode shows only models the public knows, so never an early-access one: its Claude family must be known,
+ *  and no newer than the newest Cloudroom knows. */
+function isShownWhileStreaming({ model }: AvailableModel): boolean {
+  if (!model.startsWith("claude-")) return isPublicModel(model);
+  const id = model.replace(/\[1m\]$/u, "");
+  return MODEL_LEVELS.some(
+    ({ claude, claudeModel }) =>
+      newestModel([id], claude) !== null &&
+      newestModel([claudeModel, id], claude) === claudeModel,
+  );
 }
 
 function buildCustomModel(
@@ -510,6 +520,9 @@ async function resolveExecutionOptions(
   query: SystemExecutionOptionsRequest,
   access: ProviderModelCatalogAccess,
 ): Promise<SystemExecutionOptionsResponse> {
+  // Streamer mode hides models from lists people see. A check must still accept them.
+  const streaming =
+    access.kind !== "validation" && getAppSettings(deps.db).streamerMode;
   if (query.providerId === undefined) {
     await deps.providerRegistry.whenRegistrationsSettled();
   } else {
@@ -600,7 +613,7 @@ async function resolveExecutionOptions(
     const { models, selectedOnlyModels } = appendCustomModels(
       deps.providerRegistry,
       {
-        customModels: listVisibleCustomModels(deps),
+        customModels: streaming ? [] : deps.config.customModels,
         models: [],
         providerId: modelsProvider.id,
         selectedOnlyModels: [],
@@ -643,7 +656,7 @@ async function resolveExecutionOptions(
   const { models, selectedOnlyModels } = appendCustomModels(
     deps.providerRegistry,
     {
-      customModels: listVisibleCustomModels(deps),
+      customModels: streaming ? [] : deps.config.customModels,
       models: modelResult.models,
       providerId: modelsProvider.id,
       selectedOnlyModels: modelResult.selectedOnlyModels,
@@ -653,8 +666,10 @@ async function resolveExecutionOptions(
   return {
     providers,
     permissionCeiling,
-    models,
-    selectedOnlyModels,
+    models: streaming ? models.filter(isShownWhileStreaming) : models,
+    selectedOnlyModels: streaming
+      ? selectedOnlyModels.filter(isShownWhileStreaming)
+      : selectedOnlyModels,
     modelLoadError: modelResult.modelLoadError,
   };
 }

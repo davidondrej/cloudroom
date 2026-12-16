@@ -14,74 +14,37 @@ export interface ZoneDecision {
   label: string;
 }
 
-const EDGE_X_FRACTION = 0.28;
-const EDGE_Y_FRACTION = 0.3;
-const ZONE_MARGIN_PX = 5;
+const HORIZONTAL_EDGE_RATIO = 0.28;
+const VERTICAL_EDGE_RATIO = 0.3;
+const OVERLAY_INSET_PX = 5;
+const SIDEBAR_ENGAGE_MIN_DISTANCE_PX = 12;
 
 export function pickZone(
   rect: Rect,
   clientX: number,
   clientY: number,
 ): SplitZone {
-  const px = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
-  const py = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
-  if (px < EDGE_X_FRACTION) {
-    return "left";
-  }
-  if (px > 1 - EDGE_X_FRACTION) {
-    return "right";
-  }
-  if (py < EDGE_Y_FRACTION) {
-    return "top";
-  }
-  if (py > 1 - EDGE_Y_FRACTION) {
-    return "bottom";
-  }
+  const rx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+  const ry = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+  if (rx < HORIZONTAL_EDGE_RATIO) return "left";
+  if (rx > 1 - HORIZONTAL_EDGE_RATIO) return "right";
+  if (ry < VERTICAL_EDGE_RATIO) return "top";
+  if (ry > 1 - VERTICAL_EDGE_RATIO) return "bottom";
   return "center";
 }
 
 export function zoneBox(rect: Rect, zone: SplitZone): Rect {
-  const m = ZONE_MARGIN_PX;
-  switch (zone) {
-    case "left":
-      return {
-        left: rect.left + m,
-        top: rect.top + m,
-        width: rect.width / 2 - m,
-        height: rect.height - 2 * m,
-      };
-    case "right":
-      return {
-        left: rect.left + rect.width / 2,
-        top: rect.top + m,
-        width: rect.width / 2 - m,
-        height: rect.height - 2 * m,
-      };
-    case "top":
-      return {
-        left: rect.left + m,
-        top: rect.top + m,
-        width: rect.width - 2 * m,
-        height: rect.height / 2 - m,
-      };
-    case "bottom":
-      return {
-        left: rect.left + m,
-        top: rect.top + rect.height / 2,
-        width: rect.width - 2 * m,
-        height: rect.height / 2 - m,
-      };
-    case "center":
-      return {
-        left: rect.left + m,
-        top: rect.top + m,
-        width: rect.width - 2 * m,
-        height: rect.height - 2 * m,
-      };
-  }
+  const m = OVERLAY_INSET_PX;
+  const x0 = zone === "right" ? rect.left + rect.width / 2 : rect.left + m;
+  const x1 =
+    zone === "left" ? rect.left + rect.width / 2 : rect.left + rect.width - m;
+  const y0 = zone === "bottom" ? rect.top + rect.height / 2 : rect.top + m;
+  const y1 =
+    zone === "top" ? rect.top + rect.height / 2 : rect.top + rect.height - m;
+  return { left: x0, top: y0, width: x1 - x0, height: y1 - y0 };
 }
 
-interface ThreadDropInput {
+export interface ThreadDropOptions {
   zone: SplitZone;
   threadAlreadyOpen: boolean;
   atMaxPanes: boolean;
@@ -91,20 +54,17 @@ export function decideThreadDrop({
   zone,
   threadAlreadyOpen,
   atMaxPanes,
-}: ThreadDropInput): ZoneDecision {
+}: ThreadDropOptions): ZoneDecision {
   if (threadAlreadyOpen) {
     return { zone: "center", label: "Already open — focus pane" };
   }
-  if (atMaxPanes) {
+  if (atMaxPanes || zone === "center") {
     return { zone: "center", label: "Replace this chat" };
   }
-  return {
-    zone,
-    label: zone === "center" ? "Replace this chat" : `Split ${zone}`,
-  };
+  return { zone, label: `Split ${zone}` };
 }
 
-interface PaneDropInput {
+export interface PaneDropOptions {
   zone: SplitZone;
   isSelf: boolean;
 }
@@ -112,16 +72,14 @@ interface PaneDropInput {
 export function decidePaneDrop({
   zone,
   isSelf,
-}: PaneDropInput): ZoneDecision | null {
-  if (isSelf) {
-    return null;
-  }
+}: PaneDropOptions): ZoneDecision | null {
+  if (isSelf) return null;
   return zone === "center"
-    ? { zone, label: "Swap chats" }
+    ? { zone: "center", label: "Swap chats" }
     : { zone, label: `Move ${zone}` };
 }
 
-interface SidebarSplitDragEngageInput {
+export interface SidebarSplitDragCheck {
   startX: number;
   startY: number;
   x: number;
@@ -130,23 +88,16 @@ interface SidebarSplitDragEngageInput {
   distance?: number;
 }
 
-const DEFAULT_ENGAGE_DISTANCE_PX = 12;
-
 export function shouldEngageSidebarSplitDrag({
   startX,
   startY,
   x,
   y,
   sidebarRightEdge,
-  distance = DEFAULT_ENGAGE_DISTANCE_PX,
-}: SidebarSplitDragEngageInput): boolean {
-  if (x <= sidebarRightEdge) {
-    return false;
-  }
+  distance = SIDEBAR_ENGAGE_MIN_DISTANCE_PX,
+}: SidebarSplitDragCheck): boolean {
+  if (x <= sidebarRightEdge) return false;
   const dx = x - startX;
   const dy = y - startY;
-  if (Math.abs(dx) <= Math.abs(dy)) {
-    return false;
-  }
-  return Math.hypot(dx, dy) > distance;
+  return Math.abs(dx) > Math.abs(dy) && Math.hypot(dx, dy) > distance;
 }

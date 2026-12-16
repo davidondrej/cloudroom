@@ -17,6 +17,30 @@ export async function openMacOnPhone(handle: string): Promise<void> {
   window.location.reload();
 }
 
+/**
+ * A phone's own Sign out, with its Mac on or off: the relay ends this phone's sign-in and its port shares and closes
+ * their connections. Never the Mac's desktop sign-out, which would sign the Mac out. Then the page goes to sign-in.
+ */
+export async function signOutPhone(): Promise<void> {
+  const response = await fetch("/__signout", { method: "POST" });
+  if (!response.ok) throw new Error("Couldn't sign out. Try again.");
+  // The account's saved answers and plugins go now, as the service worker's 401 purge does, so none stay readable
+  // offline after sign-out. So do the saved sidebar and drafts in this page's storage.
+  try {
+    localStorage.clear();
+  } catch {
+    // Storage denied: nothing was saved.
+  }
+  try {
+    for (const name of await caches.keys())
+      if (name.startsWith(`${SAVED_API}:`) || name === "cloudroom-plugins") await caches.delete(name);
+    await (await caches.open(SHELL)).delete(MAC_KEY);
+  } catch {
+    // No cache storage here: nothing was saved.
+  }
+  setTimeout(() => window.location.replace("/"), 100);
+}
+
 export const SAVED_API = "cloudroom-api";
 const SHELL = "cloudroom-shell";
 const MAC_KEY = "/__cloudroom-mac";
@@ -44,7 +68,7 @@ export const tunnelTimedOut = (response: Response) =>
   response.headers.get("x-cloudroom-tunnel-error") === "1";
 
 let bootMac: string | null | undefined;
-const nativeFetch = window.fetch.bind(window);
+const nativeFetch = globalThis.fetch.bind(globalThis);
 
 export async function startupMac(): Promise<string | null> {
   if (bootMac) return bootMac;

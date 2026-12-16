@@ -64,9 +64,10 @@ function WorkingIcon() {
   );
 }
 
-function WorkingGrid() {
+/** The 3×3 "Working" grid; also the running pill on the phone's thread list. */
+export function WorkingGrid({ lit = false }: { lit?: boolean }) {
   return (
-    <span className="working-grid">
+    <span className={cn("working-grid", lit && "working-grid-lit")}>
       {WORKING_GRID_CELLS.map((style, index) => (
         <i key={index} style={style} />
       ))}

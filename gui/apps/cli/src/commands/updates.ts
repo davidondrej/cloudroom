@@ -10,10 +10,17 @@ import type {
   HostProviderCliStatusResponse,
 } from "@cloudroom/server-contract";
 import { action } from "../action.js";
-import { cliFetch, createCliRoomSdk } from "../client.js";
+import { createCliRoomSdk } from "../client.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
 import { getErrorMessage, outputJson } from "./helpers.js";
-import { resolveMachineId, selectMachines } from "./machine.js";
+import {
+  fetchServerProtocolVersion,
+  protocolUpdateFor,
+  rejectedProtocol,
+  resolveMachineId,
+  selectMachines,
+  type ProtocolUpdate,
+} from "./machine.js";
 
 type CliStatus = HostProviderCliStatusResponse[string];
 
@@ -21,47 +28,6 @@ interface HostUpdateSnapshot {
   host: Host;
   providerStatus: HostProviderCliStatusResponse | null;
   statusError: string | null;
-}
-
-/** A daemon protocol the server rejected while the machine is offline (#3422). Null server: it didn't report its own. */
-interface ProtocolUpdate {
-  daemonProtocolVersion: number;
-  serverProtocolVersion: number | null;
-  needsUpdate: "daemon" | "server" | null;
-}
-
-const rejectedProtocol = (host: Host): number | null =>
-  host.status === "connected" ? null : host.lastRejectedProtocolVersion;
-
-// The server's own protocol, not this CLI's: a CLI on the stuck machine ships with that machine's older daemon.
-async function fetchServerProtocolVersion(
-  baseUrl: string,
-): Promise<number | null> {
-  try {
-    const res = await cliFetch(`${baseUrl}/install/version`);
-    const body = res.ok
-      ? ((await res.json()) as { protocolVersion?: unknown })
-      : null;
-    return typeof body?.protocolVersion === "number"
-      ? body.protocolVersion
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-// The app's host-update-status rule: an older daemon updates itself from the server; a newer one needs a newer server.
-function protocolUpdateFor(
-  host: Host,
-  server: number | null,
-): ProtocolUpdate | null {
-  const daemon = rejectedProtocol(host);
-  if (daemon === null || daemon === server) return null;
-  return {
-    daemonProtocolVersion: daemon,
-    serverProtocolVersion: server,
-    needsUpdate: server === null ? null : daemon < server ? "daemon" : "server",
-  };
 }
 
 function protocolUpdateRow(host: Host, update: ProtocolUpdate): string[] {

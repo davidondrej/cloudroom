@@ -11,7 +11,6 @@ import type {
 import type { TimelineTitleLink } from "@cloudroom/thread-view";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
-import { PromptMentionView } from "@/components/ui/markdown-prompt-mentions";
 import { setPreferredTheme } from "@/hooks/useTheme";
 
 function markdownTree(node: ReactNode) {
@@ -75,18 +74,31 @@ afterEach(() => {
 });
 
 describe("MarkdownPreview prompt mentions", () => {
-  it("renders a thread mention as a linked pill resolved from the offsets", () => {
-    const text = "See @thread:thr_child for the report.";
-    renderMarkdown(
+  it("keeps thread links and line breaks inside standalone XML tags", () => {
+    const text = "<great>\n@thread:thr_child \n@thread:thr_next \n\n</great>";
+    const { container } = renderMarkdown(
       <MarkdownPreview
         content={text}
         promptMentions={{
-          mentions: [mentionAt(text, "@thread:thr_child", THREAD_RESOURCE)],
+          mentions: [
+            mentionAt(text, "@thread:thr_child", THREAD_RESOURCE),
+            mentionAt(text, "@thread:thr_next", {
+              ...THREAD_RESOURCE,
+              threadId: "thr_next",
+              label: "Next",
+            }),
+          ],
           resolveLinkHref: resolveThreadLink,
         }}
       />,
     );
 
+    expect(
+      Array.from(container.querySelectorAll("p"), (p) => p.textContent),
+    ).toEqual(["<great>", "Rebuild comments\nNext", "</great>"]);
+    expect(
+      screen.getByRole("link", { name: "Next" }).getAttribute("href"),
+    ).toBe("/projects/proj_demo/threads/thr_next");
     const pill = screen.getByText("Rebuild comments").closest("a");
     expect(pill).not.toBeNull();
     expect(pill?.getAttribute("href")).toBe(
@@ -112,19 +124,28 @@ describe("MarkdownPreview prompt mentions", () => {
     expect(labels[0]?.closest("button")).not.toBeNull();
   });
 
-  it("renders a slash-command mention as a display-only pill", () => {
-    const text = "Then run /deploy to ship.";
-    renderMarkdown(
+  it("renders commands as pills in prose and keeps the original text in code", () => {
+    const text = "Run /deploy or `/deploy`\n\n```\n/deploy\n```";
+    const { container } = renderMarkdown(
       <MarkdownPreview
         content={text}
         promptMentions={{
-          mentions: [mentionAt(text, "/deploy", COMMAND_RESOURCE)],
+          mentions: Array.from(text.matchAll(/\/deploy/g), (match) => ({
+            start: match.index,
+            end: match.index + match[0].length,
+            resource: COMMAND_RESOURCE,
+          })),
           resolveLinkHref: resolveThreadLink,
         }}
       />,
     );
 
     expect(screen.getByText("deploy")).toBeTruthy();
+    expect(
+      Array.from(container.querySelectorAll("code"), (node) =>
+        node.textContent?.trim(),
+      ),
+    ).toEqual(["/deploy", "/deploy"]);
   });
 
   it("turns a single newline into a hard break", () => {
@@ -138,18 +159,30 @@ describe("MarkdownPreview prompt mentions", () => {
     expect(container.querySelector("br")).not.toBeNull();
   });
 
-  it("ignores empty or non-integer prompt mention indices", () => {
-    const mentions = [
-      { resource: THREAD_RESOURCE, serializedText: "@thread:thr_child" },
-    ];
-    renderMarkdown(
+  it("keeps the correct occurrence tagged in otherwise identical messages", () => {
+    const token = "/deploy";
+    const text = `${token} and ${token}`;
+    const { container } = renderMarkdown(
       <>
-        <PromptMentionView data-mention-index="" mentions={mentions} />
-        <PromptMentionView data-mention-index="-1" mentions={mentions} />
-        <PromptMentionView data-mention-index="0.5" mentions={mentions} />
+        {[0, text.lastIndexOf(token)].map((start) => (
+          <MarkdownPreview
+            key={start}
+            content={text}
+            promptMentions={{
+              mentions: [
+                {
+                  start,
+                  end: start + token.length,
+                  resource: COMMAND_RESOURCE,
+                },
+              ],
+            }}
+          />
+        ))}
       </>,
     );
-
-    expect(screen.queryByText("Rebuild comments")).toBeNull();
+    expect(
+      Array.from(container.querySelectorAll("p"), (p) => p.textContent),
+    ).toEqual(["deploy and /deploy", "/deploy and deploy"]);
   });
 });

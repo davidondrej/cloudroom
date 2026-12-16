@@ -11,6 +11,7 @@ import { createCliRoomSdk } from "../../client.js";
 import {
   formatMachineLastSeen,
   registerMachineCommands,
+  resolveMachineHostId,
   resolveMachineId,
 } from "../../commands/machine.js";
 import { registerCloudCommands } from "../../commands/cloudroom.js";
@@ -223,6 +224,66 @@ describe("room-cli machine command output", () => {
       "Name         ID            Type        Status        Provider       Last seen\n-----------  ------------  ----------  ------------  -------------  ---------\nworkstation  host-primary  persistent  connected     user-enrolled  2m ago\nlaptop       host-remote   persistent  disconnected  ssh            never",
       "",
     ]);
+  });
+
+  it("room-cli machine list and --machine name a rejected daemon protocol", async () => {
+    const offline = hosts[1]!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+      String(input).endsWith("/install/version")
+        ? Response.json({ protocolVersion: 241 })
+        : Response.json({}, { status: 404 }),
+    );
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [
+        { ...offline, name: "old-mac", lastRejectedProtocolVersion: 240 },
+        { ...offline, id: "host-new", lastRejectedProtocolVersion: 242 },
+      ]),
+    });
+
+    await runCommand(["machine", "list"], register);
+    const out = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(out).toContain(
+      "disconnected: daemon needs update (daemon protocol 240, server 241)",
+    );
+    expect(out).toContain(
+      "disconnected: server needs update (daemon protocol 242, server 241)",
+    );
+    expect(out).toContain("room-cli updates");
+
+    await expect(
+      resolveMachineHostId({
+        requireConnected: true,
+        serverUrl: "http://server",
+        target: "old-mac",
+      }),
+    ).rejects.toThrow(
+      "Machine 'old-mac' is disconnected: daemon needs update (daemon protocol 240, server 241). Retry on the server's computer: room-cli machine retry-update host-remote",
+    );
+  });
+
+  it("room-cli machine list keeps the daemon protocol when the server version lookup stalls", async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      if (!String(input).endsWith("/install/version")) {
+        return Response.json({}, { status: 404 });
+      }
+      return new Promise((_resolve, reject) =>
+        init?.signal?.addEventListener("abort", () =>
+          reject(new Error("aborted")),
+        ),
+      );
+    });
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [
+        { ...hosts[1]!, lastRejectedProtocolVersion: 240 },
+      ]),
+    });
+
+    const started = Date.now();
+    await runCommand(["machine", "list"], register);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
+      "disconnected: protocol mismatch (daemon protocol 240)",
+    );
   });
 
   it("hides disposable sandboxes from room-cli machine list until --all", async () => {

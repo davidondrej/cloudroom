@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { CleanupConfig, HistoryEntry, Proposal, ScanSummary, SymlinkRecord } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -58,17 +58,62 @@ const exists = (p: string): Promise<boolean> => stat(p).then(() => true, () => f
 
 const isInsideRoot = (candidate: string, root: string): boolean => {
   const rel = relative(resolve(root), resolve(candidate));
-  return rel.length > 0 && !rel.startsWith("..") && !rel.includes(`..${sep}`);
+  return rel.length > 0 && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 };
 
 async function assertGlobalPath(candidate: string, homeDir: string, action: string): Promise<void> {
-  const realCandidate = await realpath(candidate).catch(() => resolve(candidate));
-  for (const r of GLOBAL_ROOTS) {
-    const rawRoot = resolve(homeDir, r.rel);
-    const realRoot = await realpath(rawRoot).catch(() => rawRoot);
-    if (isInsideRoot(candidate, rawRoot) || isInsideRoot(realCandidate, realRoot)) return;
-  }
+  const realCandidate = await realpathLoose(candidate);
+  const roots = await Promise.all(GLOBAL_ROOTS.map(async (r) => {
+    const raw = resolve(homeDir, r.rel);
+    return { raw, real: await realpathLoose(raw).catch(() => raw) };
+  }));
+  // The path as written must sit in a global root, and where it really points must too (links between roots are fine).
+  const knownPath = roots.some((r) => isInsideRoot(candidate, r.raw) || isInsideRoot(candidate, r.real));
+  if (knownPath && roots.some((r) => isInsideRoot(realCandidate, r.real))) return;
   throw new Error(`Refused to ${action} path outside global skill roots: ${candidate}`);
+}
+
+// realpath that also works for missing paths and dangling links. Walks one part at a time so a link is followed
+// before any ".." after it (path.resolve would drop "<link>/.." and skip the link), and fails closed on link loops.
+async function realpathLoose(p: string): Promise<string> {
+  const real = await realpath(p).catch(() => null);
+  if (real) return real;
+  const split = (q: string) => q.split(sep === "\\" ? /[\\/]/ : "/");
+  const start = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  let cur = parse(start).root;
+  const pending = split(start.slice(cur.length));
+  let links = 0;
+  while (pending.length > 0) {
+    const part = pending.shift()!;
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      cur = dirname(cur);
+      continue;
+    }
+    // Check every part, even below a missing one: a later ".." can climb back into folders that exist.
+    const next = join(cur, part);
+    const st = await lstat(next).catch(() => null);
+    if (st?.isSymbolicLink()) {
+      if (++links > 40) throw new Error(`Too many symlinks in ${p}`);
+      const target = await readlink(next);
+      if (isAbsolute(target)) cur = parse(target).root;
+      pending.unshift(...split(isAbsolute(target) ? target.slice(parse(target).root.length) : target));
+      continue;
+    }
+    // Match realpath's spelling for the part that exists.
+    cur = st ? next : join(await realpath(cur).catch(() => cur), part);
+  }
+  return cur;
+}
+
+// Claude Code re-syncs its account/org skills here, so archiving it only comes back next scan.
+// Path-based, not existence-based: Claude can recreate synced/ between this check and the move.
+async function isClaudeSynced(candidate: string, homeDir: string): Promise<boolean> {
+  const synced = await realpathLoose(join(homeDir, ".claude/skills/synced")).catch(() => null);
+  const real = await realpathLoose(candidate).catch(() => null);
+  if (synced === null || real === null) return true; // Link loop: refuse to touch it.
+  const raw = join(resolve(homeDir), ".claude/skills/synced"), path = resolve(candidate);
+  return real === synced || real.startsWith(synced + sep) || path === raw || path.startsWith(raw + sep);
 }
 
 async function moveDir(from: string, to: string): Promise<void> {
@@ -128,6 +173,7 @@ export async function scanGlobalSkills(args: {
     if (!lst.isDirectory()) return;
 
     if (name === "synced") {
+      if (await isClaudeSynced(full, homeDir)) return;
       const nested = await countNestedSkillFiles(full);
       if (nested > 0) {
         duplicates.push({
@@ -208,6 +254,7 @@ export async function scanGlobalSkills(args: {
 export async function archiveProposal(args: { proposal: Proposal; homeDir: string; archiveRoot: string; now: number }): Promise<HistoryEntry> {
   const { proposal, homeDir, archiveRoot, now } = args;
   await assertGlobalPath(proposal.path, homeDir, "archive");
+  if (await isClaudeSynced(proposal.path, homeDir)) throw new Error(`Refused to archive Claude Code's synced skills folder: ${proposal.path}`);
   if (!(await exists(proposal.path))) throw new Error(`Skill folder no longer exists: ${proposal.path}`);
 
   const slug = proposal.skillName.replace(/[^a-zA-Z0-9._-]+/g, "_") || "skill";

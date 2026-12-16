@@ -1,15 +1,12 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
-import { MODEL_LEVELS } from "@cloudroom/domain";
+import { fallbackAgents } from "../lib/template-agents.js";
+import type { TemplateAgent as LoopAgent } from "../templates.js";
 import {
   listAutomationRuns,
   type AutomationRow,
   type Db,
 } from "./data.js";
-import type {
-  AutomationExecution,
-  ReasoningLevel,
-  ServiceTier,
-} from "./rpc-types.js";
+import type { AutomationExecution } from "./rpc-types.js";
 
 type AgentExecution = Extract<AutomationExecution, { mode: "agent" }>;
 export type FallbackSdk = {
@@ -21,24 +18,10 @@ export type FallbackSdk = {
     stop?(args: { threadId: string }): Promise<unknown>;
   };
 };
-export interface LoopAgent {
-  providerId: string;
-  model: string;
-  reasoningLevel?: ReasoningLevel;
-  serviceTier?: ServiceTier;
-}
-
 const OTHER_PROVIDER: Record<string, string> = {
   "claude-code": "codex",
   codex: "claude-code",
 };
-const CODEX_EFFORTS: ReasoningLevel[] = ["low", "medium", "high", "xhigh"];
-// Opus, or an unknown or default Claude model, falls back to Gemini 4 Neon in Antigravity first, then GPT-6.2-Astra in
-// Codex, both at xhigh (David, 2026-11-24). Cloud loops do the same (web/lib/automations.ts).
-const OPUS_FALLBACK: LoopAgent[] = [
-  { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" },
-  { providerId: "codex", model: "gpt-6.2-astra", reasoningLevel: "xhigh" },
-];
 // Agents whose usage this Mac can't read: unknown counts as free, and being ready decides.
 const NO_USAGE = new Set(["acp-antigravity"]);
 const USAGE_CACHE_MS = 60_000;
@@ -73,35 +56,6 @@ async function safely<T>(
   } catch {
     return null;
   }
-}
-
-export function sameLevelAgent(execution: AgentExecution): LoopAgent {
-  const toCodex = execution.providerId === "claude-code";
-  const model = execution.model.toLowerCase();
-  const level =
-    MODEL_LEVELS.find((entry) =>
-      model.includes(toCodex ? entry.claude : entry.codex),
-    ) ?? MODEL_LEVELS[1]!;
-  const efforts: readonly ReasoningLevel[] = toCodex
-    ? CODEX_EFFORTS
-    : level.claudeEfforts;
-  return {
-    providerId: toCodex ? "codex" : "claude-code",
-    model: toCodex ? level.codexModel : level.claudeModel,
-    ...(efforts.includes(execution.reasoningLevel)
-      ? { reasoningLevel: execution.reasoningLevel }
-      : {}),
-  };
-}
-
-/** The agents a loop falls back to, in order: OPUS_FALLBACK for Opus (or an unknown or default Claude model), else the
- *  other provider's model of the same level. */
-export function fallbackAgents(execution: AgentExecution): LoopAgent[] {
-  const model = execution.model.toLowerCase();
-  const level = MODEL_LEVELS.find((entry) => model.includes(entry.claude));
-  if (execution.providerId === "claude-code" && (!level || level.claude === "opus"))
-    return OPUS_FALLBACK;
-  return [sameLevelAgent(execution)];
 }
 
 async function atLimit(

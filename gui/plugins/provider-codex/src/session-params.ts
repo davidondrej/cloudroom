@@ -28,6 +28,7 @@ export type CodexSessionOptions = {
   reasoningLevel?: ReasoningLevel;
   memoryEnabled?: boolean;
   providerSubagentsEnabled?: boolean;
+  contextWindow?: number;
   instructions?: string;
   envVars?: Record<string, string>;
 } & RuntimePermissionPolicy;
@@ -193,14 +194,31 @@ export function resolveCodexInstructionOverrides(
   };
 }
 
+// Codex makes a command's own TMPDIR writable, and a repo's
+// `.codex/config.toml` can set it to any folder, even one above the data
+// folder (#4449). So Codex skips TMPDIR, and these temp folders, the ones
+// Cloudroom knows, are writable roots instead.
+export function codexTempRoots(
+  envVars: Record<string, string> | undefined,
+): string[] {
+  const custom = envVars?.TMPDIR?.trim();
+  return [
+    ...new Set([
+      os.tmpdir(),
+      ...(custom && path.isAbsolute(custom) ? [custom] : []),
+    ]),
+  ];
+}
+
 function toWorkspaceWriteCodexSandboxPolicy(
   writableRoots: readonly string[],
+  envVars: Record<string, string> | undefined,
 ): SandboxPolicy {
   return {
     type: "workspaceWrite",
-    writableRoots: [...writableRoots],
+    writableRoots: [...new Set([...writableRoots, ...codexTempRoots(envVars)])],
     networkAccess: true,
-    excludeTmpdirEnvVar: false,
+    excludeTmpdirEnvVar: true,
     excludeSlashTmp: false,
   };
 }
@@ -675,6 +693,7 @@ export function toCodexPermissionSettings(
               args.gitWritableRoots,
               args.additionalWorkspaceWriteRoots,
             ),
+            args.options.envVars,
           )
         : { type: "dangerFullAccess" },
   };
@@ -841,6 +860,9 @@ export function buildCodexConfig(
       args.options.reasoningLevel,
     );
   }
+  if (args.options?.contextWindow) {
+    config["model_context_window"] = args.options.contextWindow;
+  }
   config["features.default_mode_request_user_input"] = false;
   // Codex 0.163+: also removes request_user_input_async, which always returns
   // accepted:true though Cloudroom has no answer path (ADR 0108, #885).
@@ -877,6 +899,9 @@ export function buildCodexConfig(
 }
 
 const CLOUDROOM_PERMISSION_PROFILE = "cloudroom";
+// CALLER_PROOF_DIRECTORY_NAME and its server key in @cloudroom/config.
+const CALLER_PROOF_DIR_NAME = "caller-proofs";
+const SERVER_KEY_FILE_NAME = "server-key";
 
 /**
  * A Codex permission profile that denies sandboxed commands Cloudroom's
@@ -902,20 +927,29 @@ export function buildPrivateDataDenyConfig(
   // out; a sandbox that can write the data folder can't protect it anyway.
   // Anywhere else bwrap makes no file, and hides a missing path from the
   // first command after it appears.
-  const writable =
-    platform === "linux"
-      ? [...writableRoots, "/tmp", os.tmpdir()].flatMap((root) => [
-          root,
-          realpathDirectoryIfPresent(root) ?? root,
-        ])
-      : [];
-  const paths = privateDataPaths(
-    realpathDirectoryIfPresent(dataDir) ?? dataDir,
-  ).filter(
-    (entry) =>
-      fs.existsSync(entry) ||
-      !writable.some((root) => isPathInsideOrEqual(root, entry)),
-  );
+  const writable = [
+    ...writableRoots,
+    "/tmp",
+    ...codexTempRoots(envVars),
+  ].flatMap((root) => [root, realpathDirectoryIfPresent(root) ?? root]);
+  const inWritable = (entry: string) =>
+    writable.some((root) => isPathInsideOrEqual(root, entry));
+  const realDataDir = realpathDirectoryIfPresent(dataDir) ?? dataDir;
+  const proofs = path.join(realDataDir, CALLER_PROOF_DIR_NAME);
+  const paths = privateDataPaths(realDataDir)
+    // Codex keeps every deny entry for a command the user approved to run
+    // outside the sandbox, so a denied `caller-proofs` failed room-cli's caller
+    // proof there too (#4449). Outside every folder the sandbox can write, it
+    // can't write the proofs anyway: only the server key in it stays denied.
+    .map((entry) =>
+      entry === proofs && fs.existsSync(entry) && !inWritable(entry)
+        ? path.join(entry, SERVER_KEY_FILE_NAME)
+        : entry,
+    )
+    .filter(
+      (entry) =>
+        platform !== "linux" || fs.existsSync(entry) || !inWritable(entry),
+    );
   if (paths.length === 0) return {};
   return {
     default_permissions: CLOUDROOM_PERMISSION_PROFILE,

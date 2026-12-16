@@ -1038,6 +1038,83 @@ it("keeps a thread start that was in flight when the same daemon reconnects runn
   });
 });
 
+it.each(["active", "error"] as const)(
+  "judges a start sent before a restart once its daemon reports: %s (#4445)",
+  async (status) => {
+    await withTestHarness(async (harness) => {
+      // The startup sweep runs before the server listens: no daemon yet.
+      const host = seedHost(harness.deps, { id: `host-restart-${status}` });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/restart-sent-start",
+        status: "ready",
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "starting",
+      });
+      const startup = createThreadStartup({
+        clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+        environmentIntent: { type: "reuse", environmentId: environment.id },
+        execution: THREAD_START_EXECUTION,
+        fork: null,
+        input: textInput("sent before the restart"),
+        titleProvided: true,
+        seedWithoutRun: false,
+      });
+      setThreadStartupContext(harness.db, {
+        threadId: thread.id,
+        startupContext: JSON.stringify({ kind: "dispatched", ...startup }),
+      });
+
+      await runThreadLifecycleSweep(harness.deps);
+      expect(getThread(harness.db, thread.id)?.status).toBe("starting");
+
+      const response = await harness.app.request("/internal/session/open", {
+        method: "POST",
+        headers: internalAuthHeaders(harness, { hostId: host.id }),
+        body: JSON.stringify({
+          hostId: host.id,
+          instanceId: "instance-1",
+          hostName: host.name,
+          hasMachineCredential: false,
+          platform: "darwin",
+          dataDir: "/tmp/restart-sent-start-host-data",
+          localApiPort: null,
+          protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+          activeThreads: status === "active" ? [{ threadId: thread.id }] : [],
+        }),
+      });
+      expect(response.status).toBe(201);
+      const session = getLatestSessionForHost(harness.db, {
+        hostId: host.id,
+      })!;
+      onDaemonSocketOpen(harness.deps, {
+        hostId: host.id,
+        sessionId: session.id,
+        socket: registerTestHostRpcCapture(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+        }),
+      });
+
+      await vi.waitFor(() =>
+        expect(getThread(harness.db, thread.id)?.status).toBe(status),
+      );
+      expect(
+        listEvents(harness.db, { threadId: thread.id }).some(
+          (event) => event.type === "system/error",
+        ),
+      ).toBe(status === "error");
+    });
+  },
+);
+
 it("fails workspace setup only after the setup disconnect grace", async () => {
   await withTestHarness(async (harness) => {
     const { host, session } = seedHostSession(harness.deps, {

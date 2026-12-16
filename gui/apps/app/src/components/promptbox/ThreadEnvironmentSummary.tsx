@@ -37,6 +37,7 @@ interface ThreadEnvironmentSummaryProps {
   onCreateNewThreadInEnvironment?: () => void;
   onTeleportToCloud?: () => void;
   onTeleportToLocal?: () => void;
+  teleportToLocalLabel?: string;
 }
 
 export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
@@ -51,6 +52,7 @@ export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
   onCreateNewThreadInEnvironment,
   onTeleportToCloud,
   onTeleportToLocal,
+  teleportToLocalLabel = "Teleport to Local",
 }: ThreadEnvironmentSummaryProps) {
   if (
     !projectName &&
@@ -148,7 +150,7 @@ export const ThreadEnvironmentSummary = memo(function ThreadEnvironmentSummary({
                   className="size-4 text-muted-foreground"
                   aria-hidden
                 />
-                Teleport to Local
+                {teleportToLocalLabel}
               </DropdownMenuItem>
             ) : null}
           </DropdownMenuContent>

@@ -585,4 +585,114 @@ describe("thread runtime mutations", () => {
     });
     expect(order).toEqual(["first:model-a", "second:model-b"]);
   });
+
+  it("drops stale inherited effort on sends and queued writes waiting on an in-flight Local switch, while keeping explicit picks", async () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    let releaseSwitch: (() => void) | undefined;
+
+    // Start an in-flight Local harness switch (without explicit reasoningLevel) before submitting.
+    const switchMutation = queryClient.getMutationCache().build(queryClient, {
+      mutationKey: ["thread-update", "thread-1"],
+      mutationFn: async () => {
+        await new Promise<void>((resolve) => {
+          releaseSwitch = resolve;
+        });
+        return makeThreadResponse({ id: "thread-1", providerId: "pi" });
+      },
+    });
+    void switchMutation.execute({
+      id: "thread-1",
+      providerId: "pi",
+      model: "llamacpp/qwen",
+    });
+
+    const sendHook = renderHook(() => useSendThreadMessage(), { wrapper });
+    const queueHook = renderHook(() => useCreateThreadQueuedMessage(), { wrapper });
+    let sendPromise: Promise<unknown> | undefined;
+    let queuePromise: Promise<unknown> | undefined;
+
+    await act(async () => {
+      sendPromise = sendHook.result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        executionInputSources: { reasoningLevel: "client-preference" },
+        input: [{ type: "text", text: "hello", mentions: [] }],
+      });
+      queuePromise = queueHook.result.current.mutateAsync({
+        id: "thread-1",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        executionInputSources: { reasoningLevel: "client-preference" },
+        input: [{ type: "text", text: "queued", mentions: [] }],
+      });
+      await Promise.resolve();
+    });
+
+    expect(sdk.threads.send).not.toHaveBeenCalled();
+    expect(sdk.threads.queuedMessages.create).not.toHaveBeenCalled();
+
+    await act(async () => {
+      releaseSwitch?.();
+      await Promise.all([sendPromise, queuePromise]);
+    });
+
+    expect(sdk.threads.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread-1",
+        model: "llamacpp/qwen",
+        reasoningLevel: undefined,
+      }),
+    );
+    expect(sdk.threads.queuedMessages.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread-1",
+        model: "llamacpp/qwen",
+        reasoningLevel: undefined,
+      }),
+    );
+
+    // Explicit effort on an in-flight switch is preserved on waiting sends.
+    vi.mocked(sdk.threads.send).mockClear();
+    let releaseExplicitSwitch: (() => void) | undefined;
+    const explicitSwitch = queryClient.getMutationCache().build(queryClient, {
+      mutationKey: ["thread-update", "thread-1"],
+      mutationFn: async () => {
+        await new Promise<void>((resolve) => {
+          releaseExplicitSwitch = resolve;
+        });
+        return makeThreadResponse({ id: "thread-1", providerId: "codex" });
+      },
+    });
+    void explicitSwitch.execute({
+      id: "thread-1",
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+    });
+
+    let explicitSendPromise: Promise<unknown> | undefined;
+    await act(async () => {
+      explicitSendPromise = sendHook.result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "llamacpp/qwen",
+        input: [{ type: "text", text: "explicit", mentions: [] }],
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      releaseExplicitSwitch?.();
+      await explicitSendPromise;
+    });
+
+    expect(sdk.threads.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread-1",
+        model: "gpt-5.4",
+        reasoningLevel: "high",
+      }),
+    );
+  });
 });

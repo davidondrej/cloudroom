@@ -8,13 +8,15 @@ import { markPluginFrontendSettleFloorReached } from "../lib/plugin-frontend-boo
 import { bootPluginFrontends } from "../lib/plugin-frontend-lazy";
 import { whenRouteContentPainted } from "../lib/route-content-paint";
 import { getPluginPanelRoutePluginId } from "../lib/route-paths";
+import { macIsOff } from "../cloud/cloud-mode";
 import { useSystemConfig } from "./queries/system-queries";
 
 export const PLUGIN_FRONTEND_SETTLE_FLOOR_MS = 15_000;
 
 export function usePluginFrontendBoot(): void {
   const systemConfig = useSystemConfig();
-  const resolved = systemConfig.data !== undefined;
+  // On a fresh Mac-off phone there is no cached /api/v1/system/config, so edge plugins must still boot.
+  const resolved = systemConfig.data !== undefined || macIsOff();
   useEffect(() => {
     if (!resolved) return;
     const routePluginId = getPluginPanelRoutePluginId(window.location.pathname);

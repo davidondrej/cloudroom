@@ -268,6 +268,9 @@ once on a conflict. `reset` writes the default. The SDK offers
 
 By project (`project`) is the default for `sidebar.organizationMode` when no
 value is saved. Existing server and legacy browser choices are preserved.
+In By project view, `room-cli settings ui set sidebar.autoLiftActiveProjects true`
+moves a project to the top when you start a thread or send a message in it.
+This is off by default (Settings → Appearance → Auto-lift active projects).
 
 Every thread-list header's actions menu offers New project, Organize, and Sort by.
 There is no New section button; create one with `room-cli thread section create <name>`.

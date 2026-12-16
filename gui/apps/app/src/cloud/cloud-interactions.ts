@@ -27,6 +27,13 @@ type TrackedEntry =
       gpuId: string;
       maxCredits: number;
       interaction: PluginPendingInteraction;
+    }
+  | {
+      kind: "sandbox_resize";
+      resizeId: string;
+      targetVcpus: number;
+      targetMemoryMib: number;
+      interaction: PluginPendingInteraction;
     };
 
 /** Tracks active Cloud secret forms and GPU approval cards in Mac-off mode. */
@@ -89,6 +96,8 @@ export class CloudInteractions {
         if (this.applySecret(threadId, record, live)) changed = true;
       } else if (record.kind === "gpu_request") {
         this.applyGpu(threadId, record);
+      } else if (record.kind === "sandbox_resize_request") {
+        this.applySandboxResize(threadId, record);
       }
     }
     if (changed) this.onChanged(threadId);
@@ -245,10 +254,83 @@ export class CloudInteractions {
       });
   }
 
+  private applySandboxResize(threadId: string, record: CloudRecord): void {
+    if (record.timestamp_ms && Date.now() - record.timestamp_ms > GPU_CARD_TTL_MS) {
+      return;
+    }
+    const data =
+      record.data && typeof record.data === "object"
+        ? (record.data as Record<string, unknown>)
+        : null;
+    const resizeId = typeof data?.id === "string" ? data.id : "";
+    if (!UUID_RE.test(resizeId) || this.fetchedGpuIds.has(resizeId)) return;
+    this.fetchedGpuIds.add(resizeId);
+    // Fetch the authoritative resize card from the website; never trust extra record fields.
+    void cloudApi
+      .sandboxResize<{
+        approval?: {
+          id?: unknown;
+          title?: unknown;
+          payload?: Record<string, unknown>;
+        };
+      }>({ card: resizeId })
+      .then((reply) => {
+        const approval = reply.approval;
+        if (
+          !approval ||
+          approval.id !== resizeId ||
+          typeof approval.title !== "string" ||
+          !approval.payload ||
+          typeof approval.payload !== "object" ||
+          typeof approval.payload.target_vcpus !== "number" ||
+          typeof approval.payload.target_memory_mib !== "number"
+        ) {
+          return;
+        }
+        const map = this.threadMap(threadId);
+        for (const entry of map.values()) {
+          if (entry.kind === "sandbox_resize" && entry.resizeId === resizeId) return;
+        }
+        const id = newInteractionId();
+        const interaction: PluginPendingInteraction = {
+          id,
+          threadId,
+          turnId: null,
+          status: "pending",
+          statusReason: null,
+          createdAt: record.timestamp_ms ?? Date.now(),
+          resolvedAt: null,
+          origin: {
+            kind: "plugin",
+            pluginId: "gpu",
+            rendererId: "sandbox-resize-approval",
+          },
+          payload: {
+            kind: "plugin",
+            title: approval.title.slice(0, 200),
+            data: approval.payload as PluginPendingInteraction["payload"]["data"],
+          },
+          resolution: null,
+        };
+        map.set(id, {
+          kind: "sandbox_resize",
+          resizeId,
+          targetVcpus: approval.payload.target_vcpus,
+          targetMemoryMib: approval.payload.target_memory_mib,
+          interaction,
+        });
+        this.ensureGpuWatch();
+        this.onChanged(threadId);
+      })
+      .catch(() => {
+        this.fetchedGpuIds.delete(resizeId);
+      });
+  }
+
   private hasOpenGpu(): boolean {
     for (const map of this.byThread.values()) {
       for (const entry of map.values()) {
-        if (entry.kind === "gpu") return true;
+        if (entry.kind === "gpu" || entry.kind === "sandbox_resize") return true;
       }
     }
     return false;
@@ -270,12 +352,11 @@ export class CloudInteractions {
       for (const [threadId, map] of this.byThread) {
         let changed = false;
         for (const [interactionId, entry] of map) {
-          if (entry.kind !== "gpu") continue;
-          const stillPending = await cloudApi
-            .gpu<{ pending?: unknown; approval?: unknown }>({
-              card: entry.gpuId,
-              check: true,
-            })
+          if (entry.kind !== "gpu" && entry.kind !== "sandbox_resize") continue;
+          const req = entry.kind === "gpu"
+            ? cloudApi.gpu<{ pending?: unknown; approval?: unknown }>({ card: entry.gpuId, check: true })
+            : cloudApi.sandboxResize<{ pending?: unknown; approval?: unknown }>({ card: entry.resizeId, check: true });
+          const stillPending = await req
             .then((reply) =>
               typeof reply.pending === "boolean"
                 ? reply.pending
@@ -327,13 +408,24 @@ export class CloudInteractions {
       if (typeof obj?.approve !== "boolean") {
         throw new Error("Approval decision is required.");
       }
-      await cloudApi.gpu({
-        decide: {
-          id: entry.gpuId,
-          approve: obj.approve,
-          max_credits: entry.maxCredits,
-        },
-      });
+      if (entry.kind === "gpu") {
+        await cloudApi.gpu({
+          decide: {
+            id: entry.gpuId,
+            approve: obj.approve,
+            max_credits: entry.maxCredits,
+          },
+        });
+      } else {
+        await cloudApi.sandboxResize({
+          decide: {
+            id: entry.resizeId,
+            approve: obj.approve,
+            target_vcpus: entry.targetVcpus,
+            target_memory_mib: entry.targetMemoryMib,
+          },
+        });
+      }
     }
     map!.delete(interactionId);
     this.ensureGpuWatch();
@@ -359,12 +451,21 @@ export class CloudInteractions {
         values: null,
         reason: "user",
       });
-    } else {
+    } else if (entry.kind === "gpu") {
       await cloudApi.gpu({
         decide: {
           id: entry.gpuId,
           approve: false,
           max_credits: entry.maxCredits,
+        },
+      });
+    } else {
+      await cloudApi.sandboxResize({
+        decide: {
+          id: entry.resizeId,
+          approve: false,
+          target_vcpus: entry.targetVcpus,
+          target_memory_mib: entry.targetMemoryMib,
         },
       });
     }

@@ -87,12 +87,16 @@ export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "op
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
 export type SandboxProject = { id: string; repository: string | null; folder: string };
 const RECHECK_MS = 60_000;
+/** A website 5xx usually means Cloud is down (status null, so callers answer 503). These routes keep it: the website
+ *  answered, say a Snippets storage error, and only a dropped connection is a 503 (#3791). */
+const KEEPS_5XX = new Set(["gitlab", "snippets"]);
 const MODE_RECHECK_MS = 5 * 60_000;
 const WARM_RECHECK_MS = 5 * 60_000;
 const CLOUD_LOGINS_RECHECK_MS = 15 * 60_000;
 const AUTOMATIONS_LIST_CACHE_MS = 15 * 60_000;
 const DEEPAPI_RECHECK_MS = 30 * 60_000;
 const recheckMsSchema = z.number().int().min(30_000).max(3_600_000).optional().catch(undefined);
+const renewalPlanSchema = z.enum(["pro", "super", "ultra", "business", "subscription"]);
 const AUTOMATION_MUTATIONS = new Set(["create", "update", "delete", "run", "archived", "hook", "unhook", "env"]);
 const DEEPAPI_FOLDER = () => join(homedir(), ".deepapi");
 const DEEPAPI_MARK = "# Added by Cloudroom.";
@@ -1235,6 +1239,7 @@ export function revokeDesktopToken(account: SandboxAccount): void {
 }
 
 const AGENT_GRANT_RENEW_MS = 86_400_000, AGENT_GRANT_RETRY_MS = 5_000, AGENT_GRANT_RETRY_MAX_MS = 300_000;
+const UNCENSORED_DENIED_MS = 600_000;
 
 /** Each cloud thread's own sandbox, managed by the website (docs/scopes/sandboxes.md). Lookups never wake it. */
 export class SandboxDirectory {
@@ -1309,6 +1314,7 @@ export class SandboxDirectory {
     only?: AccountRequest,
     deadline?: number,
     abort?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<unknown> {
     // A reset cancels it, unless the caller bound it to an account itself. Either way, a late reply changes no state.
     const session = this.session.signal, baseCancel = only?.signal ?? session;
@@ -1329,7 +1335,7 @@ export class SandboxDirectory {
     try {
       response = await fetch(`${account.website}/api/desktop/${path}`, {
         method: "POST", redirect: "error", signal: AbortSignal.any([cancel, timeout]),
-        headers: { "Content-Type": "application/json", Authorization: `Basic ${Buffer.from(`${account.userId}:${account.token}`).toString("base64")}` },
+        headers: { "Content-Type": "application/json", Authorization: `Basic ${Buffer.from(`${account.userId}:${account.token}`).toString("base64")}`, ...extraHeaders },
         body: JSON.stringify(body),
       });
     } catch (error) {
@@ -1354,7 +1360,7 @@ export class SandboxDirectory {
       const message = typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`;
       if (path !== "gitlab" && response.status === 409 && /busy/i.test(message)) throw new CloudroomConnectionError(message);
       const code = typeof value.code === "string" ? value.code : null;
-      if (stale) throw new CloudroomError(message, path !== "gitlab" && response.status >= 500 ? null : response.status, code);
+      if (stale) throw new CloudroomError(message, response.status >= 500 && !KEEPS_5XX.has(path) ? null : response.status, code);
       if (code === "sandbox_restoring" && typeof body.thread === "string") {
         const progress = parseRestoreProgress(value.restore);
         if (progress) this.restoreProgress.set(body.thread, progress);
@@ -1369,7 +1375,7 @@ export class SandboxDirectory {
       else if (response.status < 500) this.cloudAnswered(path);
       if (code === USAGE_LIMIT && body.trigger === "teleport_local" && typeof value.transferMessage === "string")
         throw new TransferCreditRefusal(message, response.status, value.transferMessage);
-      throw new CloudroomError(message, path !== "gitlab" && response.status >= 500 ? null : response.status, code);
+      throw new CloudroomError(message, response.status >= 500 && !KEEPS_5XX.has(path) ? null : response.status, code);
     }
     if (!stale) this.cloudAnswered(path);
     return value;
@@ -1442,8 +1448,8 @@ export class SandboxDirectory {
   setLeaderboardVisibility(isPublic: boolean): Promise<unknown> {
     return this.call({ action: "visibility", public: isPublic }, "leaderboard");
   }
-  popups(body: Record<string, string>): Promise<unknown> {
-    return this.call(body, "popups");
+  popups(body: Record<string, string>, headers?: Record<string, string>): Promise<unknown> {
+    return this.call(body, "popups", undefined, undefined, undefined, headers);
   }
 
   /** Monthly Wrapped: this account's "Top N%" by agents started in a finished month, or null (docs/scopes/wrapped.md). */
@@ -1598,6 +1604,7 @@ export class SandboxDirectory {
   awakeChecks = 0;
   private awakeSeeded = false;
   private awakeNext = 0;
+  private awakeGen = 0;
   private soonUntil = 0;
   private awakeEvery = 60_000;
   private awakeIssue: CloudroomError | null = null;
@@ -1612,6 +1619,7 @@ export class SandboxDirectory {
       const checkedSeq = this.forgetSeq;
       const checked = [...this.forgotten.keys()];
       const startedAt = Date.now();
+      const gen = this.awakeGen;
       this.awakeForced = fresh;
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
@@ -1642,7 +1650,9 @@ export class SandboxDirectory {
         if (listed.runs.length) this.onRuns(listed.runs);
         this.awakeEvery = listed.recheck_ms;
         this.awakeIssue = null;
-        this.awakeNext = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        const next = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        const unreflectedLocal = this.awakeSandboxes().some(({ thread }) => !this.awake.has(thread));
+        this.awakeNext = this.awakeGen !== gen ? 0 : unreflectedLocal ? Math.min(next, now + 60_000) : next;
         if (remoteAwake) this.onRemoteAwake();
       }, (error: unknown) => {
         if (this.awakeCheck !== check) return;
@@ -1650,7 +1660,7 @@ export class SandboxDirectory {
         for (const thread of checked) this.recheckedAt.set(thread, now);
         for (const thread of this.forgotten.keys()) this.recheckedAt.set(thread, now);
         this.awakeIssue = error instanceof CloudroomError ? error : new CloudroomError("The website's list of awake cloud sandboxes was unreadable.");
-        this.awakeNext = now + Math.min(this.awakeEvery, 10_000);
+        this.awakeNext = this.awakeGen !== gen ? 0 : now + Math.min(this.awakeEvery, 10_000);
       }).finally(() => { if (this.awakeCheck === check) { this.awakeCheck = null; this.awakeForced = false; } });
       this.awakeCheck = check;
     }
@@ -1675,6 +1685,24 @@ export class SandboxDirectory {
     if (Date.now() < this.awakeNext || this.awakeCheck) return;
     if (!await this.account()) { this.awakeNext = Date.now() + this.awakeEvery; return; }
     await this.awakeList();
+  }
+
+  /** A remote wake arrived via Connect sync (phone, another Mac, loop): refresh awake soon and nudge the Mac helper. */
+  noteRemoteAwake(threads: Iterable<string>): void {
+    const now = Date.now();
+    for (const thread of threads) {
+      if (this.awake.has(thread) || (this.views.get(thread)?.state === "awake" && now - (this.wakeStarts.get(thread) ?? 0) < 120_000)) continue;
+      this.awakeGen++;
+      this.awakeNext = 0;
+      this.onRemoteAwake();
+      return;
+    }
+  }
+
+  /** Pulls `awakeNext` in so locally woken threads refresh into `this.awake` before the 120 s window in `awakeSandboxes()` expires. */
+  private markLocalWake(thread: string): void {
+    this.awakeNext = Math.min(this.awakeNext, Date.now() + 60_000);
+    this.woke(thread);
   }
 
   /** The thread's Core, or null while it sleeps. `wake` starts it; only callers with work to send pass true. `parent`,
@@ -1729,13 +1757,14 @@ export class SandboxDirectory {
         // A new thread used one of Free's threads this month: count it now, not at the next usage check (#2645).
         const usage = this.usage?.value, less = (left?: number | null) => typeof left === "number" ? Math.max(0, left - 1) : left;
         if (fresh && this.usage && usage) this.usage = { ...this.usage, value: { ...usage, threadsLeft: less(usage.threadsLeft), threadsHourLeft: less(usage.threadsHourLeft) } };
-        this.woke(view.thread);
+        this.markLocalWake(view.thread);
         if (!exit || this.backoff.get(thread)?.refusal?.code !== USAGE_LIMIT) this.backoff.delete(thread);
         this.restoreProgress.delete(thread);
         this.clearRestoreRetry(thread);
         this.capped.delete(thread);
         if (this.refused?.thread === thread) this.refused = null;
-        if (!exit && this.limit?.on) this.limit = { on: false, at: Date.now() };
+        // A VPS thread starts without Cloud Credits, so its wake says nothing about the account's (#4424).
+        if (!exit && !view.vps && this.limit?.on) this.limit = { on: false, at: Date.now() };
         return view;
       }, error => {
         cancelled(session);
@@ -1783,6 +1812,10 @@ export class SandboxDirectory {
   }
 
   private mode: { on: boolean; at: number } | null = null;
+  private modeRequest = 0;
+  private modeApplied = 0;
+  private renewal: z.infer<typeof renewalPlanSchema> | null = null;
+  failedRenewal() { return this.renewal; }
   /** Whether the account's new cloud threads get sandboxes. Unknown (website unreachable) keeps the last answer. */
   async forNewThreads(): Promise<boolean> {
     const every = this.pausedAnswers ? RECHECK_MS : this.modeEvery;
@@ -1792,15 +1825,21 @@ export class SandboxDirectory {
   }
 
   private async checkMode(): Promise<boolean> {
+    const request = ++this.modeRequest;
     const value = z.object({
       sandboxes: z.boolean(), limited: z.boolean().default(false),
       queue: z.object({ position: z.number(), total: z.number() }).nullable().default(null), region_blocked: z.boolean().default(false),
       capacity: z.enum(["paid", "priority"]).nullable().default(null),
       plan: z.string().nullable().default(null), preload: z.boolean().default(false),
+      failed_renewal: renewalPlanSchema.or(z.literal("unknown")).nullable().catch(null),
       recheck_ms: recheckMsSchema,
     }).parse(await this.call({ action: "mode" }));
+    // A check started before the customer returned from billing must not undo the newer answer.
+    if (request < this.modeApplied) return this.mode?.on ?? value.sandboxes;
+    this.modeApplied = request;
     const planChanged = Boolean(this.plan && value.plan !== this.plan), usageChanged = Boolean((this.limit?.on && !value.limited) || planChanged);
     this.plan = value.plan;
+    this.renewal = value.plan !== "free" ? null : value.failed_renewal === "unknown" ? this.renewal : value.failed_renewal;
     this.modeEvery = value.recheck_ms ?? (value.limited || value.queue || value.capacity || value.region_blocked ? RECHECK_MS : MODE_RECHECK_MS);
     // An upgrade lifts a new-thread or concurrent cap at once; capacity clearing lifts reserved-slot waits.
     const cleared = (code?: string | null) => (code === USAGE_LIMIT && !value.limited) || (code === THREAD_LIMIT && planChanged) || (code === CONCURRENT_LIMIT && planChanged) || (code === CAPACITY_LIMIT && (!value.capacity || planChanged)) || (code === CLOUD_QUEUE && !value.queue) || (code === CLOUD_REGION && !value.region_blocked);
@@ -1855,7 +1894,7 @@ export class SandboxDirectory {
     const run = macHarnessVersions().then(harnesses => {
       this.wakeHarnesses.set(thread, harnesses);
       return this.call({ action: "wake", ...placeOf(thread, project), harnesses, trigger: "sidebar_preload" });
-    }).then(value => this.woke(this.remember(viewSchema.parse(value)).thread)).catch(() => {}).finally(() => this.preloads.delete(thread));
+    }).then(value => this.markLocalWake(this.remember(viewSchema.parse(value)).thread)).catch(() => {}).finally(() => this.preloads.delete(thread));
     this.preloads.set(thread, run);
     return run;
   }
@@ -1864,10 +1903,14 @@ export class SandboxDirectory {
   /** Whether this new thread was refused for its plan's launch cap; cleared when it starts. */
   agentLimited(thread: string): boolean { return this.capped.has(thread); }
   private refused: { thread: string; code: string; message: string; at: number } | null = null;
-  async startRefusal(): Promise<string | null> {
+  async startRefusal(target?: "vps" | "cloud"): Promise<string | null> {
     if (this.refused) await this.forNewThreads();
     const refused = this.refused, day = (at: number) => new Date(at).toISOString().slice(0, 10);
-    return refused && Date.now() - refused.at < 360_000 && day(refused.at) === day(Date.now()) ? refused.message : null;
+    const message = refused && Date.now() - refused.at < 360_000 && day(refused.at) === day(Date.now()) ? refused.message : null;
+    // These limits guard Cloud's own servers only: a thread the account's own idle VPS takes never meets them (ADR 0319, #4424).
+    if (!message || target === "cloud") return message;
+    const vps = await this.vps({ action: "status" }).catch(() => null) as { connected?: boolean; useForCloud?: boolean; health?: unknown; busy?: unknown } | null;
+    return vps?.connected && (target === "vps" || vps.useForCloud) && vps.health != null && vps.busy == null ? null : message;
   }
   /** The only keys a thread's sandbox may take from this computer: null for every key, a Cloud loop's pick (ADR 0342),
    *  none for a named Cloud environment (ADR 20261201-163000), and undefined when the website has no sandbox row for the
@@ -2135,6 +2178,7 @@ export class SandboxDirectory {
     this.recheckedAt.clear();
     this.forgotten.clear();
     this.awakeNext = 0;
+    this.awakeGen++;
     this.awakeIssue = null;
     this.awakeCheck = null;
     this.awakeForced = false;
@@ -2143,7 +2187,9 @@ export class SandboxDirectory {
     this.stopTimers();
     this.pausedAnswers = 0;
     this.uploaded.clear();
+    this.modeApplied = ++this.modeRequest;
     this.mode = null;
+    this.renewal = null;
     this.modeEvery = MODE_RECHECK_MS;
     this.limit = null;
     this.plan = null;
@@ -2487,19 +2533,18 @@ export class SandboxDirectory {
     const mutates = AUTOMATION_MUTATIONS.has(String(body.action));
     if (mutates) this.invalidateAutomations();
     const gen = this.automationsGen;
-    const run = this.call(body, "automations").then((value) => {
+    const run = this.call(body, "automations");
+    if (isList) this.automationsListInFlight ??= run;
+    try {
+      const value = await run;
       if (isList && this.automationsGen === gen) this.automationsList = { at: Date.now(), value };
+      // The website starts the run at once, so its thread shows within seconds, not at the next check.
+      if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
+      if (mutates) this.invalidateAutomations();
       return value;
-    });
-    if (isList && !this.automationsListInFlight) {
-      this.automationsListInFlight = run;
-      void run.finally(() => { if (this.automationsListInFlight === run) this.automationsListInFlight = null; });
+    } finally {
+      if (this.automationsListInFlight === run) this.automationsListInFlight = null;
     }
-    const value = await run;
-    // The website starts the run at once, so its thread shows within seconds, not at the next check.
-    if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
-    if (mutates) this.invalidateAutomations();
-    return value;
   }
 
   /** Lazy project catalog sync for Mac-off PWA listing and instant Cloud thread starts. */
@@ -2542,6 +2587,21 @@ export class SandboxDirectory {
     return this.call(body, "gpu");
   }
 
+  /** Elastic Machines V1 approval cards and decisions (ADR 20261215-164307). */
+  async sandboxResize(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "sandbox-resize");
+  }
+
+  /** Hosting V1 lives on the website (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage`. */
+  async hosting(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "hosting");
+  }
+
+  /** A Local thread's notification for the account's phones (ADR 20261119-190200), from the push-notifications plugin. */
+  async push(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "push");
+  }
+
   private agentGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token that can only buy inference, tied to this sign-in. Its
    *  plugin asks every few seconds, so an account change is seen at once. The website is asked once a day per sign-in,
@@ -2575,7 +2635,8 @@ export class SandboxDirectory {
 
   private uncensoredGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
   /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token. Cached in
-   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache. */
+   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache.
+   *  An answer without a token (not eligible yet, notice not accepted) is kept 10 minutes, so bought credits unlock it soon (#4164). */
   async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<unknown> {
     const account = await this.account();
     if (!account) {
@@ -2591,7 +2652,8 @@ export class SandboxDirectory {
     try {
       const body = action === "accept" ? { action: "accept" } : {};
       const value = await this.call(body, "uncensored", { account, signal: this.session.signal });
-      this.uncensoredGrant = { key, value, until: now + AGENT_GRANT_RENEW_MS, delay: 0, error: null };
+      const ttl = typeof (value as { token?: unknown } | null)?.token === "string" ? AGENT_GRANT_RENEW_MS : UNCENSORED_DENIED_MS;
+      this.uncensoredGrant = { key, value, until: now + ttl, delay: 0, error: null };
       return value;
     } catch (error) {
       if (action !== "status") throw error;

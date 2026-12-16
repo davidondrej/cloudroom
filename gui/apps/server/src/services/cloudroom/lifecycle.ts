@@ -364,6 +364,7 @@ export class CloudLifecycle {
           ...payload, ...workspace, fork, ...keys,
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
+          ...(this.rt.host.getAppSettings().codexContextWindow !== null ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! } : {}),
           system_prompt: this.rt.host.buildSystemPrompt(created.id, created.projectId, this.rt.sandboxes.vpsConnected, projectNote, false, tx),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(this.children.isHeldStart(startRequestId) ? { awaiting_core: true } : {}),
@@ -475,13 +476,14 @@ export class CloudLifecycle {
     const direct = async () => {
       const from = await client.session(liveSource).catch(() => liveSource !== sourceSessionId ? client.session(sourceSessionId).catch(() => null) : null);
       const start = from ? Object.values(from.receipts).find((r) => r.command === "start") : undefined;
-      const startInput = start ? z.object({ command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input) : null;
+      const startInput = start ? z.object({ command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), codex_context_window: z.number().int().min(100_000).max(872_000).nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input) : null;
       const project = thread ? this.rt.host.getProject(thread.projectId) : null;
       const workspace = folderWorkspace(start?.workspace ?? from?.workspace, capabilities) ?? (project?.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : project ? { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) } : {});
       return client.start(saved.startRequestId, CLOUD_HARNESSES[harness], {
         model, reasoning, ...(provider ? { provider } : {}), ...workspace, ...ids,
         ...(capabilities.command_guard && typeof startInput?.command_guard_enabled === "boolean" ? { command_guard_enabled: startInput.command_guard_enabled } : {}),
         ...(capabilities.strip_ai_co_authors && typeof startInput?.strip_ai_co_authors === "boolean" ? { strip_ai_co_authors: startInput.strip_ai_co_authors } : {}),
+        ...(capabilities.codex_context_window && typeof startInput?.codex_context_window === "number" ? { codex_context_window: startInput.codex_context_window } : {}),
         ...(capabilities.system_prompt && startInput?.system_prompt ? { system_prompt: startInput.system_prompt } : {}),
       });
     };
@@ -607,13 +609,12 @@ export class CloudLifecycle {
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
       if (!isCloudProvider(target.providerId))
         throw unsupportedCloudProvider(target.providerId);
-      const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl);
+      const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl), sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
-      onStep?.("dependents");
-      const dependentsPromise = this.requireNoSessionDependents(saved, sandbox);
-      const clientPromise = !sandbox || this.rt.sandboxes.isAwake(sandbox) ? this.rt.client(saved) : null;
+      const dependentsPromise = sharedSandbox ? (onStep?.("dependents"), this.requireNoSessionDependents(saved, sandbox)) : null;
+      const clientPromise = !sharedSandbox || this.rt.sandboxes.isAwake(sandbox!) ? this.rt.client(saved) : null;
       void clientPromise?.catch(() => {});
-      const resumeLoops = await dependentsPromise;
+      let resumeLoops = dependentsPromise ? await dependentsPromise : [];
       onStep?.("client");
       const client = await (clientPromise ?? this.rt.client(saved));
       onStep?.("capabilities");
@@ -631,13 +632,13 @@ export class CloudLifecycle {
       // An older thread's start receipt lacks its folder; Core's startup repair saved it on the session (#2934).
       const folder = folderWorkspace(start?.workspace ?? before.workspace, capabilities);
       if (!start || !folder) throw new ApiError(409, "cloudroom_switch", "This thread's cloud folder is unknown, so it can't switch.");
-      const startInput = z.object({ parent_session: z.string().nullish(), parent_thread: z.string().nullish(), command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input);
+      const startInput = z.object({ parent_session: z.string().nullish(), parent_thread: z.string().nullish(), command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), codex_context_window: z.number().int().min(100_000).max(872_000).nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input);
       if (startInput.parent_session) throw new ApiError(409, "cloudroom_switch", target.refusal);
       const workspace = target.workspace ?? folder;
       if (target.providerId === "codex" && capabilities.codex_auth_import && !sandbox) await importCodexLogin(this.rt.host.deps);
       if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandbox));
-      const sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       continues.value = !sharedSandbox && feature(capabilities, "cloud_threads");
+      if (!continues.value && !sharedSandbox) { onStep?.("dependents"); resumeLoops = await this.requireNoSessionDependents(saved, sandbox); }
       const record = await prepare(!continues.value);
       // A child the website started stays one, so its Core alone reports its turns, as before the switch (#1579).
       const startRequestId = `${saved.startRequestId?.startsWith(WEBSITE_CHILD) ? WEBSITE_CHILD : ""}${randomUUID()}`;
@@ -663,6 +664,7 @@ export class CloudLifecycle {
         await drainCloudSession(this.rt.host.db, client, thread.id, oldSession);
         // Core saved the new agent on the website, so the change goes nowhere from here.
         this.rt.quietly(thread.id, () => saveSwitch(started.session_id));
+        this.rt.sandboxes.invalidateAutomations();
         continues.done = true;
         return true;
       }
@@ -676,6 +678,7 @@ export class CloudLifecycle {
           model, reasoning, ...(provider ? { provider } : {}), ...workspace,
           ...(capabilities.command_guard && typeof startInput.command_guard_enabled === "boolean" ? { command_guard_enabled: startInput.command_guard_enabled } : {}),
           ...(capabilities.strip_ai_co_authors && typeof startInput.strip_ai_co_authors === "boolean" ? { strip_ai_co_authors: startInput.strip_ai_co_authors } : {}),
+          ...(capabilities.codex_context_window && typeof startInput.codex_context_window === "number" ? { codex_context_window: startInput.codex_context_window } : {}),
           ...(capabilities.system_prompt && startInput.system_prompt ? { system_prompt: startInput.system_prompt } : {}),
           ...(startInput.parent_thread ? { parent_thread: startInput.parent_thread } : {}),
           ...ids,
@@ -719,7 +722,7 @@ export class CloudLifecycle {
     }).safeParse(await this.rt.sandboxes.automations({ action: "list", thread: sandbox }).catch(() => null));
     if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
     const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
-    const resume = own.filter((automation) => automation.id && /^Resume after (Claude |Codex |Cursor )?plan limit · /.test(automation.name));
+    const resume = own.filter((automation) => automation.id && /^Resume after (\w+ )?plan limit · /.test(automation.name));
     if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop. Pause or delete it, then switch.");
     return resume.map((automation) => automation.id);
   }

@@ -3,7 +3,6 @@ import { Link, useNavigate } from "react-router";
 import { COMPUTER, type Host } from "@cloudroom/domain";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
 import { RETRY_ACTION_ICON } from "@cloudroom/domain/update-state";
-import type { HostPlatform } from "@cloudroom/host-daemon-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   DropdownMenu,
@@ -37,8 +36,11 @@ import {
 } from "@/components/machines/MachineRemoveDialog";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import {
+  HOST_PLATFORM_LABELS,
+  PRIMARY_REMOVE_DISABLED_REASON,
   machineStatusLabel,
   machineStatusTone,
+  useRelativeTimeNow,
 } from "@/components/machines/machine-status";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
 import {
@@ -56,7 +58,6 @@ import {
   SettingsSection,
 } from "@/components/ui/settings-section";
 import {
-  useRenameHost,
   useResumeHost,
   useRetryHostCleanup,
   useRetryHostUpdate,
@@ -68,24 +69,12 @@ import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { getSettingsMachineRoutePath } from "@/lib/route-paths";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
 import {
   formatHostUpdateStatus,
   hostCanRetryUpdate,
 } from "@/lib/host-update-status";
 
-const PRIMARY_REMOVE_DISABLED_REASON =
-  "Cloudroom's primary machine can't be removed.";
-
 const MACHINE_MENU_ITEM_CLASS = "min-h-9 px-2.5 py-2";
-
-const PLATFORM_LABELS: Record<HostPlatform, string | null> = {
-  darwin: "macOS",
-  linux: "Linux",
-  wsl: "WSL",
-  win32: "Windows",
-  unknown: null,
-};
 
 interface MachineRowProps {
   host: Host;
@@ -284,7 +273,6 @@ export function MachinesSettingsSection() {
   const { providers: machineProviders } = useSystemMachineProviders();
   const { localDaemonHostId, platform: localDaemonPlatform } = useHostDaemon();
   const sidebarNavigationQuery = useSidebarNavigation();
-  const renameHost = useRenameHost();
   const retryHostUpdate = useRetryHostUpdate();
   const suspendHost = useSuspendHost();
   const resumeHost = useResumeHost();
@@ -292,6 +280,7 @@ export function MachinesSettingsSection() {
   const [showAllMachines, setShowAllMachines] = useState(false);
   const [renameTarget, setRenameTarget] = useState<Host | null>(null);
   const [removeTargetId, setRemoveTargetId] = useState<string | null>(null);
+  const now = useRelativeTimeNow(hostsQuery.dataUpdatedAt);
 
   const hosts = hostsQuery.data;
   const macs = withoutOldCopies(useYourMacs().data ?? []);
@@ -316,7 +305,6 @@ export function MachinesSettingsSection() {
     return counts;
   }, [projects]);
 
-  const now = Date.now();
   const primaryHostPlatform = systemConfig.data?.primaryHostPlatform ?? null;
   const platformOf = (host: Host) =>
     host.platform ??
@@ -351,11 +339,10 @@ export function MachinesSettingsSection() {
             showMachineIdentityBadges && host.id === serverPrimaryHostId
           }
           os={host.type === "persistent" ? osFromPlatform(platformOf(host)) : null}
-          platformLabel={PLATFORM_LABELS[platformOf(host) ?? "unknown"]}
+          platformLabel={HOST_PLATFORM_LABELS[platformOf(host) ?? "unknown"]}
           projectCount={projectCountByHostId.get(host.id) ?? 0}
           now={now}
           onRename={() => {
-            renameHost.reset();
             setRenameTarget(host);
           }}
           onRemove={() => {
@@ -467,24 +454,9 @@ export function MachinesSettingsSection() {
 
       <MachineRenameDialog
         target={renameTarget}
-        pending={renameHost.isPending}
-        errorMessage={
-          renameHost.isError
-            ? getMutationErrorMessage({
-                error: renameHost.error,
-                fallbackMessage: "Couldn't rename the machine.",
-              })
-            : null
-        }
         onOpenChange={(open) => {
-          if (!open && !renameHost.isPending) setRenameTarget(null);
+          if (!open) setRenameTarget(null);
         }}
-        onRename={(host, name) =>
-          renameHost.mutate(
-            { hostId: host.id, name },
-            { onSuccess: () => setRenameTarget(null) },
-          )
-        }
       />
 
       <MachineRemoveDialog

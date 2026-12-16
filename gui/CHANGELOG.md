@@ -2,6 +2,61 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 205
+
+Sandboxes grow while they run (2026-12-15)
+
+### Changes
+
+- Cloud agents can give their sandbox more CPU and memory in place with room-cli, once you approve.
+- When an agent refuses a request, one click continues the thread on Uncensored.
+- The Mac picker groups installs by computer and remembers your computer across reinstalls, and mac run works with xonsh, nu, and csh login shells.
+- File previews open local HTML files in your browser instead of an error page.
+- Security fixes.
+
+## 204
+
+Loops follow the newest models (2026-12-15)
+
+### Changes
+
+- Loops move up to the newest version of their model on their own, or stay on one version with --pin-model.
+- Signing in to an agent account again shows each step right under that account, and usage refreshes when you open Accounts or reconnect.
+- Scans and loop templates can run on Uncensored DeepSeek 1214 when you have no other agent signed in.
+- Cursor starts in new worktrees again, and Antigravity recovers on its own from oversized media files and dropped replies.
+- Long replies with thousands of file edits build about 5x faster, so big threads stay responsive.
+- Security fixes.
+
+## 203
+
+Director on your phone, computer off (2026-12-14)
+
+### Changes
+
+- Your Cloud Director stays on your phone while your computer is off, so you can open it, chat with it, and change its settings.
+- Switch how much context Codex keeps right from the context icon in a thread.
+- Sign in to Pi with an account or an API key, and see the next setup step in Settings and the model picker.
+- DeepSeek V4.1 Flash 1214 joins the Uncensored models.
+- On Windows, room-cli now works in any terminal.
+- Files that Codex cites are clickable links, and code blocks in chat look cleaner.
+- Long chat histories no longer freeze the app for a moment every hour.
+- Security fixes.
+
+## 202
+
+Bigger context windows for Codex (2026-12-13)
+
+### Changes
+
+- Choose how much context Codex keeps, up to 828k tokens on models that support it, in Settings → Agents → Limits.
+- Loop templates pick an agent you are signed in to, and a paused loop offers to switch to one that works.
+- You can sign in on your phone without a computer connected and use your Cloud threads.
+- On your phone, Local threads stay in the sidebar while your Mac is off.
+- The phone app gets a simpler message box and full-screen search.
+- Hermes runs in Cloud threads without a Local install, and installs on your computer only when you click Install.
+- Pi stops when you press Stop during startup, and a retry no longer sends your prompt twice.
+- Security fixes.
+
 ## 201
 
 Voice Recordings Survive Interruptions (2026-12-12)

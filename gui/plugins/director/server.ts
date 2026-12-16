@@ -20,9 +20,9 @@ import {
   type AgentSpec,
 } from "./src/failover.js";
 import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReachedHint, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned } from "./src/learn.js";
-import { EMPTY_SYNC_LOGS, EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode, type SyncLogsResult } from "./src/logs.js";
+import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
-import { LIVE_THREAD_STATUSES, focusThreads, pruneSeen } from "./src/pick.js";
+import { LIVE_THREAD_STATUSES, focusThreads, mergeSeen, pruneSeen } from "./src/pick.js";
 import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_AUTO_SCAN_LESSONS, MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, ownCount, parseScanProposal, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
@@ -314,10 +314,10 @@ const contextPercent = (usage: { usedTokens: number; modelContextWindow: number 
 
 export default async function directorPlugin(room: RoomPluginApi): Promise<void> {
   const kv = room.storage.kv;
-  const logStore = initLogStore(room);
+  const logStore = initLogStore(room, applyChecked);
   const tokenUsageCache = createTokenUsageCache(room);
   const track = createTracker(room.experimental_telemetry);
-  logStore.onAdded = (kinds) => kinds.forEach((kind) => track.count(`did_${kind}`));
+  logStore.onAdded = (kinds) => kinds.forEach((kind) => kind !== "skipped" && track.count(`did_${kind}`));
   const lastLogSyncAttention = new Map<string, number>();
   let logsBackfilled = false;
   let logsBackfillPromise: Promise<void> | null = null;
@@ -460,15 +460,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       statePatch.subject = remote.state.subject;
     }
     if (remote.state?.seen) {
-      const mergedSeen = { ...state.seen };
-      let changed = false;
-      for (const [id, at] of Object.entries(remote.state.seen)) {
-        if (at > (mergedSeen[id] ?? 0)) {
-          mergedSeen[id] = at;
-          changed = true;
-        }
-      }
-      if (changed) statePatch.seen = mergedSeen;
+      const seen = mergeSeen(state.seen, remote.state.seen, Date.now());
+      if (seen !== state.seen) statePatch.seen = seen;
     }
     if (remote.state?.offeredMilestones && remote.state.offeredMilestones.length > 0) {
       const mergedMilestones = [...new Set([...state.offeredMilestones, ...remote.state.offeredMilestones])].sort((a, b) => a - b).slice(0, 10);
@@ -1169,59 +1162,26 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     await kv.set("welcomed", threadId);
   }
 
-  /** Mark only threads the Director actually acted on, judged, or exhausted on a no-action ping turn. Call inside `inTurn`. */
-  async function applyChecked(res: SyncLogsResult, directorId: string, now = Date.now()): Promise<void> {
+  /** All active log reads, including startup, share the same queue as pings. */
+  async function applyChecked(directorId: string, checked: Record<string, number>): Promise<void> {
     if (directorId !== state.threadId && directorId !== state.fallbackThreadId) return;
-    const isAuto = currentLogMode() === "autonomous";
-    if (!isAuto) return;
-    const hasChecked = Object.keys(res.checked).length > 0;
-    const syncedMatches = state.synced !== null && state.synced.threadId === directorId;
-    if (!hasChecked && !(res.lastPingNoAction && syncedMatches)) return;
-
-    const merged: Record<string, number> = { ...state.seen };
-    let seenChanged = false;
-    const stamp = (id: string, at: number) => {
-      if (at > (merged[id] ?? 0)) {
-        merged[id] = at;
-        seenChanged = true;
-      }
-    };
-    for (const [id, at] of Object.entries(res.checked)) stamp(id, at);
-    let nextSynced = state.synced;
-    let syncedChanged = false;
-    if (res.lastPingNoAction && syncedMatches && state.synced) {
-      const noActionAt = res.lastPingAt || now;
-      for (const id of Object.keys(state.synced.sweepThreads)) stamp(id, noActionAt);
-      if (state.synced.pingsSinceSweep < LIGHT_PINGS_PER_SWEEP) {
-        nextSynced = { ...state.synced, pingsSinceSweep: LIGHT_PINGS_PER_SWEEP };
-        syncedChanged = true;
-      }
+    if (currentLogMode() !== "autonomous") return;
+    const previous = state.seen;
+    const seen = mergeSeen(previous, checked, Date.now());
+    if (seen === previous) return;
+    try {
+      await setState({ seen });
+    } catch (error) {
+      // setState publishes to memory first. A failed write must be retried on replay.
+      if (state.seen === seen) state = { ...state, seen: previous };
+      throw error;
     }
-    if (!seenChanged && !syncedChanged) return;
-    const nextSeen = pruneSeen(merged, now);
-    const patch: Partial<State> = {
-      ...(seenChanged ? { seen: nextSeen } : {}),
-      ...(syncedChanged ? { synced: nextSynced } : {}),
-    };
-    await setState(patch);
-    void pushToCloud({ state: patch });
+    void pushToCloud({ state: { seen } });
   }
 
-  /** Sync logs for an active Director thread and apply any newly checked threads to `state.seen`. */
-  async function syncActiveDirectorLogs(
-    directorId: string,
-    options: { active?: boolean; defaultMode?: LogMode; insideTurn?: boolean } = {},
-  ): Promise<SyncLogsResult> {
-    const res = await syncDirectorThreadLogs(room, logStore, directorId, {
-      active: options.active,
-      defaultMode: options.defaultMode ?? currentLogMode(),
-    });
-    if (Object.keys(res.checked).length > 0 || res.lastPingNoAction) {
-      if (options.insideTurn) await applyChecked(res, directorId);
-      else runInTurn(() => applyChecked(res, directorId));
-    }
-    return res;
-  }
+  const syncLogs = (id: string, active?: boolean) =>
+    syncDirectorThreadLogs(room, logStore, id, { active, defaultMode: currentLogMode() });
+  const queuedSync = (id: string, active?: boolean) => inTurn(() => syncLogs(id, active));
 
   /** Fetch open top-level threads + live child threads and run the shared focus selector. */
   async function loadFocus(options: {
@@ -1418,7 +1378,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         }
 
         if (live !== null) {
-          await syncActiveDirectorLogs(live.id, { active: false, insideTurn: true }).catch(() => EMPTY_SYNC_LOGS);
+          await syncLogs(live.id, false);
         }
         const seen = pruneSeen(state.seen, now);
         const blockedProviders =
@@ -1437,7 +1397,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           blockedProviders,
           deprioritizeIds,
         });
-        const candidates = unseen.length > 0 ? unseen : force ? all : [];
+        // A manual ping can recover previously listed threads without clearing anyone's decisions.
+        const rescan = force && (!teaching || unseen.length === 0);
+        const candidates = rescan ? all : unseen;
         if (candidates.length === 0) {
           let emptyText = "Nothing new";
           if (blockedProviders) {
@@ -1489,11 +1451,16 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             turn: (known?.reviewed ?? 0) + 1,
             goal: known?.goal ?? DEFAULT_GOAL,
             focusLabel,
+            focusScope: {
+              source: "desktop",
+              pinnedOnly: config.pinnedOnly,
+              projectIds: config.projectIds,
+            },
             prompt: config.prompt,
             lessons: known?.lessons ?? [],
             candidates: pingCandidates,
             prev: hadError ? null : state.synced,
-            forceDeep: force && unseen.length === 0,
+            forceDeep: rescan,
           });
           return (intro === null ? "" : intro + WELCOME_THEN) + built.text;
         });
@@ -1551,8 +1518,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const targetId = live.id;
       const targetAttention = live.latestAttentionAt;
       lastLogSyncAttention.set(targetId, targetAttention);
-      void syncActiveDirectorLogs(targetId, { active: false })
-        .then(({ added }) => {
+      void queuedSync(targetId, false)
+        .then((added) => {
           if (added > 0) room.realtime.publish(CHANGED, { at: Date.now() });
         })
         .catch(() => {
@@ -2226,9 +2193,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 
   /** Sync past Director threads once, then incrementally ingest the active Director thread(s). */
   async function ensureLogsSynced(): Promise<void> {
-    const defaultMode = currentLogMode();
+    const ids = [...new Set([state.threadId, state.fallbackThreadId].filter((id): id is string => Boolean(id)))];
     if (!logsBackfilled) {
-      logsBackfillPromise ??= syncAllDirectorLogs(room, logStore, [state.threadId, state.fallbackThreadId], defaultMode)
+      logsBackfillPromise ??= syncAllDirectorLogs(room, ids, queuedSync)
         .then(() => {
           logsBackfilled = true;
         })
@@ -2239,8 +2206,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       await logsBackfillPromise;
       return;
     }
-    const ids = [...new Set([state.threadId, state.fallbackThreadId].filter((id): id is string => Boolean(id)))];
-    await Promise.all(ids.map((id) => syncActiveDirectorLogs(id, { defaultMode }).catch(() => EMPTY_SYNC_LOGS)));
+    await Promise.all(ids.map((id) => queuedSync(id).catch(() => 0)));
   }
 
   // Usage tracking: each call a click makes is counted by name. Background reads and calls with their own event are not.
@@ -2376,7 +2342,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const USAGE = `Usage:
   room-cli director [status] [--json]          Show the settings and the last ping
   room-cli director set <setting> <value>      Change one setting
-  room-cli director ping                       Ping now
+  room-cli director ping                       Ping now (rescan stopped threads in focus)
   room-cli director scan                       Scan recent threads and propose learnings
   room-cli director open                       Print the Director's thread ID, starting it if needed
   room-cli director new                        Archive its thread; the next ping starts a new one
@@ -2400,7 +2366,7 @@ Settings:
     commands: [
       { name: "status", summary: "Show the settings and the last ping", usage: "room-cli director [status] [--json]" },
       { name: "set", summary: "Change one setting", usage: "room-cli director set <setting> <value>" },
-      { name: "ping", summary: "Ping now", usage: "room-cli director ping" },
+      { name: "ping", summary: "Rescan stopped threads in focus", usage: "room-cli director ping" },
       { name: "scan", summary: "Scan recent threads and propose learnings", usage: "room-cli director scan" },
       { name: "scan-data", summary: "Read the active scan digest (used by the Director)", usage: "room-cli director scan-data" },
       { name: "scan-propose", summary: "Save a draft scan checklist card (used by the Director)", usage: "room-cli director scan-propose --items <json>" },
@@ -2586,8 +2552,8 @@ Settings:
     tokenUsageCache.invalidate();
     room.realtime.publish(CHANGED, { at: Date.now() });
     lastLogSyncAttention.set(thread.id, thread.latestAttentionAt);
-    void syncActiveDirectorLogs(thread.id, { active: false })
-      .then(({ added }) => {
+    void queuedSync(thread.id, false)
+      .then((added) => {
         if (added > 0) room.realtime.publish(CHANGED, { at: Date.now() });
       })
       .catch(() => {

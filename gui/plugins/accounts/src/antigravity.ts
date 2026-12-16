@@ -220,7 +220,7 @@ const BUCKETS = [
 /** An added account's plan and limits, read with agy's statusLine in the account's own HOME. No tokens spent. */
 export async function agyUsage(
   home: string,
-): Promise<{ plan: string | null; windows: UsageWindow[] }> {
+): Promise<{ plan: string | null; windows: UsageWindow[] } | null> {
   const agy = findCliExecutable("agy");
   if (!agy) throw new Error("Install Antigravity on this computer to read this account's limits.");
   // In the account's own HOME agy can print the email seconds before the quota (#3647).
@@ -229,13 +229,10 @@ export async function agyUsage(
     { ...process.env, HOME: home, ...AGY_FILE_LOGIN },
     8_000,
   );
-  if (raw === null) throw new Error("This account's Antigravity login stopped working. Remove it and add it again.");
+  // Offline or slow, agy can exit without reporting a status.
+  if (raw === null) return null;
   const status = statusSchema.parse(raw);
   const quota = status.quota ?? {};
-  if (!Object.keys(quota).length)
-    throw new Error(
-      "Antigravity didn't report this account's limits. Reload to try again.",
-    );
   const now = Date.now();
   const window = (key: string, label: string): UsageWindow[] => {
     const bucket = quota[key];

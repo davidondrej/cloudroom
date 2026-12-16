@@ -165,11 +165,11 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "provider-pi",
     defaultEnabled: true,
   },
-  // Off until the user turns it on (David, 2026-11-18, docs/scopes/cloudroom-agent.md).
+  // On by default (David, 2026-12-15, ADR 20261215-211500, docs/scopes/cloudroom-agent.md).
   {
     name: "provider-cloudroom-agent",
     pluginId: "provider-cloudroom-agent",
-    defaultEnabled: false,
+    defaultEnabled: true,
   },
   // On by default (David, 2026-12-05, docs/scopes/uncensored.md); gated by paid/$10+ credits and one-time confirmation.
   {
@@ -301,9 +301,9 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "director",
     pluginId: "director",
     defaultEnabled: false,
-    // Another computer can't steer this one's Director; the phone can (a session, not a machine).
-    // Fail closed so newly added write/steering RPCs can't slip past remote-host isolation.
-    refuseMachineRpcsExcept: ["get", "logs"],
+    // Another computer can't read or steer this one's Director; the phone can (a session, not a machine).
+    // Fail closed so no Director RPC can slip past remote-host isolation (#4434).
+    refuseMachineRpcsExcept: [],
     refuseMachineCli: true,
   },
 ];

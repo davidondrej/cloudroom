@@ -8,10 +8,11 @@ import { assertHumanClick, isHumanClick } from "../../human-click.js";
 import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
 import { getThread, getThreadSectionById } from "@cloudroom/db";
 import { z } from "zod";
-import { threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
+import { piSetupEventSchema, threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, isCloudThread } from "./commands.js";
+import { openHostedBrowserTab } from "./hosting-tab.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
@@ -65,7 +66,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, freePlanLoopsReady, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { loopCard } from "./loop-card.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
@@ -316,7 +317,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // `?fresh=1` reads the website again (at most every 30 s): a strike is saved seconds after the turn that caused it.
   app.get("/api/v1/cloudroom/popups", async (context) => {
     const state = await popupState(deps, context.req.query("fresh") === "1");
-    return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
+    if (!state) return context.json(null);
+    const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
+    return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state) });
   });
   // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
@@ -367,6 +370,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { agents, ...step } = parsed.data;
     const choices = step.step === "agent" && step.action === "done" ? { copy_logins: await copyLogins(deps), mac_access: await macAccess(deps) } : {};
     deps.telemetry.capture({ name: "setup_step", properties: { ...step, ...(agents ? { agents: agents.join(",") } : {}), ...choices, seconds_since_first_launch: secondsSinceFirstLaunch() } });
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/pi-setup", async (context) => {
+    const parsed = piSetupEventSchema.safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_pi_setup", "Invalid Pi setup event.");
+    deps.telemetry.capture({ name: "pi_setup", properties: parsed.data });
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/settings-search-miss", async (context) => {
@@ -525,7 +534,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // Cloud automations (ADR 0212): the website stores and runs them, so they keep running while this Mac is off.
   // A child Cloud thread shares its parent's sandbox, so the website gets the parent and the child's own session.
   app.post("/api/v1/cloudroom/account/automations", async (context) => {
-    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
+    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages", "experimental_agents"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
     let body: Record<string, unknown> = input;
     // A fresh-thread loop made from a project needs no thread: this Mac sends the project's settings (ADR 20261101-004659).
     // From a Local thread, with no Cloud thread to re-prompt, it is made from that thread's project.
@@ -580,7 +589,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/snippets", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Snippets plugin on this device." }, 403);
     const body = z.record(z.string(), z.unknown()).parse(await context.req.json());
-    return context.json(await cloudroom(deps).sandboxes.snippets(body) as Record<string, unknown>);
+    // The website's 409 (the library changed) and 413 (too big) pass through, not as a 500 (#3791).
+    return context.json(await cloudroom(deps).sandboxes.snippets(body).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 403 || status === 409 || status === 413 ? status : status ? 400 : 503, "cloud_snippets", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
   });
 
   // Organizations (docs/scopes/organizations.md): the Organization plugin's requests, passed to the website as this account.
@@ -616,6 +629,22 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_project_shares", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
+  // Phone push (ADR 20261119-190200): the push-notifications plugin's Local-thread notifications, sent to the website,
+  // whether the account has any (`phones`), and Connect's "Sign out all phones" (`forget`).
+  // Only this computer's own plugin: a remote host or phone must not send the owner's phones words of its own.
+  app.post("/api/v1/cloudroom/account/push", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: "Only this computer sends its phone notifications." }, 403);
+    const body = z.union([
+      z.object({ request_id: z.string().min(1).max(64), thread: z.string().min(1).max(64), kind: z.enum(["finished", "error", "question"]), title: z.string().max(200).optional(), text: z.string().max(400).optional() }).strict(),
+      z.object({ action: z.enum(["forget", "phones"]) }).strict(),
+    ]).parse(await context.req.json());
+    // Signed out answers 401 like its sibling routes, not an unhandled 500 in the log (#4582).
+    return context.json(await cloudroom(deps).sandboxes.push(body).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_push", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
+  });
+
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
@@ -637,6 +666,22 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (body.thread && reply.approval) service.gpuApprovals.show(body.thread, reply.approval);
     // A stop cancels a request that may still have its card open: close it now, not at the next minute's re-check.
     else if (body.thread && body.argv[0] === "stop") void service.gpuApprovals.recheck(body.thread);
+    return context.json(reply);
+  });
+  // Hosting V1 (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage` from Local threads.
+  app.post("/api/v1/cloudroom/account/hosting", async (context) => {
+    const body = z.object({ action: z.string().min(1).max(40), thread: z.string().max(100).optional() }).passthrough().parse(await context.req.json());
+    const { thread, ...forward } = body;
+    const reply = await cloudroom(deps).sandboxes.hosting(forward).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 402 || status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_hosting", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>;
+    if (body.action === "deploy-commit" && thread) {
+      const site = reply.site as { slug?: unknown; url?: unknown } | undefined;
+      if (typeof site?.slug === "string" && typeof site?.url === "string") {
+        try { openHostedBrowserTab(deps.db, (id, revealTabId) => deps.hub.notifyThread(id, ["tabs-changed"], { revealTabId }), thread, site.slug, site.url); } catch { /* best-effort */ }
+      }
+    }
     return context.json(reply);
   });
   // Cloudroom Agent (docs/scopes/cloudroom-agent.md): its plugin asks for a token that can only buy inference, signed
@@ -1160,7 +1205,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       // Visibility, like the section, is sidebar state on this computer only (#2210).
       if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every((key) => ["title", "reasoningLevel", "model", "providerId", "parentThreadId", "sectionId", "visibility", "resend", "idleSessionOnly"].includes(key))) {
         const parentId = (body as { parentThreadId?: unknown }).parentThreadId;
-        if (parentId === undefined || parentId === thread.parentThreadId || thread.deletedAt || (parentId !== null && typeof parentId !== "string") || !updateThreadRequestSchema.safeParse(body).success) return next();
+        // Clearing a shared child's parent again still reaches Core, which may keep an archived parent's link (#4451).
+        const shared = sandboxThread(binding(deps.db, thread.id)?.coreUrl ?? "");
+        if (parentId === undefined || (parentId === thread.parentThreadId && (parentId !== null || !shared || shared === thread.id)) || thread.deletedAt || (parentId !== null && typeof parentId !== "string") || !updateThreadRequestSchema.safeParse(body).success) return next();
         if (["model", "providerId", "reasoningLevel"].some((key) => key in body)) return context.json({ message: "Change a Cloud thread's parent on its own, then change its model.", code: "cloudroom_parent_alone" }, 400);
         const sectionId = (body as { sectionId?: unknown }).sectionId;
         if (typeof sectionId === "string" && !getThreadSectionById(deps.db, sectionId)) throw new ApiError(404, "section_not_found", "Section not found");

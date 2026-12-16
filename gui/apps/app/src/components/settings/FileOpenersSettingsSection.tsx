@@ -1,17 +1,8 @@
 import { useMemo } from "react";
-import { Button } from "@cloudroom/shared-ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@cloudroom/shared-ui/dropdown-menu";
-import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   SettingsSection,
   SettingsWithControl,
 } from "@/components/ui/settings-section";
-import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import {
   BUILT_IN_FILE_OPENER_PREFERENCE,
   BUILT_IN_PREVIEW_EXTENSIONS,
@@ -19,11 +10,7 @@ import {
   useFileOpenerPreference,
 } from "@/lib/file-opener-preference";
 import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugin-slots";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
-import {
-  SETTINGS_DROPDOWN_CONTENT_CLASS,
-  SETTINGS_DROPDOWN_TRIGGER_CLASS,
-} from "./settings-dropdown";
+import { SettingsDropdown } from "./settings-dropdown";
 
 const AUTOMATIC_FILE_OPENER_PREFERENCE = "__automatic__";
 const BUILTIN_LABEL = "Built-in preview";
@@ -90,62 +77,32 @@ function ExtensionOpenerControl({
 
   const options = [
     {
-      key: AUTOMATIC_FILE_OPENER_PREFERENCE,
+      value: AUTOMATIC_FILE_OPENER_PREFERENCE,
       label: `Automatic (${
         BUILT_IN_PREVIEW_EXTENSIONS.has(extension)
           ? BUILTIN_LABEL
           : automaticOpener.title
       })`,
     },
-    { key: BUILT_IN_FILE_OPENER_PREFERENCE, label: BUILTIN_LABEL },
+    { value: BUILT_IN_FILE_OPENER_PREFERENCE, label: BUILTIN_LABEL },
     ...openers.map((opener) => ({
-      key: buildFileOpenerRef(opener),
+      value: buildFileOpenerRef(opener),
       label: `${opener.title} (${opener.pluginId})`,
     })),
   ];
   const selected =
-    options.find((option) => option.key === preference) ?? options[1];
+    options.find((option) => option.value === preference) ?? options[1];
   if (selected === undefined) return null;
 
   return (
     <SettingsWithControl label={`.${extension} files`}>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="outline"
-            size="sm"
-            className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-            aria-label={`Default opener for .${extension} files`}
-          >
-            <span className="min-w-0 truncate">{selected.label}</span>
-            <Icon
-              name="ChevronDown"
-              className="size-3.5 text-muted-foreground"
-            />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-        >
-          {options.map((option) => (
-            <DropdownMenuItem
-              key={option.key}
-              onSelect={() => onSelect(option.key)}
-            >
-              <span className="min-w-0 truncate">{option.label}</span>
-              <Icon
-                name="Check"
-                className={cn(
-                  "ml-auto",
-                  selected.key !== option.key && "opacity-0",
-                  COARSE_POINTER_ICON_SIZE_CLASS,
-                )}
-              />
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <SettingsDropdown
+        label={`Default opener for .${extension} files`}
+        options={options}
+        selected={selected.value}
+        triggerLabel={selected.label}
+        onSelect={onSelect}
+      />
     </SettingsWithControl>
   );
 }

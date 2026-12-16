@@ -41,6 +41,7 @@ import {
   loadFailedTurn,
   loadFailedTurnInterruption,
   loadProviderError,
+  piDeliveryUncertain,
   RETRY_NUDGE_PREFIX,
   retryChain,
   wasFailedTurnInputAccepted,
@@ -208,9 +209,9 @@ function failureReason(
  */
 function retryInput(
   deps: Pick<TurnRetryDeps, "db">,
-  args: { threadId: string; failed: FailedTurnRecord; providerId: string },
+  args: { threadId: string; failed: FailedTurnRecord; providerId: string; accepted: boolean },
 ): { input: PromptInput[]; inputGroups?: PromptInput[][] } {
-  if (wasFailedTurnInputAccepted(deps.db, args)) {
+  if (args.accepted) {
     const stop = loadFailedTurnInterruption(deps.db, args);
     const saw = lastSeenReplyText(deps, args.threadId);
     return {
@@ -435,6 +436,18 @@ export async function retryFailedTurn(
   retriesInFlight.add(inFlightKey);
   try {
     await args.prepare?.(failed);
+    const acceptance = { threadId: thread.id, failed };
+    const accepted = wasFailedTurnInputAccepted(deps.db, acceptance);
+    const replayPiInput = !accepted && thread.providerId === "pi" && thread.executionTarget !== "cloud";
+    const checkPiDelivery = () => {
+      if (!replayPiInput || !piDeliveryUncertain(deps.db, acceptance)) return;
+      throw new ApiError(
+        409,
+        "delivery_uncertain",
+        "Pi may have started this request before the connection was lost. Check the thread and any work it did before sending the message again.",
+      );
+    };
+    checkPiDelivery();
     const attempt = chain.attemptNumber + 1;
     // `status` when the dispatch's transaction already read it.
     const cancelledWhileScheduling = (status?: Thread["status"]) =>
@@ -453,11 +466,7 @@ export async function retryFailedTurn(
         // A retry never steers: it re-runs a turn, so a thread that is busy
         // again is something to wait behind rather than to interrupt.
         mode: "queue-if-active",
-        ...retryInput(deps, {
-          threadId: thread.id,
-          failed,
-          providerId: thread.providerId,
-        }),
+        ...retryInput(deps, { ...acceptance, accepted, providerId: thread.providerId }),
         ...retryExecution(deps, { threadId: thread.id, failed }),
         ...(request.sendAt === null ? {} : { sendAt: request.sendAt }),
       },
@@ -473,6 +482,10 @@ export async function retryFailedTurn(
       beforeDispatch: (_requestId, status) => {
         const cancelled = cancelledWhileScheduling(status);
         if (cancelled !== null) throw cancelled;
+        if (replayPiInput && wasFailedTurnInputAccepted(deps.db, acceptance)) {
+          throw revivedWhileScheduling(thread.id);
+        }
+        checkPiDelivery();
       },
       origin: null,
       originPluginId: null,

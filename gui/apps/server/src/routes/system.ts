@@ -305,6 +305,10 @@ export function registerSystemRoutes(
       macCommandReviewEnabled: settings.macCommandReviewEnabled ?? current.macCommandReviewEnabled,
       agentQuestionsEnabled: settings.agentQuestionsEnabled ?? current.agentQuestionsEnabled,
       stripAiCoAuthorsEnabled: settings.stripAiCoAuthorsEnabled ?? current.stripAiCoAuthorsEnabled,
+      codexContextWindow:
+        settings.codexContextWindow !== undefined
+          ? settings.codexContextWindow
+          : current.codexContextWindow,
       providerAutoUpdate: settings.providerAutoUpdate ?? current.providerAutoUpdate,
       hiddenProviderIds: settings.hiddenProviderIds ?? current.hiddenProviderIds,
       customProviderOrder: settings.customProviderOrder ?? current.customProviderOrder,
@@ -367,7 +371,7 @@ export function registerSystemRoutes(
   });
 
   put(routes.experiments, (context, payload) => {
-    setExperiments(deps.db, { ...getExperiments(deps.db), ...payload });
+    setExperiments(deps.db, payload);
     deps.hub.notifySystem(["config-changed"]);
     return context.json(getExperiments(deps.db));
   });

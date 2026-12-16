@@ -9,6 +9,7 @@
     "browser-harness",
     "create-loop",
     "deepapi",
-    "malware-scan"
+    "malware-scan",
+    "hosting"
   ]
 }

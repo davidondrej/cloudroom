@@ -6,7 +6,7 @@ import { loadPluginApp, renderSlot } from "@cloudroom/plugin-sdk/testing/app";
 import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 
 const app = await loadPluginApp(() => import("./app"));
-const { readCheckoutInputs } = await import("./app");
+const { checkoutBlocker, readCheckoutInputs } = await import("./app");
 
 afterEach(() => {
   cleanup();
@@ -76,9 +76,9 @@ describe("checkout inputs control", () => {
       value: null,
       onChange: vi.fn(),
     });
-    expect(
-      current.getByRole("combobox", { name: "Branch" }).textContent,
-    ).toBe("main");
+    expect(current.getByRole("combobox", { name: "Branch" }).textContent).toBe(
+      "main",
+    );
     cleanup();
     const picked = renderSlot(inputsSlot(), {
       projectId: "project-1",
@@ -86,9 +86,9 @@ describe("checkout inputs control", () => {
       value: { branch: { kind: "existing", name: "release" } },
       onChange: vi.fn(),
     });
-    expect(
-      picked.getByRole("combobox", { name: "Branch" }).textContent,
-    ).toBe("release");
+    expect(picked.getByRole("combobox", { name: "Branch" }).textContent).toBe(
+      "release",
+    );
   });
 
   it("groups branches by where they live and checks out a GitHub-only one", async () => {
@@ -157,7 +157,9 @@ describe("checkout inputs control", () => {
       { branchesState: { branches: ["main", "release"] } },
     );
     fireEvent.click(cleared.getByRole("combobox", { name: "Branch" }));
-    fireEvent.click(await cleared.findByRole("button", { name: /^main\s*current$/ }));
+    fireEvent.click(
+      await cleared.findByRole("button", { name: /^main\s*current$/ }),
+    );
     expect(onChange).toHaveBeenLastCalledWith({
       status: "ready",
       value: { path: "/srv/other-checkout" },
@@ -237,5 +239,34 @@ describe("checkout inputs control", () => {
       readCheckoutInputs({ branch: { kind: "named", name: "main" } }),
     ).toEqual({ path: null, branch: null });
     expect(readCheckoutInputs("main")).toEqual({ path: null, branch: null });
+  });
+
+  it("prioritizes active rebase and detached/unborn HEAD over dirty state in checkoutBlocker", () => {
+    expect(
+      checkoutBlocker({
+        isGit: true,
+        unborn: false,
+        detached: true,
+        dirty: true,
+        currentBranch: null,
+        operation: { kind: "rebase", hasConflicts: false },
+      }),
+    ).toEqual({
+      label: "Rebase",
+      reason: "Checkout blocked by an in-progress rebase",
+    });
+    expect(
+      checkoutBlocker({
+        isGit: true,
+        unborn: false,
+        detached: true,
+        dirty: true,
+        currentBranch: null,
+        operation: { kind: "none" },
+      }),
+    ).toEqual({
+      label: "Detached",
+      reason: "Checkout blocked while HEAD is detached",
+    });
   });
 });

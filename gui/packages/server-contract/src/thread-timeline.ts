@@ -200,6 +200,8 @@ export const timelineNonOperationSystemRowSchema =
     systemKind: z.enum(["debug", "error", "reconnect"]),
     /** The provider's plan or usage limit stopped the turn. */
     planLimit: z.boolean().optional(),
+    /** The agent that stopped here, even if a later turn preceded the switch. */
+    planLimitProvider: z.string().optional(),
     /** The provider refused the work (say OpenAI's cybersecurity filter); it gets the same card to continue elsewhere. */
     refusal: z.boolean().optional(),
     /** Google had no capacity for the model (Antigravity's 503 retries); not a stop. */

@@ -1,5 +1,5 @@
 import { createContext, useContext, type ReactNode } from "react";
-import type { Nodes, Parent, RootContent, Text } from "mdast";
+import type { Link, Nodes, Parent, RootContent, Text } from "mdast";
 import type {
   PluginMessageDirectiveProps,
   RoomNavigate,
@@ -11,10 +11,13 @@ import {
   type ResolvedMessageDirective,
 } from "@/lib/plugin-slot-resolvers.js";
 import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots.js";
+import { isWindowsDriveLocalFilePath } from "./markdown-local-file-link.js";
 
 export const MESSAGE_DIRECTIVE_MOUNT_LIMIT = 32;
 
 const NON_NEGATIVE_INT_RE = /^\d+$/u;
+const CODEX_FILE_CITATION = "codex-file-citation";
+const URL_WITH_AUTHORITY_RE = /^[a-z][a-z\d+.-]*:\/\//iu;
 
 export type MessageDirectiveRegistry = ReadonlyMap<
   string,
@@ -77,6 +80,9 @@ export const EMPTY_MOUNTED_MESSAGE_DIRECTIVES: readonly MountedMessageDirective[
 export const MessageDirectiveMountsContext = createContext<
   readonly MountedMessageDirective[]
 >(EMPTY_MOUNTED_MESSAGE_DIRECTIVES);
+
+export const EMPTY_MESSAGE_DIRECTIVE_REGISTRY: MessageDirectiveRegistry =
+  new Map();
 
 const MessageDirectiveRegistryContext =
   createContext<MessageDirectiveRegistry | null>(null);
@@ -162,6 +168,24 @@ function asDirectiveNode(node: unknown): RawDirectiveNode | null {
     : null;
 }
 
+// Codex cites files and connector outputs (Google Docs, Sheets) as
+// `:codex-file-citation{path="…" purpose="…"}` (#4474). The path becomes the
+// link a Markdown link to it would be; a citation without one shows nothing.
+function codexFileCitationLink(
+  attributes: Readonly<Record<string, string>>,
+): Link | null {
+  const raw = attributes.path?.trim() ?? "";
+  if (raw === "") return null;
+  const path = isWindowsDriveLocalFilePath(raw)
+    ? raw.replaceAll("\\", "/")
+    : raw;
+  // A cited path is literal, but link routing decodes it: keep `%` as is.
+  const url = URL_WITH_AUTHORITY_RE.test(path)
+    ? path
+    : path.replaceAll("%", "%25");
+  return { type: "link", url, children: [{ type: "text", value: path }] };
+}
+
 function appendPlainText(out: Parent["children"], text: string): void {
   const last = out[out.length - 1];
   if (isPlainTextNode(last)) {
@@ -187,7 +211,7 @@ export function remarkMessageDirectives({
       typeof file?.value === "string" ? file.value : String(file?.value ?? "");
     mounts.length = 0;
 
-    const walk = (parent: Parent): void => {
+    const walk = (parent: Parent, inLink = false): void => {
       const children = parent.children;
       let out: Parent["children"] | null = null;
       let mergeNextText = false;
@@ -206,6 +230,21 @@ export function remarkMessageDirectives({
             name,
             attributes,
           );
+          // Without `{…}`, the name is prose or a citation still streaming in.
+          if (name === CODEX_FILE_CITATION && source.trimEnd().endsWith("}")) {
+            mergeNextText = false;
+            const link = codexFileCitationLink(attributes);
+            if (link === null) continue;
+            // A link can't hold another link: inside one, keep the path as text.
+            const node =
+              directive.type === "leafDirective"
+                ? { type: "paragraph", children: [link] }
+                : inLink
+                  ? link.children[0]
+                  : link;
+            out.push(node as Parent["children"][number]);
+            continue;
+          }
 
           if (directive.type === "textDirective") {
             appendPlainText(out, source);
@@ -245,7 +284,10 @@ export function remarkMessageDirectives({
 
         mergeNextText = false;
         if ("children" in child && Array.isArray(child.children)) {
-          walk(child as Parent);
+          walk(
+            child as Parent,
+            inLink || child.type === "link" || child.type === "linkReference",
+          );
         }
         if (out !== null) out.push(child);
       }

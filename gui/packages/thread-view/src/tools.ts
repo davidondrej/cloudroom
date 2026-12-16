@@ -937,18 +937,20 @@ function upsertFileEditEvent(
       }
     }
 
-    // Replace existing rows for this callId cleanly at original position (O(1) when new)
+    // Replace this call's rows at the first one's position. Each row object is in state.rows
+    // once, and a call's rows are usually one block: walking it newest first finds each row
+    // just before the last one removed, so only a miss scans (#2898).
     let firstIdx = -1;
-    if (allExisting.length > 0) {
-      const existingRowSet = new Set(
-        allExisting
-          .map((r) => r.row)
-          .filter((r): r is NonNullable<typeof r> => r !== null),
-      );
-      if (existingRowSet.size > 0) {
-        firstIdx = state.rows.findIndex((r) => existingRowSet.has(r as never));
-        state.rows = state.rows.filter((r) => !existingRowSet.has(r as never));
-      }
+    let hint = state.rows.length - 1;
+    for (let i = allExisting.length - 1; i >= 0; i -= 1) {
+      const row = allExisting[i]!.row;
+      if (row === null) continue;
+      const idx =
+        hint >= 0 && state.rows[hint] === row ? hint : state.rows.indexOf(row);
+      if (idx === -1) continue;
+      state.rows.splice(idx, 1);
+      hint = idx - 1;
+      if (firstIdx === -1 || idx < firstIdx) firstIdx = idx;
     }
     const nextAll = [...foreign, ...nextCompatible];
     const nextRows: (TimelineFileChangeWorkRow | FileEditApprovalRow)[] = [];

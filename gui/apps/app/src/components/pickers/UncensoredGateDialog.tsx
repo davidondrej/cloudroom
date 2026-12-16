@@ -14,7 +14,7 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { sdk } from "@/lib/sdk";
-import { billingUrl, reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { billingUrl, inNativeApp, reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 
 export type UncensoredGateState =
   | { kind: "signed_out" }
@@ -198,7 +198,14 @@ export function UncensoredGateDialog({
               {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
             </div>
             <DialogFooter className="sm:items-center sm:justify-between">
-              <span className="text-xs text-muted-foreground">1,850 credits / $1</span>
+              <a
+                href="https://www.cloudroom.dev/docs/cloud-credits#uncensored-models"
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-muted-foreground underline underline-offset-2"
+              >
+                Model pricing
+              </a>
               <div className="flex items-center gap-2">
                 <Button type="button" variant="ghost" onClick={handleDismiss} disabled={busy}>
                   Cancel
@@ -263,7 +270,8 @@ export function UncensoredGateDialog({
                 </div>
               </div>
             </div>
-            <DialogFooter>
+            {/* No purchase links in the native app (App Review 3.1.3(f)). */}
+            {!inNativeApp() && <DialogFooter>
               <Button type="button" asChild>
                 <a
                   href={billingUrl("uncensored_gate")}
@@ -278,14 +286,14 @@ export function UncensoredGateDialog({
                   <Icon name="ArrowUpRight" className="size-3.5" aria-hidden />
                 </a>
               </Button>
-            </DialogFooter>
+            </DialogFooter>}
           </>
         ) : gate?.kind === "signed_out" ? (
           <>
             <DialogHeader>
               <DialogTitle>Sign in to use Uncensored</DialogTitle>
               <DialogDescription>
-                Uncensored uses your Cloudroom account and Cloud Credits (1,850 credits per $1).
+                Uncensored uses Cloud Credits. Rates vary by model.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>

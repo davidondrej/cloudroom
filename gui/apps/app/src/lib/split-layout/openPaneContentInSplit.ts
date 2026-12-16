@@ -6,45 +6,59 @@ import {
   replacePaneContent,
   setFocus,
   splitPane,
-  type PaneContent,
-  type SplitLayout,
-} from "./index";
+} from "./ops";
+import type { PaneContent, SplitLayout } from "./types";
 
-interface SplitLayoutStore {
+type RouteNavigator = (
+  route: string,
+  options?: { replace?: boolean },
+) => void | Promise<void>;
+
+export interface SplitLayoutStore {
   get(atom: typeof splitLayoutAtom): SplitLayout | null;
   set(atom: typeof splitLayoutAtom, value: SplitLayout): void;
 }
 
 export interface OpenPaneContentInSplitArgs {
   store: SplitLayoutStore;
-  navigate: (
-    route: string,
-    options?: { replace?: boolean },
-  ) => void | Promise<void>;
+  navigate: RouteNavigator;
   content: PaneContent;
   route: string;
   enabled: boolean;
 }
 
-export function openPaneContentInSplit({
-  store,
-  navigate,
-  content,
-  route,
-  enabled,
-}: OpenPaneContentInSplitArgs): void {
-  const layout = store.get(splitLayoutAtom);
-  if (!enabled || layout === null) {
-    void navigate(route);
+function planOpenTransition(
+  current: SplitLayout,
+  content: PaneContent,
+): { layout: SplitLayout; replaceHistory: boolean } {
+  const match = findPaneByContent(current.root, content);
+  if (match !== null) {
+    return {
+      layout: setFocus(current, match.paneId),
+      replaceHistory: true,
+    };
+  }
+  const layout =
+    countPanes(current.root) >= MAX_PANES
+      ? replacePaneContent(current, current.focusedPaneId, content)
+      : splitPane(current, current.focusedPaneId, "right", content);
+  return { layout, replaceHistory: false };
+}
+
+export function openPaneContentInSplit(args: OpenPaneContentInSplitArgs): void {
+  const activeLayout = args.store.get(splitLayoutAtom);
+  if (!args.enabled || activeLayout === null) {
+    void args.navigate(args.route);
     return;
   }
-  const existing = findPaneByContent(layout.root, content);
-  const next =
-    existing !== null
-      ? setFocus(layout, existing.paneId)
-      : countPanes(layout.root) >= MAX_PANES
-        ? replacePaneContent(layout, layout.focusedPaneId, content)
-        : splitPane(layout, layout.focusedPaneId, "right", content);
-  if (next !== layout) store.set(splitLayoutAtom, next);
-  void navigate(route, existing !== null ? { replace: true } : undefined);
+
+  const outcome = planOpenTransition(activeLayout, args.content);
+  if (outcome.layout !== activeLayout) {
+    args.store.set(splitLayoutAtom, outcome.layout);
+  }
+  if (outcome.replaceHistory) {
+    void args.navigate(args.route, { replace: true });
+    return;
+  }
+  void args.navigate(args.route);
 }

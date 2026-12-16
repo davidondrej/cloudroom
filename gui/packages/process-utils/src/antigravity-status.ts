@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { execPortableFile } from "./index.js";
 
 const execFileAsync = promisify(execFile);
 const TIMEOUT_MS = 10_000;
@@ -76,16 +77,56 @@ if data is not None:
     print(json.dumps(data))
 `.trim();
 
-/** Runs `agy` briefly in a PTY with a session-only `statusLine` hook to read email and live quota buckets without
- *  spending tokens. `env` picks the login: the Accounts plugin passes an added account's HOME (docs/scopes/
- *  multiple-subscriptions.md, 35). Null when agy printed nothing, such as when it is signed out. Once agy printed the
- *  email, the read waits `quotaWaitMs` more for the quota, never past its 10 s deadline. */
+// Windows lacks the Unix PTY used below. agy 1.5.22+ can report quota without starting a conversation.
+// Index the buckets by ID so both callers can keep using their statusLine schemas (#3904).
+async function readWindowsUsage(command: string, env: NodeJS.ProcessEnv) {
+  const { stdout } = await execPortableFile(command, ["usage", "--json"], {
+    cwd: os.tmpdir(),
+    env: { ...env, ...AGY_NO_AUTO_UPDATE },
+    timeoutMs: 15_000,
+    maxBuffer: 1024 * 1024,
+  });
+  const report = JSON.parse(stdout);
+  const groups = report?.command?.data?.groups;
+  if (
+    report?.status !== "SUCCESS" ||
+    report.command?.name !== "usage" ||
+    !Array.isArray(groups)
+  ) {
+    throw new Error("Antigravity returned an invalid usage report.");
+  }
+  const quota = new Map<string, unknown>();
+  for (const group of groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      if (typeof bucket?.id !== "string" || !bucket.id || bucket.disabled)
+        continue;
+      const remaining = bucket.remaining_fraction;
+      if (typeof remaining !== "number" || remaining < 0 || remaining > 1)
+        continue;
+      // An unused window can have the Unix epoch as its reset time.
+      const reset = bucket.reset_time;
+      quota.set(bucket.id, {
+        remaining_fraction: remaining,
+        reset_time:
+          typeof reset === "string" && Date.parse(reset) > 0 ? reset : null,
+      });
+    }
+  }
+  if (!quota.size)
+    throw new Error("Antigravity did not report any usage limits.");
+  return { quota: Object.fromEntries(quota) };
+}
+
+/** Reads live quotas for the login selected by `env` (the Accounts plugin passes an added account's HOME).
+ *  On Windows `agy usage` returns only quotas. On Unix a session-only statusLine hook can also return an email.
+ *  The hook waits up to `quotaWaitMs` after the email, within a 10 s deadline, and returns null for no output. */
 export async function readAntigravityStatus(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
   quotaWaitMs = 2_000,
 ): Promise<unknown> {
-  if (process.platform === "win32") return null;
+  if (process.platform === "win32") return readWindowsUsage(command, env);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cloudroom-agy-usage-"));
   const outFile = path.join(dir, "status.json");
   try {

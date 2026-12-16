@@ -14,6 +14,12 @@ import {
   clientChannel,
   createClientDelivery,
   notificationPermission,
+  onPushOpen,
+  phonePushState,
+  reportPhoneFront,
+  turnOffPhonePush,
+  turnOnPhonePush,
+  type PhonePush,
 } from "./client.js";
 
 const BUTTON_CLASS =
@@ -55,7 +61,70 @@ function NotificationDelivery() {
   useRealtime(CLIENT_NOTIFICATION_CHANNEL, (payload) => {
     void delivery.current?.deliver(payload, enabled).catch(() => undefined);
   });
+  useEffect(() => reportPhoneFront(), []);
+  useEffect(() => onPushOpen((id) => navigate.toThread(id)), [navigate]);
   return null;
+}
+
+const PHONE_STATUS: Record<PhonePush, string | null> = {
+  unsupported: null,
+  "home-screen":
+    "To get notifications with the app closed, add Cloudroom to your Home Screen and open it from there.",
+  off: "Get a notification when a thread finishes, even with the app closed and your computer off.",
+  on: "On. Cloud threads notify this phone even with your computer off. Local threads notify it while your computer is on.",
+};
+
+function PhoneNotifications() {
+  const rpc = useRpc<typeof pushNotificationsRpcContract>();
+  const [state, setState] = useState<PhonePush>("unsupported");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  useEffect(() => {
+    void phonePushState()
+      .then(setState)
+      .catch(() => undefined);
+  }, []);
+  const status = PHONE_STATUS[state];
+  if (status === null) return null;
+  const toggle = async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await (state === "on" ? turnOffPhonePush() : turnOnPhonePush());
+      setState(await phonePushState());
+      // The Mac, if on, starts sending Local threads now, not at its next check.
+      void rpc.call("notifications.phonesChanged", {}).catch(() => undefined);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-3 text-sm">
+      <h3 className="font-medium">
+        Phone notifications when the app is closed
+      </h3>
+      <p className="text-muted-foreground" role="status">
+        {status}
+      </p>
+      {state !== "home-screen" ? (
+        <button
+          type="button"
+          className={BUTTON_CLASS}
+          disabled={busy}
+          onClick={() => void toggle()}
+        >
+          {state === "on" ? "Turn off" : "Turn on"}
+        </button>
+      ) : null}
+      {message ? (
+        <p role="status" className="text-muted-foreground">
+          {message}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 function NotificationSettings() {
@@ -150,4 +219,5 @@ export default definePluginApp((app) => {
     component: NotificationDelivery,
   });
   app.slots.settingsSection({ id: "device", component: NotificationSettings });
+  app.slots.settingsSection({ id: "phone", component: PhoneNotifications });
 });

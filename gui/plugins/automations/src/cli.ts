@@ -10,7 +10,8 @@ import {
 import { looksLikePath, permissionModeRank } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AutomationService } from "./service.js";
-import { offeredAgent, type LoopTemplate } from "../templates.js";
+import type { LoopTemplate } from "../templates.js";
+import { firstRun, readyAgents, templateAgents } from "../lib/template-agents.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import type {
   AgentEnvironment,
@@ -197,7 +198,11 @@ function formatDurationShort(ms: number): string {
 function parseLoopControls(args: ParsedArgs): {
   ifChanged?: { branch?: string } | null;
   backoff?: { maxMs: number } | null;
+  pinModel?: boolean;
 } {
+  // --pin-model keeps the exact model; --no-pin-model follows its family's newest again (ADR 20261214-222358).
+  if (boolFlag(args, "pin-model") && boolFlag(args, "no-pin-model")) throw new Error("Use --pin-model or --no-pin-model, not both.");
+  const pinModel = boolFlag(args, "pin-model") ? true : boolFlag(args, "no-pin-model") ? false : undefined;
   const hasIfChanged = args.flags.has("if-changed");
   const hasNoIfChanged = boolFlag(args, "no-if-changed");
   if (hasIfChanged && hasNoIfChanged) {
@@ -241,6 +246,7 @@ function parseLoopControls(args: ParsedArgs): {
   return {
     ...(ifChanged !== undefined ? { ifChanged } : {}),
     ...(backoff !== undefined ? { backoff } : {}),
+    ...(pinModel !== undefined ? { pinModel } : {}),
   };
 }
 
@@ -248,10 +254,12 @@ function cloudControls(args: ParsedArgs): {
   if_changed?: string | boolean | null;
   backoff?: boolean | null;
   max_interval?: string;
+  pin_model?: boolean;
 } {
-  const { ifChanged, backoff } = parseLoopControls(args);
+  const { ifChanged, backoff, pinModel } = parseLoopControls(args);
   const rawMax = optionalFlag(args, "max-interval");
   return {
+    ...(pinModel !== undefined ? { pin_model: pinModel } : {}),
     ...(ifChanged !== undefined
       ? { if_changed: ifChanged === null ? null : (ifChanged.branch ?? true) }
       : {}),
@@ -358,7 +366,7 @@ function parseLimit(args: ParsedArgs, fallback: number): number {
 
 /** `create --template ID`: the template fills every setting the flags leave out, like the Templates tab: a Cloud loop
  *  on paid plans (Local by default on Free so scheduled runs don't burn the 10/month Cloud cap), and the template's
- *  agent when it is set up here, else the project's default agent. A Local loop's environment and model read come back,
+ *  first connected agent for that destination. A Local loop's environment and model read come back,
  *  so creating it resolves the one and its model check reuses the other (#3907). */
 async function applyTemplate(
   room: Pick<RoomPluginApi, "sdk">,
@@ -367,7 +375,7 @@ async function applyTemplate(
   ceiling: PermissionMode | undefined,
   catalog: TemplatesCatalogReader,
 ): Promise<
-  | { environment: AgentEnvironment; models: OfferedModelsRead | null }
+  | { environment: AgentEnvironment; models: OfferedModelsRead | null; permissionCeiling: PermissionMode }
   | undefined
 > {
   if (!args.flags.has("template")) return undefined;
@@ -392,10 +400,6 @@ async function applyTemplate(
   if (local) args.flags.set("local", true);
   else args.flags.set("cloud", true);
   const projectId = requireFlag(args, "project");
-  const [providers, defaults] = await Promise.all([
-    room.sdk.providers.list().catch(() => []),
-    room.sdk.projects.defaultExecutionOptions({ projectId }).catch(() => null),
-  ]);
   const callerPickedAgent = ["agent", "provider", "model", "reasoning", "service-tier"].some((name) =>
     args.flags.has(name),
   );
@@ -411,42 +415,21 @@ async function applyTemplate(
         ? read
         : (providerId: string) =>
             room.sdk.providers.models({ providerId, projectId });
-  const availableTurns =
-    template.agents &&
-    (await Promise.all(
-      template.agents
-        .filter((candidate) =>
-          providers.some(
-            (provider) =>
-              provider.id === candidate.providerId && provider.available,
-          ),
-        )
-        .map((candidate) =>
-          models ? offeredAgent(candidate, models) : candidate,
-        ),
-    ));
-  const turns =
-    availableTurns && availableTurns.length >= 2
-      ? availableTurns
-      : defaults === null && template.agents && template.agents.length >= 2
-        ? template.agents
-        : undefined;
-  const ownAgent = providers.some(
-    (provider) => provider.id === template.providerId && provider.available,
-  );
-  const fallbackSingle = availableTurns?.length === 1 ? availableTurns[0]! : null;
-  const agent =
-    fallbackSingle
-      ? {
-          providerId: fallbackSingle.providerId,
-          model: fallbackSingle.model,
-          reasoningLevel: fallbackSingle.reasoningLevel ?? template.reasoningLevel,
-        }
-      : ownAgent
-        ? models
-          ? await offeredAgent(template, models)
-          : template
-        : (defaults ?? template);
+  const [ready, defaults] = await Promise.all([
+    readyAgents(room.sdk, !local, environment && providerRoutingForEnvironment(environment)),
+    room.sdk.projects.defaultExecutionOptions({ projectId }),
+  ]);
+  const provider = flag(args, "provider");
+  const explicit = parseAgents(args);
+  for (const id of explicit?.map(a => a.providerId) ?? (provider ? [provider] : [])) {
+    if (!ready.has(id)) throw new Error(`Connect ${id} ${local ? "on this computer" : "in Cloud"} before enabling this loop.`);
+  }
+  if (args.flags.has("model") && !provider && !ready.has(template.providerId))
+    throw new Error("Specify --provider with --model when the template’s agent is disconnected.");
+  const agent = explicit || (provider && args.flags.has("model"))
+    ? template
+    : await templateAgents(template, provider ? new Set([provider]) : ready, defaults, models ?? undefined);
+  const turns = agent.agents;
   const mode = defaults?.permissionMode ?? "full";
   const nonCron = ["every", "at", "in", "webhook"].some((name) =>
     args.flags.has(name),
@@ -478,12 +461,6 @@ async function applyTemplate(
     ...(!local && template.secrets !== undefined && !sameThread
       ? { secrets: template.secrets.length ? template.secrets.join(",") : "none" }
       : {}),
-    // Above a thread's own mode, the mode is left out, so creation picks the agent's highest one within it.
-    ...(local &&
-    (ceiling === undefined ||
-      permissionModeRank(mode) <= permissionModeRank(ceiling))
-      ? { "permission-mode": mode }
-      : {}),
     ...(scheduled
       ? {}
       : {
@@ -503,7 +480,9 @@ async function applyTemplate(
   for (const [name, value] of Object.entries(filled)) {
     if (!args.flags.has(name)) args.flags.set(name, value);
   }
-  return environment && { environment, models: read ?? null };
+  // An inherited default limits the choice. Only a user's explicit flag requires an exact match.
+  const permissionCeiling = ceiling && permissionModeRank(ceiling) < permissionModeRank(mode) ? ceiling : mode;
+  return environment && { environment, models: read ?? null, permissionCeiling };
 }
 
 function printTemplates(templates: readonly LoopTemplate[]): string {
@@ -1011,6 +990,7 @@ async function buildExecution(
         ),
         environment,
         ...(targetThreadId ? { targetThreadId } : {}),
+        ...(controls.pinModel ? { pinModel: true as const } : {}),
         ...(controls.ifChanged ? { ifChanged: controls.ifChanged } : {}),
         ...(controls.backoff ? { backoff: controls.backoff } : {}),
       },
@@ -1031,7 +1011,8 @@ async function buildExecution(
     args.flags.has("no-if-changed") ||
     args.flags.has("backoff") ||
     args.flags.has("max-interval") ||
-    args.flags.has("no-backoff")
+    args.flags.has("no-backoff") ||
+    args.flags.has("pin-model")
   ) {
     throw new Error("Script loops do not accept agent execution flags.");
   }
@@ -1106,6 +1087,8 @@ async function buildAgentExecutionUpdate(
     "backoff",
     "max-interval",
     "no-backoff",
+    "pin-model",
+    "no-pin-model",
   ] as const;
   if (!agentOptionNames.some((name) => args.flags.has(name))) return undefined;
 
@@ -1114,6 +1097,7 @@ async function buildAgentExecutionUpdate(
   const controls = parseLoopControls(args);
   if (controls.ifChanged !== undefined) update.ifChanged = controls.ifChanged;
   if (controls.backoff !== undefined) update.backoff = controls.backoff;
+  if (controls.pinModel !== undefined) update.pinModel = controls.pinModel;
   const agents = parseAgents(args);
   if (agents) update.agents = agents;
   if (args.flags.has("prompt")) update.prompt = requireFlag(args, "prompt");
@@ -1278,6 +1262,9 @@ function printAutomation(
     `  Mode:      ${automation.execution.mode}`,
     `  Schedule:  ${formatAutomationTrigger(automation)}`,
     `  Next run:  ${formatTimestamp(automation.nextRunAt)}`,
+    ...(automation.waitingReason
+      ? [`  Waiting:   ${automation.waitingReason}`]
+      : []),
     `  Last run:  ${formatTimestamp(automation.lastRunAt)}`,
     `  Runs:      ${automation.runCount}`,
     `  Origin:    ${automation.origin}`,
@@ -1302,7 +1289,7 @@ function printAutomation(
   if (automation.execution.mode === "agent") {
     lines.push(
       `  Provider:  ${automation.execution.providerId}`,
-      `  Model:     ${automation.execution.model}`,
+      `  Model:     ${automation.execution.model}${automation.execution.pinModel ? " (pinned)" : ""}`,
       `  Reasoning: ${automation.execution.reasoningLevel}`,
       `  Tier:      ${automation.execution.serviceTier ?? "-"}`,
       `  Permission: ${automation.execution.permissionMode}`,
@@ -1427,7 +1414,9 @@ function printAutomationTable(automations: AutomationReadResult[]): string {
             automation.id,
             automation.name,
             `P${automation.priority}`,
-            "-",
+            automation.waitingReason
+              ? `Waiting: ${automation.waitingReason}`
+              : "-",
             automation.enabled ? "yes" : "no",
             formatAutomationTrigger(automation),
             formatTimestamp(automation.nextRunAt),
@@ -1455,12 +1444,12 @@ function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
 room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
-room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
+room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--pin-model] [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
 room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
-room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
+room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Uses a connected agent. Scheduled templates run immediately, then on schedule.
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
+room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
 room-cli loop pause <loopId> --project <id>
 room-cli loop resume <loopId> --project <id>
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
@@ -1480,14 +1469,14 @@ Cloud loops run on Cloudroom's servers, even while this Mac is off: every minute
 15 minutes. A --cron run starts a fresh Cloud thread in its own sandbox from that thread's project and agent;
 --same-thread re-prompts the thread instead.
 A one-time --at/--in run re-prompts the thread; --new-thread gives it a fresh one.
-A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
+A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. A loop runs the newest model of its family (Astra, Opus, Neon) its harness lists, and --model takes the family name alone (astra); --pin-model keeps the exact one. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
 A --script/--script-file runs first (60 s), in the loop's own sandbox with fresh threads, else in the thread's:
 no output skips the run (exit 0 or 1; other exit codes fail it, 3 in a row pause it), output is added to the prompt.
 A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create prints the URL once, and each run gets
 the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
 and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
 A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
 room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...] [--allow-mac | --no-allow-mac]
 A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
 JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
@@ -1504,7 +1493,7 @@ Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts on
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1569,6 +1558,7 @@ function printCloudAutomation(a: CloudAutomation): string {
   const controls = [
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
     ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
+    ...(a.pin_model ? ["pinned model"] : []),
   ];
   const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";
   return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${mac}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
@@ -1773,7 +1763,10 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
   const one = async (request: Parameters<Cloud["automations"]>[0], verb: string) => {
     const { automation } = await cloud.automations(request);
     if (!automation) throw new Error("The website returned no loop.");
-    // The website returns an identical existing loop instead of a copy (#703).
+    // Never restart a duplicate returned by the website (#703).
+    if (request.action === "create" && args.flags.has("template") && automation.enabled &&
+        request.cron && !request.webhook && !("existing" in automation))
+      await firstRun(cloud.automations({ action: "run", id: automation.id }));
     const said = "existing" in automation ? "already exists with this name, prompt and schedule; unchanged" : verb;
     return { exitCode: 0, stdout: optionalJson(args, automation) ?? `Cloud loop ${said}\n${printCloudAutomation(automation)}` };
   };
@@ -1806,7 +1799,7 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     const schedule = boolFlag(args, "webhook") && buildTrigger(args).triggerType === "webhook" ? { webhook: true as const } : cloudSchedule(args);
     if (!schedule) throw new Error("Provide exactly one trigger flag: --cron, --at, --in, or --webhook.");
     const jev = await cloudJev(room, args, ctx, true);
-    return one({ action: "create", ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
+    return one({ action: "create", ...(args.flags.has("template") ? { experimental_template: true } : {}), ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
       ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) }, "created");
   }
   if (args.command === "update") {
@@ -2177,7 +2170,7 @@ export function registerAutomationCli(args: {
             parsed,
             ctx,
             undefined,
-            ceiling,
+            fromTemplate?.permissionCeiling ?? ceiling,
             fromTemplate?.environment,
           );
           await refuseBroaderLoop(bb, ceiling, execution);
@@ -2209,6 +2202,8 @@ export function registerAutomationCli(args: {
             ...parsePriority(parsed),
           };
           const created = await service.create(request, fromTemplate?.models);
+          if (fromTemplate && created.enabled && trigger.triggerType === "schedule")
+            await firstRun(service.run({ projectId, automationId: created.id }));
           await trackScanLoop(false);
           const json = optionalJson(parsed, created);
           const paused =

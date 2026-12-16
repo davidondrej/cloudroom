@@ -88,6 +88,13 @@ describe("@cloudroom/templates", () => {
       expect(rendered).not.toMatch(/\{\{|\n\n\n/u);
       // #2257: the "Built with Cloudroom" line goes on new PR and issue descriptions, never on reviews.
       expect(rendered).toContain("(the description only, never reviews or comments)");
+      // #4540: a bare `git pull --rebase` on a pushed branch tracking main rewrote pushed commits; pull the push branch, merge main.
+      expect(rendered).toContain(
+        "run `git pull --rebase <remote> <branch>` for the branch you push to",
+      );
+      expect(rendered).toContain(
+        "To bring main into another branch, merge it: `git pull --no-rebase origin main`. Never rebase commits you already pushed.",
+      );
     }
     // Each kind of thread gets only its own lines.
     const local = systemPrompt("local");
@@ -132,6 +139,14 @@ describe("@cloudroom/templates", () => {
     expect(cloud).toContain("a quiet wait (polling, `sleep`, a background watcher) stops after 10 minutes.");
     expect(cloud).toContain("Wait for GitHub CI with `room-cli wait ci");
     expect(cloud).not.toContain("awake for 2 hours, then stop");
+    // #4443: only Cloud threads have an MCP Sign in button; Local ones sign in with `/mcp` in that account's `claude`,
+    // started in the thread's folder (project-scoped servers) on the machine it runs on (SSH, paired).
+    expect(cloud).toContain("click Sign in above the message box.");
+    expect(local).not.toContain("above the message box");
+    expect(local).toContain(
+      "run `claude` in this thread's folder on the computer it runs on, with this thread's exact `CLAUDE_CONFIG_DIR` (if set), then `/mcp` and send the next message.",
+    );
+    expect(cloud).not.toContain("then `/mcp`");
   });
 
   it("offers Mac access and Local computer use on every platform", () => {

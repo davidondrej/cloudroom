@@ -27,7 +27,6 @@ import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { sdk } from "@/lib/sdk";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
-import { useThread } from "@/hooks/queries/thread-queries";
 import {
   getProviderIconInfo,
   getProviderIconTintStyle,
@@ -37,6 +36,11 @@ import {
   useProviderCliFix,
 } from "@/components/pickers/ModelUnavailable";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
+import {
+  checkUncensoredGate,
+  UncensoredGateDialog,
+  type UncensoredGateState,
+} from "@/components/pickers/UncensoredGateDialog";
 import { AntigravityCloudDialog } from "@/components/AntigravityCloudLogin";
 import {
   CLOUDROOM_AGENT_ID,
@@ -85,6 +89,7 @@ export function PlanLimitRow({
   rowId,
   rowAt,
   threadId,
+  limitProvider,
   switched,
   refusal = false,
   title,
@@ -96,6 +101,8 @@ export function PlanLimitRow({
   /** When the limit stopped the turn (ms). */
   rowAt: number;
   threadId: string;
+  /** The agent that hit the limit, once a later switch named it. */
+  limitProvider?: string | undefined;
   /** The thread already moved to another agent with resend: the card shows it picking up. */
   switched?: PlanLimitSwitch | undefined;
   /** The provider refused the work instead of hitting a limit. */
@@ -119,6 +126,7 @@ export function PlanLimitRow({
     primary,
     cloudroomAgent,
     cloudroomAgentMissing,
+    uncensoredAgent,
   } = usePlanLimitAgents(threadId);
   // Cloudroom Agent that isn't on this computer yet is installed by the same click, then takes over.
   const agentInstall = useProviderCliFix(
@@ -147,6 +155,18 @@ export function PlanLimitRow({
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
   const [signIn, setSignIn] = useState(false);
+  const [uncensoredGate, setUncensoredGate] =
+    useState<UncensoredGateState | null>(null);
+  const [pendingUncensored, setPendingUncensored] =
+    useState<PlanLimitAgent | null>(null);
+  const [checkingUncensored, setCheckingUncensored] = useState(false);
+  const uncensoredGenRef = useRef(0);
+  useEffect(() => {
+    uncensoredGenRef.current += 1;
+    return () => {
+      uncensoredGenRef.current += 1;
+    };
+  }, [threadId]);
   const navigate = useNavigate();
   // Kept from the click: the thread moves to `to` midway, and `from` is the agent that hit the limit.
   const [switching, setSwitching] = useState<{
@@ -196,7 +216,7 @@ export function PlanLimitRow({
         id: threadId,
         providerId: agent.providerId,
         model: agent.model,
-        reasoningLevel: agent.reasoningLevel,
+        ...(isCloud ? { reasoningLevel: agent.reasoningLevel } : {}),
         resend: true,
       },
       {
@@ -207,6 +227,24 @@ export function PlanLimitRow({
         onError: () => setSwitching(null),
       },
     );
+  };
+  const continueWithUncensored = async (agent: PlanLimitAgent) => {
+    if (checkingUncensored) return;
+    const gen = uncensoredGenRef.current;
+    setCheckingUncensored(true);
+    try {
+      const result = await checkUncensoredGate();
+      if (uncensoredGenRef.current !== gen) return;
+      // When the check can't reach the Mac, let the server enforce the gate.
+      if (result === "ready" || result.kind === "error") {
+        switchTo(agent);
+        return;
+      }
+      setPendingUncensored(agent);
+      setUncensoredGate(result);
+    } finally {
+      if (uncensoredGenRef.current === gen) setCheckingUncensored(false);
+    }
   };
   const installing = agentInstall?.installing ?? false;
   const canInstall = agentInstall !== null;
@@ -296,7 +334,7 @@ export function PlanLimitRow({
   if (!stopped) {
     return (
       <PlanLimitPastRow
-        threadId={threadId}
+        provider={limitProvider ?? thread.providerId}
         rowAt={rowAt}
         refusal={refusal}
         title={title}
@@ -345,6 +383,29 @@ export function PlanLimitRow({
   const setupFailed = setup === "failed" && !installing && !cloudroomAgent;
   // Setup keeps the button while the agent is neither missing nor listed yet.
   const offersAgent = cloudroomAgent !== null || canInstall || setup !== null;
+  const uncensoredButton = uncensoredAgent ? (
+    <SplitButton
+      logo={uncensoredAgent}
+      label="Continue with Uncensored"
+      variant={refusal ? "default" : "outline"}
+      disabled={checkingUncensored}
+      onClick={() => void continueWithUncensored(uncensoredAgent)}
+      menuLabel="Continue on"
+      moreLabel="Choose Uncensored model"
+    >
+      {uncensoredAgent.models.map((choice) => (
+        <MenuRow
+          key={choice.model}
+          logo={uncensoredAgent}
+          label={choice.modelLabel}
+          detail={choice.detail}
+          onSelect={() =>
+            void continueWithUncensored({ ...uncensoredAgent, ...choice })
+          }
+        />
+      ))}
+    </SplitButton>
+  ) : null;
 
   return (
     <div className={cn("flex flex-col gap-3 py-1", className)}>
@@ -376,8 +437,9 @@ export function PlanLimitRow({
             {busy}
           </Button>
         </div>
-      ) : canSwitch || primary || retryAt || offersAgent ? (
+      ) : canSwitch || primary || uncensoredButton || retryAt || offersAgent ? (
         <div className="flex flex-wrap items-center gap-2 pl-7">
+          {refusal ? uncensoredButton : null}
           {canSwitch ? (
             <SplitButton
               logo={self}
@@ -427,6 +489,7 @@ export function PlanLimitRow({
               onPick={switchTo}
             />
           ) : null}
+          {!refusal ? uncensoredButton : null}
           {offersAgent ? (
             <Button
               type="button"
@@ -495,6 +558,22 @@ export function PlanLimitRow({
           onConnected={() => {
             setBusy("Switching account");
             resume.mutate();
+          }}
+        />
+      ) : null}
+      {uncensoredGate ? (
+        <UncensoredGateDialog
+          gate={uncensoredGate}
+          onClose={() => {
+            setUncensoredGate(null);
+            setPendingUncensored(null);
+          }}
+          onGateChange={setUncensoredGate}
+          onConfirmed={() => {
+            const target = pendingUncensored;
+            setUncensoredGate(null);
+            setPendingUncensored(null);
+            if (target) switchTo(target);
           }}
         />
       ) : null}
@@ -720,24 +799,23 @@ export function PlanLimitSwitchedRow({
 
 /** An earlier or running plan-limit / refusal row without a switch: one quiet line, like AuthFailureRow. */
 export function PlanLimitPastRow({
-  threadId,
+  provider,
   rowAt,
   refusal = false,
   title,
   detail = null,
   className,
 }: {
-  threadId: string;
+  provider: string | undefined;
   rowAt?: number | undefined;
   refusal?: boolean | undefined;
   title?: string | undefined;
   detail?: string | null;
   className?: string;
 }) {
-  const thread = useThread(threadId).data;
   const agentOf = useAgentOf();
   const [showDetail, setShowDetail] = useState(false);
-  const providerId = pastLimitProvider(title, detail, thread?.providerId);
+  const providerId = provider ?? pastLimitProvider(title, detail);
   const agent = providerId ? agentOf(providerId) : null;
   const name = agent?.name ?? "Agent";
   const reset = refusal ? null : detailReset(detail, rowAt);
@@ -894,6 +972,7 @@ function providerNamedInLimit(text: string): string | undefined {
     return "codex";
   }
   if (/^Cursor's plan limit\b/mu.test(text)) return "acp-cursor";
+  if (/^Kimi Code failed the turn:/mu.test(text)) return "acp-kimi";
   if (/^Pi's plan limit\b/mu.test(text)) return "pi";
   if (
     /^(?:Individual|Third-party) quota reached\b/imu.test(text) ||
@@ -907,7 +986,6 @@ function providerNamedInLimit(text: string): string | undefined {
 function pastLimitProvider(
   title: string | undefined,
   detail: string | null,
-  fallback: string | undefined,
 ): string | null {
   const named =
     providerNamedInLimit(title ?? "") ?? providerNamedInLimit(detail ?? "");
@@ -916,6 +994,7 @@ function pastLimitProvider(
   const evidence = `${title ?? ""}\n${detail ?? ""}`;
   if (evidence.includes("claude.ai/settings/usage")) return "claude-code";
   if (evidence.includes("chatgpt.com/codex")) return "codex";
+  if (evidence.includes("https://www.kimi.com/settings/subscription")) return "acp-kimi";
 
   const text = (detail ?? title ?? "").trimStart();
   if (
@@ -926,14 +1005,16 @@ function pastLimitProvider(
   ) {
     return "claude-code";
   }
-  return fallback ?? null;
+  return null;
 }
 
 const FALLBACK_AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   "acp-cursor": "Cursor",
+  "acp-kimi": "Kimi Code",
   pi: "Pi",
+  uncensored: "Uncensored",
   "acp-antigravity": "Antigravity",
 };
 
@@ -974,6 +1055,8 @@ function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
 export function SplitButton({
   logo,
   label,
+  variant = "outline",
+  disabled = false,
   onClick,
   menuLabel,
   moreLabel,
@@ -981,6 +1064,8 @@ export function SplitButton({
 }: {
   logo: Logo | null;
   label: string;
+  variant?: "outline" | "default";
+  disabled?: boolean;
   onClick: () => void;
   menuLabel: string;
   moreLabel: string;
@@ -991,7 +1076,8 @@ export function SplitButton({
       <Button
         type="button"
         size="sm"
-        variant="outline"
+        variant={variant}
+        disabled={disabled}
         className="rounded-r-none"
         onClick={onClick}
       >
@@ -1003,9 +1089,15 @@ export function SplitButton({
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant={variant}
+            disabled={disabled}
             aria-label={moreLabel}
-            className="rounded-l-none border-l-0 px-1.5"
+            className={cn(
+              "rounded-l-none px-1.5",
+              variant === "default"
+                ? "border-l border-primary-foreground/20"
+                : "border-l-0",
+            )}
           >
             <Icon name="ChevronDown" className="size-3.5" aria-hidden />
           </Button>

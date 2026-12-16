@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   closeSync,
@@ -22,6 +22,7 @@ import {
 } from "./browser-harness.js";
 
 const roots: string[] = [];
+const daemons: ChildProcess[] = [];
 
 const CLOUDROOM_ROUTING_ENV = new Set([
   "ROOM_THREAD_ID",
@@ -43,6 +44,7 @@ function shimEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 afterEach(() => {
+  for (const child of daemons.splice(0)) child.kill();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -102,6 +104,29 @@ it.skipIf(process.platform === "win32").each([
 const supported =
   ["darwin", "linux"].includes(process.platform) &&
   ["arm64", "x64"].includes(process.arch);
+
+// #4496: a stand-in daemon whose command is exactly `<python> -m browser_harness.daemon[ extra]`, as ps shows a real one,
+// and whether it still runs (a stopped child shows as a zombie until Node reaps it). It ends when its stdin closes.
+// Its own session, as a real daemon's: `sh -m` turns on job control and would take over the terminal vitest runs in.
+function daemon(python: string, ...extra: string[]) {
+  const cwd = mkdtempSync(join(tmpdir(), "browser-harness-daemon-"));
+  roots.push(cwd);
+  writeFileSync(join(cwd, "browser_harness.daemon"), "read x\n");
+  const child = spawn("/bin/sh", ["-m", "browser_harness.daemon", ...extra], {
+    argv0: python,
+    cwd,
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  daemons.push(child);
+  return child;
+}
+const running = (pid?: number) =>
+  /^[^Z]/.test(
+    spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+      encoding: "utf8",
+    }).stdout.trim(),
+  );
 
 // A first run of the shim with a fake `curl` that saves where it downloads to,
 // waits `delay` seconds, then fails the checksum check, so nothing is fetched
@@ -277,6 +302,11 @@ it.skipIf(!supported).each([
       { mode: 0o755 },
     );
 
+    // #4496: an old version's daemon stops before its venv goes, and only then.
+    const old = daemon(
+      join(root, "data", "browser-harness", "0.1.13", "bin", "python"),
+    );
+
     const result = spawnSync(shim, ["--version"], {
       encoding: "utf8",
       env: shimEnv({
@@ -288,6 +318,52 @@ it.skipIf(!supported).each([
     expect(result.stderr).toContain("retrying with downloads through curl");
     expect(ok ? result.stdout : result.stderr).toContain(expected);
     expect(result.status === 0).toBe(ok);
+    await vi.waitFor(() => expect(running(old.pid)).toBe(!ok));
+  },
+);
+
+// #4496: upgrades before this removed old venvs and left their daemons running; 0.1.13's per-thread ones never exit on
+// their own. While their markers' folder is there, the shim stops other versions' daemons here once, and only those.
+it.skipIf(!supported)(
+  "stops daemons other versions here left running, once (#4496)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const bin = await installBrowserHarnessShim(join(root, "data folder"));
+    const home = join(root, "data folder", "browser-harness");
+    const venv = join(home, "0.1.16");
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    mkdirSync(join(home, "active"));
+    writeFileSync(join(venv, ".ready"), "");
+    for (const name of ["browser-harness", "python"])
+      writeFileSync(join(venv, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
+    const old = join(home, "0.1.13", "bin", "python");
+    // The current version's, one with other arguments, and the user's own browser-harness elsewhere keep running.
+    const started = [
+      daemon(old),
+      daemon(join(venv, "bin", "python")),
+      daemon(old, "x"),
+      daemon(join(root, "browser-harness", "0.1.13", "bin", "python")),
+    ];
+
+    const result = spawnSync(
+      join(bin ?? "", "browser-harness"),
+      ["--version"],
+      {
+        env: shimEnv(),
+      },
+    );
+
+    expect(result.status).toBe(0);
+    await vi.waitFor(() =>
+      expect(started.map((d) => running(d.pid))).toEqual([
+        false,
+        true,
+        true,
+        true,
+      ]),
+    );
+    expect(existsSync(join(home, "active"))).toBe(false);
   },
 );
 
@@ -519,7 +595,7 @@ it.skipIf(!supported).each([
 });
 
 it.skipIf(!supported)(
-  "a timeout names a JS dialog open on the agent's tab (#1233)",
+  "a timeout names a JS dialog on the agent's tab, and a mouse one an open <select> menu (#1233, #3763)",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
@@ -580,36 +656,80 @@ it.skipIf(!supported)(
 
     // Each row: the daemon's pending dialog ("slow": no answer, "saturated":
     // no connect), its current_tab reply ({} is a dropped reply), an explicit
-    // session, and whether the timeout names the dialog plus the longest
-    // connect timeout the dialog check used (0: no check).
+    // session, and the method that times out. Then whether the timeout names
+    // the dialog, the longest connect timeout the dialog check used (0: no
+    // check), whether it names select_option, and every request sent: the
+    // <select> hint adds none, so the next command still gets its tab-closed.
     const tab = { targetId: "T1" };
     const dialog = { frameId: "T1", type: "beforeunload" };
+    const [nav, mouse] = ["Page.navigate", "Input.dispatchMouseEvent"];
     const rows = [
-      [dialog, tab, null, "True 1"],
-      [{ ...dialog, frameId: "T2" }, tab, null, "False 1"],
-      [null, tab, null, "False 1"],
-      [dialog, tab, "S9", "False 0"],
-      ["slow", tab, null, "False 1"],
-      ["saturated", tab, null, "False 1"],
-      [{ type: "beforeunload" }, {}, null, "False 1"],
+      [
+        dialog,
+        tab,
+        null,
+        nav,
+        "True 1 False Page.navigate,pending_dialog,current_tab",
+      ],
+      [
+        { ...dialog, frameId: "T2" },
+        tab,
+        null,
+        nav,
+        "False 1 False Page.navigate,pending_dialog,current_tab",
+      ],
+      [null, tab, null, nav, "False 1 False Page.navigate,pending_dialog"],
+      [dialog, tab, "S9", nav, "False 0 False Page.navigate"],
+      ["slow", tab, null, nav, "False 1 False Page.navigate,pending_dialog"],
+      ["saturated", tab, null, nav, "False 1 False Page.navigate"],
+      [
+        { type: "beforeunload" },
+        {},
+        null,
+        nav,
+        "False 1 False Page.navigate,pending_dialog",
+      ],
+      [
+        null,
+        tab,
+        null,
+        mouse,
+        "False 1 True Input.dispatchMouseEvent,pending_dialog",
+      ],
+      [
+        dialog,
+        tab,
+        null,
+        mouse,
+        "True 1 False Input.dispatchMouseEvent,pending_dialog,current_tab",
+      ],
+      [dialog, tab, "S9", mouse, "False 0 True Input.dispatchMouseEvent"],
+      [
+        null,
+        tab,
+        null,
+        "Input.dispatchKeyEvent",
+        "False 1 False Input.dispatchKeyEvent,pending_dialog",
+      ],
     ] as const;
     const driver = [
       "import importlib.util, json, sys, types",
       'spec = importlib.util.spec_from_file_location("h", sys.argv[1])',
       "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
-      "for pending, reply, session in json.loads(sys.argv[2]):",
-      "    calls = []",
+      "for pending, reply, session, method in json.loads(sys.argv[2]):",
+      "    calls, sent = [], []",
       "    def connect(name, timeout, pending=pending):",
       "        calls.append(timeout)",
       '        if pending == "saturated" and len(calls) > 1: raise TimeoutError()',
       "        return types.SimpleNamespace(settimeout=lambda t: None, close=lambda: None), None",
       "    def request(c, token, req, pending=pending, reply=reply):",
       '        assert req.get("owner") == "thr_1"',
+      '        sent.append(req.get("method") or req["meta"])',
       '        if "method" in req or pending == "slow": raise TimeoutError()',
       '        return reply if req["meta"] == "current_tab" else {"dialog": pending}',
       "    m.ipc = types.SimpleNamespace(connect=connect, request=request)",
-      "    try: m.cdp('Page.navigate', session_id=session, url='x')",
-      "    except TimeoutError as e: print('beforeunload dialog' in str(e), max(calls[1:], default=0))",
+      "    try: m.cdp(method, session_id=session, x=1)",
+      "    except TimeoutError as e: print('beforeunload dialog' in str(e), max(calls[1:], default=0), 'select_option' in str(e), ','.join(sent))",
     ];
     const result = spawnSync(
       "python3",
@@ -617,11 +737,11 @@ it.skipIf(!supported)(
         "-c",
         driver.join("\n"),
         join(pkg, "helpers.py"),
-        JSON.stringify(rows.map((row) => row.slice(0, 3))),
+        JSON.stringify(rows.map((row) => row.slice(0, 4))),
       ],
       { encoding: "utf8" },
     );
-    expect(result.stdout.trim().split("\n")).toEqual(rows.map((row) => row[3]));
+    expect(result.stdout.trim().split("\n")).toEqual(rows.map((row) => row[4]));
   },
 );
 

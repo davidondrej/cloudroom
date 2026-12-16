@@ -44,6 +44,7 @@ import {
 import { renderTemplate } from "@cloudroom/templates";
 import { z } from "zod";
 import { describe, expect, it, vi } from "vitest";
+import { asleepSince } from "../../src/services/cloudroom/cloud-sync.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import {
   reportNextEnvironmentAttachSuccess,
@@ -469,6 +470,36 @@ describe("public thread data routes", () => {
         model: null,
         reasoningLevel: null,
       });
+    });
+  });
+
+  it("lists when a Cloud thread's sandbox fell asleep, for Thread cleanup (#4458)", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread: local } = seedThreadFixture(harness);
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      const awake = seedThread(harness.deps, { projectId: project.id });
+      for (const id of [cloud.id, awake.id]) {
+        harness.db
+          .update(threads)
+          .set({ executionTarget: "cloud" })
+          .where(eq(threads.id, id))
+          .run();
+      }
+      asleepSince.set(cloud.id, "2026-12-01T00:00:00.000Z");
+      // Left over after a Teleport to Local: a Local thread has no sandbox to sleep.
+      asleepSince.set(local.id, "2026-12-01T00:00:00.000Z");
+      try {
+        const listed = z
+          .array(threadListEntrySchema)
+          .parse(await readJson(await harness.app.request("/api/v1/threads")));
+        const row = (id: string) => listed.find((thread) => thread.id === id);
+        expect(row(cloud.id)?.asleepSince).toBe("2026-12-01T00:00:00.000Z");
+        expect(row(awake.id)).not.toHaveProperty("asleepSince");
+        expect(row(local.id)).not.toHaveProperty("asleepSince");
+      } finally {
+        asleepSince.delete(cloud.id);
+        asleepSince.delete(local.id);
+      }
     });
   });
 

@@ -100,3 +100,30 @@ it("closes a card whose request stopped waiting, never as a Deny, and keeps it t
     vi.useRealTimers();
   }
 });
+
+it("shows a Cloud thread's sandbox resize card from the website and approves the displayed target size", async () => {
+  const resizeCalls: Record<string, unknown>[] = [], shown: unknown[] = [];
+  const resizeCard = {
+    id, title: "Resize sandbox to 8 vCPU / 16 GB RAM",
+    payload: { from_vcpus: 4, from_memory_gb: 8, target_vcpus: 8, target_memory_gb: 16, target_memory_mib: 16384, extra_ram_credits_per_hour: 600, credits_left: 50_000, reason: "Build OOMed" },
+  };
+  const pendingInteractions = { requestPluginInteraction: async (args: { rendererId: string; payload: unknown }) => { shown.push(args); return { outcome: "submitted", value: { approve: true } } as PluginInteractionResult; } };
+  let failOnce = true;
+  const approvals = new GpuApprovals(
+    { pendingInteractions: pendingInteractions as never },
+    async () => ({}),
+    async (body) => {
+      resizeCalls.push(body);
+      if (body.card) return { approval: resizeCard };
+      if (failOnce) { failOnce = false; throw new Error("Turn still finishing"); }
+      return { status: "applied" };
+    },
+  );
+  approvals.followResize("thr_cloud", { sequence: 8, session_id: "cr_session", kind: "sandbox_resize_request", data: { id, target_vcpus: 4 } as never, timestamp_ms: Date.now() });
+  await vi.waitFor(() => expect(resizeCalls).toHaveLength(4));
+  expect(resizeCalls[0]).toEqual({ card: id });
+  expect(shown[0]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: resizeCard.payload }));
+  expect(shown[1]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: { ...resizeCard.payload, error: "Turn still finishing" } }));
+  expect(resizeCalls[1]).toEqual({ decide: { id, approve: true, target_vcpus: 8, target_memory_mib: 16384 } });
+  expect(resizeCalls[3]).toEqual({ decide: { id, approve: true, target_vcpus: 8, target_memory_mib: 16384 } });
+});

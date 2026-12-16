@@ -6,7 +6,6 @@ import {
   completedTurnDisplaySchema,
   describeUiPreference,
   experimentKeySchema,
-  experimentsSchema,
   isUiPreferenceKey,
   keyboardCommandIdSchema,
   parseUiPreferenceValue,
@@ -161,15 +160,12 @@ function applyTurnDisplayOverride(
   });
 }
 
-function applyExperimentToggle(
-  current: Experiments,
-  key: string,
-  raw: string,
-): Experiments {
+/** Sends only the toggled key, so the others keep following their defaults (#4567). */
+function experimentToggle(key: string, raw: string): Partial<Experiments> {
   const flag = parseBoolWord(raw);
   const keyCheck = experimentKeySchema.safeParse(key);
   if (!keyCheck.success) throw new Error(`Unknown experiment '${key}'.`);
-  return experimentsSchema.parse({ ...current, [keyCheck.data]: flag });
+  return { [keyCheck.data]: flag };
 }
 
 function assertUiPrefKey(key: string): UiPreferenceKey {
@@ -328,9 +324,8 @@ export function registerSettingsCommands(
     .action(
       action(async (key: string, value: string, opts: JsonOutputOptions) => {
         const sdk = createCliRoomSdk(getUrl());
-        const cfg = await sdk.system.config();
         const updated = await sdk.system.updateExperiments(
-          applyExperimentToggle(cfg.experiments, key, value),
+          experimentToggle(key, value),
         );
         if (outputJson(opts, updated)) return;
         console.log(`${key} updated`);

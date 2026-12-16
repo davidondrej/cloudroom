@@ -8,10 +8,18 @@ import { Switch } from "@cloudroom/shared-ui/switch";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { nativeApp } from "@/lib/native-app";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { sdk } from "@/lib/sdk";
 
 /** Counts a click for our usage events (docs/scopes/thread-share-links.md#tracking). Never blocks or fails the click. */
+/** The iOS share symbol (a box with an arrow up), which our icon set doesn't have. */
+const ShareGlyph = () => (
+  <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 3v12" /><path d="M8 7l4-4 4 4" /><path d="M8 10H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-2" />
+  </svg>
+);
+
 const clicked = (threadId: string, action: "opened" | "copied") => void fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
 }).catch(() => {});
@@ -42,7 +50,12 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
     onSuccess: (value) => {
       const created = !share.data;
       client.setQueryData(queryKey, value);
-      if (created) copy(value.url);
+      // The native app opens its share sheet, which has Copy too; elsewhere the link is copied.
+      const shareSheet = nativeApp();
+      if (created) {
+        if (shareSheet) void shareSheet.share({ url: value.url });
+        else copy(value.url);
+      }
     },
   });
   const autoUpdate = useMutation({
@@ -54,6 +67,7 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
     onSuccess: () => client.setQueryData(queryKey, null),
   });
   const link = share.data ?? null;
+  const native = nativeApp();
   const error = save.error ?? autoUpdate.error ?? stop.error;
   const busy = save.isPending || autoUpdate.isPending || stop.isPending;
   return (
@@ -76,7 +90,14 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
             <p className="flex items-center gap-2 text-sm font-medium"><Icon name="Link" className="size-4" />Share link</p>
             <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground"><Icon name="Globe" className="size-3.5" />Anyone with the link can view it.</p>
           </div>
-          {link ? (
+          {link && native ? (
+            // The native app (phone roadmap Phase 5c): one share button, the link as a quiet line, Copy as a small extra.
+            <div className="grid gap-2">
+              <p className="truncate text-xs text-muted-foreground" title={link.url}>{link.url.replace(/^https?:\/\/(www\.)?/, "")}</p>
+              <Button type="button" className="h-10 w-full gap-2" onClick={() => void native.share({ url: link.url })}><ShareGlyph />Share…</Button>
+              <button type="button" className="justify-self-center text-xs text-muted-foreground hover:text-foreground" onClick={() => { copy(link.url); clicked(threadId, "copied"); }}>Copy link</button>
+            </div>
+          ) : link ? (
             <div className="flex gap-2">
               <input
                 readOnly
@@ -112,7 +133,7 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
                   />
                 </label>
               )}
-              <div className="flex items-center gap-3 border-t border-border pt-3 text-xs">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-border pt-3 text-xs">
                 <span className="text-muted-foreground">
                   {link.canUpdate === false || link.autoUpdate ? "Updated" : "Snapshot from"} {formatRelativeTime({ timestamp: Date.parse(link.updatedAt), now: Date.now() })}
                 </span>

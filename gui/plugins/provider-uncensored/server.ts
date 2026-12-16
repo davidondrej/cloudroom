@@ -1,7 +1,7 @@
 import { defineRpcContract, type RoomPluginApi, type JsonValue } from "@cloudroom/plugin-sdk";
 
 // Uncensored harness (docs/scopes/uncensored.md, ADR 20261205-173332): Pi routed through Cloudroom to Venice AI
-// Private zero-data-retention models, billed from Cloud Credits at 1,850 credits / $1. This side registers the harness
+// Private zero-data-retention models, billed in Cloud Credits at per-model rates. This side registers the harness
 // and caches the scoped token from server memory (the server asks the website at most once a day per sign-in).
 
 export const PROVIDER_ID = "uncensored";
@@ -200,7 +200,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 5_550, output: 14_800, cachedInput: 555 },
+            creditsPer1M: { input: 5_841, output: 15_576, cachedInput: 584 },
           },
           description: "Frontier 2.8T abliterated coding & reasoning model (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
@@ -222,7 +222,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 2_220, output: 6_660, cachedInput: 67 },
+            creditsPer1M: { input: 2_252, output: 6_757, cachedInput: 68 },
           },
           description: "1.1T model for security & agentic coding (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
@@ -244,7 +244,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: false,
             zeroDataRetention: true,
-            creditsPer1M: { input: 2_775, output: 5_550, cachedInput: 555 },
+            creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
           },
           description: "744B flagship abliterated coding & reasoning model (256k ctx, ZDR)",
           supportedReasoningEfforts: [
@@ -258,7 +258,7 @@ export default function plugin(room: RoomPluginApi): void {
         },
         {
           id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
-          displayName: "DeepSeek V4.1 Flash Abliterated",
+          displayName: "DeepSeek V4.1 Flash 1017 Abliterated",
           parameterCount: "552B",
           modelInfo: {
             creator: "DeepSeek",
@@ -266,7 +266,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 222, output: 833, cachedInput: 35 },
+            creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
           },
           description: "Fast abliterated coding & reasoning (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
@@ -279,6 +279,28 @@ export default function plugin(room: RoomPluginApi): void {
           isDefault: true,
         },
         {
+          id: "uncensored/deepseek-v4-1-flash-1214-uncensored",
+          displayName: "DeepSeek V4.1 Flash 1214 Uncensored",
+          parameterCount: "552B",
+          modelInfo: {
+            creator: "DeepSeek",
+            parameters: "552B",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 468, output: 1_754, cachedInput: 74 },
+          },
+          description: "Coding and reasoning with parallel tool calls (256k ctx, vision, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
           id: "uncensored/glm-5-3-flash-uncensored",
           displayName: "GLM 5.3 Flash Uncensored",
           parameterCount: "320B",
@@ -288,7 +310,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 305, output: 1_018, cachedInput: 61 },
+            creditsPer1M: { input: 325, output: 1_082, cachedInput: 65 },
           },
           description: "Low-cost uncensored coding & agentic work (256k ctx, vision, private ZDR)",
           supportedReasoningEfforts: [
@@ -309,7 +331,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 185, output: 555, cachedInput: 19 },
+            creditsPer1M: { input: 192, output: 576, cachedInput: 19 },
           },
           description: "Fast, low-cost abliterated coding & agent model (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [

@@ -171,6 +171,10 @@ pub(super) fn profile_env(
     }
     // Cloudroom matches the Mac's Claude version (ADR 0133); Claude's own updater must not move it.
     command.env("DISABLE_AUTOUPDATER", "1");
+    // Claude's commands run in a non-login bash; Core's hook gives its first one what Codex's `bash -lc` sees (#4247).
+    if !shell {
+        command.env("CLOUDROOM_LOGIN_ENV", "1");
+    }
     // Claude prefers an API key over a subscription token, so pass only one. A key the user saved in Cloud
     // environment settings for their app must not replace the login saved here either (#1340).
     let key = fs::read_to_string(key_path(config)).unwrap_or_default();
@@ -366,6 +370,7 @@ pub(super) fn model_catalog(value: &Value) -> io::Result<Vec<super::Model>> {
                     model: name.into(),
                     reasoning_levels: levels.clone(),
                     service_tiers: Vec::new(),
+                    hidden: false,
                 });
             }
         }

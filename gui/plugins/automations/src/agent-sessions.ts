@@ -49,12 +49,20 @@ async function files(
   return times.filter((time): time is number => time !== null);
 }
 
-async function sqlite(path: string, sql: string): Promise<number[]> {
+async function sqlite(
+  path: string,
+  sql: (tables: Set<string>) => string,
+): Promise<number[]> {
   try {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      return (db.prepare(sql).all() as { at: number | null }[]).flatMap(
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as { name: string }[];
+      const query = sql(new Set(tables.map(({ name }) => name)));
+      if (!query) return [];
+      return (db.prepare(query).all() as { at: number | null }[]).flatMap(
         ({ at }) => (at ? [at < 1e11 ? at * 1000 : at] : []),
       );
     } finally {
@@ -113,10 +121,19 @@ const SOURCES: { id: string; name: string; times: () => Promise<number[]> }[] =
     {
       id: "acp-opencode",
       name: "OpenCode",
+      // OpenCode 2 uses session_v2 and copies OpenCode 1's `session` rows into it under the same IDs.
       times: () =>
         sqlite(
           join(home, ".local", "share", "opencode", "opencode.db"),
-          "SELECT time_created AS at FROM session WHERE parent_id IS NULL",
+          (tables) =>
+            [
+              tables.has("session_v2") &&
+                "SELECT time_created AS at FROM session_v2 WHERE parent_id IS NULL",
+              tables.has("session") &&
+                `SELECT time_created AS at FROM session WHERE parent_id IS NULL${tables.has("session_v2") ? " AND id NOT IN (SELECT id FROM session_v2)" : ""}`,
+            ]
+              .filter(Boolean)
+              .join(" UNION ALL "),
         ),
     },
     {
@@ -125,7 +142,8 @@ const SOURCES: { id: string; name: string; times: () => Promise<number[]> }[] =
       times: () =>
         sqlite(
           join(hermesHome(process.platform, process.env, home), "state.db"),
-          "SELECT MIN(m.timestamp) AS at FROM sessions s JOIN messages m ON m.session_id = s.id WHERE s.source NOT IN ('acp', 'cron', 'subagent', 'delegate') GROUP BY s.id",
+          () =>
+            "SELECT MIN(m.timestamp) AS at FROM sessions s JOIN messages m ON m.session_id = s.id WHERE s.source NOT IN ('acp', 'cron', 'subagent', 'delegate') GROUP BY s.id",
         ),
     },
   ];

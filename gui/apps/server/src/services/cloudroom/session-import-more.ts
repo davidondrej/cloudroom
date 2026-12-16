@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -26,7 +26,6 @@ const piBridgeDir = () =>
   process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||
   join(homedir(), ".gui-cloudroom", "pi-bridge-sessions");
 const hermesDb = () => join(hermesHome(), "state.db");
-const t3Db = () => join(process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "userdata", "statev2.sqlite");
 const T3_HARNESSES: Record<string, string> = { claudeAgent: "claude-code", codex: "codex", cursor: "acp-cursor", opencode: "acp-opencode", grok: "acp-grok", pi: "pi" };
 const T3_LEGACY_ID = "CASE r.provider_name WHEN 'claudeAgent' THEN json_extract(r.resume_cursor_json, '$.resume') ELSE json_extract(r.resume_cursor_json, '$.threadId') END";
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -49,13 +48,18 @@ export async function moreSessions(deps: AppDeps): Promise<Found[]> {
       return [];
     });
   };
-  return [...await scan("pi", piSessions), ...await scan("acp-hermes-agent", async () => hermesSessions()), ...await scan("t3code", async () => t3Sessions()), ...await scan("conductor", async () => conductorSessions())];
+  return [...await scan("pi", piSessions), ...await scan("acp-hermes-agent", async () => hermesSessions()), ...await scan("conductor", async () => conductorSessions())];
 }
 
 export async function moreTurns(session: Found): Promise<Turn[]> {
   if (session.harness === "pi") return piTurns(session.path);
   if (session.harness === "conductor") return conductorTurns(await conductorEvents(session));
-  return session.harness === "t3code" ? t3Turns(session.path, session.id) : hermesTurns(session.path, session.id);
+  if (session.harness !== "t3code") return hermesTurns(session.path, session.id);
+  try {
+    return t3Turns(session.path, session.id);
+  } catch (error) {
+    throw new Error(t3ReadError(error), { cause: error });
+  }
 }
 
 export async function createMoreThread(deps: AppDeps, args: { hostId: string; projectId: string; session: Found; turns: Turn[]; history: StoredEventRow[] }) {
@@ -205,60 +209,78 @@ function nativeFork(session: Found, providerId: string): string | undefined {
   return native?.path && !native.moved && native.harness === providerId ? native.id : undefined;
 }
 
-export function t3Claims(deps: AppDeps): Set<string> {
-  const path = t3Db();
-  if (!existsSync(path)) return new Set();
+// SQLite waits synchronously for locks. A busy T3 database must not stall the server once per chat.
+const T3_READ_OPTIONS = { timeout: 0 };
+
+function t3ReadError(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code?.startsWith("SQLITE_BUSY") || code?.startsWith("SQLITE_LOCKED")) return "The T3 Code database is busy. Close T3 Code and try again.";
+  if (code === "EACCES" || code === "EPERM") return "Cloudroom needs permission to read your T3 Code folder.";
+  return "Cloudroom couldn’t read your T3 Code chats. Check that T3 Code can open them.";
+}
+
+export function scanT3(deps: AppDeps): { sessions: Found[]; claimed: string[]; error?: string } {
+  const dir = join(process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "userdata");
   try {
+    // T3 upgrades by copying state.sqlite. Its old copy can still contain chats deleted since then.
+    const path = [join(dir, "statev2.sqlite"), join(dir, "state.sqlite")].find((file) => statSync(file, { throwIfNoEntry: false }));
+    if (!path) return { sessions: [], claimed: [] };
     return withDb(path, (db) => {
+      const legacy = basename(path) === "state.sqlite";
       const rows = db.prepare(`
-        SELECT json_extract(payload_json, '$.driver') AS driver, json_extract(payload_json, '$.nativeThreadRef.nativeId') AS id FROM orchestration_v2_projection_provider_threads
-        UNION ALL SELECT r.provider_name, ${T3_LEGACY_ID} FROM provider_session_runtime r
+        SELECT r.provider_name AS driver, ${T3_LEGACY_ID} AS id FROM provider_session_runtime r
+        ${legacy ? "" : `UNION ALL SELECT json_extract(payload_json, '$.driver'), json_extract(payload_json, '$.nativeThreadRef.nativeId') FROM orchestration_v2_projection_provider_threads`}
       `).all() as { driver: string | null; id: string | null }[];
-      return new Set(rows.flatMap(({ driver, id }) => (driver && id && T3_HARNESSES[driver] ? [`${T3_HARNESSES[driver]}:${id}`] : [])));
-    });
+      const claimed = rows.flatMap(({ driver, id }) => (driver && id && T3_HARNESSES[driver] ? [`${T3_HARNESSES[driver]}:${id}`] : []));
+      return { sessions: t3Sessions(db, path, legacy), claimed };
+    }, T3_READ_OPTIONS);
   } catch (error) {
     deps.logger.warn({ error }, "T3 Code chat scan failed");
-    return new Set();
+    return { sessions: [], claimed: [], error: t3ReadError(error) };
   }
 }
 
-function t3Sessions(): Found[] {
-  const path = t3Db();
-  if (!existsSync(path)) return [];
-  return withDb(path, (db) => {
-    const first = (table: string, text: string) => `(SELECT ${text} FROM ${table} m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at, m.message_id LIMIT 1)`;
-    const rows = db.prepare(`
-      SELECT t.thread_id AS id, t.title, t.updated_at AS updatedAt, p.workspace_root AS root,
-        json_extract(t.payload_json, '$.worktreePath') AS worktree,
-        json_extract(pt.payload_json, '$.driver') AS driver,
-        json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') AS nativeId,
-        COALESCE(r.provider_name, json_extract(t.payload_json, '$.providerInstanceId')) AS legacyDriver,
-        ${T3_LEGACY_ID} AS legacyNativeId,
-        COALESCE(${first("orchestration_v2_projection_messages", "json_extract(m.payload_json, '$.text')")}, ${first("projection_thread_messages", "m.text")}) AS first
-      FROM orchestration_v2_projection_threads t
-      JOIN projection_projects p ON p.project_id = t.project_id
-      LEFT JOIN orchestration_v2_projection_provider_threads pt ON pt.provider_thread_id = t.active_provider_thread_id
-      LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
-      WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL
-        AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
-    `).all() as { id: string; title: string; updatedAt: string; root: string; worktree: string | null; driver: string | null; nativeId: string | null; legacyDriver: string | null; legacyNativeId: string | null; first: unknown }[];
-    return compact(rows.map((row): Found | null => {
-      const first = typeof row.first === "string" ? row.first.trim() : "";
-      const updatedAt = Date.parse(row.updatedAt);
-      if (!first || Number.isNaN(updatedAt)) return null;
-      const [driver, nativeId] = row.driver ? [row.driver, row.nativeId] : [row.legacyDriver, row.legacyNativeId];
-      const harness = driver ? T3_HARNESSES[driver] : undefined;
-      const moved = row.worktree !== null && !existsSync(row.worktree);
-      const native = harness ? { harness, ...(nativeId ? { id: nativeId } : {}), ...(moved ? { moved } : {}) } : undefined;
-      return { harness: "t3code", id: row.id, title: shorten(row.title || first), cwd: moved ? row.root : row.worktree ?? row.root, updatedAt, path, ...(native ? { native } : {}) };
-    }));
-  });
+function t3Sessions(db: Database.Database, path: string, legacy: boolean): Found[] {
+  const first = (table: string, text: string) => `(SELECT ${text} FROM ${table} m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at, m.message_id LIMIT 1)`;
+  const rows = db.prepare(legacy ? `
+    SELECT t.thread_id AS id, t.title, t.updated_at AS updatedAt, p.workspace_root AS root,
+      t.worktree_path AS worktree, r.provider_name AS driver, ${T3_LEGACY_ID} AS nativeId,
+      ${first("projection_thread_messages", "m.text")} AS first
+    FROM projection_threads t
+    JOIN projection_projects p ON p.project_id = t.project_id
+    LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
+    WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL
+  ` : `
+    SELECT t.thread_id AS id, t.title, t.updated_at AS updatedAt, p.workspace_root AS root,
+      json_extract(t.payload_json, '$.worktreePath') AS worktree,
+      json_extract(pt.payload_json, '$.driver') AS driver,
+      json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') AS nativeId,
+      COALESCE(r.provider_name, json_extract(t.payload_json, '$.providerInstanceId')) AS legacyDriver,
+      ${T3_LEGACY_ID} AS legacyNativeId,
+      COALESCE(${first("orchestration_v2_projection_messages", "json_extract(m.payload_json, '$.text')")}, ${first("projection_thread_messages", "m.text")}) AS first
+    FROM orchestration_v2_projection_threads t
+    JOIN projection_projects p ON p.project_id = t.project_id
+    LEFT JOIN orchestration_v2_projection_provider_threads pt ON pt.provider_thread_id = t.active_provider_thread_id
+    LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
+    WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL
+      AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+  `).all() as { id: string; title: string; updatedAt: string; root: string; worktree: string | null; driver: string | null; nativeId: string | null; legacyDriver?: string | null; legacyNativeId?: string | null; first: unknown }[];
+  return compact(rows.map((row): Found | null => {
+    const first = typeof row.first === "string" ? row.first.trim() : "";
+    const updatedAt = Date.parse(row.updatedAt);
+    if (!first || Number.isNaN(updatedAt)) return null;
+    const [driver, nativeId] = row.driver ? [row.driver, row.nativeId] : [row.legacyDriver, row.legacyNativeId];
+    const harness = driver ? T3_HARNESSES[driver] : undefined;
+    const moved = row.worktree !== null && !existsSync(row.worktree);
+    const native = harness ? { harness, ...(nativeId ? { id: nativeId } : {}), ...(moved ? { moved } : {}) } : undefined;
+    return { harness: "t3code", id: row.id, title: shorten(row.title || first), cwd: moved ? row.root : row.worktree ?? row.root, updatedAt, path, ...(native ? { native } : {}) };
+  }));
 }
 
 function t3Turns(path: string, id: string): Turn[] {
   return withDb(path, (db) => {
     const read = (table: string, text: string) => db.prepare(`SELECT role, ${text} AS text, created_at AS at FROM ${table} WHERE thread_id = ? AND role IN ('user', 'assistant') ORDER BY created_at, message_id`).all(id) as { role: string; text: unknown; at: string }[];
-    const v2 = read("orchestration_v2_projection_messages", "json_extract(payload_json, '$.text')");
+    const v2 = basename(path) === "state.sqlite" ? [] : read("orchestration_v2_projection_messages", "json_extract(payload_json, '$.text')");
     const v1 = read("projection_thread_messages", "text");
     const turns: Turn[] = [];
     for (const row of v1.length > v2.length ? v1 : v2) {
@@ -269,7 +291,7 @@ function t3Turns(path: string, id: string): Turn[] {
       else turns.at(-1)?.replies.push({ at, text });
     }
     return turns;
-  });
+  }, T3_READ_OPTIONS);
 }
 
 export function conductorClaims(deps: AppDeps): Set<string> {
@@ -551,8 +573,8 @@ async function repoFolders(deps: AppDeps): Promise<Map<string, string>> {
   return folders;
 }
 
-function withDb<T>(path: string, read: (db: Database.Database) => T): T {
-  const db = new Database(path, { readonly: true, fileMustExist: true });
+function withDb<T>(path: string, read: (db: Database.Database) => T, options: { timeout?: number } = {}): T {
+  const db = new Database(path, { ...options, readonly: true, fileMustExist: true });
   try {
     return read(db);
   } finally {

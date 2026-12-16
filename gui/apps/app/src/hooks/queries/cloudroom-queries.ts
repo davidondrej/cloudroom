@@ -12,7 +12,7 @@ import { sdk } from "@/lib/sdk";
 import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queries/query-keys";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { appToast } from "@/components/ui/app-toast";
-import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-errors";
+import { getMutationErrorMessage, shouldShowMutationErrorToast, showMutationErrorToast } from "@/lib/mutation-errors";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 import { checkStrikeSoon } from "@/lib/popups";
 
@@ -57,6 +57,7 @@ export const cloudroomStatusSchema = z.object({
     models: z.array(z.object({ model: z.string(), reasoning_levels: z.array(z.string()), service_tiers: z.array(z.string()).optional() })).nullable().optional(),
     service_tier: z.boolean().default(false),
     steer: z.boolean().optional(),
+    set_model: z.boolean().optional(),
     idle_set_model: z.boolean().optional(),
     compact: z.boolean().optional(),
     rewind: z.boolean().optional(),
@@ -70,6 +71,21 @@ const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "acp-cursor
 export function cloudHarness(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined) {
   const id = harness === undefined ? undefined : (CORE_HARNESS_IDS[harness] ?? harness);
   return status?.harnesses?.find((item) => item.id === id);
+}
+
+/** Whether a Cloud thread can queue a same-harness model swap in its live session instead of replacing it.
+ *  Never gates on Cloud login/ready state: when capabilities haven't loaded yet, preserves Claude/Hermes `set_model`. */
+export function canCloudChangeModelInSession(
+  status: z.infer<typeof cloudroomStatusSchema> | undefined,
+  providerId: string,
+  sessionId: string | null | undefined,
+): boolean {
+  if (!sessionId) return false;
+  const profile = cloudHarness(status, providerId);
+  if (profile !== undefined) {
+    return Boolean(profile.set_model);
+  }
+  return providerId === "claude-code" || providerId === "acp-hermes-agent";
 }
 
 const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero"]);
@@ -433,15 +449,34 @@ export function useTeleportThread(threadId: string) {
   });
 }
 
-export function useTeleportLocal(threadId: string) {
+export function useTeleportLocal(
+  threadId: string,
+  handoff?: { threadName: string; computer: string; openThread: () => void },
+) {
   const client = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationKey: ["cloudroom", "teleport-local", threadId],
-    meta: { errorMessage: "Could not teleport to Local" },
+    meta: handoff ? { showErrorToast: false } : { errorMessage: "Could not teleport to Local" },
     mutationFn: () => sdk.cloudroom.teleportLocal(threadId),
-    onSuccess: ({ conflicts }) => appToast.success(conflicts ? `Moved to this computer. ${conflicts} files could not be merged safely; the cloud versions are in .cloudroom/teleport/.` : "Moved to this computer."),
+    // The handoff dialog unmounts immediately, so its notifications must outlive the button.
+    onSuccess: ({ conflicts }) => {
+      appToast.success(handoff ? `${handoff.threadName} moved to ${handoff.computer}.` : "Moved to this computer.", {
+        className: handoff ? "room-handoff-toast" : undefined,
+        description: conflicts ? `${conflicts} ${conflicts === 1 ? "file" : "files"} could not be merged safely. See .cloudroom/teleport/ for the cloud copies.` : undefined,
+        action: handoff ? { label: "Open thread", onClick: handoff.openThread } : undefined,
+      });
+    },
+    onError: (error) => {
+      if (!handoff || !shouldShowMutationErrorToast(error)) return;
+      appToast.error(`Could not move ${handoff.threadName} to ${handoff.computer}.`, {
+        className: "room-handoff-toast",
+        description: getMutationErrorMessage({ error, fallbackMessage: "Could not teleport to Local." }),
+        action: { label: "Retry", onClick: () => mutation.mutate() },
+      });
+    },
     onSettled: () => client.invalidateQueries(),
   });
+  return mutation;
 }
 
 export function useTeleportDirection(thread: Pick<Thread, "id" | "teleport" | "teleportLocalStep">): "cloud" | "local" | null {

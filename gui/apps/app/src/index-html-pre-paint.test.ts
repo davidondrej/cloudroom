@@ -66,8 +66,8 @@ describe("index.html pre-paint script", () => {
     document.body.innerHTML = "";
   });
 
-  it("extracts the three inline scripts from index.html", () => {
-    expect(extractInlineScripts(indexHtml)).toHaveLength(3);
+  it("extracts the four inline scripts from index.html", () => {
+    expect(extractInlineScripts(indexHtml)).toHaveLength(4);
   });
 
   it("adds the dark class before paint when the stored preference is dark", () => {
@@ -178,5 +178,54 @@ describe("index.html pre-paint script", () => {
     expect(localStorage.getItem("bb.big-cache")).toBeNull();
     expect(localStorage.getItem("room.root-compose.project-id")).toBe("proj_1");
     expect(localStorage.getItem("room.storageMigrated.v1")).toBe("1");
+  });
+
+  it("drops the saved code and reloads once when a module doesn't fit before React mounts", async () => {
+    let reloaded = Promise.withResolvers<void>();
+    const reload = vi.fn(() => reloaded.resolve());
+    vi.stubGlobal("location", { ...window.location, reload });
+    const dropped: string[] = [];
+    vi.stubGlobal("caches", {
+      delete: async (name: string) => dropped.push(name),
+      open: async (name: string) => ({
+        delete: async (key: string) => dropped.push(`${name}${key}`),
+      }),
+    });
+    sessionStorage.clear();
+    runInlineScripts();
+    const mismatch = () =>
+      window.dispatchEvent(
+        new ErrorEvent("error", {
+          message: "SyntaxError: Importing binding name 'a' is not found.",
+        }),
+      );
+
+    mismatch();
+    await reloaded.promise;
+    expect(dropped.sort()).toEqual([
+      "cloudroom-assets",
+      "cloudroom-plugins",
+      "cloudroom-shell/",
+    ]);
+    // Within the minute it never starts again, and once React has mounted the boundary owns it.
+    mismatch();
+    sessionStorage.clear();
+    document.getElementById("root")!.append(document.createElement("div"));
+    mismatch();
+    expect(dropped).toHaveLength(3);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // On the relay's page for an asleep Mac only the app's files can come back: plugins and the saved page stay.
+    dropped.length = 0;
+    reloaded = Promise.withResolvers<void>();
+    document.getElementById("root")!.replaceChildren();
+    document.head.insertAdjacentHTML(
+      "beforeend",
+      '<meta name="cloudroom-mac-offline" content="1">',
+    );
+    mismatch();
+    await reloaded.promise;
+    expect(dropped).toEqual(["cloudroom-assets"]);
+    vi.unstubAllGlobals();
   });
 });

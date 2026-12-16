@@ -6,6 +6,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { COMPUTER } from "@cloudroom/domain";
 import { SettingsRow, SettingsRowList, SettingsSection } from "@/components/ui/settings-section";
 import { sdk } from "@/lib/sdk";
+import { isPhoneRelay, signOutPhone } from "@/cloud/cloud-mode";
+import { viewingOtherMac } from "@/cloud/mac-connection";
 import { useClipboardCopy } from "@/lib/clipboard";
 import { useCloudroomAccount, useSignInLinkOpener } from "@/hooks/queries/cloudroom-queries";
 import { MacAccessMenuItems, useMacAccessLevel, MAC_ACCESS_TITLE } from "@/components/sidebar/MacAccessChip";
@@ -141,7 +143,8 @@ export function MacAccessSection() {
 // The confirm step keeps sign-out from being a single stray click.
 export function SignOutDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const refresh = useRefreshCloudroom();
-  const logout = useMutation({ mutationFn: () => sdk.cloudroom.logout(), onSuccess: async () => { onOpenChange(false); window.dispatchEvent(new Event("cloudroom:signed-out")); await refresh(); } });
+  // A phone signs only itself out at the relay, with its Mac on or off: the Mac's logout would sign the Mac out.
+  const logout = useMutation({ mutationFn: () => isPhoneRelay() && !viewingOtherMac() ? signOutPhone() : sdk.cloudroom.logout(), onSuccess: async () => { onOpenChange(false); window.dispatchEvent(new Event("cloudroom:signed-out")); await refresh(); } });
   const resetLogout = logout.reset;
   useEffect(() => { if (open) resetLogout(); }, [open, resetLogout]);
   return <ConfirmDeleteDialog open={open} onOpenChange={onOpenChange}>

@@ -4,6 +4,7 @@ import {
   findStoredEventRow,
   getEnvironment,
   getLatestCompletedThreadContextClearSequence,
+  getLatestStoredThreadEventOfTypes,
   getThread,
   setThreadExecutionOverride,
   threadHasProviderSession,
@@ -12,9 +13,11 @@ import {
 } from "@cloudroom/db";
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
+  isStandaloneBuiltinCompactCommand,
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
+  type PermissionMode,
   type PromptInput,
   type ReasoningLevel,
   type Thread,
@@ -45,11 +48,13 @@ import {
   getLastProviderThreadId,
 } from "./thread-events.js";
 import { resolveHarnessSwitchOverride } from "./thread-execution-override.js";
+import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import { acceptThreadSendRequest } from "./thread-send-request.js";
 import { cancelRetriesForExplicitStop, retryFailedTurn } from "./turn-retry.js";
-import { loadFailedTurn, type FailedTurnRecord } from "./turn-failed.js";
+import { loadFailedTurn, retryChain, type FailedTurnRecord } from "./turn-failed.js";
 import {
+  ANTIGRAVITY_MEDIA_BUDGET_ERROR,
   lastTurnReasoningLevel,
   MISSING_SESSION_ERROR,
   messagesFromRows,
@@ -277,7 +282,12 @@ async function switchThenResend(
     );
     if (run.late) throw switchTimeout();
     run.step = "validate";
-    requireReady(deps, thread, target);
+    const permissionMode = resolveExistingThreadPermissionMode(
+      deps,
+      thread.id,
+      { providerId: target.providerId },
+    );
+    requireReady(deps, thread, target, permissionMode);
     const environment = thread.environmentId
       ? getEnvironment(deps.db, thread.environmentId)
       : null;
@@ -326,13 +336,14 @@ function requireReady(
   deps: LoggedPendingInteractionWorkSessionDeps,
   thread: Thread,
   target: HarnessSwitch,
+  permissionMode: PermissionMode,
 ): void {
   try {
     deps.providerRegistry.get(target.providerId)?.deriveProviderOptions({
       threadId: thread.id,
       projectId: thread.projectId,
       model: target.model,
-      permissionMode: "full",
+      permissionMode,
     });
   } catch (error) {
     throw new ApiError(
@@ -499,6 +510,166 @@ export async function continueInFreshSession(
         "This thread is starting a new session. Try again in a moment.",
       ),
   });
+}
+
+function hasVisiblePromptText(input: readonly PromptInput[]): boolean {
+  return input.some(
+    (block) =>
+      block.type === "text" &&
+      block.visibility !== "agent-only" &&
+      block.text.trim().length > 0,
+  );
+}
+
+function readFailedTurnMediaErrorText(
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db">,
+  threadId: string,
+  afterSequence: number,
+): string {
+  const providerErrRow = getLatestStoredThreadEventOfTypes(deps.db, {
+    threadId,
+    types: ["provider/error"],
+    afterSequence,
+  });
+  const completedRow = getLatestStoredThreadEventOfTypes(deps.db, {
+    threadId,
+    types: ["turn/completed"],
+    afterSequence,
+  });
+  const parts: string[] = [];
+  for (const row of [providerErrRow, completedRow]) {
+    if (!row) continue;
+    try {
+      const parsed = JSON.parse(row.data) as {
+        message?: unknown;
+        detail?: unknown;
+        error?: { message?: unknown };
+      };
+      for (const value of [parsed.detail, parsed.message, parsed.error?.message]) {
+        if (typeof value === "string" && value.length > 0) parts.push(value);
+      }
+    } catch {
+      // Ignore malformed rows; missing text will refuse recovery cleanly.
+    }
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Antigravity's 24 MiB per-request inline media limit (`mediaresolve`) permanently poisons that native session:
+ * text-only follow-ups and `/compact` both fail on the same historical media step. Automatically stop the poisoned
+ * process, seed a fresh text-only Antigravity session with `conversation-history.md`, and retry once (`attemptNumber === 1`).
+ */
+export async function recoverAntigravityMediaBudget(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  threadId: string,
+  expected?: { turnRequestId?: string; providerThreadId?: string | null },
+): Promise<boolean> {
+  const initial = getThread(deps.db, threadId);
+  if (
+    !initial ||
+    isCloudThread(initial) ||
+    initial.providerId !== "acp-antigravity" ||
+    initial.status !== "error"
+  ) {
+    return false;
+  }
+  const initialFailed = loadFailedTurn(deps.db, threadId);
+  if (
+    !initialFailed ||
+    retryChain(initialFailed.request).attemptNumber > 1 ||
+    (expected?.turnRequestId !== undefined &&
+      initialFailed.request.requestId !== expected.turnRequestId) ||
+    isStandaloneBuiltinCompactCommand(initialFailed.request.input) ||
+    !hasVisiblePromptText(initialFailed.request.input)
+  ) {
+    return false;
+  }
+  const session =
+    expected?.providerThreadId !== undefined
+      ? expected.providerThreadId
+      : getLastProviderThreadId(deps, threadId);
+  const refuse = (message: string) =>
+    new ApiError(409, "no_failed_turn", message);
+  const unchanged = (failed: FailedTurnRecord) => {
+    const current = getThread(deps.db, threadId);
+    if (
+      !current ||
+      current.status !== "error" ||
+      current.providerId !== "acp-antigravity" ||
+      current.archivedAt !== null ||
+      current.deletedAt !== null ||
+      teleportBlocked(deps.db, threadId) ||
+      loadFailedTurn(deps.db, threadId)?.requestSequence !==
+        failed.requestSequence ||
+      retryChain(failed.request).attemptNumber > 1 ||
+      isStandaloneBuiltinCompactCommand(failed.request.input) ||
+      !hasVisiblePromptText(failed.request.input) ||
+      getLastProviderThreadId(deps, threadId) !== session
+    ) {
+      throw refuse("This thread has moved on, so media recovery stopped.");
+    }
+    const text = readFailedTurnMediaErrorText(
+      deps,
+      threadId,
+      failed.requestSequence,
+    );
+    if (!ANTIGRAVITY_MEDIA_BUDGET_ERROR.test(text)) {
+      throw refuse("This thread's last failure wasn't a media budget error.");
+    }
+    return current;
+  };
+  await retryFailedTurn(deps, {
+    thread: initial,
+    request: {
+      turnRequestId: initialFailed.request.requestId,
+      sendAt: null,
+      reason: "Media limit recovery",
+    },
+    prepare: (failed) =>
+      withThreadContextClearGuard(
+        threadId,
+        async () => {
+          const before = unchanged(failed);
+          const environment = before.environmentId
+            ? getEnvironment(deps.db, before.environmentId)
+            : null;
+          // Require confirmed stop of the poisoned agy process so we never switch while it stays live.
+          await stopThreadForCurrentState(deps, before, environment ?? null, {
+            releaseMidTurn: true,
+          });
+          const seed = await historySeed(
+            deps,
+            before,
+            "[Cloudroom] Your previous Antigravity session hit the 24 MiB inline media limit, so Cloudroom automatically continued this thread in a fresh text-only session (prior inline media was dropped). Never call read_file on large raw videos or images — extract small frames with ffmpeg or resize/compress them under 4 MB first.",
+          );
+          if (seed.length === 0) {
+            throw refuse("No conversation history was available to recover.");
+          }
+          const current = unchanged(failed);
+          appendThreadEvent(deps, {
+            threadId,
+            environmentId: current.environmentId,
+            type: "system/operation",
+            scope: threadScope(),
+            data: {
+              operation: THREAD_HARNESS_SWITCH_OPERATION,
+              operationId: createEventId(),
+              status: "completed",
+              message:
+                "Antigravity hit its 24 MiB inline media limit — continued in a fresh text-only session.",
+              metadata: {
+                from: current.providerId,
+                to: current.providerId,
+                seed,
+              },
+            },
+          });
+        },
+        "This thread is recovering from a media limit error. Try again in a moment.",
+      ),
+  });
+  return true;
 }
 
 export function requireSwitchableThread(

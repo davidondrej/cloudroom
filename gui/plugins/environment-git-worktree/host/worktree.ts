@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  credentialArgsWithoutSelector,
   findWorktreeForBranch,
   getCurrentBranch,
   getGitCommonDir,
@@ -76,6 +77,14 @@ const REMOTE_REF_LOCK_RETRY_TIMEOUT_MS = 2_000;
 const CONFIG_LOCK_RETRY_INTERVAL_MS = 250;
 const CONFIG_LOCK_RETRY_TIMEOUT_MS = 3_000;
 const WORKTREE_INCLUDE_TRANSCRIPT_PATH_LIMIT = 20;
+// A fetch that may finish in the background must never ask for a login. The
+// app's own background fetch uses the same settings.
+const NO_PROMPT = {
+  GIT_ASKPASS: "false",
+  SSH_ASKPASS: "false",
+  SSH_ASKPASS_REQUIRE: "never",
+  GCM_INTERACTIVE: "never",
+};
 
 type ConcurrentRemoteRefUpdateErrorKind = "stale-value" | "lock-file-exists";
 
@@ -471,6 +480,8 @@ export async function fetchRemoteBaseBranch(args: {
   signal: AbortSignal | undefined;
   /** For a fetch that outlives its host call, whose environment is gone by then. */
   env?: NodeJS.ProcessEnv | undefined;
+  /** For a fetch that may finish in the background: it must never ask for a login. */
+  noPrompt?: boolean | undefined;
   /** Checked once this fetch holds the ref lock: another fetch may have just finished. */
   skipIf?: (() => Promise<boolean>) | undefined;
 }): Promise<"fetched" | "local" | "none" | "fresh"> {
@@ -498,6 +509,19 @@ export async function fetchRemoteBaseBranch(args: {
   try {
     throwIfProvisionAborted(args.signal);
     const commonDir = await getGitCommonDir(args.sourcePath, gitProcessOptions);
+    const credentialArgs = args.noPrompt
+      ? await credentialArgsWithoutSelector({
+          cwd: args.sourcePath,
+          ...gitProcessOptions,
+          ...(args.env ? { env: args.env } : {}),
+        })
+      : [];
+    if (credentialArgs === null) {
+      throw new WorkspaceError(
+        "git_command_failed",
+        `Couldn't read Git's credential helpers to fetch ${args.baseBranch}`,
+      );
+    }
     let skipped = false;
     const fetchBaseBranch = async (): Promise<void> => {
       try {
@@ -511,7 +535,13 @@ export async function fetchRemoteBaseBranch(args: {
             await runGit(["fetch", "--quiet", remoteBase.remote, refspec], {
               cwd: args.sourcePath,
               ...gitProcessOptions,
-              env: { ...args.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+              configArgs: credentialArgs,
+              env: {
+                ...args.env,
+                ...(args.noPrompt ? NO_PROMPT : {}),
+                GIT_TERMINAL_PROMPT: "0",
+                LC_ALL: "C",
+              },
               timeoutMs: REMOTE_BASE_FETCH_TIMEOUT_MS,
             });
           },
@@ -1108,6 +1138,8 @@ async function addWorktree(
   try {
     await runGit(RESET_WORKTREE_ARGS, {
       cwd: args.targetPath,
+      // The rest of the user's `git worktree add`, so the checkout's own smudge filters run (#3721).
+      trustCheckoutConfig: true,
       ...signalOptions(args.signal),
     });
     if (gitDir !== null) {

@@ -54,7 +54,7 @@ import {
   useKnownProviderModelCatalogScope,
   useSystemProviderStates,
   useSystemConfig,
-  useSystemExecutionOptions,
+  usePickerExecutionOptions,
 } from "./queries/system-queries";
 import {
   usePromptBoxEnvironmentPreference,
@@ -399,15 +399,20 @@ export function useThreadCreationOptions(
     poll: false,
   });
   // Uncensored writes a placeholder token so its Pi bridge boots before sign-in;
-  // never auto-select it without passing UncensoredGateDialog.
-  const queriedReadyProviderId = shouldResolveReadyProvider
-    ? providerStatesQuery.data?.providers.find(
+  // never auto-select it without passing UncensoredGateDialog. Prefer the user's
+  // own connected agents (Claude, Codex, Pi, etc.) before falling back to Cloudroom Agent.
+  const readyProviders = shouldResolveReadyProvider
+    ? (providerStatesQuery.data?.providers.filter(
         (provider) =>
           provider.status === "ready" &&
           provider.providerId !== "uncensored" &&
           visibleProvider(provider.providerId) !== "",
-      )?.providerId
-    : undefined;
+      ) ?? [])
+    : [];
+  const queriedReadyProviderId = (
+    readyProviders.find((provider) => provider.providerId !== "cloudroom-agent") ??
+    readyProviders[0]
+  )?.providerId;
   const readyProviderId =
     initialReadyProvider.status === "resolved"
       ? (initialReadyProvider.providerId ?? undefined)
@@ -432,9 +437,9 @@ export function useThreadCreationOptions(
   const rawSelectedProviderId =
     selectedProviderIdBeforeReadyFallback || readyProviderId || "";
   const executionOptionsProviderId = rawSelectedProviderId || undefined;
-  // Cloud lists Antigravity's models; Hermes only on a self-hosted Core, since managed Cloud runs the Mac's synced Hermes.
+  const cloudTarget = options?.cloud === true;
   const cloudCatalogProviderId =
-    options?.cloud === true &&
+    cloudTarget &&
     (rawSelectedProviderId === "acp-antigravity" ||
       rawSelectedProviderId === "acp-hermes-agent" ||
       rawSelectedProviderId === "pi")
@@ -444,77 +449,55 @@ export function useThreadCreationOptions(
     executionOptionsQueryEnabled && cloudCatalogProviderId !== undefined,
   );
   const cloudProfile = cloudHarness(cloudStatus.data, cloudCatalogProviderId);
-  const hermesSelfHosted =
-    cloudCatalogProviderId === "acp-hermes-agent" &&
-    cloudStatus.data?.selfHosted === true;
-  const agySelected =
-    !!cloudProfile &&
-    (cloudCatalogProviderId === "acp-antigravity" || hermesSelfHosted);
-  const executionOptionsQuery = useSystemExecutionOptions({
+  const agySelected = !!cloudProfile && cloudCatalogProviderId === "acp-antigravity";
+  const executionOptionsQuery = usePickerExecutionOptions({
     enabled: executionOptionsQueryEnabled,
     ...executionOptionsRouting,
     // Hermes keeps its id: the Mac lists an uninstalled Hermes only when asked for it by name.
-    providerId:
-      agySelected && cloudCatalogProviderId === "acp-antigravity"
-        ? undefined
-        : executionOptionsProviderId,
+    providerId: agySelected ? undefined : executionOptionsProviderId,
   });
   const hostsQuery = useHosts({ enabled: executionOptionsQueryEnabled });
   const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
-  // A self-hosted Core whose Hermes lists no models gets `default`: an older Core runs it; after a failed probe
-  // (`models: null`) the server refuses the start as "Cloud model discovery is unavailable" (protocol.ts).
-  const selfHostedModels = useMemo(
-    () =>
-      !cloudStatus.data?.selfHosted
-        ? undefined
-        : hermesSelfHosted && !cloudProfile?.models?.length
-          ? [
-              {
-                model: "default",
-                reasoning_levels: cloudProfile?.reasoning_levels ?? [],
-              },
-            ]
-          : cloudProfile?.models,
-    [cloudProfile, cloudStatus.data?.selfHosted, hermesSelfHosted],
-  );
+  // Managed sandboxes bundle Hermes. Keep the local catalog when installed, including local-only models.
+  const hermesSelected = cloudCatalogProviderId === "acp-hermes-agent";
+  const hermesProfile = cloudHarness(cloudStatus.data, "acp-hermes-agent");
+  const localError = executionOptionsQuery.data?.modelLoadError;
+  const hermesMissing = localError?.providerId === "acp-hermes-agent" && localError.code === "missing_executable";
+  const preferLocalHermes = hermesSelected && !cloudStatus.data?.selfHosted && !hermesMissing;
+  const hermesModels = useMemo(() => {
+    if (!cloudTarget || preferLocalHermes) return;
+    if (hermesProfile?.models?.length) return cloudModelOptions(hermesProfile.models, "medium");
+    // Before the first sandbox reports its catalog, Core can run its configured default.
+    const levels = hermesProfile?.reasoning_levels;
+    return cloudModelOptions([{ model: "default", reasoning_levels: levels?.length ? levels : ["medium"] }], "medium");
+  }, [cloudTarget, preferLocalHermes, hermesProfile]);
+  const selfHostedModels = cloudStatus.data?.selfHosted ? cloudProfile?.models : undefined;
   const agyAuth = useAntigravityCloud(agySelected && !selfHostedModels);
   const agyCloudState =
-    agySelected &&
-    cloudCatalogProviderId === "acp-antigravity" &&
-    !selfHostedModels
+    agySelected && !selfHostedModels
       ? antigravityCloudState(cloudStatus, agyAuth)
       : null;
-  const agyModels = useMemo(() => {
-    if (selfHostedModels) return cloudModelOptions(selfHostedModels, hermesSelfHosted ? "medium" : "high");
+  const cloudModels = useMemo(() => {
+    if (!agySelected) return hermesSelected ? hermesModels : undefined;
+    if (selfHostedModels) return cloudModelOptions(selfHostedModels);
     const saved = antigravityCloudModels(agyAuth.data?.catalog ?? "");
     // Core asks the signed-in CLI for models released since this login's last refresh.
     return agyAuth.data?.connected ? cloudModelOptions(cloudProfile?.models ?? [], "high", saved) : saved;
-  }, [agyAuth.data, cloudProfile, hermesSelfHosted, selfHostedModels]);
-  const isLoadingModels = agySelected
-    ? agyAuth.isLoading || agyCloudState === "checking"
+  }, [agySelected, agyAuth.data, cloudProfile, hermesModels, hermesSelected, selfHostedModels]);
+  const isLoadingModels = cloudModels
+    ? agySelected && (agyAuth.isLoading || agyCloudState === "checking")
     : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
-      (executionOptionsQueryEnabled &&
-        (executionOptionsQuery.isLoading ||
-          (executionOptionsQuery.isPlaceholderData &&
-            (executionOptionsQuery.data?.models.length ?? 0) === 0)));
-  const agyCloudFailed = agyAuth.isError || agyCloudState === "unavailable";
-  const modelLoadError = agySelected
+      (executionOptionsQueryEnabled && executionOptionsQuery.isLoading);
+  const agyCloudFailed = agySelected && (agyAuth.isError || agyCloudState === "unavailable");
+  const modelLoadError = cloudModels
     ? agyCloudFailed && cloudCatalogProviderId
       ? { providerId: cloudCatalogProviderId, code: "failed" as const }
       : null
-    : executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
-  const modelLoadFailed = agySelected
-    ? agyCloudFailed
-    : executionOptionsQuery.isError || modelLoadError !== null;
-  const modelCatalogIsVerified = agySelected ? (selfHostedModels !== undefined || agyAuth.data !== undefined) :
-    executionOptionsQuery.data !== undefined &&
-    !executionOptionsQuery.isPlaceholderData &&
-    !executionOptionsQuery.isError &&
-    modelLoadError === null;
-  const permissionModeIsVerified =
-    executionOptionsQuery.data !== undefined &&
-    !executionOptionsQuery.isPlaceholderData &&
-    !executionOptionsQuery.isError;
+    : localError ?? NO_MODEL_LOAD_ERROR;
+  const modelLoadFailed = modelLoadError !== null || (!cloudModels && executionOptionsQuery.isError);
+  const modelCatalogIsVerified = cloudModels
+    ? !agySelected || selfHostedModels !== undefined || agyAuth.data !== undefined
+    : executionOptionsQuery.isVerified && modelLoadError === null;
   const hasMultipleProviders = providers.length >= 2;
 
   const effectiveProviderId = useMemo(() => {
@@ -604,7 +587,6 @@ export function useThreadCreationOptions(
     [effectiveProviderId, providers],
   );
 
-  const cloudTarget = options?.cloud === true;
   const agyCloudSignedOut = agyCloudState === "signed_out";
   const providerOptions = useMemo(
     (): ProviderPickerOption[] =>
@@ -631,9 +613,12 @@ export function useThreadCreationOptions(
             ? {}
             : { signInHint: p.strings.signInHint }),
           ...(cloudAgy && agyCloudSignedOut ? { cloudSignIn: true } : {}),
+          ...(p.id === "acp-hermes-agent" && hermesModels
+            ? { cloudFallbackModels: hermesModels }
+            : {}),
         };
       }),
-    [agyCloudSignedOut, cloudTarget, providers],
+    [agyCloudSignedOut, cloudTarget, providers, hermesModels],
   );
 
   const activeProviderCapabilities = selectedProviderInfo?.capabilities;
@@ -662,11 +647,8 @@ export function useThreadCreationOptions(
     hostsQuery.data,
     systemConfig.data?.primaryHostId,
   ]);
-  const routedCeiling = executionOptionsQuery.isPlaceholderData
-    ? undefined
-    : executionOptionsQuery.data?.permissionCeiling;
   const permissionCeiling: PermissionMode =
-    routedCeiling ?? routedHostCeiling ?? "full";
+    executionOptionsQuery.permissionCeiling ?? routedHostCeiling ?? "full";
   const allowedPermissionModes = useMemo(
     () =>
       permissionModes.filter(
@@ -712,17 +694,17 @@ export function useThreadCreationOptions(
   } = useMemo(
     () =>
       resolveModelCatalogSelection({
-        models: agySelected ? agyModels : hostModels ?? [],
+        models: cloudModels ?? hostModels ?? [],
         selectedOnlyModels:
-          agySelected ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
-        selectedModel: agySelected && agyModels.length === 0 ? "" : rawSelectedModel,
+          cloudModels ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
+        selectedModel: cloudModels?.length === 0 ? "" : rawSelectedModel,
         preferredReasoningLevel,
         provider: selectedProviderInfo,
         catalogIsVerified: modelCatalogIsVerified,
         formatModelLabel,
       }),
     [
-      agySelected, agyModels,
+      cloudModels,
       hostModels,
       executionOptionsQuery.data?.selectedOnlyModels,
       modelCatalogIsVerified,
@@ -1075,7 +1057,7 @@ export function useThreadCreationOptions(
     (value: string) => {
       markTouchedFields("selectedModel");
       const nextModel =
-        (agySelected ? agyModels : hostModels)?.find(
+        (cloudModels ?? hostModels)?.find(
           (model) => model.model === value,
         ) ??
         executionOptionsQuery.data?.selectedOnlyModels.find(
@@ -1117,7 +1099,7 @@ export function useThreadCreationOptions(
     },
     [
       effectiveProviderId,
-      agySelected, agyModels,
+      cloudModels,
       hostModels,
       executionOptionsQuery.data?.selectedOnlyModels,
       piCoreModel,
@@ -1267,7 +1249,7 @@ export function useThreadCreationOptions(
     reasoningOptions,
     permissionModeOptions,
     supportsPermissionModeSelection,
-    permissionModeIsVerified,
+    permissionModeIsVerified: executionOptionsQuery.isVerified,
     supportsServiceTier,
     supportsUltraFast,
     serviceTierSupportByProvider,

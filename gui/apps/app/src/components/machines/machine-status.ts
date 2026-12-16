@@ -1,7 +1,34 @@
+import { useEffect, useState } from "react";
 import type { Host, MachineLifecycle } from "@cloudroom/domain";
+import type { HostPlatform } from "@cloudroom/host-daemon-contract";
 import { formatRelativeTime } from "@/lib/relative-time";
 
 export type MachineStatusTone = "online" | "attention" | "failed" | "offline";
+
+export const PRIMARY_REMOVE_DISABLED_REASON =
+  "Cloudroom's primary machine can't be removed.";
+
+export const HOST_PLATFORM_LABELS: Record<HostPlatform, string | null> = {
+  darwin: "macOS",
+  linux: "Linux",
+  wsl: "WSL",
+  win32: "Windows",
+  unknown: null,
+};
+
+const RELATIVE_TIME_TICK_MS = 60_000;
+
+export function useRelativeTimeNow(dataUpdatedAt: number): number {
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(
+      () => setTickNow(Date.now()),
+      RELATIVE_TIME_TICK_MS,
+    );
+    return () => clearInterval(timer);
+  }, []);
+  return Math.max(tickNow, dataUpdatedAt || 0);
+}
 
 export function machinePhaseLabel(
   lifecycle: MachineLifecycle,

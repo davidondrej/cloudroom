@@ -8,7 +8,15 @@ import {
   setThreadExecutionOverride,
   updateQueuedThreadMessage,
 } from "@cloudroom/db";
-import type { ThreadQueuedMessage } from "@cloudroom/domain";
+import {
+  THREAD_HARNESS_SWITCH_OPERATION,
+  turnScope,
+  type ThreadQueuedMessage,
+} from "@cloudroom/domain";
+import {
+  groupHostDaemonEvents,
+  type HostDaemonEventEnvelope,
+} from "@cloudroom/host-daemon-contract";
 import type { PluginHookName } from "@cloudroom/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -27,6 +35,7 @@ import { toThreadQueuedMessage } from "../../src/services/threads/thread-queued-
 import { buildTurnFailedEvent } from "../../src/services/threads/turn-failed.js";
 import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
 import {
+  internalAuthHeaders,
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
@@ -1797,6 +1806,223 @@ describe("retrying a failed turn", () => {
       const last = lastTurnRequest(harness, thread.id);
       expect(last.retryAttempt).toBe(3);
       expect(last.input.map(({ text }) => text)).toEqual(["Do the thing"]);
+    });
+  });
+
+  it("auto-recovers a Local Antigravity thread once on the real ACP provider/error + turn/completed media-budget sequence, and skips /compact", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-agy-media",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: WORKSPACE_PATH,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: WORKSPACE_PATH,
+      });
+      const thread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+        providerId: "acp-antigravity",
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "agy-poisoned-1",
+        threadId: thread.id,
+        inputText: "Investigate the video bug",
+      });
+
+      const postEvents = (events: HostDaemonEventEnvelope[]) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents(events),
+          }),
+        });
+
+      const mediaDetail =
+        "agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824";
+      const res = await postEvents([
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "agy-poisoned-1",
+            scope: turnScope("turn-1"),
+            type: "turn/started",
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "agy-poisoned-1",
+            scope: turnScope("turn-1"),
+            type: "provider/error",
+            message: "Provider error",
+            detail: mediaDetail,
+            willRetry: false,
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "agy-poisoned-1",
+            scope: turnScope("turn-1"),
+            type: "turn/completed",
+            status: "failed",
+          },
+        } as HostDaemonEventEnvelope,
+      ]);
+      expect(res.status, await res.clone().text()).toBe(200);
+
+      // Recovery must first stop the poisoned agy process cleanly.
+      const stopCmd = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.stop" && command.threadId === thread.id,
+      );
+      await reportQueuedCommandSuccess(harness, stopCmd, {
+        providerCheckpointId: null,
+      });
+
+      // Once stopped, server appends same-provider harness switch + fresh turn start (no old providerThreadId).
+      const startCmd = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          (command.type === "thread.start" || command.type === "turn.submit") &&
+          command.threadId === thread.id,
+      );
+      expect(startCmd.command.type).toBe("thread.start");
+      const switches = listEvents(harness.db, {
+        threadId: thread.id,
+        limit: 100,
+      }).filter(
+        (row) =>
+          row.type === "system/operation" &&
+          (JSON.parse(row.data) as { operation?: string }).operation ===
+            THREAD_HARNESS_SWITCH_OPERATION,
+      );
+      expect(switches).toHaveLength(1);
+      const retryReq = lastTurnRequest(harness, thread.id);
+      expect(retryReq.retryAttempt).toBe(2);
+
+      // A second media-budget failure on the recovery turn (retryAttempt === 2) must NOT auto-recover again.
+      await reportQueuedCommandSuccess(harness, startCmd, {
+        providerThreadId: "agy-fresh-2",
+      });
+      const secondRes = await postEvents([
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "agy-fresh-2",
+            scope: turnScope("turn-2"),
+            type: "turn/started",
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "agy-fresh-2",
+            scope: turnScope("turn-2"),
+            type: "provider/error",
+            message: "Provider error",
+            detail: mediaDetail,
+            willRetry: false,
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "agy-fresh-2",
+            scope: turnScope("turn-2"),
+            type: "turn/completed",
+            status: "failed",
+          },
+        } as HostDaemonEventEnvelope,
+      ]);
+      expect(secondRes.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const switchesAfterSecond = listEvents(harness.db, {
+        threadId: thread.id,
+        limit: 100,
+      }).filter(
+        (row) =>
+          row.type === "system/operation" &&
+          (JSON.parse(row.data) as { operation?: string }).operation ===
+            THREAD_HARNESS_SWITCH_OPERATION,
+      );
+      expect(switchesAfterSecond).toHaveLength(1);
+      expect(lastTurnRequest(harness, thread.id).retryAttempt).toBe(2);
+
+      // A failed /compact on a poisoned Antigravity thread must NOT auto-recover into agent work.
+      const compactThread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+        providerId: "acp-antigravity",
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "agy-poisoned-2",
+        threadId: compactThread.id,
+        inputText: "/compact",
+      });
+      const compactRes = await postEvents([
+        {
+          threadId: compactThread.id,
+          event: {
+            threadId: compactThread.id,
+            providerThreadId: "agy-poisoned-2",
+            scope: turnScope("turn-compact-1"),
+            type: "turn/started",
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: compactThread.id,
+          event: {
+            threadId: compactThread.id,
+            providerThreadId: "agy-poisoned-2",
+            scope: turnScope("turn-compact-1"),
+            type: "provider/error",
+            message: "Provider error",
+            detail: mediaDetail,
+            willRetry: false,
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: compactThread.id,
+          event: {
+            threadId: compactThread.id,
+            providerThreadId: "agy-poisoned-2",
+            scope: turnScope("turn-compact-1"),
+            type: "turn/completed",
+            status: "failed",
+          },
+        } as HostDaemonEventEnvelope,
+      ]);
+      expect(compactRes.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const compactSwitches = listEvents(harness.db, {
+        threadId: compactThread.id,
+        limit: 100,
+      }).filter(
+        (row) =>
+          row.type === "system/operation" &&
+          (JSON.parse(row.data) as { operation?: string }).operation ===
+            THREAD_HARNESS_SWITCH_OPERATION,
+      );
+      expect(compactSwitches).toHaveLength(0);
     });
   });
 });

@@ -264,6 +264,63 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       ).toBe("docs/deps");
     }));
 
+  it("keeps the folder, uncommitted, over a submodule's own changes and says so (#4087)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const sub = path.join(base, "sub");
+      const as = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "protocol.file.allow=always",
+      ];
+      execFileSync("git", ["init", "-q", sub]);
+      writeFileSync(path.join(sub, "a"), "a");
+      git(sub, "add", "a");
+      git(sub, ...as, "commit", "-qm", "sub");
+      git(repo, ...as, "submodule", "add", "-q", sub, "sub");
+      git(repo, ...as, "commit", "-qm", "sub");
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      git(tree, ...as, "submodule", "update", "--init", "-q");
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+      writeFileSync(path.join(tree, "sub", "a"), "changed");
+      const onError = vi.fn();
+
+      expect(
+        await saveWorktreeWork(
+          tree,
+          path.join(base, "notes"),
+          "cloudroom/saved-env",
+          undefined,
+          undefined,
+          onError,
+        ),
+      ).toBeNull();
+      expect(onError).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          reason: "a submodule has uncommitted changes",
+        }),
+      );
+      expect(git(tree, "status", "--porcelain")).toBe(" M sub\n?? draft.txt\n");
+    }));
+
+  it("saves a worktree with a stash when status.showStash is on (#4087)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      git(repo, "config", "status.showStash", "true");
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      writeFileSync(path.join(tree, ".gitignore"), "stashed");
+      git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "stash", "-q");
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+
+      expect(
+        await saveWorktreeWork(tree, path.join(base, "notes"), "saved"),
+      ).toBe("room/task");
+      expect(git(tree, "show", "room/task:draft.txt")).toBe("draft");
+    }));
+
   it("lets saved notes win over older notes in the rebuilt folder", () =>
     withRepo(async (base, repo) => {
       const tree = path.join(base, "tree");

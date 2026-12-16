@@ -4,11 +4,13 @@ import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { getInstalledPlugin, type DbConnection } from "@cloudroom/db";
 import type { DownloadableLocalEngineId } from "@cloudroom/process-utils/local-models";
+import type { PiSetupEvent } from "@cloudroom/server-contract";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppSurface, RequestAppSurface } from "@cloudroom/config/app-surface";
 import type { ServerLogger } from "../../types.js";
 import { isPublicPlugin } from "../plugins/plugin-registration.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
+import turnOrigins from "./turn-origins.json" with { type: "json" };
 import { modelName } from "./usage-analytics.js";
 
 export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
@@ -16,6 +18,17 @@ export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
 const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000, FEATURE_FLUSH_MS = 60 * 60_000;
 
 const telemetryAppSurfaceStorage = new AsyncLocalStorage<RequestAppSurface>();
+
+// The app records its best estimate. Reports reapply the latest rules to the original codes.
+function turnOrigin(properties: Record<string, unknown>): string {
+  for (const [field, groups] of Object.entries(turnOrigins)) {
+    const code = String(properties[field] ?? "");
+    for (const [origin, codes] of Object.entries(groups)) {
+      if (origin !== "unknown" && codes.includes(code)) return origin;
+    }
+  }
+  return "unknown";
+}
 
 /** Where a thread runs: on this computer, in its own cloud sandbox, or on the older shared cloud VM. */
 export type TelemetryExecution = "local" | "cloud_sandbox" | "cloud_vm";
@@ -133,6 +146,7 @@ export type TelemetryEvent =
         mac_access?: string | null;
       };
     }
+  | { name: "pi_setup"; properties: PiSetupEvent }
   | { name: "settings_search_no_results"; properties: { query: string } }
   | { name: "bug_report_clicked" }
   /** Thread share links (docs/scopes/thread-share-links.md#tracking). `share_id` is a hash of the link's token, never
@@ -178,6 +192,7 @@ export type TelemetryEvent =
         execution: TelemetryExecution; is_child_thread: boolean; provider: string; error_category: string; error_message: string | null; first_agent?: true;
         /** The provider's HTTP status and code, when it gave them. */
         http_status?: number; provider_code?: string;
+        failure_stage?: "before_accept" | "before_output" | "after_output";
         /** Local Hermes failures, measured from the latest request. */
         hermes_stage?: "before_accept" | "before_output" | "after_output";
         ms?: number; attempt?: number; model?: string | null; local_engine?: DownloadableLocalEngineId | null;
@@ -233,7 +248,7 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "uncensored_gate"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate"] as const;
 export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
@@ -597,6 +612,9 @@ export async function createTelemetryService(
       send(name, { ...properties, plugin_id: pluginId });
     },
     capture(event: TelemetryEvent): void {
+      if (event.name === "turn_silent" || (event.name === "turn_failed" && event.properties.error_category !== "stopped")) {
+        return send(event.name, { ...event.properties, failure_origin: turnOrigin(event.properties) });
+      }
       send(event.name, ("properties" in event ? event.properties : undefined) ?? {});
     },
   };

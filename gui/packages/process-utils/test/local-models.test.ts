@@ -541,6 +541,7 @@ describe("local-models", () => {
         onShow?.();
         return Response.json(show);
       }
+      if (path === "/api/generate") return Response.json({ done: true, done_reason: "load" });
       if (path === "/api/create") return Response.json({ status: "success" });
       return new Response("not found", { status: 404 });
     });

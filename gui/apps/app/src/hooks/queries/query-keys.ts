@@ -788,6 +788,10 @@ export function systemProviderStatesQueryKey(
   ] as const;
 }
 
+export function allSystemProviderStatesQueryKeyPrefix() {
+  return [SYSTEM_PROVIDER_STATES_QUERY_KEY] as const;
+}
+
 interface SystemExecutionOptionsQueryKeyArgs {
   environmentId: string | null;
   hostId: string | null;

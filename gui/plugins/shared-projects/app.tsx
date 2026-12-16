@@ -69,7 +69,8 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
             {limit?.max === 0 ? (
               <div className={`${card} flex items-center justify-between gap-3 px-4 py-3`}>
                 <span className="text-sm">Sharing a project needs a paid plan. The people you invite don't need one.</span>
-                <button type="button" className={primary} onClick={() => navigate.openUrl(BILLING_URL)}>See plans</button>
+                {/* The iOS and Android app never points at buying (App Review 3.1.3(f)). */}
+                {!("cloudroomNative" in window) && <button type="button" className={primary} onClick={() => navigate.openUrl(BILLING_URL)}>See plans</button>}
               </div>
             ) : (
               <form onSubmit={(event) => void invite(event)} className={`${card} space-y-2 px-4 py-3`}>

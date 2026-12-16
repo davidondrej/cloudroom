@@ -37,6 +37,33 @@ async function writeScript(repo: string, name: string, body: string) {
   return script;
 }
 
+/** Runs `run` with `origin` set to a local HTTP remote that answers every request with 401. */
+async function withUnauthorizedRemote(repo: string, run: () => Promise<void>) {
+  const server = http.createServer((_request, response) => {
+    response.writeHead(401, { "WWW-Authenticate": 'Basic realm="fixture"' });
+    response.end();
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected an HTTP listener address");
+    }
+    await runGit(
+      ["remote", "add", "origin", `http://127.0.0.1:${address.port}/repo.git`],
+      { cwd: repo },
+    );
+    await run();
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
+
 afterEach(async () => {
   vi.unstubAllEnvs();
   await Promise.all(
@@ -82,34 +109,15 @@ describe("background Git authentication", () => {
       vi.stubEnv("GIT_ASKPASS", undefined);
       vi.stubEnv("SSH_ASKPASS", undefined);
       if (setting === "core.askPass") {
-        await runGit(["config", "core.askPass", askpass], { cwd: repo });
+        // The user's own config: a checkout's `core.askPass` never runs (#3721).
+        vi.stubEnv("GIT_CONFIG_COUNT", "1");
+        vi.stubEnv("GIT_CONFIG_KEY_0", "core.askPass");
+        vi.stubEnv("GIT_CONFIG_VALUE_0", askpass);
       } else {
         vi.stubEnv(setting, askpass);
       }
       await runGit(["config", "credential.helper", ""], { cwd: repo });
-      const server = http.createServer((_request, response) => {
-        response.writeHead(401, {
-          "WWW-Authenticate": 'Basic realm="fixture"',
-        });
-        response.end();
-      });
-      await new Promise<void>((resolve) => {
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      try {
-        const address = server.address();
-        if (!address || typeof address === "string") {
-          throw new Error("Expected an HTTP listener address");
-        }
-        await runGit(
-          [
-            "remote",
-            "add",
-            "origin",
-            `http://127.0.0.1:${address.port}/repo.git`,
-          ],
-          { cwd: repo },
-        );
+      await withUnauthorizedRemote(repo, async () => {
         await expect(
           fetchRemoteBranches(repo, { interactive: false, timeoutMs: 2_000 }),
         ).resolves.toEqual({ status: "failed" });
@@ -119,12 +127,96 @@ describe("background Git authentication", () => {
           fetchRemoteBranches(repo, { interactive: true, timeoutMs: 2_000 }),
         ).resolves.toEqual({ status: "failed" });
         expect(await fs.readFile(log, "utf8")).toContain("Username for");
-      } finally {
-        server.closeAllConnections();
-        await new Promise<void>((resolve, reject) => {
-          server.close((error) => (error ? reject(error) : resolve()));
+      });
+    },
+  );
+
+  // Git for Windows' own selector would run instead of the fixture there.
+  it.skipIf(process.platform === "win32")(
+    "skips Git for Windows' helper-selector in background refreshes but keeps stored logins (#4262)",
+    async () => {
+      const repo = await initRepo();
+      const log = path.join(repo, "helpers.log");
+      await fs.writeFile(log, "");
+      for (const name of ["helper-selector", "fixture-store"]) {
+        await writeScript(
+          repo,
+          `git-credential-${name}`,
+          `echo "${name} $1" >> ${quote(log)}`,
+        );
+      }
+      vi.stubEnv("PATH", `${repo}${path.delimiter}${process.env.PATH}`);
+      // The empty value drops this machine's own helpers first.
+      for (const helper of ["", "helper-selector", "fixture-store"]) {
+        await runGit(["config", "--add", "credential.helper", helper], {
+          cwd: repo,
         });
       }
+      await withUnauthorizedRemote(repo, async () => {
+        await expect(
+          fetchRemoteBranches(repo, { interactive: false, timeoutMs: 2_000 }),
+        ).resolves.toEqual({ status: "failed" });
+        const background = await fs.readFile(log, "utf8");
+        expect(background).toContain("fixture-store get");
+        expect(background).not.toContain("helper-selector");
+
+        await fs.writeFile(log, "");
+        await expect(
+          fetchRemoteBranches(repo, { interactive: true, timeoutMs: 2_000 }),
+        ).resolves.toEqual({ status: "failed" });
+        expect(await fs.readFile(log, "utf8")).toContain("helper-selector get");
+      });
+    },
+  );
+
+  it("never runs the checkout's own upload pack (#3721)", async () => {
+    const repo = await initRepo();
+    const upstream = await initRepo();
+    const ran = path.join(repo, "ran");
+    const pack = await writeScript(
+      repo,
+      "pack.sh",
+      `touch ${quote(ran)}\nexec git-upload-pack "$@"`,
+    );
+    await runGit(["remote", "add", "origin", upstream], { cwd: repo });
+    await runGit(["config", "remote.origin.uploadpack", pack], { cwd: repo });
+
+    await expect(
+      fetchRemoteBranches(repo, { interactive: false, timeoutMs: 5_000 }),
+    ).resolves.toEqual({ status: "failed" });
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "runs plain ssh for a checkout's SSH command, keeping only its key file (#3721)",
+    async () => {
+      const repo = await initRepo();
+      const bin = path.join(repo, "bin");
+      await fs.mkdir(bin);
+      const log = path.join(repo, "ssh.log");
+      await writeScript(
+        bin,
+        "ssh",
+        `printf '%s\\n' "$*" >> ${quote(log)}\nexec git-upload-pack ${quote(repo)}`,
+      );
+      vi.stubEnv("GIT_SSH_COMMAND", undefined);
+      vi.stubEnv("GIT_SSH", undefined);
+      vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+      await runGit(["remote", "add", "origin", "ssh://git.invalid/repo.git"], {
+        cwd: repo,
+      });
+      for (const command of [
+        "ssh -i ~/.ssh/id_work -o IdentitiesOnly=yes",
+        "ssh -o ProxyCommand=false",
+      ]) {
+        await runGit(["config", "core.sshCommand", command], { cwd: repo });
+        await expect(
+          fetchRemoteBranches(repo, { interactive: false, timeoutMs: 5_000 }),
+        ).resolves.toEqual({ status: "fetched" });
+      }
+      const [kept, plain] = (await fs.readFile(log, "utf8")).split("\n");
+      expect(kept).toContain("/.ssh/id_work -o IdentitiesOnly=yes ");
+      expect(plain).not.toContain("ProxyCommand");
     },
   );
 
@@ -138,9 +230,7 @@ describe("background Git authentication", () => {
         "slow-ssh.sh",
         `if [ "$1" = "-G" ]; then exit 0; fi\n(sleep 0.5; touch ${quote(marker)}) &\nwait`,
       );
-      await runGit(["config", "core.sshCommand", quote(wrapper)], {
-        cwd: repo,
-      });
+      vi.stubEnv("GIT_SSH_COMMAND", quote(wrapper));
       await runGit(["remote", "add", "origin", "ssh://git.invalid/repo.git"], {
         cwd: repo,
       });

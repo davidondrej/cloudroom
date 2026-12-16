@@ -79,6 +79,7 @@ import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { ChildProgressGrid, useHiddenChildCells } from "./ChildProgressGrid";
 import { getThreadRoutePath } from "@/lib/route-paths";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { macIsOff } from "@/cloud/cloud-mode";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import {
   SIDEBAR_ROW_BASE_CLASS,
@@ -767,6 +768,8 @@ function ThreadRowComponent({
   const needsYou =
     !waiting && !showActive && trailingIndicatorState.hasPendingInteraction;
   const flagged = waiting !== null || needsYou;
+  // A Local thread shown while the Mac is off: read-only, so no actions, menus or renames.
+  const macOnly = macIsOff() && thread.executionTarget !== "cloud";
   const trailingIndicatorResolution = resolveThreadTrailingIndicatorStatus(
     trailingIndicatorState,
     pluginThreadRowStatus,
@@ -797,7 +800,8 @@ function ThreadRowComponent({
           : hasComposerDraft
             ? `Open ${labelTitle} (unsubmitted draft)`
             : `Open ${labelTitle}`;
-  const rowDragBindings = options.dragBindings;
+  // A read-only Local row with the Mac off can't be dragged.
+  const rowDragBindings = macOnly ? undefined : options.dragBindings;
   const nestTargetState = options.nestDrop?.state ?? null;
   const reorderPlacement = options.nestDrop?.reorderPlacement ?? null;
   const containerRef = useComposedRefs<HTMLDivElement>(
@@ -993,7 +997,11 @@ function ThreadRowComponent({
             return;
           }
           // Shortcut clicks (detail 0) never count as a double-click.
-          if (event.detail > 0 && consumeSidebarTitleDoubleClick(thread.id)) {
+          if (
+            !macOnly &&
+            event.detail > 0 &&
+            consumeSidebarTitleDoubleClick(thread.id)
+          ) {
             event.preventDefault();
             event.stopPropagation();
             startEditing();
@@ -1013,7 +1021,7 @@ function ThreadRowComponent({
           }
           onProjectSelect?.();
         }}
-        onDoubleClick={isEditing ? undefined : startTitleEditing}
+        onDoubleClick={isEditing || macOnly ? undefined : startTitleEditing}
         aria-label={linkLabel}
         aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
         className="absolute inset-0 rounded-md outline-none ring-sidebar-ring focus-visible:ring-2"
@@ -1021,6 +1029,8 @@ function ThreadRowComponent({
       <span
         className={cn(
           "flex min-w-0 flex-1 items-center gap-1.5",
+          // Greyed out, but taps still reach the row link beneath (opacity makes this span paint above it).
+          macOnly && "pointer-events-none opacity-50",
           !shortcut &&
             !flagged &&
             (parentOptions && hasChildren
@@ -1068,7 +1078,7 @@ function ThreadRowComponent({
               waiting && "flex-col font-semibold text-foreground",
             )}
             title={sidebarCard ? undefined : labelTitle}
-            onDoubleClick={startTitleEditing}
+            onDoubleClick={macOnly ? undefined : startTitleEditing}
           >
             {waiting ? (
               <>
@@ -1180,6 +1190,7 @@ function ThreadRowComponent({
                   SIDEBAR_HOVER_ACTIONS_CLASS,
                   "absolute inset-y-0 right-0 z-10 flex items-center justify-end",
                   flagged && "hidden max-md:pointer-coarse:flex",
+                  macOnly && "hidden max-md:pointer-coarse:hidden",
                 )}
               >
                 {showHoverActions ? (
@@ -1237,6 +1248,8 @@ function ThreadRowComponent({
     style: rowStyle,
   });
 
+  // A read-only Local row with the Mac off has no actions menu.
+  if (macOnly) return row;
   return (
     <ThreadActionsContextMenu
       thread={thread}

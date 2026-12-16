@@ -139,8 +139,14 @@ function compactThreadEventItem(item: ThreadEventItem): ThreadEventItem {
       const { aggregatedOutput, ...rest } = item;
       return rest;
     }
-    case "imageGeneration":
     case "toolCall": {
+      // ACP commands can complete with a nonzero exit. Keep the code without the output.
+      const { result, ...rest } = item;
+      const output = toRecord(result);
+      const exitCode = output?.exitCode ?? output?.exit_code;
+      return typeof exitCode === "number" ? { ...rest, result: { exitCode } } : rest;
+    }
+    case "imageGeneration": {
       const { result, ...rest } = item;
       return rest;
     }
@@ -316,6 +322,19 @@ export function getLastThreadOutput(
     }
   }
   return null;
+}
+
+/** The texts of a turn's replies, oldest first, ending with its last: a Cloud turn's earlier replies show images too
+ *  (#3771). Rows without that turn ID (older ones) give only the thread's last reply, as before. Looks back over the
+ *  thread's last 100 replies at most. */
+export function getTurnOutputs(db: DbConnection, threadId: string, turnId: string): string[] {
+  const last = getLatestThreadOutputEventRow(db, { threadId, turnId });
+  const text = threadOutputText(last ?? getLatestThreadOutputEventRow(db, { threadId }));
+  if (text === null) return [];
+  if (!last) return [text];
+  const earlier = listStoredEventRowRecords(db, { threadId, types: ["item/completed"], itemKinds: ["agentMessage"], beforeSequence: last.sequence, order: "desc", limit: 100 })
+    .filter((row) => row.turnId === turnId).map(threadOutputText).filter((reply) => reply !== null);
+  return [...earlier.reverse(), text];
 }
 
 /** The text of a row `getLatestThreadOutputEventRow` returned. */

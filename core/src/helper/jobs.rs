@@ -213,6 +213,11 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     })
 }
 
+/// `scope`'s refusal for Core's `mac status` and `mac run` while the Mac is away (#4152). None for an unconfirmed answer.
+pub(crate) fn refusal(answer: &Value) -> Option<&'static str> {
+    scope(answer).ok().flatten()
+}
+
 /// Older setups stored on/off; on meant full access.
 pub(super) fn level(config: &Value) -> &'static str {
     match &config["macAccess"] {
@@ -724,9 +729,10 @@ pub(super) fn staged_archive(
 
 /// Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
 /// build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
-/// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, and the desktop app's
-/// profile on each release channel (DESKTOP_APPS). An install or a profile can be a link. Older installs could use
-/// another folder; their LaunchAgent names it.
+/// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
+/// profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key, the
+/// one fixed place its configPath() names (cli/src/cloudroom.ts). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent
+/// names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
     for root in machines.clone() {
@@ -779,6 +785,7 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             .iter()
             .map(|name| home.join("Library/Application Support").join(name)),
     );
+    machines.push(home.join(".config/cloudroom"));
     (
         real(vec![
             data.to_owned(),
@@ -828,8 +835,8 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
     } else {
         format!("(deny mach-lookup{names})")
     };
-    // Machine installs and desktop profiles come last, after the tools and temp-folder exceptions, so neither can reopen
-    // them.
+    // Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
+    // so neither can reopen them.
     let profile = format!(
         "{READ_ONLY}{names}(deny file-read*{}){READ_ONLY_TOOLS}(deny file-read* file-write*{} {READ_ONLY_OLD_KEYS})",
         subpaths("FOLDER", folders.len()),
@@ -1112,10 +1119,6 @@ pub(super) fn end(mark: &str, allowed: Option<&str>) -> bool {
 /// A new session for each command and popup, so a stop ends everything it started.
 fn command(program: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    // Mac commands' curl and git verify with the macOS trust store, which blocks leaked CA keys such as eMudhra's.
-    if cfg!(target_os = "macos") && std::env::var_os("CURL_SSL_BACKEND").is_none() {
-        command.env("CURL_SSL_BACKEND", "secure-transport");
-    }
     unsafe {
         command.pre_exec(|| {
             setsid();
@@ -1201,6 +1204,7 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
                 .and_then(|config| text(config, "device"))
                 .unwrap_or_default()
                 .to_owned();
+            let computer = config.as_ref().and_then(|c| text(c, "computer"));
             for core in listed {
                 if streams
                     .get(&core.key)
@@ -1208,7 +1212,11 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
                 {
                     streams.insert(
                         core.key.clone(),
-                        tokio::spawn(jobs.clone().follow(core, device.clone())),
+                        tokio::spawn(jobs.clone().follow(
+                            core,
+                            device.clone(),
+                            computer.map(str::to_owned),
+                        )),
                     );
                 }
             }
@@ -1396,7 +1404,7 @@ impl Jobs {
         .await;
     }
 
-    async fn follow(self: Arc<Self>, core: Core, device: String) {
+    async fn follow(self: Arc<Self>, core: Core, device: String, computer: Option<String>) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
             if lid_asleep().await {
@@ -1407,7 +1415,9 @@ impl Jobs {
                 continue;
             }
             let mut opened = false;
-            let result = self.stream(&core, &device, &mut opened).await;
+            let result = self
+                .stream(&core, &device, computer.as_deref(), &mut opened)
+                .await;
             if opened {
                 delay = 2;
             }
@@ -1442,6 +1452,7 @@ impl Jobs {
         self: &Arc<Self>,
         core: &Core,
         device: &str,
+        computer: Option<&str>,
         opened: &mut bool,
     ) -> Result<()> {
         let os = if cfg!(target_os = "macos") {
@@ -1460,6 +1471,9 @@ impl Jobs {
             .client()
             .get(url)
             .header("Accept", "text/event-stream");
+        if let Some(tag) = computer {
+            request = request.header("X-Cloudroom-Picker", tag);
+        }
         for (name, value) in &core.headers {
             request = request.header(name, value);
         }
@@ -1990,7 +2004,16 @@ impl Jobs {
                 return json!({"state": "done", "code": 127, "stdout": "", "stderr": hex(error.to_string().as_bytes()), "truncated": false});
             }
         };
-        let login = login_shell().unwrap_or_else(|| "/bin/zsh".into());
+        let mut login = login_shell().unwrap_or_else(|| "/bin/zsh".into());
+        // Shells that can't parse the sh lines below run them through the system shell instead (#3989).
+        let name = login.rsplit('/').next().unwrap_or_default();
+        if ["xonsh", "nu", "csh", "tcsh", "elvish", "pwsh"].contains(&name) {
+            login = String::from(if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/sh"
+            });
+        }
         let fish = login.ends_with("/fish");
         // As in Local threads, Cloudroom's own tools come first, then the PATH the app read from an interactive login
         // shell, so tools set up in ~/.zshrc are found. On macOS that lookup always uses /bin/zsh, so other shells keep

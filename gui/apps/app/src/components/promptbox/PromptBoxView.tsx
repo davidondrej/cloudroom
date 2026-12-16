@@ -1,4 +1,5 @@
 // The prompt box's buttons and visual behaviours: transitions, drag and drop, press handling. No editor logic.
+import { nativeHaptic } from "@/lib/native-app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import {
@@ -216,7 +217,8 @@ export function usePromptHeightAnimation(
     Object.assign(style, {
       overflow: "hidden",
       willChange: "height",
-      transition: "height 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+      // Phones open and close the one-line composer quicker (Doop vwxL6aQxdm feedback).
+      transition: `height ${window.matchMedia?.("(max-width: 767px)").matches ? 150 : 240}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       height: `${to}px`,
     });
 
@@ -615,11 +617,18 @@ export function PromptActionRow({
   onStop: (() => void) | undefined;
   submit: PromptSubmitState;
 }) {
-  const stopPress = useOwnPress(() => onStop?.());
+  // The native app's taps (phone roadmap Phase 5): a firmer one for Stop, a light one as the mic starts.
+  const stopPress = useOwnPress(() => {
+    nativeHaptic("medium");
+    onStop?.();
+  });
   // On touch, keep the press from moving focus: pointerdown stops the press
   // itself, and mousedown stops iOS from blurring the editor and dropping click.
   const voicePress = {
-    ...useOwnPress(onStartVoice, (event) => {
+    ...useOwnPress(() => {
+      nativeHaptic("light");
+      onStartVoice();
+    }, (event) => {
       if (isPointerCoarse) event.preventDefault();
     }),
     onMouseDown: isPointerCoarse

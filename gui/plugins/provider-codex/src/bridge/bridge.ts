@@ -648,6 +648,7 @@ const codexProviderOptionsSchema = z
   .object({
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
+    contextWindow: z.number().int().min(100_000).max(872_000).optional(),
     additionalWorkspaceWriteRoots: z.array(z.string()).optional(),
   })
   .passthrough();
@@ -671,6 +672,9 @@ function decodeCodexOptions(
         : {}),
       ...(decoded.providerSubagentsEnabled !== undefined
         ? { providerSubagentsEnabled: decoded.providerSubagentsEnabled }
+        : {}),
+      ...(decoded.contextWindow !== undefined
+        ? { contextWindow: decoded.contextWindow }
         : {}),
     },
     additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots ?? [],
@@ -696,6 +700,7 @@ function constructionSignature(
     reasoningLevel: sessionOptions.reasoningLevel ?? null,
     memoryEnabled: sessionOptions.memoryEnabled ?? null,
     providerSubagentsEnabled: sessionOptions.providerSubagentsEnabled ?? null,
+    contextWindow: sessionOptions.contextWindow ?? null,
     approvalPolicy: permissionSettings.approvalPolicy,
     approvalsReviewer: permissionSettings.approvalsReviewer,
     sandbox: permissionSettings.sandbox,
@@ -1963,16 +1968,20 @@ function handleInitialize(id: string | number): void {
   sendResult(id, result);
 }
 
-async function handleModelList(id: string | number): Promise<void> {
+async function handleModelList(
+  id: string | number,
+  env: Record<string, string> | undefined,
+): Promise<void> {
   try {
-    const result = await withMaintenanceChild((connection) =>
-      connection.request({
+    const result = await withMaintenanceChild(async (connection) => {
+      await signInCloudroomAccount(connection, env);
+      return connection.request({
         method: "model/list",
         params: {},
         resultSchema: ignoredChildResultSchema,
         timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-      }),
-    );
+      });
+    });
     sendResult(id, {
       models: parseModelsResponse(result),
       selectedOnlyModels: [],
@@ -2776,7 +2785,7 @@ async function handleRequest(
       handleInitialize(request.id);
       break;
     case "model/list":
-      await handleModelList(request.id);
+      await handleModelList(request.id, request.params.env);
       break;
     case "provider/health":
       sendResult(request.id, await getCodexProviderHealth());

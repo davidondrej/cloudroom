@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { jsonObjectSchema } from "./json-value.js";
+import { permissionModeRank, permissionModeValues, supportedPermissionMode } from "./permission-modes.js";
+export { permissionModeRank, permissionModeValues, supportedPermissionMode };
 
 export const reasoningLevelValues = [
   "none",
@@ -21,13 +23,8 @@ export const instructionModeValues = ["append", "replace"] as const;
 export const instructionModeSchema = z.enum(instructionModeValues);
 export type InstructionMode = z.infer<typeof instructionModeSchema>;
 
-export const permissionModeValues = ["accept-edits", "auto", "full"] as const;
 export const permissionModeSchema = z.enum(permissionModeValues);
 export type PermissionMode = z.infer<typeof permissionModeSchema>;
-
-export function permissionModeRank(permissionMode: PermissionMode): number {
-  return permissionModeValues.indexOf(permissionMode);
-}
 
 export function clampPermissionModeToCeiling(args: {
   ceiling: PermissionMode;
@@ -38,13 +35,7 @@ export function clampPermissionModeToCeiling(args: {
   if (permissionModeRank(args.permissionMode) <= ceilingRank) {
     return args.permissionMode;
   }
-  const supported = args.permissionModes ?? permissionModeValues;
-  const allowed = supported
-    .filter((mode) => permissionModeRank(mode) <= ceilingRank)
-    .sort(
-      (left, right) => permissionModeRank(right) - permissionModeRank(left),
-    );
-  return allowed[0] ?? null;
+  return supportedPermissionMode(args.ceiling, args.permissionModes ?? permissionModeValues);
 }
 
 export const permissionModeInputSchema = z

@@ -3,12 +3,12 @@ import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  getAppKeybindingOverrides, getAppSettings, getExperiments, getStoredFaviconColor, getStoredThemeId,
+  getAppKeybindingOverrides, getAppSettings, getExperimentOverrides, getStoredFaviconColor, getStoredThemeId,
   overwriteStoredUiPreference, setAppKeybindingOverrides, setAppSettings, setExperiments, setStoredAppearance,
 } from "@cloudroom/db";
 import {
   appKeybindingOverridesSchema, appSettingsSchema, CUSTOM_THEME_CSS_MAX_LENGTH, customThemeNameSchema,
-  experimentsSchema, faviconColorPreferenceSchema, isBuiltInThemeId, parseUiPreferenceValue, pluginIdSchema,
+  experimentChangesSchema, faviconColorPreferenceSchema, isBuiltInThemeId, parseUiPreferenceValue, pluginIdSchema,
   type UiPreferenceKey,
 } from "@cloudroom/domain";
 import { ensureDataTempDir } from "@cloudroom/process-utils";
@@ -58,7 +58,8 @@ const SINGLE_LINE = /^[^\p{Cc}\r\n]+$/u;
 const isRegistrySkillId = (id: string) => { try { parseRegistrySkillId(id); return true; } catch { return false; } };
 const cleanAuthor = (value: string | null | undefined) =>
   typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, 80) || null : null;
-const SAFE_SETTING = z.union([z.string().max(4_096), z.number(), z.boolean(), z.null()]);
+const MAX_SETTING_LENGTH = 4_096;
+const SAFE_SETTING = z.union([z.string().max(MAX_SETTING_LENGTH), z.number(), z.boolean(), z.null()]);
 // Settings a setup never carries: this computer's machine server, and the user's safety, Git credential and privacy
 // switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
 const LOCAL_SETTINGS = {
@@ -262,7 +263,8 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
   const uiEntries = readUiPreferences(deps);
   const uiPreferences = Object.fromEntries(PORTABLE_UI_PREFS.map((k) => [k, scrubDeep(uiEntries[k].value, known)]));
   const keybindings = getAppKeybindingOverrides(deps.db);
-  const experiments = getExperiments(deps.db);
+  // Only explicit choices travel, so the receiver keeps following shipped defaults (#4567).
+  const experiments = getExperimentOverrides(deps.db);
 
   const themeId = getStoredThemeId(deps.db);
   const faviconColor = getStoredFaviconColor(deps.db);
@@ -287,7 +289,8 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
       for (const [k, desc] of Object.entries(view?.schema ?? {})) {
         if ("secret" in desc && desc.secret) continue;
         const val = view?.values[k];
-        if (typeof val === "string") settings[k] = redactSecrets(val, known);
+        // A longer one (like many ACP custom agents) stays home, like an oversized skill, so export never fails (#4306).
+        if (typeof val === "string") { const text = redactSecrets(val, known); if (text.length <= MAX_SETTING_LENGTH) settings[k] = text; }
         else if (typeof val === "number" || typeof val === "boolean" || val === null) settings[k] = val;
       }
     }
@@ -444,7 +447,13 @@ export async function applySetupBundle(deps: AppDeps, plugins: PluginService, ca
     if (count) { deps.hub.notifySystem(["ui-preferences-changed"]); applied.push(`UI preferences (${count})`); }
   }
   if (bundle.keybindings?.length) { setAppKeybindingOverrides(deps.db, bundle.keybindings); applied.push(`keyboard shortcuts (${bundle.keybindings.length})`); }
-  if (bundle.experiments && Object.keys(bundle.experiments).length) { setExperiments(deps.db, experimentsSchema.parse({ ...getExperiments(deps.db), ...bundle.experiments })); applied.push("experiments"); }
+  const experimentChanges = experimentChangesSchema.parse(
+    bundle.experiments ?? {},
+  );
+  if (Object.keys(experimentChanges).length) {
+    setExperiments(deps.db, experimentChanges);
+    applied.push("experiments");
+  }
   if (bundle.theme) {
     const { themeId, faviconColor, customCss } = bundle.theme;
     if (customCss && !isBuiltInThemeId(themeId) && customThemeNameSchema.safeParse(themeId).success) {

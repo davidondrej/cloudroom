@@ -27,6 +27,7 @@ type SyncPayload = {
   start: {
     command_guard_enabled: boolean;
     strip_ai_co_authors: boolean;
+    codex_context_window?: number;
     system_prompt?: string;
   };
   env?: string;
@@ -42,6 +43,7 @@ function startSettingsFor(deps: Deps): SyncPayload["start"] {
   return {
     command_guard_enabled: settings.commandGuardEnabled,
     strip_ai_co_authors: settings.stripAiCoAuthorsEnabled,
+    ...(settings.codexContextWindow !== null ? { codex_context_window: settings.codexContextWindow } : {}),
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
   };
 }

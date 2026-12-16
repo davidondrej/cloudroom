@@ -1,7 +1,7 @@
 // Each Cloud thread's sandbox is one Docker container on this VPS, run from Cloudroom's sandbox image (ADR 0319).
 // This talks to the Docker Engine API on its socket; the website drives it through api.ts.
 import { request } from "node:http";
-import { readFile, statfs } from "node:fs/promises";
+import { readFile, rename, statfs, writeFile } from "node:fs/promises";
 
 const SOCKET = process.env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 const LABEL = "cloudroom.sandbox";
@@ -12,6 +12,16 @@ const IMAGE_BYTES = 9.4e9;
 /** The folder Docker and this service share, for their disk. */
 const DATA = process.env.DATA_DIR ?? "/data";
 const IMAGE_ID = /^sha256:[a-f0-9]{64}$/;
+/** An image as the website pins it: `repository:tag@sha256:…`. The tag only names the version. */
+const PINNED = /^([\w./-]+):([\w.-]+)@(sha256:[a-f0-9]{64})$/;
+/** The digests the website pinned here, latest first. Only these images may stand in for one still downloading. The
+ *  installer starts the file with the image it pulled (web/app/vps/route.ts). */
+const PINS = `${DATA}/images.json`;
+const MAX_PINS = 20;
+/** How long a Docker call in a pull or its prune may send nothing before it is dropped, so one that hangs holds the next
+ *  pull this long at most (#3826). Dropping closes its connection, and Docker stops a pull whose client is gone. Docker
+ *  reports a healthy pull's progress each second, unpacking too; older ones may unpack a 9.4 GB layer in silence. */
+const QUIET_MS = 15 * 60_000;
 /** Core's port inside every sandbox, published on the host's loopback only. */
 const CORE_PORT = "9840/tcp";
 const PORTS = { first: 20_000, last: 29_999 };
@@ -24,6 +34,11 @@ const PIDS_LIMIT = 8192;
 // All sandboxes share this systemd slice; the installer caps it at 90% of the VPS's memory, so together they can't
 // starve the VPS itself. Only with Docker's systemd cgroup driver (the default on current Debian and Ubuntu).
 const SLICE = "cloudroom.slice";
+// Sandboxes' own bridge network (#4435). On Docker's default bridge they could reach each other's ports, and with
+// NET_RAW ARP-spoof each other and this VPS to read the Core tokens it sends them. Here no traffic passes between
+// sandboxes, and they drop NET_RAW, so none can forge ARP or sniff. The internet, DNS, and Core's loopback port work.
+const NETWORK = "cloudroom-sandboxes";
+const ICC = "com.docker.network.bridge.enable_icc";
 
 export type Status = "running" | "stopped" | "missing";
 export type ExecResult = { exitCode: number | null; stdout: string | null; timedOut: boolean };
@@ -45,7 +60,11 @@ function api(method: string, path: string, body?: unknown, options: { raw?: bool
     req.end(payload);
   });
 }
-class TimeoutError extends Error {}
+class TimeoutError extends Error {
+  constructor() {
+    super("Docker stopped answering, so the call was dropped.");
+  }
+}
 
 async function ok(response: Promise<Response>, what: string): Promise<Response> {
   const result = await response;
@@ -81,6 +100,46 @@ export async function list(prefix: string): Promise<{ name: string; status: Stat
     .filter((each) => each.name.startsWith(prefix));
 }
 
+/** The sandboxes' network's ID. Made when missing: on first use, or after `docker network prune` removed it while
+ *  every sandbox was stopped. A network of that name that lets sandboxes reach each other is refused, never changed.
+ *  Calls at the same time share one lookup, since Docker before 25 can make two networks with the same name. */
+let networking: Promise<string> | null = null;
+function sandboxNetwork(): Promise<string> {
+  networking ??= findOrMakeNetwork().finally(() => {
+    networking = null;
+  });
+  return networking;
+}
+
+async function findOrMakeNetwork(): Promise<string> {
+  let found = await api("GET", `/networks/${NETWORK}`);
+  if (found.status === 404) {
+    const made = await api("POST", "/networks/create", {
+      Name: NETWORK,
+      CheckDuplicate: true,
+      Driver: "bridge",
+      Labels: { [LABEL]: "true" },
+      Options: { [ICC]: "false" },
+    });
+    // 409: another call made it meanwhile, so it is checked like any found one.
+    if (made.status !== 409)
+      return json<{ Id: string }>(
+        await ok(Promise.resolve(made), "Create network"),
+      ).Id;
+    found = await api("GET", `/networks/${NETWORK}`);
+  }
+  const network = json<{
+    Id: string;
+    Driver?: string;
+    Options?: Record<string, string> | null;
+  }>(await ok(Promise.resolve(found), "Inspect network"));
+  if (network.Driver !== "bridge" || network.Options?.[ICC] !== "false")
+    throw new Error(
+      `The Docker network ${NETWORK} lets sandboxes reach each other. Remove it with: docker network rm ${NETWORK}`,
+    );
+  return network.Id;
+}
+
 // Creates are one at a time, so two never take the same port.
 let creating: Promise<unknown> = Promise.resolve();
 /** Creates not done yet. A remove marks its sandbox's, so a create that
@@ -88,8 +147,8 @@ let creating: Promise<unknown> = Promise.resolve();
 const pending = new Set<{ name: string; removed: boolean }>();
 const CONTAINER_ID = /^[a-f0-9]{64}$/;
 
-/** Creates a stopped sandbox from `image`. An existing one is kept. A missing image starts downloading, and the newest
- *  image of the same name already here is used meanwhile; the very first one has to wait for its download. */
+/** Creates a stopped sandbox from `image`, pinned to a digest. An existing one is kept. A missing image starts
+ *  downloading, and the last pinned one already here is used meanwhile; with none, it waits for the download. */
 export function create(name: string, image: string): Promise<{ created: boolean }> {
   const mine = { name, removed: false };
   pending.add(mine);
@@ -100,6 +159,7 @@ export function create(name: string, image: string): Promise<{ created: boolean 
     while (used.has(port)) port += 1;
     if (port > PORTS.last) throw new Error("This VPS has no free sandbox ports left.");
     const memory = Math.floor((await memoryInfo()).total * 0.9);
+    await sandboxNetwork();
     const body = {
       Image: await usableImage(image),
       Cmd: ["sleep", "infinity"],
@@ -114,6 +174,8 @@ export function create(name: string, image: string): Promise<{ created: boolean 
         PidsLimit: PIDS_LIMIT,
         ...((await hostInfo()).CgroupDriver === "systemd" ? { CgroupParent: SLICE } : {}),
         RestartPolicy: { Name: "no" },
+        NetworkMode: NETWORK,
+        CapDrop: ["NET_RAW"],
       },
     };
     const removed = () =>
@@ -142,75 +204,145 @@ type Image = {
   Id: string;
   Created: number;
   RepoTags: string[] | null;
+  RepoDigests: string[] | null;
   Size: number;
 };
-const repositoryOf = (image: string) => image.replace(/:[^/:]+$/, "");
-async function localImages(repository: string): Promise<Image[]> {
+
+/** A pinned image's parts. `ref` (`repository@sha256:…`) is the only name Docker is asked for, so a tag, here or on
+ *  the registry, never picks what runs. Anything without a digest is refused. */
+function pinned(image: string) {
+  const [, repository, tag, digest] = PINNED.exec(image) ?? [];
+  if (!repository || !tag || !digest)
+    throw new Error(`The image ${image} is not pinned to a digest.`);
+  return { repository, tag, digest, ref: `${repository}@${digest}` };
+}
+
+let pins: Promise<string[]> | undefined;
+/** An unreadable file means no pins, so no fallback. */
+function knownPins(): Promise<string[]> {
+  return (pins ??= readFile(PINS, "utf8")
+    .then((text) =>
+      (JSON.parse(text) as string[]).filter((each) => IMAGE_ID.test(each)),
+    )
+    .catch(() => []));
+}
+
+async function rememberPin(digest: string): Promise<void> {
+  const known = await knownPins();
+  if (known[0] === digest) return;
+  const next = [digest, ...known.filter((each) => each !== digest)].slice(0, MAX_PINS);
+  pins = Promise.resolve(next);
+  await writeFile(`${PINS}.tmp`, JSON.stringify(next), { mode: 0o600 })
+    .then(() => rename(`${PINS}.tmp`, PINS))
+    .catch((error: unknown) =>
+      console.error(JSON.stringify({ pins_not_saved: String(error) })),
+    );
+}
+
+/** The images here from `repository`, best first: the last pinned, then the newest. `pin` is the name of a pinned one. */
+async function localImages(
+  repository: string,
+): Promise<(Image & { pin: string | undefined })[]> {
   const filters = encodeURIComponent(
     JSON.stringify({ reference: [repository] }),
   );
-  return json<Image[]>(
-    await ok(api("GET", `/images/json?filters=${filters}`), "Images"),
+  const images = json<Image[]>(
+    await ok(
+      api("GET", `/images/json?filters=${filters}`, undefined, {
+        timeoutMs: QUIET_MS,
+      }),
+      "Images",
+    ),
   );
+  const refs = (await knownPins()).map((digest) => `${repository}@${digest}`);
+  const rank = (pin: string | undefined) => (pin ? refs.indexOf(pin) : refs.length);
+  return images
+    .map((each) => ({
+      ...each,
+      pin: refs.find((ref) => each.RepoDigests?.includes(ref)),
+    }))
+    .sort((a, b) => rank(a.pin) - rank(b.pin) || b.Created - a.Created);
 }
 
 async function usableImage(image: string): Promise<string> {
-  if ((await api("GET", `/images/${encodeURIComponent(image)}/json`)).status === 200) return image;
-  const newest = (await localImages(repositoryOf(image))).sort(
-    (a, b) => b.Created - a.Created,
-  )[0];
+  const { repository, digest, ref } = pinned(image);
+  await rememberPin(digest);
+  if ((await api("GET", `/images/${encodeURIComponent(ref)}/json`)).status === 200) return ref;
+  const fallback = (await localImages(repository))[0]?.pin;
   // Started after the lookup, so its failure always has a handler: a refused pull (roomFor) fails within milliseconds.
   const pulling = pull(image);
-  if (newest) {
+  if (fallback) {
     pulling.catch((error: unknown) => console.error(JSON.stringify({ pull_failed: String(error) })));
-    return newest.RepoTags?.[0] ?? newest.Id;
+    console.log(JSON.stringify({ image_fallback: fallback, wanted: image }));
+    return fallback;
   }
   await pulling;
-  return image;
+  return ref;
 }
 
 const pulls = new Map<string, Promise<void>>();
-/** Downloads an image once at a time. */
+/** The last pull and its prune. Pulls run one at a time, so each one's disk check (roomFor) sees what the one before
+ *  left: two versions downloading at once each passed it alone, then filled the disk together (#3826). */
+let lastPull: Promise<void> = Promise.resolve();
+/** Downloads a pinned image by its digest, once at a time. Docker checks what arrives against it. */
 export function pull(image: string): Promise<void> {
-  const existing = pulls.get(image);
+  const { repository, tag, digest, ref } = pinned(image);
+  const existing = pulls.get(ref);
   if (existing) return existing;
-  const [, repository, tag] = /^(.+?)(?::([^/:]+))?$/.exec(image) ?? [];
-  const pending = roomFor(image)
+  const pending = lastPull
+    .then(() => roomFor(image))
     .then(() =>
       ok(
         api(
           "POST",
-          `/images/create?fromImage=${encodeURIComponent(repository ?? image)}&tag=${encodeURIComponent(tag ?? "latest")}`,
+          `/images/create?fromImage=${encodeURIComponent(repository)}&tag=${encodeURIComponent(digest)}`,
+          undefined,
+          { timeoutMs: QUIET_MS },
         ),
         "Pull",
       ),
     )
-    .then((result) => {
+    .then(async (result) => {
       // The pull streams progress as JSON lines; an error arrives as a line, not a status code.
       const failed = result.body.toString().split("\n").find((line) => line.includes('"error"'));
       if (failed) throw new Error(`Pull failed: ${failed.slice(0, 500)}`);
-      void prune(image).catch((error: unknown) =>
-        console.error(JSON.stringify({ prune_failed: String(error) })),
+      // A pull by digest leaves no tag. This names the version, and keeps `docker image prune` from removing it.
+      await ok(
+        api(
+          "POST",
+          `/images/${encodeURIComponent(ref)}/tag?repo=${encodeURIComponent(repository)}&tag=${encodeURIComponent(tag)}`,
+          undefined,
+          { timeoutMs: QUIET_MS },
+        ),
+        "Tag",
+      ).catch((error: unknown) =>
+        console.error(JSON.stringify({ tag_failed: String(error) })),
       );
     })
-    .finally(() => pulls.delete(image));
-  pulls.set(image, pending);
+    .finally(() => pulls.delete(ref));
+  pulls.set(ref, pending);
+  // A failed pull lets the next one run; a pulled one first prunes what it replaced.
+  lastPull = pending.then(
+    () =>
+      prune(image).catch((error: unknown) =>
+        console.error(JSON.stringify({ prune_failed: String(error) })),
+      ),
+    () => {},
+  );
   return pending;
 }
 
 /** Refuses a pull that would fill the disk (#3826). A new image takes about what the newest of its kind here does, a
  *  quarter more while its download (2.4 GB of 9.4) unpacks, and 10% of the disk stays free: past 90% the website sends
  *  no new threads here (busyReason in web/lib/providers/vps.ts), and the sandboxes here still need room. When short, it
- *  prunes unused old sandbox images first, the fallback too: new sandboxes use only the newest (usableImage), and the
- *  pull's own prune keeps the one it replaces. A refused pull leaves new sandboxes on the newest image here, or fails
- *  the create when there is none. The refusal is logged as `pull_failed` by the caller. */
+ *  prunes unused old sandbox images first, the fallback too: new sandboxes use only the last pinned (usableImage), and
+ *  the pull's own prune keeps the one it replaces. A refused pull leaves new sandboxes on the last pinned image here, or
+ *  fails the create when there is none. The refusal is logged as `pull_failed` by the caller. */
 async function roomFor(image: string): Promise<void> {
-  const [newest] = (await localImages(repositoryOf(image))).sort(
-    (a, b) => b.Created - a.Created,
-  );
+  const [best] = await localImages(pinned(image).repository);
   const disk = await statfs(DATA);
   const needed =
-    1.25 * (newest?.Size ?? IMAGE_BYTES) + 0.1 * disk.blocks * disk.bsize;
+    1.25 * (best?.Size ?? IMAGE_BYTES) + 0.1 * disk.blocks * disk.bsize;
   if (disk.bavail * disk.bsize >= needed) return;
   await prune(undefined, false).catch(() => {});
   const free = (await statfs(DATA)).bavail * disk.bsize;
@@ -221,43 +353,53 @@ async function roomFor(image: string): Promise<void> {
     );
 }
 
-/** Removes old Cloudroom sandbox images, several GB each (#1581): after a new one arrives, and on start, when the
- *  newest is the one the installer just pulled. Keeps `image` (else the newest), the newest other one as a fallback
+/** Removes old Cloudroom sandbox images, several GB each (#1581): after a new one arrives, and on start. Keeps
+ *  `image` (else the last pinned, or the newest when none is), the next best one as a fallback
  *  (unless `fallback` is false: roomFor, short of disk), any being pulled, and any a container uses, running or
  *  stopped. Never forced, so Docker also refuses an image in use. Other images, containers, and volumes are never
  *  touched. */
 export async function prune(image?: string, fallback = true): Promise<void> {
-  if (image && repositoryOf(image) !== SANDBOX_REPOSITORY) return;
-  const local = (await localImages(SANDBOX_REPOSITORY)).sort(
-    (a, b) => b.Created - a.Created,
-  );
-  const current = image
-    ? local.find((each) => each.RepoTags?.includes(image))
+  const wanted = image ? pinned(image) : undefined;
+  if (wanted && wanted.repository !== SANDBOX_REPOSITORY) return;
+  const local = await localImages(SANDBOX_REPOSITORY);
+  const current = wanted
+    ? local.find((each) => each.RepoDigests?.includes(wanted.ref))
     : local[0];
   if (!current) return;
   const used = json<{ Image: string; ImageID: string }[]>(
-    await ok(api("GET", "/containers/json?all=1"), "List"),
+    await ok(
+      api("GET", "/containers/json?all=1", undefined, { timeoutMs: QUIET_MS }),
+      "List",
+    ),
   );
   const old = local.filter((each) => each !== current).slice(fallback ? 1 : 0);
   for (const each of old) {
-    const tags = each.RepoTags ?? [];
+    // One pulled by digest may have no tag.
+    const names = [...(each.RepoTags ?? []), ...(each.RepoDigests ?? [])];
     if (
       !IMAGE_ID.test(each.Id) ||
-      !tags.length ||
-      tags.some(
-        (tag) => !tag.startsWith(`${SANDBOX_REPOSITORY}:`) || pulls.has(tag),
+      !names.length ||
+      names.some(
+        (name) =>
+          !(
+            name.startsWith(`${SANDBOX_REPOSITORY}:`) ||
+            name.startsWith(`${SANDBOX_REPOSITORY}@`)
+          ) || pulls.has(name),
       )
     )
       continue;
     if (
       used.some(
         (container) =>
-          container.ImageID === each.Id || tags.includes(container.Image),
+          container.ImageID === each.Id || names.includes(container.Image),
       )
     )
       continue;
-    await ok(api("DELETE", `/images/${each.Id}`), "Remove image").then(
-      () => console.log(JSON.stringify({ image_removed: tags })),
+    await ok(
+      api("DELETE", `/images/${each.Id}`, undefined, { timeoutMs: QUIET_MS }),
+      "Remove image",
+    ).then(
+      () => console.log(JSON.stringify({ image_removed: names })),
       (error: unknown) =>
         console.error(JSON.stringify({ image_remove_failed: String(error) })),
     );
@@ -267,8 +409,36 @@ export async function prune(image?: string, fallback = true): Promise<void> {
 /** Starts the sandbox if needed and returns the host port its Core listens on. */
 export async function start(name: string): Promise<number> {
   const found = await ok(api("GET", `/containers/${named(name)}/json`), "Inspect");
-  const info = json<{ State: { Running: boolean }; Config: { Labels: Record<string, string> } }>(found);
-  if (!info.State.Running) await ok(api("POST", `/containers/${name}/start`), "Start");
+  const info = json<{
+    State: { Running: boolean };
+    Config: { Labels: Record<string, string> };
+    NetworkSettings?: {
+      Networks?: Record<string, { NetworkID?: string }> | null;
+    };
+  }>(found);
+  if (!info.State.Running) {
+    // Sandboxes made before #4435 keep the default bridge (and NET_RAW) until they are made again, so none joins
+    // this network able to ARP-spoof it. One here whose network was pruned and made again still names the old one,
+    // which Docker refuses to start: it joins the new one.
+    const joined = info.NetworkSettings?.Networks?.[NETWORK];
+    if (joined) {
+      const id = await sandboxNetwork();
+      if (joined.NetworkID && joined.NetworkID !== id) {
+        await ok(
+          api("POST", `/networks/${NETWORK}/disconnect`, {
+            Container: name,
+            Force: true,
+          }),
+          "Leave old network",
+        );
+        await ok(
+          api("POST", `/networks/${NETWORK}/connect`, { Container: name }),
+          "Join network",
+        );
+      }
+    }
+    await ok(api("POST", `/containers/${name}/start`), "Start");
+  }
   return Number(info.Config.Labels["cloudroom.port"]);
 }
 

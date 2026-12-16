@@ -1,5 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
@@ -10,10 +10,11 @@ import {
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import type { AutomationsOverviewResponse } from "./src/rpc-types.js";
+import type { templateAgents } from "./lib/template-agents.js";
+import type { AutomationResponse, AutomationsOverviewResponse, PermissionMode } from "./src/rpc-types.js";
 import type { TemplateUsage } from "./src/usage.js";
 import type { CloudAutomation } from "./cloud-view.js";
-import { cronCadence } from "./lib/format-schedule.js";
+import { cronCadence, formatModelName } from "./lib/format-schedule.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
   TEMPLATE_PRIORITIES,
@@ -33,7 +34,13 @@ export interface TemplateProject {
 
 export type LoopTarget = "cloud" | "local";
 
+type TemplateRepo = { name: string; enabled: boolean };
+type Choice = { label: string; agent: Awaited<ReturnType<typeof templateAgents>>; permissionMode: PermissionMode };
+type Choices = (template: LoopTemplate, projectId: string) => Choice;
 export interface LoopTemplatesState {
+  repair?: (loop: AutomationResponse | CloudAutomation) => { label: string; switchAgent: () => Promise<void> } | undefined;
+  preview?: (batch: readonly LoopTemplate[], ids: string[], target: LoopTarget) => Promise<Choices>;
+  loginVersion?: number;
   projects: readonly TemplateProject[] | null;
   /** Live catalog fetched from www.cloudroom.dev/loops/templates.json (falls back to bundled snapshot). */
   catalog?: LoopTemplatesCatalog;
@@ -42,13 +49,15 @@ export interface LoopTemplatesState {
     template: LoopTemplate,
     projectIds: string[],
     target: LoopTarget,
-  ) => Promise<void>;
+    shown?: Choices,
+  ) => Promise<void | false>;
   /** Creates several templates on one project in a single batch with one summary toast and refresh. */
   onAddMany?: (
     templates: readonly LoopTemplate[],
     projectId: string,
     target: LoopTarget,
-  ) => Promise<void>;
+    shown?: Choices,
+  ) => Promise<void | false>;
   /** True on the Free plan: defaults templates to Local so scheduled runs don't burn the 10/month Cloud cap. */
   freePlan?: boolean;
   /** Each template's rough share of the weekly Claude or Codex limit, by template ID. Templates it can't price are missing. */
@@ -118,21 +127,35 @@ function repoHome(project: TemplateProject): string {
   );
 }
 
+/** Never let a slow preview for the previous repo or destination enable the current one. */
+export function useTemplatePreview(
+  { preview, loginVersion }: LoopTemplatesState, batch: readonly LoopTemplate[], ids: string[], target: LoopTarget,
+): { choices?: Choices; error?: string } {
+  const key = useMemo(() => ({ preview, loginVersion, batch, ids, target }), [preview, loginVersion, batch, ids, target]);
+  const [result, setResult] = useState<{ key: typeof key; choices?: Choices; error?: string }>();
+  useEffect(() => {
+    if (!key.preview || !key.ids.length) return;
+    let stale = false;
+    key.preview(key.batch, key.ids, key.target).then(
+      choices => { if (!stale) setResult({ key, choices }); },
+      error => { if (!stale) setResult({ key, error: error instanceof Error ? error.message : String(error) }); },
+    );
+    return () => { stale = true; };
+  }, [key]);
+  if (!preview || !ids.length) return {};
+  return result?.key === key ? result : { error: "Checking agents…" };
+}
+
 function TemplateRepoPicker({
   template,
-  projects,
-  activeIds,
-  freePlan,
-  onAdd,
-  onAddProject,
+  templates,
+  addedRepos,
 }: {
   template: LoopTemplate;
-  projects: readonly TemplateProject[] | null;
-  activeIds: ReadonlySet<string>;
-  freePlan?: boolean;
-  onAdd: LoopTemplatesState["onAdd"];
-  onAddProject: () => void;
+  templates: LoopTemplatesState;
+  addedRepos: ReadonlyMap<string, TemplateRepo>;
 }) {
+  const { projects, freePlan, onAdd, onAddProject } = templates;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -141,8 +164,11 @@ function TemplateRepoPicker({
     ? "local"
     : (pickedTarget ?? (freePlan ? "local" : "cloud"));
   const [pending, setPending] = useState(false);
-  const on = activeIds.size > 0;
-  const choosable = (projects ?? []).filter((p) => !activeIds.has(p.id));
+  const batch = useMemo(() => [template], [template]);
+  const ids = useMemo(() => open ? [...selected] : [], [open, selected]);
+  const { choices, error } = useTemplatePreview(templates, batch, ids, target);
+  const on = [...addedRepos.values()].some(repo => repo.enabled);
+  const choosable = (projects ?? []).filter((p) => !addedRepos.has(p.id));
   const needle = query.trim().toLowerCase();
   const visible = (projects ?? []).filter(
     (p) => needle === "" || p.name.toLowerCase().includes(needle),
@@ -156,11 +182,12 @@ function TemplateRepoPicker({
     });
   const submit = () => {
     setPending(true);
-    void onAdd(template, [...selected], target).finally(() => {
-      setPending(false);
+    const request = choices ? onAdd(template, ids, target, choices) : onAdd(template, ids, target);
+    void request.then(saved => {
+      if (saved === false) return;
       setSelected(new Set());
       setOpen(false);
-    });
+    }).finally(() => setPending(false));
   };
 
   const trigger = (
@@ -175,8 +202,8 @@ function TemplateRepoPicker({
             : "border-border bg-foreground/8 text-foreground hover:bg-foreground/14",
         )}
       >
-        <Icon name={on ? "Check" : "Plus"} className="size-3.5" aria-hidden />
-        {on ? "On" : "Add"}
+        <Icon name={on ? "Check" : addedRepos.size ? "Pause" : "Plus"} className="size-3.5" aria-hidden />
+        {on ? "On" : addedRepos.size ? "Off" : "Add"}
         <Icon name="ChevronDown" className="size-3 opacity-75" aria-hidden />
       </button>
     </PopoverTrigger>
@@ -247,8 +274,9 @@ function TemplateRepoPicker({
         </div>
         <div className="max-h-[min(28rem,calc(var(--radix-popover-content-available-height)-6rem))] overflow-y-auto px-1 pb-1.5">
           {visible.map((project) => {
-            const active = activeIds.has(project.id);
+            const active = addedRepos.has(project.id);
             const checked = active || selected.has(project.id);
+            const choice = !active && checked && choices?.(template, project.id);
             return (
               <label
                 key={project.id}
@@ -271,12 +299,12 @@ function TemplateRepoPicker({
                   {project.name}
                 </span>
                 {active ? (
-                  <span className="shrink-0 pl-2 text-2xs text-success">
-                    running
+                  <span className={cn("shrink-0 pl-2 text-2xs", addedRepos.get(project.id)?.enabled ? "text-success" : "text-muted-foreground")}>
+                    {addedRepos.get(project.id)?.enabled ? "On" : "Off · See Overview"}
                   </span>
                 ) : (
                   <span className="max-w-[45%] shrink-0 truncate pl-2 text-left font-mono text-2xs text-subtle-foreground [direction:rtl]">
-                    <bdi>{repoHome(project)}</bdi>
+                    <bdi>{choice ? choice.label : repoHome(project)}</bdi>
                   </span>
                 )}
               </label>
@@ -327,7 +355,7 @@ function TemplateRepoPicker({
             variant="outline"
             size="sm"
             className="ml-auto h-7 border-foreground/15 px-3 text-xs"
-            disabled={selected.size === 0 || pending}
+            disabled={!selected.size || pending || !!error}
             onClick={submit}
           >
             {pending
@@ -337,6 +365,10 @@ function TemplateRepoPicker({
               : `Add to ${selected.size} repo${selected.size === 1 ? "" : "s"}`}
           </Button>
         </div>
+        {choices && selected.size === 1 && <p className="px-3 pb-2 text-xs text-muted-foreground">
+          First run starts now · {formatModelName(choices(template, ids[0]!).agent.model)}
+        </p>}
+        {error && <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">{error}</p>}
         {freePlan && target === "cloud" && !template.localOnly ? (
           <p className="border-t border-foreground/10 px-3 py-2 text-2xs text-subtle-foreground">
             Cloud runs count toward your 10 free Cloud threads/month.
@@ -393,25 +425,18 @@ function TemplateCard({
   wide,
   category,
   repos,
-  activeIds,
-  projects,
-  usage,
-  freePlan,
-  onAdd,
-  onAddProject,
+  addedRepos,
+  templates,
 }: {
   template: LoopTemplate;
   color: string;
   wide: boolean;
   category: TemplateCategoryItem | undefined;
   repos: readonly { name: string; github: string | null }[];
-  activeIds: ReadonlySet<string>;
-  projects: readonly TemplateProject[] | null;
-  usage: TemplateUsage[string] | undefined;
-  freePlan?: boolean;
-  onAdd: LoopTemplatesState["onAdd"];
-  onAddProject: () => void;
+  addedRepos: ReadonlyMap<string, TemplateRepo>;
+  templates: LoopTemplatesState;
 }) {
+  const usage = templates.usage?.[template.id];
   const on = repos.length > 0;
   const action = templateAction(template);
   const dot = (
@@ -517,11 +542,8 @@ function TemplateCard({
         </div>
         <TemplateRepoPicker
           template={template}
-          projects={projects}
-          activeIds={activeIds}
-          freePlan={freePlan}
-          onAdd={onAdd}
-          onAddProject={onAddProject}
+          templates={templates}
+          addedRepos={addedRepos}
         />
       </div>
     </div>
@@ -608,19 +630,19 @@ export function LoopTemplatesView({
       : "all";
   // Where each template runs: Local and Cloud loops that kept its name (or a prior name), per project.
   const running = useMemo(() => {
-    const byName = new Map<string, Map<string, string>>();
-    const add = (name: string, projectId: string, projectName: string) => {
-      const projects = byName.get(name) ?? new Map<string, string>();
-      projects.set(projectId, projectName);
+    const byName = new Map<string, Map<string, TemplateRepo>>();
+    const add = (name: string, projectId: string, projectName: string, enabled: boolean) => {
+      const projects = byName.get(name) ?? new Map<string, TemplateRepo>();
+      if (!projects.get(projectId)?.enabled) projects.set(projectId, { name: projectName, enabled });
       byName.set(name, projects);
     };
     for (const { automation, project } of entries ?? [])
-      add(automation.name, project.id, project.name);
+      add(automation.name, project.id, project.name, "enabled" in automation && automation.enabled);
     for (const automation of cloudRows) {
       const project = templates.projects?.find(
         (p) => p.id === automation.project_id,
       );
-      if (project) add(automation.name, project.id, project.name);
+      if (project) add(automation.name, project.id, project.name, automation.enabled);
     }
     return byName;
   }, [entries, cloudRows, templates.projects]);
@@ -679,10 +701,10 @@ export function LoopTemplatesView({
                 />
                 <div className="grid grid-cols-1 gap-3 @[29rem]:grid-cols-2 @[44rem]:grid-cols-6">
                   {group.map(({ template, color }, index) => {
-                    const active = new Map<string, string>();
+                    const active = new Map<string, TemplateRepo>();
                     for (const name of templateNames(template)) {
-                      for (const [id, projectName] of running.get(name) ?? []) {
-                        active.set(id, projectName);
+                      for (const [id, project] of running.get(name) ?? []) {
+                        if (!active.get(id)?.enabled) active.set(id, project);
                       }
                     }
                     return (
@@ -692,18 +714,14 @@ export function LoopTemplatesView({
                         color={color}
                         template={template}
                         category={categoriesById.get(template.category)}
-                        repos={[...active].map(([id, name]) => ({
+                        repos={[...active].filter(([, p]) => p.enabled).map(([id, { name }]) => ({
                           name,
                           github:
                             templates.projects?.find((p) => p.id === id)
                               ?.github ?? null,
                         }))}
-                        activeIds={new Set(active.keys())}
-                        projects={templates.projects}
-                        usage={templates.usage?.[template.id]}
-                        freePlan={templates.freePlan}
-                        onAdd={templates.onAdd}
-                        onAddProject={templates.onAddProject}
+                        addedRepos={active}
+                        templates={templates}
                       />
                     );
                   })}

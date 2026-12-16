@@ -294,4 +294,94 @@ describe("beginSplitDrag — sidebar gesture arbitration and fallback", () => {
     boundary.remove();
     container.remove();
   });
+
+  it("preserves ghost/overlay chrome, source fade, and teardown -> click-swallow -> onDrop -> onEnd ordering", () => {
+    vi.useFakeTimers();
+    try {
+      const sourceEl = document.createElement("div");
+      document.body.append(sourceEl);
+      const events: string[] = [];
+
+      const config = baseConfig({
+        sourceEl,
+        ghostLabel: "My Thread",
+        onDrop: () => {
+          events.push(
+            document.querySelector("[data-split-drag-ghost]") === null
+              ? "onDrop:cleaned"
+              : "onDrop:dirty",
+          );
+          const swallowed = new MouseEvent("click", {
+            bubbles: true,
+            cancelable: true,
+          });
+          window.dispatchEvent(swallowed);
+          events.push(
+            swallowed.defaultPrevented ? "click:swallowed" : "click:passed",
+          );
+        },
+        onEnd: ({ dropped }) => {
+          events.push(`onEnd:${dropped}`);
+        },
+      });
+
+      beginSplitDrag(config);
+      fireWindowPointer("pointermove", 900, 400);
+
+      const ghost = document.querySelector<HTMLElement>(
+        "[data-split-drag-ghost]",
+      );
+      const label = document.querySelector<HTMLElement>(
+        "[data-split-drag-label]",
+      );
+      const overlay = label?.parentElement as HTMLElement | null;
+      expect(ghost?.textContent).toBe("My Thread");
+      expect(ghost?.style.left).toBe("912px");
+      expect(ghost?.style.top).toBe("408px");
+      expect(ghost?.style.zIndex).toBe("100");
+      expect(overlay?.style.zIndex).toBe("90");
+      expect(sourceEl.style.opacity).toBe("0.45");
+      expect(document.body.style.cursor).toBe("grabbing");
+
+      fireWindowPointer("pointerup", 900, 400);
+
+      expect(events).toEqual([
+        "onDrop:cleaned",
+        "click:swallowed",
+        "onEnd:true",
+      ]);
+      expect(sourceEl.style.opacity).toBe("");
+      expect(document.body.style.cursor).toBe("");
+
+      // After click was swallowed (or after 300ms), subsequent clicks pass normally.
+      vi.advanceTimersByTime(300);
+      const normalClick = new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(normalClick);
+      expect(normalClick.defaultPrevented).toBe(false);
+      sourceEl.remove();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves existing cursor and source opacity untouched when a drag never engages", () => {
+    const sourceEl = document.createElement("div");
+    sourceEl.style.opacity = "0.8";
+    document.body.style.cursor = "pointer";
+    document.body.append(sourceEl);
+
+    try {
+      beginSplitDrag(baseConfig({ sourceEl }));
+      fireWindowPointer("pointerup", 20, 300);
+
+      expect(sourceEl.style.opacity).toBe("0.8");
+      expect(document.body.style.cursor).toBe("pointer");
+    } finally {
+      document.body.style.cursor = "";
+      sourceEl.remove();
+    }
+  });
 });

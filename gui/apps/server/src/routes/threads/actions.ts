@@ -40,6 +40,10 @@ import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { getGateAuthKind } from "../../request-context.js";
 import {
+  assertMachinePromptInputAllowed,
+  assertMachineThreadAllowed,
+} from "../../machine-access-guard.js";
+import {
   emitPluginMessageCancelled,
   emitPluginThreadUnarchived,
 } from "../../services/plugins/plugin-thread-events.js";
@@ -64,6 +68,7 @@ import {
 import {
   createQueuedMessageForThread,
   drainedQueuedMessageStatus,
+  isNoticeHeldByWorkflow,
   queuedMessageAwaitingAcknowledgementError,
   sendQueuedMessageNow,
 } from "../../services/threads/queued-messages.js";
@@ -277,6 +282,10 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.send, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    assertMachinePromptInputAllowed(context, payload.input);
+    // A remote host may only name its own threads as sender, or their notices wake Mac threads (#4433).
+    if (payload.senderThreadId)
+      assertMachineThreadAllowed(deps, context, payload.senderThreadId);
     if (isStandaloneBuiltinTeleportCommand(payload.input)) {
       if (getGateAuthKind(context) === "machine") {
         throw new ApiError(
@@ -335,6 +344,9 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.createQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    assertMachinePromptInputAllowed(context, payload.input);
+    if (payload.senderThreadId)
+      assertMachineThreadAllowed(deps, context, payload.senderThreadId);
     await adoptMovedThreadAttachments(deps, {
       threadId: thread.id,
       projectId: thread.projectId,
@@ -394,6 +406,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   patch(routes.updateQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    assertMachinePromptInputAllowed(context, payload.input);
     await adoptMovedThreadAttachments(deps, {
       threadId: thread.id,
       projectId: thread.projectId,
@@ -474,7 +487,14 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     const cancelledRetries = cancelRetriesForExplicitStop(deps, thread.id);
     cancelDirectorySwitchContinue(thread.id);
     cancelInterruptedThreadStartInput(deps.db, thread.id);
-    if (thread.status === "error" && !isCloudThread(thread)) {
+    // A Stop pauses the queue only when it ends a turn, so a failed thread
+    // records one, and so does an idle one whose workflow the Stop ends, or
+    // its held notices would wake it (#821, #4543).
+    if (
+      !isCloudThread(thread) &&
+      (thread.status === "error" ||
+        (thread.status === "idle" && isNoticeHeldByWorkflow(deps.db, thread)))
+    ) {
       deps.db.transaction((tx) =>
         appendThreadInterruptedEventInTransaction(tx, {
           threadId: thread.id,

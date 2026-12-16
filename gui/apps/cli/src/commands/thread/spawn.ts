@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Command } from "commander";
 import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
+  followModel,
   jsonValueSchema,
   looksLikePath,
   PERSONAL_PROJECT_ID,
@@ -318,6 +319,21 @@ async function resolveProviderEnvironment(args: {
   };
 }
 
+/** Without --provider the server picks it: a text fork keeps its source's (a native fork's can differ; assumed the
+ *  same here), else the project's remembered one, else the app's default agent. */
+async function spawnProvider(
+  sdk: ReturnType<typeof createCliRoomSdk>,
+  args: { providerId: string | undefined; projectId: string; forkSourceThreadId: string | undefined },
+): Promise<string | null | undefined> {
+  return (
+    args.providerId ||
+    (args.forkSourceThreadId
+      ? (await sdk.threads.get({ threadId: args.forkSourceThreadId })).providerId
+      : ((await sdk.projects.defaultExecutionOptions({ projectId: args.projectId }))?.providerId ??
+        (await sdk.system.config()).generalSettings.defaultProviderId))
+  );
+}
+
 // Only Claude Code runs `<model>[1m]`; any other provider rejects it as an unknown model (#3479).
 async function resolveCallerPreferredModel(
   sdk: ReturnType<typeof createCliRoomSdk>,
@@ -336,19 +352,7 @@ async function resolveCallerPreferredModel(
   try {
     const opts = await sdk.threads.defaultExecutionOptions({ threadId: selfId });
     if (opts?.model !== `${requestedModel}[1m]`) return requestedModel;
-    // Without --provider the server picks it: a text fork keeps its source's (a native fork's can differ; assumed
-    // the same here), else the project's remembered one, else the app's default agent.
-    const providerId =
-      args.providerId ||
-      (args.forkSourceThreadId
-        ? (await sdk.threads.get({ threadId: args.forkSourceThreadId }))
-            .providerId
-        : ((
-            await sdk.projects.defaultExecutionOptions({
-              projectId: args.projectId,
-            })
-          )?.providerId ??
-          (await sdk.system.config()).generalSettings.defaultProviderId));
+    const providerId = await spawnProvider(sdk, args);
     // With no default agent the server takes the first available provider, which the CLI can't see: keep the 1M model.
     return !providerId || providerId === "claude-code"
       ? opts.model
@@ -817,15 +821,29 @@ export function registerSpawnCommand(
 
         let thread: ThreadResponse;
         try {
-          const model =
+          const forkSourceThreadId = opts.originKind === "fork" ? opts.sourceThread : undefined;
+          const asked =
             opts.model &&
             (await resolveCallerPreferredModel(sdk, {
               requestedModel: opts.model,
               providerId,
               projectId,
-              forkSourceThreadId:
-                opts.originKind === "fork" ? opts.sourceThread : undefined,
+              forkSourceThreadId,
             }));
+          // A family name ("astra") on Codex or Antigravity runs as the newest of it listed here (ADR 20261214-222358);
+          // Claude Code and Cursor take their own names. A Cloud thread keeps an exact model, so --cloud needs one.
+          const bare = asked && /^[a-z]+$/.test(asked) ? asked : null;
+          const provider = bare && (await spawnProvider(sdk, { providerId, projectId, forkSourceThreadId }).catch(() => undefined));
+          const family = provider === "codex" || provider === "acp-antigravity";
+          if (family && isCloud)
+            throw new Error(`Use a full model ID with --cloud, like gpt-6.3-astra (room-cli provider models ${provider}).`);
+          const model =
+            bare && family
+              ? await sdk.system.executionOptions({ providerId: provider, projectId }).then(
+                  (options) => (options.modelLoadError ? bare : followModel(bare, options.models.map((entry) => entry.model))),
+                  () => bare,
+                )
+              : asked;
           const input = await uploadClientAttachmentInputs({
             input: buildPromptInputs({
               message: opts.prompt,

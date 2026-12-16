@@ -16,6 +16,7 @@ import {
   clampPermissionModeToCeiling,
   defaultReasoningLevel,
   isLocalPathProjectSource,
+  permissionModeRank,
   reconcileReasoningLevel,
 } from "@cloudroom/domain";
 import type {
@@ -657,13 +658,13 @@ function narrowToSupportedPermissionMode(
   ) {
     return permissionMode;
   }
-  return (
-    clampPermissionModeToCeiling({
-      ceiling: permissionMode,
-      permissionMode: "full",
-      permissionModes: supported,
-    }) ?? permissionMode
-  );
+  const ceilingRank = permissionModeRank(permissionMode);
+  const narrowed = supported
+    .filter((mode) => permissionModeRank(mode) <= ceilingRank)
+    .sort(
+      (left, right) => permissionModeRank(right) - permissionModeRank(left),
+    )[0];
+  return narrowed ?? permissionMode;
 }
 
 function normalizeRecordedPermissionMode(

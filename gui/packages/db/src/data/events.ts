@@ -2524,7 +2524,7 @@ export function getLatestStoredRateLimitsEventForProvider(
 }
 
 export function listStoredTurnInputAcceptedRowsByClientRequestIds(
-  db: DbConnection,
+  db: DbQueryConnection,
   args: ListStoredTurnInputAcceptedRowsByClientRequestIdsArgs,
 ): StoredEventRow[] {
   if (args.clientRequestIds.length === 0) {
@@ -2552,7 +2552,7 @@ export function listStoredTurnInputAcceptedRowsByClientRequestIds(
 }
 
 export function listStoredTurnRejectedRowsByClientRequestIds(
-  db: DbConnection,
+  db: DbQueryConnection,
   args: ListStoredTurnRejectedRowsByClientRequestIdsArgs,
 ): StoredEventRow[] {
   if (args.clientRequestIds.length === 0) {
@@ -3936,19 +3936,26 @@ export function latestContextResetSequence(
   db: DbQueryConnection,
   threadId: string,
 ): number {
-  const compacted =
+  // One max per signal, as in countContextCompactions: with the OR, SQLite can walk every event in the thread (#4567).
+  const latest = (signal: SQL | undefined) =>
     db
       .select({ sequence: max(events.sequence) })
       .from(events)
       .where(
         and(
           eq(events.threadId, threadId),
+          signal,
           sql`${events.parentToolCallId} IS NULL`,
           isNotNestedTurnUsageEvent,
-          sql`(${isContextCompaction} OR ${events.type} = 'thread/context/cleared')`,
         ),
-      )
-      .get()?.sequence ?? 0;
+      );
+  const compacted = unionAll(
+    latest(eq(events.type, "thread/compacted")),
+    latest(and(eq(events.type, "item/completed"), eq(events.itemKind, "contextCompaction"))),
+    latest(eq(events.type, "thread/context/cleared")),
+  )
+    .all()
+    .reduce((top, row) => Math.max(top, row.sequence ?? 0), 0);
   return Math.max(
     compacted,
     getLatestCompletedThreadContextClearSequence(db, { threadId }) ?? 0,

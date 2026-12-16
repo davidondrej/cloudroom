@@ -90,6 +90,8 @@ export interface ClaimedQueuedThreadMessageRow extends QueuedThreadMessageRow {
   claimToken: string;
   /** The thread a system notice is about, read with the claim (#2281). */
   subjectThread: { parentThreadId: string | null; projectId: string } | null;
+  /** Whether the row changed (requeued, edited, released) after it was queued, read before the claim (#4421). */
+  changedSinceQueued?: boolean;
 }
 
 export interface QueuedMessageThreadRow {
@@ -635,8 +637,9 @@ export function listIdleThreadsWithQueuedMessages(
 
 function claimQueuedThreadMessageInTransaction(
   tx: DbTransaction,
-  id: string,
+  before: QueuedThreadMessageRow,
 ): ClaimedQueuedThreadMessageRow | null {
+  const { id } = before;
   const now = Date.now();
   const updated = tx
     .update(queuedThreadMessages)
@@ -663,7 +666,13 @@ function claimQueuedThreadMessageInTransaction(
       )`,
     })
     .get();
-  return requireClaimedQueuedThreadMessage(updated ?? null);
+  const claimed = requireClaimedQueuedThreadMessage(updated ?? null);
+  return (
+    claimed && {
+      ...claimed,
+      changedSinceQueued: before.updatedAt !== before.createdAt,
+    }
+  );
 }
 
 export type QueuedThreadMessageEligibility = (
@@ -711,7 +720,7 @@ export function claimQueuedThreadMessage(
       ) {
         return null;
       }
-      return claimQueuedThreadMessageInTransaction(tx, id);
+      return claimQueuedThreadMessageInTransaction(tx, existing);
     },
     { behavior: "immediate" },
   );
@@ -738,7 +747,7 @@ export function claimNextQueuedThreadMessage(
           (isEligible?.(row, rows) ?? true) &&
           isAutomaticQueuedThreadMessageClaimAllowed(row, pauseOrdinaryMessages),
       );
-      return next ? claimQueuedThreadMessageInTransaction(tx, next.id) : null;
+      return next ? claimQueuedThreadMessageInTransaction(tx, next) : null;
     },
     { behavior: "immediate" },
   );

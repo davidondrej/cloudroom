@@ -20,13 +20,29 @@ const AGENT_DIR: &str = "/run/cloudroom/agent";
 /// Commands Claude runs (CLAUDECODE, which Claude sets only for them) get back the Anthropic keys Core hid from Claude
 /// itself under CLOUDROOM_APP_ names, once and only where unset: deeper shells keep what the command set or unset,
 /// and a key the command's own settings set stays (#1340). Tracing (`bash -x`) pauses there, so it never prints them.
+/// The same way, the first bash under Claude (CLOUDROOM_LOGIN_ENV, set by Core) gets what a login shell exports, as
+/// Codex's `bash -lc` does, but only names still unset and without its output: deeper shells keep their own (#4247).
+/// The snapshot goes to a private file, unlinked as soon as it opens (fd 9), so no kill leaves it on disk and a helper the
+/// profile leaves running can't hold the read open. The profile never gets fd 9 (it writes through /proc), so it can't
+/// redirect the snapshot. It has a hard 3 s cap, can't fail an `errexit` shell, and every tool has an absolute path,
+/// since PATH may still be the Mac's here.
 const BASH_ENV: &str = r#"{ read -r _cloudroom_parent < /proc/$PPID/comm; } 2>/dev/null
 [ "$_cloudroom_parent" = cloudroom ] || { echo 500 > /proc/$$/oom_score_adj; } 2>/dev/null
 if [ -n "${CLAUDECODE-}" ]; then
   case $- in *x*) _cloudroom_x=1; { set +x; } 2>/dev/null ;; *) _cloudroom_x= ;; esac
   [ -n "${ANTHROPIC_API_KEY+x}" ] || [ -z "${CLOUDROOM_APP_ANTHROPIC_API_KEY+x}" ] || export ANTHROPIC_API_KEY="$CLOUDROOM_APP_ANTHROPIC_API_KEY"
   [ -n "${ANTHROPIC_AUTH_TOKEN+x}" ] || [ -z "${CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN+x}" ] || export ANTHROPIC_AUTH_TOKEN="$CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN"
-  unset CLOUDROOM_APP_ANTHROPIC_API_KEY CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN
+  _cloudroom_login=${BASH_VERSION:+${CLOUDROOM_LOGIN_ENV-}}
+  unset CLOUDROOM_APP_ANTHROPIC_API_KEY CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN CLOUDROOM_LOGIN_ENV
+  [ -z "$_cloudroom_login" ] || [ ! -x /usr/bin/timeout ] || [ ! -x /bin/bash ] || [ ! -x /usr/bin/env ] || [ ! -x /bin/rm ] ||
+    ! _cloudroom_login=$(/usr/bin/mktemp /tmp/cloudroom-env.XXXXXXXX 2>/dev/null) || eval '{
+  /bin/rm -f "$_cloudroom_login"
+  /usr/bin/timeout -k 1 2 /bin/bash -lc "/usr/bin/env -0 >| /proc/$BASHPID/fd/9" >/dev/null </dev/null 9>&-
+  while IFS= read -r -d "" _cloudroom_var; do
+    _cloudroom_name=${_cloudroom_var%%=*}
+    case $_cloudroom_name in _|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    [ -n "${!_cloudroom_name+x}" ] || export "$_cloudroom_var"
+  done < /dev/fd/9; } 9<>"$_cloudroom_login" 2>/dev/null; unset _cloudroom_var _cloudroom_name' || :
   [ -z "$_cloudroom_x" ] || set -x
 fi
 for _cloudroom_dir in /usr/local/bin /usr/bin /bin; do
@@ -37,7 +53,7 @@ case "${HOME-}" in /Users/*|/Volumes/*)
 esac
 case "${XDG_CONFIG_HOME-}" in /Users/*|/Volumes/*) [ -e "$XDG_CONFIG_HOME" ] || unset XDG_CONFIG_HOME ;; esac
 case "${GH_CONFIG_DIR-}" in /Users/*|/Volumes/*) [ -e "$GH_CONFIG_DIR" ] || unset GH_CONFIG_DIR ;; esac
-unset _cloudroom_parent _cloudroom_dir _cloudroom_x
+unset _cloudroom_parent _cloudroom_dir _cloudroom_x _cloudroom_login
 "#;
 /// Like BASH_ENV, gives the Anthropic keys back once to Node that Claude starts without a shell, such as an MCP server,
 /// unless its own settings set one (#1340).
@@ -944,6 +960,42 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
             !trace.contains("secret") && trace.contains("printf"),
             "{trace}"
         );
+        // The first shell under Claude gets what a login shell exports, as Codex's `bash -lc` does: only names still
+        // unset, without its output, and a deeper shell keeps what the command unset (#4247).
+        // A Mac-only PATH, a helper left running, or a profile that ignores SIGTERM can't drop the exports or hang
+        // the command past the 3 s cap (the last one gets nothing, as before).
+        // Sourced under errexit, as CLAUDE_ENV_FILE is; the deeper shell gets the hook through BASH_ENV.
+        let script = r#". "$HOME/hook.sh"; printf %s "$FOO|$OWN|"; unset FOO
+BASH_ENV=$HOME/hook.sh exec bash -c 'printf %s "${FOO-unset}"'"#;
+        for (startup, path, expected) in [
+            ("echo noisy", "/usr/bin:/bin", "login|own|unset"),
+            (
+                "PATH=/Users/me/bin; /bin/sleep 9 &",
+                "/Users/me/bin",
+                "login|own|unset",
+            ),
+            ("trap '' TERM; /bin/sleep 9", "/usr/bin:/bin", "|own|unset"),
+        ] {
+            let profile = format!("export FOO=login OWN=login; {startup}\n");
+            fs::write(home.join(".bash_profile"), profile).unwrap();
+            let started = std::time::Instant::now();
+            let output = std::process::Command::new("/bin/bash")
+                .args(["-ec", script])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", path)
+                .env("CLAUDECODE", "1")
+                .env("OWN", "own")
+                .env("CLOUDROOM_LOGIN_ENV", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{startup}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "{startup}");
+        }
         let _ = fs::remove_dir_all(home);
     }
 

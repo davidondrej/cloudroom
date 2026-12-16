@@ -65,6 +65,8 @@ export interface CloudroomStatus {
   cloudPaused?: boolean;
   /** The account's plan (free, pro, super, ultra) from the website's mode check; null while billing is off or unknown. */
   plan?: string | null;
+  /** The unpaid plan while the account is temporarily on Free. Older servers omit this. */
+  failedRenewal?: "pro" | "super" | "ultra" | "business" | "subscription" | null;
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
   planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
@@ -359,6 +361,8 @@ export interface CloudAutomation {
   secrets?: string[] | null;
   /** Whether a fresh-thread Cloud loop's runs and script sandbox may use `room-cli mac`, decoupled from `secrets`. */
   allow_mac?: boolean | null;
+  /** Keeps its exact model instead of its family's newest (--pin-model, ADR 20261214-222358). */
+  pin_model?: boolean;
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): it runs no agent, its `prompt` holds Jev's questions
    *  as JSON, and its `agent` is the provider `jev`. Missing from ordinary loops and older websites. */
   jev_action?: string | null;
@@ -383,7 +387,7 @@ export interface CloudLoopRun {
   actions: string[] | null;
 }
 /** `harness` is Core's harness name or the app's provider ID; only fresh-thread loops pick an agent. */
-export type CloudAutomationFields = { name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null };
+export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null };
 /** Webhook events the website holds for one Local webhook loop on this Mac (ADR 0262). Ack the batch once its run starts. */
 export interface CloudHookBatch {
   local: string;
@@ -391,6 +395,7 @@ export interface CloudHookBatch {
   events: { id: number; kind: string | null; body: string; received_at: string }[];
 }
 export type CloudAutomationRequest =
+  | { action: "experimental_agents" }
   | { action: "list"; thread?: string; cached?: boolean }
   // A fresh-thread loop is made from its project; a loop that re-prompts a thread, from that thread.
   | ({ action: "create"; thread?: string; project?: string } & CloudAutomationFields)
@@ -424,7 +429,7 @@ export type CloudAutomationRequest =
     }
   // Loop run records (ADR 0298): a Local loop run's `room-cli loop report`, saved with Cloud runs.
   | { action: "report"; local: string; run: string; thread: string; name: string; started_at: string; outcome: string; confidence: string; reason: string; actions: string[] };
-export type CloudAutomationResponse = { automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
+export type CloudAutomationResponse = { connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
 /** Weighted tokens the listed threads used since `threadsSince`, and all of the provider's threads since `totalSince`. */
 export type TokenUsageRequest = { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number };
 export type TokenUsageResponse = { total: number; threads: Record<string, number> };
@@ -570,6 +575,10 @@ export interface CloudroomArea {
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
   projectShares(input: { action: string } & Record<string, unknown>): Promise<unknown>;
+  /** Phone push (ADR 20261119-190200): a Local thread's notification for the account's phones. Title and text only when
+   *  the user turned them on. `phones` says whether the account has any; `forget` drops them
+   *  all (Sign out all phones). */
+  phonePush(input: { request_id: string; thread: string; kind: "finished" | "error" | "question"; title?: string; text?: string } | { action: "forget" | "phones" }): Promise<unknown>;
   /** The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passes one request to the website's `/api/desktop/director`, signed in as this account. */
   director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" | "match" } & Record<string, unknown>): Promise<unknown>;
   /** GPUs (docs/scopes/gpus.md): one `room-cli gpu` step for `/api/desktop/gpu`, signed in as this account. */
@@ -756,6 +765,7 @@ export interface SessionImportResult {
 /** `skipped` and `leftOut`: chats the listing left out, one by one when a person may expect them, else a count per reason. */
 export interface NativeSessionList {
   sessions: NativeSession[];
+  t3Error?: string;
   skipped?: (SessionImportResult["skipped"][number] & { updatedAt: number })[];
   leftOut?: { harness: NativeSession["harness"]; reason: string; count: number }[];
   conductorApp?: boolean;
@@ -831,6 +841,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
     director: (input) => transport.readJson(request("/director", input)),
     gpu: (input) => transport.readJson(request("/gpu", input)),
+    phonePush: (input) => transport.readJson(request("/push", input)),
     inference: () => transport.readJson(request("/inference", {})),
     uncensored: (input = {}) => transport.readJson(request("/uncensored", input)) as Promise<CloudroomUncensoredStatus>,
     localModels: (signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models`, { signal })) as Promise<LocalModelsSnapshot>,

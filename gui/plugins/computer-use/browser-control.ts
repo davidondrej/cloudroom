@@ -20,7 +20,8 @@ export interface KnownBrowser {
   bundleId: string;
   browserName: string;
   shortName: string;
-  macProfile: string;
+  // null: not driven on macOS (no folder in the shim there).
+  macProfile: string | null;
   linuxProfile: string | null;
   linuxFlatpakProfile?: string;
   linuxSnapProfile?: string;
@@ -129,6 +130,17 @@ export const KNOWN_BROWSERS: readonly KnownBrowser[] = [
     linuxBins: [],
     inspectUrl: "chrome://inspect/#remote-debugging",
   },
+  {
+    // Windows only (#4426): the macOS and Linux shims don't look in Vivaldi's folder.
+    bundleId: "com.vivaldi.vivaldi",
+    browserName: "Vivaldi",
+    shortName: "Vivaldi",
+    macProfile: null,
+    linuxProfile: null,
+    linuxDesktopPatterns: [],
+    linuxBins: [],
+    inspectUrl: "chrome://inspect/#remote-debugging",
+  },
 ];
 
 export interface DetectedDefaultBrowser {
@@ -159,10 +171,19 @@ function isMissingError(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-function matchMacBrowser(bundleId: string | null): KnownBrowser | null {
+function matchMacBrowser(
+  bundleId: string | null,
+  platform: NodeJS.Platform,
+): KnownBrowser | null {
   if (!bundleId) return null;
   const lower = bundleId.toLowerCase();
-  return KNOWN_BROWSERS.find((b) => b.bundleId === lower) ?? null;
+  return (
+    KNOWN_BROWSERS.find(
+      (b) =>
+        b.bundleId === lower &&
+        (platform !== "darwin" || b.macProfile !== null),
+    ) ?? null
+  );
 }
 
 function matchLinuxBrowser(desktopId: string | null): KnownBrowser | null {
@@ -181,7 +202,9 @@ export function profilePathsFor(
   home: string,
 ): string[] {
   if (platform === "darwin") {
-    return [join(home, "Library", "Application Support", browser.macProfile)];
+    return browser.macProfile
+      ? [join(home, "Library", "Application Support", browser.macProfile)]
+      : [];
   }
   if (platform === "linux") {
     const out: string[] = [];
@@ -362,9 +385,12 @@ export async function inspectBrowserControl(
 
   let browser =
     platform === "darwin"
-      ? matchMacBrowser(detected?.bundleId ?? null)
+      ? matchMacBrowser(detected?.bundleId ?? null, platform)
       : platform === "win32"
-        ? matchMacBrowser(matchWindowsBundleId(detected?.bundleId ?? null))
+        ? matchMacBrowser(
+            matchWindowsBundleId(detected?.bundleId ?? null),
+            platform,
+          )
         : matchLinuxBrowser(detected?.bundleId ?? null);
   let isDefault = browser !== null;
 

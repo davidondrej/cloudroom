@@ -3,6 +3,20 @@ import { z } from "zod";
 // The website's answers to `room-cli gpu` (web/lib/gpu.ts) and the approval card's payload. The app's server shows the
 // card (apps/server/src/services/cloudroom/gpu.ts) with this plugin's renderer.
 export const APPROVAL_RENDERER_ID = "gpu-approval";
+export const SANDBOX_RESIZE_RENDERER_ID = "sandbox-resize-approval";
+
+export const sandboxResizeApprovalPayloadSchema = z.object({
+  from_vcpus: z.number(),
+  from_memory_gb: z.number(),
+  target_vcpus: z.number(),
+  target_memory_gb: z.number(),
+  target_memory_mib: z.number(),
+  extra_ram_credits_per_hour: z.number(),
+  credits_left: z.number().nullable(),
+  reason: z.string(),
+  error: z.string().max(300).optional(),
+});
+export type SandboxResizeApprovalPayload = z.infer<typeof sandboxResizeApprovalPayloadSchema>;
 
 export const approvalPayloadSchema = z.object({
   gpu: z.string(),

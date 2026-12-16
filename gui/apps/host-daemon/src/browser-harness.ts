@@ -28,6 +28,17 @@ export BH_TELEMETRY=0 BH_UPDATE_CHECK=0 BROWSER_USE_OFFLINE BH_TAB_MARKER
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 # .ready stays when antivirus or a cleanup tool removes an executable (or the Python it links to), so reinstall then too (#3606).
 ready() { [ -f "$venv/.ready" ] && [ -x "$venv/bin/browser-harness" ] && [ -x "$venv/bin/python" ]; }
+# A daemon outlives the removal of the venv that started it, and 0.1.13's never exit on their own (#4496). Stop each one
+# another version here started: its command is exactly that venv's Python as browser-harness starts its daemon, so no
+# other program and no browser-harness outside this folder matches. Its folder may be gone already.
+stop_old_daemons() {
+  ps -axww -o pid= -o command= 2>/dev/null | while read -r pid cmd; do
+    case "$cmd" in
+      "$venv/bin/python -m browser_harness.daemon" | "$home"/0.*/*"/bin/python -m browser_harness.daemon") ;;
+      "$home"/0.*"/bin/python -m browser_harness.daemon") kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
 
 if ! ready; then
   case "$(uname -s)-$(uname -m)" in
@@ -105,11 +116,15 @@ elif code:
 sys.exit(code)
 PY
     fi
+    stop_old_daemons
     for old in "$home"/0.*; do [ "$old" = "$venv" ] || rm -rf "$old"; done
     touch "$venv/.ready"
   fi
   rm -rf "$tmp"; rmdir "$home/install.lock"; trap - EXIT HUP INT TERM
 fi
+# Upgrades before #4496 left them running, and 0.1.13's per-thread daemons never exit. Their markers' folder (until
+# 2026-11-30) says this computer may still run some: stop them once.
+if [ -d "$home/active" ]; then stop_old_daemons; rm -rf "$home/active" 2>/dev/null || true; fi
 
 # 0.1.16 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
 py="$venv/lib/python3.12/site-packages/browser_harness/daemon.py"
@@ -282,6 +297,28 @@ named = '''    try:
 '''
 if src.count(ret) == 1:
     open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(ret, named))
+    os.replace(path + ".tmp%d" % os.getpid(), path)
+PY
+fi
+# A <select> menu clicked open in a background Mac browser stalled every later mouse event into these timeouts (#3763).
+# A mouse timeout with no dialog now names that case and select_option. It sends nothing more. Swapped in by rename.
+if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (#3763 timeout)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path).read()
+old = '''(accept=False stays)") from None
+        raise
+'''
+new = '''(accept=False stays)") from None
+        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
+        # take the one-time tab-closed warning meant for the next command.
+        if method == "Input.dispatchMouseEvent":
+            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
+        raise
+'''
+if src.count(old) == 1:
+    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(old, new))
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi

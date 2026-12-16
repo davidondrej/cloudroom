@@ -946,7 +946,9 @@ export function BottomAnchoredScrollBody({
   const attachToBottom = useCallback(() => {
     userDetachedFromBottomRef.current = false;
     shouldStickToBottomRef.current = true;
-    userScrollIntentUntilRef.current = 0;
+    // A scrollbar press keeps its post-release window: a smooth arrow or track
+    // scroll can take its first 1-3 px steps inside the bottom threshold.
+    if (!scrollbarPressRef.current) userScrollIntentUntilRef.current = 0;
     setIsAtBottom(true);
     pendingScrollRestoreRef.current = null;
   }, []);

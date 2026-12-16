@@ -1,6 +1,5 @@
 import { MachineLifecycleNoticeContent } from "@/components/machines/MachineLifecycleNotice";
 import {
-  useEffect,
   useState,
   type ComponentProps,
   type ReactNode,
@@ -8,10 +7,7 @@ import {
 import { Link, Navigate, useNavigate, useParams } from "react-router";
 import type { Host, PermissionMode, ProviderInfo } from "@cloudroom/domain";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
-import type {
-  HostPlatform,
-  ProviderCliStatusResponse,
-} from "@cloudroom/host-daemon-contract";
+import type { ProviderCliStatusResponse } from "@cloudroom/host-daemon-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -25,8 +21,11 @@ import {
 } from "@/components/machines/MachineRemoveDialog";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import {
+  HOST_PLATFORM_LABELS,
+  PRIMARY_REMOVE_DISABLED_REASON,
   machineStatusLabel,
   machineStatusTone,
+  useRelativeTimeNow,
 } from "@/components/machines/machine-status";
 import { MachineLabel } from "@/components/machines/MachineLabel";
 import { PageShell } from "@/components/ui/page-shell.js";
@@ -41,7 +40,6 @@ import { appToast } from "@/components/ui/app-toast";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
 import { MacAccessSection } from "@/components/settings/CloudroomAccountSettings";
 import {
-  useRenameHost,
   useResumeHost,
   useRetryHostCleanup,
   useRetryHostUpdate,
@@ -70,10 +68,7 @@ import {
   formatHostUpdateStatus,
   hostCanRetryUpdate,
 } from "@/lib/host-update-status";
-import {
-  getMutationErrorMessage,
-  showMutationErrorToast,
-} from "@/lib/mutation-errors";
+import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
@@ -83,28 +78,10 @@ import {
   getSettingsRoutePath,
 } from "@/lib/route-paths";
 
-const PRIMARY_REMOVE_DISABLED_REASON =
-  "Cloudroom's primary machine can't be removed.";
 const PERMISSION_LIMIT_DESCRIPTION =
   "The most a Local thread on this machine may run with. Threads that ask for more resolve down to it, and a provider that supports nothing this low can't run here.";
 const WARNING_PILL_CLASS =
   "border-attention/50 bg-surface-attention text-warning-text";
-const PLATFORM_LABELS: Record<HostPlatform, string | null> = {
-  darwin: "macOS",
-  linux: "Linux",
-  wsl: "WSL",
-  win32: "Windows",
-  unknown: null,
-};
-
-function useRelativeTimeNow(dataUpdatedAt: number): number {
-  const [tickNow, setTickNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setTickNow(Date.now()), 60_000);
-    return () => clearInterval(id);
-  }, []);
-  return Math.max(tickNow, dataUpdatedAt || 0);
-}
 
 function collectInstalledProviders(
   status: ProviderCliStatusResponse | null | undefined,
@@ -407,7 +384,6 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
   const sidebarNavigationQuery = useSidebarNavigation();
   const updateInventory = useUpdateInventory({ includeCreating: true });
   const providerRoster = useSystemProviders().data;
-  const renameHost = useRenameHost();
   const retryHostUpdate = useRetryHostUpdate();
   const suspendHost = useSuspendHost();
   const resumeHost = useResumeHost();
@@ -450,9 +426,9 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
         ) ?? null);
   const platformLabel =
     host.id === localDaemonHostId && localDaemonPlatform !== null
-      ? PLATFORM_LABELS[localDaemonPlatform]
+      ? HOST_PLATFORM_LABELS[localDaemonPlatform]
       : isPrimary && systemConfig.data?.primaryHostPlatform
-        ? PLATFORM_LABELS[systemConfig.data.primaryHostPlatform]
+        ? HOST_PLATFORM_LABELS[systemConfig.data.primaryHostPlatform]
         : null;
   const projects = (sidebarNavigationQuery.data?.projects ?? []).filter(
     (project) => project.sources.some((source) => source.hostId === host.id),
@@ -469,24 +445,7 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
         <>
           <MachineRenameDialog
             target={renameOpen ? host : null}
-            pending={renameHost.isPending}
-            errorMessage={
-              renameHost.isError
-                ? getMutationErrorMessage({
-                    error: renameHost.error,
-                    fallbackMessage: "Couldn't rename the machine.",
-                  })
-                : null
-            }
-            onOpenChange={(open) => {
-              if (!open && !renameHost.isPending) setRenameOpen(false);
-            }}
-            onRename={(target, name) =>
-              renameHost.mutate(
-                { hostId: target.id, name },
-                { onSuccess: () => setRenameOpen(false) },
-              )
-            }
+            onOpenChange={setRenameOpen}
           />
           <MachineRemoveDialog
             key={removeOpen ? host.id : null}
@@ -519,10 +478,7 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
         onSuspend={() => suspendHost.mutate(host.id)}
         onResume={() => resumeHost.mutate(host.id)}
         onRetryCleanup={() => retryHostCleanup.mutate(host.id)}
-        onRename={() => {
-          renameHost.reset();
-          setRenameOpen(true);
-        }}
+        onRename={() => setRenameOpen(true)}
       />
 
       {isPrimary ? <MacAccessSection /> : null}

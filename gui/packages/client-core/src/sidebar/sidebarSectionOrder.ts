@@ -130,3 +130,23 @@ export function normalizeSidebarSectionOrder({
 
   return normalized;
 }
+
+/**
+ * Moves a project to the top of the projects in the stored sidebar order.
+ * Pinned and other sections keep their places. Returns the same array when
+ * the project is already first, so callers can skip the write.
+ */
+export function moveProjectToTopOfSectionOrder(
+  storedOrder: string[],
+  projectId: string,
+): string[] {
+  const sectionId = buildSidebarEntitySectionId("project", projectId);
+  const isProjectSlot = (id: string) =>
+    id === "projects" || id.startsWith("project:");
+  if (storedOrder.find(isProjectSlot) === sectionId) return storedOrder;
+  const rest = storedOrder.filter((id) => id !== sectionId);
+  const firstProjectIndex = rest.findIndex(isProjectSlot);
+  const insertAt =
+    firstProjectIndex >= 0 ? firstProjectIndex : rest.indexOf("pinned") + 1;
+  return [...rest.slice(0, insertAt), sectionId, ...rest.slice(insertAt)];
+}

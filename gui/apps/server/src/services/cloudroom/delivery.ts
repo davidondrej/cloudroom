@@ -306,15 +306,14 @@ export class CloudDelivery {
     let target: string | null;
     try {
       const { model, provider } = coreModel(harness, saved.model, capabilities);
-      const options = initial ? z.object({ workspace: z.string().optional(), workspace_name: z.string().optional(), provider: z.string().optional(), command_guard_enabled: z.boolean().optional(), strip_ai_co_authors: z.boolean().optional(), system_prompt: z.string().optional() }).parse(JSON.parse(initial.input)) : {};
+      const options = initial ? z.object({ workspace: z.string().optional(), workspace_name: z.string().optional(), provider: z.string().optional(), command_guard_enabled: z.boolean().optional(), strip_ai_co_authors: z.boolean().optional(), codex_context_window: z.number().int().min(100_000).max(872_000).optional(), system_prompt: z.string().optional() }).parse(JSON.parse(initial.input)) : {};
       if (recovering && thread) {
         const project = this.rt.host.getProject(thread.projectId);
-        if (!options.workspace && project) {
-          Object.assign(options, project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) });
-        }
+        if (!options.workspace && project) Object.assign(options, project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) });
         const settings = this.rt.host.getAppSettings();
         options.command_guard_enabled ??= settings.commandGuardEnabled;
         options.strip_ai_co_authors ??= settings.stripAiCoAuthorsEnabled;
+        options.codex_context_window ??= settings.codexContextWindow ?? undefined;
         if (!options.system_prompt) {
           const projectNote = project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(this.rt.host.deps, project.id) : undefined;
           options.system_prompt = this.rt.host.buildSystemPrompt(threadId, thread.projectId, this.rt.sandboxes.vpsConnected, projectNote);
@@ -322,6 +321,7 @@ export class CloudDelivery {
       }
       if (!capabilities.command_guard) delete options.command_guard_enabled;
       if (!capabilities.strip_ai_co_authors) delete options.strip_ai_co_authors;
+      if (!capabilities.codex_context_window) delete options.codex_context_window;
       if (!capabilities.system_prompt) delete options.system_prompt;
       if (!capabilities.direct_workspaces) throw new ApiError(503, "cloudroom_update", "Update the cloud core to start agents without copying files. Your message is saved.");
       if (options.workspace === ROOT_WORKSPACE && !capabilities.root_workspace) throw new ApiError(503, "cloudroom_update", "Update the cloud core to start agents outside a project. Your message is saved.");
@@ -362,6 +362,7 @@ export class CloudDelivery {
                 workspace: options.workspace ?? ROOT_WORKSPACE, workspace_name: options.workspace_name ?? ROOT_WORKSPACE,
                 ...(options.command_guard_enabled === undefined ? {} : { command_guard_enabled: options.command_guard_enabled }),
                 ...(options.strip_ai_co_authors === undefined ? {} : { strip_ai_co_authors: options.strip_ai_co_authors }),
+                ...(options.codex_context_window === undefined ? {} : { codex_context_window: options.codex_context_window }),
                 ...(options.system_prompt ? { system_prompt: options.system_prompt } : {}),
                 ...roomIds(capabilities, threadId, thread?.projectId),
               }, (patch) => {

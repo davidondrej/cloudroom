@@ -21,4 +21,9 @@ export const pushNotificationsRpcContract = defineRpcContract({
     input: z.object({ channel: clientChannelSchema }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
+  // The phone turned push on or off: the Mac asks again whether the account has a phone.
+  "notifications.phonesChanged": {
+    input: z.object({}).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
 });

@@ -5,8 +5,11 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useTransition,
   type CSSProperties,
   type MouseEvent,
+  type ReactNode,
+  type TransitionStartFunction,
 } from "react";
 import {
   definePluginApp,
@@ -52,6 +55,22 @@ type Computer = ReturnType<typeof computerName>;
 
 // Agents Cloudroom can Disconnect (ADR 0327). Their last account is removed that way.
 const SIGNS_OUT: ReadonlySet<Provider> = new Set(["claude-code", "codex", "acp-cursor"]);
+
+// Claude's OAuth callback returns to localhost on the computer running Cloudroom, so a phone or remote browser can't finish it.
+function isRemoteBrowser(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.location.protocol === "file:" || !window.location.hostname) return false;
+  const host = window.location.hostname.toLowerCase().replace(/^\[|\]$|\.$/gu, "");
+  return !(
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(host)
+  );
+}
+
+// The small buttons in a row: Sign in again, Try again, and a sign-in's own.
+const SMALL_BUTTON = "h-6 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -156,6 +175,7 @@ function AccountRow({
   onRemove,
   onSignInAgain,
   signingIn,
+  children,
 }: {
   provider: Provider;
   account: AccountView;
@@ -174,6 +194,8 @@ function AccountRow({
   onSignInAgain?: () => void;
   // A sign-in is already running in this list: Sign in again waits for it.
   signingIn: boolean;
+  // This account's own running sign-in. It shows under the row, in place of "Signed out".
+  children?: ReactNode;
 }) {
   // The page can stay open past a reset, so a limit or a bar whose reset has passed clears here.
   const now = Date.now();
@@ -335,7 +357,7 @@ function AccountRow({
           </div>
         ) : null}
         {/* A dead login shows even at a limit: the limit only hides usage-read errors. One click opens the sign-in page. */}
-        {account.signedOut && onSignInAgain ? (
+        {children ? null : account.signedOut && onSignInAgain ? (
           // Clicks here never pick the row: a greyed-out button lets clicks through to it.
           <div
             className="mt-1.5 flex w-fit items-center gap-2"
@@ -347,7 +369,7 @@ function AccountRow({
             <Button
               variant="outline"
               size="sm"
-              className="h-6 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3"
+              className={SMALL_BUTTON}
               disabled={signingIn}
               onClick={onSignInAgain}
             >
@@ -455,6 +477,14 @@ function AccountRow({
           </Button>
         </span>
       )}
+      {children ? (
+        <div
+          className="order-last basis-full cursor-default pb-1 pl-7 pr-1.5"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="rounded-lg bg-foreground/[0.06] px-3">{children}</div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -480,6 +510,7 @@ function SignInRow({
   provider,
   mac,
   computer,
+  remote,
   id,
   email,
   onRetry,
@@ -489,6 +520,7 @@ function SignInRow({
   provider: Provider;
   mac: boolean;
   computer: Computer;
+  remote: boolean;
   id: string | null;
   email?: string | null;
   onRetry?: () => void;
@@ -496,17 +528,27 @@ function SignInRow({
   close: () => void;
 }) {
   const navigate = useRoomNavigate();
+  const closeRef = useRef(close);
+  const navigateRef = useRef(navigate);
+  useEffect(() => {
+    closeRef.current = close;
+    navigateRef.current = navigate;
+  }, [close, navigate]);
+  const remoteBlocked = remote && provider === "claude-code";
   const [step, setStep] = useState<{
     sessionId: string;
-    url: string;
+    url: string | null;
     userCode: string | null;
     second: boolean;
   } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    remoteBlocked ? `Open Cloudroom on your ${computer.name} to sign in to Claude.` : null,
+  );
   const [copied, setCopied] = useState(false);
   const [privacy] = usePrivacyMode();
 
   useEffect(() => {
+    if (remoteBlocked) return;
     let cancelled = false;
     const start =
       provider === "claude-code"
@@ -528,142 +570,151 @@ function SignInRow({
       (next) => {
         if (cancelled) return;
         setStep(next);
-        navigate.openUrl(next.url);
+        if (next.url) navigateRef.current.openUrl(next.url);
       },
       (cause: unknown) => !cancelled && setError(errorText(cause)),
     );
     return () => {
       cancelled = true;
     };
-  }, [provider, mac, id, rpc]);
+  }, [provider, mac, id, rpc, remoteBlocked]);
 
   useEffect(() => {
     if (step === null || error !== null) return;
-    const timer = window.setInterval(() => {
-      void rpc
-        .call(provider === "codex" ? "codex.poll" : "claude.poll", {
-          sessionId: step.sessionId,
-        })
-        .then((result) => {
-          if (result.status === "complete") close();
-          if (result.status === "error") setError(result.message);
-          if (result.authorizeUrl && result.authorizeUrl !== step.url) {
-            setStep({ ...step, url: result.authorizeUrl, second: true });
-            navigate.openUrl(result.authorizeUrl);
-          }
-        });
-    }, 3_000);
-    return () => window.clearInterval(timer);
-  }, [provider, step, error, rpc, close]);
+    let cancelled = false;
+    let inFlight = false;
+    const timer = window.setInterval(
+      () => {
+        if (cancelled || inFlight) return;
+        inFlight = true;
+        void rpc
+          .call(provider === "codex" ? "codex.poll" : "claude.poll", {
+            sessionId: step.sessionId,
+          })
+          .then((result) => {
+            if (cancelled) return;
+            if (result.status === "complete") closeRef.current();
+            if (result.status === "error") setError(result.message);
+            if (result.authorizeUrl && result.authorizeUrl !== step.url) {
+              setStep({ ...step, url: result.authorizeUrl, second: step.url !== null });
+              navigateRef.current.openUrl(result.authorizeUrl);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+          });
+      },
+      step.url === null ? 500 : 3_000,
+    );
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [provider, step, error, rpc]);
 
   const copy = () => {
-    if (!step) return;
+    if (!step?.url) return;
     void navigator.clipboard.writeText(step.url).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1_500);
     });
   };
 
-  return (
-    <div className={cn("flex gap-3 py-2.5 text-sm", error && onRetry ? "items-start" : "items-center")}>
-      {error ? (
+  if (error)
+    return (
+      <div className={cn("flex gap-3 py-2.5 text-sm", onRetry && !remoteBlocked ? "items-start" : "items-center")}>
         <Icon
           name="AlertCircle"
-          className={cn("size-4 shrink-0 text-destructive-text", onRetry && "mt-0.5")}
+          className={cn("size-4 shrink-0 text-destructive-text", onRetry && !remoteBlocked && "mt-0.5")}
         />
-      ) : (
-        <Icon
-          name="Spinner"
-          className="size-4 shrink-0 animate-spin text-primary"
-        />
-      )}
-      {/* Errors wrap so the next step is never cut off; status text stays on one line. */}
-      <div
-        className={cn(
-          "min-w-0 flex-1 text-muted-foreground",
-          error ? "break-words" : "truncate",
-        )}
-      >
-        {error ? (
-          <div className="space-y-2">
-            <span className="leading-relaxed text-destructive-text">
-              <EmailPills text={error} privacy={privacy} />
-            </span>
-            {onRetry ? (
-              <div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-6 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3"
-                  onClick={onRetry}
-                >
-                  <Icon name="RotateCcw" />
-                  Try again
-                </Button>
-              </div>
-            ) : null}
-          </div>
-        ) : step === null ? (
-          "Starting sign-in…"
-        ) : (
-          <>
-            {step.userCode ? (
-              <>
-                Enter code{" "}
-                <span className="font-mono text-foreground">
-                  {step.userCode}
-                </span>
-              </>
-            ) : provider === "claude-code" ? (
-              mac ? (
-                `Approve this ${computer.name}'s account for Cloud`
-              ) : email ? (
-                step.second ? (
-                  <>
-                    Approve{" "}
-                    <span className="font-medium text-foreground">
-                      {hideEmail(email, privacy)}
-                    </span>{" "}
-                    for Cloud · 2 of 2
-                  </>
-                ) : (
-                  <>
-                    Sign in as{" "}
-                    <span className="font-medium text-foreground">
-                      {hideEmail(email, privacy)}
-                    </span>{" "}
-                    · 1 of 2
-                  </>
-                )
-              ) : step.second ? (
-                "Approve once more, for Cloud · 2 of 2"
-              ) : (
-                "Waiting for sign-in · 1 of 2"
-              )
-            ) : (
-              "Waiting for sign-in"
-            )}
-            {" · "}
-            <button
-              type="button"
-              onClick={copy}
-              className="text-primary-text hover:underline"
-            >
-              {copied ? "Copied" : "Copy link"}
-            </button>
-          </>
-        )}
+        {/* Errors wrap so the next step is never cut off. */}
+        <div className="min-w-0 flex-1 space-y-2 break-words">
+          <span className="leading-relaxed text-destructive-text">
+            <EmailPills text={error} privacy={privacy} />
+          </span>
+          {onRetry && !remoteBlocked ? (
+            <div>
+              <Button type="button" variant="outline" size="sm" className={SMALL_BUTTON} onClick={onRetry}>
+                <Icon name="RotateCcw" />
+                Try again
+              </Button>
+            </div>
+          ) : null}
+        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-7 text-muted-foreground"
+          aria-label="Cancel"
+          onClick={close}
+        >
+          <Icon name="X" />
+        </Button>
       </div>
-      <Button
-        variant="ghost"
-        size="icon"
-        className="size-7 text-muted-foreground"
-        aria-label="Cancel"
-        onClick={close}
-      >
-        <Icon name="X" />
-      </Button>
+    );
+
+  // Every step of this sign-in, in order: Claude signs in, then approves once more for Cloud.
+  const steps: ReactNode[] =
+    provider === "codex"
+      ? [
+          step?.userCode ? (
+            <>
+              Enter code <span className="font-mono">{step.userCode}</span>
+            </>
+          ) : (
+            "Sign in to Codex"
+          ),
+        ]
+      : mac
+        ? [`Approve this ${computer.name}'s account for Cloud`]
+        : [email ? `Sign in as ${hideEmail(email, privacy)}` : "Sign in to Claude", "Approve for Cloud"];
+  const current = step?.second ? 1 : 0;
+  const url = step?.url ?? null;
+  return (
+    <div className="space-y-2.5 py-3 text-xs">
+      {steps.map((title, index) => (
+        <div key={index} className="flex items-center gap-2.5">
+          {index < current ? (
+            <Icon name="CircleCheck" className="size-4 shrink-0 text-primary-text" />
+          ) : index === current ? (
+            <Icon name="Spinner" className="size-4 shrink-0 animate-spin text-primary" />
+          ) : (
+            <Icon name="Circle" className="size-4 shrink-0 text-subtle-foreground/50" />
+          )}
+          <span className={cn("min-w-0 truncate", index > current ? "text-subtle-foreground" : "font-medium text-foreground")}>
+            {title}
+          </span>
+          <span className="ml-auto hidden shrink-0 text-subtle-foreground sm:block">
+            {index < current
+              ? "Done"
+              : index > current
+                ? "Next"
+                : url
+                  ? "Waiting for you in the browser"
+                  : "Opening your browser…"}
+          </span>
+        </div>
+      ))}
+      <div className="flex flex-wrap items-center gap-1.5 pl-6.5 pt-0.5">
+        <Button
+          variant="outline"
+          size="sm"
+          className={SMALL_BUTTON}
+          disabled={!url}
+          onClick={() => url && navigate.openUrl(url)}
+        >
+          <Icon name="ExternalLink" />
+          Open page again
+        </Button>
+        <Button variant="outline" size="sm" className={SMALL_BUTTON} disabled={!url} onClick={copy}>
+          <Icon name="Copy" />
+          {copied ? "Copied" : "Copy link"}
+        </Button>
+        <Button variant="ghost" size="sm" className={cn(SMALL_BUTTON, "ml-auto text-muted-foreground")} onClick={close}>
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }
@@ -855,9 +906,13 @@ function CodeRow({
   );
 }
 
+type AccountCheck = { mode: "stale" | "manual" } | null;
+
 function AccountsSection({
   provider,
   name,
+  check,
+  startCheck,
   computer,
   windows,
   hideWhenEmpty = false,
@@ -867,6 +922,8 @@ function AccountsSection({
 }: {
   provider: Provider;
   name: string;
+  check: AccountCheck;
+  startCheck: TransitionStartFunction;
   computer: Computer;
   // Cloudroom runs on Windows, where agy's sign-in for added Antigravity accounts can't run yet (#3437).
   windows: boolean;
@@ -893,20 +950,36 @@ function AccountsSection({
   const [picking, setPicking] = useState<string | null>(null);
   const [switched, setSwitched] = useState<string | null>(null);
   const [privacy] = usePrivacyMode();
-  const load = useCallback(() => {
-    rpc
-      .call("accounts.list", { provider })
-      .then(
-        (list) => {
-          setAccounts(list);
-        },
-        (cause: unknown) => {
-          setError(errorText(cause));
-        },
-      );
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const latest = useRef(0);
+  const load = useCallback(async (mode?: "stale" | "manual") => {
+    const request = ++latest.current;
+    try {
+      const list = await rpc.call("accounts.list", { provider, check: mode });
+      if (request !== latest.current) return;
+      setAccounts(list);
+      setLoadError(null);
+    } catch (cause) {
+      if (request === latest.current) setLoadError(errorText(cause));
+    }
   }, [provider, rpc]);
-  useEffect(load, [load]);
-  useRealtime(ACCOUNTS_CHANGED, load);
+  useEffect(() => {
+    let cancelled = false;
+    startCheck(async () => {
+      // Show saved rows first. Codex already checks usage on every list.
+      if (navigator.onLine === false) return load();
+      if (!check && provider !== "codex") await load();
+      if (!cancelled) await load(check?.mode ?? "stale");
+    });
+    return () => {
+      cancelled = true;
+      latest.current++;
+    };
+  }, [check, load, provider, startCheck]);
+  useRealtime(ACCOUNTS_CHANGED, (payload) => {
+    const changed = (payload as { provider?: Provider } | null)?.provider;
+    if (!changed || changed === provider) void load();
+  });
   useEffect(() => {
     if (switched === null) return;
     const timer = window.setTimeout(() => setSwitched(null), 3_000);
@@ -920,7 +993,7 @@ function AccountsSection({
     setError(null);
     try {
       await rpc.call("accounts.use", { provider, id, where: "settings" });
-      setAccounts(await rpc.call("accounts.list", { provider }));
+      await load();
       setSwitched(name);
     } catch (cause) {
       setError(errorText(cause));
@@ -974,6 +1047,15 @@ function AccountsSection({
       section.current?.scrollIntoView({ block: "nearest" });
   }, [loaded, provider]);
 
+  // A sign-in for an account in the list shows under its row, and ends if the account leaves the list.
+  // A new account's shows below the list.
+  const target = adding ? (adding.id ?? (adding.mac ? LOCAL : null)) : null;
+  const gone = target !== null && !(accounts ?? []).some((account) => account.id === target);
+  useEffect(() => {
+    if (gone) setAdding(null);
+  }, [gone]);
+
+  const remote = isRemoteBrowser();
   const count = accounts?.filter((account) => account.id !== LOCAL).length ?? 0;
   // Optional subscriptions (Antigravity) stay hidden unless connected on this computer.
   if (hideWhenEmpty && (accounts === null || accounts.length === 0)) return null;
@@ -993,6 +1075,28 @@ function AccountsSection({
     usedPercent: unused.includes(label) ? 0 : null,
     resetsAt: null,
   }));
+  const closeSignIn = () => {
+    setAdding(null);
+    load();
+  };
+  const signIn = !adding ? null : provider === "acp-cursor" ? (
+    <KeyRow rpc={rpc} close={closeSignIn} />
+  ) : provider === "acp-antigravity" ? (
+    <CodeRow rpc={rpc} mac={adding.mac} computer={computer} close={closeSignIn} />
+  ) : (
+    <SignInRow
+      key={`${adding.id ?? "new"}-${adding.attempt ?? 0}`}
+      provider={provider}
+      mac={adding.mac}
+      computer={computer}
+      remote={remote}
+      id={adding.id}
+      email={accounts?.find((entry) => entry.id === adding.id)?.email ?? null}
+      onRetry={() => setAdding((prev) => (prev ? { ...prev, attempt: (prev.attempt ?? 0) + 1 } : null))}
+      rpc={rpc}
+      close={closeSignIn}
+    />
+  );
   return (
     <section
       ref={section}
@@ -1047,6 +1151,8 @@ function AccountsSection({
         </p>
         {windows && provider === "acp-antigravity" ? (
           <span className="flex h-8 items-center text-xs text-muted-foreground">Adding works on macOS and Linux</span>
+        ) : remote && provider === "claude-code" ? (
+          <span className="flex h-8 items-center text-xs text-muted-foreground">Add on your {computer.name}</span>
         ) : (
           <Button
             variant="ghost"
@@ -1060,7 +1166,9 @@ function AccountsSection({
         )}
       </div>
       {accounts === null ? (
-        <p className="py-2.5 text-xs text-muted-foreground">Loading…</p>
+        <p className="py-2.5 text-xs text-muted-foreground" title={loadError ?? undefined}>
+          {loadError ? "Couldn't load accounts. Try refreshing." : "Loading…"}
+        </p>
       ) : accounts.length > 0 ? (
         <div
           role="radiogroup"
@@ -1131,52 +1239,15 @@ function AccountsSection({
                     : undefined
                 }
                 signingIn={adding !== null}
-              />
+              >
+                {account.id === target ? signIn : null}
+              </AccountRow>
             ))}
           </div>
         </div>
       ) : null}
-      {adding ? (
-        <div className="rounded-xl border border-dashed border-foreground/15 px-3.5">
-          {provider === "acp-cursor" ? (
-            <KeyRow
-              rpc={rpc}
-              close={() => {
-                setAdding(null);
-                load();
-              }}
-            />
-          ) : provider === "acp-antigravity" ? (
-            <CodeRow
-              rpc={rpc}
-              mac={adding.mac}
-              computer={computer}
-              close={() => {
-                setAdding(null);
-                load();
-              }}
-            />
-          ) : (
-            <SignInRow
-              key={`${adding.id ?? "new"}-${adding.attempt ?? 0}`}
-              provider={provider}
-              mac={adding.mac}
-              computer={computer}
-              id={adding.id}
-              email={accounts?.find((entry) => entry.id === adding.id)?.email ?? null}
-              onRetry={() =>
-                setAdding((prev) =>
-                  prev ? { ...prev, attempt: (prev.attempt ?? 0) + 1 } : null,
-                )
-              }
-              rpc={rpc}
-              close={() => {
-                setAdding(null);
-                load();
-              }}
-            />
-          )}
-        </div>
+      {signIn && target === null ? (
+        <div className="rounded-xl border border-dashed border-foreground/15 px-3.5">{signIn}</div>
       ) : null}
       {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
       <Dialog
@@ -1247,6 +1318,13 @@ const ORDER_KEY = "cloudroom.accounts-order";
 
 /** Settings → Agents → Accounts: every agent's accounts on one page. All threads use the one picked. */
 function AccountsPage() {
+  const [checking, startCheck] = useTransition();
+  const [check, setCheck] = useState<AccountCheck>(null);
+  useEffect(() => {
+    const online = () => setCheck({ mode: "stale" });
+    window.addEventListener("online", online);
+    return () => window.removeEventListener("online", online);
+  }, []);
   // Draws the page again every minute, so the countdowns move and passed resets clear. It loads nothing.
   const [, tick] = useState(0);
   useEffect(() => {
@@ -1325,16 +1403,31 @@ function AccountsPage() {
   };
   return (
     <div className="space-y-2">
-      {/* Hides emails here and in the usage box, for recordings. */}
-      <label className="ml-auto flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-        Privacy mode
-        <Switch checked={privacy} onCheckedChange={setPrivacy} />
-      </label>
+      <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-6"
+          aria-label="Refresh accounts"
+          aria-busy={checking}
+          disabled={checking}
+          onClick={() => setCheck({ mode: "manual" })}
+        >
+          <Icon name="RotateCcw" className={checking ? "motion-safe:animate-spin" : undefined} />
+        </Button>
+        <label className="flex cursor-pointer items-center gap-2">
+          Privacy mode
+          <Switch checked={privacy} onCheckedChange={setPrivacy} />
+        </label>
+      </div>
       <div ref={list} className="space-y-6">
         {[...AGENTS].sort((a, b) => rank(a.provider) - rank(b.provider)).map((agent) => (
           <AccountsSection
             key={agent.provider}
             {...agent}
+            check={check}
+            startCheck={startCheck}
             computer={computer}
             windows={host === "win32"}
             style={

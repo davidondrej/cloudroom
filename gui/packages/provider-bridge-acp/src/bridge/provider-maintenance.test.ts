@@ -21,6 +21,7 @@ import {
   acpInstallerSchema,
   getAcpProviderHealth,
   getAcpProviderInstallationStatus,
+  withKimiMirrorForThisMachine,
 } from "./provider-maintenance.js";
 
 function cursorMissingInstallationStatus() {
@@ -549,17 +550,53 @@ exit 1
 
   it("runs Kimi's PowerShell installer on Windows, not the Unix script (#1696)", () => {
     const installer = acpInstallerSchema.parse({
-      scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
-      powershellUrl: "https://code.kimi.com/kimi-code/install.ps1",
+      scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+      powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
     });
     const windows = acpInstallerCommand(installer, "win32");
     expect(windows).toMatchObject({
       command: "powershell.exe",
-      displayCommand: "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
+      displayCommand: "irm https://code.kimi.ai/kimi-code/install.ps1 | iex",
     });
     // Its failure path asks "Press Enter to exit"; nobody answers.
     expect(windows.args).toContain("-NonInteractive");
     expect(acpInstallerCommand(installer, "linux").command).toBe("sh");
+  });
+
+  describe("installs Kimi from the mirror Kimi itself would sign in to on this machine (#4396)", () => {
+    const kimi = acpInstallerSchema.parse({
+      scriptUrl: "https://code.kimi.ai/kimi-code/install.sh",
+      powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
+    });
+    const mirror = (timeZone: string, locale: string) =>
+      withKimiMirrorForThisMachine(kimi, { timeZone, locale });
+
+    it("uses code.kimi.com in a China timezone, whatever the locale", () => {
+      expect(mirror("Asia/Urumqi", "en-US")).toMatchObject({
+        scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
+        powershellUrl: "https://code.kimi.com/kimi-code/install.ps1",
+      });
+    });
+
+    it("uses code.kimi.com for a Simplified Chinese locale with an untelling timezone", () => {
+      expect(mirror("Etc/UTC", "zh-Hans-CN")).toMatchObject({
+        scriptUrl: "https://code.kimi.com/kimi-code/install.sh",
+      });
+    });
+
+    it("uses code.kimi.ai elsewhere", () => {
+      expect(mirror("America/New_York", "zh-CN")).toEqual(kimi);
+      expect(mirror("UTC", "zh-TW")).toEqual(kimi);
+    });
+
+    it("leaves every other installer alone", () => {
+      const hermes = acpInstallerSchema.parse({
+        scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
+      });
+      expect(
+        withKimiMirrorForThisMachine(hermes, { timeZone: "Asia/Shanghai" }),
+      ).toBe(hermes);
+    });
   });
 
   it("runs Hermes's PowerShell installer with script-level -NonInteractive on Windows (#2715)", () => {

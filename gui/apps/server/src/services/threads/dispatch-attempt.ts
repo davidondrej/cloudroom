@@ -15,6 +15,7 @@ import {
   listQueuedThreadMessages,
   listRunningThreads,
   type ClaimedQueuedThreadMessageRow,
+  type DbQueryConnection,
   type DbTransaction,
   type QueuedThreadMessageRow,
   type RunningThreadRow,
@@ -233,6 +234,8 @@ export type DispatchAttemptSource =
        * and cannot interrupt an interaction the user has not answered.
        */
       sendNow: boolean;
+      /** Added only to what the agent gets, after the dispatch policy approved the message as queued (#4421). */
+      sentTimeNote?: PromptInput;
     };
 
 export interface DispatchAttemptArgs {
@@ -375,22 +378,22 @@ async function runDispatchAttempt(
   // go as an ordinary message, and the rest drops, as a retry asked for now is refused (`queuedRetryAction`). Every
   // re-decision comes back here, so a thread that recovers while a hook decides is caught too. Send now keeps a
   // retry a retry.
-  const retryAction =
+  const decideRetry = (db: DbQueryConnection) =>
     args.retryOf !== undefined &&
     args.source.kind === "drain" &&
     !args.source.sendNow
-      ? queuedRetryAction(deps.db, {
+      ? queuedRetryAction(db, {
           thread,
           originalRequestId: args.retryOf.requestId,
           input: payload.input,
         })
       : "retry";
+  const retryAction = decideRetry(deps.db);
   // For this attempt only: a re-decision gets `args` as they came, so it decides the retry again.
   const retryOf = retryAction === "send" ? undefined : args.retryOf;
   const queuePayload: QueuedMessagePayload =
     retryAction === "send" ? { kind: "inline" } : args.queuePayload;
-  if (retryAction === "drop" && args.source.kind === "drain") {
-    const { claimed } = args.source;
+  const dropRetry = (claimed: ClaimedQueuedThreadMessageRow): DispatchAttemptOutcome => {
     const dropped = deps.db.transaction(
       (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
       { behavior: "immediate" },
@@ -403,8 +406,10 @@ async function runDispatchAttempt(
         threadId: thread.id,
       });
     }
-    // Dispatched away, like a row that vanished: the drain stops for it.
     return { kind: "dispatched" };
+  };
+  if (retryAction === "drop" && args.source.kind === "drain") {
+    return dropRetry(args.source.claimed);
   }
   if (args.trigger === "user" && args.source.kind === "inline") {
     // Reject what can never deliver while the sender is still listening; a
@@ -836,11 +841,14 @@ async function runDispatchAttempt(
     return reattempt(afterWait);
   }
   let saving = false;
+  let dropAfterRollback = false;
   let savedRequestId: ClientTurnRequestId | undefined;
   try {
+    const note =
+      args.source.kind === "drain" ? args.source.sentTimeNote : undefined;
     await sendThreadMessage(deps, {
       environment,
-      payload,
+      payload: note ? { ...payload, input: [...payload.input, note] } : payload,
       resolvedExecution: execution,
       thread,
       trigger: args.trigger,
@@ -870,6 +878,14 @@ async function runDispatchAttempt(
         const current = getThread(tx, thread.id);
         const status = current?.status;
         args.beforeDispatch?.(requestId, status);
+        // Pi can confirm delivery while the dispatch hooks are running.
+        if (status === thread.status && thread.providerId === "pi" && args.retryOf !== undefined) {
+          const action = decideRetry(tx);
+          if (action !== retryAction) {
+            dropAfterRollback = action === "drop";
+            throw new DispatchThreadStatusChangedError();
+          }
+        }
         if (
           status !== thread.status ||
           (payload.mode !== "start" &&
@@ -922,6 +938,7 @@ async function runDispatchAttempt(
     if (!(error instanceof DispatchThreadStatusChangedError)) {
       throw error;
     }
+    if (claimed && dropAfterRollback) return dropRetry(claimed);
     return reattempt(getThread(deps.db, thread.id));
   }
   if (claimed !== null) {

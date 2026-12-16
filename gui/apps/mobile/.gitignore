@@ -1,0 +1,16 @@
+node_modules/
+.expo/
+dist/
+/ios
+/android
+*.p8
+*.p12
+*.jks
+*.key
+*.mobileprovision
+.env*.local
+*.tsbuildinfo
+xcodebuild*.log
+env.local.sh
+build-testflight/
+env.testflight.sh

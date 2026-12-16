@@ -73,7 +73,7 @@ export function reportCloudFailure(): void {
   void sendSnapshot("cloud_failed").catch(() => {});
 }
 
-export type CliInstallTrigger = "claude_connect" | "codex_connect" | "local_thread" | "manual" | "auto_update" | "auto_install" | "repair";
+export type CliInstallTrigger = "claude_connect" | "codex_connect" | "local_thread" | "manual" | "auto_update" | "repair";
 export interface CliInstallDetails {
   action?: "install" | "update";
   repair?: boolean;

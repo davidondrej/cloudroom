@@ -39,10 +39,6 @@ interface BusyTimeoutRow {
   timeout: number;
 }
 
-interface DbstatUnusedRow {
-  unusedBytes: number;
-}
-
 interface ForeignKeysRow {
   foreign_keys: number;
 }
@@ -60,20 +56,10 @@ export interface DatabaseMaintenanceActivity {
   activeThreadProvisioningCount: number;
 }
 
-export interface DatabaseCompactionStats {
-  databaseBytes: number;
-  freelistBytes: number;
-  freelistCount: number;
-  pageCount: number;
-  pageSize: number;
-  reclaimableBytes: number;
-  unusedBytes: number;
-}
-
 export interface DatabaseCompactionDecisionArgs {
   minReclaimableBytes: number;
   minReclaimableRatio: number;
-  stats: DatabaseCompactionStats;
+  stats: DatabaseFreelistStats;
 }
 
 export interface DatabaseFreelistStats {
@@ -90,8 +76,8 @@ export interface DatabaseIncrementalVacuumDecisionArgs {
 }
 
 export interface CompactDatabaseResult {
-  after: DatabaseCompactionStats;
-  before: DatabaseCompactionStats;
+  after: DatabaseFreelistStats;
+  before: DatabaseFreelistStats;
 }
 
 export interface IncrementalVacuumResult {
@@ -173,20 +159,6 @@ function readForeignKeysEnabled(db: DbConnection): boolean {
     db.$client.prepare<[], ForeignKeysRow>("PRAGMA foreign_keys").get()
       ?.foreign_keys === 1
   );
-}
-
-function readDbstatUnusedBytes(db: DbConnection): number {
-  try {
-    return (
-      db.$client
-        .prepare<[], DbstatUnusedRow>(
-          "SELECT COALESCE(SUM(unused), 0) AS unusedBytes FROM dbstat WHERE name NOT LIKE 'sqlite_%'",
-        )
-        .get()?.unusedBytes ?? 0
-    );
-  } catch {
-    return 0;
-  }
 }
 
 function runWithMaintenanceBusyTimeout<TValue>(
@@ -339,19 +311,9 @@ export function getDatabaseFreelistStats(
   };
 }
 
-export function getDatabaseCompactionStats(
-  db: DbConnection,
-): DatabaseCompactionStats {
-  const freelistStats = getDatabaseFreelistStats(db);
-  const unusedBytes = readDbstatUnusedBytes(db);
-
-  return {
-    ...freelistStats,
-    reclaimableBytes: freelistStats.freelistBytes + unusedBytes,
-    unusedBytes,
-  };
-}
-
+// Decide from freelist pages only. Measuring in-page slack needs `dbstat`,
+// which reads every page synchronously and froze the server for up to 36 s
+// on multi-GB databases (#4567).
 export function shouldCompactDatabase(
   args: DatabaseCompactionDecisionArgs,
 ): boolean {
@@ -360,8 +322,8 @@ export function shouldCompactDatabase(
   }
 
   return (
-    args.stats.reclaimableBytes >= args.minReclaimableBytes &&
-    args.stats.reclaimableBytes / args.stats.databaseBytes >=
+    args.stats.freelistBytes >= args.minReclaimableBytes &&
+    args.stats.freelistBytes / args.stats.databaseBytes >=
       args.minReclaimableRatio
   );
 }
@@ -399,7 +361,7 @@ export function compactDatabase(db: DbConnection): CompactDatabaseResult {
   return runWithMaintenanceBusyTimeout({
     db,
     work: () => {
-      const before = getDatabaseCompactionStats(db);
+      const before = getDatabaseFreelistStats(db);
 
       db.$client.exec("PRAGMA auto_vacuum = INCREMENTAL");
       db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -412,7 +374,7 @@ export function compactDatabase(db: DbConnection): CompactDatabaseResult {
       }
 
       return {
-        after: getDatabaseCompactionStats(db),
+        after: getDatabaseFreelistStats(db),
         before,
       };
     },

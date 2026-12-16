@@ -61,6 +61,7 @@ export interface BridgeProtocolAdapter {
   parseModelListResult(result: unknown): {
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
+    signedOut?: boolean;
     warnings: string[];
   };
   translateEvent(event: ProviderRuntimeEvent): ThreadEvent[];
@@ -215,6 +216,7 @@ export function createBridgeProtocolAdapter(
             params: {
               ...cwdAndStaticProviderOptions(command.cwd),
               ...(command.fresh ? { fresh: true } : {}),
+              ...(command.env ? { env: command.env } : {}),
             },
           };
         case "provider/health":

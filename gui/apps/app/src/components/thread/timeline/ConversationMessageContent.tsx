@@ -55,6 +55,7 @@ import {
 } from "./ConversationMessageMentions.js";
 import type { MarkdownPromptMentions } from "@/components/ui/markdown-prompt-mentions.js";
 import {
+  EMPTY_MESSAGE_DIRECTIVE_REGISTRY,
   useMessageDirectiveRegistry,
   type MarkdownMessageDirectives,
 } from "@/components/ui/markdown-message-directives.js";
@@ -771,17 +772,19 @@ function AssistantConversationMessage({
       return link === null ? false : onOpenLocalFileLink(link);
     };
   }, [onOpenLocalFileLink, workspaceRootPath]);
+  // Codex citations become links even before (or without) any plugin
+  // registering a directive, e.g. on the phone with the Mac off (#4474).
+  const hasCodexCitation = text.includes(":codex-file-citation");
   const messageDirectives = useMemo<
     MarkdownMessageDirectives | undefined
   >(() => {
-    if (
-      messageDirectiveRegistry === null ||
-      messageDirectiveRegistry.size === 0
-    ) {
+    const hasRegistry =
+      messageDirectiveRegistry !== null && messageDirectiveRegistry.size > 0;
+    if (!hasRegistry && !hasCodexCitation) {
       return undefined;
     }
     return {
-      registry: messageDirectiveRegistry,
+      registry: messageDirectiveRegistry ?? EMPTY_MESSAGE_DIRECTIVE_REGISTRY,
       message: {
         id,
         threadId,
@@ -793,6 +796,7 @@ function AssistantConversationMessage({
     };
   }, [
     messageDirectiveRegistry,
+    hasCodexCitation,
     id,
     threadId,
     turnId,

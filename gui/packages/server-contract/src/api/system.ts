@@ -57,6 +57,16 @@ export type SystemExecutionOptionsModelLoadErrorCode = z.infer<
   typeof systemExecutionOptionsModelLoadErrorCodeSchema
 >;
 
+export const piSetupEventSchema = z.object({
+  step: z.enum(["login", "models"]),
+  outcome: z.enum([
+    "started", "start_failed", "exit_failed", "cancelled", "ready", "empty",
+    "host_unavailable", "unsupported_version", "check_failed",
+    ...systemExecutionOptionsModelLoadErrorCodeSchema.options,
+  ]),
+}).strict();
+export type PiSetupEvent = z.infer<typeof piSetupEventSchema>;
+
 export const systemExecutionOptionsModelLoadErrorSchema = z.object({
   providerId: z.string().min(1),
   code: systemExecutionOptionsModelLoadErrorCodeSchema,

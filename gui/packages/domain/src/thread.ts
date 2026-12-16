@@ -499,5 +499,7 @@ export const threadListEntrySchema = threadWithRuntimeSchema.extend({
   /** The model and effort picked for the next turn, else the last turn's; null before the first turn. Set only by GET /threads. */
   model: z.string().nullable().optional(),
   reasoningLevel: z.string().nullable().optional(),
+  /** A Cloud thread's sandbox has slept since then, as this computer first saw it (#237). Set only by GET /threads. */
+  asleepSince: z.string().optional(),
 });
 export type ThreadListEntry = z.infer<typeof threadListEntrySchema>;

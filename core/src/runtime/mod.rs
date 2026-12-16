@@ -33,9 +33,10 @@ mod kimi;
 pub(crate) mod linux;
 mod openclaw;
 pub(crate) mod opencode;
-mod pi;
+pub(crate) mod pi;
 pub(crate) mod pi_auth;
 mod process;
+mod targeted_prompts;
 pub mod terminal;
 
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
@@ -117,6 +118,56 @@ pub struct Model {
     /// Speeds beside the standard one: `fast`, `ultrafast`. Codex only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub service_tiers: Vec<String>,
+    /// Codex lists it but hides it from pickers (an older or internal model): it runs when asked, never as a newest.
+    #[serde(skip)]
+    pub hidden: bool,
+}
+
+/// A model ID's family, version and 1M flag: `gpt-6.2-astra`, `gemini-4-neon`, `claude-opus-5-5[1m]`, or a bare `astra`
+/// (no version). A Claude ID's date is not part of its version.
+fn family(id: &str) -> Option<(&str, Vec<u32>, bool)> {
+    let (name, wide) = id
+        .strip_suffix("[1m]")
+        .map_or((id, false), |name| (name, true));
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    let version = |parts: &[&str]| {
+        let numbers = parts
+            .iter()
+            .filter(|part| part.len() != 8 || !part.bytes().all(|b| b.is_ascii_digit()))
+            .flat_map(|part| part.split('.'));
+        numbers
+            .map(str::parse)
+            .collect::<Result<Vec<u32>, _>>()
+            .ok()
+            .filter(|v| !v.is_empty())
+    };
+    match name.split('-').collect::<Vec<_>>()[..] {
+        [family] if word(family) => Some((family, Vec::new(), wide)),
+        ["gpt" | "gemini", number, family] if word(family) => {
+            Some((family, version(&[number])?, wide))
+        }
+        ["claude", family, ref numbers @ ..] if word(family) => {
+            Some((family, version(numbers)?, wide))
+        }
+        _ => None,
+    }
+}
+
+/// What a family name (`astra`) or a loop's followed pick runs (ADR 20261214-222358), as the app's `followModel`: a
+/// bare family is the newest of it the catalog lists; a version moves only up, to a newer one in the same context
+/// size, because catalogs leave out models that still run. None when nothing newer is listed.
+pub fn follow_model(models: &[Model], model: &str) -> Option<String> {
+    let (name, current, wide) = family(model)?;
+    let listed = models.iter().filter_map(|entry| {
+        let (other, version, size) = family(&entry.model)?;
+        let fits = size == wide || (current.is_empty() && !wide);
+        (other == name && fits && version > current && !entry.hidden).then_some((
+            version,
+            size,
+            &entry.model,
+        ))
+    });
+    listed.max().map(|(.., id)| id.clone())
 }
 
 /// Effort levels the catalog allows for `model`, or `None` when the model is not offered.
@@ -539,6 +590,8 @@ pub struct Handle {
     live_model: Arc<Mutex<String>>,
     /// Last `CLAUDE_CODE_AUTO_COMPACT_WINDOW` applied to Claude via `apply_flag_settings`, to clear/log only changes.
     auto_compact_window: Arc<Mutex<Option<u64>>>,
+    /// Optional Codex CLI `model_context_window` override (100k–872k) passed to `thread/start|resume|fork`.
+    codex_context_window: Option<u64>,
     /// ACP agent capabilities from `initialize`; empty for other harnesses.
     acp: Arc<Mutex<Value>>,
     /// The ACP session's latest config options (model, effort); only fx and Antigravity keep them.
@@ -658,6 +711,9 @@ impl Handle {
         if kind.normalize_model(&profile.model) != profile.model {
             profile.model = "default".into();
         }
+        let resolved_prompt = system_prompt.as_deref().map(|base| {
+            targeted_prompts::append(base, kind, profile.provider.as_deref(), &profile.model)
+        });
         let file_identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
         // Read before the command does, so a login saved in between causes a restart, never a miss.
         let login = match kind {
@@ -675,7 +731,7 @@ impl Handle {
                     resume.as_ref(),
                     fork,
                     (command_guard_enabled, strip_ai_co_authors),
-                    system_prompt.as_deref(),
+                    resolved_prompt.as_deref(),
                     probe,
                 )?;
                 let saved = resume.as_ref().filter(|_| fork.is_none());
@@ -798,7 +854,7 @@ impl Handle {
                     &profile,
                     resume.as_ref(),
                     command_guard_enabled,
-                    system_prompt.as_deref(),
+                    resolved_prompt.as_deref(),
                 )?;
                 (
                     command,
@@ -837,6 +893,7 @@ impl Handle {
                 baseline: Arc::new(Mutex::new(None)),
                 live_model,
                 auto_compact_window: Arc::new(Mutex::new(None)),
+                codex_context_window: None,
                 acp: Arc::new(Mutex::new(Value::Null)),
                 acp_config: Arc::new(Mutex::new(Value::Null)),
                 rpc_timeout: config.rpc_timeout,
@@ -859,9 +916,23 @@ impl Handle {
         self.reasoning = reasoning;
         self
     }
+    pub fn with_codex_context_window(mut self, window: Option<u64>) -> Self {
+        self.codex_context_window = window;
+        self
+    }
     pub fn with_start_note(mut self, note: Option<String>) -> Self {
         self.start_note = note;
         self
+    }
+    pub(super) fn resolved_system_prompt(&self) -> Option<String> {
+        self.system_prompt.as_deref().map(|base| {
+            targeted_prompts::append(
+                base,
+                self.kind,
+                self.profile.provider.as_deref(),
+                &self.profile.model,
+            )
+        })
     }
     pub(super) fn remember_baseline(&self, level: &str) {
         *self.baseline.lock().unwrap() = Some(level.to_owned());
@@ -1623,6 +1694,46 @@ fn plan_limit_error(provider: &str, resets: Option<u64>, said: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_followed_model_moves_only_up_to_a_visible_one() {
+        // Real lists (2026-12-14), plus a hidden newer Astra: a catalog leaves out models that still run (ADR
+        // 20261214-222358), and Codex hides ones it doesn't offer in pickers.
+        let list = |ids: &[&str]| -> Vec<super::Model> {
+            let model = |id: &&str| super::Model {
+                model: (*id).into(),
+                reasoning_levels: vec![],
+                service_tiers: vec![],
+                hidden: *id == "gpt-6.4-astra",
+            };
+            ids.iter().map(model).collect()
+        };
+        let claude = list(&[
+            "claude-opus-5-5[1m]",
+            "claude-opus-4-8[1m]",
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+        ]);
+        let codex = list(&[
+            "gpt-6.4-astra",
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-reserve",
+            "gpt-6-astra",
+        ]);
+        let follow = |models: &[super::Model], id| super::follow_model(models, id);
+        assert_eq!(follow(&claude, "claude-opus-5-5"), None);
+        assert_eq!(follow(&claude, "claude-sonnet-5-5"), None);
+        let opus = Some("claude-opus-5-5[1m]".to_owned());
+        assert_eq!(follow(&claude, "claude-opus-4-8[1m]"), opus);
+        assert_eq!(
+            follow(&codex, "gpt-6-astra").as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        assert_eq!(follow(&codex, "astra").as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(follow(&codex, "gpt-6.3-astra"), None);
+        assert_eq!(follow(&codex, "gpt-reserve"), None);
+    }
+
     #[test]
     fn co_author_hook_strips_real_repositories_and_keeps_fixtures() {
         let root =

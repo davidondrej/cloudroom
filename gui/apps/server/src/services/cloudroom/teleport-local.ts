@@ -24,7 +24,7 @@ import {
 } from "@cloudroom/db";
 import { chatImagePaths, getHostPathComparisonKey, legacyChatFileCopySegments, PERSONAL_PROJECT_ID, THREAD_TELEPORT_LOCAL_OPERATION, threadScope, type PromptInput, type TeleportLocalStep, type Thread, COMPUTER } from "@cloudroom/domain";
 import { chatFileCopyPath, readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
 import { folderOpenerCommand, tarCommand } from "@cloudroom/process-utils";
 import { moveAntigravityConversation } from "@cloudroom/process-utils/antigravity-status";
 import type { CreateThreadEnvironmentArgs } from "@cloudroom/server-contract";
@@ -54,9 +54,10 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread-storage.js";
 import { cloudroom } from "./commands.js";
-import { RECORD_VALUES, values, type CloudroomClient } from "./client.js";
+import { CloudroomError, RECORD_VALUES, values, type CloudroomClient } from "./client.js";
 import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
-import { telemetryErrorCode } from "./protocol.js";
+import { sessionNotFound, telemetryErrorCode } from "./protocol.js";
+import { sandboxThread } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
 import { binding, localTeleports, teleportProgress } from "./store.js";
@@ -119,8 +120,9 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
     deps.hub.notifyThread(threadId, ["status-changed"]);
   };
   step("stopping");
+  let client: CloudroomClient | undefined;
   try {
-    const result = await run(deps, threadId, step, (next) => { stage = next; });
+    const result = await run(deps, threadId, step, (next) => { stage = next; }, (value) => { client = value; });
     const ms = Math.max(0, Date.now() - startedAt);
     deps.logger.info({ threadId, direction: "to_local", provider, ms, conflicts: result.conflicts }, "Teleport to Local completed");
     deps.telemetry.capture({
@@ -128,7 +130,8 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
       properties: { direction: "to_local", provider, outcome: "ok", step: null, code: null, ms, conflicts: result.conflicts, error_message: null },
     });
     return result;
-  } catch (error) {
+  } catch (caught) {
+    const error = (client && await sessionGone(deps, threadId, client, caught)) || caught;
     const ms = Math.max(0, Date.now() - startedAt);
     const code = telemetryErrorCode(error);
     const message = error instanceof Error ? error.message : String(error);
@@ -147,9 +150,22 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
   }
 }
 
+/** An older thread's sandbox can come back without its Core session, and so without a conversation to move (#4278).
+ *  Its own sandbox starts a new session on the next message (delivery's recoverMissingSession), which can then move.
+ *  Core gives the same 404 for a session without a workspace, so only the session itself confirms it's gone. */
+async function sessionGone(deps: AppDeps, threadId: string, client: CloudroomClient, error: unknown): Promise<ApiError | null> {
+  // Delivery wraps Core's answer to Stop; its cause is Core's own error.
+  const saved = binding(deps.db, threadId);
+  if (!saved?.sessionId || !sessionNotFound(error instanceof ApiError ? error.cause : error)) return null;
+  // A short probe: Teleport still holds the thread, and a stalled answer falls back to the original error, as on main.
+  if (!sessionNotFound(await client.session(saved.sessionId, AbortSignal.timeout(3_000)).then(() => null, (e: unknown) => e))) return null;
+  const own = sandboxThread(saved.coreUrl) === threadId;
+  return new ApiError(409, "teleport_unavailable", `This thread's Cloud session is gone from its sandbox, so there is no Cloud conversation to move. The thread stays in Cloud${own ? ": send it a message to start a new Cloud session, then Teleport again." : "."}`);
+}
+
 const freezes = new Map<string, NonNullable<Awaited<ReturnType<ReturnType<typeof cloudroom>["freezeForTeleport"]>>>>();
 
-async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void, onStage: (stage: string) => void): Promise<{ conflicts: number }> {
+async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void, onStage: (stage: string) => void, onClient: (client: CloudroomClient) => void): Promise<{ conflicts: number }> {
   const thread = getThread(deps.db, threadId);
   const saved = binding(deps.db, threadId);
   const harness = thread?.providerId as Harness | undefined;
@@ -173,6 +189,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     : null;
   const canWorktree = worktreeRecord !== null && (await git(checkout.path, ["rev-parse", "-q", "--verify", "HEAD"])) !== null;
   const client = await cloudroom(deps).teleportClient(threadId, "teleport_local");
+  onClient(client);
   // Other computers' sends wait until this lands (Core's freeze, #237); every message Core queued must be here first.
   onStage("freeze");
   const frozen = await cloudroom(deps).freezeForTeleport(threadId, client, saved.sessionId);
@@ -180,7 +197,15 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   await frozen?.check();
 
   onStage("stop");
-  await cloudroom(deps).control(threadId, "stop");
+  try {
+    await cloudroom(deps).control(threadId, "stop");
+  } catch (error) {
+    const cause = error instanceof ApiError ? error.cause : error;
+    if (!(cause instanceof CloudroomError && cause.status === 409 && cause.message.endsWith("process unavailable; history does not restore execution"))) throw error;
+    // Closed sessions get the same refusal. Only a crashed agent with no turn left can be rescued.
+    const session = await client.session(saved.sessionId);
+    if (session.current_request !== null || (session.state !== "process_lost" && session.state !== "failed")) throw error;
+  }
   await waitUntilStopped(client, saved.sessionId);
   onStage("download");
   step("downloading");
@@ -298,9 +323,11 @@ async function fetchBundleBranch(folder: string, id: string, branch: string, cod
     const file = join(temporary, "code.bundle");
     await writeFile(file, code.data);
     // GIT_ALLOW_PROTOCOL=file: a checkout's `url.*.insteadOf` can't turn the local bundle into a proxy or SSH fetch.
-    const fetch = () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: BUNDLE_ONLY, windowsHide: true });
+    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: await withConfigHooksOff(folder, BUNDLE_ONLY), windowsHide: true });
     await fetch().catch(async () => {
-      await exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, timeout: 60_000, windowsHide: true }).catch(() => {});
+      await withConfigHooksOff(folder, { ...process.env, GIT_TERMINAL_PROMPT: "0" })
+        .then((env) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
+        .catch(() => {});
       await fetch().catch(async (error: unknown) => {
         const localOrigin = (await git(folder, ["remote", "get-url", "origin"]))?.trim() ?? "";
         const sameRepo = !code.origin || !localOrigin || remoteKey(code.origin) === remoteKey(localOrigin);
@@ -535,7 +562,7 @@ export async function copyToMac(deps: AppDeps, threadId: string): Promise<{ bran
       try { await writeFile(file, await download(client, path)); }
       finally { await vm(client, `rm -f ${quote(path)}`).catch(() => {}); }
       if (!full && await git(environment.path, ["bundle", "verify", "-q", file]) === null) continue;
-      try { await exec("git", [...gitSafetyArgs(), "-C", environment.path, "fetch", "-q", file, `refs/heads/${branch}:refs/heads/${branch}`], { env: BUNDLE_ONLY, windowsHide: true }); }
+      try { await exec("git", [...gitSafetyArgs(), "-C", environment.path, "fetch", "-q", file, `refs/heads/${branch}:refs/heads/${branch}`], { env: await withConfigHooksOff(environment.path, BUNDLE_ONLY), windowsHide: true }); }
       catch (error) {
         const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
         throw new ApiError(409, "copy_unavailable", /checked out|rejected|non-fast-forward/.test(reason)
@@ -584,10 +611,11 @@ function savedCloudFiles(dataDir: string, threadId: string, path: string): strin
   return [copy, join(dataDir, "thread-storage", threadId, ...legacy)];
 }
 
-/** When a turn ends, its sandbox is still awake: saves the images its last message shows, so they still show after the
- *  sandbox is rebuilt from a copy without /tmp (a failover's move home, cold storage). Never wakes the sandbox. */
-export async function saveCloudImages(deps: ImageDeps, threadId: string, text: string): Promise<void> {
-  const paths = chatImagePaths(text).filter((path) => path.startsWith("/"));
+/** When a turn ends, its sandbox is still awake: saves the images its messages (oldest first) show, so they still show
+ *  after the sandbox is rebuilt from a copy without /tmp (a failover's move home, cold storage). Never wakes the sandbox.
+ *  The last message's images go first, so a sandbox lost midway still leaves the ones main always saved. */
+export async function saveCloudImages(deps: ImageDeps, threadId: string, texts: string[]): Promise<void> {
+  const paths = [...new Set([...texts.slice(-1), ...texts.slice(0, -1)].flatMap(chatImagePaths))].filter((path) => path.startsWith("/"));
   if (!paths.length) return;
   const requireThread = Boolean(getThread(deps.db, threadId));
   const client = await cloudroom(deps).threadClient(threadId, false).catch(() => null);
@@ -971,8 +999,11 @@ export async function localCommits(cwd: string): Promise<string | null> {
   return chain.join("\n") || null;
 }
 
+/** Stdout, or null when Git fails. Never runs the folder's config hooks, which `gitSafetyArgs()` can't name. */
 async function git(cwd: string, args: string[]): Promise<string | null> {
-  return exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }).then((result) => result.stdout, () => null);
+  return withConfigHooksOff(cwd)
+    .then((env) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }))
+    .then((result) => result.stdout, () => null);
 }
 
 /** `lineage`: a Codex fork's parent file (see `codexLineage`), kept byte-for-byte. A Mac copy that already holds

@@ -156,6 +156,21 @@ describe("scopePluginUtilities", () => {
     expect(scoped).toContain(`${SCOPE}.scale-x-50`);
   });
 
+  it("handles deeply nested rules without overflowing the call stack", () => {
+    const depth = 5_000;
+    const close = "}".repeat(depth);
+    const conditional = "@supports (display:flex){";
+    const nestedConditional = `${conditional.repeat(depth)}color:red${close}`;
+    expect(scopeUtilities(nestedConditional)).toBe(
+      `@layer utilities{${nestedConditional}}`,
+    );
+
+    const nestedClasses = scopeUtilities(
+      `${".x{".repeat(depth)}color:red${close}`,
+    );
+    expect(nestedClasses).toContain(`${SCOPE} .x`);
+  });
+
   it("accepts a build with no utilities layer", () => {
     expect(scopePluginUtilities("@layer theme{:root{--a:1}}", ROOTS)).toBe(
       "@layer theme{:root{--a:1}}",

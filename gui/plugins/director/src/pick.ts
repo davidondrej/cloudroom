@@ -62,6 +62,17 @@ export function pruneSeen(seen: Readonly<Record<string, number>>, now: number): 
   );
 }
 
+/** Preserve newer decisions from other devices. Return the original map if nothing changed. */
+export function mergeSeen(seen: Record<string, number>, checked: Record<string, number>, now: number) {
+  let merged = seen;
+  for (const [id, at] of Object.entries(checked)) {
+    if (at <= (seen[id] ?? 0)) continue;
+    if (merged === seen) merged = { ...seen };
+    merged[id] = at;
+  }
+  return merged === seen ? seen : pruneSeen(merged, now);
+}
+
 function shuffle<T>(items: readonly T[]): T[] {
   const out = [...items];
   for (let i = out.length - 1; i > 0; i--) {
@@ -154,47 +165,4 @@ export function focusThreads(
     deprioritizeIds,
   );
   return { all, unseen };
-}
-
-const HEREDOC_RE = /<<-?\s*['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n[\s\S]*?\n\s*\1(?=\s|$)/g;
-const TELL_SEGMENT_RE = /\broom-cli\s+thread\s+tell\b[^;&|\n]*/g;
-const READ_CMD_RE = /\broom-cli\b[\s\S]*\bthread\s+(?:output|log|show)\b/;
-const WRITE_TARGET_RE = /\broom-cli\s+thread\s+(?:tell|retry)\b[^;&|\n]*?(?:@thread:)?(thr_[a-zA-Z0-9_-]+)/g;
-const THREAD_TOKEN_RE = /\bthr_[a-zA-Z0-9_-]+\b/g;
-const VERDICT_LINE_RE =
-  /(?:^|\n)\s*(?:[-*•]\s+|\d+[.)]\s+)?(?:\*\*|__)?(?:unblocked|nudged|retried|needs\s+you|left\s+for\s+you|needs\s+user|leave\s+it|finished)\b[^\n]{0,30}?(?:@thread:)?(thr_[a-zA-Z0-9_-]+)|(?:^|\n)\s*(?:[-*•]\s+|\d+[.)]\s+)?@thread:(thr_[a-zA-Z0-9_-]+)\s*[:—–\-·]\s*(?:\*\*|__)?(?:unblocked|nudged|retried|needs\s+you|left\s+for\s+you|needs\s+user|leave\s+it|finished)\b/gi;
-
-/** Thread IDs targeted by `room-cli thread tell|retry` in a shell command (ignoring IDs quoted in message text). */
-export function extractToldThreadIds(raw: string, directorThreadId?: string | null): string[] {
-  if (!raw.includes("room-cli")) return [];
-  const cleaned = raw.replace(HEREDOC_RE, " ");
-  const out = new Set<string>();
-  for (const m of cleaned.matchAll(WRITE_TARGET_RE)) {
-    const id = m[1];
-    if (id && id !== directorThreadId) out.add(id);
-  }
-  return [...out];
-}
-
-/** Thread IDs inspected by `room-cli thread output|log|show` (including shell `for` loops), ignoring `tell` bodies. */
-export function extractInspectedThreadIds(raw: string, directorThreadId?: string | null): string[] {
-  if (!raw.includes("room-cli")) return [];
-  const cleaned = raw.replace(HEREDOC_RE, " ").replace(TELL_SEGMENT_RE, " ");
-  if (!READ_CMD_RE.test(cleaned)) return [];
-  const out = new Set<string>();
-  for (const [id] of cleaned.matchAll(THREAD_TOKEN_RE)) {
-    if (id !== directorThreadId) out.add(id);
-  }
-  return [...out];
-}
-
-/** Thread IDs given an explicit verdict (`Unblocked`, `Needs you`, `Finished`) in a Director reply. */
-export function extractVerdictThreadIds(text: string, directorThreadId?: string | null): string[] {
-  if (!text.includes("thr_")) return [];
-  const out = new Set<string>();
-  for (const m of text.matchAll(VERDICT_LINE_RE)) {
-    const id = m[1] ?? m[2];
-    if (id && id !== directorThreadId) out.add(id);
-  }
-  return [...out];
 }

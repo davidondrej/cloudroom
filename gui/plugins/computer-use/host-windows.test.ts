@@ -46,6 +46,15 @@ describe("Windows computer-use helpers", () => {
     expect(env.ROOM_THREAD_ID).toBeUndefined();
   });
 
+  it("keeps the 64-bit Program Files vars that 32-bit apps from launch_app need", () => {
+    const env = windowsDriverEnv("C:\\data\\home", {
+      ProgramW6432: "C:\\Program Files",
+      CommonProgramW6432: "C:\\Program Files\\Common Files",
+    });
+    expect(env.ProgramW6432).toBe("C:\\Program Files");
+    expect(env.CommonProgramW6432).toBe("C:\\Program Files\\Common Files");
+  });
+
   it("parses tasklist CSV including Session 0 and ignores empty INFO output", () => {
     expect(parseTasklistCsv('"Notepad.exe","4321","Console","1","14,328 K"\r\n')).toEqual({
       imageName: "Notepad.exe",

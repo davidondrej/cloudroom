@@ -85,12 +85,23 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
   if (sessions.isPending) return <p className="text-sm text-(--ic-muted)" style={PALETTE}>Looking for chats on this {COMPUTER}…</p>;
   if (sessions.error) return <p role="alert" className="text-sm text-destructive">{sessions.error.message}</p>;
   const list = sessions.data.sessions;
+  const warning = sessions.data.t3Error && (
+    <p role="alert" className="mb-3 max-w-[640px] text-sm text-destructive">
+      {sessions.data.t3Error}{" "}
+      <button type="button" className="font-medium underline" disabled={sessions.isFetching} onClick={() => void sessions.refetch()}>
+        {sessions.isFetching ? "Checking…" : "Try again"}
+      </button>
+    </p>
+  );
   const exportLink = (alwaysOfferExport || sessions.data.conductorApp) && <ConductorExport onStart={onStart} />;
   const apps = APPS.filter(([id]) => list.some((session) => session.harness === id));
   // The list refetches after an import and drops what came over, so keep the outcome instead of "Import 0 chats" or "No new agent chats".
   const last = importSessions.isPending ? undefined : importSessions.data;
   const outcome = last && <p role="status" className="text-sm text-(--ic-muted) not-first:mt-3">Last import: imported {last.imported.length} chat{last.imported.length === 1 ? "" : "s"}{last.skipped.length > 0 && `, ${last.skipped.length} skipped. First reason: ${last.skipped[0]!.reason}`}</p>;
-  if (!apps.length) return <>{outcome ? <div style={PALETTE} className={CARD}>{outcome}</div> : empty ?? <p className="text-sm text-(--ic-muted)" style={PALETTE}>No new agent chats on this {COMPUTER}.</p>}{exportLink}</>;
+  if (!apps.length) {
+    const noChats = !warning && <p className="text-sm text-(--ic-muted)" style={PALETTE}>No new agent chats on this {COMPUTER}.</p>;
+    return <>{warning}{outcome ? <div style={PALETTE} className={CARD}>{outcome}</div> : empty ?? noChats}{exportLink}</>;
+  }
 
   const recent = list.filter((session) => days === null || Date.now() - session.updatedAt < days * DAY_MS);
   const picked = apps.filter(([id]) => !off.has(id));
@@ -127,6 +138,7 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
 
   return (
     <div style={PALETTE} className={CARD}>
+      {warning}
       <p className="text-[21px] leading-[1.85] font-medium">
         Import my{" "}
         {picked.map(([id, name], index) => (

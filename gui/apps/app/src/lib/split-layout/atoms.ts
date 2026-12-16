@@ -3,10 +3,9 @@ import { atomWithStorage } from "jotai/utils";
 import {
   createBooleanPreferenceAtom,
   createTabScopedStorage,
-  type SyncStorage,
 } from "@/lib/browser-storage";
 import type { ThreadRoutePathArgs } from "@/lib/route-paths";
-import { findPane, listPanes, removePane } from "./ops";
+import { countPanes, findPane, listPanes, removePane } from "./ops";
 import {
   deserializeSplitLayout,
   serializeSplitLayout,
@@ -14,44 +13,37 @@ import {
 } from "./persistence";
 import type { SplitLayout } from "./types";
 
-function createSplitLayoutStorage(): SyncStorage<SplitLayout | null> {
-  return createTabScopedStorage<SplitLayout | null>({
-    parse: (storedValue) => deserializeSplitLayout(storedValue),
-    serialize: (value) => (value === null ? "" : serializeSplitLayout(value)),
-  });
-}
+export const MAXIMIZED_PANE_STORAGE_KEY = "room.splitLayout.maximizedPaneId";
+export const DIM_INACTIVE_SPLITS_STORAGE_KEY =
+  "room.splitLayout.dimInactiveSplits";
 
 export const splitLayoutAtom = atomWithStorage<SplitLayout | null>(
   SPLIT_LAYOUT_STORAGE_KEY,
   null,
-  createSplitLayoutStorage(),
+  createTabScopedStorage<SplitLayout | null>({
+    parse: (raw) => deserializeSplitLayout(raw),
+    serialize: (layout) =>
+      layout === null ? "" : serializeSplitLayout(layout),
+  }),
   { getOnInit: true },
 );
-
-export const MAXIMIZED_PANE_STORAGE_KEY = "room.splitLayout.maximizedPaneId";
 
 export const maximizedPaneIdAtom = atomWithStorage<string | null>(
   MAXIMIZED_PANE_STORAGE_KEY,
   null,
   createTabScopedStorage<string | null>({
-    parse: (storedValue, initialValue) =>
-      storedValue !== null && storedValue.length > 0
-        ? storedValue
-        : initialValue,
-    serialize: (value) => value ?? "",
+    parse: (raw, fallback) => (raw !== null && raw.length > 0 ? raw : fallback),
+    serialize: (paneId) => paneId ?? "",
   }),
   { getOnInit: true },
 );
-
-export const DIM_INACTIVE_SPLITS_STORAGE_KEY =
-  "room.splitLayout.dimInactiveSplits";
 
 export const dimInactiveSplitsAtom = createBooleanPreferenceAtom(
   DIM_INACTIVE_SPLITS_STORAGE_KEY,
   true,
 );
 
-/** Active Director thread kept warm in a dedicated single-pane `<Activity>` slot outside the 4-thread LRU. */
+/** Active Director thread kept mounted outside the regular thread LRU. */
 export const warmDirectorThreadAtom = atom<ThreadRoutePathArgs | null>(null);
 
 export interface ClosePanesForThreadsResult {
@@ -62,56 +54,61 @@ export interface ClosePanesForThreadsResult {
 export const closePanesForThreadsAtom = atom(
   null,
   (get, set, threadIds: readonly string[]): ClosePanesForThreadsResult => {
-    const current = get(splitLayoutAtom);
-    if (current === null || threadIds.length === 0) {
+    const initial = get(splitLayoutAtom);
+    if (initial === null || threadIds.length === 0) {
       return { removedAny: false, focusedRoute: null };
     }
-    const targets = new Set(threadIds);
-    let layout = current;
+
+    const closing = new Set(threadIds);
+    let current = initial;
     let removedAny = false;
-    for (;;) {
-      const pane = listPanes(layout.root).find(
-        (candidate) =>
-          candidate.content.kind === "thread" &&
-          targets.has(candidate.content.threadId),
-      );
-      if (pane === undefined) {
+
+    for (const pane of listPanes(initial.root)) {
+      if (
+        pane.content.kind !== "thread" ||
+        !closing.has(pane.content.threadId)
+      ) {
+        continue;
+      }
+      const next = removePane(current, pane.paneId);
+      if (next === current) {
         break;
       }
-      const next = removePane(layout, pane.paneId);
-      if (next === layout) {
-        break;
-      }
-      layout = next;
+      current = next;
       removedAny = true;
     }
+
     if (!removedAny) {
       return { removedAny: false, focusedRoute: null };
     }
-    const maximizedPaneId = get(maximizedPaneIdAtom);
-    if (
-      maximizedPaneId !== null &&
-      (listPanes(layout.root).length < 2 ||
-        findPane(layout.root, maximizedPaneId) === null)
-    ) {
-      set(maximizedPaneIdAtom, null);
-    }
-    const focused = findPane(layout.root, layout.focusedPaneId);
-    const survivorRoute =
-      focused !== null &&
-      focused.content.kind === "thread" &&
-      !targets.has(focused.content.threadId)
+
+    const focusedPane = findPane(current.root, current.focusedPaneId);
+    const focusedRoute: ThreadRoutePathArgs | null =
+      focusedPane !== null &&
+      focusedPane.content.kind === "thread" &&
+      !closing.has(focusedPane.content.threadId)
         ? {
-            projectId: focused.content.projectId,
-            threadId: focused.content.threadId,
+            projectId: focusedPane.content.projectId,
+            threadId: focusedPane.content.threadId,
           }
         : null;
-    if (survivorRoute === null) {
+
+    if (focusedRoute === null) {
       set(splitLayoutAtom, null);
       set(maximizedPaneIdAtom, null);
       return { removedAny: true, focusedRoute: null };
     }
-    set(splitLayoutAtom, layout);
-    return { removedAny: true, focusedRoute: survivorRoute };
+
+    const maximizedId = get(maximizedPaneIdAtom);
+    if (
+      maximizedId !== null &&
+      (countPanes(current.root) < 2 ||
+        findPane(current.root, maximizedId) === null)
+    ) {
+      set(maximizedPaneIdAtom, null);
+    }
+
+    set(splitLayoutAtom, current);
+    return { removedAny: true, focusedRoute };
   },
 );
