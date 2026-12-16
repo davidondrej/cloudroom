@@ -5,6 +5,7 @@ import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Config } from "./config.js";
+import { coreOrigin } from "./core-origin.js";
 import { applyConfig, type ConfigStore } from "./config-sync.js";
 import type { Driver } from "./driver/index.js";
 import { HttpError } from "./http.js";
@@ -29,8 +30,14 @@ export type SandboxRecord = {
   id: string;
   /** Core's token, 64 hex. */
   token: string;
-  /** Host loopback port of Core, from driver.start. */
+  /** Core's port, from driver.start: a host loopback port, or 9840 on the sandbox's own address. */
   port: number;
+  /** Core's address when it is on an isolated network; unset means the host's loopback. */
+  address?: string;
+  /** Made before the isolated network existed, and still on Docker's default bridge: unrestricted. */
+  legacy?: boolean;
+  /** Where Core keeps its state in this sandbox; its `environment` file sets what agents start with. */
+  stateDir?: string;
   state: ViewState;
   /** +1 on every start from new, asleep, archived or failed. */
   generation: number;
@@ -58,6 +65,8 @@ const READY_POLL_MS = 500;
 const PULL_GRACE_MS = 2_000;
 const CORE_ENV = "/etc/cloudroom/core.env";
 const START = "/usr/local/lib/cloudroom/sandbox-start.sh";
+/** Where Core keeps its state when image.env does not say (coreEnv writes the same). */
+const DEFAULT_STATE_DIR = "/var/lib/cloudroom/state";
 const START_FAILED = "Core did not start in the sandbox.";
 
 /** A sandbox is found by its owner and the app's thread id: two users can have the same thread id. */
@@ -66,6 +75,8 @@ export const keyOf = (owner: string, thread: string): Key =>
   `${owner}/${thread}`;
 export const recordKey = (record: Pick<SandboxRecord, "owner" | "thread">) =>
   keyOf(record.owner, record.thread);
+
+export { coreOrigin };
 
 export const containerName = (record: Pick<SandboxRecord, "id">) =>
   `room-${record.id}`;
@@ -105,6 +116,8 @@ export class Sandboxes {
   private readonly records = new Map<Key, SandboxRecord>();
   private readonly wakes = new Map<Key, Promise<View>>();
   private readonly chains = new Map<Key, Promise<void>>();
+  /** The isolated network's gateway, where the egress proxy listens; set by init when `network` is configured. */
+  networkGateway: string | null = null;
   private pullState: Pull = { state: "pulling" };
   private pulling: Promise<void> = Promise.resolve();
 
@@ -161,6 +174,12 @@ export class Sandboxes {
    *  and writes the stored logins into the ones still running. `ownerId` takes records saved before users existed. */
   async init(ownerId: string): Promise<void> {
     this.startPull();
+    const network = this.config.network;
+    if (network) {
+      this.networkGateway = (
+        await this.driver.ensureNetwork(network.name, network.subnet)
+      ).gateway;
+    }
     await this.load(ownerId);
     await this.reconcile().catch((error: unknown) =>
       console.error(JSON.stringify({ reconcile_failed: String(error) })),
@@ -175,11 +194,16 @@ export class Sandboxes {
     const store = this.logins;
     if (store) {
       for (const record of this.awakeRecords()) {
-        void store
-          .forUser(record.owner)
-          .then((logins) =>
-            applyLogins({ port: record.port, token: record.token }, logins),
-          );
+        void store.forUser(record.owner).then((logins) =>
+          applyLogins(
+            {
+              ...(record.address ? { address: record.address } : {}),
+              port: record.port,
+              token: record.token,
+            },
+            logins,
+          ),
+        );
       }
     }
   }
@@ -243,7 +267,7 @@ export class Sandboxes {
   origin(record: SandboxRecord): string {
     return new URL(this.config.publicOrigin).protocol === "https:"
       ? `https://${record.id}.${this.config.sandboxDomain}`
-      : `http://127.0.0.1:${record.port}`;
+      : coreOrigin(record);
   }
 
   /** A thread's state, never with its origin or token. An unknown thread is new. */
@@ -273,6 +297,11 @@ export class Sandboxes {
         record.state === "awake" &&
         (owner === undefined || record.owner === owner),
     );
+  }
+
+  /** Sandboxes still on Docker's default bridge, made before the isolated network. */
+  legacyRecords(): SandboxRecord[] {
+    return [...this.records.values()].filter((record) => record.legacy);
   }
 
   record(owner: string, thread: string): SandboxRecord | undefined {
@@ -363,7 +392,7 @@ export class Sandboxes {
     if (
       record.state === "awake" &&
       (await this.driver.status(name)) === "running" &&
-      (await this.ready(record.port, record.token))
+      (await this.ready(record, record.token))
     ) {
       record.lastActive = Date.now();
       await this.save(record);
@@ -373,6 +402,7 @@ export class Sandboxes {
     // A sandbox that is already awake needs no slot; a start does.
     const release = (await this.admit?.(owner, key)) ?? (() => {});
     const started = Date.now();
+    const network = this.config.network;
     try {
       const { created } = await this.driver.create(name, {
         image: this.config.image,
@@ -380,19 +410,30 @@ export class Sandboxes {
         ...(this.config.driver === "kata"
           ? { runtime: this.config.kataRuntime }
           : {}),
+        ...(network ? { network: network.name } : {}),
         env: [],
       });
       const wasRunning = (await this.driver.status(name)) === "running";
-      const port = await this.driver.start(name);
+      if (network && !created)
+        await this.moveOntoNetwork(record, network.name, wasRunning);
+      const endpoint = await this.driver.start(name);
+      const port = endpoint.port;
       if (created || !(await this.driver.readFile(name, CORE_ENV))) {
         await this.configure(record);
       }
+      if (network) await this.writeEnvironment(record);
       // /run survives docker stop, so a fresh start must not trust an old supervisor pid (docs/image.md).
       if (!wasRunning) {
         await this.run(name, "rm -f /run/cloudroom-supervisor.pid");
       }
       await this.driver.exec(name, START, { root: true, detached: true });
-      if (!(await this.waitReady(port, record.token))) {
+      const target = {
+        ...(endpoint.address === "127.0.0.1"
+          ? {}
+          : { address: endpoint.address }),
+        port,
+      };
+      if (!(await this.waitReady(target, record.token))) {
         const tail = await this.driver
           .exec(name, "tail -n 40 /var/log/cloudroom/core.log", { root: true })
           .catch(() => null);
@@ -405,7 +446,7 @@ export class Sandboxes {
       // since they may have changed while the sandbox slept.
       if (this.logins) {
         await applyLogins(
-          { port, token: record.token },
+          { ...target, token: record.token },
           await this.logins.forUser(record.owner),
         );
       }
@@ -415,6 +456,8 @@ export class Sandboxes {
       record.state = "awake";
       record.generation += 1;
       record.port = port;
+      if (target.address) record.address = target.address;
+      else delete record.address;
       record.lastActive = Date.now();
       record.issue = null;
       await this.save(record);
@@ -441,6 +484,64 @@ export class Sandboxes {
     } finally {
       release();
     }
+  }
+
+  /** A sandbox made before the isolated network existed moves onto it while stopped. One that cannot move
+   *  stays on Docker's default bridge, marked legacy. */
+  private async moveOntoNetwork(
+    record: SandboxRecord,
+    network: string,
+    running: boolean,
+  ): Promise<void> {
+    const name = containerName(record);
+    const now = await this.driver.networksOf(name);
+    if (now.length === 1 && now[0] === network) {
+      delete record.legacy;
+      return;
+    }
+    if (!running && (await this.driver.joinOnly(name, network))) {
+      delete record.legacy;
+      return;
+    }
+    record.legacy = true;
+    console.log(JSON.stringify({ legacy_network: record.thread }));
+  }
+
+  /** Core reads `environment` in its state directory at every agent start: agents get the egress proxy. */
+  private async writeEnvironment(record: SandboxRecord): Promise<void> {
+    const network = this.config.network;
+    const gateway = this.networkGateway;
+    if (!network || !gateway || record.legacy) return;
+    const name = containerName(record);
+    if (!record.stateDir) {
+      const imageEnv = await this.driver.readFile(
+        name,
+        "/etc/cloudroom/image.env",
+      );
+      record.stateDir =
+        /^CLOUDROOM_STATE_DIR=(.+)$/m
+          .exec(imageEnv?.toString("utf8") ?? "")?.[1]
+          ?.trim() || DEFAULT_STATE_DIR;
+    }
+    const proxy = `http://${gateway}:${network.egressPort}`;
+    await this.driver.writeFiles(name, [
+      {
+        path: `${record.stateDir}/environment`,
+        mode: 0o600,
+        owner: "cloudroom-agent:cloudroom-agent",
+        content: Buffer.from(
+          [
+            `HTTP_PROXY=${proxy}`,
+            `HTTPS_PROXY=${proxy}`,
+            `http_proxy=${proxy}`,
+            `https_proxy=${proxy}`,
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "no_proxy=localhost,127.0.0.1,::1",
+            "NODE_USE_ENV_PROXY=1",
+          ].join("\n") + "\n",
+        ),
+      },
+    ]);
   }
 
   /** The owner's skills and instruction files; a failure is logged and does not stop the wake. */
@@ -506,10 +607,13 @@ export class Sandboxes {
     return result.output ?? "";
   }
 
-  private async ready(port: number, token: string): Promise<boolean> {
-    if (!port) return false;
+  private async ready(
+    target: { address?: string; port: number },
+    token: string,
+  ): Promise<boolean> {
+    if (!target.port) return false;
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/v1/ready`, {
+      const response = await fetch(`${coreOrigin(target)}/v1/ready`, {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(2_000),
       });
@@ -520,10 +624,13 @@ export class Sandboxes {
     }
   }
 
-  private async waitReady(port: number, token: string): Promise<boolean> {
+  private async waitReady(
+    target: { address?: string; port: number },
+    token: string,
+  ): Promise<boolean> {
     const deadline = Date.now() + this.readyTimeoutMs;
     while (Date.now() < deadline) {
-      if (await this.ready(port, token)) return true;
+      if (await this.ready(target, token)) return true;
       await sleep(READY_POLL_MS);
     }
     return false;

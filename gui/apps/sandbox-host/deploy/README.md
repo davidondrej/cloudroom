@@ -49,9 +49,29 @@ sudoedit /var/lib/sandbox-host/config.json
   "email": "<your email>",
   "mode": "sandboxes",
   "driver": "runc",
+  "network": {
+    "name": "sandbox-net",
+    "subnet": "172.30.0.0/24",
+    "egressPort": 3128
+  },
   "vm": { "url": "<from the backup>", "token": "<from the backup>" }
 }
 ```
+
+`network` isolates the sandboxes.
+sandbox-host makes an internal Docker network of that name, with traffic between sandboxes off, and puts every sandbox on it.
+A sandbox has no route to the internet, the LAN or another sandbox.
+Its agents reach the internet only through an egress proxy that sandbox-host runs on the network's gateway address, on `egressPort`.
+The proxy allows a site only if it is on the baseline list or on that user's own list (both on the admin page), and refuses any site that resolves to a private, loopback, link-local or tailnet address.
+A site is allowed to resolve into the tailnet only when it is on that user's own list.
+With no `network` block, sandboxes use Docker's default bridge and can reach anything.
+
+The proxy listens on the gateway address of the new network, so the VM needs no firewall change: the sandboxes reach the gateway, and nothing outside the VM does.
+Port `egressPort` is at least 1024, so `sandbox-host.service` needs no extra capability to bind it.
+`docs/network-spike.md` records the check that a sandbox reaches the gateway under runc and Kata.
+
+Sandboxes made before `network` was set move onto the network when they next wake.
+One that cannot move stays on the default bridge and is listed as "unrestricted" on the admin page, where the owner can remove it.
 
 ```sh
 sudo chown sandbox-host:sandbox-host /var/lib/sandbox-host/config.json

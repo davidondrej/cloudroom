@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type {
   CreateOpts,
   Driver,
+  Endpoint,
   ExecResult,
   SandboxFile,
   Status,
@@ -17,6 +18,9 @@ type Fake = {
   server?: Server;
   port: number;
   commands: string[];
+  /** Docker networks it is on: "bridge" unless created on, or moved onto, an isolated one. */
+  networks: string[];
+  opts: CreateOpts;
   /** Authorized POSTs Core received: path and parsed body. */
   posts: { path: string; body: unknown }[];
 };
@@ -54,6 +58,30 @@ export class FakeDriver implements Driver {
     }
   }
 
+  /** Isolated networks made by ensureNetwork. */
+  readonly madeNetworks = new Map<string, string>();
+  /** What joinOnly answers: false makes a stopped sandbox stay where it is. */
+  canJoin = true;
+
+  async ensureNetwork(
+    name: string,
+    subnet: string,
+  ): Promise<{ gateway: string }> {
+    this.madeNetworks.set(name, subnet);
+    // The host's own loopback, so a proxy that listens on the gateway can bind in a test.
+    return { gateway: "127.0.0.1" };
+  }
+
+  async joinOnly(name: string, network: string): Promise<boolean> {
+    if (!this.canJoin) return false;
+    this.get(name).networks = [network];
+    return true;
+  }
+
+  async networksOf(name: string): Promise<string[]> {
+    return this.get(name).networks;
+  }
+
   /** What Core answers to POST /v1/drain. */
   drainAnswer: Record<string, unknown> = { drained: true };
   pulled: string[] = [];
@@ -67,7 +95,7 @@ export class FakeDriver implements Driver {
     }
   }
 
-  async create(name: string, _opts: CreateOpts): Promise<{ created: boolean }> {
+  async create(name: string, opts: CreateOpts): Promise<{ created: boolean }> {
     if (this.sandboxes.has(name)) return { created: false };
     this.sandboxes.set(name, {
       files: new Map([
@@ -84,6 +112,8 @@ export class FakeDriver implements Driver {
       coreUp: false,
       port: 0,
       commands: [],
+      networks: [opts.network ?? "bridge"],
+      opts,
       posts: [],
     });
     return { created: true };
@@ -95,7 +125,7 @@ export class FakeDriver implements Driver {
     return fake;
   }
 
-  async start(name: string): Promise<number> {
+  async start(name: string): Promise<Endpoint> {
     const fake = this.get(name);
     if (!fake.server) {
       fake.server = createServer((request, response) => {
@@ -131,7 +161,7 @@ export class FakeDriver implements Driver {
       fake.port = (fake.server.address() as AddressInfo).port;
     }
     fake.running = true;
-    return fake.port;
+    return { address: "127.0.0.1", port: fake.port };
   }
 
   async stop(name: string): Promise<void> {

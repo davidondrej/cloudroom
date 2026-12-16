@@ -83,7 +83,7 @@ function touch(req: IncomingMessage, record: SandboxRecord): void {
 }
 
 /** Drops hop-by-hop headers, including any the Connection header names. */
-function endToEnd(headers: IncomingHttpHeaders): OutgoingHttpHeaders {
+export function endToEnd(headers: IncomingHttpHeaders): OutgoingHttpHeaders {
   const named = new Set(
     String(headers.connection ?? "")
       .split(",")
@@ -131,11 +131,14 @@ export function proxyRequest(
   touch(req, record);
   req.socket.setTimeout(0);
   const upstream = httpRequest({
-    host: "127.0.0.1",
+    host: record.address ?? "127.0.0.1",
     port: record.port,
     method: req.method,
     path: req.url,
-    headers: { ...endToEnd(req.headers), host: `127.0.0.1:${record.port}` },
+    headers: {
+      ...endToEnd(req.headers),
+      host: `${record.address ?? "127.0.0.1"}:${record.port}`,
+    },
   });
   upstream.on("response", (answer) => {
     answer.socket.setTimeout(0);
@@ -170,14 +173,15 @@ export function proxyUpgrade(
     return refuse(socket, 410, "Gone", ASLEEP);
   }
   touch(req, record);
-  const upstream = connect(record.port, "127.0.0.1");
+  const address = record.address ?? "127.0.0.1";
+  const upstream = connect(record.port, address);
   const lines = [`${req.method} ${req.url} HTTP/1.1`];
   for (let at = 0; at < req.rawHeaders.length; at += 2) {
     const key = req.rawHeaders[at] ?? "";
     if (key.toLowerCase() === "host") continue;
     lines.push(`${key}: ${req.rawHeaders[at + 1] ?? ""}`);
   }
-  lines.push(`Host: 127.0.0.1:${record.port}`, "", "");
+  lines.push(`Host: ${address}:${record.port}`, "", "");
   upstream.write(lines.join("\r\n"));
   if (head.length) upstream.write(head);
   socket.pipe(upstream).pipe(socket);

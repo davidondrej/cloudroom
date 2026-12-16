@@ -1,6 +1,7 @@
 // Idle sandboxes sleep, and the app archives, restores and removes them. Core keeps its journal on the container's
 // disk, which `docker stop` keeps, so history survives a sleep; a wake resumes the same container.
 import type { Config } from "./config.js";
+import { coreOrigin } from "./core-origin.js";
 import type { Driver } from "./driver/index.js";
 import {
   containerName,
@@ -118,7 +119,7 @@ export class Lifecycle {
   ): Promise<Drained> {
     try {
       const response = await fetch(
-        `http://127.0.0.1:${record.port}/v1/drain${archive ? "?archive=true" : ""}`,
+        `${coreOrigin(record)}/v1/drain${archive ? "?archive=true" : ""}`,
         {
           method: "POST",
           headers: {

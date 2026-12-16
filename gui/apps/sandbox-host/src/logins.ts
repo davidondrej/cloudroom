@@ -10,6 +10,7 @@ import {
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { HttpError } from "./http.js";
+import { coreOrigin } from "./core-origin.js";
 import { readJson, writeJson } from "./state.js";
 
 /** The names the hosted `status` reply lists (research Q9). */
@@ -273,18 +274,15 @@ export async function applyLogins(
 ): Promise<void> {
   const core = async (name: LoginName, path: string, body: unknown = {}) => {
     try {
-      const response = await fetch(
-        `http://${target.address ?? "127.0.0.1"}:${target.port}${path}`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${target.token}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(CORE_TIMEOUT_MS),
+      const response = await fetch(`${coreOrigin(target)}${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${target.token}`,
+          "content-type": "application/json",
         },
-      );
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(CORE_TIMEOUT_MS),
+      });
       await response.body?.cancel();
       if (response.ok) return true;
       console.error(

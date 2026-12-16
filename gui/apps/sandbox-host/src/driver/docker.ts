@@ -6,6 +6,7 @@ import { statfs } from "node:fs/promises";
 import type {
   CreateOpts,
   Driver,
+  Endpoint,
   ExecResult,
   SandboxFile,
   Status,
@@ -18,6 +19,10 @@ const SANDBOX_REPOSITORY = "ghcr.io/cloudroom-dev/sandbox";
 /** A sandbox image's disk use (0.1.157: about 9.4 GB), when none is here to measure. */
 const IMAGE_BYTES = 9.4e9;
 const CORE_PORT = "9840/tcp";
+const CORE_PORT_NUMBER = 9840;
+/** Docker's own networks: a sandbox on only one of these is reached through its published port. */
+const BUILT_IN_NETWORKS = new Set(["bridge", "host", "none", "default"]);
+const ICC = "com.docker.network.bridge.enable_icc";
 const PORTS = { first: 20_000, last: 29_999 };
 const NAME = /^room-[a-z0-9-]{1,57}$/;
 const IMAGE_ID = /^sha256:[a-f0-9]{64}$/;
@@ -311,19 +316,27 @@ export class DockerDriver implements Driver {
     this.pending.add(mine);
     const next = creating.then(async () => {
       if ((await this.status(name)) !== "missing") return { created: false };
-      const port = await this.freePort(opts.avoidPorts ?? []);
+      // On an isolated network nothing is published: the host reaches Core by the sandbox's own address.
+      const isolated = opts.network !== undefined;
+      const port = isolated ? 0 : await this.freePort(opts.avoidPorts ?? []);
       const info = await this.dockerInfo();
       const body = {
         Image: opts.image,
         Cmd: ["sleep", "infinity"],
         Env: opts.env ?? [],
         Labels: { [LABEL]: "true", [PORT_LABEL]: String(port) },
-        ExposedPorts: { [CORE_PORT]: {} },
+        ...(isolated ? {} : { ExposedPorts: { [CORE_PORT]: {} } }),
         HostConfig: {
           Init: true,
-          PortBindings: {
-            [CORE_PORT]: [{ HostIp: "127.0.0.1", HostPort: String(port) }],
-          },
+          ...(isolated
+            ? { NetworkMode: opts.network }
+            : {
+                PortBindings: {
+                  [CORE_PORT]: [
+                    { HostIp: "127.0.0.1", HostPort: String(port) },
+                  ],
+                },
+              }),
           ShmSize: SHM_BYTES,
           Memory: opts.memoryBytes,
           OomScoreAdj: OOM_SCORE_ADJ,
@@ -371,7 +384,32 @@ export class DockerDriver implements Driver {
     throw new Error("No free sandbox ports left.");
   }
 
-  async start(name: string): Promise<number> {
+  /** Where Core answers now: the published loopback port, or the address on the isolated network. */
+  private async endpoint(name: string): Promise<Endpoint> {
+    const info = json<{
+      Config: { Labels: Record<string, string> };
+      NetworkSettings?: {
+        Networks?: Record<string, { IPAddress?: string }> | null;
+      };
+    }>(
+      await this.ok(
+        this.api("GET", `/containers/${named(name)}/json`),
+        "Inspect",
+      ),
+    );
+    const port = Number(info.Config.Labels[PORT_LABEL]);
+    if (!Number.isInteger(port)) throw new Error(`${name} has no port label`);
+    const networks = Object.entries(info.NetworkSettings?.Networks ?? {});
+    const only = networks.length === 1 ? networks[0] : undefined;
+    if (port === 0 || (only && !BUILT_IN_NETWORKS.has(only[0]))) {
+      const address = only?.[1].IPAddress;
+      if (!address) throw new Error(`${name} has no address on its network`);
+      return { address, port: CORE_PORT_NUMBER };
+    }
+    return { address: "127.0.0.1", port };
+  }
+
+  async start(name: string): Promise<Endpoint> {
     const avoid: number[] = [];
     for (let attempt = 0; ; attempt += 1) {
       const info = json<{
@@ -390,12 +428,14 @@ export class DockerDriver implements Driver {
       );
       const port = Number(info.Config.Labels[PORT_LABEL]);
       if (!Number.isInteger(port)) throw new Error(`${name} has no port label`);
-      if (info.State.Running) return port;
+      if (info.State.Running) return this.endpoint(name);
       const started = await this.api("POST", `/containers/${name}/start`);
-      if (started.status < 300) return port;
+      // The address is assigned at start, so it is read again.
+      if (started.status < 300) return this.endpoint(name);
       // Something else took the port before the first start: make the never-used container again on another port.
       if (
         attempt < 3 &&
+        port !== 0 &&
         PORT_TAKEN.test(started.body.toString()) &&
         NEVER_STARTED.test(info.State.StartedAt)
       ) {
@@ -414,6 +454,87 @@ export class DockerDriver implements Driver {
       }
       await this.ok(Promise.resolve(started), "Start");
     }
+  }
+
+  async ensureNetwork(
+    name: string,
+    subnet: string,
+  ): Promise<{ gateway: string }> {
+    type Network = {
+      Internal?: boolean;
+      Options?: Record<string, string> | null;
+      IPAM?: { Config?: { Subnet?: string; Gateway?: string }[] | null };
+    };
+    const inspect = () =>
+      this.api("GET", `/networks/${encodeURIComponent(name)}`);
+    let found = await inspect();
+    if (found.status === 404) {
+      await this.ok(
+        this.api("POST", "/networks/create", {
+          Name: name,
+          Driver: "bridge",
+          Internal: true,
+          CheckDuplicate: true,
+          IPAM: { Config: [{ Subnet: subnet }] },
+          Options: { [ICC]: "false" },
+          Labels: { [LABEL]: "true" },
+        }),
+        "Create network",
+      );
+      found = await inspect();
+    }
+    const network = json<Network>(
+      await this.ok(Promise.resolve(found), "Inspect network"),
+    );
+    if (network.Internal !== true || network.Options?.[ICC] !== "false") {
+      throw new Error(
+        `Network ${name} exists but is not isolated; remove it or pick another name`,
+      );
+    }
+    const gateway = network.IPAM?.Config?.[0]?.Gateway;
+    if (!gateway) throw new Error(`Network ${name} has no gateway address`);
+    return { gateway };
+  }
+
+  async joinOnly(name: string, network: string): Promise<boolean> {
+    try {
+      for (const each of await this.networksOf(name)) {
+        if (each === network) continue;
+        await this.ok(
+          this.api("POST", `/networks/${encodeURIComponent(each)}/disconnect`, {
+            Container: named(name),
+            Force: true,
+          }),
+          `Disconnect from ${each}`,
+        );
+      }
+      if (!(await this.networksOf(name)).includes(network)) {
+        await this.ok(
+          this.api("POST", `/networks/${encodeURIComponent(network)}/connect`, {
+            Container: named(name),
+          }),
+          `Connect to ${network}`,
+        );
+      }
+      return true;
+    } catch (error) {
+      console.error(
+        JSON.stringify({ network_join_failed: name, error: String(error) }),
+      );
+      return false;
+    }
+  }
+
+  async networksOf(name: string): Promise<string[]> {
+    const info = json<{
+      NetworkSettings?: { Networks?: Record<string, unknown> | null };
+    }>(
+      await this.ok(
+        this.api("GET", `/containers/${named(name)}/json`),
+        "Inspect",
+      ),
+    );
+    return Object.keys(info.NetworkSettings?.Networks ?? {});
   }
 
   async stop(name: string): Promise<void> {

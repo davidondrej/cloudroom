@@ -7,6 +7,8 @@ export type ExecResult = {
   output: string | null;
   timedOut: boolean;
 };
+/** Where a sandbox's Core answers: the host's loopback and a published port, or the sandbox's own network address. */
+export type Endpoint = { address: string; port: number };
 export type CreateOpts = {
   image: string;
   memoryBytes: number;
@@ -15,6 +17,8 @@ export type CreateOpts = {
   env?: string[];
   /** Ports not to publish on, besides those other sandboxes use. */
   avoidPorts?: number[];
+  /** An isolated network to join instead of Docker's default bridge: no published port, Core is reached by its address. */
+  network?: string;
 };
 export type SandboxFile = {
   path: string;
@@ -28,8 +32,14 @@ export interface Driver {
   readonly name: "runc" | "kata";
   pull(image: string): Promise<void>;
   create(name: string, opts: CreateOpts): Promise<{ created: boolean }>;
-  /** Starts the sandbox if needed and returns the host loopback port of Core's 9840. */
-  start(name: string): Promise<number>;
+  /** Starts the sandbox if needed and returns where Core answers. */
+  start(name: string): Promise<Endpoint>;
+  /** Creates the internal network if missing and returns its gateway; refuses an existing one that is not internal with ICC off. */
+  ensureNetwork(name: string, subnet: string): Promise<{ gateway: string }>;
+  /** Moves a stopped sandbox onto `network`, off every other. False when the runtime cannot. */
+  joinOnly(name: string, network: string): Promise<boolean>;
+  /** The networks a sandbox is connected to. */
+  networksOf(name: string): Promise<string[]>;
   stop(name: string): Promise<void>;
   remove(name: string): Promise<void>;
   status(name: string): Promise<Status>;

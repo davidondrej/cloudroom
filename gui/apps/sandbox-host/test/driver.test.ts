@@ -1,11 +1,19 @@
 // The Docker driver against a real Docker daemon. Skipped where /var/run/docker.sock is missing.
 // The kata cases run only where Docker lists a "kata" runtime (deploy/kata.md).
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { release } from "node:os";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULTS } from "../src/config.js";
 import type { CreateOpts } from "../src/driver/index.js";
 import { DockerDriver, named } from "../src/driver/docker.js";
+import { BlockLog } from "../src/egress/blocked.js";
+import { Policy } from "../src/egress/policy.js";
+import { EgressProxy } from "../src/egress/proxy.js";
+import type { User } from "../src/users.js";
 import { hasDocker } from "./helpers.js";
 
 const runtimes = hasDocker ? await new DockerDriver().runtimes() : [];
@@ -38,10 +46,9 @@ function driverCases(runtime: "runc" | "kata") {
       driver.create(RACE[0]!, opts),
       other.create(RACE[1]!, opts),
     ]);
-    const ports = await Promise.all([
-      driver.start(RACE[0]!),
-      other.start(RACE[1]!),
-    ]);
+    const ports = (
+      await Promise.all([driver.start(RACE[0]!), other.start(RACE[1]!)])
+    ).map((endpoint) => endpoint.port);
     expect(ports[0]).not.toBe(ports[1]);
     for (const name of RACE) await driver.remove(name);
   }, 120_000);
@@ -53,7 +60,7 @@ function driverCases(runtime: "runc" | "kata") {
       const opts = sandboxOpts;
       await driver.create(RACE[0]!, opts);
       // Learn the lowest free port, make the sandbox again on it, then hold it as another program would.
-      const planned = await driver.start(RACE[0]!);
+      const planned = (await driver.start(RACE[0]!)).port;
       await driver.remove(RACE[0]!);
       await driver.create(RACE[0]!, opts);
       const holder = createServer();
@@ -62,7 +69,7 @@ function driverCases(runtime: "runc" | "kata") {
         holder.listen(planned, "127.0.0.1", () => resolve());
       });
       try {
-        const port = await driver.start(RACE[0]!);
+        const port = (await driver.start(RACE[0]!)).port;
         expect(port).not.toBe(planned);
         expect(await driver.status(RACE[0]!)).toBe("running");
       } finally {
@@ -73,6 +80,139 @@ function driverCases(runtime: "runc" | "kata") {
     120_000,
   );
 
+  // Only Linux Docker puts a network gateway on the host itself; Docker on a Mac keeps it inside its VM.
+  describe.skipIf(process.platform !== "linux")("isolated network", () => {
+    const NET = `sbxtest-${runtime}${process.pid}`;
+    // 172.29.x.0/24, a different x for each runtime and run; production uses 172.30.0.0/24.
+    const SUBNET = `172.29.${(process.pid % 200) + (runtime === "kata" ? 50 : 0)}.0/24`;
+    const NAMES = [NAME + "-a", NAME + "-b"];
+    const member = {
+      id: "m",
+      extraDomains: [],
+      disabled: false,
+    } as unknown as User;
+    let gateway = "";
+    let proxy: EgressProxy;
+    let dir = "";
+    const addresses: string[] = [];
+    const networked: CreateOpts = { ...sandboxOpts, network: NET };
+
+    beforeAll(async () => {
+      dir = await mkdtemp(join(tmpdir(), "sbx-net-"));
+      ({ gateway } = await driver.ensureNetwork(NET, SUBNET));
+      for (const name of NAMES) {
+        await driver.remove(name);
+        await driver.create(name, networked);
+        addresses.push((await driver.start(name)).address);
+      }
+      const policy = new Policy(dir);
+      await policy.load();
+      proxy = new EgressProxy(
+        (ip) => (addresses.includes(ip) ? member : null),
+        policy,
+        new BlockLog(),
+      );
+      await proxy.listen(gateway, 0);
+    }, 300_000);
+
+    afterAll(async () => {
+      await proxy?.close();
+      for (const name of NAMES) await driver.remove(name);
+      spawnSync("docker", ["network", "rm", NET]);
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const inside = async (command: string) =>
+      (await driver.exec(NAMES[0]!, command, { timeoutMs: 40_000 })).exitCode;
+    // `%{http_connect}` is the proxy's answer to CONNECT, so a refusal reads 403 and not curl's 000.
+    const viaProxy = (url: string, format: "http_code" | "http_connect") =>
+      `curl -sS -m 15 -o /dev/null -w '%{${format}}' -x http://${gateway}:${proxy.port} ${url}; true`;
+
+    it("makes an internal network with no traffic between sandboxes, once", async () => {
+      expect((await driver.ensureNetwork(NET, SUBNET)).gateway).toBe(gateway);
+      const found = JSON.parse(
+        spawnSync("docker", ["network", "inspect", NET]).stdout.toString(),
+      )[0];
+      expect(found.Internal).toBe(true);
+      expect(found.Options["com.docker.network.bridge.enable_icc"]).toBe(
+        "false",
+      );
+    });
+
+    it("refuses an existing network that is not isolated", async () => {
+      const open = `sbxtest-open-${runtime}${process.pid}`;
+      spawnSync("docker", ["network", "create", open]);
+      try {
+        await expect(driver.ensureNetwork(open, SUBNET)).rejects.toThrow(
+          "not isolated",
+        );
+      } finally {
+        spawnSync("docker", ["network", "rm", open]);
+      }
+    });
+
+    it("starts on the network, answers at its own address, and is on only that network", async () => {
+      expect(addresses[0]).toMatch(/^172\.29\./);
+      expect(await driver.networksOf(NAMES[0]!)).toEqual([NET]);
+      expect((await driver.start(NAMES[0]!)).port).toBe(9840);
+      // Something answering on 9840 inside, reached from here (the host) at the sandbox's address.
+      await driver.exec(
+        NAMES[0]!,
+        "nohup python3 -m http.server 9840 >/dev/null 2>&1 &",
+        { detached: true },
+      );
+      await vi.waitFor(
+        async () => {
+          const response = await fetch(`http://${addresses[0]}:9840/`, {
+            signal: AbortSignal.timeout(2_000),
+          });
+          expect(response.status).toBe(200);
+        },
+        { timeout: 20_000, interval: 500 },
+      );
+    }, 60_000);
+
+    it("has no route out, and no way to another sandbox or the LAN", async () => {
+      expect(await inside("curl -sS -m 5 https://example.com")).not.toBe(0);
+      expect(await inside(`bash -c '</dev/tcp/${addresses[1]}/9840'`)).not.toBe(
+        0,
+      );
+      expect(await inside("bash -c '</dev/tcp/10.10.10.10/53'")).not.toBe(0);
+      expect(await inside("curl -sS -m 5 http://169.254.169.254/")).not.toBe(0);
+    }, 60_000);
+
+    it("reaches an allowed site through the proxy, and gets 403 for another", async () => {
+      const allowed = await driver.exec(
+        NAMES[0]!,
+        viaProxy("https://api.github.com/zen", "http_code"),
+        { timeoutMs: 40_000 },
+      );
+      expect(allowed.output?.trim()).toBe("200");
+      const refused = await driver.exec(
+        NAMES[0]!,
+        viaProxy("https://example.com/", "http_connect"),
+        { timeoutMs: 40_000 },
+      );
+      expect(refused.output?.trim()).toMatch(/403$/);
+    }, 90_000);
+
+    it("moves a sandbox from the default bridge onto the network while it is stopped", async () => {
+      const legacy = NAME + "-legacy";
+      await driver.remove(legacy);
+      await driver.create(legacy, sandboxOpts);
+      try {
+        expect(await driver.networksOf(legacy)).toEqual(["bridge"]);
+        expect(await driver.joinOnly(legacy, NET)).toBe(true);
+        expect(await driver.networksOf(legacy)).toEqual([NET]);
+        const endpoint = await driver.start(legacy);
+        expect(endpoint.port).toBe(9840);
+        expect(endpoint.address).toMatch(/^172\.29\./);
+      } finally {
+        await driver.remove(legacy);
+      }
+    }, 120_000);
+  });
+
   it("creates, starts, execs, writes, reads, stops and removes a sandbox", async () => {
     const opts = sandboxOpts;
     expect(await driver.status(NAME)).toBe("missing");
@@ -80,10 +220,10 @@ function driverCases(runtime: "runc" | "kata") {
     expect(await driver.create(NAME, opts)).toEqual({ created: false });
     expect(await driver.status(NAME)).toBe("stopped");
 
-    const port = await driver.start(NAME);
+    const port = (await driver.start(NAME)).port;
     expect(port).toBeGreaterThanOrEqual(20_000);
     expect(port).toBeLessThanOrEqual(29_999);
-    expect(await driver.start(NAME)).toBe(port);
+    expect((await driver.start(NAME)).port).toBe(port);
     expect(await driver.status(NAME)).toBe("running");
     expect(await driver.list("room-drivertest")).toContainEqual({
       name: NAME,

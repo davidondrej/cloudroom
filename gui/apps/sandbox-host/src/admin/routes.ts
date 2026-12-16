@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hashPassword, newToken } from "../auth.js";
 import { globalCap } from "../config.js";
+import { MAX_EXTRA_DOMAINS, parseDomains } from "../egress/policy.js";
 import type { Host } from "../context.js";
 import { sendPage } from "../html.js";
 import { HttpError, readText } from "../http.js";
@@ -130,6 +131,10 @@ function view(
     cap: (user: User) => host.capacity.capOf(user),
     total: host.sandboxes.awakeRecords().length,
     globalCap: globalCap(host.config),
+    isolated: host.config.network !== undefined,
+    baseline: host.policy.baseline(),
+    blocked: (userId: string) => host.blocked.summary(userId),
+    legacy: host.sandboxes.legacyRecords(),
     notice,
     error,
   };
@@ -176,6 +181,12 @@ async function dispatch(
   }
   if (path === "/admin/password") {
     return changePassword(host, response, actor, fields);
+  }
+  if (path === "/admin/baseline") {
+    if (!can(actor, "set-baseline")) throw new HttpError(403, NOT_ALLOWED);
+    await host.policy.setBaseline(parseDomains(fields.get("baseline") ?? ""));
+    session.notice = { kind: "ok", text: "Saved the baseline sites." };
+    return redirect(response);
   }
   if (path === "/admin/users") {
     return createUser(host, response, session, actor, fields);
@@ -308,8 +319,48 @@ async function userOp(
       await host.users.update(target);
       return done(`Saved the cap for ${target.email}.`);
     }
+    case "domains": {
+      allow("set-domains");
+      const domains = parseDomains(fields.get("domains") ?? "");
+      if (domains.length > MAX_EXTRA_DOMAINS) {
+        throw new HttpError(
+          400,
+          `At most ${MAX_EXTRA_DOMAINS} sites per user.`,
+        );
+      }
+      target.extraDomains = domains;
+      await host.users.update(target);
+      return done(`Saved the sites for ${target.email}.`);
+    }
+    case "allow": {
+      allow("set-domains");
+      const site = (fields.get("host") ?? "").trim().toLowerCase();
+      const [added] = parseDomains(site);
+      if (!added || added.startsWith("*.")) {
+        throw new HttpError(400, "Allow one exact site name.");
+      }
+      if (target.extraDomains.length >= MAX_EXTRA_DOMAINS) {
+        throw new HttpError(
+          400,
+          `At most ${MAX_EXTRA_DOMAINS} sites per user.`,
+        );
+      }
+      if (!target.extraDomains.includes(added)) {
+        target.extraDomains = [...target.extraDomains, added];
+        await host.users.update(target);
+      }
+      return done(`${added} is allowed for ${target.email}.`);
+    }
+    case "remove-sandbox": {
+      allow("remove-legacy");
+      const thread = fields.get("thread") ?? "";
+      if (!host.sandboxes.record(target.id, thread)?.legacy) {
+        throw new HttpError(404, "No such unrestricted sandbox.");
+      }
+      await host.lifecycle.remove(target.id, thread);
+      return done(`Removed the sandbox for thread ${thread}.`);
+    }
     default:
-      // "domains" arrives with the egress allowlist.
       throw new HttpError(404, "Not found");
   }
 }

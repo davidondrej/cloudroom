@@ -16,6 +16,9 @@ import { CONFIG_LIMIT, ConfigStore } from "./config-sync.js";
 import { readConfigTar } from "./config-tar.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
+import { BlockLog } from "./egress/blocked.js";
+import { Policy } from "./egress/policy.js";
+import { EgressProxy } from "./egress/proxy.js";
 import type { Driver } from "./driver/index.js";
 import { Invites } from "./invites.js";
 import { Lifecycle } from "./lifecycle.js";
@@ -193,6 +196,24 @@ export async function startServer(
   // In vm mode no thread gets a sandbox, so the image is not downloaded and Docker is not needed.
   if (config.mode === "sandboxes") await sandboxes.init(users.owner().id);
   else await sandboxes.load(users.owner().id);
+  const policy = new Policy(config.dataDir);
+  await policy.load();
+  const blocked = new BlockLog();
+  // The only way out of a sandbox on the isolated network: a proxy on its gateway, judging by who the source is.
+  let egress: EgressProxy | null = null;
+  if (config.network && sandboxes.networkGateway) {
+    egress = new EgressProxy(
+      (ip) => {
+        const record = sandboxes
+          .awakeRecords()
+          .find((each) => each.address === ip);
+        return (record && users.byId(record.owner)) ?? null;
+      },
+      policy,
+      blocked,
+    );
+    await egress.listen(sandboxes.networkGateway, config.network.egressPort);
+  }
   const lifecycle = new Lifecycle(config, sandboxes, driver);
   const capacity = new Capacity(config, sandboxes, lifecycle);
   sandboxes.admit = (user, key) => capacity.admit(user, key);
@@ -208,6 +229,8 @@ export async function startServer(
     capacity,
     configs,
     driver,
+    policy,
+    blocked,
   };
   host.lifecycle.start();
   const server = createServer((request, response) => {
@@ -282,6 +305,7 @@ export async function startServer(
     close: () =>
       new Promise<void>((resolve) => {
         host.lifecycle.stop();
+        void egress?.close();
         server.closeAllConnections();
         for (const socket of upgraded) socket.destroy();
         server.close(() => resolve());

@@ -1,5 +1,7 @@
 // Server-rendered HTML for /admin and the invite page. No scripts: every action is a form.
 import { escape } from "../html.js";
+import type { Blocked } from "../egress/blocked.js";
+import type { SandboxRecord } from "../sandboxes.js";
 import type { User } from "../users.js";
 import { can, isStaff } from "./policy.js";
 import type { Notice } from "./session.js";
@@ -49,6 +51,15 @@ export type Dashboard = {
   /** Awake sandboxes across all users, and the most the host holds. */
   total: number;
   globalCap: number;
+  /** True when `network` is set: sandboxes are isolated and the allowlist applies. */
+  isolated: boolean;
+  baseline: string[];
+  /** The hosts a user's sandboxes were refused, newest first. */
+  blocked: (
+    userId: string,
+  ) => { host: string; count: number; reason: Blocked["reason"] }[];
+  /** Sandboxes made before isolation, still unrestricted. */
+  legacy: SandboxRecord[];
   notice?: Notice | undefined;
   /** An error to show, for a refused action. */
   error?: string | undefined;
@@ -155,6 +166,80 @@ ${rows}
 </table>`;
 }
 
+const REASONS: Record<Blocked["reason"], string> = {
+  "not-listed": "not on the list",
+  private: "resolves to a private address",
+  port: "not port 443 or 80",
+  invalid: "not a site name",
+};
+
+/** Each person's own sites and what their sandboxes were refused. A user sees only their own. */
+function sites(view: Dashboard): string {
+  const { actor, csrf } = view;
+  const editable = view.users.filter((user) => can(actor, "set-domains", user));
+  const blocks = editable.map((user) => {
+    const refused = view.blocked(user.id);
+    const list = refused.length
+      ? `<table>
+<thead><tr><th>Refused site</th><th>Times</th><th>Why</th><th></th></tr></thead>
+<tbody>
+${refused
+  .map(
+    (entry) => `<tr>
+<td data-label="Site">${escape(entry.host)}</td>
+<td data-label="Times">${entry.count}</td>
+<td data-label="Why">${REASONS[entry.reason]}</td>
+<td>${entry.reason === "not-listed" ? button(csrf, user.id, "allow", "Allow", "secondary", hidden("host", entry.host)) : ""}</td>
+</tr>`,
+  )
+  .join("\n")}
+</tbody>
+</table>`
+      : `<p class="muted">Nothing refused lately.</p>`;
+    return `<h3>${escape(user.email)}</h3>
+<form method="post" action="/admin/users/${escape(user.id)}">
+${hidden("csrf", csrf)}${hidden("op", "domains")}
+<textarea name="domains" rows="4" aria-label="Extra sites for ${escape(user.email)}" placeholder="One site per line, like example.com or *.example.com">${escape(user.extraDomains.join("\n"))}</textarea>
+<button type="submit" class="small">Save sites</button>
+</form>
+<h4>Recently refused</h4>
+${list}`;
+  });
+  return `<h2>Allowed sites</h2>
+<p class="muted">Sandboxes reach the baseline sites below plus the sites listed here. A name starting with *. covers its subdomains.</p>
+${blocks.join("\n")}`;
+}
+
+function baselineSection(view: Dashboard): string {
+  return `<h2>Baseline sites</h2>
+<p class="muted">Every user's sandboxes can reach these.</p>
+<form method="post" action="/admin/baseline">
+${hidden("csrf", view.csrf)}
+<textarea name="baseline" rows="10" aria-label="Baseline sites">${escape(view.baseline.join("\n"))}</textarea>
+<button type="submit" class="small">Save baseline</button>
+</form>`;
+}
+
+function legacySection(view: Dashboard): string {
+  const { actor, csrf, users } = view;
+  const rows = view.legacy.map((record) => {
+    const owner = users.find((user) => user.id === record.owner);
+    return `<tr>
+<td data-label="User">${escape(owner?.email ?? record.owner)}</td>
+<td data-label="Thread">${escape(record.thread)}</td>
+<td data-label="Network">unrestricted (made before isolation)</td>
+<td>${can(actor, "remove-legacy") ? button(csrf, record.owner, "remove-sandbox", "Remove", "danger", hidden("thread", record.thread)) : ""}</td>
+</tr>`;
+  });
+  return `<h2>Unrestricted sandboxes</h2>
+<table>
+<thead><tr><th>User</th><th>Thread</th><th>Network</th><th></th></tr></thead>
+<tbody>
+${rows.join("\n")}
+</tbody>
+</table>`;
+}
+
 function addUser(view: Dashboard): string {
   const { actor, csrf } = view;
   return `<h2>Add user</h2>
@@ -187,5 +272,8 @@ export function dashboardPage(view: Dashboard): string {
 ${noticeHtml(view.notice, view.error)}
 ${all ? usersTable(view) : ""}
 ${can(actor, "create") ? addUser(view) : ""}
+${view.isolated ? sites(view) : ""}
+${view.isolated && can(actor, "set-baseline") ? baselineSection(view) : ""}
+${view.isolated && all && view.legacy.length ? legacySection(view) : ""}
 ${password(csrf)}`;
 }

@@ -1,6 +1,7 @@
 // The admin page, invites and the role rule.
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SandboxDirectory } from "../../server/src/services/cloudroom/sandboxes.js";
@@ -106,6 +107,12 @@ describe("can", () => {
     expect(can(member, "set-domains", owner)).toBe(false);
     expect(can(admin, "set-domains", member)).toBe(true);
     expect(can(owner, "set-domains", other)).toBe(true);
+  });
+
+  it("lets only the owner remove an unrestricted sandbox", () => {
+    expect(can(owner, "remove-legacy")).toBe(true);
+    expect(can(admin, "remove-legacy")).toBe(false);
+    expect(can(member, "remove-legacy")).toBe(false);
   });
 
   it("refuses everything to a disabled actor", () => {
@@ -480,5 +487,146 @@ describe("invites", () => {
     const fresh = await invites.issue("u2");
     expect(await invites.use(fresh)).toBe("u2");
     expect(await invites.use(fresh)).toBeNull();
+  });
+});
+
+describe("allowed sites", () => {
+  async function isolatedHost() {
+    const probe = createServer();
+    await new Promise<void>((resolve) =>
+      probe.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const { port } = probe.address() as { port: number };
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const driver = new FakeDriver();
+    const host = await startHost(
+      {
+        mode: "sandboxes",
+        network: {
+          name: "sandbox-net",
+          subnet: "172.30.0.0/24",
+          egressPort: port,
+        },
+      },
+      { driver },
+    );
+    cleanup.push(
+      () => host.stop(),
+      () => driver.close(),
+    );
+    return host;
+  }
+
+  const refuse = (host: TestHost, name: string) =>
+    host.host.blocked.add(host.member.id, {
+      at: Date.now(),
+      host: name,
+      port: 443,
+      reason: "not-listed",
+    });
+
+  it("shows nothing about sites when sandboxes are not isolated", async () => {
+    const { host } = await sandboxHost();
+    const html = await page(host, await adminLogin(host));
+    expect(html).not.toContain("Allowed sites");
+    expect(html).not.toContain("Baseline sites");
+  });
+
+  it("lists what was refused, and the Allow button adds the site", async () => {
+    const host = await isolatedHost();
+    const owner = await adminLogin(host);
+    refuse(host, "example.com");
+    refuse(host, "example.com");
+    const html = await page(host, owner);
+    expect(html).toContain("Recently refused");
+    expect(html).toContain("example.com");
+    expect(
+      (
+        await post(host, owner, `/admin/users/${host.member.id}`, {
+          op: "allow",
+          host: "example.com",
+        })
+      ).status,
+    ).toBe(303);
+    expect(host.host.users.byId(host.member.id)!.extraDomains).toEqual([
+      "example.com",
+    ]);
+    // The proxy reads the same user, so the site is allowed at once.
+    expect(host.host.policy.allowed(host.member, "example.com")).toBe(true);
+  });
+
+  it("saves a user's own sites, and refuses bad names and another user's list", async () => {
+    const host = await isolatedHost();
+    const mine = await adminLogin(host, MEMBER_EMAIL);
+    expect(await page(host, mine)).toContain("Allowed sites");
+    expect(
+      (
+        await post(host, mine, `/admin/users/${host.member.id}`, {
+          op: "domains",
+          domains: "Example.com\n*.corp.dev",
+        })
+      ).status,
+    ).toBe(303);
+    expect(host.host.users.byId(host.member.id)!.extraDomains).toEqual([
+      "example.com",
+      "*.corp.dev",
+    ]);
+    const bad = await post(host, mine, `/admin/users/${host.member.id}`, {
+      op: "domains",
+      domains: "http://x.com",
+    });
+    expect(bad.status).toBe(400);
+    const other = await post(host, mine, `/admin/users/${host.owner.id}`, {
+      op: "domains",
+      domains: "evil.com",
+    });
+    expect(other.status).toBe(403);
+    expect(host.host.users.byId(host.owner.id)!.extraDomains).toEqual([]);
+  });
+
+  it("lets staff change the baseline and a plain user not", async () => {
+    const host = await isolatedHost();
+    const owner = await adminLogin(host);
+    expect(
+      (
+        await post(host, owner, "/admin/baseline", {
+          baseline: "one.example.com\ntwo.example.com",
+        })
+      ).status,
+    ).toBe(303);
+    expect(host.host.policy.baseline()).toEqual([
+      "one.example.com",
+      "two.example.com",
+    ]);
+    const member = await adminLogin(host, MEMBER_EMAIL);
+    expect(await page(host, member)).not.toContain("Baseline sites");
+    expect(
+      (
+        await post(host, member, "/admin/baseline", {
+          baseline: "x.example.com",
+        })
+      ).status,
+    ).toBe(403);
+  });
+
+  it("shows sandboxes made before isolation, and lets only the owner remove one", async () => {
+    const host = await isolatedHost();
+    await host.host.sandboxes.wake(host.member, "thr_legacy");
+    host.host.sandboxes.record(host.member.id, "thr_legacy")!.legacy = true;
+    const owner = await adminLogin(host);
+    expect(await page(host, owner)).toContain(
+      "unrestricted (made before isolation)",
+    );
+    const target = `/admin/users/${host.member.id}`;
+    const fields = { op: "remove-sandbox", thread: "thr_legacy" };
+    // A plain sandbox is not removable here.
+    expect(
+      (await post(host, owner, target, { ...fields, thread: "thr_none" }))
+        .status,
+    ).toBe(404);
+    expect((await post(host, owner, target, fields)).status).toBe(303);
+    expect(
+      host.host.sandboxes.record(host.member.id, "thr_legacy"),
+    ).toBeUndefined();
   });
 });

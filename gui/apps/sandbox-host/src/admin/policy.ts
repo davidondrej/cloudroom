@@ -11,7 +11,8 @@ export type AdminAction =
   | "delete"
   | "set-cap"
   | "set-domains"
-  | "set-baseline";
+  | "set-baseline"
+  | "remove-legacy";
 
 export const isStaff = (user: User) =>
   user.role === "owner" || user.role === "admin";
@@ -29,6 +30,8 @@ export function can(actor: User, action: AdminAction, target?: User): boolean {
   switch (action) {
     case "set-domains":
       return isStaff(actor) || actor.id === target?.id;
+    case "remove-legacy":
+      return actor.role === "owner";
     case "demote":
       return actor.role === "owner" && target?.role === "admin";
     case "promote":

@@ -30,6 +30,8 @@ export type Config = {
   defaultAwakeCap: number;
   /** Memory for all awake sandboxes together; globalCap(config) of them fit. */
   memoryBudgetBytes: number;
+  /** Isolated sandbox network and its egress proxy. Unset: sandboxes use Docker's default bridge, unrestricted. */
+  network?: { name: string; subnet: string; egressPort: number };
 };
 
 export const DEFAULTS = {
@@ -138,6 +140,7 @@ export function validate(config: Config): void {
   ) {
     fail("maxUsers", "must be an integer from 1 to 50");
   }
+  if (config.network) validateNetwork(config.network, fail);
   if (!Number.isFinite(config.memoryBytes) || config.memoryBytes <= 0) {
     fail("memoryBytes", "must be a positive number");
   }
@@ -153,6 +156,36 @@ export function validate(config: Config): void {
     config.memoryBudgetBytes < config.memoryBytes
   ) {
     fail("memoryBudgetBytes", "must be at least memoryBytes");
+  }
+}
+
+function validateNetwork(
+  network: NonNullable<Config["network"]>,
+  fail: (field: string, why: string) => never,
+): void {
+  if (
+    typeof network.name !== "string" ||
+    !/^[a-z0-9-]{1,32}$/.test(network.name)
+  ) {
+    fail("network.name", "use 1 to 32 of a-z, 0-9 and -");
+  }
+  const cidr = /^((?:\d{1,3}\.){3}\d{1,3})\/(\d{1,2})$/.exec(
+    String(network.subnet),
+  );
+  const octets = cidr?.[1]?.split(".").map(Number) ?? [];
+  const bits = Number(cidr?.[2]);
+  if (!cidr || octets.some((octet) => octet > 255) || bits < 16 || bits > 28) {
+    fail(
+      "network.subnet",
+      "use an IPv4 CIDR from /16 to /28, like 172.30.0.0/24",
+    );
+  }
+  if (
+    !Number.isInteger(network.egressPort) ||
+    network.egressPort < 1024 ||
+    network.egressPort > 65535
+  ) {
+    fail("network.egressPort", "must be an integer from 1024 to 65535");
   }
 }
 
