@@ -8,6 +8,7 @@ import {
   type Config,
 } from "../src/config.js";
 import { containerName } from "../src/sandboxes.js";
+import { fromSubnet, inSubnet } from "../src/server.js";
 import { FakeDriver } from "./fake-driver.js";
 import { startHost, type TestHost } from "./helpers.js";
 
@@ -191,5 +192,37 @@ describe("a sandbox made before the network", () => {
       ),
     ).toBe(false);
     expect(host.host.sandboxes.legacyRecords()).toHaveLength(1);
+  });
+});
+
+describe("the main listener and sandboxes", () => {
+  it("knows which addresses are in the sandbox subnet", () => {
+    const list = fromSubnet("172.30.0.0/24");
+    expect(inSubnet(list, "172.30.0.7")).toBe(true);
+    expect(inSubnet(list, "::ffff:172.30.0.7")).toBe(true);
+    expect(inSubnet(list, "172.30.1.7")).toBe(false);
+    expect(inSubnet(list, "192.168.1.5")).toBe(false);
+    expect(inSubnet(list, "::1")).toBe(false);
+    expect(inSubnet(list, undefined)).toBe(false);
+  });
+
+  it("drops connections from the sandbox subnet and answers everyone else", async () => {
+    // The test client connects from 127.0.0.1, so a subnet that holds it stands in for a sandbox.
+    const inside = await startHost(
+      {
+        mode: "sandboxes",
+        network: {
+          name: "sandbox-net",
+          subnet: "127.0.0.0/24",
+          egressPort: await freePort(),
+        },
+      },
+      { driver: new FakeDriver() },
+    );
+    cleanup.push(() => inside.stop());
+    await expect(fetch(`${inside.url}/health`)).rejects.toThrow();
+
+    const { host } = await networkHost();
+    expect((await fetch(`${host.url}/health`)).status).toBe(200);
   });
 });

@@ -5,7 +5,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import type { AddressInfo } from "node:net";
+import { BlockList, isIPv4, type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { handleAdmin, handleInvite } from "./admin/routes.js";
 import { Sessions } from "./admin/session.js";
@@ -296,6 +296,13 @@ export async function startServer(
       socket.destroy();
     }
   });
+  // Sandboxes reach the gateway, which is this machine: only the egress proxy is theirs to use.
+  if (config.network) {
+    const sandboxNet = fromSubnet(config.network.subnet);
+    server.on("connection", (socket) => {
+      if (inSubnet(sandboxNet, socket.remoteAddress)) socket.destroy();
+    });
+  }
   // SSE streams and terminals stay open for hours; a slow header still times out.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
@@ -316,4 +323,22 @@ export async function startServer(
         server.close(() => resolve());
       }),
   };
+}
+
+/** The addresses of a CIDR like `172.30.0.0/24`. */
+export function fromSubnet(subnet: string): BlockList {
+  const [address = "", bits = ""] = subnet.split("/");
+  const list = new BlockList();
+  list.addSubnet(address, Number(bits), "ipv4");
+  return list;
+}
+
+/** True when `address` (IPv4, or IPv4-mapped IPv6) is inside `list`. */
+export function inSubnet(
+  list: BlockList,
+  address: string | undefined,
+): boolean {
+  if (!address) return false;
+  const plain = address.startsWith("::ffff:") ? address.slice(7) : address;
+  return isIPv4(plain) && list.check(plain, "ipv4");
 }

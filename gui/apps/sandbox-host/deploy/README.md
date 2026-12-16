@@ -106,6 +106,33 @@ journalctl -u sandbox-host -f
 sudo ufw allow from <CADDY_IP> to any port 8790 proto tcp
 ```
 
+### Keep sandboxes off the host
+
+With the `network` block set, the sandbox network's gateway address (for example `172.30.0.1`) is the VM itself.
+Anything on the VM that listens on `0.0.0.0` can be reached from a sandbox through it: ssh, port 8790 and so on.
+sandbox-host drops its own connections from `network.subnet`, but nothing else on the VM does.
+Add a firewall rule that lets sandboxes reach the egress proxy and nothing else on the VM.
+Replace `172.30.0.0/24`, `172.30.0.1` and `3128` with your `network` values.
+The allow rule must come first:
+
+```sh
+sudo ufw allow from 172.30.0.0/24 to 172.30.0.1 port 3128 proto tcp
+sudo ufw deny from 172.30.0.0/24
+sudo ufw status numbered
+```
+
+These rules only filter traffic that sandboxes start toward the VM.
+The VM reaching Core inside a sandbox, and the shared folders (bind mounts, not network), are not affected.
+
+Check from a thread, or with `docker exec <room-...> ...` on the VM:
+
+```sh
+curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://172.30.0.1:8790/health   # no answer, code 000
+curl -sS -m 10 -o /dev/null -w '%{http_code}\n' -x http://172.30.0.1:3128 https://api.github.com/zen   # 200
+```
+
+To undo, run `sudo ufw status numbered` and `sudo ufw delete <number>` for the two rules.
+
 The log shows `{"listening":"0.0.0.0:8790","mode":"sandboxes"}` and, once the sandbox image is here, `{"image":"ready"}`.
 The first start downloads the image (about 9.5 GB).
 
