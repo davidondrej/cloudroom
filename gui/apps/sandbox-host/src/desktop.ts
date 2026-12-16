@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Host } from "./context.js";
 import { HttpError, readText } from "./http.js";
+import { escape, sendPage } from "./html.js";
 import type { User } from "./users.js";
 
 const CALLBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/cloudroom\/return$/;
@@ -22,42 +23,11 @@ function signInFields(get: (name: string) => string | null): SignIn | null {
   return { callback, state, challenge };
 }
 
-const escape = (value: string) =>
-  value.replace(
-    /[&<>"']/g,
-    (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        c
-      ]!,
-  );
-
 function page(response: ServerResponse, status: number, body: string): void {
-  response.writeHead(status, {
-    "content-type": "text/html; charset=utf-8",
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-    "content-security-policy":
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'",
+  sendPage(response, status, body, {
+    title: "Sign in to Cloudroom",
+    formAction: "'self' http://127.0.0.1:*",
   });
-  response.end(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in to Cloudroom</title>
-<style>
-body { font: 15px/1.5 system-ui, sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; background: #111; color: #eee; }
-main { width: 320px; }
-h1 { font-size: 20px; margin: 0 0 16px; }
-input[type=email], input[type=password] { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid #444; border-radius: 8px; background: #1b1b1b; color: inherit; font: inherit; margin-bottom: 8px; }
-button { margin-top: 12px; width: 100%; padding: 10px 12px; border: 0; border-radius: 8px; background: #bfff00; color: #111; font: inherit; font-weight: 600; cursor: pointer; }
-p.error { color: #ff8a80; }
-</style>
-</head>
-<body><main>${body}</main></body>
-</html>
-`);
 }
 
 function form(signIn: SignIn, email: string, error?: string): string {

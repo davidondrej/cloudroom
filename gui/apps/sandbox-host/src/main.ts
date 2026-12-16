@@ -12,6 +12,7 @@ import {
   type Config,
 } from "./config.js";
 import { DockerDriver } from "./driver/docker.js";
+import { Invites } from "./invites.js";
 import { KVM_DEVICE, startServer } from "./server.js";
 import { Users } from "./users.js";
 
@@ -51,8 +52,17 @@ async function addUser(
   role: string,
 ): Promise<void> {
   if (role !== "admin" && role !== "user") fail("Role is admin or user.");
-  const user = await (await loadUsers(dataDir)).create(email, role);
-  console.log(JSON.stringify({ user: user.id }));
+  const config = await loadConfig(dataDir);
+  const users = new Users(config);
+  await users.load();
+  const user = await users.create(email, role);
+  const token = await new Invites(dataDir).issue(user.id);
+  console.log(
+    JSON.stringify({
+      user: user.id,
+      invite: `${config.publicOrigin}/invite/${token}`,
+    }),
+  );
 }
 
 /** Exits before serving when the kata driver has no Kata runtime or no KVM, rather than failing at the first wake. */

@@ -1,0 +1,48 @@
+import type { User } from "../users.js";
+
+export type AdminAction =
+  | "view-all"
+  | "create"
+  | "invite"
+  | "promote"
+  | "demote"
+  | "disable"
+  | "enable"
+  | "delete"
+  | "set-cap"
+  | "set-domains"
+  | "set-baseline";
+
+export const isStaff = (user: User) =>
+  user.role === "owner" || user.role === "admin";
+
+/** The single role rule. The owner can never be the target of demote, disable or delete. */
+export function can(actor: User, action: AdminAction, target?: User): boolean {
+  if (actor.disabled) return false;
+  if (
+    target?.role === "owner" &&
+    ["demote", "disable", "delete", "invite"].includes(action)
+  ) {
+    // The owner may make their own reset link.
+    return action === "invite" && actor.role === "owner";
+  }
+  switch (action) {
+    case "set-domains":
+      return isStaff(actor) || actor.id === target?.id;
+    case "demote":
+      return actor.role === "owner" && target?.role === "admin";
+    case "promote":
+      return isStaff(actor) && target?.role === "user";
+    case "disable":
+    case "enable":
+    case "delete":
+    case "invite":
+      return (
+        actor.role === "owner" ||
+        (actor.role === "admin" && target?.role === "user")
+      );
+    default:
+      // view-all, create, set-cap, set-baseline
+      return isStaff(actor);
+  }
+}

@@ -7,11 +7,14 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
+import { handleAdmin, handleInvite } from "./admin/routes.js";
+import { Sessions } from "./admin/session.js";
 import { SignInCodes, vmTokenMatches } from "./auth.js";
 import type { Config } from "./config.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
 import type { Driver } from "./driver/index.js";
+import { Invites } from "./invites.js";
 import { Lifecycle } from "./lifecycle.js";
 import { LoginStore } from "./logins.js";
 import { Sandboxes } from "./sandboxes.js";
@@ -43,6 +46,10 @@ export type RunningServer = {
 /** Per-request log fields. Never bodies, headers, or tokens. */
 type Log = { path: string; action?: string; thread?: string; user?: string };
 
+/** An invite link carries its token in the path, and logs never hold tokens. */
+const redactPath = (path: string) =>
+  path.replace(/^(\/invite\/).*/, "$1<token>");
+
 function health(host: Host): unknown {
   return {
     ok: true,
@@ -60,9 +67,13 @@ async function route(
   log: Log,
 ): Promise<void> {
   const url = new URL(request.url ?? "/", "http://sandbox-host");
-  log.path = url.pathname;
+  log.path = redactPath(url.pathname);
   if (request.method === "GET" && url.pathname === "/health") {
     return sendJson(response, 200, health(host));
+  }
+  if (await handleAdmin(host, request, response, url)) return;
+  if (url.pathname.startsWith("/invite/")) {
+    return handleInvite(host, request, response, url);
   }
   if (url.pathname === "/desktop") {
     return desktop(host, request, response, url);
@@ -141,6 +152,8 @@ export async function startServer(
     new DockerDriver({ name: config.driver, fallbackDiskPath: config.dataDir });
   const users = new Users(config);
   await users.load();
+  const invites = new Invites(config.dataDir);
+  await invites.load();
   const logins = new LoginStore(config.dataDir);
   await logins.load(users.owner().id);
   const sandboxes = new Sandboxes(config, driver, {
@@ -156,6 +169,8 @@ export async function startServer(
     config,
     users,
     codes: new SignInCodes(),
+    sessions: new Sessions(),
+    invites,
     sandboxes,
     logins,
     lifecycle: new Lifecycle(config, sandboxes, driver),
@@ -173,7 +188,9 @@ export async function startServer(
     }
     const started = Date.now();
     // Never the query: it can carry tokens.
-    const log: Log = { path: (request.url ?? "/").split("?")[0] ?? "/" };
+    const log: Log = {
+      path: redactPath((request.url ?? "/").split("?")[0] ?? "/"),
+    };
     (target.kind === "unknown"
       ? Promise.reject(new HttpError(404, UNKNOWN_SANDBOX))
       : route(host, request, response, log)

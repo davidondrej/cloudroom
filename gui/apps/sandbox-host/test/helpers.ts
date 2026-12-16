@@ -14,7 +14,7 @@ export const PASSWORD = "test-password";
 export const OWNER_EMAIL = "owner@example.invalid";
 export const MEMBER_EMAIL = "member@example.invalid";
 // Hashing is slow on purpose; one hash serves every test.
-const passwordHash = hashPassword(PASSWORD);
+export const passwordHash = hashPassword(PASSWORD);
 
 export const hasDocker = existsSync("/var/run/docker.sock");
 
