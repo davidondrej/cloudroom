@@ -11,11 +11,11 @@ export class HttpError extends Error {
   }
 }
 
-/** Reads a request body as text, refusing more than `max` bytes. */
-export async function readText(
+/** Reads a request body as bytes, refusing more than `max` bytes. */
+export async function readBuffer(
   request: IncomingMessage,
   max: number,
-): Promise<string> {
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request as AsyncIterable<Buffer>) {
@@ -23,7 +23,15 @@ export async function readText(
     if (size > max) throw new HttpError(413, "Request too large");
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+/** Reads a request body as text, refusing more than `max` bytes. */
+export async function readText(
+  request: IncomingMessage,
+  max: number,
+): Promise<string> {
+  return (await readBuffer(request, max)).toString("utf8");
 }
 
 /** Reads a JSON object body. An empty body is `{}`. */

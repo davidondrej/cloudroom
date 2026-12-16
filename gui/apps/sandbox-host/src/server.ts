@@ -12,6 +12,8 @@ import { Sessions } from "./admin/session.js";
 import { SignInCodes, vmTokenMatches } from "./auth.js";
 import { Capacity } from "./capacity.js";
 import type { Config } from "./config.js";
+import { CONFIG_LIMIT, ConfigStore } from "./config-sync.js";
+import { readConfigTar } from "./config-tar.js";
 import type { Host } from "./context.js";
 import { DockerDriver } from "./driver/docker.js";
 import type { Driver } from "./driver/index.js";
@@ -20,11 +22,12 @@ import { Lifecycle } from "./lifecycle.js";
 import { LoginStore } from "./logins.js";
 import { Sandboxes } from "./sandboxes.js";
 import { Users } from "./users.js";
+import { handleConfig } from "./contract/config.js";
 import { handleLogins } from "./contract/logins.js";
 import { handleSandboxes } from "./contract/sandboxes.js";
 import { STUBS, VM_TOKEN_PATHS } from "./contract/stubs.js";
 import { desktop, redeem, signOut } from "./desktop.js";
-import { HttpError, readJson, sendJson } from "./http.js";
+import { HttpError, readBuffer, readJson, sendJson } from "./http.js";
 import {
   proxyRequest,
   proxyUpgrade,
@@ -47,9 +50,9 @@ export type RunningServer = {
 /** Per-request log fields. Never bodies, headers, or tokens. */
 type Log = { path: string; action?: string; thread?: string; user?: string };
 
-/** An invite link carries its token in the path, and logs never hold tokens. */
+/** An invite or upload link carries its token in the path, and logs never hold tokens. */
 const redactPath = (path: string) =>
-  path.replace(/^(\/invite\/).*/, "$1<token>");
+  path.replace(/^(\/(?:invite|upload)\/).*/, "$1<token>");
 
 function health(host: Host): unknown {
   return {
@@ -78,6 +81,10 @@ async function route(
   }
   if (url.pathname === "/desktop") {
     return desktop(host, request, response, url);
+  }
+  const upload = /^\/upload\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
+  if (request.method === "PUT" && upload) {
+    return acceptConfig(host, request, response, upload);
   }
   if (request.method !== "POST" || !url.pathname.startsWith(PREFIX)) {
     throw new HttpError(404, "Not found");
@@ -134,8 +141,26 @@ async function route(
   if (path === "logins") {
     return sendJson(response, 200, await handleLogins(host, user, input));
   }
+  if (path === "config") {
+    return sendJson(response, 200, await handleConfig(host, user, input));
+  }
   if (stub) return sendJson(response, 200, stub(action, input));
   throw new HttpError(404, "Not supported by sandbox-host", "not_supported");
+}
+
+/** PUT /upload/<token>: the app's skills tarball. The link is the credential (the app sends no header): single use. */
+async function acceptConfig(
+  host: Host,
+  request: IncomingMessage,
+  response: ServerResponse,
+  token: string,
+): Promise<void> {
+  const userId = host.configs.takeUpload(token);
+  if (!userId) throw new HttpError(404, "Not found");
+  const body = await readBuffer(request, CONFIG_LIMIT);
+  const entries = readConfigTar(body);
+  await host.configs.save(userId, body, entries);
+  sendJson(response, 200, {});
 }
 
 function parseListen(listen: string): { host: string; port: number } {
@@ -157,8 +182,10 @@ export async function startServer(
   await invites.load();
   const logins = new LoginStore(config.dataDir);
   await logins.load(users.owner().id);
+  const configs = new ConfigStore(config.dataDir);
   const sandboxes = new Sandboxes(config, driver, {
     logins,
+    configs,
     ...(options.readyTimeoutMs
       ? { readyTimeoutMs: options.readyTimeoutMs }
       : {}),
@@ -179,6 +206,8 @@ export async function startServer(
     logins,
     lifecycle,
     capacity,
+    configs,
+    driver,
   };
   host.lifecycle.start();
   const server = createServer((request, response) => {

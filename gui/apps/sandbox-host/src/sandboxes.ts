@@ -5,6 +5,7 @@ import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Config } from "./config.js";
+import { applyConfig, type ConfigStore } from "./config-sync.js";
 import type { Driver } from "./driver/index.js";
 import { HttpError } from "./http.js";
 import { applyLogins, type LoginStore } from "./logins.js";
@@ -34,6 +35,8 @@ export type SandboxRecord = {
   /** +1 on every start from new, asleep, archived or failed. */
   generation: number;
   issue: string | null;
+  /** sha256 of the skills tarball last unpacked into this sandbox. */
+  configDigest?: string;
   /** ms; set at wake. */
   lastActive: number;
   createdAt: number;
@@ -107,16 +110,22 @@ export class Sandboxes {
 
   private readonly readyTimeoutMs: number;
   private readonly logins: LoginStore | null;
+  private readonly configs: ConfigStore | null;
   /** Set once Capacity exists, which needs this object first. */
   admit: ((user: User, key: Key) => Promise<() => void>) | null = null;
 
   constructor(
     private readonly config: Config,
     private readonly driver: Driver,
-    options: { readyTimeoutMs?: number; logins?: LoginStore } = {},
+    options: {
+      readyTimeoutMs?: number;
+      logins?: LoginStore;
+      configs?: ConfigStore;
+    } = {},
   ) {
     this.readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
     this.logins = options.logins ?? null;
+    this.configs = options.configs ?? null;
   }
 
   private get folder() {
@@ -400,6 +409,9 @@ export class Sandboxes {
           await this.logins.forUser(record.owner),
         );
       }
+      // A new container has none of the files an earlier apply wrote.
+      if (created) delete record.configDigest;
+      await this.applySkills(record);
       record.state = "awake";
       record.generation += 1;
       record.port = port;
@@ -428,6 +440,22 @@ export class Sandboxes {
         : new HttpError(503, issue, "sandbox_outage");
     } finally {
       release();
+    }
+  }
+
+  /** The owner's skills and instruction files; a failure is logged and does not stop the wake. */
+  private async applySkills(record: SandboxRecord): Promise<void> {
+    if (!this.configs) return;
+    try {
+      const config = await this.configs.current(record.owner);
+      if (config) await applyConfig(this.driver, record, config);
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          config_apply_failed: record.thread,
+          error: String(error),
+        }),
+      );
     }
   }
 

@@ -284,6 +284,7 @@ async function userOp(
       }
       await host.lifecycle.removeAll(target.id);
       await host.logins.drop(target.id);
+      await host.configs.drop(target.id);
       await host.invites.dropFor(target.id);
       host.sessions.endFor(target.id);
       await host.users.remove(target);
