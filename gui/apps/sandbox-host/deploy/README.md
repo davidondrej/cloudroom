@@ -197,7 +197,18 @@ grep '"website"' ~/.gui-cloudroom/cloudroom-preview/config.json
 It must show `"website": "https://sandbox.example.com"`.
 If not, quit and reopen the app once more: the helper is set up when the app starts.
 
-## 5. Undo
+## 5. Family
+
+For several people on one host:
+
+- [family-setup.md](family-setup.md) is the guide to hand to each person.
+- [shares.md](shares.md) shows how to share host folders read-only.
+
+The owner adds people on `/admin` and sends each an invite link.
+A link works once, then the person sets a password.
+The admin page also sets awake limits, allowed sites and the baseline list.
+
+## 6. Undo
 
 ```sh
 launchctl unsetenv CLOUDROOM_WEBSITE_URL
