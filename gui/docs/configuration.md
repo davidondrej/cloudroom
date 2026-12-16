@@ -99,7 +99,8 @@ signals it, so a stale file left by a crash cannot stop an unrelated process.
 | `ROOM_MARKETPLACE_URL`           | `env.json`, or environment                         | Startup-only testing    | Manifest URL of the reserved `bb-community` plugin marketplace. It defaults to `https://getbb.app/marketplace/v2/marketplace.json`. If the default v2 request returns 404, the server requests v1. Set another URL to test catalog refreshes. The server requests that URL without fallback. It changes only `bb-community`. Add other marketplaces with `bb marketplace add`. Restart the app after a change. |
 | `ROOM_SERVER_URL`                | `config.json`                                      | Remote CLI/host use     | Server URL for standalone `bb` CLI and `host-daemon` commands on the current machine. The CLI defaults to `http://127.0.0.1:38886` when unset.                                                                                                                                                                                                                                                                 |
 | `ROOM_ALLOW_INSECURE_SERVER_URL` | `env.json`, or environment                         | Compatibility only      | Set to `1` to allow a non-loopback `http://` server URL: on the server, for machine install commands; on a machine, for enrollment and its host daemon. Keys and session traffic then travel unencrypted, so use it only on a trusted network. Without it they refuse. |
-| `ROOM_SERVER_BIND_HOST`          | `env.json`, environment, or `--server-bind-host`   | Startup-only            | Server listener host. Defaults to `127.0.0.1`; accepts only `127.0.0.1` or `0.0.0.0`. A full launcher or desktop app restart is required; until then, a previous `0.0.0.0` listener remains exposed.                                                                                                                                                                        |
+| `ROOM_SERVER_BIND_HOST`          | `env.json`, environment, or `--server-bind-host`   | Startup-only            | Server listener host. Defaults to `127.0.0.1`; accepts `0.0.0.0` or a loopback address (`127.0.0.0/8` or `::1`). A full launcher or desktop app restart is required; until then, a previous `0.0.0.0` listener remains exposed.                                                                                                                                                                        |
+| `ROOM_CALLER_AUTH`               | `env.json`, or environment                         | Startup-only            | Caller authentication mode. `local` trusts only loopback connections (both socket ends) after the Host/Origin guard, with no proof URL, caller cookie, or browser token; `required` keeps the caller-proof and cookie flow. Defaults to `required`; the `cloudroom-npx` launcher sets `local` unless you override it. The legacy `BB_CALLER_AUTH` name is still read.                                      |
 | `ROOM_SERVER_PORT`               | `env.json`, environment, or `--server-port`        | Startup-only            | HTTP listener port. Defaults to `38886`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                                   |
 | `ROOM_HOST_DAEMON_PORT`          | `env.json`, environment, or `--host-daemon-port`   | Startup-only            | Local host-daemon API port. Defaults to `38887`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                           |
 | `ROOM_LOG_LEVEL`                 | `config.json`                                      | Startup-only debugging  | Log level: `trace`, `debug`, `info`, `warn`, `error`, or `fatal`. A full launcher or desktop app restart is required.                                                                                                                                                                                                                                                                                          |
@@ -614,6 +615,37 @@ Grok reads recursive paths from `[skills].paths` in `config.toml`. It also reads
 enabled Grok and Claude-compatible plugin skills. Its Cursor and Claude
 compatibility roots follow the related config and environment switches.
 
+## npm and npx
+
+Cloudroom runs every in-app npm/npx command through one runner: plugin installs
+and updates, the plugin build toolchain, and registry skill installs. The
+runner picks the npm package bundled inside Cloudroom (pinned to npm 11.21.2)
+and executes its `bin/npm-cli.js` or `bin/npx-cli.js` with the app's own Node
+runtime. It probes the server bundle, the asar and unpacked-asar locations, and
+the runtime Node prefix, then caches the result for the process. Arguments are
+always passed as an array; no command is sent through a shell. On Windows the
+PATH fallback uses `npm.cmd`/`npx.cmd`.
+
+`PATH` is a fallback only when the bundled CLI is genuinely absent, not a
+routine second choice. npm and npx therefore do not need to be on `PATH` for
+plugin or registry skill installs. Child processes the CLI starts still inherit
+`PATH`, so anything those commands invoke needs to be findable as usual.
+
+Registry skill installs try a direct GitHub tarball download for GitHub
+sources. When that is unavailable they run
+`npx -y skills@<version> add … --copy --yes` with a 120 s timeout and a 1 MB
+output cap. That child gets a minimal environment (`PATH`, `HOME`, and
+`TMPDIR` on POSIX; the Windows equivalents), telemetry disabled, a private
+`TMPDIR` inside the data folder, and npm script-policy variables removed.
+Plugin installs inherit the normal environment with the same script-policy
+scrubbing.
+
+If both the bundle and `PATH` are missing, the error says
+`npm/npx is missing from this install` and asks you to reinstall Cloudroom or
+install Node.js with npm. A registry, network, or CLI failure keeps the
+registry error (HTTP 424 only when the CLI itself is missing; 502 when the
+install fails), so a download problem never turns into an install-Node hint.
+
 ## Multi-machine
 
 Settings → Machines offers Manual machine setup (the built-in `manual` provider)
@@ -746,7 +778,9 @@ value. A change on one device reaches every other connected window through the
 `ui-preferences-changed` broadcast without a reload.
 
 Sidebar width and open state stay in the browser because they depend on the
-window size.
+window size. Prompt drafts, voice recordings, and old sidebar rows are also
+browser-only; see [Browser storage](browser-storage.md) for what is kept and how
+**Settings → General → Local data → Clear local data** removes it.
 
 ### Thread naming
 
@@ -809,7 +843,9 @@ newly opened panes, closing the maximized pane restores the surviving layout,
 and both the split tree and maximized pane restore after reload. Compact
 viewports show the ordinary single-page surface while preserving that desktop
 layout state.
-It also enables pane presentation controls through
+It also enables explicit split placement through
+`room-cli thread open <thread-id> --split right|down|left|top|replace` and the matching
+SDK request, plus pane presentation controls through
 `room-cli thread pane maximize|restore|toggle|spotlight|clear-spotlight [thread-id]` and
 `sdk.threads.paneAction({ threadId, action })`. Pane actions apply only when the
 target thread is already open in a multi-pane app window; the response reports
@@ -1183,15 +1219,15 @@ The server listens on `127.0.0.1` by default. Set
 `--server-bind-host 0.0.0.0` (or `ROOM_SERVER_BIND_HOST=0.0.0.0`) only when a
 trusted network boundary must reach the listener directly. The public API is
 unauthenticated and permits command execution and file reads, so never expose a
-wildcard-bound server to an untrusted network. The only accepted bind hosts are
-`127.0.0.1` and `0.0.0.0`; this startup-only setting is not available in
-`config.json`.
+wildcard-bound server to an untrusted network. The accepted bind hosts are
+`0.0.0.0` and loopback addresses (`127.0.0.0/8` or `::1`); this startup-only
+setting is not available in `config.json`.
 
 The startup `Server listening` and `app` lines show the actual listener address.
 With wildcard binding they show `http://0.0.0.0:<port>`, while bb's health check
 and colocated host daemon continue to connect through `127.0.0.1`. That local
-connection does not narrow the listener. `0.0.0.0` exposes IPv4 interfaces only;
-bb does not currently offer an IPv6 wildcard bind option.
+connection does not narrow the listener. `0.0.0.0` exposes IPv4 interfaces only.
+For IPv6, only loopback `::1` is accepted; there is no IPv6 wildcard bind option.
 
 The data directory is the root directory for all bb-managed state: the SQLite
 database, logs, host identity, thread storage, custom themes (`theme/`,

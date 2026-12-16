@@ -2956,6 +2956,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       return providerProcesses.listRunningProviders();
     },
 
+    async shutdownIdleMaintenanceProviders() {
+      await providerProcesses.shutdownIdleMaintenanceProviders();
+    },
+
     async configureSkillRoots(args) {
       assertAbsoluteSkillRoots(args.roots);
       await providerProcesses.configureSkillRoots(args);

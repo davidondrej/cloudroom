@@ -118,36 +118,47 @@ export function createNodeVerifiedProcessOps(): VerifiedProcessOps {
   };
 }
 
-interface VerifyProcessIdentityArgs {
+export type VerifyRecordedProcessResult =
+  | { kind: "not-running" }
+  | { command: string | null; kind: "unverified"; reason: UnverifiedReason }
+  | { command: string | null; kind: "verified" };
+
+interface VerifyRecordedProcessArgs {
   pid: number;
-  processOps: VerifiedProcessOps;
+  processOps?: VerifiedProcessOps;
   startedAt: string;
   verifyTokens: string[];
 }
 
-async function verifyProcessIdentity(
-  args: VerifyProcessIdentityArgs,
-): Promise<{ command: string | null; reason: UnverifiedReason } | null> {
-  const command = await args.processOps.readCommand(args.pid);
+/** The same command and start-time identity checks used before signalling a process. */
+export async function verifyRecordedProcess(
+  args: VerifyRecordedProcessArgs,
+): Promise<VerifyRecordedProcessResult> {
+  const processOps = args.processOps ?? createNodeVerifiedProcessOps();
+  if (!processOps.isRunning(args.pid)) {
+    return { kind: "not-running" };
+  }
+
+  const command = await processOps.readCommand(args.pid);
   const commandMatches =
     command !== null &&
     args.verifyTokens.some(
       (token) => token.length > 0 && command.includes(token),
     );
   if (!commandMatches) {
-    return { command, reason: "command" };
+    return { command, kind: "unverified", reason: "command" };
   }
 
   const recordedStart = Date.parse(args.startedAt);
-  const elapsedSeconds = await args.processOps.readElapsedSeconds(args.pid);
+  const elapsedSeconds = await processOps.readElapsedSeconds(args.pid);
   if (Number.isNaN(recordedStart) || elapsedSeconds === null) {
-    return { command, reason: "start-time" };
+    return { command, kind: "unverified", reason: "start-time" };
   }
   const actualStart = Date.now() - elapsedSeconds * 1_000;
   if (Math.abs(actualStart - recordedStart) > PROCESS_START_TOLERANCE_MS) {
-    return { command, reason: "start-time" };
+    return { command, kind: "unverified", reason: "start-time" };
   }
-  return null;
+  return { command, kind: "verified" };
 }
 
 export async function stopVerifiedProcess(
@@ -155,21 +166,20 @@ export async function stopVerifiedProcess(
 ): Promise<StopVerifiedProcessResult> {
   const processOps = args.processOps ?? createNodeVerifiedProcessOps();
 
-  if (!processOps.isRunning(args.pid)) {
-    return { kind: "not-running" };
-  }
-
-  const mismatch = await verifyProcessIdentity({
+  const identity = await verifyRecordedProcess({
     pid: args.pid,
     processOps,
     startedAt: args.startedAt,
     verifyTokens: args.verifyTokens,
   });
-  if (mismatch !== null) {
+  if (identity.kind === "not-running") {
+    return { kind: "not-running" };
+  }
+  if (identity.kind === "unverified") {
     return {
-      command: mismatch.command,
+      command: identity.command,
       kind: "unverified",
-      reason: mismatch.reason,
+      reason: identity.reason,
     };
   }
 

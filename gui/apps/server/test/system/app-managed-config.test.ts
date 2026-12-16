@@ -63,6 +63,7 @@ function createRuntimeConfig(): ServerRuntimeConfig {
     appUrl: "https://ambient-app.example.test",
     appVersion: "0.0.0-test",
     builtinSkillsRootPath: "/tmp/bb-test/builtin-skills",
+    callerAuthMode: "required",
     customModels: [],
     dataDir: "/tmp/bb-test",
     marketplaceUrl: "https://marketplace.invalid/marketplace.json",

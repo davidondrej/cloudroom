@@ -10,17 +10,19 @@ import {
   parseAppSurface,
   type AppSurface,
 } from "./app-surface.js";
+import { CALLER_AUTH_MODES, type CallerAuthMode } from "./caller-proof.js";
 import {
   validateInferenceFallbackModel,
   validateInferenceModel,
   validateTranscriptionModel,
 } from "./inference-model.js";
 import { validateLogLevel } from "./log-level.js";
+import { isLoopbackAddress } from "./loopback.js";
 import { validateOptionalUrl, validateRequiredUrl } from "./public-url.js";
 import { ROOM_LOOPBACK_HOST, parsePortValue } from "./runtime.js";
 import { toOptionalString } from "./strings.js";
 
-export type ServerBindHost = "127.0.0.1" | "0.0.0.0";
+export type ServerBindHost = string;
 
 function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
   const normalizedValue = args.value.trim().toLowerCase();
@@ -42,6 +44,20 @@ function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
   }
 
   throw new Error(`${args.name} must be a boolean`);
+}
+
+// parseBooleanEnvValue does not accept the word forms "on" and "off", so handle
+// those first and delegate everything else to keep one boolean vocabulary.
+function parseOnOffBooleanEnvValue(args: EnvVarParseArgs): boolean {
+  const normalizedValue = args.value.trim().toLowerCase();
+  if (normalizedValue === "off") {
+    return false;
+  }
+  if (normalizedValue === "on") {
+    return true;
+  }
+
+  return parseBooleanEnvValue(args);
 }
 
 function parseAppSurfaceEnvValue(args: EnvVarParseArgs): AppSurface {
@@ -97,15 +113,33 @@ function parsePortEnvValue(args: EnvVarParseArgs): number {
 
 export function parseServerBindHost(value: string): ServerBindHost {
   const trimmedValue = value.trim();
-  if (trimmedValue === "127.0.0.1" || trimmedValue === "0.0.0.0") {
-    return trimmedValue;
+  const normalizedValue = trimmedValue.replace(/^\[(.*)\]$/u, "$1");
+  if (normalizedValue === "0.0.0.0" || isLoopbackAddress(normalizedValue)) {
+    return normalizedValue;
   }
 
-  throw new Error('ROOM_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
+  throw new Error(
+    'ROOM_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0", or a loopback address (127.0.0.0/8 or ::1)',
+  );
 }
 
 function parseServerBindHostEnvValue(args: EnvVarParseArgs): ServerBindHost {
   return parseServerBindHost(args.value);
+}
+
+export function parseCallerAuthMode(value: string): CallerAuthMode {
+  const normalizedValue = value.trim().toLowerCase();
+  if ((CALLER_AUTH_MODES as readonly string[]).includes(normalizedValue)) {
+    return normalizedValue as CallerAuthMode;
+  }
+
+  throw new Error(
+    `ROOM_CALLER_AUTH must be one of ${CALLER_AUTH_MODES.join(", ")}`,
+  );
+}
+
+function parseCallerAuthModeEnvValue(args: EnvVarParseArgs): CallerAuthMode {
+  return parseCallerAuthMode(args.value);
 }
 
 function parsePositiveIntegerEnvValue(args: EnvVarParseArgs): number {
@@ -159,6 +193,14 @@ export const ROOM_SERVER_BIND_HOST_ENV = defineEnvVar<ServerBindHost>({
   name: "ROOM_SERVER_BIND_HOST",
   legacyName: "BB_SERVER_BIND_HOST",
   parse: parseServerBindHostEnvValue,
+});
+
+export const ROOM_CALLER_AUTH_ENV = defineEnvVar<CallerAuthMode>({
+  description:
+    "Caller authentication mode: local trusts loopback connections, required demands caller proof",
+  name: "ROOM_CALLER_AUTH",
+  legacyName: "BB_CALLER_AUTH",
+  parse: parseCallerAuthModeEnvValue,
 });
 
 export const ROOM_HOST_DAEMON_PORT_ENV = defineEnvVar<number>({
@@ -289,6 +331,13 @@ export const DO_NOT_TRACK_ENV = defineEnvVar<boolean>({
   parse: parseDoNotTrackEnvValue,
 });
 
+export const ROOM_PROVIDER_CATALOG_PREWARM_ENV = defineEnvVar<boolean>({
+  description:
+    "Warm provider model catalogs at startup. Set to off to skip the startup prewarm pass; catalogs still refresh on demand.",
+  name: "BB_PROVIDER_CATALOG_PREWARM",
+  parse: parseOnOffBooleanEnvValue,
+});
+
 export const ROOM_FF_PLACEHOLDER_ENV = defineEnvVar<boolean>({
   description:
     "Permanent placeholder feature flag. Non-functional keep-alive so the flag system has at least one entry; do not gate behavior on it.",
@@ -383,6 +432,7 @@ export const DEFAULT_ROOM_SERVER_BIND_HOST: ServerBindHost = ROOM_LOOPBACK_HOST;
 export const DEFAULT_ROOM_EXTERNAL_URL = "";
 export const DEFAULT_OPENAI_API_KEY = "";
 export const DEFAULT_ROOM_TELEMETRY = true;
+export const DEFAULT_ROOM_PROVIDER_CATALOG_PREWARM = true;
 export const DEFAULT_ROOM_DEV_APP_HOST = "";
 export const DEFAULT_ROOM_MARKETPLACE_URL =
   "https://www.cloudroom.dev/marketplace/v2/marketplace.json";

@@ -14,7 +14,6 @@ import { StarPrompt } from "./components/StarPrompt";
 import { StrikeWarning } from "./components/StrikeWarning";
 import { PlanLoops } from "./components/PlanLoops";
 import { Wrapped } from "./components/Wrapped";
-import { LoopCard } from "./components/LoopCard";
 import { MoveToApplicationsPrompt } from "./components/MoveToApplicationsPrompt";
 import { CreditsExplainer } from "./components/CloudQueue";
 import { ActivationChecklist } from "./components/ActivationChecklist";
@@ -459,7 +458,6 @@ export function App() {
               <StarPrompt />
               <StrikeWarning />
               <Wrapped />
-              <LoopCard />
               <PartnerCard />
               <CallTicket />
               <SharedThreadOpener />

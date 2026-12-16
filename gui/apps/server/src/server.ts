@@ -9,8 +9,9 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { extname, join, resolve } from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { terminalWebSocketQuerySchema } from "@cloudroom/server-contract";
+import { BROWSER_AUTH_PATH } from "@cloudroom/config/caller-proof";
 import { compress } from "hono/compress";
 import { cors } from "hono/cors";
 import type { ServerAppDeps } from "./types.js";
@@ -123,8 +124,10 @@ import {
   checkOpenWithoutCallerProof,
   isReadTrustedCaller,
   isTrustedCaller,
+  isLocalTrustedCaller,
   loopbackPeer,
   PLUGIN_WIRE_HTTP_PATH,
+  registerBrowserAuthRoute,
   registerCallerProofRoutes,
   signServerProof,
 } from "./caller-access.js";
@@ -582,6 +585,14 @@ export function createApp(
   app.get("/install/room-runtime.tgz", serveHostRuntimeTarball("room-runtime"));
   // Machines joined before the rename keep updating npm's bb-app package (#3421).
   app.get("/install/bb-app.tgz", serveHostRuntimeTarball("bb-app"));
+  // Outside /api/v1 so the caller gate does not block the one-time exchange,
+  // and before the static app routes so the HTML fallback cannot swallow it.
+  // Local mode has no browser credential to redeem.
+  if (deps.config.callerAuthMode === "required") {
+    registerBrowserAuthRoute(app, deps.callerProofs);
+  } else {
+    app.get(BROWSER_AUTH_PATH, (context) => context.notFound());
+  }
   app.use("/api/v1/*", async (context, next) => {
     const startedAt = performance.now();
     await next();
@@ -613,6 +624,7 @@ export function createApp(
     if (problem !== null) {
       throw new ApiError(problem.status, "forbidden_origin", problem.error);
     }
+    if (isLocalTrustedCaller(context, deps.config.callerAuthMode)) return next();
     if (isTrustedCaller(context)) return next();
     const access = await checkOpenWithoutCallerProof(
       context.req.method,
@@ -643,7 +655,11 @@ export function createApp(
       }
       return next();
     }
-    if (!isTrustedCaller(context) && arrivedOverLoopback(context)) {
+    if (
+      !isLocalTrustedCaller(context, deps.config.callerAuthMode) &&
+      !isTrustedCaller(context) &&
+      arrivedOverLoopback(context)
+    ) {
       return callerProofRequiredResponse(context);
     }
     if (normalizedPath === "/internal/hosts/enroll-key") {
@@ -777,7 +793,9 @@ export function createApp(
     catalog: pluginCatalogService,
     plugins: pluginService,
   });
-  registerCallerProofRoutes(publicApi, deps.callerProofs);
+  if (deps.config.callerAuthMode === "required") {
+    registerCallerProofRoutes(publicApi, deps.callerProofs);
+  }
   registerProjectRoutes(publicApi, deps);
   registerThreadSectionRoutes(publicApi, deps);
   registerFileRoutes(publicApi, deps);
@@ -812,7 +830,9 @@ export function createApp(
   app.route("/internal", internalApi);
 
   const assertBrowserWebSocketAllowed = (
-    context: Parameters<typeof browserRequestProblem>[0] & CallerTrustReader,
+    context: Parameters<typeof browserRequestProblem>[0] &
+      CallerTrustReader &
+      Pick<Context, "env">,
   ): void => {
     const problem = browserRequestProblem(context, deps);
     if (problem !== null) {
@@ -823,6 +843,7 @@ export function createApp(
         false,
       );
     }
+    if (isLocalTrustedCaller(context, deps.config.callerAuthMode)) return;
     assertTrustedCaller(context);
   };
 

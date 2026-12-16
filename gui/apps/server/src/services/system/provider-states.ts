@@ -17,6 +17,7 @@ import {
 import { listSystemProviderInfos } from "./execution-options.js";
 import { resolveSystemLookupHostId } from "./host-lookup.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 import { resolvePluginProviderEnvHealth } from "../plugins/plugin-agent-contributions.js";
 import { isSuspendedHostUnavailableError } from "../lib/lifecycle-api-errors.js";
@@ -159,6 +160,22 @@ export async function getProviderStates(
     return {
       providers: providers.map((provider) =>
         unknownProviderState(provider, statusMessage),
+      ),
+    };
+  }
+  // Low-memory npx mode does not probe every provider on page load. Selecting
+  // a provider sends its providerId and still gets the real readiness check.
+  if (
+    isCloudroomLowMemoryMode() &&
+    cwd === undefined &&
+    query.providerId === undefined
+  ) {
+    return {
+      providers: providers.map((provider) =>
+        unknownProviderState(
+          provider,
+          "Select this provider to check readiness.",
+        ),
       ),
     };
   }

@@ -1,0 +1,178 @@
+name: Sync upstream Cloudroom
+
+on:
+  # Disabled 2026-12-06: upstream is now tracked and reviewed locally under
+  # automations/ (see automations/SPEC.md). No scheduled merge, no chain.
+  # Manual runs still work when UPSTREAM_SYNC_ENABLED=true is set as a
+  # repository variable, which is the emergency override.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Merge upstream without pushing or publishing
+        type: boolean
+        default: true
+      chain:
+        description: Continue the 24-hour self-dispatch chain
+        type: boolean
+        default: false
+      hops:
+        description: 5h55m hops remaining before the next sync (internal)
+        type: string
+        default: "0"
+      delay_seconds:
+        description: Wait this many seconds before this run acts (internal)
+        type: string
+        default: "0"
+      chain_delay_seconds:
+        description: Delay between chain hops (internal; 21300 = 5h55m)
+        type: string
+        default: "21300"
+      cycles:
+        description: Sync cycles this chain will perform (internal; 9999 = long-lived)
+        type: string
+        default: "9999"
+      chain_ref:
+        description: Git ref for the next chain run (internal; empty = default branch)
+        type: string
+        default: ""
+
+permissions:
+  contents: write   # push the merge commit
+  issues: write     # open/update the conflict issue
+  actions: write    # dispatch publish-npx.yml and the next chain run
+
+jobs:
+  delay:
+    name: Wait for the next chain hop
+    if: vars.UPSTREAM_SYNC_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && inputs.delay_seconds != '' && inputs.delay_seconds != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Wait before checking upstream
+        env:
+          DELAY_SECONDS: ${{ inputs.delay_seconds }}
+        run: |
+          set -euo pipefail
+          case "${DELAY_SECONDS}" in
+            ''|*[!0-9]*)
+              echo "::error::delay_seconds must be a non-negative integer."
+              exit 1
+              ;;
+          esac
+          echo "Waiting ${DELAY_SECONDS}s before the next upstream check."
+          sleep "${DELAY_SECONDS}"
+
+  run:
+    name: Sync upstream and advance the chain
+    needs: delay
+    if: always() && vars.UPSTREAM_SYNC_ENABLED == 'true' && (needs.delay.result == 'success' || needs.delay.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Only the sync holds the lock. A manual run is not blocked while a chained
+    # run is sleeping in the delay job.
+    concurrency:
+      group: sync-upstream
+      cancel-in-progress: false
+    steps:
+      - name: Checkout the default branch
+        if: github.event_name == 'schedule' || inputs.hops == '0' || inputs.hops == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure the bot identity and upstream remote
+        if: github.event_name == 'schedule' || inputs.hops == '0' || inputs.hops == ''
+        run: |
+          set -euo pipefail
+          git config user.name "cloudroom-sync[bot]"
+          git config user.email "cloudroom-sync[bot]@users.noreply.github.com"
+          upstream_url="https://github.com/davidondrej/cloudroom.git"
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "$upstream_url"
+          else
+            git remote add upstream "$upstream_url"
+          fi
+
+      - name: Fetch upstream main
+        if: github.event_name == 'schedule' || inputs.hops == '0' || inputs.hops == ''
+        run: git fetch upstream main --prune
+
+      - name: Sync, push, and dispatch the exact commit
+        if: github.event_name == 'schedule' || inputs.hops == '0' || inputs.hops == ''
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ENABLE_NIGHTLY: ${{ vars.ENABLE_NIGHTLY }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash .github/scripts/sync-upstream.sh
+
+      - name: Schedule the next chain hop
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.chain == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          HOPS: ${{ inputs.hops }}
+          CYCLES: ${{ inputs.cycles }}
+          CHAIN_DELAY_SECONDS: ${{ inputs.chain_delay_seconds }}
+          CHAIN_REF: ${{ inputs.chain_ref }}
+        run: |
+          set -euo pipefail
+          case "${HOPS}" in
+            ''|*[!0-9]*) echo "::error::hops must be an integer."; exit 1 ;;
+          esac
+          case "${CYCLES}" in
+            ''|*[!0-9]*) echo "::error::cycles must be a non-negative integer."; exit 1 ;;
+          esac
+          case "${CHAIN_DELAY_SECONDS}" in
+            ''|*[!0-9]*) echo "::error::chain_delay_seconds must be a non-negative integer."; exit 1 ;;
+          esac
+          if [ "${HOPS}" -gt 3 ]; then
+            echo "::error::hops must be between 0 and 3."
+            exit 1
+          fi
+
+          if [ "${HOPS}" -eq 0 ]; then
+            # A sync just finished. Start the next 24-hour cycle: three
+            # intermediate hops, then a sync, four 5h55m hops in total.
+            if [ "${CYCLES}" -le 1 ]; then
+              echo "Chain complete after ${CYCLES} sync cycle(s); no further run scheduled."
+              exit 0
+            fi
+            next_hops=3
+            next_cycles=$(( CYCLES - 1 ))
+          else
+            # An intermediate hop: count down to the next sync.
+            next_hops=$(( HOPS - 1 ))
+            next_cycles="${CYCLES}"
+          fi
+
+          ref="${CHAIN_REF:-$DEFAULT_BRANCH}"
+          args=(
+            -f dry_run="${DRY_RUN}"
+            -f chain=true
+            -f hops="${next_hops}"
+            -f delay_seconds="${CHAIN_DELAY_SECONDS}"
+            -f chain_delay_seconds="${CHAIN_DELAY_SECONDS}"
+            -f cycles="${next_cycles}"
+          )
+          if [ -n "${CHAIN_REF}" ]; then
+            args+=(-f chain_ref="${CHAIN_REF}")
+          fi
+          echo "Scheduling the next chain run on ${ref}: hops=${next_hops}, cycles=${next_cycles}, delay=${CHAIN_DELAY_SECONDS}s."
+          for attempt in 1 2 3; do
+            if gh workflow run sync-upstream.yml --ref "${ref}" "${args[@]}"; then
+              echo "Scheduled the next chain run."
+              exit 0
+            fi
+            echo "Dispatch attempt ${attempt} failed; retrying in 10s."
+            sleep 10
+          done
+          echo "::error::Could not schedule the next chain run; the chain stopped."
+          exit 1

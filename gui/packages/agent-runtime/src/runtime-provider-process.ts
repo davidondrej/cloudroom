@@ -382,6 +382,21 @@ export class RuntimeProviderProcessManager {
     ];
   }
 
+  async shutdownIdleMaintenanceProviders(): Promise<void> {
+    if (this.shuttingDown) return;
+    const idle = [...this.processes.entries()]
+      .filter(
+        ([, providerProcess]) =>
+          providerProcess.identity.threadIds.size === 0 &&
+          !hasChildProcessExited(providerProcess.child),
+      )
+      .map(([processKey, providerProcess]) => ({
+        processKey,
+        providerId: providerProcess.providerId,
+      }));
+    await Promise.all(idle.map((args) => this.shutdownProvider(args)));
+  }
+
   async shutdownProvider(args: ShutdownRuntimeProviderArgs): Promise<void> {
     const existingRetirement = this.providerRetiring.get(args.processKey);
     if (existingRetirement !== undefined) return existingRetirement;

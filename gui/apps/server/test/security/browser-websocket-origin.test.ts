@@ -140,6 +140,27 @@ describe("browser WebSocket origin boundary", () => {
     }
   });
 
+  it("accepts loopback sockets without a caller token in local auth mode", async () => {
+    server = await startTestServer({ callerAuthMode: "local" });
+    const realtimeUrl = websocketUrl(server.baseUrl, "/ws");
+    const terminalUrl = websocketUrl(
+      server.baseUrl,
+      "/ws/terminals/missing-terminal",
+    );
+
+    await closeSocket(await openWebSocket(realtimeUrl, server.baseUrl));
+    await closeSocket(await openWebSocket(terminalUrl, server.baseUrl));
+  });
+
+  it("keeps the hostile-origin boundary in local auth mode", async () => {
+    server = await startTestServer({ callerAuthMode: "local" });
+    const realtimeUrl = websocketUrl(server.baseUrl, "/ws");
+
+    await expect(
+      rejectedWebSocketStatus(realtimeUrl, "https://evil.example"),
+    ).resolves.toBe(403);
+  });
+
   it("keeps absent-Origin Node SDK realtime and CLI terminal sockets working", async () => {
     server = await startTestServer();
     const sdk = createNodeRoomSdk({ baseUrl: server.baseUrl });

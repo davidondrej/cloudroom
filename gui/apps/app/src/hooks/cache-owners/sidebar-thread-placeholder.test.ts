@@ -2,24 +2,14 @@
 
 import { QueryClient } from "@tanstack/react-query";
 import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import {
   makeProjectWithThreadsResponse,
   makeSidebarBootstrapResponse,
 } from "@/test/fixtures/projects";
-
-const readCachedSidebarBootstrap = vi.fn<() => SidebarBootstrapResponse | null>(
-  () => null,
-);
-
-vi.mock("@/lib/sidebar-bootstrap-cache", () => ({
-  readCachedSidebarBootstrap: () => readCachedSidebarBootstrap(),
-}));
-
-const { findSidebarNavigationThreadPlaceholder } =
-  await import("./query-cache");
+import { findSidebarNavigationThreadPlaceholder } from "./query-cache";
 
 const PROJECT_ID = "proj_bb";
 
@@ -37,12 +27,11 @@ function bootstrap(threadIds: string[]): SidebarBootstrapResponse {
 }
 
 afterEach(() => {
-  readCachedSidebarBootstrap.mockReset();
-  readCachedSidebarBootstrap.mockReturnValue(null);
+  window.localStorage.clear();
 });
 
 describe("findSidebarNavigationThreadPlaceholder", () => {
-  it("resolves from the live sidebar navigation cache without touching storage", () => {
+  it("resolves from the live sidebar navigation cache", () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(
       sidebarNavigationQueryKey(),
@@ -52,22 +41,25 @@ describe("findSidebarNavigationThreadPlaceholder", () => {
     expect(
       findSidebarNavigationThreadPlaceholder(queryClient, "thr_live")?.id,
     ).toBe("thr_live");
-    expect(readCachedSidebarBootstrap).not.toHaveBeenCalled();
   });
 
-  it("falls back to the persisted bootstrap so a cold boot still resolves", () => {
-    readCachedSidebarBootstrap.mockReturnValue(bootstrap(["thr_persisted"]));
+  it("does not resolve a thread from a stored sidebar bootstrap", () => {
+    window.localStorage.setItem(
+      "room.sidebar-bootstrap.1",
+      JSON.stringify(bootstrap(["thr_persisted"])),
+    );
 
     expect(
-      findSidebarNavigationThreadPlaceholder(new QueryClient(), "thr_persisted")
-        ?.id,
-    ).toBe("thr_persisted");
-    expect(readCachedSidebarBootstrap).toHaveBeenCalled();
+      findSidebarNavigationThreadPlaceholder(new QueryClient(), "thr_persisted"),
+    ).toBeUndefined();
   });
 
   it("returns nothing for an unknown or empty thread id", () => {
-    readCachedSidebarBootstrap.mockReturnValue(bootstrap(["thr_live"]));
     const queryClient = new QueryClient();
+    queryClient.setQueryData(
+      sidebarNavigationQueryKey(),
+      bootstrap(["thr_live"]),
+    );
 
     expect(
       findSidebarNavigationThreadPlaceholder(queryClient, "thr_missing"),

@@ -236,6 +236,7 @@ export async function createTestAppHarness(
   const config: ServerRuntimeConfig = {
     appVersion: "0.0.0-test",
     builtinSkillsRootPath: join(dataDir, "builtin-skills"),
+    callerAuthMode: "required",
     customModels: [],
     dataDir,
     featureFlags: defaultFeatureFlags,

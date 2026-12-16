@@ -25,6 +25,11 @@ const PROBEABLE_ACP_AGENTS = KNOWN_ACP_AGENTS.filter(
 
 const HOST_POLL_INTERVAL_MS = 5_000;
 
+function isLowMemoryMode(): boolean {
+  const value = process.env.BB_CLOUDROOM_LOW_MEMORY?.trim().toLowerCase();
+  return value === "on" || value === "1" || value === "true";
+}
+
 async function sleepUntilAbort(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
     return;
@@ -213,29 +218,37 @@ export default async function acpProvidersPlugin(
     });
   });
 
-  room.background.service("acp-capability-probe", {
-    async start(signal: AbortSignal): Promise<void> {
-      const probed = new Set<string>();
-      while (!signal.aborted) {
-        const hosts = await room.sdk.hosts.list();
-        const connected = new Set(
-          hosts
-            .filter((available) => available.status === "connected")
-            .map((available) => available.id),
-        );
-        for (const hostId of [...probed]) {
-          if (!connected.has(hostId)) probed.delete(hostId);
+  // Low-memory npx mode keeps the probe code and declarations intact but does
+  // not keep a plugin worker awake for periodic fork-capability CLI probes.
+  if (isLowMemoryMode()) {
+    room.log.info(
+      "ACP capability probe deferred in BB_CLOUDROOM_LOW_MEMORY mode",
+    );
+  } else {
+    room.background.service("acp-capability-probe", {
+      async start(signal: AbortSignal): Promise<void> {
+        const probed = new Set<string>();
+        while (!signal.aborted) {
+          const hosts = await room.sdk.hosts.list();
+          const connected = new Set(
+            hosts
+              .filter((available) => available.status === "connected")
+              .map((available) => available.id),
+          );
+          for (const hostId of [...probed]) {
+            if (!connected.has(hostId)) probed.delete(hostId);
+          }
+          for (const hostId of connected) {
+            if (signal.aborted || probed.has(hostId)) continue;
+            probed.add(hostId);
+            await probeAgents(hostId, signal);
+          }
+          if (signal.aborted) break;
+          await sleepUntilAbort(HOST_POLL_INTERVAL_MS, signal);
         }
-        for (const hostId of connected) {
-          if (signal.aborted || probed.has(hostId)) continue;
-          probed.add(hostId);
-          await probeAgents(hostId, signal);
-        }
-        if (signal.aborted) break;
-        await sleepUntilAbort(HOST_POLL_INTERVAL_MS, signal);
-      }
-    },
-  });
+      },
+    });
+  }
 
   room.onDispose(() => {
     for (const [, entry] of registered) {

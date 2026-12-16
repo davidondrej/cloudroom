@@ -35,6 +35,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isLoopbackHostname } from "./loopback.js";
 
 export const CALLER_TOKEN_HEADER = "x-cloudroom-caller";
+export const CALLER_TOKEN_COOKIE = "cloudroom_caller";
+export const BROWSER_AUTH_PATH = "/auth/browser";
+export const CALLER_AUTH_MODES = ["local", "required"] as const;
+export type CallerAuthMode = (typeof CALLER_AUTH_MODES)[number];
+export const DEFAULT_CALLER_AUTH_MODE: CallerAuthMode = "required";
 export const CALLER_PROOF_STATUS_HEADER = "x-cloudroom-caller-proof";
 export const CALLER_PROOF_REQUIRED_CODE = "caller_proof_required";
 const CALLER_PROOF_REFUSED =
@@ -57,6 +62,21 @@ export const SERVER_PROOF_HEADER = "x-cloudroom-server-proof";
 const SERVER_KEY_FILE_NAME = "server-key";
 const SERVER_KEY_PATTERN = /^[0-9a-f]{64}$/u;
 const SERVER_CHALLENGE_PATTERN = /^[0-9a-f]{64}$/u;
+
+const REDACTED = "[redacted]";
+const CALLER_PROOF_URL = /https?:\/\/[^\s"'<>]*\/auth\/browser\?[^\s"'<>]*/giu;
+const CALLER_COOKIE = /(cloudroom_caller=)[^\s;,)"']+/giu;
+const CALLER_HEADER = /(x-cloudroom-caller\s*:\s*)[^\s,;"']+/giu;
+const PROOF_CLAIM = /([?&]claim=)[^&\s"'<>]+/giu;
+
+/** Keeps caller tokens, cookies, proof claims, and full proof URLs out of logs and error lines (H33). */
+export function redactCallerCredentials(text: string): string {
+  return text
+    .replace(CALLER_PROOF_URL, REDACTED)
+    .replace(CALLER_COOKIE, `$1${REDACTED}`)
+    .replace(CALLER_HEADER, `$1${REDACTED}`)
+    .replace(PROOF_CLAIM, `$1${REDACTED}`);
+}
 
 const PROOF_MAX_AGE_MS = 30_000;
 const STALE_PROOF_FILE_MS = 2 * PROOF_MAX_AGE_MS;
@@ -922,6 +942,47 @@ export function isLocalCallerProofTarget(baseUrl: string): boolean {
     return url.protocol === "http:" && isLoopbackHostname(url.hostname);
   } catch {
     return false;
+  }
+}
+
+export interface StartLocalCallerProofArgs {
+  baseUrl: string;
+  fetch?: typeof fetch;
+  proofPath?: string;
+  signal?: AbortSignal;
+}
+
+// Starts a proof and leaves it open for someone else to redeem, such as the
+// browser sign-in route the launcher prints. It writes the proof file the
+// server checks, but never finishes the proof or removes the file.
+export async function startLocalCallerProof(
+  args: StartLocalCallerProofArgs,
+): Promise<StartedCallerProof | null> {
+  if (!isLocalCallerProofTarget(args.baseUrl)) return null;
+  const fetchImpl = args.fetch ?? fetch;
+  try {
+    const startResponse = await fetchImpl(
+      new URL(args.proofPath ?? SERVER_CALLER_PROOF_PATH, args.baseUrl),
+      {
+        body: JSON.stringify({}),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+        redirect: "error",
+        ...(args.signal ? { signal: args.signal } : {}),
+      },
+    );
+    if (!startResponse.ok) return null;
+    const started = parseStartedProof(await startResponse.json(), false);
+    if (started === null || !(await isOwnedDirectory(started.directory))) {
+      return null;
+    }
+    await writeFile(join(started.directory, started.id), started.id, {
+      flag: "wx",
+      mode: 0o600,
+    });
+    return started;
+  } catch {
+    return null;
   }
 }
 

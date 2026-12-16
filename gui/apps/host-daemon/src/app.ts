@@ -59,6 +59,7 @@ import {
   type HostWatcher,
 } from "@cloudroom/host-watcher";
 import { PluginHostManager } from "./plugin-host-manager.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import { writeMachineSuspensionMarker } from "./suspension-marker.js";
 
 interface SessionState {
@@ -67,8 +68,22 @@ interface SessionState {
 
 const INTERACTIVE_INTERRUPT_RETRY_DELAY_MS = 1_000;
 const INTERACTIVE_INTERRUPT_MAX_WAIT_MS = 10_000;
-const IDLE_PROVIDER_SESSION_REAP_AFTER_MS = 30 * 60 * 1000;
-const IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_IDLE_PROVIDER_SESSION_REAP_AFTER_MS = 30 * 60 * 1000;
+const DEFAULT_IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS = 5 * 60 * 1000;
+const LOW_MEMORY_IDLE_PROVIDER_SESSION_REAP_AFTER_MS = 2 * 60 * 1000;
+const LOW_MEMORY_IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS = 30 * 1000;
+
+function idleProviderSessionReapAfterMs(): number {
+  return isCloudroomLowMemoryMode()
+    ? LOW_MEMORY_IDLE_PROVIDER_SESSION_REAP_AFTER_MS
+    : DEFAULT_IDLE_PROVIDER_SESSION_REAP_AFTER_MS;
+}
+
+function idleProviderSessionReapIntervalMs(): number {
+  return isCloudroomLowMemoryMode()
+    ? LOW_MEMORY_IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS
+    : DEFAULT_IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS;
+}
 const RUNTIME_SHELL_ENV_REFRESH_TTL_MS = 10_000;
 
 type RuntimeShellEnv = NonNullable<AgentRuntimeOptions["shellEnv"]>;
@@ -167,7 +182,7 @@ export function startIdleProviderSessionReaper(
     running = true;
     void args.runtimeManager
       .reapIdleProviderSessions({
-        idleForMs: IDLE_PROVIDER_SESSION_REAP_AFTER_MS,
+        idleForMs: idleProviderSessionReapAfterMs(),
         nowMs: args.nowMs(),
         ...(args.keepsSession ? { keepsSession: args.keepsSession } : {}),
       })
@@ -199,7 +214,7 @@ export function startIdleProviderSessionReaper(
       .finally(() => {
         running = false;
       });
-  }, IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS);
+  }, idleProviderSessionReapIntervalMs());
   timer.unref();
   return {
     stop() {

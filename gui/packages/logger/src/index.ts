@@ -11,6 +11,7 @@ import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { isatty } from "node:tty";
 import { styleText } from "node:util";
+import { redactCallerCredentials } from "@cloudroom/config/caller-proof";
 import { loadLoggerConfig } from "@cloudroom/config/logger";
 
 interface CreateLoggerOptions {
@@ -50,6 +51,56 @@ const LEVEL_VALUES: Record<string, number> = {
 };
 const hasOwn = (value: object, key: string) =>
   Object.prototype.hasOwnProperty.call(value, key);
+
+const REDACTED = "[redacted]";
+
+function isSensitiveLogKey(key: string): boolean {
+  const normalized = key.toLowerCase();
+  return (
+    normalized === "token" ||
+    normalized === "authorization" ||
+    normalized === "cookie" ||
+    normalized === "set-cookie" ||
+    normalized === "x-cloudroom-caller" ||
+    /(?:caller|proof).*(?:token|claim|url)/u.test(normalized)
+  );
+}
+
+function redactText(text: string): string {
+  return redactCallerCredentials(text);
+}
+
+// Keeps caller credentials out of logs and error lines (H33). Only redact by
+// key or by the shapes our own proof URL, cookie, and header use, so unrelated
+// high-entropy values stay debuggable.
+function redactLogValue(
+  value: unknown,
+  key = "",
+  seen = new WeakSet<object>(),
+): unknown {
+  if (typeof value === "string") {
+    return isSensitiveLogKey(key) ? REDACTED : redactText(value);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    return value.map((item) => redactLogValue(item, key, seen));
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  seen.add(value);
+  const redacted: Record<string, unknown> = {};
+  for (const name of Object.keys(value)) {
+    redacted[name] = redactLogValue(
+      (value as Record<string, unknown>)[name],
+      name,
+      seen,
+    );
+  }
+  return redacted;
+}
 
 // pino's string escaping: only quotes and backslashes, unless there is a
 // control character or the string is long.
@@ -210,7 +261,7 @@ function bindingsJson(bindings: Record<string, unknown>): string {
     if (["level", "serializers", "formatters", "customLevels"].includes(key))
       continue;
     if (key === "err" || key === "error") value = serializeError(value);
-    const text = stringify(value);
+    const text = stringify(redactLogValue(value, key));
     if (text !== undefined) out += `,${asString(key)}:${text}`;
   }
   return out;
@@ -244,10 +295,10 @@ function formatRecord(
     let value: unknown = (fields as Record<string, unknown>)[key];
     if (!hasOwn(fields as object, key) || value === undefined) continue;
     if (key === "err" || key === "error") value = serializeError(value);
-    const text = fieldJson(value);
+    const text = fieldJson(redactLogValue(value, key));
     if (text !== undefined) line += `,${asString(key)}:${text}`;
   }
-  const msg = fieldJson(message);
+  const msg = fieldJson(redactLogValue(message));
   if (msg !== undefined) line += `,"msg":${msg}`;
   return `${line}}\n`;
 }

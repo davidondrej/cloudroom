@@ -50,12 +50,14 @@ import { userExecutableProcessOptions } from "./user-executable-env.js";
 import { captureEnvironmentHookScripts } from "./environment-hook-scripts.js";
 import { runSetupScript } from "./environment-lifecycle-script.js";
 import { runInSerialLane } from "./serial-lane.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 
 type StopWatching = () => void | Promise<void>;
 
 const STOP_WATCHING: StopWatching = () => undefined;
 const PROVIDER_MAINTENANCE_WORKSPACE_DIR = "provider-maintenance-workspace";
 const PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS = 60_000;
+const LOW_MEMORY_PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS = 10_000;
 const PROVIDER_PROCESS_EXIT_DETAIL_MAX_LENGTH = 4000;
 
 interface RuntimeSkillConfig {
@@ -926,7 +928,9 @@ export class RuntimeManager {
 
     const timeoutMs =
       this.options.providerMaintenanceIdleTimeoutMs ??
-      PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS;
+      (isCloudroomLowMemoryMode()
+        ? LOW_MEMORY_PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS
+        : PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS);
     this.providerMaintenanceIdleTimer = setTimeout(() => {
       this.providerMaintenanceIdleTimer = null;
       if (this.providerMaintenanceActiveRequests > 0) return;
@@ -995,12 +999,26 @@ export class RuntimeManager {
   ): Promise<TResult> {
     this.clearProviderMaintenanceIdleTimer();
     this.providerMaintenanceActiveRequests += 1;
+    let runtime: AgentRuntime | null = null;
     try {
-      const runtime = await this.ensureProviderMaintenanceRuntime(args);
+      runtime = await this.ensureProviderMaintenanceRuntime(args);
       return await request(runtime);
     } finally {
       this.providerMaintenanceActiveRequests -= 1;
-      if (this.providerMaintenanceActiveRequests === 0) {
+      if (this.providerMaintenanceActiveRequests === 0 && runtime !== null) {
+        if (isCloudroomLowMemoryMode()) {
+          try {
+            await runtime.shutdownIdleMaintenanceProviders?.();
+          } catch (error) {
+            this.options.logger?.warn(
+              { err: error },
+              "Failed to release idle provider maintenance bridges",
+            );
+          }
+        } else {
+          this.scheduleProviderMaintenanceIdleShutdown();
+        }
+      } else if (this.providerMaintenanceActiveRequests === 0) {
         this.scheduleProviderMaintenanceIdleShutdown();
       }
     }

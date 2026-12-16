@@ -381,6 +381,9 @@ export interface AgentRuntime {
 
   listRunningProviders(): string[];
 
+  /** Releases maintenance-only provider bridges while preserving provider sessions that own threads. */
+  shutdownIdleMaintenanceProviders?(): Promise<void>;
+
   /** Sends a provider's newer skill catalog to its running bridges and to later ones (#4264). */
   configureSkillRoots?(args: {
     providerId: string;

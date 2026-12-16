@@ -35,6 +35,7 @@ import {
   type PluginSourceSelection,
 } from "@cloudroom/server-contract";
 import type { TelemetryEvent } from "../system/telemetry.js";
+import { isCloudroomLowMemoryMode } from "../system/low-memory-mode.js";
 import { resolveSelectedSubdirectory } from "./collection-manifest.js";
 import {
   isCommitSha,
@@ -743,6 +744,10 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
         (bundled.alwaysEnabled === true && !existing.enabled) ||
         restore
       ) {
+        const defaultEnabled =
+          bundled.name === "keep-awake" && isCloudroomLowMemoryMode()
+            ? false
+            : bundled.defaultEnabled;
         upsertInstalledPlugin(deps.db, {
           id: manifest.id,
           source,
@@ -756,8 +761,8 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
           enabled:
             bundled.alwaysEnabled === true ||
             (restore
-              ? bundled.defaultEnabled
-              : (existing?.enabled ?? bundled.defaultEnabled)),
+              ? defaultEnabled
+              : (existing?.enabled ?? defaultEnabled)),
         });
       }
     }

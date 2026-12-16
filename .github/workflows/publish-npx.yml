@@ -1,0 +1,916 @@
+# Channels:
+# - stable `latest`: published only by a manual workflow_dispatch with
+#   dry_run=false and approve_latest=true, after explicit user approval.
+#   Scheduled and automated runs can never reach `latest`.
+# - nightly `nightly`: published from the exact commit that sync-upstream.yml
+#   just merged. A successful publish moves the lightweight `nightly-latest`
+#   Git tag to that commit.
+#
+# Flow (GitHub Actions cron uses UTC; IST is Asia/Calcutta):
+# - sync-upstream.yml runs on a 24-hour self-dispatch chain (the daily cron is
+#   a backup). It merges upstream main into npx, pushes, then dispatches this
+#   workflow with commit_sha=<exact merge SHA>, npm_tag=nightly, dry_run=false,
+#   automated=true.
+# - This workflow resolves that SHA in `prepare`, checks nightly-latest, and
+#   skips build/publish when the tag already points at it.
+# - The 03:00 UTC (08:30 IST) schedule is a fallback safety net.
+#
+# Build, smoke, and publish always check out the resolved commit; GITHUB_SHA
+# is the dispatching ref tip and is never used as the build identity.
+name: Publish cloudroom-npx
+
+on:
+  workflow_dispatch:
+    inputs:
+      npm_tag:
+        description: npm dist-tag
+        type: choice
+        options: [latest, nightly]
+        default: latest
+      dry_run:
+        description: Build, smoke, and upload only
+        type: boolean
+        default: true
+      approve_latest:
+        description: Explicit approval to publish stable latest (also requires dry_run=false)
+        type: boolean
+        default: false
+      commit_sha:
+        description: Exact 40-character commit SHA to publish (optional)
+        type: string
+        required: false
+        default: ""
+      automated:
+        description: Set by sync-upstream; skip when nightly-latest already matches
+        type: boolean
+        default: false
+  schedule:
+    # GitHub Actions cron is UTC. This is a fallback only: the normal path is
+    # the sync chain dispatching the exact commit. Stable `latest` is
+    # manual-only (workflow_dispatch with dry_run=false); it has no schedule.
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+# Every nightly run (scheduled, manual, or automated) shares one group so two
+# runs cannot move the nightly tag at once. Stable runs use a per-run group and
+# never wait on the nightly cron.
+concurrency:
+  group: publish-npx-${{ (github.event_name == 'schedule' || inputs.npm_tag == 'nightly') && 'nightly' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_NPM_TAG: ${{ github.event_name == 'schedule' && 'nightly' || inputs.npm_tag }}
+  RELEASE_DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+  RELEASE_AUTOMATED: ${{ github.event_name == 'schedule' && 'true' || inputs.automated }}
+  RELEASE_APPROVE_LATEST: ${{ github.event_name == 'schedule' && 'false' || inputs.approve_latest }}
+
+jobs:
+  prepare:
+    name: Resolve the publish target
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit_sha: ${{ steps.target.outputs.commit_sha }}
+      short_sha: ${{ steps.target.outputs.short_sha }}
+      skip: ${{ steps.target.outputs.skip }}
+      reason: ${{ steps.target.outputs.reason }}
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the exact commit and check nightly-latest
+        id: target
+        env:
+          INPUT_SHA: ${{ inputs.commit_sha }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          AUTOMATED: ${{ env.RELEASE_AUTOMATED }}
+          DRY_RUN: ${{ env.RELEASE_DRY_RUN }}
+          APPROVE_LATEST: ${{ env.RELEASE_APPROVE_LATEST }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" --prune
+
+          if [ -n "${INPUT_SHA}" ]; then
+            bash .github/scripts/nightly-release-gates.sh exact-sha "${INPUT_SHA}"
+            target="${INPUT_SHA}"
+          elif [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            # Scheduled fallback builds the current default-branch tip.
+            target="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+          else
+            # Manual dispatch without commit_sha builds the dispatched ref.
+            target="${GITHUB_SHA}"
+          fi
+
+          if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+            echo "::error::Commit ${target} is not present after checkout."
+            exit 1
+          fi
+          target="$(git rev-parse "${target}^{commit}")"
+
+          if ! git merge-base --is-ancestor "${target}" "origin/${DEFAULT_BRANCH}"; then
+            echo "::error::Commit ${target} is not an ancestor of origin/${DEFAULT_BRANCH}; refusing to publish it."
+            exit 1
+          fi
+
+          # Scheduled and automated runs are nightly-only. A real stable publish
+          # additionally needs a manual dispatch, dry_run=false, and an explicit
+          # approve_latest=true from the person who approved the release.
+          bash .github/scripts/nightly-release-gates.sh channel \
+            "${GITHUB_EVENT_NAME}" "${NPM_TAG}" "${AUTOMATED}"
+          if [ "${NPM_TAG}" = "latest" ] && [ "${DRY_RUN}" = "false" ]; then
+            bash .github/scripts/nightly-release-gates.sh stable-approval \
+              "${GITHUB_EVENT_NAME}" "${NPM_TAG}" "${DRY_RUN}" "${APPROVE_LATEST}" "${AUTOMATED}"
+          fi
+
+          tag_error="$(mktemp)"
+          tag_sha=""
+          if tag_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/nightly-latest" \
+            --jq '.object.sha' 2>"${tag_error}")"; then
+            :
+          elif grep -q 'HTTP 404' "${tag_error}"; then
+            tag_sha=""
+          else
+            cat "${tag_error}" >&2
+            echo "::error::Could not read the nightly-latest tag."
+            exit 1
+          fi
+
+          if [ "${NPM_TAG}" = "nightly" ] && [ -n "${tag_sha}" ]; then
+            compare_status="$(gh api \
+              "repos/${GH_REPO}/compare/${tag_sha}...${target}" \
+              --jq '.status')"
+            bash .github/scripts/nightly-release-gates.sh tag-direction \
+              "${compare_status}" "${tag_sha}" "${target}"
+          fi
+
+          skip="false"
+          reason="manual or non-nightly publish"
+          if [ "${NPM_TAG}" = "nightly" ] && [ "${AUTOMATED}" = "true" ]; then
+            if [ "${tag_sha}" = "${target}" ]; then
+              skip="true"
+              reason="nightly-latest already points at ${target}"
+            else
+              reason="nightly-latest is ${tag_sha:-missing}; target is ${target}"
+            fi
+          fi
+
+          short_sha="$(git rev-parse --short=12 "${target}")"
+          {
+            echo "## Publish target"
+            echo
+            echo "- commit: \`${target}\`"
+            echo "- short: \`${short_sha}\`"
+            echo "- npm tag: \`${NPM_TAG}\`"
+            echo "- automated: \`${AUTOMATED}\`"
+            echo "- nightly-latest: \`${tag_sha:-missing}\`"
+            echo "- skip: \`${skip}\` (${reason})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "commit_sha=${target}"
+            echo "short_sha=${short_sha}"
+            echo "skip=${skip}"
+            echo "reason=${reason}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-smoke:
+    name: Build and smoke
+    needs: prepare
+    # Forks inherit the schedule. Skip scheduled builds unless the repository
+    # opted in with ENABLE_NIGHTLY=true; manual dispatch still works everywhere.
+    # Also skip when the exact commit already produced the live nightly.
+    if: >-
+      ${{ needs.prepare.outputs.skip != 'true'
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tarball_name: ${{ steps.pack.outputs.tarball_name }}
+    steps:
+      - name: Checkout the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: gui/.nvmrc
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          package_json_file: gui/package.json
+          cache: true
+          cache_dependency_path: gui/pnpm-lock.yaml
+          run_install: false
+
+      - name: Restore Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install dependencies
+        working-directory: gui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Cloudroom
+        working-directory: gui
+        run: pnpm exec turbo run build --filter=room-runtime
+
+      - name: Build the Rust core
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -euo pipefail
+          rustup default stable
+          cargo build --release --locked --manifest-path core/Cargo.toml
+          ./core/target/release/cloudroom --version
+
+      - name: Smoke source build
+        working-directory: gui
+        run: pnpm --filter room-runtime smoke:boot
+
+      - name: Resolve the package version
+        id: version
+        working-directory: gui
+        run: |
+          set -euo pipefail
+          # Scheduled runs can only use the nightly path, and the nightly path
+          # can never silently fall back to the stable release version.
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$RELEASE_NPM_TAG" != "nightly" ]; then
+            echo "::error::Scheduled runs must target the nightly tag, got ${RELEASE_NPM_TAG}."
+            exit 1
+          fi
+          if [ "$RELEASE_NPM_TAG" = "nightly" ]; then
+            version="$(node packages/room-runtime/npx/prepare-nightly-version.mjs --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")"
+            case "$version" in
+              *-nightly.*.*) ;;
+              *) echo "::error::Nightly version ${version} is not a nightly prerelease."; exit 1 ;;
+            esac
+            if [ "$version" = "$(node -p "require('./packages/room-runtime/npx/release.json').version")" ]; then
+              echo "::error::Nightly version ${version} must differ from the stable release version."
+              exit 1
+            fi
+          else
+            version="$(node -p "require('./packages/room-runtime/npx/release.json').version")"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "PACKAGE_VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Using cloudroom-npx version ${version} with npm tag ${RELEASE_NPM_TAG}"
+
+      - name: Stage the package
+        working-directory: gui
+        run: node packages/room-runtime/npx/stage-package.mjs --version "$PACKAGE_VERSION"
+
+      - name: Pack the tarball
+        id: pack
+        working-directory: gui/packages/room-runtime/dist-publish
+        run: |
+          set -euo pipefail
+          npm pack --json > pack.json
+          tarball_name="$(node -e 'const fs = require("node:fs"); const [entry] = JSON.parse(fs.readFileSync("pack.json", "utf8")); process.stdout.write(entry.filename);')"
+          test -f "$tarball_name"
+          tarball_path="${GITHUB_WORKSPACE}/gui/packages/room-runtime/dist-publish/${tarball_name}"
+          tarball_size="$(stat -c %s "$tarball_path")"
+          {
+            echo "tarball_name=${tarball_name}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "TARBALL_PATH=${tarball_path}"
+            echo "TARBALL_NAME=${tarball_name}"
+            echo "TARBALL_SIZE=${tarball_size}"
+          } >> "$GITHUB_ENV"
+          ls -l "$tarball_path"
+
+      - name: Smoke the tarball on Node 22
+        working-directory: gui
+        run: node packages/room-runtime/npx/smoke-tarball.mjs "$TARBALL_PATH"
+
+      - name: Summarize
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          TARBALL_NAME: ${{ steps.pack.outputs.tarball_name }}
+          TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          size_mib="$(node -e 'process.stdout.write((Number(process.argv[1]) / 1024 / 1024).toFixed(1))' "$TARBALL_SIZE")"
+          {
+            echo "## cloudroom-npx build"
+            echo
+            echo "- version: \`$VERSION\`"
+            echo "- npm tag: \`$NPM_TAG\`"
+            echo "- commit: \`$TARGET_SHA\`"
+            echo "- tarball: \`$TARBALL_NAME\`"
+            echo "- size: ${TARBALL_SIZE} bytes (${size_mib} MiB)"
+            echo "- node: \`$(node --version)\`"
+            echo "- rust: \`$(rustc --version)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cloudroom-npx-${{ steps.version.outputs.version }}
+          path: gui/packages/room-runtime/dist-publish/${{ steps.pack.outputs.tarball_name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke-nightly:
+    name: Lifecycle smoke (Node ${{ matrix.node }})
+    needs: [prepare, build-and-smoke]
+    if: >-
+      ${{ needs.prepare.outputs.skip != 'true'
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js ${{ matrix.node }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Require a non-root runner
+        shell: bash
+        run: |
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "::error::The release lifecycle smoke must run as a non-root user; refusing uid 0."
+            exit 1
+          fi
+
+      - name: Download the tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloudroom-npx-${{ needs.build-and-smoke.outputs.version }}
+          path: artifact
+
+      - name: Install Playwright and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          pw_dir="${RUNNER_TEMP}/cloudroom-playwright"
+          npm install --prefix "$pw_dir" --no-audit --no-fund playwright
+          PLAYWRIGHT_BROWSERS_PATH="${RUNNER_TEMP}/cloudroom-playwright-browsers" \
+            "$pw_dir/node_modules/.bin/playwright" install --with-deps chromium
+          {
+            echo "PLAYWRIGHT_MODULE=${pw_dir}/node_modules/playwright"
+            echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/cloudroom-playwright-browsers"
+          } >> "$GITHUB_ENV"
+
+      - name: Run the lifecycle smoke
+        shell: bash
+        env:
+          CLOUDROOM_SMOKE_REQUIRE_BROWSER: "1"
+        run: |
+          set -euo pipefail
+          tarball="$(find artifact -name '*.tgz' -print -quit)"
+          if [ -z "$tarball" ]; then
+            echo "::error::Downloaded artifact does not contain a .tgz"
+            exit 1
+          fi
+          artifacts="${RUNNER_TEMP}/cloudroom-smoke-nightly"
+          mkdir -p "$artifacts"
+          echo "Lifecycle smoke for ${tarball} with Node $(node --version) as $(id -un) (uid $(id -u))"
+          node gui/packages/room-runtime/npx/smoke-nightly.mjs \
+            --artifacts-dir "$artifacts" \
+            "$tarball" 2>&1 | tee "smoke-nightly-node${{ matrix.node }}.log"
+
+      - name: Upload lifecycle logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: smoke-nightly-node${{ matrix.node }}-failure-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cloudroom-smoke-nightly
+            smoke-nightly-node${{ matrix.node }}.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: [prepare, build-and-smoke, smoke-nightly]
+    # Equivalent to RELEASE_DRY_RUN == 'false' plus the fork guard: scheduled
+    # runs always target nightly and publish for real, while manual runs need
+    # dry_run=false. The env context is not available in a job-level if.
+    if: >-
+      ${{ (github.event_name == 'schedule' || inputs.dry_run == false)
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true')
+      && (inputs.npm_tag != 'latest'
+          || (github.event_name == 'workflow_dispatch'
+              && inputs.approve_latest == true
+              && inputs.automated == false)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm-release
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Validate the publish gate
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          DRY_RUN: ${{ env.RELEASE_DRY_RUN }}
+          APPROVE_LATEST: ${{ env.RELEASE_APPROVE_LATEST }}
+          AUTOMATED: ${{ env.RELEASE_AUTOMATED }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/nightly-release-gates.sh publish \
+            "${GITHUB_EVENT_NAME}" "${NPM_TAG}" "${DRY_RUN}" "${APPROVE_LATEST}" "${AUTOMATED}"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: gui/.nvmrc
+
+      - name: Download the tested tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloudroom-npx-${{ needs.build-and-smoke.outputs.version }}
+          path: artifact
+
+      - name: Validate the release version and tag
+        id: version
+        working-directory: gui
+        env:
+          VERSION: ${{ needs.build-and-smoke.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_DRY_RUN" != "false" ]; then
+            echo "::error::Refusing to publish: RELEASE_DRY_RUN is ${RELEASE_DRY_RUN}, expected false."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$NPM_TAG" != "nightly" ]; then
+            echo "::error::Scheduled runs may only publish the nightly channel; refusing tag ${NPM_TAG}."
+            exit 1
+          fi
+          node - "$VERSION" "$NPM_TAG" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" <<'NODE'
+          const [version, npmTag, runId, runAttempt] = process.argv.slice(2);
+          const semver =
+            /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+          if (!semver.test(version)) {
+            console.error(`::error::Release version is not valid semver: ${version}`);
+            process.exit(1);
+          }
+          if (npmTag !== "latest" && npmTag !== "nightly") {
+            console.error(`::error::Unsupported npm tag: ${npmTag}`);
+            process.exit(1);
+          }
+          if (npmTag === "nightly") {
+            const nightly = /-nightly\.([1-9]\d*)\.([1-9]\d*)$/.exec(version);
+            if (nightly === null) {
+              console.error(`::error::The nightly tag requires a -nightly.<number>.<number> prerelease, got ${version}.`);
+              process.exit(1);
+            }
+            if (nightly[1] !== runId || nightly[2] !== runAttempt) {
+              console.error(`::error::Nightly version ${version} does not match run ${runId} attempt ${runAttempt}.`);
+              process.exit(1);
+            }
+          } else if (version.includes("-")) {
+            console.error(`::error::Refusing to publish prerelease ${version} with the latest tag.`);
+            process.exit(1);
+          }
+          NODE
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "PACKAGE_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Using cloudroom-npx version ${VERSION} with npm tag ${NPM_TAG}."
+
+      - name: Check the version is not already on npm
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          set +e
+          view_output="$(npm view "cloudroom-npx@${VERSION}" version 2>&1)"
+          view_status=$?
+          set -e
+          if [ "$view_status" -eq 0 ] && [ -n "$view_output" ]; then
+            echo "::error::cloudroom-npx@${VERSION} already exists on npm; refusing to republish."
+            exit 1
+          fi
+          if [ "$view_status" -ne 0 ] && ! grep -qiE 'E404|no match(ing)? version|is not in this registry' <<<"$view_output"; then
+            echo "::error::Could not query npm for cloudroom-npx@${VERSION}: ${view_output}"
+            exit 1
+          fi
+          echo "cloudroom-npx@${VERSION} is not on npm yet."
+
+      - name: Validate the downloaded tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mapfile -t tarballs < <(find artifact -name '*.tgz' -print)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one .tgz in the artifact, found ${#tarballs[@]}."
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          expected="cloudroom-npx-${VERSION}.tgz"
+          actual="$(basename "$tarball")"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Tarball name ${actual} does not match release version ${VERSION} (expected ${expected})."
+            exit 1
+          fi
+          # Absolute path: a bare relative path like artifact/foo.tgz is parsed
+          # by npm as a GitHub user/repo shorthand, not as a tarball file.
+          echo "TARBALL_PATH=$(realpath "$tarball")" >> "$GITHUB_ENV"
+          echo "TARBALL_NAME=${actual}" >> "$GITHUB_ENV"
+          echo "Publishing ${actual}."
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN is not set in the npm-release environment."
+            exit 1
+          fi
+          case "$NPM_TAG" in
+            latest)
+              case "$PACKAGE_VERSION" in
+                *-*) echo "::error::Refusing to publish prerelease ${PACKAGE_VERSION} with latest."; exit 1 ;;
+              esac
+              ;;
+            nightly)
+              case "$PACKAGE_VERSION" in
+                *-nightly.*.*) ;;
+                *) echo "::error::Nightly publish requires a nightly prerelease, got ${PACKAGE_VERSION}."; exit 1 ;;
+              esac
+              ;;
+            *) echo "::error::Unsupported npm tag: ${NPM_TAG}"; exit 1 ;;
+          esac
+          npmrc="$(mktemp)"
+          trap 'rm -f "$npmrc"' EXIT
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > "$npmrc"
+          NPM_CONFIG_USERCONFIG="$npmrc" npm publish "$TARBALL_PATH" --tag "$NPM_TAG" --registry https://registry.npmjs.org
+
+      - name: Summarize the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # Show both channels. The stable query is best-effort so a nightly
+          # publish never fails just because `latest` cannot be read.
+          stable_latest="$(npm view cloudroom-npx@latest version 2>/dev/null || echo "unavailable")"
+          nightly_version="$(npm view cloudroom-npx@nightly version 2>/dev/null || echo "unavailable")"
+          if [ -z "$stable_latest" ]; then
+            stable_latest="unavailable"
+          fi
+          if [ -z "$nightly_version" ]; then
+            nightly_version="unavailable"
+          fi
+          if [ "$NPM_TAG" = "latest" ]; then
+            stable_latest="$VERSION"
+          elif [ "$NPM_TAG" = "nightly" ]; then
+            nightly_version="$VERSION"
+          fi
+          {
+            echo "## cloudroom-npx release"
+            echo
+            echo "- version: \`$VERSION\`"
+            echo "- npm tag: \`$NPM_TAG\`"
+            echo "- commit: \`$TARGET_SHA\`"
+            echo "- tarball: \`$TARBALL_NAME\`"
+            echo ""
+            echo "- stable latest: \`${stable_latest}\`"
+            echo "- nightly: \`${nightly_version}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-publish:
+    name: Verify the npm release
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: write   # move the nightly-latest tag
+    env:
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+    steps:
+      - name: Checkout the release gate scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Verify the version and dist-tag on npm
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 240); do
+            version_out="$(npm view "cloudroom-npx@${VERSION}" version --json 2>/tmp/verify-version.err || true)"
+            tag_out="$(npm view "cloudroom-npx@${NPM_TAG}" version dist-tags --json 2>/tmp/verify-tag.err || true)"
+            if [ "$version_out" = "\"${VERSION}\"" ] && node -e '
+              const data = JSON.parse(process.argv[1]);
+              const version = process.argv[2];
+              const tag = process.argv[3];
+              process.exit(data.version === version && data["dist-tags"] && data["dist-tags"][tag] === version ? 0 : 1);
+            ' "$tag_out" "$VERSION" "$NPM_TAG" 2>/dev/null; then
+              echo "cloudroom-npx@${VERSION} is live on npm tag ${NPM_TAG}."
+              npm view cloudroom-npx version dist-tags --json
+              exit 0
+            fi
+            echo "Registry has not exposed cloudroom-npx@${VERSION} on tag ${NPM_TAG} yet; retrying (${attempt}/240)."
+            sleep 10
+          done
+          cat /tmp/verify-version.err || true
+          cat /tmp/verify-tag.err || true
+          echo "::error::Timed out after 40 minutes waiting for cloudroom-npx@${VERSION} to appear on npm tag ${NPM_TAG}."
+          exit 1
+
+      - name: Move the nightly-latest tag
+        if: ${{ env.RELEASE_NPM_TAG == 'nightly' && env.RELEASE_DRY_RUN == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          tag="nightly-latest"
+          api="repos/${GH_REPO}/git"
+          tag_error="$(mktemp)"
+          current_sha=""
+          if current_sha="$(gh api "${api}/ref/tags/${tag}" --jq '.object.sha' 2>"${tag_error}")"; then
+            :
+          elif grep -q 'HTTP 404' "${tag_error}"; then
+            current_sha=""
+          else
+            cat "${tag_error}" >&2
+            echo "::error::Could not read the ${tag} tag."
+            exit 1
+          fi
+          rm -f "${tag_error}"
+
+          if [ -n "${current_sha}" ]; then
+            if [ "${current_sha}" = "${TARGET_SHA}" ]; then
+              echo "${tag} already points at ${TARGET_SHA}; nothing to move."
+              exit 0
+            fi
+            compare_status="$(gh api \
+              "repos/${GH_REPO}/compare/${current_sha}...${TARGET_SHA}" \
+              --jq '.status')"
+            bash .github/scripts/nightly-release-gates.sh tag-direction \
+              "${compare_status}" "${current_sha}" "${TARGET_SHA}"
+          fi
+
+          moved=false
+          for attempt in 1 2 3; do
+            if gh api "${api}/ref/tags/${tag}" >/dev/null 2>&1; then
+              if gh api --method PATCH "${api}/refs/tags/${tag}" \
+                -f sha="${TARGET_SHA}" -F force=true >/dev/null; then
+                moved=true
+                break
+              fi
+            else
+              if gh api --method POST "${api}/refs" \
+                -f ref="refs/tags/${tag}" -f sha="${TARGET_SHA}" >/dev/null; then
+                moved=true
+                break
+              fi
+            fi
+            echo "Could not move ${tag} on attempt ${attempt}; retrying."
+            sleep "$((attempt * 5))"
+          done
+
+          if [ "${moved}" != "true" ]; then
+            echo "::error::Could not move ${tag} to ${TARGET_SHA}."
+            exit 1
+          fi
+
+          actual="$(gh api "${api}/ref/tags/${tag}" --jq '.object.sha')"
+          if [ "${actual}" != "${TARGET_SHA}" ]; then
+            echo "::error::${tag} points at ${actual}, expected ${TARGET_SHA}."
+            exit 1
+          fi
+          echo "${tag} -> ${TARGET_SHA}"
+
+      - name: Summarize both channels
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+        run: |
+          set -euo pipefail
+          # Best-effort channel visibility: a missing stable query must not fail
+          # a successful nightly publish (and vice versa).
+          stable_latest="$(npm view cloudroom-npx@latest version 2>/dev/null || echo "unavailable")"
+          nightly_version="$(npm view cloudroom-npx@nightly version 2>/dev/null || echo "unavailable")"
+          if [ -z "$stable_latest" ]; then
+            stable_latest="unavailable"
+          fi
+          if [ -z "$nightly_version" ]; then
+            nightly_version="unavailable"
+          fi
+          if [ "$NPM_TAG" = "latest" ]; then
+            stable_latest="$VERSION"
+          elif [ "$NPM_TAG" = "nightly" ]; then
+            nightly_version="$VERSION"
+          fi
+          {
+            echo "## cloudroom-npx verify summary"
+            echo
+            echo "- commit: \`$TARGET_SHA\`"
+            echo "- published npm tag: \`$NPM_TAG\`"
+            echo ""
+            echo "- stable latest: \`${stable_latest}\`"
+            echo "- nightly: \`${nightly_version}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  post-publish-health:
+    name: Post-publish health (nightly)
+    needs: [prepare, publish, verify-publish]
+    # Nightly only, after the npm version/tag verified. Stable `latest` is
+    # manual and out of scope here. The health job never moves a dist-tag, so a
+    # failed new nightly cannot roll the channel backwards.
+    if: >-
+      ${{ (github.event_name == 'schedule' || inputs.npm_tag == 'nightly')
+      && (github.event_name == 'schedule' || inputs.dry_run == false)
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      PACKAGE_VERSION: ${{ needs.publish.outputs.version }}
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+    steps:
+      - name: Checkout the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Require a non-root runner
+        shell: bash
+        run: |
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "::error::The post-publish health check must run as a non-root user; refusing uid 0."
+            exit 1
+          fi
+
+      - name: Install Playwright and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          pw_dir="${RUNNER_TEMP}/cloudroom-playwright"
+          npm install --prefix "$pw_dir" --no-audit --no-fund playwright
+          PLAYWRIGHT_BROWSERS_PATH="${RUNNER_TEMP}/cloudroom-playwright-browsers" \
+            "$pw_dir/node_modules/.bin/playwright" install --with-deps chromium
+          {
+            echo "PLAYWRIGHT_MODULE=${pw_dir}/node_modules/playwright"
+            echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/cloudroom-playwright-browsers"
+          } >> "$GITHUB_ENV"
+
+      - name: Pack the exact published version
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="${RUNNER_TEMP}/cloudroom-published"
+          mkdir -p "$published"
+          # npm can accept the publish metadata before the tarball is readable
+          # ("Your package is being processed"). Retry for up to 30 minutes so
+          # a slow registry propagation does not fail an otherwise good release.
+          deadline=$((SECONDS + 1800))
+          attempt=1
+          while true; do
+            rm -f "$published"/*.tgz
+            if npm pack --pack-destination "$published" "cloudroom-npx@${PACKAGE_VERSION}"; then
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::npm tarball for cloudroom-npx@${PACKAGE_VERSION} was not available within 30 minutes"
+              exit 1
+            fi
+            echo "npm tarball not available yet (attempt ${attempt}); retrying in 30s"
+            attempt=$((attempt + 1))
+            sleep 30
+          done
+          tarball="$(find "$published" -name '*.tgz' -print -quit)"
+          if [ -z "$tarball" ]; then
+            echo "::error::npm pack did not download cloudroom-npx@${PACKAGE_VERSION}"
+            exit 1
+          fi
+          echo "Downloaded published tarball ${tarball}"
+          echo "TARBALL_PATH=${tarball}" >> "$GITHUB_ENV"
+
+      - name: Run the post-publish lifecycle health check
+        shell: bash
+        env:
+          CLOUDROOM_SMOKE_REQUIRE_BROWSER: "1"
+        run: |
+          set -euo pipefail
+          artifacts="${RUNNER_TEMP}/cloudroom-post-publish-health"
+          mkdir -p "$artifacts"
+          echo "Post-publish health for cloudroom-npx@${PACKAGE_VERSION} with Node $(node --version) as $(id -un) (uid $(id -u))"
+          node gui/packages/room-runtime/npx/smoke-nightly.mjs \
+            --artifacts-dir "$artifacts" \
+            "$TARBALL_PATH" 2>&1 | tee post-publish-health.log
+
+      - name: Upload post-publish logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: post-publish-health-failure-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cloudroom-post-publish-health
+            post-publish-health.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  nightly-failure:
+    name: Open or update the nightly failure issue
+    needs: [prepare, build-and-smoke, smoke-nightly, publish, verify-publish, post-publish-health]
+    # One reporting job for every nightly failure. It runs after the failed job
+    # (and after post-publish health), only reports, and never publishes or
+    # moves a dist-tag/Git tag. Stable runs and forks stay untouched.
+    if: >-
+      ${{ always()
+      && (github.event_name == 'schedule' || inputs.npm_tag == 'nightly')
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true')
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read       # read the failed job logs for the issue body
+      issues: write       # open or update the single nightly-failure issue
+    env:
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RUN_ID: ${{ github.run_id }}
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      PACKAGE_VERSION: ${{ needs.publish.outputs.version }}
+      NEEDS_RESULTS: >-
+        prepare=${{ needs.prepare.result }}
+        build-and-smoke=${{ needs.build-and-smoke.result }}
+        smoke-nightly=${{ needs.smoke-nightly.result }}
+        publish=${{ needs.publish.result }}
+        verify-publish=${{ needs.verify-publish.result }}
+        post-publish-health=${{ needs.post-publish-health.result }}
+      ISSUE_TITLE: Cloudroom nightly pipeline failed
+      ISSUE_LABEL: nightly-failure
+    steps:
+      - name: Checkout the release gate scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .github/scripts/nightly-failure-issue.sh

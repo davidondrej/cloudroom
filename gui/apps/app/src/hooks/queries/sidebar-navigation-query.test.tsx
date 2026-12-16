@@ -1,17 +1,9 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import {
-  sidebarBootstrapResponseSchema,
-  type SidebarBootstrapResponse,
-} from "@cloudroom/server-contract";
+import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { request } from "@/lib/api";
-import {
-  MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT,
-  SIDEBAR_BOOTSTRAP_CACHE_KEY,
-  resetSidebarBootstrapCacheForTest,
-} from "@/lib/sidebar-bootstrap-cache";
+import { HttpError, request } from "@/lib/api";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { useSidebarNavigation } from "./sidebar-navigation-query";
@@ -36,6 +28,11 @@ vi.mock("@/hooks/useRealtimeSubscription", () => ({
   useThreadListRealtimeSubscription: vi.fn(),
 }));
 
+const SIDEBAR_CACHE_KEY = "room.sidebar-bootstrap.1";
+
+// H1/H38 regression: a reused browser profile must never render its cached
+// `hello` row, even while the live sidebar bootstrap is still in flight.
+
 const PERSONAL_PROJECT: SidebarBootstrapResponse["personalProject"] =
   makeProjectWithThreadsResponse({
     id: "proj_personal",
@@ -45,7 +42,7 @@ const PERSONAL_PROJECT: SidebarBootstrapResponse["personalProject"] =
     updatedAt: 1,
   });
 
-const BOOTSTRAP: SidebarBootstrapResponse = makeSidebarBootstrapResponse({
+const EMPTY_BOOTSTRAP: SidebarBootstrapResponse = makeSidebarBootstrapResponse({
   projects: [
     makeProjectWithThreadsResponse({
       id: "proj_felt",
@@ -58,127 +55,114 @@ const BOOTSTRAP: SidebarBootstrapResponse = makeSidebarBootstrapResponse({
   personalProject: PERSONAL_PROJECT,
 });
 
+const HELLO_BOOTSTRAP: SidebarBootstrapResponse = makeSidebarBootstrapResponse({
+  projects: [
+    makeProjectWithThreadsResponse({
+      id: "proj_felt",
+      kind: "standard",
+      name: "Felt walk",
+      createdAt: 1,
+      updatedAt: 1,
+      threads: [
+        makeThreadListEntry({
+          id: "thr_hello",
+          projectId: "proj_felt",
+          title: "hello",
+        }),
+      ],
+    }),
+  ],
+  personalProject: PERSONAL_PROJECT,
+});
+
 const pendingForever = () => new Promise<never>(() => {});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
+function sidebarTitles(data: SidebarBootstrapResponse | undefined): string[] {
+  if (!data) return [];
+  return [
+    ...data.projects.flatMap((project) =>
+      project.threads.map((thread) => thread.title ?? ""),
+    ),
+    ...data.personalProject.threads.map((thread) => thread.title ?? ""),
+  ];
+}
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   window.localStorage.clear();
-  resetSidebarBootstrapCacheForTest();
 });
 
 describe("useSidebarNavigation", () => {
-  it("replays the last bootstrap while the live one loads", async () => {
-    sidebarBootstrapResponseSchema.parse(BOOTSTRAP);
+  it("never shows a stored hello row while the live bootstrap is pending", async () => {
+    window.localStorage.setItem(SIDEBAR_CACHE_KEY, JSON.stringify(HELLO_BOOTSTRAP));
+    const live = deferred<SidebarBootstrapResponse>();
+    vi.mocked(request).mockImplementation(() => live.promise);
 
-    vi.mocked(request).mockResolvedValue(BOOTSTRAP);
-    const warmHarness = createQueryClientTestHarness();
-    const warm = renderHook(() => useSidebarNavigation(), {
-      wrapper: warmHarness.wrapper,
-    });
-    await waitFor(() => expect(warm.result.current.data).toEqual(BOOTSTRAP));
-    warm.unmount();
-
-    vi.mocked(request).mockImplementation(pendingForever);
-    const reloadHarness = createQueryClientTestHarness();
+    const harness = createQueryClientTestHarness();
     const { result } = renderHook(() => useSidebarNavigation(), {
-      wrapper: reloadHarness.wrapper,
+      wrapper: harness.wrapper,
     });
-    expect(result.current.isPlaceholderData).toBe(true);
-    expect(result.current.data?.projects[0]?.name).toBe("Felt walk");
-    await waitFor(() => expect(request).toHaveBeenCalled());
+
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isPlaceholderData).toBe(false);
+    expect(result.current.isPending).toBe(true);
+    expect(sidebarTitles(result.current.data)).not.toContain("hello");
+
+    await act(async () => live.resolve(EMPTY_BOOTSTRAP));
+
+    await waitFor(() => expect(result.current.data).toEqual(EMPTY_BOOTSTRAP));
+    expect(sidebarTitles(result.current.data)).not.toContain("hello");
   });
 
-  it("keeps the cold-profile skeleton: no placeholder without a stored bootstrap", () => {
+  it("shows server truth after a stored hello row and never writes the cache back", async () => {
+    window.localStorage.setItem(SIDEBAR_CACHE_KEY, JSON.stringify(HELLO_BOOTSTRAP));
+    vi.mocked(request).mockResolvedValue(EMPTY_BOOTSTRAP);
+
+    const harness = createQueryClientTestHarness();
+    const { result } = renderHook(() => useSidebarNavigation(), {
+      wrapper: harness.wrapper,
+    });
+
+    await waitFor(() => expect(result.current.data).toEqual(EMPTY_BOOTSTRAP));
+    expect(sidebarTitles(result.current.data)).not.toContain("hello");
+    expect(window.localStorage.getItem(SIDEBAR_CACHE_KEY)).not.toBeNull();
+  });
+
+  it("keeps a cold profile empty until the server answers", async () => {
     vi.mocked(request).mockImplementation(pendingForever);
     const harness = createQueryClientTestHarness();
     const { result } = renderHook(() => useSidebarNavigation(), {
       wrapper: harness.wrapper,
     });
+
     expect(result.current.data).toBeUndefined();
     expect(result.current.isPlaceholderData).toBe(false);
     expect(result.current.isPending).toBe(true);
+    expect(sidebarTitles(result.current.data)).toEqual([]);
   });
 
-  it("stores a bounded copy off the critical path and replays it", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const manyThreads = Array.from(
-        { length: MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT + 20 },
-        (_, index) =>
-          makeThreadListEntry({ id: `thr_${index}`, projectId: "proj_felt" }),
-      );
-      const large: SidebarBootstrapResponse = {
-        ...BOOTSTRAP,
-        projects: [{ ...BOOTSTRAP.projects[0]!, threads: manyThreads }],
-        personalProject: { ...PERSONAL_PROJECT, threads: manyThreads },
-      };
-      sidebarBootstrapResponseSchema.parse(large);
+  it("shows an empty error state instead of stored rows after an auth failure", async () => {
+    window.localStorage.setItem(SIDEBAR_CACHE_KEY, JSON.stringify(HELLO_BOOTSTRAP));
+    vi.mocked(request).mockRejectedValue(
+      new HttpError({ status: 401, message: "Unauthorized" }),
+    );
 
-      vi.mocked(request).mockResolvedValue(large);
-      const warmHarness = createQueryClientTestHarness();
-      const warm = renderHook(() => useSidebarNavigation(), {
-        wrapper: warmHarness.wrapper,
-      });
-      await waitFor(() => expect(warm.result.current.data).toEqual(large));
-      expect(
-        window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY),
-      ).toBeNull();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_000);
-      });
-      const stored = sidebarBootstrapResponseSchema.parse(
-        JSON.parse(window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY)!),
-      );
-      expect(stored.projects[0]!.threads).toHaveLength(
-        MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT,
-      );
-      expect(stored.projects[0]!.threads[0]!.id).toBe("thr_0");
-      expect(stored.personalProject.threads).toHaveLength(
-        MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT,
-      );
-      warm.unmount();
+    const harness = createQueryClientTestHarness();
+    const { result } = renderHook(() => useSidebarNavigation(), {
+      wrapper: harness.wrapper,
+    });
 
-      resetSidebarBootstrapCacheForTest();
-      vi.mocked(request).mockImplementation(pendingForever);
-      const reloadHarness = createQueryClientTestHarness();
-      const { result } = renderHook(() => useSidebarNavigation(), {
-        wrapper: reloadHarness.wrapper,
-      });
-      expect(result.current.isPlaceholderData).toBe(true);
-      expect(result.current.data?.projects[0]?.threads).toHaveLength(
-        MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT,
-      );
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not fail the fetch when storage rejects the write", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const setItem = vi
-      .spyOn(Storage.prototype, "setItem")
-      .mockImplementation(() => {
-        throw new DOMException("quota", "QuotaExceededError");
-      });
-    try {
-      vi.mocked(request).mockResolvedValue(BOOTSTRAP);
-      const harness = createQueryClientTestHarness();
-      const { result } = renderHook(() => useSidebarNavigation(), {
-        wrapper: harness.wrapper,
-      });
-      await waitFor(() => expect(result.current.data).toEqual(BOOTSTRAP));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_000);
-      });
-      expect(setItem).toHaveBeenCalled();
-      expect(result.current.isError).toBe(false);
-      expect(
-        window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY),
-      ).toBeNull();
-    } finally {
-      setItem.mockRestore();
-      vi.useRealTimers();
-    }
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+    expect(sidebarTitles(result.current.data)).not.toContain("hello");
   });
 });

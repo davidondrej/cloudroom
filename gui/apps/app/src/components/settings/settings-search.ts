@@ -105,6 +105,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Send agent feedback", "bug reports privacy"],
     ["Show diagnostic events", "debug logs errors"],
   ]),
+  ...entries("general", "Local data", [
+    ["Local data", "browser storage drafts voice recordings sidebar cache reset"],
+    ["Clear local data", "clear browser storage drafts voice recordings cache reset"],
+  ]),
   ...entries("general", "About", [
     ["About", "version update check github website bb"],
     ["Check for updates", "version update relaunch download"],

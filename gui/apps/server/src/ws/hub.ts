@@ -24,7 +24,10 @@ import {
   pluginSignalSchema,
   serverMessageSchema,
   terminalServerMessageSchema,
+  threadOpenSignalSchema,
   threadPaneActionSignalSchema,
+  type ThreadOpenFile,
+  type ThreadOpenSplit,
   type ThreadPaneAction,
   type TerminalServerMessage,
 } from "@cloudroom/server-contract";
@@ -987,6 +990,23 @@ export class NotificationHub implements DbNotifier {
       }
       this.threadEventWaiters.delete(threadId);
     }
+  }
+
+  notifyThreadOpen(
+    thread: { projectId: string; threadId: string },
+    request: { split: ThreadOpenSplit; file: ThreadOpenFile | null },
+  ): number {
+    return this.broadcastToAllClients(
+      JSON.stringify(
+        threadOpenSignalSchema.parse({
+          type: "thread-open",
+          projectId: thread.projectId,
+          threadId: thread.threadId,
+          split: request.split,
+          file: request.file,
+        }),
+      ),
+    );
   }
 
   notifyThreadPaneAction(

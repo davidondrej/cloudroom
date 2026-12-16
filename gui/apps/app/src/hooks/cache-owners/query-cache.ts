@@ -15,7 +15,6 @@ import {
   iterateThreadListCacheEntries,
 } from "./thread-list-cache-data";
 import { bumpDiffPatchEvictionGeneration } from "./environment-diff-patch-cache-owner";
-import { readCachedSidebarBootstrap } from "@/lib/sidebar-bootstrap-cache";
 import type {
   SidebarBootstrapResponse,
   ThreadResponse,
@@ -437,15 +436,7 @@ export function findSidebarNavigationThreadPlaceholder(
   const cached = getCachedSidebarMentionableThreads(queryClient).find(
     (thread) => thread.id === threadId,
   );
-  if (cached !== undefined) {
-    return cached;
-  }
-  const persisted = readCachedSidebarBootstrap();
-  return persisted === null
-    ? undefined
-    : listSidebarMentionableThreads(persisted).find(
-        (thread) => thread.id === threadId,
-      );
+  return cached;
 }
 
 export function snapshotCachedSidebarNavigation(

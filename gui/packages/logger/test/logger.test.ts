@@ -167,6 +167,37 @@ describe("createLogger", () => {
     });
   });
 
+  it("redacts caller tokens, proof claims, and proof URLs", async () => {
+    const dataDir = createTempDir();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
+
+    const { createLogger } = await importFreshLogger();
+    const logger = createLogger({ component: "server" });
+    const logDir = path.join(dataDir, "logs");
+    const token = "caller-token-secret-123";
+    const claim = "proof-claim-secret-456";
+    const proofUrl = `http://127.0.0.1:41886/auth/browser?id=abc&claim=${claim}`;
+    const header = `x-cloudroom-caller: ${token}`;
+
+    logger.info(
+      {
+        callerToken: token,
+        cookie: `cloudroom_caller=${token}`,
+        header,
+        proofUrl,
+      },
+      `opened ${proofUrl} with ${header}`,
+    );
+    await waitFor(() => readComponentLogLines(logDir, "server").length === 1);
+
+    const output = JSON.stringify(readComponentLogLines(logDir, "server"));
+    expect(output).not.toContain(token);
+    expect(output).not.toContain(claim);
+    expect(output).not.toContain(proofUrl);
+    expect(output).toContain("[redacted]");
+  });
+
   it("keeps parent context on child loggers", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");

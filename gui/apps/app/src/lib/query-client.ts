@@ -1,18 +1,21 @@
 import {
   focusManager,
   MutationCache,
+  QueryCache,
   QueryClient,
   type QueryClientConfig,
 } from "@tanstack/react-query";
-import {
-  getMutationErrorMeta,
-  showMutationErrorToast,
-} from "./mutation-errors";
+import { clearCachedSidebarData } from "@/lib/browser-local-data";
 import { createBrowserLifecycleFetchController } from "@/hooks/cache-owners/browser-lifecycle-cache-owner";
 import {
   shouldRetryTransientReadQuery,
   TRANSIENT_READ_RETRY_DELAY_MS,
 } from "@/hooks/queries/query-helpers";
+import { SIDEBAR_NAVIGATION_QUERY_KEY } from "@/hooks/queries/query-keys";
+import {
+  getMutationErrorMeta,
+  showMutationErrorToast,
+} from "./mutation-errors";
 
 interface CreateAppQueryClientOptions {
   defaultOptions?: QueryClientConfig["defaultOptions"];
@@ -92,6 +95,12 @@ export function installAppQueryClientBrowserEvents(
   };
 }
 
+function isAuthFailure(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const status = (error as { status?: unknown }).status;
+  return status === 401 || status === 403;
+}
+
 export function createAppQueryClient(
   options: CreateAppQueryClientOptions = {},
 ): QueryClient {
@@ -101,7 +110,22 @@ export function createAppQueryClient(
   const showMutationErrorToasts = options.showMutationErrorToasts ?? true;
   const shouldRefetchOnWindowFocus = options.shouldRefetchOnWindowFocus;
 
-  return new QueryClient({
+  let queryClient: QueryClient;
+  const queryCache = new QueryCache({
+    onError: (error) => {
+      if (!isAuthFailure(error)) return;
+      clearCachedSidebarData();
+      // Drop rows in place instead of removing the query: removing an active
+      // query makes its observer refetch and fail in a loop.
+      queryClient
+        .getQueryCache()
+        .find({ queryKey: [SIDEBAR_NAVIGATION_QUERY_KEY], exact: true })
+        ?.setState({ data: undefined });
+    },
+  });
+
+  queryClient = new QueryClient({
+    queryCache,
     mutationCache: new MutationCache({
       onError: (error, _variables, _context, mutation) => {
         if (!showMutationErrorToasts) {
@@ -140,4 +164,5 @@ export function createAppQueryClient(
       mutations: { networkMode: "always", ...defaultOptions?.mutations },
     },
   });
+  return queryClient;
 }

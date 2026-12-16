@@ -1148,7 +1148,7 @@ describe("public project skills route", () => {
           "self-archive",
           "setup-help",
         ].map((name) => ({
-          id: `skill_${createHash("sha256").update(`bb-builtin\0${name}/SKILL.md`).digest("hex")}`,
+          id: `skill_${createHash("sha256").update(`room-builtin\0${name}/SKILL.md`).digest("hex")}`,
           name,
           description: expect.stringMatching(/\S/),
           provider: null,

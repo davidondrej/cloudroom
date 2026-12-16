@@ -23,6 +23,7 @@ import type { HostDaemonLogger } from "./logger.js";
 import { isRetryableArtifactFetchError } from "./node-artifact-cache.js";
 import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { runInSerialLane } from "./serial-lane.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 
 type PluginHostCallCommand = Extract<
   HostDaemonOnlineRpcCommand,
@@ -141,6 +142,13 @@ const CANCEL_GRACE_MS = 5_000;
 const EXITED_STDERR_GRACE_MS = 1_000;
 const HOST_WORKER_PROTOCOL_VERSION = 2;
 const DEFAULT_WORKER_IDLE_TIMEOUT_MS = 5 * 60_000;
+const LOW_MEMORY_WORKER_IDLE_TIMEOUT_MS = 10_000;
+
+function defaultWorkerIdleTimeoutMs(): number {
+  return isCloudroomLowMemoryMode()
+    ? LOW_MEMORY_WORKER_IDLE_TIMEOUT_MS
+    : DEFAULT_WORKER_IDLE_TIMEOUT_MS;
+}
 const MAX_ACTIVE_CALLS_PER_PLUGIN = 256;
 const MAX_ACTIVE_CALL_INPUT_BYTES_PER_PLUGIN = 32 * 1024 * 1024;
 const MAX_WATCHES_PER_WORKER = 256;
@@ -1506,7 +1514,7 @@ export class PluginHostManager {
         }
         await this.stopWorker(worker, "host plugin worker became idle");
       });
-    }, this.options.workerIdleTimeoutMs ?? DEFAULT_WORKER_IDLE_TIMEOUT_MS);
+    }, this.options.workerIdleTimeoutMs ?? defaultWorkerIdleTimeoutMs());
     worker.idleTimer.unref?.();
   }
 

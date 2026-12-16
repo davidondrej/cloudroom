@@ -34,17 +34,6 @@ const windowsArchives = [
   ["python-windows-full.tar.zst", pythonRelease + "cpython-3.12.13+20260510-x86_64-pc-windows-msvc-pgo-full.tar.zst", "e6dd25775677966bde76d1764cabd81be87611cbe5c3ce0a91b69ee1ac686a3d"],
   archives.at(-1),
 ];
-// Azure Artifact Signing (Windows): the TrustedSigning PowerShell module, and the exact NuGet packages it signs with
-// (its NugetInstall.psm1), with the one file it uses from each. Signing then downloads nothing. A module bump may need
-// other package versions: check all four, and pin only versions at least 48 hours old
-// (docs/adr/20261101-000509-supply-chain-48-hour-wait-and-cve-watch.md).
-const nuget = "https://api.nuget.org/v3-flatcontainer/";
-const signingTools = [
-  ["TrustedSigning", "0.5.8", "https://www.powershellgallery.com/api/v2/package/TrustedSigning/0.5.8", "a6efb194854ccf028249db9549c3fddc1160a2d6f6e83c4b608bc89050c43bbd", "TrustedSigning.psd1"],
-  ["Microsoft.Windows.SDK.BuildTools", "10.0.26100.4188", nuget + "microsoft.windows.sdk.buildtools/10.0.26100.4188/microsoft.windows.sdk.buildtools.10.0.26100.4188.nupkg", "180deb372659029864c10a0c04787833234d64aacd1d2c0661d2c00295d8e022", "bin/10.0.26100.0/x64/signtool.exe"],
-  ["Microsoft.Trusted.Signing.Client", "1.0.95", nuget + "microsoft.trusted.signing.client/1.0.95/microsoft.trusted.signing.client.1.0.95.nupkg", "3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f", "bin/x64/Azure.CodeSigning.Dlib.dll"],
-  ["sign", "0.9.1-beta.24469.1", nuget + "sign/0.9.1-beta.24469.1/sign.0.9.1-beta.24469.1.nupkg", "08547275544d32ecc1fadac466b93da6b71075a98e9a72c21124f8b8c2340019", "tools/net8.0/any/sign.dll"],
-];
 // Windows: the standard library goes into python312.zip (precompiled, read in place by Python), and pip and the C
 // headers' import libraries are dropped. ~1,100 fewer files, which Defender would scan on every install and update.
 const zipWindowsStdlib = `
@@ -100,38 +89,6 @@ async function prepareWindowsPython() {
   execFileSync(join(root, "python/python.exe"), ["-I", "-B", "-c", zipWindowsStdlib, join(root, "python")], { stdio: "inherit" });
   execFileSync(join(root, "python/python.exe"), ["-I", "-B", "-c", pythonCheck], { stdio: "inherit" });
   console.log("Bundled Python 3.12.13 for Windows x64: checksums verified; licenses included.");
-}
-
-/**
- * Unpacks the checked signing tools where TrustedSigning looks for its packages, %LOCALAPPDATA%\TrustedSigning\<name>\<name>.<version>,
- * replacing whatever was there. Returns the module manifest that electron-builder imports by path.
- */
-export async function prepareWindowsSigning() {
-  const localAppData = process.env.LOCALAPPDATA;
-  if (process.platform !== "win32" || !localAppData) throw new Error("Azure Artifact Signing runs only on Windows.");
-  await mkdir(root, { recursive: true });
-  const archive = (name, version) => `${name}.${version}.nupkg`;
-  await Promise.all(signingTools.map(([name, version, url, sha256]) => download([archive(name, version), url, sha256])));
-  const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
-  const folders = [];
-  for (const [name, version, , , file] of signingTools) {
-    const folder = join(localAppData, "TrustedSigning", name, `${name}.${version}`);
-    await rm(folder, { recursive: true, force: true });
-    await mkdir(folder, { recursive: true });
-    execFileSync(tar, ["-xf", join(root, archive(name, version)), "-C", folder]);
-    if (!existsSync(join(folder, file))) throw new Error(`${name} ${version}: ${file} is missing.`);
-    folders.push(folder);
-  }
-  // A module bump that wants other package versions would download them unchecked while signing.
-  const [[, moduleVersion], ...packages] = signingTools;
-  const wanted = readFileSync(join(folders[0], "NugetInstall", "NugetInstall.psm1"), "utf8").replace(/\s+/g, " ");
-  for (const [name, version] of packages) {
-    if (!wanted.includes(`PackageName = "${name}" PackageVersion = "${version}"`)) {
-      throw new Error(`TrustedSigning ${moduleVersion} doesn't sign with ${name} ${version}: pin the versions its NugetInstall.psm1 names.`);
-    }
-  }
-  console.log(`Azure signing: TrustedSigning ${moduleVersion} and its ${packages.length} NuGet packages, checksums verified.`);
-  return join(folders[0], "TrustedSigning.psd1");
 }
 
 /** Core's binary: the Git panel's `cloudroom git` everywhere, and on macOS the Rust Mac helper (`cloudroom helper`). */

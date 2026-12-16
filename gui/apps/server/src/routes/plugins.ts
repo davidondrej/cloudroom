@@ -2,7 +2,11 @@ import {
   CALLER_PROOF_REQUIRED_MESSAGE,
   CALLER_PROOF_STATUS_HEADER,
 } from "@cloudroom/config/caller-proof";
-import { callerProofStatus, isTrustedCaller } from "../caller-access.js";
+import {
+  callerProofStatus,
+  isLocalTrustedCaller,
+  isTrustedCaller,
+} from "../caller-access.js";
 import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -64,7 +68,10 @@ import {
 } from "@cloudroom/server-contract";
 
 interface PluginRoutesDeps {
-  config: Pick<ServerRuntimeConfig, "serverPort" | "appUrl" | "devAppPort"> & {
+  config: Pick<
+    ServerRuntimeConfig,
+    "serverPort" | "appUrl" | "devAppPort" | "callerAuthMode"
+  > & {
     dataDir?: string;
   };
   db: import("@cloudroom/db").DbConnection;
@@ -161,7 +168,8 @@ function localAuthProblem(
     browserRequestProblem(context, deps, {
       requireJsonForMutation: true,
     }) ??
-    (isTrustedCaller(context)
+    (isLocalTrustedCaller(context, deps.config.callerAuthMode) ||
+    isTrustedCaller(context)
       ? null
       : { status: 401, error: CALLER_PROOF_REQUIRED_MESSAGE })
   );

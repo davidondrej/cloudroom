@@ -20,10 +20,6 @@ import {
 import type { QueryOptions } from "./query-helpers";
 import { sidebarNavigationQueryKey } from "./query-keys";
 import { REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY } from "./query-policies";
-import {
-  readCachedSidebarBootstrap,
-  writeCachedSidebarBootstrap,
-} from "@/lib/sidebar-bootstrap-cache";
 
 function fetchSidebarNavigation(
   signal?: AbortSignal,
@@ -52,15 +48,10 @@ export function useSidebarNavigation(options?: QueryOptions) {
 
   return useQuery<SidebarBootstrapResponse>({
     queryKey: sidebarNavigationQueryKey(),
-    queryFn: async ({ signal }) => {
-      const response = await fetchSidebarNavigation(signal);
-      writeCachedSidebarBootstrap(response);
-      return response;
-    },
+    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
     enabled,
     select: visibleNavigation,
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
-    placeholderData: () => readCachedSidebarBootstrap() ?? undefined,
   });
 }
 

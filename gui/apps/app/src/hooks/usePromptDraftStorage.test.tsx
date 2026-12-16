@@ -3,6 +3,7 @@
 import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearPromptDraftStorage,
   getPromptDraftAccessor,
   useFailedPromptMessages,
   usePromptDraftInputThreadIds,
@@ -381,6 +382,38 @@ describe("usePromptDraftStorage", () => {
     expect(result.current.storageKey).toBe(
       "room.promptbox.contents-automation-edit-auto_watchdog-3",
     );
+  });
+
+  it("clears every stored draft and tells mounted composers", () => {
+    const scope = uniqueScope();
+    const { result } = renderHook(() => usePromptDraftStorage(scope));
+    act(() =>
+      result.current.setDraft({
+        text: "unsent text",
+        mentions: [],
+        attachments: [],
+      }),
+    );
+    window.localStorage.setItem(
+      "room.failed-messages:room.promptbox.contents-draft-3:abc",
+      JSON.stringify({ text: "failed", attachments: [], uncertain: true }),
+    );
+
+    act(() => clearPromptDraftStorage());
+
+    expect(result.current.text).toBe("");
+    expect(result.current.getCurrent().text).toBe("");
+    expect(window.localStorage.getItem(result.current.storageKey)).toBeNull();
+    expect(
+      Object.keys(window.localStorage).filter((key) =>
+        key.startsWith("room.promptbox.contents"),
+      ),
+    ).toEqual([]);
+    expect(
+      Object.keys(window.localStorage).filter((key) =>
+        key.startsWith("room.failed-messages:"),
+      ),
+    ).toEqual([]);
   });
 });
 

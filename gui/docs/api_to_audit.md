@@ -2878,7 +2878,8 @@ Columns are not part of the existing preview range contract.
 
 The range uses the existing tab owner and persistence policy. This adds no
 RPC fields, server-daemon messages, file permissions, or new CLI syntax.
-Markdown file links, the file picker, and plugin file navigation feed the same opener boundary.
+Existing `room-cli thread open <thread> <path> --line <line>` / SDK thread-open requests
+and plugin file navigation feed the same opener boundary.
 
 **Audit before stabilizing.**
 
