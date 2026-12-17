@@ -70,7 +70,7 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
             ))}
             <Button type="button" size="sm" variant="outline" onClick={() => openUpgrade("limit_notice_pack")}>Other</Button>
           </>}
-          {plan !== "free" && !upgrade && (ask.isSuccess
+          {!UPGRADES[plan] && (ask.isSuccess
             ? <p role="status" className="text-sm text-muted-foreground">Sent. The Cloudroom team will reach out to set up a quick call.</p>
             : <Button type="button" size="sm" variant="outline" disabled={ask.isPending} onClick={() => ask.mutate()}>Ask for more usage</Button>)}
         </div>

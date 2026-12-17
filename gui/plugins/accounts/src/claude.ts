@@ -423,9 +423,12 @@ export class ClaudeLogin {
       clearTimeout(timer);
       clearTimeout(urlTimer);
       clearInterval(poll);
-      try {
-        process.kill(-child.pid!);
-      } catch {}
+      child.stdin?.destroy();
+      if (child.pid && child.pid > 0) {
+        try {
+          process.kill(-child.pid);
+        } catch {}
+      }
       rmSync(dir, { recursive: true, force: true });
       onSettled?.(run);
     };
@@ -461,6 +464,7 @@ export class ClaudeLogin {
       finish(NO_SIGN_IN_PAGE);
     }, this.urlTimeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
+      if (done) return;
       output = (output + chunk.toString()).slice(-65536);
       if (profile) {
         signedIn ||= output.includes("Login successful");
@@ -474,7 +478,8 @@ export class ClaudeLogin {
     });
     child.on("error", () => finish("Could not start Claude Code."));
     child.on("close", () => {
-      if (!done) checkUrl();
+      if (done) return;
+      checkUrl();
       if (profile && signedIn) run.result ??= profile;
       if (run.result === null && run.error === null) {
         const diagnosis = diagnoseClaudeExit(output);

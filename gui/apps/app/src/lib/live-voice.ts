@@ -124,6 +124,8 @@ export function startLiveVoice(
         previousText =
           `${textBefore ?? ""} ${settled}`.trim().slice(-50) || undefined;
         for (const chunk of unsettled) send(chunk);
+        // Even with no words yet, this says live words are on.
+        onText({ settled, changing });
       } else if (type === "partial_transcript") {
         changing = text;
         onText({ settled, changing });

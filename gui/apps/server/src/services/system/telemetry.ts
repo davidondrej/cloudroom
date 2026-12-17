@@ -226,6 +226,8 @@ export type TelemetryEvent =
   | { name: "limit_card"; properties: { provider: string; execution: TelemetryExecution; can_switch_account: boolean; other_agents: number } }
   | { name: "upgrade_prompt"; properties: { where: (typeof UPGRADE_PROMPTS)[number]; action: "viewed" | "clicked"; detail?: UpgradePromptDetail } }
   | { name: "activation_step"; properties: { step: ActivationStep; action: "clicked" | "done" | "hidden" } }
+  /** The sidebar's import and sign-in offers for new users (docs/scopes/ghost-chats.md). `held_out`: one install in five gets none. */
+  | { name: "ghost_chats"; properties: { ask: "import" | "connect"; action: (typeof GHOST_ACTIONS)[number]; agent?: string } }
   | { name: "popup"; properties: { popup: Popup; action: "viewed" | "closed" | PopupDetail } }
   /** A card at the top right (docs/scopes/corner-cards.md). `viewed`: a new showing started. `key` names the showing; `variant` is its design. */
   | { name: "corner"; properties: { card: CornerCard; key: string; action: "viewed" | CornerAnswer; variant?: string } }
@@ -239,6 +241,7 @@ export type TelemetryEvent =
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
   /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers only. */
   | { name: "ui_health"; properties: UiHealthSample }
+  | { name: "desktop_cpu"; properties: { avg_pct: number; peak_pct: number; high_s: number; sampled_s: number } }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
 
@@ -254,6 +257,7 @@ export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "c
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
+export const GHOST_ACTIONS = ["viewed", "clicked", "closed", "done", "held_out"] as const;
 export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
 export type Popup = (typeof POPUPS)[number];
 export const POPUP_DETAILS = ["starred", "opened", "already", "migrated"] as const;
@@ -377,7 +381,8 @@ export interface TelemetryService {
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
   recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
   recordUiHealth(sample: UiHealthSample): void;
-  /** Sends the hour's `feature_usage` and `ui_health` counts now. */
+  recordDesktopCpu(percent: number, elapsedMs: number): void;
+  /** Sends the hour's usage and performance summaries now. */
   flushHourly(): void;
   flush(): Promise<void>;
   isEnabled(): boolean;
@@ -404,6 +409,7 @@ const noopTelemetryService: TelemetryService = {
   capturePlugin: () => {},
   recordFeatureUsage: () => {},
   recordUiHealth: () => {},
+  recordDesktopCpu: () => {},
   flushHourly: () => {},
   flush: () => Promise.resolve(),
   isEnabled: () => false,
@@ -453,6 +459,8 @@ export async function createTelemetryService(
   const queue: { id: string; name: string; at: string; properties: object }[] = [];
   const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
   const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
+  const emptyCpu = () => ({ percentMs: 0, peak: 0, highMs: 0, sampledMs: 0 });
+  let cpu = emptyCpu();
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -512,11 +520,27 @@ export async function createTelemetryService(
     const health = [...uiHealth.entries()];
     uiHealth.clear();
     for (const [surface, totals] of health) telemetryAppSurfaceStorage.run(surface, () => send("ui_health", totals));
+    if (cpu.sampledMs > 0) {
+      runWithTelemetryAppSurface("desktop", () => send("desktop_cpu", {
+        avg_pct: Math.round(cpu.percentMs / cpu.sampledMs * 10) / 10,
+        peak_pct: Math.round(cpu.peak * 10) / 10,
+        high_s: Math.round(cpu.highMs / 1000),
+        sampled_s: Math.round(cpu.sampledMs / 1000),
+      }));
+      cpu = emptyCpu();
+    }
   };
   setInterval(flushHourly, FEATURE_FLUSH_MS).unref();
   return {
     flush,
     flushHourly,
+    recordDesktopCpu(percent, elapsedMs): void {
+      if (!telemetryEnabled) return;
+      cpu.percentMs += percent * elapsedMs;
+      cpu.peak = Math.max(cpu.peak, percent);
+      if (percent >= 10) cpu.highMs += elapsedMs;
+      cpu.sampledMs += elapsedMs;
+    },
     recordUiHealth(sample): void {
       if (!telemetryEnabled) return;
       const surface = telemetryAppSurfaceStorage.getStore() ?? args.appSurface;
@@ -547,6 +571,7 @@ export async function createTelemetryService(
         queue.length = 0;
         featureCounts.clear();
         uiHealth.clear();
+        cpu = emptyCpu();
       }
     },
     setPlanSource(source): void {

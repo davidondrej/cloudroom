@@ -91,6 +91,8 @@ import {
   type MessageProseSelection,
 } from "./SelectableMessageProse.js";
 import { MessageContextGroup } from "./MessageContextChip.js";
+import { ReportReplyDialog } from "./ReportReplyDialog.js";
+import { isPhoneApp } from "@/cloud/phone-relay";
 import type { ThreadTimelinePluginMessageAction } from "./types.js";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import { buildMarkdownMessageLinkRouting } from "@/components/ui/markdown-message-link-routing";
@@ -731,6 +733,10 @@ function AssistantConversationMessage({
     () => (streaming ? null : parseClaudeContextReport(text)),
     [streaming, text],
   );
+  // Only the phone app reports a reply (#4747): its relay takes the report with the Mac on or off.
+  const [reporting, setReporting] = useState(false);
+  const canReport =
+    !streaming && threadId !== undefined && text.trim().length > 0 && isPhoneApp();
   const hasDraft = text.includes("```draft");
   const draftMessage = useMemo(
     () =>
@@ -876,8 +882,26 @@ function AssistantConversationMessage({
           onAddToChat={onAddToChat}
           onFork={onFork}
           onSendToMain={onSendToMain}
+          onReport={canReport ? () => setReporting(true) : undefined}
           disabled={forkDisabled}
           pluginActions={pluginActions}
+        />
+      ) : null}
+      {/* Replies inside a finished turn or a subagent's output hide their actions, but can still be reported. */}
+      {!showActions && canReport ? (
+        <MessageActionBar
+          messageText=""
+          alignment="start"
+          mobileActionDisplay={mobileActionDisplay}
+          onReport={() => setReporting(true)}
+        />
+      ) : null}
+      {canReport && reporting ? (
+        <ReportReplyDialog
+          text={text}
+          threadId={threadId}
+          open
+          onOpenChange={setReporting}
         />
       ) : null}
     </div>

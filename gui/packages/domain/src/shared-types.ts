@@ -12,6 +12,7 @@ export const reasoningLevelValues = [
   "ultracode",
   "max",
   "ultra",
+  "persistent",
 ] as const;
 export const reasoningLevelSchema = z.enum(reasoningLevelValues);
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;

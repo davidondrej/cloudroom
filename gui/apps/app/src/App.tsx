@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   matchPath,
   Navigate,
@@ -7,22 +7,9 @@ import {
   useLocation,
   useParams,
 } from "react-router";
+import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { OptionalLazy } from "./components/AppErrorBoundary";
 import { AppLayout } from "./components/layout/AppLayout";
-import { CloudroomAccountPanels } from "./components/CloudroomAccountPanels";
-import { Onboarding } from "./components/Onboarding";
-import { StarPrompt } from "./components/StarPrompt";
-import { StrikeWarning } from "./components/StrikeWarning";
-import { PlanLoops } from "./components/PlanLoops";
-import { Wrapped } from "./components/Wrapped";
-import { LoopCard } from "./components/LoopCard";
-import { MoveToApplicationsPrompt } from "./components/MoveToApplicationsPrompt";
-import { CreditsExplainer } from "./components/CloudQueue";
-import { ActivationChecklist } from "./components/ActivationChecklist";
-import { CornerHost } from "./components/CornerHost";
-import { PartnerCard } from "./components/PartnerCard";
-import { CallTicket } from "./components/CallTicket";
-import { SharedThreadOpener } from "./components/SharedThreadOpener";
-import { InstallAppSheet } from "./components/InstallAppSheet";
 import { AuthCallbackView } from "./views/AuthCallbackView";
 import { QuickCreateProjectProvider } from "./hooks/useQuickCreateProject";
 import { RouteNavigationProvider } from "./components/ui/app-route-anchor";
@@ -36,13 +23,19 @@ import { useFaviconColorSync } from "./lib/favicon-color-preference";
 import { useDesktopThemeSync } from "./hooks/useDesktopThemeSync";
 import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
 import { useStreamerModeSync } from "./hooks/useStreamerModeSync";
-import { markRouteContentPainted } from "./lib/route-content-paint";
+import {
+  markRouteContentPainted,
+  whenRouteContentPainted,
+} from "./lib/route-content-paint";
 import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { useUnsentVoiceRecovery } from "./hooks/useUnsentVoice";
 import {
+  APP_ROOT_ROUTE_PATH,
   AUTH_CALLBACK_ROUTE_PATH,
   CLOUD_CREDITS_SETTINGS_PATH,
+  isPluginsRoutePath,
+  isSkillsRoutePath,
   LEGACY_AUTOMATION_DETAIL_ROUTE_PATH,
   LEGACY_AUTOMATIONS_ROUTE_PATH,
   LEGACY_TOOLS_AUTOMATION_BROWSE_ROUTE_PATH,
@@ -82,8 +75,13 @@ import {
   getSettingsProjectRoutePath,
 } from "./lib/route-paths";
 import { AppCommandProvider } from "./components/commands/AppCommandProvider";
-import { ProviderCliInstallLogDialogHost } from "./components/provider-cli/provider-cli-install";
 import { RouteLoadingSkeleton } from "./components/ui/route-loading-skeleton";
+
+const LazyAppOverlays = lazy(() =>
+  import("./components/AppOverlays").then((m) => ({
+    default: m.AppOverlays,
+  })),
+);
 
 const SettingsView = lazy(() =>
   import("./views/SettingsView").then((m) => ({
@@ -110,9 +108,49 @@ const MachineSettingsView = lazy(() =>
     default: m.MachineSettingsView,
   })),
 );
-const splitWorkspaceRouteModule = import("./views/SplitWorkspaceRoute");
-splitWorkspaceRouteModule.catch(() => {});
-const SplitWorkspaceRoute = lazy(() => splitWorkspaceRouteModule);
+let splitWorkspaceRouteModule: Promise<
+  typeof import("./views/SplitWorkspaceRoute")
+> | null = null;
+const loadSplitWorkspaceRoute = () => {
+  splitWorkspaceRouteModule ??= import("./views/SplitWorkspaceRoute");
+  return splitWorkspaceRouteModule;
+};
+if (typeof window !== "undefined") {
+  const { pathname } = window.location;
+  const isCompact =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(COMPACT_VIEWPORT_QUERY).matches;
+  if (!isCompact && pathname !== AUTH_CALLBACK_ROUTE_PATH) {
+    if (pathname.startsWith("/settings")) {
+      import("./components/settings/SettingsSidebar").catch(() => {});
+    } else {
+      import("./components/sidebar/AppSidebar").catch(() => {});
+    }
+  }
+  const isNonWorkspace =
+    pathname === AUTH_CALLBACK_ROUTE_PATH ||
+    pathname.startsWith("/settings") ||
+    isPluginsRoutePath(pathname) ||
+    isSkillsRoutePath(pathname) ||
+    pathname === TOOLS_ROUTE_PATH ||
+    pathname.startsWith(`${TOOLS_ROUTE_PATH}/`);
+  if (!isNonWorkspace) {
+    loadSplitWorkspaceRoute().catch(() => {});
+    if (!isCompact) {
+      import("./views/thread-detail/SplitThreadArea").catch(() => {});
+    } else if (pathname === APP_ROOT_ROUTE_PATH) {
+      import("./views/RootComposeView").catch(() => {});
+    } else if (
+      matchPath("/threads/:threadId", pathname) !== null ||
+      matchPath("/projects/:projectId/threads/:threadId", pathname) !== null
+    ) {
+      import("./views/thread-detail/ThreadDetailView").catch(() => {});
+    } else {
+      import("./views/thread-detail/SplitThreadArea").catch(() => {});
+    }
+  }
+}
+const SplitWorkspaceRoute = lazy(loadSplitWorkspaceRoute);
 
 function NavigatePreservingLocation({ pathname }: { pathname: string }) {
   const location = useLocation();
@@ -424,6 +462,25 @@ function PluginsRoute() {
   return <PluginsView pluginId={pluginId} />;
 }
 
+function DeferredAppOverlays() {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void whenRouteContentPainted().then(() => {
+      if (!cancelled) setMounted(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  if (!mounted) return null;
+  return (
+    <OptionalLazy>
+      <LazyAppOverlays />
+    </OptionalLazy>
+  );
+}
+
 export function App() {
   useWebSocket();
   useUnsentVoiceRecovery();
@@ -451,22 +508,7 @@ export function App() {
                 />
                 <Route path="*" element={<AppRoutes />} />
               </Routes>
-              <ProviderCliInstallLogDialogHost />
-              <CornerHost />
-              <ActivationChecklist />
-              <Onboarding />
-              <MoveToApplicationsPrompt />
-              <CreditsExplainer />
-              <PlanLoops />
-              <StarPrompt />
-              <StrikeWarning />
-              <Wrapped />
-              <LoopCard />
-              <PartnerCard />
-              <CallTicket />
-              <SharedThreadOpener />
-              <InstallAppSheet />
-              <CloudroomAccountPanels />
+              <DeferredAppOverlays />
             </AppFileExternalNavigationHost>
           </AppNavigationUrlHost>
         </RouteNavigationProvider>

@@ -19,6 +19,8 @@ export interface Row {
 
 export interface FocusOptions {
   now: number;
+  /** How often the Director wakes up, in minutes. It sets how long a thread must have been stopped. */
+  minutes: number;
   /** Each thread's last-checked timestamp (or when it was answered in learning mode). */
   seen: Readonly<Record<string, number>>;
   /** When true, only pinned threads are in focus. */
@@ -37,8 +39,8 @@ export interface FocusOptions {
   deprioritizeIds?: ReadonlySet<string> | undefined;
 }
 
-/** A thread must be stopped this long first: the user may still be typing to it. */
-export const QUIET_MS = 3 * 60_000;
+/** A thread must be stopped this long first: the user may still be typing to it. Someone who picks 2 minutes wants speed, so it waits 1 (David, 2026-12-17). */
+const quietMs = (minutes: number) => (minutes <= 2 ? 1 : 3) * 60_000;
 /** Recent tier window: threads stopped within 48h are prioritized first; older open threads (pinned, or unpinned within 7d) backfill remaining slots. */
 export const RECENT_MS = 48 * 60 * 60_000;
 /** Hard age cap for unpinned threads so idle accounts never wake weeks- or months-old threads. Pinned threads stay exempt. */
@@ -137,7 +139,7 @@ function pickFocus(
  */
 export function focusThreads(
   rows: readonly Row[],
-  { now, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
+  { now, minutes, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
 ): { all: Row[]; unseen: Row[] } {
   const eligible = rows.filter(
     (row) =>
@@ -154,7 +156,7 @@ export function focusThreads(
       (!pinnedOnly || row.pinnedAt != null) &&
       (projectIds === null || projectIds.includes(row.projectId)) &&
       row.latestAttentionAt > 0 &&
-      now - row.latestAttentionAt >= QUIET_MS &&
+      now - row.latestAttentionAt >= quietMs(minutes) &&
       (row.pinnedAt != null || now - row.latestAttentionAt <= MAX_UNPINNED_AGE_MS),
   );
   const all = pickFocus(eligible, now, pinnedOnly, deprioritizeIds);

@@ -22,7 +22,7 @@ import { fetchWithAppSurface } from "@/lib/app-surface";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { getPluginConfigurationRoutePath, getRootComposeRoutePath, getSkillsRoutePath, getThreadRoutePath, LEGACY_PROJECT_COMPOSE_ROUTE_PATH } from "@/lib/route-paths";
 import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
-import { selectCloudForNewThreads } from "@/components/promptbox/NewThreadComposer";
+import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
 
 type Step = "cloud" | "skill" | "loop" | "subagents" | "phone";
 type Activation = { steps: Record<Step, boolean>; started: number; completedStarted?: number | null };

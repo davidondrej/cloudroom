@@ -42,6 +42,7 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
 - Select a target with `--environment`, `--new-environment`, `--base-branch`,
   or `--machine`. Select execution with `--provider`, `--model`,
   `--reasoning-level`, `--service-tier`, and `--permission-mode`.
+  On Codex models that list Persistent, `--reasoning-level persistent` lets one request run for hours and can use more tokens.
   A parent's mode or the machine's limit can lower `--permission-mode`; a Local
   spawn warns when it does, and its `--json` and `thread show --json` carry
   `execution` (model, reasoningLevel, permissionMode, serviceTier). A scheduled
@@ -256,7 +257,7 @@ status|branches|paths|diff|diff-files|diff-file|diff-patch <id>` and
   models. Use a provider ID returned by the target host's catalog. Acceptance
   of unlisted models is provider-specific; consult that provider's skill.
   This list has no set/unset CLI surface. Edit the JSON and restart Cloudroom.
-  The `streamerMode` General preference hides every entry from model lists.
+  While Streamer mode is on, only the first letter of their names shows on screen.
 - Top-level `sharedSkillRoots` uses the same relative `user` and `project`
   paths. cloudroom lists these skills as read-only. cloudroom injects them into each provider,
   so one physical skill collection can support Cloudroom and standalone provider CLIs.
@@ -284,8 +285,9 @@ suspension and leaves an already-active machine active.
 
 ### Local machine lifecycle
 
-`install-machine.sh --start|--stop|--uninstall --host-id <id>` operates on that machine's local
-installation. Optional `--server-url` and `--data-dir` assert its identity and
+`install-machine.sh --start|--stop|--uninstall|--repair --host-id <id>` operates on that machine's local
+installation. `--repair` stops its daemon, reinstalls the server's package with the machine's saved
+server URL, and starts it again; Settings → Machines shows it when an update stalls. Optional `--server-url` and `--data-dir` assert its identity and
 installation location; the installer's ROOM_DATA_DIR is also an assertion, never permission to
 remove another installation. Uninstall checks ownership before stopping its
 service, releasing its port reservation and deleting its private files.

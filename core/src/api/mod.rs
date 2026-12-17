@@ -727,6 +727,8 @@ struct Start {
     fork: Option<session::ForkFrom>,
     /// Continues this session's conversation in a new one: an agent switch or project move from any computer (#237).
     continue_from: Option<String>,
+    /// Strips the trailing assistant reply from transferred history when continuing past a soft refusal.
+    omit_last_reply: Option<bool>,
 }
 
 async fn workspace(
@@ -1154,9 +1156,10 @@ async fn start(
         let agent = (body.harness, body.model, body.reasoning, body.provider);
         let place = (body.workspace, body.workspace_name);
         let ids = (body.thread_id, body.project_id);
+        let omit_last_reply = body.omit_last_reply == Some(true);
         let (id, receipt, pending) = tokio::spawn(async move {
             switching
-                .continue_session(request, from, agent, place, ids)
+                .continue_session(request, from, agent, place, ids, omit_last_reply)
                 .await
         })
         .await

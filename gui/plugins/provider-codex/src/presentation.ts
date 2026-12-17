@@ -94,6 +94,42 @@ export function imageViewPresentation(path: string): DeltaPresentation {
   );
 }
 
+function formatSleepDuration(durationMs: number): string | undefined {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return undefined;
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+  const totalSeconds = Math.round(durationMs / 1000);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+export function sleepPresentation(
+  durationMs: number | null | undefined,
+): DeltaPresentation {
+  const formatted =
+    typeof durationMs === "number"
+      ? formatSleepDuration(durationMs)
+      : undefined;
+  return withTitle(
+    {
+      label: { pending: "Sleeping", completed: "Slept" },
+      icon: { glyph: "Clock" },
+    },
+    formatted,
+  );
+}
+
 export function imageGenerationPresentation(args: {
   path: string | null;
   prompt: string | null;

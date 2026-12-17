@@ -33,6 +33,7 @@ export const reasoningLevelSchema = z.enum([
   "ultracode",
   "max",
   "ultra",
+  "persistent",
 ]);
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;
 export const serviceTierSchema = z.enum(["default", "fast", "ultrafast"]);

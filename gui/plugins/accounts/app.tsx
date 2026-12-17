@@ -36,7 +36,7 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
+import { hideEmail, useStreamerMode, useStreamerModeOffered } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -1332,6 +1332,7 @@ function AccountsPage() {
     return () => window.clearInterval(timer);
   }, []);
   const [privacy, setPrivacy] = useStreamerMode();
+  const streamerMode = useStreamerModeOffered();
   // Rows name the computer Cloudroom runs on by its own OS, not this browser's: a Mac can show a Windows PC's page.
   // A failed read keeps this browser's guess; the next visit asks again.
   const sdk = useSdk();
@@ -1416,10 +1417,12 @@ function AccountsPage() {
         >
           <Icon name="RotateCcw" className={checking ? "motion-safe:animate-spin" : undefined} />
         </Button>
-        <label className="flex cursor-pointer items-center gap-2">
-          Streamer mode
-          <Switch checked={privacy} onCheckedChange={setPrivacy} />
-        </label>
+        {streamerMode ? (
+          <label className="flex cursor-pointer items-center gap-2">
+            Streamer mode
+            <Switch checked={privacy} onCheckedChange={setPrivacy} />
+          </label>
+        ) : null}
       </div>
       <div ref={list} className="space-y-6">
         {[...AGENTS].sort((a, b) => rank(a.provider) - rank(b.provider)).map((agent) => (

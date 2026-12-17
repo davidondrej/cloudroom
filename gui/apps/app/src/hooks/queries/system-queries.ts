@@ -38,6 +38,7 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import { RoomHttpError, sdk } from "@/lib/sdk";
 import { isAbortLikeError } from "@/lib/mutation-errors";
+import { notOffered } from "@/lib/native-app";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 import {
   modelCatalogCacheKey,
@@ -327,6 +328,8 @@ export function systemExecutionOptionsQueryOptions({
       noteModelNames([...response.models, ...response.selectedOnlyModels]);
       return response;
     },
+    select: (data) =>
+      notOffered("uncensored", providerId) ? { ...data, providers: data.providers.filter(({ id }) => id !== "uncensored") } : data,
     staleTime: 60_000,
     retry: (count, error) =>
       count < SYSTEM_EXECUTION_OPTIONS_RETRY_COUNT && isRetryableExecutionOptionsError(error),

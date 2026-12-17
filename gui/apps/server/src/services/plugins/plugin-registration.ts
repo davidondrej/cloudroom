@@ -3,6 +3,8 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { isRoomManagedWorkspacePath } from "../threads/workspace-paths.js";
 import {
+  deleteInstalledPlugin,
+  getAppSettings,
   getInstalledPlugin,
   getInstalledPluginRegistration,
   listInstalledPlugins,
@@ -24,6 +26,7 @@ import {
   BUNDLED_PLUGINS,
   RENAMED_BUILTIN_PLUGINS,
   RETIRED_BUNDLED_PLUGIN_NAMES,
+  STREAMER_MODE_PLUGIN,
   builtinPluginSource,
   type BundledPluginRegistration,
 } from "./builtin-registry.js";
@@ -711,6 +714,15 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
         existing?.sourceKind === "builtin" &&
         existing.sourceBuiltinName === bundled.name;
       if (removed && !restore) {
+        continue;
+      }
+      // v206 and v207 installed Streamer mode for everyone. It stays only where it is on.
+      if (
+        bundled.name === STREAMER_MODE_PLUGIN &&
+        existing?.provenance === "builtin" &&
+        !getAppSettings(deps.db).streamerMode
+      ) {
+        deleteInstalledPlugin(deps.db, manifest.id);
         continue;
       }
       if (!bundled.autoInstall && existing === undefined) {

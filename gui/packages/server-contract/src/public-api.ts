@@ -45,6 +45,7 @@ import type {
   AppSettings,
   AppSettingsUpdate,
   AppKeybindingOverrides,
+  CompletedTurnDisplay,
   Environment,
   Experiments,
   Host,
@@ -1729,6 +1730,7 @@ export const publicApiRoutes = {
       response: jsonResponse<
         AppSettings & {
           showUnhandledProviderEvents?: boolean;
+          providerCompletedTurnDisplay?: Record<string, CompletedTurnDisplay>;
           providerOrder?: string[];
         }
       >(),

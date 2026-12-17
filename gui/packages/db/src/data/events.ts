@@ -62,6 +62,7 @@ import {
 import { createEventId } from "../ids.js";
 import { COMPLETED_EVENT_OUTPUT_TRUNCATION_THRESHOLD_CHARS } from "../retained-event-output.js";
 import { truncatedEventDataColumn } from "./event-output-truncation.js";
+import { storedEventItemStatusNotCompletedSql } from "./event-status-sql.js";
 import { bumpThreadEventRewriteGeneration } from "./event-rewrite-generation.js";
 import { deriveStoredEventItemFieldsFromSource } from "../stored-event-item-fields.js";
 import {
@@ -3282,8 +3283,11 @@ export function listStoredConversationOutlineEventRows(
   args: ListStoredConversationOutlineEventRowsArgs,
 ): StoredEventRow[] {
   // Check superseded backgroundTask progress before reading/parsing `data` so
-  // superseded snapshots skip overflow reads and json_extract, and hydrate rows
-  // directly through db.all() to avoid per-row JS mapping overhead on long threads.
+  // superseded snapshots skip overflow reads and json_extract, check
+  // earlier_structural_start before reading `data` on orphan completions, avoid
+  // full json_extract over large completed tool results when `$.item.status`
+  // appears in the prefix, and hydrate rows directly through db.all() to drop
+  // per-row JS mapping overhead on long threads.
   const rows = db.all<StoredEventRow>(sql`
     select ${storedEventRowSqlSelect(events.data)}
     from ${events}
@@ -3307,10 +3311,9 @@ export function listStoredConversationOutlineEventRows(
         args.sequenceStart,
       ),
       isNotSupersededBackgroundTaskProgress,
-      or(
-        eq(events.type, "item/started"),
-        sql`json_extract(${events.data}, '$.item.status') <> 'completed'`,
-        sql`NOT EXISTS (
+      sql`CASE
+        WHEN ${eq(events.type, "item/started")} THEN 1
+        WHEN NOT EXISTS (
           SELECT 1
           FROM events AS earlier_structural_start
             INDEXED BY events_item_lifecycle_thread_item_sequence_idx
@@ -3324,8 +3327,9 @@ export function listStoredConversationOutlineEventRows(
             AND earlier_structural_start.type = 'item/started'
             AND earlier_structural_start.item_kind = ${events.itemKind}
             AND earlier_structural_start.sequence < ${events.sequence}
-        )`,
-      ),
+        ) THEN 1
+        ELSE ${storedEventItemStatusNotCompletedSql(events.data)}
+      END`,
     )}
   `);
   return rows.sort((left, right) => left.sequence - right.sequence);

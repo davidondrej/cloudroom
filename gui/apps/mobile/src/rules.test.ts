@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { bridgeMessage, decide, parse, rateLimit, signInReturn } from "./rules.ts";
 
 const SECRET = "s".repeat(32);
@@ -34,12 +35,16 @@ test("a signed-out WebView gets the app's sign-in, billing never opens, and sign
   assert.equal(decide(`${SITE}/m?signed_out=1`, true, APP, SITE), "sign-in");
   assert.equal(decide(`${SITE}/login?next=%2Fm`, true, APP, SITE), "sign-in");
   assert.equal(decide(`${SITE}/mobile`, true, APP, SITE), "external");
+  // Settings → Account → Delete account opens the website's, in the system browser (#4748).
+  assert.equal(decide(`${SITE}/settings?from=delete#delete-account`, true, APP, SITE), "external");
   for (const url of [`${SITE}/billing?buy=10000`, "https://cloudroom.dev/pricing", `${SITE}/ultra`, `${SITE}/Bill%69ng`, `${SITE}/billing/`]) assert.equal(decide(url, true, APP, SITE), "refuse");
   assert.equal(decide("cloudroom://signin?code=x", true, APP, SITE), "return");
   // Staging serves the website's sign-in pages on the app's own address.
   const staging = "https://mac.tail1.ts.net:10000";
   assert.equal(decide(`${staging}/m`, true, staging, staging), "sign-in");
   assert.equal(decide(`${staging}/threads/x`, true, staging, staging), "allow");
+  assert.equal(decide(`${staging}/billing?buy=1`, true, staging, staging), "refuse");
+  assert.equal(decide(`${APP}/billing`, true, APP, SITE), "allow");
   assert.equal(decide("https://mac.tail1.ts.net/", true, staging, staging), "external");
 });
 
@@ -83,4 +88,24 @@ test("parsing and the rate limit", () => {
   assert.deepEqual([allow(), allow(), allow()], [true, true, false]);
   now = 1000;
   assert.equal(allow(), true);
+});
+
+test("Android's native top-frame check never lets through what these rules keep out", () => {
+  let app = "", checked = 0;
+  for (const line of readFileSync(new URL("top-frame-cases.txt", import.meta.url), "utf8").split("\n")) {
+    if (!line.trim() || line.startsWith("#")) continue;
+    const [kind, verdict, url] = line.split(" ");
+    if (kind === "app") {
+      app = verdict;
+      continue;
+    }
+    const site = app === APP ? SITE : app;
+    const decision = decide(url, kind === "main", app, site);
+    // What native lets start, these rules allow. In the top frame they allow nothing native keeps out. A frame may be
+    // stricter natively: schemes a WebView can't load (intent:, mailto:) are dropped there.
+    const ok = verdict === "ALLOW" ? decision === "allow" : verdict === "ASK_JS" ? decision === "allow" || decision === "sign-in" : verdict === "HAND_TO_JS" ? decision !== "allow" : true;
+    assert.ok(ok, `${line} -> ${decision}`);
+    checked++;
+  }
+  assert.ok(checked > 20);
 });

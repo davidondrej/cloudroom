@@ -593,7 +593,7 @@ const DURATION_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 8
 const DEFAULT_BACKOFF_MAX_MS = 24 * 60 * 60_000;
 const MIN_BACKOFF_MAX_MS = 15 * 60_000;
 const MAX_BACKOFF_MAX_MS = 30 * 24 * 60 * 60_000;
-const REASONING_LEVELS = new Set<string>(["none", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]);
+const REASONING_LEVELS = new Set<string>(["none", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "persistent"]);
 const SERVICE_TIERS = new Set<string>(["default", "fast", "ultrafast"]);
 
 const nonEmpty = (value: unknown): string | null =>

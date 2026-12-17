@@ -20,6 +20,14 @@ describe("reconcileReasoningLevel", () => {
     ).toBe("ultracode");
   });
 
+  it("keeps Persistent only when selected and supported", () => {
+    expect(reconcileReasoningLevel("persistent", ["max", "persistent"])).toBe(
+      "persistent",
+    );
+    expect(reconcileReasoningLevel("persistent", ["max", "ultra"])).toBe("max");
+    expect(reconcileReasoningLevel("ultra", ["max", "persistent"])).toBe("max");
+  });
+
   it("reconciles ultra down toward max when ultra is unavailable", () => {
     expect(
       reconcileReasoningLevel("ultra", [

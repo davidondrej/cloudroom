@@ -18,7 +18,6 @@ import { recordFeatureUse } from "@/lib/feature-usage";
 import { LAUNCHER_ACTION_ROW_BASE_CLASS } from "@/components/right-panel/tabs/tab-primitives";
 import {
   useAppCommandHandler,
-  useIndexedAppCommandHandlers,
   useAppCommandRunner,
   useAppCommandShortcuts,
 } from "./AppCommandProvider";
@@ -110,12 +109,25 @@ function invocationTarget(invocation: {
   );
 }
 
+export interface CommandPaletteInitialOpen {
+  mode: PaletteMode;
+  target: EventTarget | null;
+  seq: number;
+}
+
 export interface CommandPaletteProps {
   threadId: string | null;
   projectId: string | null;
+  initialOpen?: CommandPaletteInitialOpen | null;
+  onReady?: () => void;
 }
 
-export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
+export function CommandPalette({
+  threadId,
+  projectId,
+  initialOpen = null,
+  onReady,
+}: CommandPaletteProps) {
   const navigate = useNavigate();
   const setRootComposeProjectId = useSetRootComposeProjectId();
   const setRootComposeIntent = useSetRootComposeIntent();
@@ -182,19 +194,6 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
     [pluginSlots.commandPaletteActions],
   );
   const pluginShortcuts = useAppCommandShortcuts(pluginCommandIds);
-  useIndexedAppCommandHandlers(pluginCommandIds, (index) => {
-    const slot = pluginSlots.commandPaletteActions[index];
-    if (!slot) return false;
-    const action = buildPluginPaletteActions({
-      slots: [slot],
-      threadId,
-      projectId,
-      openThreadPanel: getActiveThreadPanelOpener(),
-    })[0];
-    if (!action) return false;
-    action.run();
-    return true;
-  });
   const sections = useSettingsNavSections(pluginSlots.fileOpeners);
   const pluginSettingsEntries = useMemo(
     () =>
@@ -279,6 +278,18 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
     },
     [buildActions, loadInstalledPlugins, stopDeep],
   );
+
+  const consumedInitialSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    onReady?.();
+  }, [onReady]);
+  useEffect(() => {
+    if (!initialOpen || consumedInitialSeqRef.current === initialOpen.seq) {
+      return;
+    }
+    consumedInitialSeqRef.current = initialOpen.seq;
+    openPalette(initialOpen.mode, initialOpen.target);
+  }, [initialOpen, openPalette]);
 
   useAppCommandHandler("palette.open", (invocation) => {
     openPalette("commands", invocationTarget(invocation));

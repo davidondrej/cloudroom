@@ -92,7 +92,8 @@ export type SessionSummary = {
   last_app_prompt?: { request_id: string; sequence: number } | null;
 };
 
-export const antigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud. Your prompt is saved.";
+const legacyAntigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud. Your prompt is saved.";
+export const antigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud (Settings → Agents → Harness → Antigravity, or run `room-cli cloud antigravity` on the computer running the Cloudroom app). Local `agy` logins do not sync to Cloud automatically. Your prompt is saved.";
 const rejectionMessages: Record<string, string> = {
   antigravity_auth_required: antigravitySignInRequired,
   hermes_auth_required: "Hermes has no API key or login in Cloud. Sign in to Hermes or add a provider API key in Settings → Cloud environment. Your prompt is saved.",
@@ -129,7 +130,7 @@ const rejectionMessages: Record<string, string> = {
   switching: "This thread is switching agents. Send it again in a moment.",
 };
 // Thread errors with these messages ask the user to connect an account, not retry blindly.
-export const authRequiredMessages = new Set([rejectionMessages.antigravity_auth_required, rejectionMessages.codex_auth_required, rejectionMessages.cursor_auth_required, rejectionMessages.claude_auth_required]);
+export const authRequiredMessages = new Set([rejectionMessages.antigravity_auth_required, legacyAntigravitySignInRequired, rejectionMessages.codex_auth_required, rejectionMessages.cursor_auth_required, rejectionMessages.claude_auth_required]);
 // Why Core could not check the Claude login (core/src/session/mod.rs, #1222). Only these exact causes are shown.
 const claudeCheckCauses = ["the login check timed out", "the Claude CLI could not run", "the Claude CLI exited with an error", "the Claude CLI gave an unreadable answer"];
 const transientRejections = new Set(["storage_blocked", "service_stopping", "service_draining", "session_waking", "model_catalog_unavailable", "codex_auth_unavailable", "claude_auth_unavailable", "cursor_auth_unavailable"]);
@@ -720,7 +721,7 @@ export class CloudroomClient {
 
   /** An agent switch or project move through Core (`cloud_threads`, #237): a new session that continues `from` with Core's
    *  own history. `pending`: the website hasn't confirmed it yet; Core keeps trying. */
-  async continueSession(id: string, harness: Harness, from: string, options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; thread_id?: string; project_id?: string } = {}): Promise<Acceptance & { pending: boolean }> {
+  async continueSession(id: string, harness: Harness, from: string, options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; thread_id?: string; project_id?: string; omit_last_reply?: boolean } = {}): Promise<Acceptance & { pending: boolean }> {
     requestId(id);
     // Core answers within about 2 minutes: up to 60 s for the new agent to start, then 60 s for the website.
     const value = await withoutIds({ request_id: id, harness, continue_from: from, ...options }, body => this.#json("/v1/sessions", body, undefined, undefined, 150_000));

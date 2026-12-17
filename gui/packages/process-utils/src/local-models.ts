@@ -175,7 +175,7 @@ const SAFE_HF_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u;
 const SAFE_OLLAMA_TAG_RE = /^[A-Za-z0-9._:/-]+$/u;
 const GIT_COMMIT_RE = /^[0-9a-f]{40}$/u;
 const SHA256_RE = /^[0-9a-f]{64}$/u;
-const REASONING_NAME_RE = /r1|qwq|qwen[34]|think|reasoning/iu;
+const REASONING_NAME_RE = /r1|qwq|qwen[34]|gemma-?4|think|reasoning/iu;
 
 const LLAMACPP_ASSETS: Readonly<Record<string, { file: string; sha256: string }>> = {
   "darwin-arm64": {
@@ -1117,9 +1117,8 @@ function defaultOllamaContextWindow(): number {
 }
 
 function localModelMaxTokens(contextWindow: number): number {
-  // Pi can restore this cap verbatim. Leave at least half the window for input.
-  const replyFloor = Math.min(4096, Math.floor(contextWindow / 2));
-  return Math.min(16384, Math.max(replyFloor, Math.floor(contextWindow / 4)));
+  // Leave half the window for input; thinking models need the other half up to 16k (#4111, #4372).
+  return Math.min(16384, Math.floor(contextWindow / 2));
 }
 
 function safeReaddir(dir: string) {
@@ -2308,6 +2307,8 @@ async function startManagedLlamaServerNow(
     String(LLAMACPP_PORT),
     "--ctx-size",
     ctxSize,
+    "--parallel",
+    "1",
     "--models-max",
     "1",
     "--jinja",
@@ -2348,6 +2349,8 @@ async function startManagedLlamaServerNow(
       String(LLAMACPP_PORT),
       "--ctx-size",
       ctxSize,
+      "--parallel",
+      "1",
       "--jinja",
     ]);
     if (singleChild) {

@@ -8,6 +8,11 @@ import type { UiHealthSample } from "../services/system/telemetry.js";
 
 const boundedInt = (max: number) => z.number().int().nonnegative().max(max);
 
+const desktopCpuSchema = z.strictObject({
+  desktopCpuPct: z.number().min(0).max(100),
+  elapsedMs: boundedInt(45_000).positive(),
+});
+
 const uiPerfBatchSchema = z
   .object({
     entries: z
@@ -84,12 +89,17 @@ export function registerUiPerfRoutes(app: Hono, deps: AppDeps): void {
     });
     if (problem)
       return context.json({ message: problem.error }, problem.status);
-    const batch = uiPerfBatchSchema.safeParse(
-      await context.req.json().catch(() => null),
-    );
+    const input = await context.req.json().catch(() => null);
+    const surface = resolveRequestAppSurface(context);
+    if (surface === "desktop" && input?.desktopCpuPct !== undefined) {
+      const sample = desktopCpuSchema.safeParse(input);
+      if (!sample.success) return context.json({ message: "Invalid CPU sample" }, 400);
+      deps.telemetry.recordDesktopCpu(sample.data.desktopCpuPct, sample.data.elapsedMs);
+      return context.body(null, 204);
+    }
+    const batch = uiPerfBatchSchema.safeParse(input);
     if (!batch.success)
       return context.json({ message: "Invalid perf batch" }, 400);
-    const surface = resolveRequestAppSurface(context);
     for (const entry of batch.data.entries) {
       deps.logger.info({ ...entry, surface }, "UI perf");
       if (entry.metric === "app_ready") reportAppReady();

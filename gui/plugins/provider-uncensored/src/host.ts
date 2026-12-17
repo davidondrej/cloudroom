@@ -136,7 +136,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 3_894, output: 19_470, cachedInput: 389 },
+      creditsPer1M: { input: 4_700, output: 23_500, cachedInput: 470 },
     },
     "amazon-ergo-abliterated": {
       creator: "Amazon",

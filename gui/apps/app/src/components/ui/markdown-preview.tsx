@@ -778,6 +778,10 @@ function MarkdownLink({ children, ...anchorProps }: TagProps<"a">) {
 // Code blocks, inline code, draft editor, and Mermaid diagrams
 // ---------------------------------------------------------------------------
 
+// One gray for the copy button and its label; --copy-fill sets its strength.
+const CODE_COPY_FILL =
+  "bg-[color-mix(in_oklab,var(--foreground)_var(--copy-fill),var(--surface-recessed-solid))]";
+
 function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
   const { copied, copy } = useClipboardCopy({ text: codeText });
   const [hovered, setHovered] = useState(false);
@@ -802,21 +806,34 @@ function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
             ref={buttonRef}
             data-code-copy=""
             type="button"
-            aria-label="Copy code"
+            aria-label="Copy"
             onClick={copy}
-            className="absolute right-2 top-0 inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md border border-transparent bg-surface-recessed-solid text-subtle-foreground transition-[width,height,color,background-color,border-color,box-shadow] duration-200 ease-out group-hover/codeblock:size-7 group-hover/codeblock:border-border group-hover/codeblock:text-muted-foreground group-hover/codeblock:shadow-sm hover:bg-muted hover:text-foreground pointer-coarse:size-7 pointer-coarse:border-border pointer-coarse:shadow-sm"
+            // A click must not leave focus here: the next key press would light
+            // up the focus ring.
+            onMouseDown={(event) => event.preventDefault()}
+            className={cn(
+              CODE_COPY_FILL,
+              "absolute right-2 top-0 inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-subtle-foreground transition-[width,height,color,background-color] duration-200 ease-out [--copy-fill:0%] group-hover/codeblock:size-7 group-hover/codeblock:text-muted-foreground group-hover/codeblock:[--copy-fill:7%] hover:text-foreground hover:[--copy-fill:14%] focus-visible:outline-1 focus-visible:outline-foreground/50 active:[--copy-fill:21%] pointer-coarse:size-7 pointer-coarse:[--copy-fill:7%]",
+            )}
           >
             <Icon
               name={copied ? "Check" : "Copy"}
               className={cn(
                 "size-3.5 transition-[width,height] duration-200 ease-out group-hover/codeblock:size-4 pointer-coarse:size-4",
-                copied && "text-success",
+                copied &&
+                  "text-foreground animate-in fade-in-0 zoom-in-75 duration-150",
               )}
             />
           </button>
         </TooltipTrigger>
-        <TooltipContent side={besidePrompt ? "bottom" : "left"}>
-          {copied ? "Copied" : "Copy code"}
+        <TooltipContent
+          side={besidePrompt ? "bottom" : "left"}
+          className={cn(
+            CODE_COPY_FILL,
+            "px-2.5 text-foreground [--copy-fill:7%]",
+          )}
+        >
+          {copied ? "Copied" : "Copy"}
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>

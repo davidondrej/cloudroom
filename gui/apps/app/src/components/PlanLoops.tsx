@@ -4,7 +4,6 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useOnboardingOpen } from "@/components/Onboarding";
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
@@ -12,7 +11,7 @@ import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { getAppSurface } from "@/lib/app-surface";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 import { callPluginRpc, useProviders, useRoomContext } from "@/lib/plugin-sdk-hooks";
-import { usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
+import { useOnboardingOpen, usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
 import { getPluginPanelRoutePath } from "@/lib/route-paths";
 import { openUpgrade, splitUpgradeLink } from "@/lib/upgrade-prompt";
 

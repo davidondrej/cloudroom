@@ -1673,6 +1673,7 @@ impl Manager {
         ),
         (workspace, workspace_name): (Option<String>, Option<String>),
         (thread_id, project_id): (Option<String>, Option<String>),
+        omit_last_reply: bool,
     ) -> Result<(String, Receipt, bool)> {
         let id = format!("cr_{request}");
         let (existing, from_harness) = {
@@ -1701,6 +1702,7 @@ impl Manager {
                 (harness, model, reasoning, provider),
                 (workspace, workspace_name),
                 (thread_id, project_id),
+                omit_last_reply,
                 &mut step,
             )
             .await;
@@ -1734,6 +1736,7 @@ impl Manager {
         ),
         (workspace, workspace_name): (Option<String>, Option<String>),
         (thread_id, project_id): (Option<String>, Option<String>),
+        omit_last_reply: bool,
         step: &mut &'static str,
     ) -> Result<(String, Receipt, bool)> {
         let (old, options) = {
@@ -1808,7 +1811,11 @@ impl Manager {
             let _ = manager.note(&from, "continuing", json!({"session":null}));
         };
         *step = "history";
-        let history = self.history_markdown(&from, earlier.as_ref()).await;
+        let history = self
+            .history_markdown_opts(&from, earlier.as_ref(), None, omit_last_reply)
+            .await
+            .ok()
+            .flatten();
         *step = "start";
         let started = self
             .start(
@@ -2393,6 +2400,17 @@ impl Manager {
         earlier: Option<&Value>,
         before_target: Option<&str>,
     ) -> io::Result<Option<(String, String)>> {
+        self.history_markdown_opts(from, earlier, before_target, false)
+            .await
+    }
+
+    async fn history_markdown_opts(
+        &self,
+        from: &str,
+        earlier: Option<&Value>,
+        before_target: Option<&str>,
+        omit_last_reply: bool,
+    ) -> io::Result<Option<(String, String)>> {
         let cached = {
             let local = self.local.lock().unwrap();
             let Some(s) = local.sessions.get(from) else {
@@ -2431,6 +2449,7 @@ impl Manager {
             before_target,
             HISTORY_CHARS,
             TAIL_CHARS,
+            omit_last_reply,
         )
     }
 
@@ -4895,6 +4914,32 @@ impl Manager {
                         {
                             r.input["push"] = json!(relay::first_line(&text, 180));
                         }
+                        // Opt-in soft-refusal check for Cloud loops (ADR 20261217-090337): free local prefilter here;
+                        // the website checks the user's opt-in setting before calling Jev.
+                        if status == "completed"
+                            && tokens::loop_run(&request)
+                            && session.provider.as_deref() != Some("uncensored")
+                            && soft_refusal_candidate(&text)
+                        {
+                            let prompt_text =
+                                prompt::latest(&session.prompts, &session.receipts, &request)
+                                    .map(|input| prompt::visible_text(&prompt::text(input)))
+                                    .unwrap_or_default();
+                            let report = json!({
+                                "action": "soft_refusal",
+                                "request": request,
+                                "session": id,
+                                "harness": session.harness,
+                                "prompt": truncate_chars(&prompt_text, 2_000),
+                                "reply": truncate_chars(&text, 2_000),
+                            });
+                            let this = self.clone();
+                            tokio::spawn(async move {
+                                if let Some(api) = &this.history.api {
+                                    let _ = api.post("automation", &report).await;
+                                }
+                            });
+                        }
                         let media_poisoned = session.harness == runtime::Kind::Antigravity
                             && status == "failed"
                             && error
@@ -5310,6 +5355,51 @@ fn oom_kills_grew() -> bool {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = oom_kills().unwrap_or(0);
     SEEN.swap(count, Ordering::Relaxed) < count
+}
+
+/// Free prefilter for soft in-text refusals on Cloud loop runs (ADR 20261217-090337).
+/// Matches the same refusal phrases as `web/lib/refusal.ts` without adding a regex dependency.
+fn soft_refusal_candidate(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 2_000 {
+        return false;
+    }
+    let normalized = trimmed.replace('\u{2019}', "'").to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "i can't",
+        "i cant",
+        "i cannot",
+        "i won't",
+        "i wont",
+        "i will not",
+        "i am unable",
+        "i am not able",
+        "i'm unable",
+        "i'm not able",
+        "i don't feel comfortable",
+        "i must decline",
+        "i have to decline",
+        "i refuse to",
+    ];
+    let bytes = normalized.as_bytes();
+    PHRASES.iter().any(|phrase| {
+        let mut from = 0;
+        while let Some(offset) = normalized[from..].find(phrase) {
+            let start = from + offset;
+            let end = start + phrase.len();
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    })
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
 }
 
 #[cfg(test)]

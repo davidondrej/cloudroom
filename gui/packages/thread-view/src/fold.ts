@@ -1244,13 +1244,17 @@ export function foldEvents(
     }
   }
 
-  // Finalize interrupted turns
-  for (const [turnId, completedAt] of state.interruptedTurnCompletedAt) {
-    const set = new Set([turnId]);
-    interruptPendingTools(state.tools, completedAt, set);
-    interruptPendingFileEdits(state.tools, set);
+  // Finalize interrupted turns in one pass rather than re-scanning all rows per turn.
+  if (state.interruptedTurnCompletedAt.size > 0) {
+    interruptPendingTools(state.tools, null, state.interruptedTurnCompletedAt);
+    interruptPendingFileEdits(state.tools, state.interruptedTurnCompletedAt);
     for (const row of state.rows) {
-      if (row.turnId !== turnId) continue;
+      if (
+        row.turnId === null ||
+        !state.interruptedTurnCompletedAt.has(row.turnId)
+      ) {
+        continue;
+      }
       if (row.kind === "system" && row.systemKind === "operation") {
         interruptOperationRow(row, state.provisioningStateByRow);
       } else if (

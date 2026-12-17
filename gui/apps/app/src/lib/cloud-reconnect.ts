@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { CloudLoginProvider } from "@cloudroom/domain";
-import { sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
 /** One Reconnect for an agent Cloud refused, shared by the banner, the thread row, and paused loop cards (no modal).
@@ -9,6 +9,43 @@ export const RECONNECT_EVENT = "cloudroom:reconnect";
 export const RECONNECT_STATE_EVENT = "cloudroom:reconnect-state";
 /** The agent works in Cloud again; its waiting threads and loops continue by themselves. */
 export const CLOUD_LOGIN_FIXED_EVENT = "cloudroom:cloud-login-fixed";
+
+const CONNECT_CODEX_EVENT = "cloudroom:connect-codex";
+export function openCodexConnection(threadId?: string) {
+  window.dispatchEvent(
+    new CustomEvent(CONNECT_CODEX_EVENT, { detail: threadId ?? null }),
+  );
+}
+
+export function openCursorConnection(threadId?: string) {
+  window.dispatchEvent(
+    new CustomEvent("cloudroom:connect-cursor", { detail: threadId ?? null }),
+  );
+}
+
+/** Signs in for a child that failed on its login, then continues by itself: retries a child that never started
+ *  (`child`), or asks the parent to run the task again. */
+export function openChildSignIn(
+  provider: "codex" | "cursor",
+  target: { child: string } | { parent: string; label: string },
+) {
+  window.dispatchEvent(
+    new CustomEvent(
+      provider === "cursor" ? "cloudroom:connect-cursor" : CONNECT_CODEX_EVENT,
+      { detail: target },
+    ),
+  );
+}
+
+export function openTeleportLogin(error: unknown, providerId: string): boolean {
+  if (!(error instanceof RoomHttpError) || error.code !== "teleport_login_required") {
+    return false;
+  }
+  if (providerId === "acp-cursor") openCursorConnection();
+  else if (providerId === "codex") openCodexConnection();
+  else return false;
+  return true;
+}
 
 /** `code`: the device code OpenAI's page asks for (a cloud VM's sign-in); it is copied when the page opens. */
 export type ReconnectState = { waiting: boolean; loginId: string | null; url: string | null; code: string | null; error: string | null };

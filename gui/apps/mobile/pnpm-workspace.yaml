@@ -4,3 +4,6 @@ packages: []
 minimumReleaseAge: 2880
 # React Native's autolinking expects a flat node_modules.
 nodeLinker: hoisted
+# Our own fix to react-native-webview (MIT): the Android top-frame host check in native code (README).
+patchedDependencies:
+  react-native-webview@14.0.1: patches/react-native-webview@14.0.1.patch

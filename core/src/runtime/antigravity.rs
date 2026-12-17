@@ -14,8 +14,7 @@ use std::{
 use tokio::process::Command;
 
 pub(crate) const LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-pub(crate) const SIGN_IN: &str =
-    "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud.";
+pub(crate) const SIGN_IN: &str = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud (Settings → Agents → Harness → Antigravity, or run `room-cli cloud antigravity` on the computer running the Cloudroom app). Local `agy` logins do not sync to Cloud automatically.";
 const KEY: &str = "cloudroom-api-key";
 
 fn awaits_install(profile: &HarnessConfig) -> bool {
@@ -801,6 +800,13 @@ mod tests {
         assert!(super::signed_out(&ours));
         assert!(!super::signed_out(&Error::from_raw_os_error(13)));
         assert!(!super::signed_out(&Error::other(super::SIGN_IN)));
+        assert!(super::SIGN_IN.contains("to use Antigravity in Cloud"));
+        assert!(super::SIGN_IN.contains("Settings → Agents → Harness → Antigravity"));
+        assert!(
+            super::SIGN_IN
+                .contains("`room-cli cloud antigravity` on the computer running the Cloudroom app")
+        );
+        assert!(super::SIGN_IN.contains("Local `agy` logins do not sync to Cloud"));
     }
 
     #[test]

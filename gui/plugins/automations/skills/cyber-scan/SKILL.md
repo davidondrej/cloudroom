@@ -76,7 +76,7 @@ Cheap readers review GitHub repos in the cloud.
    With 0 readers, say why:
    - You skipped them in step 2 for no reader model: code review needs Claude Code or Codex.
    - `room-cli loop scan-progress --data '{}' --json` shows `"readersReason": "region"`: Cloud code review isn't available in your region.
-   - It shows `"readersReason": "quota"`: this month's Free Cloud threads are used up.
+   - It shows `"readersReason": "quota"`: Free's 10 Cloud threads are used up.
 6. **Loops:** find the 2 biggest gaps. Pick the 2 loops that would prevent that class of problem from coming back.
    - Base each on the closest security template (`room-cli loop templates`). Tune its prompt to what you found.
    - Each runs on one repo's Cloudroom project. Give its schedule and what it checks.

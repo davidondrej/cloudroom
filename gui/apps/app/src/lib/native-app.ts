@@ -16,6 +16,10 @@ export const nativeApp = (): NativeBridge | null =>
 /** Inside the native app. The stores' rules allow no purchase buttons or calls to action there (App Review 3.1.3(f)). */
 export const inNativeApp = (): boolean => nativeApp() !== null;
 
+/** The Android app doesn't offer Uncensored while Google reviews it. A thread already on it (`current`) keeps it. */
+export const notOffered = (providerId: string, current?: string | null): boolean =>
+  providerId === "uncensored" && current !== providerId && nativeApp()?.platform === "android";
+
 /** A tap the phone feels, in the native app only. Never throws. */
 export function nativeHaptic(kind: Parameters<NativeBridge["haptic"]>[0]): void {
   try {

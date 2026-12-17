@@ -41,7 +41,9 @@ import { promises as originalFs } from "original-fs";
 import {
   APP_SURFACE_DESKTOP,
   APP_SURFACE_ENV_NAME,
+  APP_SURFACE_HEADER_NAME,
 } from "@cloudroom/config/app-surface";
+import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import {
   createHumanClickSigner,
   HUMAN_CLICK_PUBLIC_KEY_ENV,
@@ -57,6 +59,7 @@ import {
   type RoomDesktopWindowState,
 } from "@cloudroom/desktop-contract";
 import { stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
+import { installWindowsProgramSearchGuard } from "@cloudroom/process-utils/windows";
 import {
   installSocketTypeOfServiceGuard,
   raiseAutoSelectFamilyAttemptTimeout,
@@ -106,7 +109,11 @@ import {
 } from "./desktop-app-window-policy.js";
 import { createLocalViewUrl, STARTUP_RETRY_CHANNEL } from "./local-view.js";
 import { installApplicationMenu } from "./menu.js";
-import { noteQuit, startMacVitals } from "./mac-vitals.js";
+import { noteQuit, startDesktopVitals } from "./desktop-vitals.js";
+import {
+  createRecordingAppDetector,
+  type RecordingAppDetector,
+} from "./recording-apps.js";
 import {
   DEFAULT_APPLICATION_MENU_ACCELERATORS,
   resolveApplicationMenuAccelerators,
@@ -247,6 +254,7 @@ import {
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
   ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL,
   ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
@@ -325,6 +333,7 @@ import {
   type WindowStateKey,
 } from "./types.js";
 
+installWindowsProgramSearchGuard();
 installSocketTypeOfServiceGuard();
 raiseAutoSelectFamilyAttemptTimeout();
 
@@ -435,7 +444,9 @@ let desktopUpdateService: DesktopUpdateService | null = null;
 let desktopAutoUpdateService: DesktopAutoUpdateService | null = null;
 let openAtLoginState: boolean | undefined;
 let idleInstall: ReturnType<typeof startIdleInstall> | null = null;
-let macVitals: RoomDesktopVitals | undefined;
+let desktopVitals: RoomDesktopVitals | undefined;
+let detectedRecordingApp: string | null = null;
+let recordingAppDetector: RecordingAppDetector | null = null;
 let currentRuntime: DesktopRuntime | null = null;
 let shellPathReady: Promise<void> = Promise.resolve();
 
@@ -633,8 +644,9 @@ function getCurrentDesktopInfo(): RoomDesktopInfo | null {
     computers: describeComputers(),
     ...(updateNeedsMove ? { installNeedsMove: true } : {}),
     ...(openAtLoginState !== undefined ? { openAtLogin: openAtLoginState } : {}),
+    recordingApp: detectedRecordingApp,
     serverDaemonLogsAvailable: shouldEnableServerDaemonLogsMenu(),
-    ...(macVitals ? { vitals: macVitals } : {}),
+    ...(desktopVitals ? { vitals: desktopVitals } : {}),
   };
 }
 
@@ -2688,6 +2700,10 @@ function registerDesktopUpdateIpc(): void {
     if (!isAppWindowMainFrameSender(event) || typeof payload !== "number" || !Number.isFinite(payload)) return;
     rendererAutoRefresh?.reportFreezes(event.sender.id, payload);
   });
+  ipcMain.on(ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    recordingAppDetector?.setEnabled(payload);
+  });
   ipcMain.on(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, (event, payload) => {
     if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
     if (payload) activeVoiceWebContentsIds.add(event.sender.id);
@@ -3755,13 +3771,16 @@ async function runDesktopApp(): Promise<void> {
       },
     });
   }
+  recordingAppDetector = createRecordingAppDetector((name) => {
+    detectedRecordingApp = name;
+    sendDesktopInfoChanged();
+  });
+  app.once("will-quit", () => recordingAppDetector?.stop());
   registerDesktopUpdateIpc();
-  if (process.platform === "darwin") {
-    startMacVitals((vitals) => {
-      macVitals = vitals;
-      sendDesktopInfoChanged();
-    }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
-  }
+  startDesktopVitals((vitals) => {
+    desktopVitals = vitals;
+    sendDesktopInfoChanged();
+  }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
   desktopBrowserViewManager = createDesktopBrowserViewManager({
     sessionDataPath: app.getPath("sessionData"),
     dispatchAppShortcut(target) {
@@ -3914,9 +3933,22 @@ async function runDesktopApp(): Promise<void> {
     powerMonitor.on("lock-screen", () => rendererAutoRefresh?.onPowerEvent("lock-screen"));
     powerMonitor.on("resume", () => rendererAutoRefresh?.onPowerEvent("resume"));
   }
-  startProcessMetricsLog(writeDesktopLog, (metrics) =>
-    rendererAutoRefresh?.onMetrics(metrics),
-  );
+  startProcessMetricsLog(writeDesktopLog, (metrics, elapsedMs) => {
+    rendererAutoRefresh?.onMetrics(metrics);
+    // Skip gaps after sleep. Only the local backend aggregates Electron's share of total CPU.
+    if (!currentRuntime || !metrics.length || elapsedMs <= 0 || elapsedMs > 45_000) return;
+    const url = new URL("/api/v1/perf", currentRuntime.serverUrl);
+    if (!isLoopbackHostname(url.hostname)) return;
+    const cpu = metrics.reduce((sum, m) => sum + m.cpu.percentCPUUsage, 0);
+    if (!Number.isFinite(cpu) || cpu < 0) return;
+    void localServerFetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", [APP_SURFACE_HEADER_NAME]: APP_SURFACE_DESKTOP },
+      body: JSON.stringify({ desktopCpuPct: Math.min(cpu, 100), elapsedMs }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+  });
   const browserWindowCreator: DesktopBrowserWindowCreator = {
     create(options) {
       const window = new BrowserWindow(options);

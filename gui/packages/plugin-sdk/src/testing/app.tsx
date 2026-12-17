@@ -97,6 +97,7 @@ import {
   type NewThreadComposerProps,
   type BranchPickerProps,
   type CheckoutState,
+  type ExperimentalThreadVoice,
   type ExperimentalPermissionModePickerProps,
   type ExperimentalProviderModelPickerProps,
   type ExperimentalVoiceInputTextareaProps,
@@ -303,6 +304,7 @@ interface SlotEnv {
   codeTheme: PluginCodeThemeState;
   branchesState: BranchesState;
   checkoutState: CheckoutState;
+  threadVoice: ExperimentalThreadVoice;
 }
 
 interface TestFixedTabTargetStore {
@@ -954,6 +956,7 @@ function TestProviderModelPicker({
     "ultracode",
     "max",
     "ultra",
+    "persistent",
   ] as const;
 
   return (
@@ -1348,6 +1351,9 @@ const testPluginSdkApp = {
   },
   experimental_useCheckoutState(): CheckoutState {
     return useSlotEnv("experimental_useCheckoutState").checkoutState;
+  },
+  experimental_useThreadVoice(): ExperimentalThreadVoice {
+    return useSlotEnv("experimental_useThreadVoice").threadVoice;
   },
   experimental_SourceCode: TestSourceCode,
   experimental_Diff: TestDiff,
@@ -1799,6 +1805,8 @@ export interface RenderSlotOptions<
   branchesState?: Partial<BranchesState>;
   /** Checkout facts `experimental_useCheckoutState()` reports. */
   checkoutState?: Partial<CheckoutState>;
+  /** What `experimental_useThreadVoice()` reports. Omitted → idle, and it can't start. */
+  threadVoice?: Partial<ExperimentalThreadVoice>;
   /**
    * Pull requests `experimental_useSidebarThreadPullRequest()` reports, keyed
    * by thread id. Omitted → every thread reports none.
@@ -2539,6 +2547,18 @@ export function renderSlot<
       currentBranch: "main",
       operation: { kind: "none" },
       ...options.checkoutState,
+    },
+    threadVoice: {
+      canStart: false,
+      state: "idle",
+      words: null,
+      waveform: null,
+      unsent: null,
+      sentAt: null,
+      start() {},
+      send() {},
+      cancel() {},
+      ...options.threadVoice,
     },
   };
 

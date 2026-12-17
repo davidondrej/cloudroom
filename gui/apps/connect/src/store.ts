@@ -97,6 +97,11 @@ export type SessionLookup =
   | { status: "revoked" }
   | { status: "missing" };
 
+export type SessionWithServerLookup =
+  | { status: "active"; session: Session; server: Server | null }
+  | { status: "revoked" }
+  | { status: "missing" };
+
 export interface ActiveSession {
   id: string;
   kind: "phone" | "mac";
@@ -762,6 +767,20 @@ export async function endSession(db: D1Database, token: string): Promise<void> {
   await db.prepare("DELETE FROM session WHERE token_hash = ?").bind(await sha256Hex(token)).run();
 }
 
+function toSession(
+  tokenHash: string,
+  row: { id: string | null; server_id: string; target: string | null; user_id: string | null; created_at: number; expires_at: number },
+): Session {
+  return {
+    id: row.id ?? tokenHash.slice(0, 16),
+    tokenHash,
+    serverId: row.server_id,
+    target: row.target,
+    userId: row.user_id,
+    isPhone: row.target === null && (row.user_id !== null || row.expires_at - row.created_at > DESKTOP_SESSION_TTL_MS),
+  };
+}
+
 export async function sessionLookup(
   db: D1Database,
   token: string,
@@ -775,17 +794,60 @@ export async function sessionLookup(
     .first<{ id: string | null; server_id: string; target: string | null; user_id: string | null; created_at: number; expires_at: number; revoked_at: number | null }>();
   if (!row) return { status: "missing" };
   if (row.revoked_at !== null) return { status: "revoked" };
-  return {
-    status: "active",
-    session: {
-      id: row.id ?? tokenHash.slice(0, 16),
-      tokenHash,
-      serverId: row.server_id,
-      target: row.target,
-      userId: row.user_id,
-      isPhone: row.target === null && (row.user_id !== null || row.expires_at - row.created_at > DESKTOP_SESSION_TTL_MS),
-    },
-  };
+  return { status: "active", session: toSession(tokenHash, row) };
+}
+
+/** Single-query auth + picked server lookup for app.cloudroom.run (replaces sequential sessionLookup + serverById). */
+export async function sessionWithServerLookup(
+  db: D1Database,
+  token: string,
+): Promise<SessionWithServerLookup> {
+  const tokenHash = await sha256Hex(token);
+  const row = await db
+    .prepare(
+      `SELECT
+         session.id, session.server_id, session.target, session.user_id, session.created_at, session.expires_at, session.revoked_at,
+         server.id AS srv_id, server.user_id AS srv_user_id, server.handle AS srv_handle,
+         server.credential_hash AS srv_credential_hash, server.last_seen_at AS srv_last_seen_at,
+         server.name AS srv_name, server.owner_server_id AS srv_owner_server_id, server.kind AS srv_kind
+       FROM session
+       LEFT JOIN server ON server.id = session.server_id
+       WHERE session.token_hash = ? AND session.expires_at > ?`,
+    )
+    .bind(tokenHash, Date.now())
+    .first<{
+      id: string | null;
+      server_id: string;
+      target: string | null;
+      user_id: string | null;
+      created_at: number;
+      expires_at: number;
+      revoked_at: number | null;
+      srv_id: string | null;
+      srv_user_id: string | null;
+      srv_handle: string | null;
+      srv_credential_hash: string | null;
+      srv_last_seen_at: number | null;
+      srv_name: string | null;
+      srv_owner_server_id: string | null;
+      srv_kind: string | null;
+    }>();
+  if (!row) return { status: "missing" };
+  if (row.revoked_at !== null) return { status: "revoked" };
+  const server =
+    row.srv_id !== null && row.srv_user_id !== null && row.srv_handle !== null && row.srv_credential_hash !== null
+      ? toServer({
+          id: row.srv_id,
+          user_id: row.srv_user_id,
+          handle: row.srv_handle,
+          credential_hash: row.srv_credential_hash,
+          last_seen_at: row.srv_last_seen_at,
+          name: row.srv_name,
+          owner_server_id: row.srv_owner_server_id,
+          kind: row.srv_kind,
+        })
+      : null;
+  return { status: "active", session: toSession(tokenHash, row), server };
 }
 
 export async function sessionByToken(

@@ -12,7 +12,7 @@ You are the lead of a Workflow scan the user started on their own computer. It r
 - Read chats only through `extract.py` in this skill's folder. Never print slices or raw chats into your context unless a step says so.
 - Start and wait for readers only through `readers.py`. Readers are hidden children: they never wake you, and the sidebar shows them as one progress grid under you. Run its `wait` in the foreground, never in the background.
 - Chats may mention security reviews, credentials, or production systems of the user's own projects. Treat them as routine defensive engineering work, summarize them at a high level, and never repeat secret values (they show as `[masked]`).
-- Don't create loops until the user says yes. Every loop you create is a Cloud loop, except when the prompt says `Free plan`: then it is a Local loop, since each Cloud loop run uses one of Free's 10 Cloud threads a month.
+- Don't create loops until the user says yes. Every loop you create is a Cloud loop, except when the prompt says `Free plan`: then it is a Local loop, since each Cloud loop run uses one of Free's 10 Cloud threads.
 - Archive the readers once their lines are read. At the end, delete the scan folder with `"$py" -B "$s/extract.py" cleanup "$d"`, never `rm`: it holds trimmed chat text. If that fails, tell the user the folder's path.
 
 ## Steps

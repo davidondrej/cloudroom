@@ -870,6 +870,38 @@ describe("ModelReasoningPicker", () => {
     expect(onSelectedProviderChange).toHaveBeenCalledWith("cursor");
   });
 
+  it("offers Persistent on a Cloud model that advertises it", () => {
+    const model = "gpt-6.3-astra";
+    const status = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model,
+      error: null,
+      harnesses: [
+        {
+          id: "codex",
+          reasoning_levels: ["medium"],
+          models: [{ model, reasoning_levels: ["medium", "persistent"] }],
+        },
+      ],
+    });
+    const { onReasoningChange } = renderPicker({
+      pickerReasoningOptions: resolveCloudFollowUpReasoningOptions({
+        status,
+        harness: "codex",
+        model,
+        current: "medium",
+      }),
+    });
+    fireEvent.keyDown(
+      screen.getByRole("button", { name: "Reasoning effort: Medium" }),
+      { key: "Enter" },
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Persistent" }));
+    expect(onReasoningChange).toHaveBeenCalledExactlyOnceWith("persistent");
+  });
+
   it("changes effort from its own menu without touching the model", () => {
     const { onModelChange, onReasoningChange } = renderPicker();
 

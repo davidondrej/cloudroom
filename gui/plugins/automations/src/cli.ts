@@ -84,6 +84,7 @@ const BOOLEAN_FLAGS = new Set([
   "active",
   "all",
   "allow-mac",
+  "this-computer",
   "backoff",
   "cloud",
   "disabled",
@@ -366,7 +367,7 @@ function parseReasoningLevel(value: string): ReasoningLevel {
   const parsed = reasoningLevelSchema.safeParse(value);
   if (parsed.success) return parsed.data;
   throw new Error(
-    "Invalid --reasoning. Expected none, low, medium, high, xhigh, ultracode, max, or ultra.",
+    "Invalid --reasoning. Expected none, low, medium, high, xhigh, ultracode, max, ultra, or persistent.",
   );
 }
 
@@ -1521,7 +1522,7 @@ room-cli loop review [--all]                List what loops did in the last 7 da
 room-cli loop review mark <itemId...> [--undo]
 room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]   Inside a loop run: record what it did and why (optional --next overrides only the next run on scheduled loops)
 room-cli loop scan-progress --data JSON   Inside a Workflow or Cyber scan: save its progress for the progress card
-room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...]   At its agent's plan limit, a loop runs on the first connected, free one of these agents until the reset, or waits with --fallback off (both on by default)
+room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...] [--refusal-fallback off|uncensored|gemini]   At its agent's plan limit, a loop runs on the first connected, free one of these agents until the reset, or waits with --fallback off (both on by default); --refusal-fallback opts into rerunning on a Jev-confirmed soft refusal (off by default)
 
 --prompt-file <path> reads --prompt from a UTF-8 file on create and update. Use it for multiline prompts on Windows.
 A path --environment or --new-environment worktree runs on the calling thread's machine; --host <name-or-id> picks another.
@@ -1549,12 +1550,13 @@ both scripts safe to run twice: print only items not yet handled. loop update ta
 .env for the project's .env files: pick just what it needs, like --secrets SENTRY_TOKEN,.env, or none. Without it, all.
 Mac access (room-cli mac) is separate: pass --allow-mac or --no-allow-mac (defaults to off when secrets are picked, on
 when all). Changing --secrets does not change Mac access. A Cloud thread without Mac access can't enable it on a loop.
+A loop uses one computer for them, the one it was made on. --this-computer moves it to this one.
 A Cloud loop belongs to its project: it saves the project's GitHub repo, .env files and agent, and needs no thread.
 Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts one Cloud thread.
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId> [--cloud]   Full UUID or unique 8+ char prefix
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--fallback on|off] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--fallback on|off] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac] [--this-computer]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1621,7 +1623,7 @@ function printCloudAutomation(a: CloudAutomation): string {
   const mode = a.jev_action ? "Jev decides, no agent · script + action script" : `${a.new_thread ? "new thread per run" : "re-prompts"}${a.script ? " · script" : ""}`;
   const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(cloudAgentText).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${cloudAgentText(a.agent)}` : "";
   const secrets = a.new_thread && a.secrets !== undefined ? `\n  Secrets: ${a.secrets === null ? "all API keys and .env files" : a.secrets.join(", ") || "none"}` : "";
-  const mac = a.new_thread && typeof a.allow_mac === "boolean" ? `\n  Mac access: ${a.environment_id ? "off (named environment)" : a.allow_mac ? "allowed" : "off"}` : "";
+  const mac = a.new_thread && typeof a.allow_mac === "boolean" ? `\n  Mac access: ${a.environment_id ? "off (named environment)" : a.allow_mac ? `allowed${a.computer?.name ? ` on ${a.computer.name}` : ""}` : "off"}` : "";
   const env = a.environment_id ? `\n  Environment: ${a.environment_id}` : "";
   const controls = [
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
@@ -1641,11 +1643,27 @@ async function projectCloudAutomations(
   projectId: string,
   strict = false,
   signal?: AbortSignal,
+  active = false,
 ): Promise<CloudAutomation[]> {
-  const { automations = [] } = await room.sdk.cloudroom.automations({ action: "list" });
+  const { automations: all = [] } = await room.sdk.cloudroom.automations({
+    action: "list",
+  });
   // loop list already answered without Cloud loops, so a late answer starts no thread lookups.
   signal?.throwIfAborted();
-  const threadIds = [...new Set(automations.filter((a) => a.thread_id !== projectId).map((a) => a.thread_id))];
+  // --active drops paused and finished loops first, so their threads aren't looked up and can't fail a page (#3644).
+  const automations = active ? all.filter((a) => a.enabled) : all;
+  // A project loop's home is its project, the website's isProjectHome: another project's is no thread to look up (#3644).
+  const threadIds = [
+    ...new Set(
+      automations
+        .filter(
+          (a) =>
+            a.thread_id !== projectId &&
+            !/^proj_[a-z0-9]{4,40}$/.test(a.thread_id),
+        )
+        .map((a) => a.thread_id),
+    ),
+  ];
   const projects = new Map(await Promise.all(threadIds.map(async (threadId) => {
     const thread = await room.sdk.threads.get({ threadId }).catch((error: unknown) => {
       // A thread this computer doesn't know isn't in the project. Strict (paged) lists fail on any other error.
@@ -1693,16 +1711,11 @@ async function runListCommand(
     }, CLOUD_LIST_TIMEOUT_MS);
   });
   const cloud = await Promise.race([
-    projectCloudAutomations(room, projectId, paged, timeout.signal),
+    projectCloudAutomations(room, projectId, paged, timeout.signal, active),
     late,
   ])
     .then(
-      (automations) => ({
-        automations: active
-          ? automations.filter((a) => a.enabled)
-          : automations,
-        error: "",
-      }),
+      (automations) => ({ automations, error: "" }),
       (error: unknown) => ({
         automations: [],
         error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -1782,11 +1795,12 @@ function cloudSecrets(args: ParsedArgs): { secrets?: string[] | null } {
   return { secrets: value === "all" ? null : value === "none" ? [] : value.split(",").map((name) => name.trim()).filter(Boolean) };
 }
 
-/** Whether a fresh-thread cloud loop's runs may use `room-cli mac` (--allow-mac / --no-allow-mac), decoupled from --secrets. */
-function cloudAllowMac(args: ParsedArgs): { allow_mac?: boolean } {
+/** Whether a fresh-thread cloud loop's runs may use `room-cli mac` (--allow-mac / --no-allow-mac), decoupled from --secrets,
+ *  and on which computer (--this-computer). */
+function cloudAllowMac(args: ParsedArgs): { allow_mac?: boolean; computer?: "this" } {
   const allow = boolFlag(args, "allow-mac"), deny = boolFlag(args, "no-allow-mac");
   if (allow && deny) throw new Error("Use --allow-mac or --no-allow-mac, not both.");
-  return allow ? { allow_mac: true } : deny ? { allow_mac: false } : {};
+  return { ...(allow || deny ? { allow_mac: allow } : {}), ...(boolFlag(args, "this-computer") ? { computer: "this" as const } : {}) };
 }
 
 /** Optional named Cloud environment override for a Cloud loop (--env <envId|auto>). */
@@ -1921,19 +1935,25 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
   throw new Error(`Unknown loop command: ${args.command}`);
 }
 
-/** The account's settings for loops at plan limits: stop there (ADR 0292), and fall back to the first free of `--agent`,
- *  in order (docs/scopes/loop-fallback.md). */
+/** The account's settings for loops at plan limits (ADR 0292, docs/scopes/loop-fallback.md) and opt-in soft-refusal fallback (ADR 20261217-090337). */
 async function runSettingsCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs): Promise<PluginCliResult> {
   const stop = onOffFlag(args, "stop-at-limit"), on = onOffFlag(args, "fallback"), list = cloudAgent(args).agents;
-  const { stop_at_limit, fallback, agents = [] } = await room.sdk.cloudroom.automations({
+  const refusalValue = optionalFlag(args, "refusal-fallback");
+  if (refusalValue !== undefined && refusalValue !== "off" && refusalValue !== "uncensored" && refusalValue !== "gemini") {
+    throw new Error("Use --refusal-fallback off, uncensored, or gemini.");
+  }
+  const { stop_at_limit, fallback, agents = [], refusal_fallback: refusalFallback = "off" } = await room.sdk.cloudroom.automations({
     action: "settings",
     ...(stop === undefined ? {} : { stop_at_limit: stop }),
     ...(on === undefined ? {} : { fallback: on }),
     ...(list ? { agents: list } : {}),
+    ...(refusalValue ? { refusal_fallback: refusalValue } : {}),
   });
   return {
     exitCode: 0,
-    stdout: optionalJson(args, { stop_at_limit, fallback, agents }) ?? `Stop at plan limit: ${stop_at_limit === false ? "off" : "on"}\n  On: Cloud loops wait while their agent is at its plan limit or would spend extra credits.\nFallback at a limit: ${fallback === false ? "off" : "on"}\n  On: the first of these that is connected and free runs a loop until its own agent's limit resets.\n${agents.map((agent, index) => `  ${index + 1}. ${cloudAgentText(agent)}\n`).join("")}`,
+    stdout:
+      optionalJson(args, { stop_at_limit, fallback, agents, refusal_fallback: refusalFallback }) ??
+      `Stop at plan limit: ${stop_at_limit === false ? "off" : "on"}\n  On: Cloud loops wait while their agent is at its plan limit or would spend extra credits.\nFallback at a limit: ${fallback === false ? "off" : "on"}\n  On: the first of these that is connected and free runs a loop until its own agent's limit resets.\n${agents.map((agent, index) => `  ${index + 1}. ${cloudAgentText(agent)}\n`).join("")}Switch provider on soft refusal: ${refusalFallback}\n  Off by default. Set to uncensored or gemini to automatically rerun loops on a Jev-confirmed soft refusal.\n`,
   };
 }
 
@@ -2195,8 +2215,8 @@ export function registerAutomationCli(args: {
       },
       {
         name: "settings",
-        summary: "Read or set whether loops stop at plan limits, and the agents they fall back to",
-        usage: "room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...] [--json]",
+        summary: "Read or set whether loops stop at plan limits, their fallback agents, and opt-in soft-refusal fallback",
+        usage: "room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...] [--refusal-fallback off|uncensored|gemini] [--json]",
       },
     ],
     async run(given: string[], ctx: PluginCliContext): Promise<PluginCliResult> {

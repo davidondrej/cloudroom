@@ -52,7 +52,7 @@ describe("Cloud thread items on the phone", () => {
       { kind: "item_started", data: { ...base, item_id: "search", item_type: "server_tool_use", tool_name: "web_search" } },
       { kind: "item_completed", data: { ...base, item_id: "bad", item_type: "tool_use", is_error: true } },
     ])).toEqual([
-      "item/started toolCall t1:tool pending Bash",
+      "item/started commandExecution t1:tool pending",
       "item/completed toolCall t1:tool completed Bash",
       "item/completed toolCall t1:bad failed Claude tool",
     ]);

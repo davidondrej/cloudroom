@@ -89,6 +89,7 @@ import {
   ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
   ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
   ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL,
   ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
@@ -396,6 +397,9 @@ const roomDesktopApi: RoomDesktopApi = {
     return currentInfo.pendingVersion;
   },
   platform: resolveRoomDesktopPlatform(process.platform),
+  get recordingApp() {
+    return currentInfo.recordingApp;
+  },
   get serverDaemonLogsAvailable() {
     return currentInfo.serverDaemonLogsAvailable;
   },
@@ -472,6 +476,9 @@ const roomDesktopApi: RoomDesktopApi = {
   },
   reportRendererFreezes(freezeCount: number): void {
     ipcRenderer.send(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, freezeCount);
+  },
+  setRecordingDetect(enabled: boolean): void {
+    ipcRenderer.send(ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL, enabled);
   },
   setVoiceActive(active: boolean): void {
     ipcRenderer.send(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, active);

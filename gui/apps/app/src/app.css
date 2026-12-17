@@ -226,15 +226,15 @@
     white-space: inherit;
   }
 
+  /* `:not(:first-child)`, not `* + *`: any `* +` rule makes Chromium restyle a
+     whole list on every insert, such as a 1,000-thread sidebar (#1032). */
   [data-promptbox-compact-content]
     .ProseMirror[contenteditable]
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-promptbox-compact-content]
     .ProseMirror[contenteditable]
     :where(blockquote, li)
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-promptbox-compact-content]
     .ProseMirror[contenteditable]
     :where(ol, ul)
@@ -573,15 +573,13 @@
     [data-promptbox]:not([data-promptbox-voice-active])
     [data-promptbox-editor-content]
     .ProseMirror[contenteditable]
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-follow-up-composer]:not([data-follow-up-composer-expanded])
     [data-promptbox]:not([data-promptbox-voice-active])
     [data-promptbox-editor-content]
     .ProseMirror[contenteditable]
     :where(blockquote, li)
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-follow-up-composer]:not([data-follow-up-composer-expanded])
     [data-promptbox]:not([data-promptbox-voice-active])
     [data-promptbox-editor-content]

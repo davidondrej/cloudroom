@@ -200,7 +200,7 @@ beforeAll(async () => {
             headers: { "content-type": "application/json" },
           });
         }
-        if (pathname === "/assets/missing.js") {
+        if (pathname.startsWith("/assets/")) {
           return new MiniflareResponse("Not found", { status: 404 });
         }
         return new MiniflareResponse(`asset:${pathname}`);

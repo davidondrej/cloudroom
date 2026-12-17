@@ -1,6 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { createKeyedListeners } from "./keyed-listeners";
-import { callPluginRpc } from "./plugin-sdk-hooks";
 import { wsManager } from "./ws";
 
 const PLUGIN_ID = "computer-use";
@@ -80,6 +79,7 @@ async function refreshActive(clearOnFailure: boolean): Promise<void> {
   if (typeof fetch !== "function") return;
   const requestVersion = ++version;
   try {
+    const { callPluginRpc } = await import("./plugin-sdk-hooks");
     const result = await callPluginRpc(fetch, PLUGIN_ID, "getActive", null);
     if (requestVersion !== version || subscriberCount === 0) return;
     const entries = parseActiveList(result);

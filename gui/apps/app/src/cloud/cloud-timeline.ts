@@ -13,6 +13,7 @@ import {
   threadEventSchema,
   threadScope,
   turnScope,
+  upgradeLegacyToolItem,
   type CompletedTurnDisplay,
   type PromptHistoryEntry,
   type PromptInput,
@@ -145,8 +146,15 @@ export class CloudThreadEvents {
     for (const record of records) {
       if (record.sequence <= this.cursor) continue;
       this.cursor = record.sequence;
-      for (const event of this.project(record)) {
-        const parsed = threadEventSchema.safeParse(event);
+      for (const raw of this.project(record)) {
+        const event = object(raw);
+        const upgraded =
+          event.type === "item/started" || event.type === "item/completed"
+            ? upgradeLegacyToolItem(event.item)
+            : event.item;
+        const parsed = threadEventSchema.safeParse(
+          upgraded === event.item ? raw : { ...event, item: upgraded },
+        );
         if (!parsed.success) continue;
         const seq = this.events.length + 1;
         this.events.push({

@@ -22,6 +22,7 @@ import {
   normalizeProviderNativeRoots,
   providerNativeRootsInputSchema,
   providerNativeRootsSchema,
+  reasoningLevelValues,
   type ProviderNativeRoots,
 } from "@cloudroom/domain";
 import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "../backend-contract.js";
@@ -54,7 +55,6 @@ import type {
   PluginProviderModelCatalogScope,
   PluginProviderOptionDescriptor,
   PluginProviderPermissionMode,
-  PluginProviderReasoningLevel,
   PluginProviderStrings,
   PluginSettingDescriptor,
   PluginSettingDescriptors,
@@ -520,16 +520,7 @@ export const PLUGIN_PROVIDER_PERMISSION_MODE_VALUES = [
   "full",
 ] as const satisfies readonly PluginProviderPermissionMode[];
 
-export const PLUGIN_PROVIDER_REASONING_LEVEL_VALUES = [
-  "none",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "ultracode",
-  "max",
-  "ultra",
-] as const satisfies readonly PluginProviderReasoningLevel[];
+export const PLUGIN_PROVIDER_REASONING_LEVEL_VALUES = reasoningLevelValues;
 
 export const PLUGIN_PROVIDER_COMPOSER_ACTION_VALUES = [
   "plan",

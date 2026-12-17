@@ -43,6 +43,14 @@ export const threadLinkSchema = z
   })
   .strict();
 
+const sourceThreadSchema = z.object({
+  threadId: z.string().min(1),
+  title: z.string(),
+  archived: z.boolean(),
+}).strict();
+
+export type SourceThread = z.infer<typeof sourceThreadSchema>;
+
 export const pullDetailSchema = z
   .object({
     repo: repoSlugSchema,
@@ -182,6 +190,14 @@ export const githubRpcContract = defineRpcContract({
   },
   commentPull: {
     input: itemRefSchema.extend({ body: nonEmptyTextSchema }).strict(),
+    output: okSchema,
+  },
+  pullThreads: {
+    input: z.object({ repos: z.array(repoBindingSchema) }).strict(),
+    output: z.object({ threads: z.record(z.string(), sourceThreadSchema) }).strict(),
+  },
+  unarchiveThread: {
+    input: z.object({ threadId: z.string().min(1) }).strict(),
     output: okSchema,
   },
   pullForThread: {

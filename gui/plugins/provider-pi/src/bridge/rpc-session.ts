@@ -173,6 +173,7 @@ export class PiRpcSession {
   private lastKnownLeafId: string | null = null;
   private readonly agentEndLeafReports: (string | null)[] = [];
   private agentEndLeafWaiter: ((leafId: string | null) => void) | null = null;
+  private pendingExtensionContinue = false;
   private ready: {
     promise: Promise<void>;
     resolve: () => void;
@@ -638,7 +639,15 @@ export class PiRpcSession {
     if (typeof raw.type !== "string") {
       return;
     }
-    const event = raw as PiRpcEvent;
+    let event = raw as PiRpcEvent;
+    if (
+      !released &&
+      event.type === "agent_end" &&
+      this.pendingExtensionContinue
+    ) {
+      this.pendingExtensionContinue = false;
+      event = { ...event, willRetry: true };
+    }
     if (!released && this.holdPossibleOverflowEnd(event)) {
       return;
     }
@@ -873,6 +882,13 @@ export class PiRpcSession {
       } else {
         this.agentEndLeafReports.push(leafId);
       }
+      if (message.continuing === true) {
+        if (this.heldOverflowEnd !== null) {
+          this.releaseOverflowEnd(true);
+        } else {
+          this.pendingExtensionContinue = true;
+        }
+      }
       return;
     }
     if (message.kind === "tool-call" && child) {
@@ -956,6 +972,7 @@ export class PiRpcSession {
       clearTimeout(this.heldOverflowEnd.timer);
     }
     this.heldOverflowEnd = null;
+    this.pendingExtensionContinue = false;
     this.ready.reject(new PiRpcChildExitedError(info));
     for (const [, reply] of this.channelReplies) {
       reply.reject(new PiRpcChildExitedError(info));

@@ -45,6 +45,8 @@ export function decide(url: string, topFrame: boolean, app: string, site: string
   if (!target) return /^(?:mailto|tel|sms):/i.test(url) ? "external" : "refuse";
   if (!topFrame) return "allow";
   const sameSite = originOf(app) === originOf(site);
+  // Staging serves the website on the app's own origin: its billing pages stay out there too.
+  if (target.origin === originOf(app) && sameSite && BILLING.test(decoded(target.path))) return "refuse";
   if (target.origin === originOf(app)) return sameSite && SIGN_IN.test(target.path) ? "sign-in" : "allow";
   if (target.origin === originOf(site) && SIGN_IN.test(target.path)) return "sign-in";
   if ((target.origin === originOf(site) || CLOUDROOM_SITES.has(target.host)) && BILLING.test(decoded(target.path))) return "refuse";

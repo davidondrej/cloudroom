@@ -243,8 +243,9 @@ keep their saved provider and URL.
 
 ## Local daemon lifecycle
 
-`install-machine.sh --start|--stop|--uninstall --host-id <id>` starts, stops or removes an
-owned local installation. Optional `--server-url <url>` and `--data-dir <path>`
+`install-machine.sh --start|--stop|--uninstall|--repair --host-id <id>` starts, stops, removes or
+repairs an owned local installation. Repair stops its daemon, reinstalls the server's package with
+the machine's saved server URL, and starts it again. Optional `--server-url <url>` and `--data-dir <path>`
 assert the expected installation. The installer's internal ROOM_DATA_DIR is treated as an assertion too.
 An identity mismatch refuses the operation. These commands are local machine
 primitives; `room-cli machine remove` asks the server to remove the provider resource.

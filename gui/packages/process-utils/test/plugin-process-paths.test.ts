@@ -431,3 +431,23 @@ it("denies Pi bridge session transcripts in the data folder, default home, legac
   await expect(stat(join(home, ".gui-cloudroom"))).rejects.toThrow();
   await expect(stat(join(home, ".bb"))).rejects.toThrow();
 });
+
+it("denies .cloudroom-tmp so sandboxed agents cannot read staged server temp files, and ignores a symlinked .cloudroom-tmp", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const tempRoot = join(dataDir, ".cloudroom-tmp");
+
+  expect(privateDataPaths(dataDir)).toContain(tempRoot);
+  const info = await stat(tempRoot);
+  expect(info.isDirectory()).toBe(true);
+  if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o700);
+
+  const missing = join(dataDir, "missing");
+  expect(privateDataPaths(missing)).toContain(join(missing, ".cloudroom-tmp"));
+  await expect(stat(missing)).rejects.toThrow();
+
+  // A symlinked .cloudroom-tmp stays off the list so sandboxes do not hide its target.
+  const project = await makeRoot(tmpdir());
+  await rm(tempRoot, { recursive: true, force: true });
+  await symlink(project, tempRoot, "dir");
+  expect(privateDataPaths(dataDir)).not.toContain(tempRoot);
+});

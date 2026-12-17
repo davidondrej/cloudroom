@@ -68,7 +68,7 @@ it("Teleport to Local never overwrites Mac work and never writes into .git", asy
     const archive = join(temp, "changes.tgz");
     execFileSync("tar", ["-czf", archive, "-C", cloud, ...files]);
 
-    expect(await applyChanges(root, readFileSync(archive), "run", base)).toEqual(["main.txt", "wip.txt"]);
+    expect(await applyChanges(root, readFileSync(archive), "run", base, temp)).toEqual(["main.txt", "wip.txt"]);
     expect([read("main.txt"), read("wip.txt"), read("clean.txt"), read("new.txt")]).toEqual(["mac", "mac", "cloud", "cloud"]);
     expect([read(".cloudroom/teleport/run/main.txt"), read(".cloudroom/teleport/run/wip.txt")]).toEqual(["cloud", "cloud"]);
     expect(existsSync(join(root, ".git/hooks/pre-commit"))).toBe(false);
@@ -95,7 +95,7 @@ it.skipIf(process.platform === "win32")("Teleport to Local never writes a name W
     const archive = join(temp, "changes.tgz");
     execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, ...planted, ...ordinary]);
 
-    expect(await applyChanges(root, readFileSync(archive), "run", null)).toEqual([]);
+    expect(await applyChanges(root, readFileSync(archive), "run", null, temp)).toEqual([]);
     expect(planted.filter((path) => existsSync(join(root, path)))).toEqual([]);
     expect(ordinary.filter((path) => existsSync(join(root, path)))).toEqual(ordinary);
   } finally {
@@ -123,7 +123,7 @@ it.skipIf(process.platform === "win32")("Teleport to Local never writes over a w
     const archive = join(temp, "changes.tgz");
     execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, "GI7F2A~1"]);
 
-    expect(await applyChanges(root, readFileSync(archive), "run", git("rev-parse", "HEAD"))).toEqual(["GI7F2A~1"]);
+    expect(await applyChanges(root, readFileSync(archive), "run", git("rev-parse", "HEAD"), temp)).toEqual(["GI7F2A~1"]);
     expect(readFileSync(join(root, "GI7F2A~1"), "utf8")).toBe(gitfile);
     expect(readFileSync(join(root, ".cloudroom", "teleport", "run", "GI7F2A~1"), "utf8")).toBe("gitdir: ./.evil\n");
   } finally {
@@ -308,7 +308,7 @@ it.skipIf(process.platform !== "linux")("A folder link round-trips to Mac and Li
     await symlink("docs", join(workspace, "docs-link"));
 
     const changes = await cloudChanges(localCloud(home), workspace, null, Date.now());
-    expect(await applyChanges(mac, changes.archive, "run", null)).toEqual([]);
+    expect(await applyChanges(mac, changes.archive, "run", null, home)).toEqual([]);
     expect(readlinkSync(join(mac, "docs-link"))).toBe("docs");
     expect(readFileSync(join(mac, "docs-link", "a.md"), "utf8")).toBe("a\n");
 
@@ -342,7 +342,7 @@ it.skipIf(process.platform !== "linux")("A Windows Teleport refuses a link out o
     Object.defineProperty(process, "platform", platform);
     const mac = join(home, "mac");
     await mkdir(mac);
-    expect(await applyChanges(mac, changes.archive, "run", null)).toEqual([]);
+    expect(await applyChanges(mac, changes.archive, "run", null, home)).toEqual([]);
     expect(readFileSync(join(mac, "inside.md"), "utf8")).toBe("a\n");
   } finally {
     Object.defineProperty(process, "platform", platform);
@@ -377,12 +377,12 @@ it("Teleport to Local never overwrites a dirty file it reaches by another spelli
     writeFileSync(join(root, "src", "Foo.ts"), "mac");
 
     const incoming = windows ? "src/foo.ts" : "alias/Foo.ts";
-    expect(await applyChanges(root, pack(join(temp, "one.tgz"), { [incoming]: "cloud" }), "run", base)).toHaveLength(1);
+    expect(await applyChanges(root, pack(join(temp, "one.tgz"), { [incoming]: "cloud" }), "run", base, temp)).toHaveLength(1);
     expect(readFileSync(join(root, "src", "Foo.ts"), "utf8")).toBe("mac");
     expect(readFileSync(join(root, ".cloudroom", "teleport", "run", incoming), "utf8")).toBe("cloud");
 
     const twins: Record<string, string> = windows ? { "src/new.ts": "a", "src/NEW.ts": "b" } : { "alias/new.ts": "a", "src/new.ts": "b" };
-    await expect(applyChanges(root, pack(join(temp, "two.tgz"), twins), "twins", base)).rejects.toThrow("are the same file");
+    await expect(applyChanges(root, pack(join(temp, "two.tgz"), twins), "twins", base, temp)).rejects.toThrow("are the same file");
     expect(existsSync(join(root, "src", "new.ts"))).toBe(false);
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -401,7 +401,7 @@ it.skipIf(process.platform === "win32")("Teleport to Local ignores a cloud .clou
     const archive = join(temp, "changes.tgz");
     execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, "././.cloudroom", "a.txt"]);
 
-    expect(await applyChanges(root, readFileSync(archive), "run", null)).toHaveLength(1);
+    expect(await applyChanges(root, readFileSync(archive), "run", null, temp)).toHaveLength(1);
     expect(readdirSync(outside)).toEqual([]);
     expect(readFileSync(join(root, "a.txt"), "utf8")).toBe("mac");
     expect(readFileSync(join(root, ".cloudroom", "teleport", "run", "a.txt"), "utf8")).toBe("cloud");
@@ -540,7 +540,7 @@ it.skipIf(process.platform !== "linux")("Teleport to Local lands a monorepo pack
     expect(place.prefix).toBe("gems/pkg/");
     const changes = await cloudChanges(localCloud(home), cloud, git(pkg, "rev-parse", "HEAD"), Date.now(), undefined, "https://github.com/acme/app");
     expect(changes.top).toBe(true);
-    expect(await applyChanges(pkg, changes.archive, "run", changes.base, place.top)).toEqual(["gems/other/y.rb"]);
+    expect(await applyChanges(pkg, changes.archive, "run", changes.base, home, place.top)).toEqual(["gems/other/y.rb"]);
     const read = (path: string) => readFileSync(join(mac, path), "utf8");
     expect([read("gems/pkg/lib/x.rb"), read(".github/ci.yml"), read("gems/other/y.rb")]).toEqual(["cloud", "cloud", "mac"]);
     expect(read("gems/pkg/.cloudroom/teleport/run/gems/other/y.rb")).toBe("cloud");
@@ -580,7 +580,7 @@ it.skipIf(process.platform !== "linux")("Teleport to Local lands a Cloud-only ed
 
     const changes = await cloudChanges(localCloud(home), cloud, await localCommits(mac), Date.now());
     expect(changes.base).toBe(git(mac, "rev-parse", "HEAD~1"));
-    expect(await applyChanges(mac, changes.archive, "run", changes.base, mac, changes.older)).toEqual(["both.txt", "hidden.txt", "sub", "notes.local"]);
+    expect(await applyChanges(mac, changes.archive, "run", changes.base, home, mac, changes.older)).toEqual(["both.txt", "hidden.txt", "sub", "notes.local"]);
     expect(["a.txt", "b.txt", "both.txt", "hidden.txt", "notes.local"].map((name) => readFileSync(join(mac, name), "utf8"))).toEqual(["cloud\n", "mac\n", "mac\n", "mac\n", "mac\n"]);
   } finally {
     await rm(home, { recursive: true, force: true });

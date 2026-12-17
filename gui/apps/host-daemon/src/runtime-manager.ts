@@ -260,11 +260,6 @@ interface ReleaseThreadFromOtherEnvironmentsResult {
   releasedEnvironmentIds: string[];
 }
 
-interface RuntimeWorkspaceWriteRootsArgs {
-  threadStorageRootPath: string | null | undefined;
-  workspaceRoots: readonly string[];
-}
-
 interface PendingEnvironmentProvision {
   abortController: AbortController;
   done: Promise<unknown>;
@@ -390,16 +385,6 @@ export class RuntimeManager {
         PROVIDER_INSTALLATION_GATE_TTL_MS,
     });
     this.ensureDataDirSkillsWatcher();
-  }
-
-  private runtimeWorkspaceWriteRoots(
-    args: RuntimeWorkspaceWriteRootsArgs,
-  ): string[] {
-    const roots = [...args.workspaceRoots];
-    if (args.threadStorageRootPath) {
-      roots.push(args.threadStorageRootPath);
-    }
-    return [...new Set(roots)];
   }
 
   get(environmentId: string): RuntimeEntry | undefined {
@@ -1403,12 +1388,10 @@ export class RuntimeManager {
       ...provision,
       signal: args.provisionSignal,
     });
-    const workspaceWriteRoots =
-      await workspace.getAdditionalWorkspaceWriteRoots();
-    const additionalWorkspaceWriteRoots = this.runtimeWorkspaceWriteRoots({
-      threadStorageRootPath: this.options.threadStorageRootPath,
-      workspaceRoots: workspaceWriteRoots,
-    });
+    // Each thread's own storage folder is added per thread by the runtime.
+    const additionalWorkspaceWriteRoots = [
+      ...new Set(await workspace.getAdditionalWorkspaceWriteRoots()),
+    ];
     let runtime: AgentRuntime | null = null;
     const shellEnv = this.getShellEnv();
     const providerProcessEnv = providerProcessEnvFromShellEnv(

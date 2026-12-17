@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { atom, useSetAtom } from "jotai";
 import { experimental_streamedQuery, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE, deriveProjectNameFromPath, isKnownModel, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
@@ -626,21 +627,28 @@ export function useCloudProjectBranches(projectId: string, enabled: boolean) {
   return useQuery({ queryKey: ["cloudroom-project-branches", accountId, projectId], queryFn: ({ signal }) => sdk.cloudroom.projectBranches(projectId, signal), enabled, retry: false, staleTime: 5 * 60_000 });
 }
 
-/** Imports in batches so a big import shows progress and keeps going after its screen closes. */
+/** The running import. Setup, Settings, and the sidebar show the same count. */
+export const importProgressAtom = atom<{ done: number; total: number } | null>(null);
+
+/** Imports in batches so a big import shows progress and keeps going after its screen closes. The first `oneByOne` chats go
+ *  alone, so each shows up in the sidebar as soon as it's in. */
 export function useImportSessions() {
   const client = useQueryClient();
+  const setProgress = useSetAtom(importProgressAtom);
   return useMutation({
-    mutationFn: async ({ hostId, sessions, onProgress }: { hostId: string; sessions: { harness: NativeSession["harness"]; id: string }[]; onProgress?: (done: number) => void }) => {
+    mutationFn: async ({ hostId, sessions, oneByOne = 0 }: { hostId: string; sessions: { harness: NativeSession["harness"]; id: string }[]; oneByOne?: number }) => {
       const result: SessionImportResult = { imported: [], skipped: [] };
-      for (let index = 0; index < sessions.length; index += 20) {
-        const batch = await sdk.cloudroom.importSessions(hostId, sessions.slice(index, index + 20));
+      for (let index = 0, size = 0; index < sessions.length; index += size) {
+        size = index < oneByOne ? 1 : 20;
+        setProgress({ done: index, total: sessions.length });
+        const batch = await sdk.cloudroom.importSessions(hostId, sessions.slice(index, index + size));
         result.imported.push(...batch.imported);
         result.skipped.push(...batch.skipped);
-        onProgress?.(Math.min(index + 20, sessions.length));
       }
       return result;
     },
-    onSettled: () => client.invalidateQueries(),
+    // Not awaited: refreshing everything can take seconds, and the result should show now.
+    onSettled: () => { setProgress(null); void client.invalidateQueries(); },
   });
 }
 

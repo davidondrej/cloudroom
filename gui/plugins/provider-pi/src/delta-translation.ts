@@ -751,16 +751,16 @@ export function createPiDeltaTranslator(
           (lastAssistant.usage?.output ?? 0) > 0;
         clearThreadToolShapes(context);
         const deltas: ThreadDelta[] = [];
-        if (lastAssistant) {
-          const text = extractAssistantText(lastAssistant);
-          if (text) {
-            deltas.push({
-              kind: "item.textClose",
-              key: { channel: ASSISTANT_STREAM_KEY, ...parentRefField },
-              channel: "agentMessage",
-              text,
-            });
-          }
+        const text = lastAssistant
+          ? extractAssistantText(lastAssistant)
+          : undefined;
+        if (text) {
+          deltas.push({
+            kind: "item.textClose",
+            key: { channel: ASSISTANT_STREAM_KEY, ...parentRefField },
+            channel: "agentMessage",
+            text,
+          });
         }
         const usage = toAssistantUsageBreakdown(lastAssistant);
         if (usage) {
@@ -778,11 +778,24 @@ export function createPiDeltaTranslator(
           });
         }
         if (hitOutputLimit) {
+          const thinkingOnly =
+            !text &&
+            Boolean(
+              lastAssistant?.content?.some(
+                (block) =>
+                  block.type === "thinking" &&
+                  typeof block.thinking === "string" &&
+                  block.thinking.trim().length > 0,
+              ),
+            );
           deltas.push({
             kind: "provider.error",
-            message: "Output limit reached",
-            detail:
-              'The model hit its output token limit before it finished. Send "continue" to resume.',
+            message: thinkingOnly
+              ? "Thinking used the full output limit"
+              : "Output limit reached",
+            detail: thinkingOnly
+              ? "The model spent its entire output budget thinking before answering. Try a simpler prompt or switch models."
+              : 'The model hit its output token limit before it finished. Send "continue" to resume.',
             errorInfo: {
               category: "max-output-tokens",
               providerCode: null,

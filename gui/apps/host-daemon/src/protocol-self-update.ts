@@ -232,14 +232,14 @@ export function createProtocolSelfUpdater(
       if (!options.enabled) {
         options.logger.error(
           { daemonProtocolVersion: HOST_DAEMON_PROTOCOL_VERSION },
-          "Daemon auto-update is disabled; install the server's room-runtime package manually.",
+          `Daemon auto-update is disabled; install the server's ${hostPackage} package manually.`,
         );
         return "skipped";
       }
       if (!usesSecureInternalFetchTransport(options.serverUrl)) {
         options.logger.error(
           { serverUrl: options.serverUrl },
-          "Refusing daemon auto-update over insecure transport; install the server's room-runtime package manually. Keeping the current daemon running and retrying normally.",
+          `Refusing daemon auto-update over insecure transport; install the server's ${hostPackage} package manually. Keeping the current daemon running and retrying normally.`,
         );
         return "failed";
       }

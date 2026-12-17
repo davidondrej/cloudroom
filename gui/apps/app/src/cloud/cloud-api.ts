@@ -1,4 +1,5 @@
 import { reasoningLevelSchema, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
+import { takeEarlyFetch } from "./cloud-mode";
 import type { CloudRecord } from "./cloud-timeline";
 
 export type CloudTurnState = "working" | "waiting" | "error" | "idle";
@@ -202,11 +203,7 @@ export class CloudError extends Error {
 
 const HISTORY_TIMEOUT_MS = 120_000;
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/__cloud/${path}`, {
-    cache: "no-store",
-    ...init,
-  });
+async function parseJsonResponse<T>(response: Response): Promise<T> {
   if (response.status === 401) throw new SignedOutError("Sign in again.");
   const value = (await response.json().catch(() => null)) as
     | (T & { error?: string; code?: string })
@@ -220,6 +217,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return value;
 }
 
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/__cloud/${path}`, {
+    cache: "no-store",
+    ...init,
+  });
+  return parseJsonResponse<T>(response);
+}
+
 const post = (threadId: string, body: unknown) =>
   request<{ ok: true }>(`threads/${threadId}`, {
     method: "POST",
@@ -229,7 +234,11 @@ const post = (threadId: string, body: unknown) =>
 
 export const cloudApi: CloudApi = {
   models: () => request<CloudModels>("models", { signal: AbortSignal.timeout(5000) }),
-  bootstrap: () => request<CloudBootstrap>("threads?include=projects"),
+  bootstrap: async () => {
+    const early = takeEarlyFetch("__roomEarlyCloudBoot");
+    if (early) return parseJsonResponse<CloudBootstrap>(await early);
+    return request<CloudBootstrap>("threads?include=projects");
+  },
   threads: async () =>
     (await request<{ threads: CloudThreadSummary[] }>("threads")).threads,
   projects: async () =>

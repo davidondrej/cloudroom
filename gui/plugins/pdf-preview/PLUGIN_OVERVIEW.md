@@ -5,6 +5,7 @@ Open a PDF from a thread and read it in place. The plugin shows the document in 
 - Page navigation, zoom, and text search from your browser PDF viewer.
 - A loading indicator while Cloudroom fetches the file and while the viewer renders it.
 - A clear error message and a Retry button when the file does not load.
+- A Download button that saves the loaded file, so a phone or another browser can keep or share it.
 
 ## How it works
 

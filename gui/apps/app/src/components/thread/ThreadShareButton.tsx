@@ -81,7 +81,8 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
           aria-label={link ? "Shared. Manage share link" : "Share thread"}
         >
           <Icon name="Link" className="size-3.5" />
-          {link ? "Shared" : "Share"}
+          {/* A phone's header keeps its room for the title. */}
+          <span className="max-md:pointer-coarse:hidden">{link ? "Shared" : "Share"}</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" sideOffset={6} mobileTitle="Share link" className="w-80 p-4">

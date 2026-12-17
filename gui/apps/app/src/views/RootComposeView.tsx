@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -67,7 +69,6 @@ import type { BrowserAddressFocusRequest } from "@/components/right-panel/tabs/b
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { PageShell } from "@/components/ui/page-shell.js";
-import { RouteLoadingSkeleton } from "@/components/ui/route-loading-skeleton";
 import { Button } from "@cloudroom/shared-ui/button";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
@@ -149,7 +150,6 @@ import { useNewThreadOpenTiming } from "@/lib/perf";
 import {
   rootComposeIntentAtom,
   useRootComposeProjectId,
-  useSetRootComposeProjectId,
 } from "@/lib/root-compose-selection";
 import {
   ROOT_COMPOSE_PINNED_PANEL_TOGGLE_POSITION_CLASS,
@@ -158,7 +158,7 @@ import {
 import { prefetchThreadTimeline } from "@/hooks/queries/thread-queries";
 import { useCommittedRef } from "@/hooks/useLatestRef";
 import { RootComposeMobileRecents } from "./RootComposeMobileRecents";
-import { StartingThread, type StartingThreadMessage } from "./StartingThread";
+import type { StartingThreadMessage } from "./StartingThread";
 import {
   shouldLoadThreadStorageFileList,
   useThreadStorageViewer,
@@ -194,21 +194,24 @@ import {
 import { useOptionalPaneContext } from "./thread-detail/PaneContext";
 import { useNewThreadPinCommand } from "./thread-detail/ThreadPinCommandHandler";
 import { RootComposePanelCommandHandlers } from "./RootComposePanelCommandHandlers";
-import {
-  ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
-  RootComposePanelTabContent,
-  type RootComposeTerminalTarget,
-} from "./RootComposePanelTabContent";
+import type { RootComposeTerminalTarget } from "./RootComposePanelTabContent";
+
+const ROOT_COMPOSE_FIXED_PANEL_STATE_ID = "root-compose";
+
+const LazyStartingThread = lazy(() =>
+  import("./StartingThread").then((m) => ({ default: m.StartingThread })),
+);
+const LazyRootComposePanelTabContent = lazy(() =>
+  import("./RootComposePanelTabContent").then((m) => ({
+    default: m.RootComposePanelTabContent,
+  })),
+);
 
 const ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS = "pt-14";
 // How long a new thread waits for its messages before it opens without them.
 const STARTING_THREAD_MESSAGES_WAIT_MS = 1500;
 
 const EMPTY_TERMINAL_SESSIONS: readonly TerminalSession[] = [];
-
-interface LegacyProjectComposeRedirectProps {
-  projectId: string;
-}
 
 export function readSectionIdFromLocationState(state: unknown): string | null {
   if (typeof state !== "object" || state === null) {
@@ -502,24 +505,6 @@ export function buildRootComposeTerminalSessions({
   return undefined;
 }
 
-export function LegacyProjectComposeRedirect({
-  projectId,
-}: LegacyProjectComposeRedirectProps) {
-  const location = useLocation();
-  const navigate = useNavigate();
-  const setRootComposeProjectId = useSetRootComposeProjectId();
-
-  useEffect(() => {
-    setRootComposeProjectId(projectId);
-    navigate(getRootComposeRoutePath(), {
-      replace: true,
-      state: location.state,
-    });
-  }, [location.state, navigate, projectId, setRootComposeProjectId]);
-
-  return <RouteLoadingSkeleton isBoundedPane={false} />;
-}
-
 function ProjectsLoadError() {
   const { refetch, isFetching } = useSidebarNavigation();
   return (
@@ -754,11 +739,13 @@ export function RootComposeView() {
     >
       {(composer) =>
         startingThread?.visit === location.key ? (
-          <StartingThread
-            input={startingThread.input}
-            projectId={startingThread.projectId}
-            sentAt={startingThread.sentAt}
-          />
+          <Suspense fallback={null}>
+            <LazyStartingThread
+              input={startingThread.input}
+              projectId={startingThread.projectId}
+              sentAt={startingThread.sentAt}
+            />
+          </Suspense>
         ) : (
           <RootComposeSurface
             composer={composer}
@@ -1765,35 +1752,37 @@ function RootComposeSurface({
       tab: (typeof syncedOrderedSecondaryFileTabs)[number],
       pane: SecondaryPanelPaneRenderContext,
     ) => (
-      <RootComposePanelTabContent
-        activeTabId={activeFixedSecondaryTabId}
-        canCreateTerminal={canCreateRootTerminal}
-        currentProjectId={projectId}
-        isPanelOpen={isSecondaryPanelOpen}
-        isPanelPersistedOpen={isPersistedSecondaryPanelOpen}
-        isProjectless={isProjectless}
-        onActivateTab={activateTab}
-        onAutoFocusNewTabHandled={handleNewTabAutoFocusHandled}
-        onAutoFocusTerminalHandled={handleTerminalAutoFocusHandled}
-        onOpenBrowser={openBrowserTabAndReveal}
-        onOpenFileTab={openTab}
-        onOpenPanelLink={handleOpenPanelLink}
-        onSelectFileSearchResult={handleSelectFileSearchResult}
-        onSelectionAddToChat={handleRootPanelSelectionAddToChat}
-        onStartTerminal={handleStartTerminal}
-        pane={pane}
-        primaryHostId={primaryHostId}
-        pluginActions={rootPluginPanelActions}
-        projectSources={projectSources}
-        projects={projects}
-        rootPanelEnvironmentId={rootPanelEnvironmentId}
-        rootPanelThreadId={rootPanelThreadId}
-        rootProjectHostId={rootProjectHostId}
-        shouldAutoFocusNewTab={shouldAutoFocusNewTab}
-        shouldAutoFocusTerminal={shouldAutoFocusTerminal}
-        tab={tab}
-        terminalTarget={rootPanelTerminalTarget}
-      />
+      <Suspense fallback={null}>
+        <LazyRootComposePanelTabContent
+          activeTabId={activeFixedSecondaryTabId}
+          canCreateTerminal={canCreateRootTerminal}
+          currentProjectId={projectId}
+          isPanelOpen={isSecondaryPanelOpen}
+          isPanelPersistedOpen={isPersistedSecondaryPanelOpen}
+          isProjectless={isProjectless}
+          onActivateTab={activateTab}
+          onAutoFocusNewTabHandled={handleNewTabAutoFocusHandled}
+          onAutoFocusTerminalHandled={handleTerminalAutoFocusHandled}
+          onOpenBrowser={openBrowserTabAndReveal}
+          onOpenFileTab={openTab}
+          onOpenPanelLink={handleOpenPanelLink}
+          onSelectFileSearchResult={handleSelectFileSearchResult}
+          onSelectionAddToChat={handleRootPanelSelectionAddToChat}
+          onStartTerminal={handleStartTerminal}
+          pane={pane}
+          primaryHostId={primaryHostId}
+          pluginActions={rootPluginPanelActions}
+          projectSources={projectSources}
+          projects={projects}
+          rootPanelEnvironmentId={rootPanelEnvironmentId}
+          rootPanelThreadId={rootPanelThreadId}
+          rootProjectHostId={rootProjectHostId}
+          shouldAutoFocusNewTab={shouldAutoFocusNewTab}
+          shouldAutoFocusTerminal={shouldAutoFocusTerminal}
+          tab={tab}
+          terminalTarget={rootPanelTerminalTarget}
+        />
+      </Suspense>
     ),
     [
       activateTab,

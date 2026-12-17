@@ -50,6 +50,10 @@ const REASONING_EFFORT_BY_LEVEL: Record<ReasoningLevel, ModelReasoningEffort> =
     ultracode: ULTRACODE_REASONING_EFFORT,
     max: MAX_REASONING_EFFORT,
     ultra: ULTRA_REASONING_EFFORT,
+    persistent: {
+      reasoningEffort: "persistent",
+      description: "Keep working on long-running tasks",
+    },
   };
 
 export function reasoningEffortsForLevels(

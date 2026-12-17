@@ -12,7 +12,6 @@ import {
 } from "@/lib/route-paths";
 import {
   isSettingsSectionId,
-  GENERAL_PAGE_PLUGINS,
   pluginHasSettingsTab,
   SETTINGS_NAV_SECTIONS,
   type SettingsNavSection,
@@ -108,11 +107,7 @@ export function useSettingsNavState(): SettingsNavState {
   const pluginEntries = buildPluginSettingsEntries({
     installedPlugins,
     settingsSections,
-  }).filter(
-    (entry) =>
-      !GENERAL_PAGE_PLUGINS.has(entry.id) &&
-      !(isCompactViewport && MAC_ONLY_PLUGIN_SETTINGS.has(entry.id)),
-  );
+  }).filter((entry) => !(isCompactViewport && MAC_ONLY_PLUGIN_SETTINGS.has(entry.id)));
 
   return {
     activePluginId,

@@ -38,7 +38,7 @@ import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { useThreadActions } from "./ThreadActionsProvider";
 import { useThreadSectionMove } from "./ThreadSectionMoveProvider";
 import { sdk } from "@/lib/sdk";
-import { openTeleportLogin } from "@/components/CodexConnectionPanel";
+import { openTeleportLogin } from "@/lib/cloud-reconnect";
 import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { useTeleportDirection, useTeleportLocal, useTeleportThread } from "@/hooks/queries/cloudroom-queries";
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";

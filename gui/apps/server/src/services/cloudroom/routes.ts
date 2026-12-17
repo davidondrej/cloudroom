@@ -35,14 +35,14 @@ import { macAgentWarnings, macHermesSignIn, macInstalledAgents, macSignedInAgent
 import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
-import { importRoomThreads } from "./bb-import.js";
+import { importRoomThreads, requireThisComputer } from "./bb-import.js";
 import { claudeHome, findSessions, importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
 import { cancelMacCodexLogin, cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
 import { CloudroomError } from "./client.js";
-import { projectLoopSettings } from "./project-loops.js";
+import { adoptLoops, loopHome, projectLoopSettings, type HomedLoop } from "./project-loops.js";
 import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "./loop-usage.js";
 import { macClis } from "./clis.js";
 import { deepSearch } from "./deep-search.js";
@@ -71,6 +71,7 @@ import { starPrompt, starRepo } from "./star-prompt.js";
 import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, freePlanLoopsReady, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { loopCard } from "./loop-card.js";
 import { activation, noteSkillDone } from "./activation.js";
+import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
 import { projectSuggestion } from "./project-nudge.js";
@@ -80,7 +81,7 @@ import { startsAgentsByHand } from "../system/agent-starts.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
-import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPT_DETAILS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
+import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, GHOST_ACTIONS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPT_DETAILS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
 
 const SAFE_SETTINGS_SEARCH = /^(?=.{2,40}$)\p{L}+(?: \p{L}+){0,3}$/u;
 // A Cloud loop run's request (auto_<loop>_<due>), the website's name for the run that starts its thread.
@@ -305,6 +306,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     deps.telemetry.capture({ name: "activation_step", properties: parsed.data });
     const hides = parsed.data.action === "hidden" ? await recordChecklistHide(deps).catch(() => null) : null;
     return context.json({ ok: true, hides });
+  });
+  app.get("/api/v1/cloudroom/ghost-chats", async (context) => {
+    const { hostId, closed, turn } = z.object({ hostId: z.string().min(1), closed: z.string(), turn: z.enum(["true", "false"]) }).parse(context.req.query());
+    requireThisComputer(deps, hostId);
+    return context.json(await ghostOffer(deps, { hostId, closed: closed.split(","), turn: turn === "true" }));
+  });
+  app.post("/api/v1/cloudroom/ghost-chats", async (context) => {
+    const properties = z.object({ ask: z.enum(GHOST_ASKS), action: z.enum(GHOST_ACTIONS), agent: z.enum(GHOST_AGENTS).optional() }).strict().parse(await context.req.json());
+    deps.telemetry.capture({ name: "ghost_chats", properties });
+    return context.json({ ok: true });
   });
   app.get("/api/v1/cloudroom/time-in-app", async (context) => {
     return context.json(await timeInApp(deps));
@@ -572,7 +583,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const session = binding(deps.db, thread.id)?.sessionId;
       body = { ...input, thread: root.id, ...(session ? { session } : {}) };
     }
-    const answer = await cloudroom(deps).sandboxes.automations(body, { cached: cached === true }).catch((error: unknown) => {
+    const { sandboxes } = cloudroom(deps);
+    const home = input.computer || input.action === "list" || input.action === "create" ? await loopHome(deps, sandboxes) : null;
+    if (input.computer) {
+      if (!home) throw new ApiError(409, "cloud_automation", `Turn on computer access on this ${COMPUTER} first.`);
+      body = { ...body, computer: home };
+    }
+    const answer = await sandboxes.automations(body, { cached: cached === true }).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 404 || status === 429 ? status : status ? 400 : 503, "cloud_automation", error instanceof Error ? error.message : String(error));
     });
@@ -583,14 +600,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }
     // A child's loop names the sandbox's root thread and the child's session; `session_thread_id` is that session's
     // thread here, so the sidebar marks the child (#1136). One read for the whole list.
-    const loops = input.action === "list" ? (answer as { automations?: { session_id?: string | null }[] }).automations : undefined;
+    const { automation, automations: loops } = answer as { automation?: HomedLoop; automations?: HomedLoop[] };
+    if (home) adoptLoops(deps, sandboxes, home, loops ?? (automation ? [automation] : []), input.action === "create");
     if (!loops?.length) return context.json(answer);
     const threads = sessionThreads(deps.db, [...new Set(loops.flatMap((loop) => loop.session_id ?? []))]);
     return context.json({
       ...(answer as object),
       automations: loops.map((loop) => {
         const thread = loop.session_id ? threads.get(loop.session_id) : undefined;
-        return thread ? { ...loop, session_thread_id: thread } : loop;
+        const computer = { name: loop.computer?.name ?? null, here: home && loop.computer?.picker === home.picker };
+        return { ...loop, computer, ...(thread ? { session_thread_id: thread } : {}) };
       }),
     });
   });
@@ -683,11 +702,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     else if (body.thread && body.argv[0] === "stop") void service.gpuApprovals.recheck(body.thread);
     return context.json(reply);
   });
-  // Hosting V1 (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage` from Local threads.
-  app.post("/api/v1/cloudroom/account/hosting", async (context) => {
+  // `room-cli deploy` (docs/scopes/hosting-offering.md) and `room-cli storage` (docs/scopes/storage-offering.md) from Local threads.
+  for (const product of ["hosting", "storage"] as const) app.post(`/api/v1/cloudroom/account/${product}`, async (context) => {
     const body = z.object({ action: z.string().min(1).max(40), thread: z.string().max(100).optional() }).passthrough().parse(await context.req.json());
     const { thread, ...forward } = body;
-    const reply = await cloudroom(deps).sandboxes.hosting(forward).catch((error: unknown) => {
+    const reply = await cloudroom(deps).sandboxes.hosting(forward, product).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 402 || status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_hosting", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>;
@@ -698,6 +717,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       }
     }
     return context.json(reply);
+  });
+  // `room-cli decide` from Local threads and loops (docs/scopes/decide.md): the website checks the files and questions.
+  app.post("/api/v1/cloudroom/account/decide", async (context) => {
+    return context.json(await cloudroom(deps).sandboxes.decide(await context.req.json()).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 402 ? status : status ? 400 : 503, "cloud_decide", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
   });
   // Cloudroom Agent (docs/scopes/cloudroom-agent.md): its plugin asks for a token that can only buy inference, signed
   // in as this account. The account's own sign-in never leaves this server.
@@ -1063,6 +1089,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       return null;
     });
     return context.json({ projectId });
+  });
+  app.post("/api/v1/cloudroom/account/refusal-check", async context => {
+    const input = z.object({ userMessage: z.string().max(20_000), agentReply: z.string().min(1).max(20_000) }).strict().parse(await context.req.json());
+    const refused = await cloudroom(deps).sandboxes.isSoftRefusal(input, context.req.raw.signal).catch((error: unknown) => {
+      deps.logger.debug({ error }, "Soft refusal check failed");
+      return false;
+    });
+    return context.json({ refused });
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion", async context => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());

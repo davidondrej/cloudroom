@@ -25,6 +25,9 @@ const UNSAVED_KEY = "cloudroom.popups.unsaved";
 const LEGACY_KEYS: Partial<Record<Popup, string>> = { credits: "cloudroom.creditsExplainerSeen", install: "cloudroom.installApp.dismissed" };
 const statusAtom = atom<Partial<Record<Popup, boolean | null>>>({});
 const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | "strike" | null>(null);
+export const onboardingOpenAtom = atom(false);
+/** True while setup is open, so a pop-up waits for it to close. */
+export const useOnboardingOpen = () => useAtomValue(onboardingOpenAtom);
 
 const send = async (body: { popup: Popup | "star_card" | "cloud_card"; event: "shown" | "closed"; detail?: Detail }) => {
   const response = await fetchWithAppSurface(PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });

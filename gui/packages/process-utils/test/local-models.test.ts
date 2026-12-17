@@ -741,11 +741,16 @@ describe("local-models", () => {
     const state = await detectLocalInference();
     expect(state.models.find((m) => m.id === "gemma4:e4b")?.contextWindow).toBe(32768);
     expect(state.models.find((m) => m.id === "tiny:4k")?.contextWindow).toBe(4096);
+    // Ollama's output cap is half the context up to 16k, not a quarter of it (#4111, #4372).
+    expect(state.models.find((m) => m.id === "gemma4:e4b")?.maxTokens).toBe(
+      16384,
+    );
+    expect(state.models.find((m) => m.id === "tiny:4k")?.maxTokens).toBe(2048);
   });
 
   it("leaves room for Pi's prompt in small local windows (#4372)", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
-    const data = [2048, 4096, 8191, 8192, 32768, 131072].map((n_ctx) => ({
+    const data = [2048, 4096, 8191, 8192, 16384, 32768, 131072].map((n_ctx) => ({
       id: `model-${n_ctx}`,
       meta: { n_ctx },
     }));
@@ -757,7 +762,7 @@ describe("local-models", () => {
     const { models } = await detectLocalInference();
     const llama = models.filter((m) => m.engine === "llamacpp");
     expect(llama.map((m) => m.maxTokens)).toEqual([
-      1024, 2048, 4095, 4096, 8192, 16384,
+      1024, 2048, 4095, 4096, 8192, 16384, 16384,
     ]);
   });
 

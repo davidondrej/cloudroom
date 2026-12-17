@@ -6,7 +6,7 @@ import {
 import { atom, useAtomValue, useSetAtom, type useStore } from "jotai";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
-import { durationToCompactString } from "@cloudroom/thread-view";
+import { durationToCompactString } from "@cloudroom/thread-view/utils";
 import {
   HoverCard,
   HoverCardContent,

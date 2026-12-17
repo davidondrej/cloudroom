@@ -10,6 +10,7 @@ import { readFile, stat } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
+import { getAppSettings, setAppSettings } from "@cloudroom/db";
 import { terminalWebSocketQuerySchema } from "@cloudroom/server-contract";
 import { compress } from "hono/compress";
 import { cors } from "hono/cors";
@@ -34,6 +35,7 @@ import {
   createPluginService,
   type PluginService,
 } from "./services/plugins/plugin-service.js";
+import { STREAMER_MODE_PLUGIN } from "./services/plugins/builtin-registry.js";
 import { roomCompatAppVersion } from "./services/plugins/sdk-compat.js";
 import { setPluginAgentContributions } from "./services/plugins/plugin-agent-contributions.js";
 import {
@@ -708,6 +710,10 @@ export function createApp(
         kind: "plugin-unregistered",
         pluginId,
       });
+      if (pluginId === STREAMER_MODE_PLUGIN) {
+        setAppSettings(deps.db, { ...getAppSettings(deps.db), streamerMode: false });
+        deps.hub.notifySystem(["config-changed"]);
+      }
     },
     // `bb.experimental_hooks.recheck()`: a plugin whose wait condition
     // may have changed asks core to re-attempt the plugin-queued rows. Core

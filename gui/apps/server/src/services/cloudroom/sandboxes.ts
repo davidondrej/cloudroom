@@ -101,6 +101,7 @@ const MODE_RECHECK_MS = 5 * 60_000;
 const WARM_RECHECK_MS = 5 * 60_000;
 const CLOUD_LOGINS_RECHECK_MS = 15 * 60_000;
 const AUTOMATIONS_LIST_CACHE_MS = 15 * 60_000;
+const AUTOMATIONS_SETTINGS_CACHE_MS = 10 * 60_000;
 const DEEPAPI_RECHECK_MS = 30 * 60_000;
 const recheckMsSchema = z.number().int().min(30_000).max(3_600_000).optional().catch(undefined);
 const renewalPlanSchema = z.enum(["pro", "super", "ultra", "business", "subscription"]);
@@ -1476,6 +1477,14 @@ export class SandboxDirectory {
     return z.object({ bottom: z.boolean() }).parse(await this.call({}, "skill-rank")).bottom;
   }
 
+  /** Whether Jev judges a regex-flagged completed reply to be a safety/policy refusal (ADR 20261216-203801). */
+  async isSoftRefusal(check: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<boolean> {
+    const account = await this.account();
+    if (!account) return false;
+    const value = await this.call(check, "refusal-check", signal ? { account, signal } : undefined);
+    return z.object({ refused: z.boolean() }).parse(value).refused;
+  }
+
   /** Whether the website judges a generated thread title too vague to keep, at the user's sensitivity (2–5). */
   async titleTooVague(check: { title: string; firstMessage: string; agentReply: string; sensitivity: number }): Promise<boolean> {
     const value = await this.call({ ...check, sensitivity: String(check.sensitivity) }, "thread-title");
@@ -2381,8 +2390,13 @@ export class SandboxDirectory {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "label", thread, ...label })).saved;
   }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */
-  async threads(since: string | null, options?: { pinnedOnly?: boolean }): Promise<ThreadPage> {
-    const page = threadPageSchema.parse(await this.call({ action: "threads", ...(since ? { since } : {}), ...(options?.pinnedOnly ? { pinned_only: true } : {}) }));
+  async threads(since: string | null, options?: { pinnedOnly?: boolean; openOnly?: boolean }): Promise<ThreadPage> {
+    const page = threadPageSchema.parse(await this.call({
+      action: "threads",
+      ...(since ? { since } : {}),
+      ...(options?.pinnedOnly ? { pinned_only: true } : {}),
+      ...(options?.openOnly ? { open_only: true } : {}),
+    }));
     this.threadsSupport = { ok: true, at: Date.now() };
     this.threadsFailed = 0;
     return page;
@@ -2538,35 +2552,48 @@ export class SandboxDirectory {
   private automationsGen = 0;
   private automationsList: { at: number; value: unknown } | null = null;
   private automationsListInFlight: Promise<unknown> | null = null;
+  private automationsSettings: { at: number; value: unknown } | null = null;
+  private automationsSettingsInFlight: Promise<unknown> | null = null;
 
-  /** Drops the shared cached Cloud loops list (account reset, login fix, or loop mutation). */
+  /** Drops the shared cached Cloud loops list and settings (account reset, login fix, or loop mutation). */
   invalidateAutomations(): void {
     this.automationsGen++;
     this.automationsList = null;
     this.automationsListInFlight = null;
+    this.automationsSettings = null;
+    this.automationsSettingsInFlight = null;
   }
 
   /** Cloud automations live on the website, which runs them while this Mac is off (ADR 0212). */
   async automations(body: Record<string, unknown>, options?: { cached?: boolean }): Promise<unknown> {
     const isList = body.action === "list" && Object.keys(body).length === 1;
+    const isSettingsRead = body.action === "settings" && Object.keys(body).length === 1;
+    const isSettingsWrite = body.action === "settings" && Object.keys(body).length > 1;
     if (isList && options?.cached) {
       if (this.automationsList && Date.now() - this.automationsList.at < AUTOMATIONS_LIST_CACHE_MS) return this.automationsList.value;
       if (this.automationsListInFlight) return this.automationsListInFlight;
     }
+    if (isSettingsRead && options?.cached) {
+      if (this.automationsSettings && Date.now() - this.automationsSettings.at < AUTOMATIONS_SETTINGS_CACHE_MS) return this.automationsSettings.value;
+      if (this.automationsSettingsInFlight) return this.automationsSettingsInFlight;
+    }
     const mutates = AUTOMATION_MUTATIONS.has(String(body.action));
-    if (mutates) this.invalidateAutomations();
+    if (mutates || isSettingsWrite) this.invalidateAutomations();
     const gen = this.automationsGen;
     const run = this.call(body, "automations");
     if (isList) this.automationsListInFlight ??= run;
+    if (isSettingsRead) this.automationsSettingsInFlight ??= run;
     try {
       const value = await run;
       if (isList && this.automationsGen === gen) this.automationsList = { at: Date.now(), value };
+      if ((isSettingsRead || isSettingsWrite) && this.automationsGen === gen) this.automationsSettings = { at: Date.now(), value };
       // The website starts the run at once, so its thread shows within seconds, not at the next check.
       if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
       if (mutates) this.invalidateAutomations();
       return value;
     } finally {
       if (this.automationsListInFlight === run) this.automationsListInFlight = null;
+      if (this.automationsSettingsInFlight === run) this.automationsSettingsInFlight = null;
     }
   }
 
@@ -2615,9 +2642,14 @@ export class SandboxDirectory {
     return this.call(body, "sandbox-resize");
   }
 
-  /** Hosting V1 lives on the website (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage`. */
-  async hosting(body: Record<string, unknown>): Promise<unknown> {
-    return this.call(body, "hosting");
+  /** Hosting and storage live on the website: `room-cli deploy` and `room-cli storage`. */
+  async hosting(body: Record<string, unknown>, product: "hosting" | "storage" = "hosting"): Promise<unknown> {
+    return this.call(body, product);
+  }
+
+  /** `room-cli decide` (docs/scopes/decide.md): the website answers questions about a batch of files. */
+  async decide(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "decide");
   }
 
   /** A Local thread's notification for the account's phones (ADR 20261119-190200), from the push-notifications plugin. */

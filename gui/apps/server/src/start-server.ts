@@ -1,4 +1,5 @@
 import { cloudroom, configuredWebsite } from "./services/cloudroom/commands.js";
+import { cancelClaudeToken } from "./services/cloudroom/claude-token.js";
 import { serve } from "@hono/node-server";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -61,6 +62,7 @@ import {
 } from "./services/threads/chat-storage.js";
 import { materializeBufferedLiveDeltasInTransaction } from "./services/threads/thread-events.js";
 import { installTitleRecheck } from "./services/threads/title-recheck.js";
+import { installSoftRefusalCheck } from "./services/threads/soft-refusal.js";
 import { installThreadPurpose } from "./services/threads/thread-purpose.js";
 import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
 import { installAuthFailureTelemetry } from "./services/system/auth-failure-telemetry.js";
@@ -352,6 +354,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const providerModelCatalogPrewarm =
     installProviderModelCatalogPrewarm(sweepDeps);
   const stopTitleRecheck = installTitleRecheck(sweepDeps, cloud.sandboxes);
+  const stopSoftRefusalCheck = installSoftRefusalCheck(sweepDeps, cloud.sandboxes);
   const stopThreadPurpose = installThreadPurpose(sweepDeps);
   const stopProjectSummaries = installProjectSummaries(sweepDeps);
   await runStartupRecoverySweep(sweepDeps).catch((error) => {
@@ -453,6 +456,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       let lastEvents = sendEvents();
       providerModelCatalogPrewarm.stop();
       eventLoopStallMonitor.stop();
+      cancelClaudeToken();
       cloud.stop();
       stopFirstResponseTelemetry();
       stopAuthFailureTelemetry();
@@ -461,6 +465,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopSkillTelemetry();
       stopAgentHoursTelemetry();
       stopTitleRecheck();
+      stopSoftRefusalCheck();
       stopThreadPurpose();
       stopProjectSummaries();
       clearInterval(sweepInterval);

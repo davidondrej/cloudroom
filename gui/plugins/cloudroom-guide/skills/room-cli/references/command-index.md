@@ -25,6 +25,13 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud cursor key`
 - `room-cli cloud pi`
 - `room-cli cloud pi key`
+- `room-cli cloud antigravity`
+- `room-cli cloud antigravity status`
+- `room-cli cloud antigravity login`
+- `room-cli cloud antigravity complete`
+- `room-cli cloud antigravity cancel`
+- `room-cli cloud antigravity key`
+- `room-cli cloud antigravity disconnect`
 - `room-cli cloud teleport [THREAD] [--self] [--to local|cloud|--to-local] [--check|--wait [--timeout SECONDS]|--status|--cancel]`
 - `room-cli cloud retry-start`
 - `room-cli cloud clear-disk THREAD`

@@ -117,7 +117,7 @@ export function syncProjectWithEnvToCloud(deps: Deps, projectId: string | null |
     if (!project) return;
     const base = buildMetadataPayload(deps, project, startSettingsFor(deps));
     const root = localProjectPath(deps, project.id);
-    const env = await packedEnv(root, base.repository).catch(() => null);
+    const env = await packedEnv(root, base.repository, deps.config.dataDir).catch(() => null);
     const payload: SyncPayload = { ...base, ...(env !== null ? { env } : {}) };
     const hash = payloadDigest(payload);
     const key = digestKey(account.userId, project.id, true);

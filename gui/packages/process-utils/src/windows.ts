@@ -11,6 +11,11 @@ import parseCrossSpawnCommand from "cross-spawn/lib/parse.js";
 // (MIT). Every helper is a no-op or plain lookup off Windows.
 
 const DEFAULT_WINDOWS_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+const PROGRAM_SEARCH_GUARD = "NoDefaultCurrentDirectoryInExePath";
+
+export function installWindowsProgramSearchGuard(): void {
+  if (process.platform === "win32") process.env[PROGRAM_SEARCH_GUARD] = "1";
+}
 
 /** The file extensions Windows runs a bare command name with (PATHEXT). */
 export function windowsExecutableExtensions(env: NodeJS.ProcessEnv): string[] {
@@ -131,13 +136,16 @@ export function normalizeWindowsEnv(
   const pathKeys = Object.keys(env).filter(
     (key) => key.toUpperCase() === "PATH",
   );
-  if (pathKeys.length === 0 || (pathKeys.length === 1 && "PATH" in env)) {
-    return env;
-  }
   const value = env.PATH ?? env[pathKeys.sort()[0] ?? "PATH"];
-  const normalized = { ...env };
-  for (const key of pathKeys) delete normalized[key];
+  const normalized: NodeJS.ProcessEnv = {};
+  for (const [key, entry] of Object.entries(env)) {
+    const name = key.toUpperCase();
+    if (name !== "PATH" && name !== PROGRAM_SEARCH_GUARD.toUpperCase()) {
+      normalized[key] = entry;
+    }
+  }
   if (value !== undefined) normalized.PATH = value;
+  normalized[PROGRAM_SEARCH_GUARD] = "1";
   return normalized;
 }
 
@@ -173,7 +181,7 @@ export function resolvePortableCommand(
     : (env.PATH ?? "")
         .split(delimiter)
         .map((directory) => directory.replace(/^"(.*)"$/u, "$1"))
-        .filter(Boolean);
+        .filter((directory) => isAbsolute(directory));
   for (const directory of directories) {
     for (const extension of extensions) {
       const candidate = resolve(

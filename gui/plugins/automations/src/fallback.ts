@@ -1,3 +1,4 @@
+import { isLoopRefusalFallback, type LoopRefusalFallback } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { TemplateAgent as LoopAgent } from "../templates.js";
 import {
@@ -14,7 +15,7 @@ type AgentExecution = Extract<AutomationExecution, { mode: "agent" }>;
 export type FallbackSdk = {
   system?: Pick<RoomPluginApi["sdk"]["system"], "usageLimits" | "providerStates">;
   cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
-    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "snippets">>;
+    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "snippets" | "refusalCheck">>;
   threads: {
     get?(args: { threadId: string }): Promise<unknown>;
     stop?(args: { threadId: string }): Promise<unknown>;
@@ -26,9 +27,20 @@ const PRESET: LoopAgent[] = [
   { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
   { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high" },
 ];
+const SOFT_REFUSAL_AGENTS: Record<"uncensored" | "gemini", LoopAgent> = {
+  uncensored: {
+    providerId: "uncensored",
+    model: "uncensored/deepseek-v4-1-flash-1214-uncensored",
+    reasoningLevel: "high",
+  },
+  gemini: {
+    providerId: "acp-antigravity",
+    model: "gemini-4-neon",
+    reasoningLevel: "xhigh",
+  },
+};
 const USAGE_CACHE_MS = 60_000;
 const LIMIT_SUSPECT_MS = 10 * 60_000;
-const LIST_CACHE_MS = 10 * 60_000;
 const CAN_RUN_TIMEOUT_MS = 5_000;
 const usageCache = new Map<
   string,
@@ -44,6 +56,10 @@ const usageCache = new Map<
 const HOLD_MS = { refused: 7 * 86_400_000, limit: 3_600_000, failed: 3_600_000 };
 type Hold = keyof typeof HOLD_MS;
 const holds = new Map<string, { until: number; why: Hold }>();
+const softRefusalHolds = new Map<
+  string,
+  { until: number; target: "uncensored" | "gemini" }
+>();
 export function passOver(automationId: string, providerId: string, why: Hold): void {
   holds.set(`${automationId}:${providerId}`, { until: Date.now() + HOLD_MS[why], why });
 }
@@ -55,9 +71,6 @@ function holdOn(automationId: string, providerId: string): Hold | null {
 const limitedUntil = new Map<string, number>();
 // Loops whose last run switched: the next one checks usage again, so an unknown reset can't send it back early.
 const switched = new Set<string>();
-// The account's list is on the website: one read, shared while it runs, serves every loop on this Mac for 10 minutes,
-// so a change applies within 10 minutes.
-let list: { at: number; agents: Promise<LoopAgent[]> } | null = null;
 
 async function safely<T>(
   call: () => Promise<T> | undefined,
@@ -131,28 +144,54 @@ async function canRun(
   );
 }
 
+// Server caches loop settings per account and invalidates on writes and account switches.
+async function readLoopSettings(sdk: FallbackSdk): Promise<{
+  agents: LoopAgent[];
+  refusalFallback: LoopRefusalFallback;
+}> {
+  const saved = await safely(() =>
+    sdk.cloudroom?.automations({ action: "settings", cached: true }),
+  );
+  const agents =
+    saved?.fallback === false
+      ? []
+      : (saved?.agents?.map(({ provider, model, reasoning }) => ({
+          providerId: provider,
+          model: model!,
+          ...(reasoning
+            ? { reasoningLevel: reasoning as LoopAgent["reasoningLevel"] }
+            : {}),
+        })) ?? PRESET);
+  return {
+    agents,
+    refusalFallback: isLoopRefusalFallback(saved?.refusal_fallback)
+      ? saved.refusal_fallback
+      : "off",
+  };
+}
+
 /** The agents loops fall back to, in order (docs/scopes/loop-fallback.md); none while that is off. */
 function fallbackList(sdk: FallbackSdk): Promise<LoopAgent[]> {
-  if (list && Date.now() - list.at < LIST_CACHE_MS) return list.agents;
-  const read = {
-    at: Date.now(),
-    agents: safely(() => sdk.cloudroom?.automations({ action: "settings" })).then(
-      (saved): LoopAgent[] => {
-        // A failed read isn't kept, so the next run reads again.
-        if (!saved && list === read) list = null;
-        if (saved?.fallback === false) return [];
-        return (
-          saved?.agents?.map(({ provider, model, reasoning }) => ({
-            providerId: provider,
-            model: model!,
-            ...(reasoning ? { reasoningLevel: reasoning as LoopAgent["reasoningLevel"] } : {}),
-          })) ?? PRESET
-        );
-      },
-    ),
-  };
-  list = read;
-  return read.agents;
+  return readLoopSettings(sdk).then((settings) => settings.agents);
+}
+
+/** Opt-in soft-refusal fallback target ('off' by default, ADR 20261217-090337). */
+export function refusalFallbackSetting(
+  sdk: FallbackSdk,
+): Promise<LoopRefusalFallback> {
+  return readLoopSettings(sdk).then((settings) => settings.refusalFallback);
+}
+
+/** Records a confirmed soft refusal so the loop's next runs switch to the user's chosen target. */
+export function noteSoftRefusal(
+  automationId: string,
+  providerId: string,
+  target: "uncensored" | "gemini",
+): void {
+  softRefusalHolds.set(`${automationId}:${providerId}`, {
+    until: Date.now() + HOLD_MS.refused,
+    target,
+  });
 }
 
 // The last run that ended. The newest run is this one, still running.
@@ -259,6 +298,21 @@ export async function loopAgent(
       ? {}
       : { serviceTier: execution.serviceTier }),
   };
+  // Opt-in soft-refusal hold routes directly to Uncensored or Gemini when still enabled (ADR 20261217-090337).
+  const softHold = softRefusalHolds.get(`${automation.id}:${execution.providerId}`);
+  if (softHold && softHold.until > Date.now() && execution.fallback !== false) {
+    if ((await refusalFallbackSetting(sdk)) === softHold.target) {
+      const targetAgent = SOFT_REFUSAL_AGENTS[softHold.target];
+      if (
+        targetAgent.providerId !== execution.providerId &&
+        (await canRun(sdk, targetAgent.providerId, execution.environment)) &&
+        (await stopped())
+      ) {
+        switched.add(automation.id);
+        return targetAgent;
+      }
+    }
+  }
   if (!(await isOut(sdk, automation, own, failed))) return own;
   const other = await takeover(sdk, automation, execution);
   if (!other || !(await stopped())) return own;
@@ -317,7 +371,7 @@ export async function moveThread(
   return fallbackNote(automation, own, now);
 }
 
-const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity" };
+const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity", uncensored: "Uncensored" };
 
 /** The line a fallback run's prompt starts with, so its agent knows why it runs and says so: a silent switch made runs
  *  that needed the loop's own agent fail with no reason anyone could see (#2153). Empty on the loop's own agent, and for
@@ -330,7 +384,8 @@ export function fallbackNote(
   if (agent.providerId === execution.providerId || (execution.agents?.length ?? 0) > 1) return "";
   const own = NAMES[execution.providerId] ?? execution.providerId;
   const why =
-    holdOn(automation.id, execution.providerId) === "refused"
+    holdOn(automation.id, execution.providerId) === "refused" ||
+    (softRefusalHolds.get(`${automation.id}:${execution.providerId}`)?.until ?? 0) > Date.now()
       ? `${own} refused one of its recent runs`
       : `${own} is at its plan limit`;
   return `Note from Cloudroom: this run is on ${NAMES[agent.providerId] ?? agent.providerId} · ${agent.model} instead of this loop's own ${own}${execution.model ? ` · ${execution.model}` : ""}, because ${why}. Say so in your reply and your report. If the task needs a tool you don't have here, report needs-you and stop instead of working around it.\n\n`;

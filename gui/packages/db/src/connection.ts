@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { drizzle } from "drizzle-orm/better-sqlite3";
+import { registerEventStatusSqlFunctions } from "./data/event-status-sql.js";
 import { registerHostPathSqlFunctions } from "./data/host-path-sql.js";
 import * as schema from "./schema.js";
 
@@ -592,6 +593,7 @@ export function createConnection(
   } catch {
     sqlite.pragma("optimize");
   }
+  registerEventStatusSqlFunctions(sqlite);
   registerHostPathSqlFunctions(sqlite);
   instrumentSqliteClient(sqlite, options);
 

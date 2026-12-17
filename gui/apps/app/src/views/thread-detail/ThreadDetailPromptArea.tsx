@@ -2735,7 +2735,10 @@ export function ThreadDetailPromptArea({
 
   // The one card above the chat input (ADR 20261111-222457). It sits right on the input, unless queued messages already do.
   // It renders in one place and the cards move themselves there with CSS: moving it in the tree would rebuild it and lose a shown hint.
-  const cardsOnInput = queuedMessageCount === 0 && !queuedMessagesPending;
+  const cardsOnInput =
+    queuedMessageCount === 0 &&
+    queuedMessages.length === 0 &&
+    !queuedMessagesPending;
   const slotCards = shouldHideComposer ? null : (
     <>
       {!isCloud && !teleporting && canTeleport && <TryCloudCard threadId={thread.id} active={thread.status === "active"} attached={cardsOnInput} onMove={startTeleport} />}

@@ -9,7 +9,18 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import type { loopFallbackRpcContract } from "./server.js";
 
-type Fallback = { fallback: boolean; agents: Agent[] };
+const REFUSAL_FALLBACK_OPTIONS = [
+  { value: "off", label: "Off" },
+  { value: "uncensored", label: "Uncensored" },
+  { value: "gemini", label: "Gemini" },
+] as const;
+
+type RefusalFallback = (typeof REFUSAL_FALLBACK_OPTIONS)[number]["value"];
+type Fallback = {
+  fallback: boolean;
+  agents: Agent[];
+  refusalFallback: RefusalFallback;
+};
 /** MAX_AGENTS on the website (web/lib/cloud-start.ts). */
 const MAX_AGENTS = 8;
 const ICON_BUTTON =
@@ -55,6 +66,7 @@ function LoopFallbackSettings() {
   }
 
   const agents = saved?.agents ?? [];
+  const refusalFallback = saved?.refusalFallback ?? "off";
   return (
     <div className="divide-y divide-foreground/[0.07] overflow-hidden rounded-xl border border-foreground/[0.09]">
       <div className="flex min-h-[62px] items-center gap-3.5 px-4 py-3">
@@ -138,6 +150,44 @@ function LoopFallbackSettings() {
           ) : null}
         </div>
       ) : null}
+      <div className="flex items-start justify-between gap-6 px-4 py-3">
+        <div className="min-w-0">
+          <h3 className="text-sm font-medium text-foreground">
+            Switch provider on soft refusal
+          </h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            Off by default. When a loop&apos;s agent refuses in text (checked
+            with Jev), automatically rerun on Uncensored (DeepSeek 1214) or
+            Gemini.
+          </p>
+        </div>
+        <div
+          className="inline-flex shrink-0 rounded-md border border-border/70 p-0.5"
+          role="radiogroup"
+          aria-label="Switch provider on soft refusal"
+        >
+          {REFUSAL_FALLBACK_OPTIONS.map((option) => {
+            const active = refusalFallback === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={saved === null}
+                onClick={() => save({ refusalFallback: option.value })}
+                className={
+                  active
+                    ? "rounded px-2.5 py-1 text-xs font-medium bg-accent text-accent-foreground"
+                    : "rounded px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+                }
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }

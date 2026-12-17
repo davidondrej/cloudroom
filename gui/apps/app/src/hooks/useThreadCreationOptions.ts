@@ -41,6 +41,7 @@ import {
   encodeProviderValue,
   parseEnvironmentValue,
 } from "@/components/pickers/environment-picker-value";
+import { notOffered } from "@/lib/native-app";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { useRootComposeReuseEnvironment } from "@/lib/root-compose-selection";
 import { getProviderIconInfo } from "@/lib/provider-icon";
@@ -354,7 +355,7 @@ export function useThreadCreationOptions(
     ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? [])
     : [];
   const visibleProvider = (id: string | null | undefined) =>
-    id && !hiddenProviderIds.includes(id) ? id : "";
+    id && !notOffered(id) && !hiddenProviderIds.includes(id) ? id : "";
   const selectedProviderIdBeforeReadyFallback = usesStoredCreateSelections
     ? visibleProvider(storedProviderId) ||
       visibleProvider(renderedThreadSelections.selectedProviderId)

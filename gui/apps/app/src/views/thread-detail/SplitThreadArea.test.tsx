@@ -204,7 +204,12 @@ vi.mock("@cloudroom/shared-ui/lib/resizable-panels", async () => {
       {children}
     </div>
   );
-  return { Panel, PanelGroup, PanelResizeHandle };
+  return {
+    Panel,
+    PanelGroup,
+    PanelResizeHandle,
+    disableGlobalCursorStyles: vi.fn(),
+  };
 });
 
 vi.mock("@/components/ui/sidebar.js", () => ({

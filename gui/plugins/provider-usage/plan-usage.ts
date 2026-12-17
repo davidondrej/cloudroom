@@ -35,7 +35,7 @@ export function fromCredits(usage: z.infer<typeof creditsSchema>): PlanSummary {
   const plan = { used: usage.credits ?? 0, limit: usage.creditsLimit, unit: " credits" };
   return {
     plan: usage.plan,
-    period: "this month",
+    period: usage.plan === "free" && !usage.resetsAt ? "one-time" : "this month",
     resetsAt: usage.resetsAt ?? null,
     left: usage.resetsAt && usage.credits !== null ? `${(Math.max(0, Math.floor(plan.limit - plan.used)) + Math.floor(extra)).toLocaleString("en-US")} credits left` : null,
     meters: usage.credits === null

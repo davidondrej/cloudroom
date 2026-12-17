@@ -6,6 +6,7 @@ import {
   type ThreadEvent,
   type ThreadEventBackgroundTaskItem,
   type ThreadEventFileChange,
+  type ThreadEventItem,
   type ThreadEventItemApprovalStatus,
   type ThreadEventItemPresentation,
   type ThreadEventItemStatus,
@@ -116,6 +117,7 @@ export interface ToolsState {
   referencedParents: Set<string>;
   workspaceRoot: string | null;
   runningExecByCallId: Map<string, RunningExecEntry>;
+  bufferedExecEntries: Set<RunningExecEntry>;
   latestExecByCallId: Map<string, ExecWorkRow>;
   finalizedExecCallIds: Set<string>;
   pendingExecOutputByCallId: Map<string, PendingExecOutput>;
@@ -137,6 +139,7 @@ export function createToolsState(
     referencedParents: new Set(),
     workspaceRoot,
     runningExecByCallId: new Map(),
+    bufferedExecEntries: new Set(),
     latestExecByCallId: new Map(),
     finalizedExecCallIds: new Set(),
     pendingExecOutputByCallId: new Map(),
@@ -498,6 +501,17 @@ function createExecRow(
   };
 }
 
+function syncBufferedExecEntry(
+  state: ToolsState,
+  entry: RunningExecEntry,
+): void {
+  if (entry.buffer.pendingLength > 0) {
+    state.bufferedExecEntries.add(entry);
+  } else {
+    state.bufferedExecEntries.delete(entry);
+  }
+}
+
 function applyExecUpdate(
   state: ToolsState,
   threadId: string,
@@ -509,12 +523,16 @@ function applyExecUpdate(
   const running = state.runningExecByCallId.get(callId);
   if (running) {
     mergeExecIntoRow(running.row, update, meta, state, running.buffer);
-    if (!isEnd) return;
+    if (!isEnd) {
+      syncBufferedExecEntry(state, running);
+      return;
+    }
     if (running.row.status !== "pending") {
       flushVisibleTextBuffer(running.buffer);
       running.row.output = getVisibleTextBufferText(running.buffer) ?? "";
     }
     state.runningExecByCallId.delete(callId);
+    state.bufferedExecEntries.delete(running);
     state.finalizedExecCallIds.add(callId);
     return;
   }
@@ -557,6 +575,7 @@ function applyExecUpdate(
   } else {
     state.finalizedExecCallIds.delete(callId);
     state.runningExecByCallId.set(callId, entry);
+    syncBufferedExecEntry(state, entry);
   }
   state.latestExecByCallId.set(callId, row);
   state.rows.push(row);
@@ -582,6 +601,7 @@ function applyExecOutput(
     running.row.output = getVisibleTextBufferText(running.buffer) ?? "";
     running.row.sourceSeqEnd = Math.max(running.row.sourceSeqEnd, meta.seq);
     running.row.createdAt = Math.max(running.row.createdAt, meta.createdAt);
+    syncBufferedExecEntry(state, running);
     return;
   }
 
@@ -704,6 +724,49 @@ function handleWebActivity(
   existingList.push(row);
   state.webByCallId.set(bucketKey, existingList);
   state.rows.push(row);
+}
+
+/**
+ * Cloud Claude omits tool arguments on `item/completed`, so read-time legacy upgrades promote
+ * `Read`/`Grep`/`Glob`/`ls` starts to `fileRead`/`search` while leaving completions as `toolCall`.
+ * Close the open web-activity row by callId instead of spawning a duplicate `Ran tool Read` row.
+ */
+function closeMatchingWebActivityFromToolCall(
+  state: ToolsState,
+  turnId: string | null,
+  meta: EventMeta,
+  item: Extract<ThreadEventItem, { type: "toolCall" }>,
+  parentToolCallId: string | undefined,
+): boolean {
+  if (
+    (item.arguments && Object.keys(item.arguments).length > 0) ||
+    state.runningExecByCallId.has(item.id)
+  ) {
+    return false;
+  }
+  const scopeKey = turnId ?? "thread";
+  const bucketKey = `${scopeKey}:${item.id}`;
+  const existingList = state.webByCallId.get(bucketKey);
+  if (!existingList || existingList.length === 0) return false;
+
+  for (let i = existingList.length - 1; i >= 0; i -= 1) {
+    const match = existingList[i]!;
+    if (match.workKind !== "file-read" && match.workKind !== "search") continue;
+    const key = `${scopeKey}:${match.workKind}:${item.id}`;
+    if (state.finalizedWebKeys.has(key)) continue;
+    match.sourceSeqEnd = Math.max(match.sourceSeqEnd, meta.seq);
+    match.createdAt = Math.max(match.createdAt, meta.createdAt);
+    setParent(state, match, parentToolCallId);
+    const rawStatus = itemStatusToRowStatus(item.status);
+    match.status = clampWebStatus(
+      match.workKind,
+      rawStatus === "pending" ? "completed" : rawStatus,
+    );
+    match.completedAt = meta.createdAt;
+    state.finalizedWebKeys.add(key);
+    return true;
+  }
+  return false;
 }
 
 // ── File Edits ───────────────────────────────────────────────────────────────
@@ -1049,6 +1112,36 @@ function upsertFileEditEvent(
 
 // ── Background Tasks (Workflows / Background Commands / Agents) ──────────────
 
+function isForegroundBashTaskCompletion(
+  state: ToolsState,
+  item: ThreadEventBackgroundTaskItem,
+  openTurnId: string | null,
+): boolean {
+  // Foreground >3s tasks repeat description as summary; real background commands say 'Background command "..." completed'.
+  if (
+    !isBackgroundCommandTaskType(item.taskType) ||
+    !item.description ||
+    item.summary !== item.description
+  ) {
+    return false;
+  }
+  if (item.parentToolCallId) {
+    const parent = state.runningExecByCallId.get(item.parentToolCallId);
+    return parent?.row.workKind === "command" && parent.row.status === "pending";
+  }
+  if (openTurnId === null) return false;
+  for (const entry of state.runningExecByCallId.values()) {
+    if (
+      entry.row.workKind === "command" &&
+      entry.row.turnId === openTurnId &&
+      entry.row.status === "pending"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function upsertBackgroundTask(
   state: ToolsState,
   threadId: string,
@@ -1058,9 +1151,12 @@ function upsertBackgroundTask(
   isEnd: boolean,
   openTurnId: string | null,
 ): void {
+  const skipTranscript =
+    item.skipTranscript ||
+    (isEnd && isForegroundBashTaskCompletion(state, item, openTurnId));
   const existing = state.backgroundTasksByItemId.get(item.id);
   if (existing) {
-    existing.skipTranscript = item.skipTranscript;
+    existing.skipTranscript = skipTranscript;
     existing.row.taskType = item.taskType;
     existing.row.workflowName = item.workflowName ?? null;
     existing.row.description = item.description;
@@ -1111,7 +1207,7 @@ function upsertBackgroundTask(
   setParent(state, row, item.parentToolCallId);
   const entry: BackgroundTaskEntry = {
     row,
-    skipTranscript: item.skipTranscript,
+    skipTranscript,
   };
   state.backgroundTasksByItemId.set(item.id, entry);
   state.rows.push(row);
@@ -1276,6 +1372,18 @@ export function projectToolEvent(
   ) {
     if (event.item.id) {
       const isEnd = event.type === "item/completed";
+      if (
+        isEnd &&
+        closeMatchingWebActivityFromToolCall(
+          state,
+          turnId,
+          meta,
+          event.item,
+          parentToolCallId,
+        )
+      ) {
+        return { handled: true };
+      }
       // Bridges tag Cloudroom plugin tools with server "room" (or legacy "bb"); never display it.
       const server = event.item.server;
       const prefix =
@@ -1635,10 +1743,13 @@ export function projectToolEvent(
 // ── Flushing & Interruption Helpers ──────────────────────────────────────────
 
 export function flushPendingToolOutputs(state: ToolsState): void {
-  for (const entry of state.runningExecByCallId.values()) {
-    if (flushVisibleTextBuffer(entry.buffer)) {
-      entry.row.output = getVisibleTextBufferText(entry.buffer) ?? "";
+  if (state.bufferedExecEntries.size > 0) {
+    for (const entry of state.bufferedExecEntries) {
+      if (flushVisibleTextBuffer(entry.buffer)) {
+        entry.row.output = getVisibleTextBufferText(entry.buffer) ?? "";
+      }
     }
+    state.bufferedExecEntries.clear();
   }
   if (state.fileEditStdoutByScopedKey.size === 0) return;
   let anyFlushed = false;
@@ -1661,19 +1772,25 @@ export function flushPendingToolOutputs(state: ToolsState): void {
 export function interruptPendingTools(
   state: ToolsState,
   completedAt: number | null,
-  turnIds?: ReadonlySet<string>,
+  completedAtByTurnId?: ReadonlyMap<string, number>,
 ): void {
-  const inScope = (turnId: string | null) =>
-    turnIds === undefined || (turnId !== null && turnIds.has(turnId));
+  const resolveCompletedAt = (
+    turnId: string | null,
+  ): number | null | undefined => {
+    if (completedAtByTurnId === undefined) return completedAt;
+    return turnId !== null ? completedAtByTurnId.get(turnId) : undefined;
+  };
 
   const toDelete: string[] = [];
   for (const [callId, entry] of state.runningExecByCallId) {
-    if (!inScope(entry.row.turnId)) continue;
+    const resolvedCompletedAt = resolveCompletedAt(entry.row.turnId);
+    if (resolvedCompletedAt === undefined) continue;
     flushVisibleTextBuffer(entry.buffer);
+    state.bufferedExecEntries.delete(entry);
     entry.row.output = getVisibleTextBufferText(entry.buffer) ?? "";
     if (entry.row.status === "pending") {
       entry.row.status = "interrupted";
-      entry.row.completedAt = completedAt;
+      entry.row.completedAt = resolvedCompletedAt;
       if (!entry.row.output) entry.row.output = "Tool execution interrupted";
     }
     toDelete.push(callId);
@@ -1681,14 +1798,15 @@ export function interruptPendingTools(
   for (const id of toDelete) state.runningExecByCallId.delete(id);
 
   for (const row of state.rows) {
-    if (row.kind !== "work" || !inScope(row.turnId)) continue;
-    if (row.status !== "pending") continue;
+    if (row.kind !== "work" || row.status !== "pending") continue;
+    const resolvedCompletedAt = resolveCompletedAt(row.turnId);
+    if (resolvedCompletedAt === undefined) continue;
     switch (row.workKind) {
       case "command":
       case "tool":
       case "delegation":
         row.status = "interrupted";
-        row.completedAt = completedAt;
+        row.completedAt = resolvedCompletedAt;
         if (!row.output) row.output = "Tool execution interrupted";
         break;
       case "web-search":
@@ -1700,7 +1818,7 @@ export function interruptPendingTools(
       case "plan-steps":
       case "extension":
         row.status = "interrupted";
-        row.completedAt = completedAt;
+        row.completedAt = resolvedCompletedAt;
         break;
     }
   }
@@ -1708,7 +1826,7 @@ export function interruptPendingTools(
 
 export function interruptPendingFileEdits(
   state: ToolsState,
-  turnIds?: ReadonlySet<string>,
+  turnIds?: { has(turnId: string): boolean },
 ): void {
   for (const records of state.fileEditsByCallId.values()) {
     for (const rec of records) {

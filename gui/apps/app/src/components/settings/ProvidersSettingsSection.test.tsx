@@ -22,10 +22,7 @@ import type {
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { resetProviderCliInstallStoreForTests } from "@/components/provider-cli/provider-cli-install-store";
 import { sdk } from "@/lib/sdk";
-import {
-  ProviderTurnDisplaySection,
-  ProvidersSettingsSection,
-} from "./ProvidersSettingsSection";
+import { ProvidersSettingsSection } from "./ProvidersSettingsSection";
 
 const mocks = vi.hoisted(() => ({
   providers: [] as ProviderInfo[],
@@ -253,66 +250,5 @@ describe("ProvidersSettingsSection", () => {
         .getByRole("menuitem", { name: "Make default" })
         .hasAttribute("data-disabled"),
     ).toBe(true);
-  });
-
-  it("shows each provider's finished turn display and stores only overrides", () => {
-    mocks.providers = [
-      {
-        ...provider("claude-code", "Claude Code"),
-        pluginId: "provider-test",
-        completedTurnDisplay: "flat",
-      },
-      { ...provider("codex", "Codex"), pluginId: "provider-test" },
-    ];
-    const onChange = vi.fn();
-    const generalSettings = {
-      ...defaultAppSettings,
-      providerCompletedTurnDisplay: { codex: "flat" as const },
-    };
-    const client = new QueryClient();
-    client.setQueryData(["cloudroom-account"], { ready: false });
-    client.setQueryData(["claude-connection", "local", "primary", null], {
-      state: "connected",
-      message: null,
-      login_id: null,
-      verification_url: null,
-    });
-    render(
-      <ProviderTurnDisplaySection
-        disabled={false}
-        generalSettings={generalSettings}
-        onGeneralSettingsChange={onChange}
-        pluginId="provider-test"
-      />,
-      {
-        wrapper: ({ children }) => (
-          <QueryClientProvider client={client}>{children}</QueryClientProvider>
-        ),
-      },
-    );
-
-    const claudeSwitch = screen.getByRole("switch", {
-      name: "Collapse finished Claude Code turns",
-    });
-    const codexSwitch = screen.getByRole("switch", {
-      name: "Collapse finished Codex turns",
-    });
-    expect(claudeSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(codexSwitch.getAttribute("aria-checked")).toBe("false");
-
-    fireEvent.click(claudeSwitch);
-    expect(onChange).toHaveBeenLastCalledWith({
-      ...defaultAppSettings,
-      providerCompletedTurnDisplay: {
-        codex: "flat",
-        "claude-code": "collapse",
-      },
-    });
-
-    fireEvent.click(codexSwitch);
-    expect(onChange).toHaveBeenLastCalledWith({
-      ...defaultAppSettings,
-      providerCompletedTurnDisplay: {},
-    });
   });
 });

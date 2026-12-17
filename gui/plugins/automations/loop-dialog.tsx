@@ -216,6 +216,7 @@ export type LoopDialogChanges = {
   agents?: ExperimentalProviderModelPickerValue[];
   secrets?: string[];
   allowMac?: boolean;
+  computer?: "this";
   fallback?: boolean;
   /** A Jev loop's questions and scripts, saved together; on an agent's loop, they turn it into a Jev loop. */
   jev?: JevLoopFields;
@@ -245,7 +246,9 @@ export type LoopDialogLoop = {
   /** A fresh-thread Cloud loop's picked API keys and `.env` (null: all of them, ADR 0342), or what other loops get. */
   secrets: { picked: string[] | null } | { fixed: string };
   /** Whether a Cloud loop's runs may use `room-cli mac`, decoupled from `secrets` (omitted on Local loops). */
-  macAccess?: { allowed: boolean } | { fixed: string };
+  macAccess?:
+    | { allowed: boolean; computer?: CloudAutomation["computer"] }
+    | { fixed: string };
   usageKey?: { automationId: string } | { cloudId: string };
   /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
   ifChanged?: string | true | null;
@@ -666,6 +669,11 @@ export function LoopDialog({
     loop.macAccess && "allowed" in loop.macAccess ? loop.macAccess.allowed : false,
     Object.is,
   );
+  const home =
+    loop.macAccess && "allowed" in loop.macAccess
+      ? loop.macAccess.computer
+      : undefined;
+  const [here, setHere] = useDraft(home?.here, Object.is);
   const [fallback, setFallback] = useDraft(loop.fallback ?? false, Object.is);
   const fallbackAgents = useFallbackAgents();
   const fallbackAgent =
@@ -1151,28 +1159,42 @@ export function LoopDialog({
                       <span className="truncate">{loop.macAccess.fixed}</span>
                     </ReadOnlyValue>
                   ) : (
-                    <label className="flex h-8 cursor-pointer items-center gap-2.5 px-2 text-sm">
-                      <Switch
-                        checked={allowMac}
-                        aria-label="Allow Mac access"
-                        onCheckedChange={(checked) => {
-                          const previous = allowMac;
-                          setAllowMac(checked);
-                          apply({ allowMac: checked }, () =>
-                            setAllowMac(previous),
-                          );
-                        }}
-                      />
-                      <span
-                        className={
-                          allowMac
-                            ? "text-foreground"
-                            : "text-muted-foreground"
-                        }
-                      >
-                        {allowMac ? "Allowed" : "Off"}
-                      </span>
-                    </label>
+                    <div className="flex flex-wrap items-center">
+                      <label className="flex h-8 max-w-full cursor-pointer items-center gap-2.5 px-2 text-sm">
+                        <Switch
+                          checked={allowMac}
+                          aria-label="Allow Mac access"
+                          onCheckedChange={(checked) => {
+                            const previous = allowMac;
+                            setAllowMac(checked);
+                            apply({ allowMac: checked }, () =>
+                              setAllowMac(previous),
+                            );
+                          }}
+                        />
+                        <span
+                          className={cn(
+                            "truncate",
+                            !allowMac && "text-muted-foreground",
+                          )}
+                        >
+                          {allowMac ? (home?.name ?? "Allowed") : "Off"}
+                        </span>
+                      </label>
+                      {allowMac && here === false ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setHere(true);
+                            apply({ computer: "this" }, () => setHere(false));
+                          }}
+                        >
+                          Use this Mac
+                        </Button>
+                      ) : null}
+                    </div>
                   )}
                 </SettingRow>
               ) : null}
@@ -1391,6 +1413,7 @@ export function CloudLoopDialog({
                 typeof automation.allow_mac === "boolean"
                   ? automation.allow_mac
                   : automation.secrets == null,
+              computer: automation.computer,
             }
         : { fixed: "Same as its thread" },
       // A Jev loop uses no agent's weekly limit.
@@ -1440,6 +1463,8 @@ export function CloudLoopDialog({
           cloudChanges.secrets = changes.secrets;
         if (changes.allowMac !== undefined)
           cloudChanges.allow_mac = changes.allowMac;
+        if (changes.computer !== undefined)
+          cloudChanges.computer = changes.computer;
         if (changes.fallback !== undefined)
           cloudChanges.fallback = changes.fallback;
         if (changes.agents !== undefined)

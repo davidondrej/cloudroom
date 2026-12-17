@@ -580,7 +580,7 @@ export function registerSpawnCommand(
     )
     .option(
       "--reasoning-level <level>",
-      "Reasoning level: low, medium, high, xhigh, max (provider-dependent)",
+      "Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)",
     )
     .option("--title <title>", "Thread title")
     .option("--pin", "Pin the new thread in the sidebar")

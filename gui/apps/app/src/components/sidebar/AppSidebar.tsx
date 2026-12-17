@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useRef,
@@ -36,8 +38,8 @@ import {
   useCloseMobileSidebar,
   useSidebar,
 } from "@/components/ui/sidebar.js";
+import { OptionalLazy } from "@/components/AppErrorBoundary";
 import { ProjectList } from "./ProjectList";
-import { PluginThreadList } from "./PluginThreadList";
 import { useThreadListReplacement } from "./threadListProvider";
 import {
   PluginSidebarFooterDisclosure,
@@ -45,7 +47,6 @@ import {
   usePluginSidebarFooterDisclosure,
 } from "@/components/plugin/PluginSidebarFooterItems";
 import { SidebarPluginAttentionGlyph } from "./SidebarPluginAttentionGlyph";
-import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
 import { SidebarResizeHandle, SidebarTopReserveRow } from "./SidebarChrome";
 import { SIDEBAR_FOOTER_ACTION_CLASS } from "./sidebarRowClasses";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
@@ -56,10 +57,7 @@ import {
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
 import { useSetRootComposeIntent } from "@/lib/root-compose-selection";
 import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
-import { MacAccessChip } from "./MacAccessChip";
-import { SidebarArchived } from "./SidebarArchived";
-import { ViewingMacBar } from "@/components/settings/YourComputers";
-import { CloudCapacityChip, CloudQueueChip, PlanCard } from "@/components/CloudQueue";
+import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import {
   EMPTY_SIDEBAR_THREAD_SHORTCUT_KEYS,
   getSidebarThreadNavigationTargets,
@@ -87,6 +85,50 @@ import {
   closeSidebarPurposeCardAtom,
   SidebarPurposeHoverCardHost,
 } from "@/components/thread/ThreadPurposeHoverCard";
+
+const LazyViewingMacBar = lazy(() =>
+  import("@/components/settings/YourComputers").then((m) => ({
+    default: m.ViewingMacBar,
+  })),
+);
+const LazySidebarUpdatesBadge = lazy(() =>
+  import("./SidebarUpdatesBadge").then((m) => ({
+    default: m.SidebarUpdatesBadge,
+  })),
+);
+const LazyMacAccessChip = lazy(() =>
+  import("./MacAccessChip").then((m) => ({
+    default: m.MacAccessChip,
+  })),
+);
+const LazyPlanCard = lazy(() =>
+  import("@/components/CloudQueue").then((m) => ({
+    default: m.PlanCard,
+  })),
+);
+const LazyCloudQueueChip = lazy(() =>
+  import("@/components/CloudQueue").then((m) => ({
+    default: m.CloudQueueChip,
+  })),
+);
+const LazyCloudCapacityChip = lazy(() =>
+  import("@/components/CloudQueue").then((m) => ({
+    default: m.CloudCapacityChip,
+  })),
+);
+const LazySidebarArchived = lazy(() =>
+  import("./SidebarArchived").then((m) => ({
+    default: m.SidebarArchived,
+  })),
+);
+const LazyGhostChats = lazy(() =>
+  import("./GhostChats").then((m) => ({ default: m.GhostChats })),
+);
+const LazyPluginThreadList = lazy(() =>
+  import("./PluginThreadList").then((m) => ({
+    default: m.PluginThreadList,
+  })),
+);
 
 const NEW_THREAD_PANE_CONTENT = { kind: "new-thread" } as const;
 const SHORTCUT_PRELOAD_DELAY_MS = 400;
@@ -712,7 +754,11 @@ export function AppSidebar({
   const body = (
     <>
       <SidebarTopReserveRow testId="app-sidebar-top-reserve-row" />
-      <ViewingMacBar />
+      {getRoomDesktopInfo() !== null ? (
+        <OptionalLazy>
+          <LazyViewingMacBar />
+        </OptionalLazy>
+      ) : null}
       <SidebarNavigationRegion
         compactCustomizeMode={isCompactCustomizeModeActive}
         onCompactCustomizeModeChange={setCompactCustomizeMode}
@@ -738,12 +784,25 @@ export function AppSidebar({
         onPointerLeave={closePurposeCard}
         onScroll={closePurposeCard}
       >
-        <PluginThreadList
-          replacement={threadListReplacement}
-          original={originalThreadList}
-          searchQuery=""
-          onNavigate={closeOnMobile}
-        />
+        {threadListReplacement.kind === "plugin" ? (
+          <Suspense fallback={originalThreadList}>
+            <LazyPluginThreadList
+              replacement={threadListReplacement}
+              original={originalThreadList}
+              searchQuery=""
+              onNavigate={closeOnMobile}
+            />
+          </Suspense>
+        ) : (
+          <>
+            {originalThreadList}
+            {isCompactViewport ? null : (
+              <OptionalLazy>
+                <LazyGhostChats />
+              </OptionalLazy>
+            )}
+          </>
+        )}
       </SidebarContent>
       {isHiddenHostedBody ? null : <SidebarPurposeHoverCardHost />}
       <SidebarFooter className="relative min-h-0">
@@ -754,13 +813,17 @@ export function AppSidebar({
           onDismiss={pluginSidebarFooter.dismiss}
         />
         <div ref={cardsRef} className="empty:hidden" />
-        <PlanCard />
+        <OptionalLazy>
+          <LazyPlanCard />
+        </OptionalLazy>
         {isCompactCustomizeModeActive ? null : (
-          <SidebarArchived
-            cardOpen={pluginSidebarFooter.activeKey !== null}
-            onCloseCard={pluginSidebarFooter.dismiss}
-            onNavigate={closeOnMobile}
-          />
+          <OptionalLazy>
+            <LazySidebarArchived
+              cardOpen={pluginSidebarFooter.activeKey !== null}
+              onCloseCard={pluginSidebarFooter.dismiss}
+              onNavigate={closeOnMobile}
+            />
+          </OptionalLazy>
         )}
         <SidebarMenu className="flex-row flex-wrap-reverse items-center gap-1">
           <PluginSidebarFooterItems
@@ -790,12 +853,18 @@ export function AppSidebar({
           />
           {/* Mac-only on a phone: updating the Mac's tools and its computer access happen at the Mac. */}
           {isCompactViewport ? null : (
-            <SidebarUpdatesBadge onNavigate={closeOnMobile} />
+            <OptionalLazy>
+              <LazySidebarUpdatesBadge onNavigate={closeOnMobile} />
+            </OptionalLazy>
           )}
-          <CloudQueueChip />
-          <CloudCapacityChip />
+          <OptionalLazy>
+            <LazyCloudQueueChip />
+            <LazyCloudCapacityChip />
+          </OptionalLazy>
           {isCompactViewport ? null : (
-            <MacAccessChip hidden={isHiddenHostedBody} />
+            <OptionalLazy>
+              <LazyMacAccessChip hidden={isHiddenHostedBody} />
+            </OptionalLazy>
           )}
         </SidebarMenu>
       </SidebarFooter>

@@ -343,7 +343,7 @@ function MobileRecentThreadRow({
         <span
           data-launch-icon=""
           className={cn(
-            "flex size-7 shrink-0 items-center justify-center rounded-md border border-border-seam bg-surface-raised",
+            "flex size-7 shrink-0 items-center justify-center rounded-md border border-foreground/10 bg-surface-raised",
             depth > 0 && "opacity-60",
           )}
         >

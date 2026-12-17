@@ -1,5 +1,4 @@
 import { SidebarRowControls } from "./SidebarRowControls";
-import { SubagentGrid } from "@/views/thread-detail/SubagentBar";
 import {
   memo,
   useCallback,
@@ -258,18 +257,45 @@ interface WaitingRequest {
   label: string;
   action: string;
   icon: IconName;
+  rowClass: string;
+  textClass: string;
+  borderClass: string;
 }
 
-/** A pending GPU approval card turns the row red (David, 2026-11-13). Other cards keep the grey "?". */
-const GPU_WAITING: WaitingRequest = {
-  label: "Agent wants a GPU",
-  action: "Approve",
-  icon: "Cpu",
+/**
+ * The GPU plugin's cards name themselves in the row, by renderer (plugins/gpu/contract.ts): red for a GPU, yellow for a
+ * bigger sandbox (David, 2026-12-17, design 4). Row colors are opaque, so a pinned row never shows rows scrolling under it.
+ */
+const HARDWARE_WAITING: Record<string, WaitingRequest> = {
+  "gpu-approval": {
+    label: "Agent wants a GPU",
+    action: "Approve GPU",
+    icon: "Cpu",
+    rowClass:
+      "bg-[color-mix(in_oklab,var(--destructive)_10%,var(--sidebar))] hover:bg-[color-mix(in_oklab,var(--destructive)_15%,var(--sidebar))]",
+    textClass: "text-destructive-text",
+    borderClass: "border-destructive/55",
+  },
+  "sandbox-resize-approval": {
+    label: "Agent wants a bigger sandbox",
+    action: "Approve resize",
+    icon: "Server",
+    rowClass:
+      "bg-[color-mix(in_oklab,var(--attention)_8%,var(--sidebar))] hover:bg-[color-mix(in_oklab,var(--attention)_13%,var(--sidebar))]",
+    textClass:
+      "text-[color-mix(in_oklab,var(--attention)_62%,black)] dark:text-attention/85",
+    borderClass: "border-attention/90 dark:border-attention/45",
+  },
 };
 
-const isGpuCard = (interaction: PendingInteraction) =>
-  isPluginPendingInteraction(interaction) &&
-  interaction.origin.pluginId === "gpu";
+function getHardwareWaiting(
+  interactions: PendingInteraction[] = [],
+): WaitingRequest | null {
+  const card = interactions
+    .filter(isPluginPendingInteraction)
+    .find(({ origin }) => origin.pluginId === "gpu");
+  return (card && HARDWARE_WAITING[card.origin.rendererId]) ?? null;
+}
 
 function ThreadDraftIndicator({
   hideIdleLabel = false,
@@ -489,7 +515,14 @@ export function ThreadStatusGlyph({
           className="flex"
           aria-label={getThreadListIndicatorLabel(kind) ?? undefined}
         >
-          <SubagentGrid offset={0} className="is-waiting" />
+          <span className="subagent-grid is-waiting" aria-hidden>
+            {[0, 1, 3, 2].map((n, index) => (
+              <i
+                key={index}
+                style={{ "--n": n, "--o": "0ms" } as CSSProperties}
+              />
+            ))}
+          </span>
         </span>
       );
     case "workflow":
@@ -722,7 +755,7 @@ function ThreadRowComponent({
   const hasChildren = childCount > 0;
   const hasHiddenChildren = isParentRow && isParentCollapsed && hasChildren;
   // A thread family burning credits fast gets a red second line and a red bottom edge (David, 2026-11-23, design D2,
-  // docs/scopes/credit-burn.md). A red GPU row wins.
+  // docs/scopes/credit-burn.md). A GPU or resize row wins.
   const burnLine =
     burn && !waiting
       ? burn.subagents > 0
@@ -730,7 +763,7 @@ function ThreadRowComponent({
         : `Using a lot of credits · ${burn.credits.toLocaleString("en-US")}/hr`
       : null;
   // A two-line row would break the pinned stack, so it scrolls like a normal row.
-  const stickyLevel = waiting || burnLine ? undefined : parentOptions?.stickyLevel;
+  const stickyLevel = burnLine ? undefined : parentOptions?.stickyLevel;
   const trailingIndicatorState: ThreadListIndicatorState = {
     hasPendingInteraction:
       hasPendingInteraction || (hasHiddenChildren && childActivity.pending),
@@ -837,8 +870,7 @@ function ThreadRowComponent({
     rowDragBindings && !rowDragBindings.disabled && "select-none",
     nestTargetState && NEST_TARGET_STATE_CLASS[nestTargetState],
     reorderPlacement && REORDER_PLACEMENT_CLASS[reorderPlacement],
-    waiting &&
-      "h-auto py-1.5 max-md:pointer-coarse:h-auto bg-destructive/20 hover:bg-destructive/25 shadow-[inset_3px_0_0_var(--destructive)]",
+    waiting?.rowClass,
     burnLine &&
       cn("h-auto flex-wrap gap-y-0 pt-0.5 pb-1.5 max-md:pointer-coarse:h-auto shadow-[inset_0_-2px_0_var(--destructive)]", !showActive && "bg-sidebar-accent/60"),
     // Opaque, so a pinned row never shows rows scrolling under it.
@@ -1039,7 +1071,7 @@ function ThreadRowComponent({
           <Icon
             name={waiting.icon}
             aria-hidden
-            className="pointer-events-none size-3.5 shrink-0 text-destructive"
+            className={cn("pointer-events-none size-3.5 shrink-0", waiting.textClass)}
           />
         ) : showLoopMark ? (
           // A thread a loop started: its icon and a small ∞ share one soft tile (David, 2026-12-02, "tile pair").
@@ -1070,25 +1102,11 @@ function ThreadRowComponent({
           </span>
         ) : (
           <span
-            className={cn(
-              "room-thread-title",
-              waiting && "flex-col font-semibold text-foreground",
-            )}
+            className="room-thread-title"
             title={sidebarCard ? undefined : labelTitle}
             onDoubleClick={macOnly ? undefined : startTitleEditing}
           >
-            {waiting ? (
-              <>
-                <span className="flex min-w-0 max-w-full">
-                  <ThreadTitleMentions title={threadTitle} />
-                </span>
-                <span className="max-w-full truncate text-xs font-semibold text-destructive">
-                  {waiting.label}
-                </span>
-              </>
-            ) : (
-              <ThreadTitleMentions title={threadTitle} />
-            )}
+            <ThreadTitleMentions title={threadTitle} />
           </span>
         )}
         {crossProjectLabel !== null ? (
@@ -1110,14 +1128,14 @@ function ThreadRowComponent({
       </span>
       <span className="flex shrink-0 items-center gap-0.5">
         {flagged && !shortcut ? (
-          // Opens the thread, where the card waits. Desktop rows hide the hover buttons, so the pill never moves.
+          // Opens the thread, where the card waits. Desktop rows hide the hover buttons, so the chip never moves.
           <span
             aria-hidden
             className={cn(
               "pointer-events-none -mr-6 max-md:pointer-coarse:mr-0",
-              waiting
-                ? "inline-flex h-6 items-center rounded-[6px] bg-destructive px-2.5 text-xs font-bold text-white"
-                : SIDEBAR_NEEDS_YOU_CHIP_CLASS,
+              SIDEBAR_NEEDS_YOU_CHIP_CLASS,
+              waiting?.textClass,
+              waiting?.borderClass,
             )}
           >
             {waiting ? waiting.action : "Needs you"}
@@ -1259,7 +1277,7 @@ function ThreadRowComponent({
 }
 
 /**
- * Only rows with a pending card fetch it, to check for a GPU card. A plain query, like
+ * Only rows with a pending card fetch it, to check for a GPU or resize card. A plain query, like
  * useChildThreadPendingAttention: the thread list's interactions-changed message keeps it
  * fresh, and no thread-detail subscription tells the server the thread is open.
  */
@@ -1274,7 +1292,7 @@ function WaitingThreadRow(props: ThreadRowProps & { burn: CreditBurn | null }) {
   return (
     <ThreadRowComponent
       {...props}
-      waiting={data?.some(isGpuCard) ? GPU_WAITING : null}
+      waiting={getHardwareWaiting(data)}
     />
   );
 }

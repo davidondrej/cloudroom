@@ -1164,7 +1164,9 @@ function CloudSuggestionsCard() {
     <Card
       icon="Cloud"
       title="Cloud suggestions"
-      description={`Suggest Cloud when your ${COMPUTER} is low on battery, memory, or disk, or the internet is patchy.`}
+      description={COMPUTER === "Mac"
+        ? "Suggest Cloud when your Mac is low on battery, memory, or disk, or the internet is patchy."
+        : "Suggest Cloud when CPU usage is high or your computer is low on memory or disk space."}
       action={
         <Switch
           aria-label="Cloud suggestions"

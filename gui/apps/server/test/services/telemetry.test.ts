@@ -436,6 +436,31 @@ describe("telemetry service", () => {
     expect(init.headers.authorization).toBe("Basic abc");
   });
 
+  it("sends one time-weighted desktop_cpu summary per hour and drops it on opt-out", async () => {
+    const telemetry = await createTelemetryService({
+      appSurface: "desktop",
+      appVersion: "1.2.3",
+      dataDir,
+      telemetryEnabled: true,
+      enabled: true,
+      logger: createTestLogger(),
+    });
+    telemetry.recordDesktopCpu(2, 30_000);
+    telemetry.recordDesktopCpu(20, 10_000);
+    telemetry.flushHourly();
+    telemetry.flushHourly(); // Nothing new: no second event.
+    const cpuEvents = async () => (await batches(telemetry)).flatMap((batch) => batch.events).filter((event) => event.name === "desktop_cpu");
+    const events = await cpuEvents();
+    telemetry.recordDesktopCpu(50, 30_000);
+    telemetry.setEnabled(false); // Pending samples are dropped.
+    telemetry.setEnabled(true);
+    telemetry.flushHourly();
+    expect(await cpuEvents()).toHaveLength(1);
+    expect(events.map((event) => event.properties)).toEqual([
+      expect.objectContaining({ avg_pct: 6.5, peak_pct: 20, high_s: 10, sampled_s: 40 }),
+    ]);
+  });
+
   it("logs and swallows send failures", async () => {
     const logger = createTestLogger();
     fetchMock.mockRejectedValue(new Error("offline"));

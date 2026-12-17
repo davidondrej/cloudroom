@@ -98,10 +98,12 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 
 - `streamerMode` defaults to false. Set it with
   `room-cli settings general streamerMode <true|false|on|off>`.
+- It belongs to the optional Streamer mode plugin. Turning it on installs the
+  plugin if needed. Disabling or removing the plugin turns it off.
 - When enabled, the app covers API keys, emails, IP addresses, and the user's
-  own "Also hide" list on screen. The list is edited in Settings → General and
-  stays on that computer; the CLI can't read or change it. Only what is drawn
-  changes: agents, copying, and saved history are the same.
+  own "Also hide" list on screen. The list is edited in Settings → General →
+  Streamer mode and stays on that computer; the CLI can't read or change it.
+  Only what is drawn changes: agents, copying, and saved history are the same.
 - Early-access models and `customModels` entries stay in every model list and
   can be picked. On screen, only the first letter of their names shows. Lists
   from `room-cli provider models` and `sdk.providers.models` keep the full names.
@@ -138,20 +140,14 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 
 ## Finished turns
 
-- When a turn finishes, cloudroom can collapse its work into one `Worked for` row
-  and leave the final answer visible (`collapse`), or keep every step visible
-  (`flat`). Each provider declares a default: Claude Code is `flat`; every
-  other first-party provider is `collapse`.
-- `room-cli settings completed-turns [--json]` lists every provider with its current
-  display and whether it comes from your setting or the provider default.
-- `room-cli settings completed-turns <provider-id> <collapse|flat|default>` sets the
-  display for one provider; `default` removes your setting so the provider
-  default applies again. Settings → Agents → Harness has the same switch per
-  provider.
-- The overrides are stored in `providerCompletedTurnDisplay`, a map of provider
-  ID to `collapse` or `flat`. The setting applies to every thread of that
-  provider, including finished turns in existing threads, the conversation
-  outline, and `room-cli thread log`.
+- When a turn finishes, cloudroom collapses its work into one `Worked for` row
+  and leaves the final answer visible (`collapse`, default), or keeps every step
+  visible (`flat`).
+- `room-cli settings completed-turns [--json]` shows the current setting.
+- `room-cli settings completed-turns <collapse|flat|default>` sets it across all
+  harnesses (`default` restores `collapse`). Settings → General → Threads &
+  editing has the same switch (`collapseFinishedTurns`). The setting applies to
+  existing threads, the conversation outline, and `room-cli thread log`.
 
 ## Message edits
 

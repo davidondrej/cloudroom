@@ -1,5 +1,11 @@
 import { MessageEditBlockedContext } from "./MessageActionBar.js";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   ActiveThinking,
   ThreadOriginKind,
@@ -189,6 +195,11 @@ export function ThreadTimelineSurface({
   workspaceRootPath,
 }: ThreadTimelineSurfaceProps) {
   const systemConfigQuery = useSystemConfig();
+  const resolveUserAttachmentImageSrc = useCallback(
+    (path: string, attachmentProjectId?: string) =>
+      toUserAttachmentImageSrc(path, attachmentProjectId, threadId),
+    [threadId],
+  );
   const timelineWindowingEnabled =
     systemConfigQuery.data?.experiments.timelineWindowing ?? true;
   const showActiveThinking =
@@ -254,7 +265,7 @@ export function ThreadTimelineSurface({
               onTitleAction={onTitleAction}
               projectId={projectId}
               resolveMentionLink={resolveMentionLink}
-              resolveUserAttachmentImageSrc={toUserAttachmentImageSrc}
+              resolveUserAttachmentImageSrc={resolveUserAttachmentImageSrc}
               hasOlderTimelineRows={hasOlderTimelineRows}
               isLoadingOlderTimelineRows={isLoadingOlderTimelineRows}
               onLoadOlderRows={onLoadOlderRows}

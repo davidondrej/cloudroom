@@ -1,24 +1,24 @@
-//! `room-cli deploy` and `room-cli storage` in Cloud threads (docs/scopes/hosting-offering.md).
-//! Metadata and presigned R2 URLs come from the website (`/api/core/hosting`); file bytes upload straight to R2.
+//! `room-cli deploy` (docs/scopes/hosting-offering.md) and `room-cli storage` (docs/scopes/storage-offering.md) in Cloud
+//! threads. The website (`/api/core/hosting`, `/api/core/storage`) signs links; file bytes go straight to and from R2.
 use crate::{
     preview::Peer,
     session::{
         Manager,
-        thread::{Failure, caller, fail},
+        thread::{Failure, caller, website},
     },
 };
 use axum::{
     Json, Router,
     extract::{ConnectInfo, State},
-    http::StatusCode,
+    http::Uri,
     routing::post,
 };
 use serde_json::{Value, json};
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -43,43 +43,36 @@ Usage:
   room-cli deploy delete <slug>
 ";
 const STORAGE_HELP: &str = "\
+Private files, up to 5 GB each. You pay only for what you store.
+
 Usage:
-  room-cli storage put <file> [--site SLUG] [--key PATH] [--json]
-  room-cli storage list [--site SLUG] [--json]
-  room-cli storage delete <key> [--site SLUG]
+  room-cli storage put <file> [--key NAME] [--replace] [--json]
+  room-cli storage get <key> [--out PATH] [--json]
+  room-cli storage list [--json]
+  room-cli storage link <key> [--json]     A link that opens the file for 1 hour
+  room-cli storage delete <key> [--json]
+  room-cli storage usage [--json]          What you store and the Cloud Credits it uses
+
+put, list and delete take --site SLUG for a hosted website's public files instead.
 ";
 
 /// Served on the agent-only socket alongside `room-cli gpu` and `room-cli mac`.
 pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
-    Router::new().route("/hosting", post(hosting))
+    Router::new()
+        .route("/hosting", post(hosting))
+        .route("/storage", post(hosting))
 }
 
 async fn hosting(
     State(m): State<Arc<Manager>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
+    uri: Uri,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Failure> {
-    let session = caller(&m, peer, "hosting")?;
-    let Some(api) = &m.history.api else {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "Run room-cli deploy from a Cloudroom cloud thread",
-        ));
-    };
+    let product = uri.path().trim_start_matches('/');
+    let session = caller(&m, peer, product)?;
     let is_commit = body.get("action").and_then(Value::as_str) == Some("deploy-commit");
-    let reply = api
-        .post_waking("hosting", &body)
-        .await
-        .map_err(|error| match error {
-            crate::session::history::ApiError::Status(status, message) => fail(
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                &message,
-            ),
-            error => fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("Could not reach Cloudroom: {error}"),
-            ),
-        })?;
+    let reply = website(&m, product, &body).await?;
     if is_commit
         && let (Some(slug), Some(url)) = (
             reply.pointer("/site/slug").and_then(Value::as_str),
@@ -97,6 +90,12 @@ async fn hosting(
 
 async fn call_hosting(body: Value) -> io::Result<Value> {
     crate::mac::request(crate::mac::SOCKET, "POST", "/hosting", Some(body)).await
+}
+
+fn text<'a>(reply: &'a Value, field: &str) -> io::Result<&'a str> {
+    reply[field]
+        .as_str()
+        .ok_or_else(|| io::Error::other(format!("Missing {field}")))
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -123,18 +122,20 @@ fn mime_for(path: &Path) -> &'static str {
         Some("xml") => "application/xml",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
         _ => "application/octet-stream",
     }
 }
 
-fn is_ignored_name(name: &str) -> bool {
+pub(crate) fn is_ignored_name(name: &str) -> bool {
     name == ".DS_Store"
         || name == ".env"
         || name.starts_with(".env.")
         || IGNORED_DIRS.contains(&name)
 }
 
-fn collect_files(
+/// Every file under `dir`, named by its path from `root`. Skips links, `.env` files, `.git` and dependency folders.
+pub(crate) fn collect_files(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(String, PathBuf, u64, &'static str)>,
@@ -195,39 +196,34 @@ fn resolve_deploy_dir(arg: Option<&str>) -> io::Result<PathBuf> {
     ))
 }
 
-async fn put_file(
-    client: reqwest::Client,
-    url: String,
-    path: PathBuf,
-    content_type: String,
-) -> io::Result<()> {
-    let read_path = path.clone();
-    let bytes = tokio::task::spawn_blocking(move || fs::read(&read_path))
-        .await
-        .map_err(io::Error::other)??;
-    let res = client
-        .put(&url)
-        .header("content-type", content_type)
-        .header("content-length", bytes.len())
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|e| io::Error::other(format!("Upload failed for {}: {e}", path.display())))?;
-    if !res.status().is_success() {
-        return Err(io::Error::other(format!(
-            "Upload failed for {} (HTTP {})",
-            path.display(),
-            res.status()
-        )));
+/// Streams a file to or from R2, so a 5 GB video never sits in memory. A dropped or stalled transfer starts over.
+async fn curl(args: &[&OsStr]) -> io::Result<()> {
+    let run = tokio::process::Command::new("curl")
+        .args(["-gfsS", "--retry", "2", "--retry-all-errors"])
+        .args(["--speed-time", "60", "--speed-limit", "1"])
+        .args(args)
+        .output()
+        .await?;
+    if run.status.success() {
+        return Ok(());
     }
-    Ok(())
+    Err(io::Error::other(
+        String::from_utf8_lossy(&run.stderr).trim().to_owned(),
+    ))
 }
 
-fn http_client() -> io::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(io::Error::other)
+async fn put_file(url: &str, path: &Path, content_type: &str) -> io::Result<()> {
+    let header = format!("content-type: {content_type}");
+    let args = [
+        OsStr::new("-T"),
+        path.as_os_str(),
+        OsStr::new("-H"),
+        OsStr::new(&header),
+        OsStr::new(url),
+    ];
+    curl(&args)
+        .await
+        .map_err(|e| io::Error::other(format!("Upload failed for {}: {e}", path.display())))
 }
 
 fn print_sites(reply: &Value, as_json: bool) {
@@ -373,7 +369,6 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
 
     let by_path: std::collections::HashMap<String, PathBuf> =
         files.into_iter().map(|(rel, p, _, _)| (rel, p)).collect();
-    let client = http_client()?;
     let sem = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
     let mut set = JoinSet::new();
     for item in uploads {
@@ -397,10 +392,9 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
             .acquire_owned()
             .await
             .map_err(io::Error::other)?;
-        let c = client.clone();
         set.spawn(async move {
             let _permit = permit;
-            put_file(c, url, path, ct).await
+            put_file(&url, &path, &ct).await
         });
     }
     while let Some(res) = set.join_next().await {
@@ -422,121 +416,81 @@ pub async fn cli_deploy(args: &[String]) -> io::Result<i32> {
 }
 
 pub async fn cli_storage(args: &[String]) -> io::Result<i32> {
-    let mut as_json = false;
-    let mut site: Option<String> = None;
-    let mut key_opt: Option<String> = None;
-    let mut pos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" | "help" if pos.is_empty() => {
-                print!("{STORAGE_HELP}");
-                return Ok(0);
-            }
+    let (mut as_json, mut replace) = (false, false);
+    let (mut site, mut name, mut out) = (None, None, None);
+    let mut pos: Vec<&str> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = || {
+            let missing = || io::Error::other(format!("Missing value for {arg}"));
+            rest.next().cloned().ok_or_else(missing)
+        };
+        match arg.as_str() {
             "--json" => as_json = true,
-            "--site" => {
-                i += 1;
-                site = Some(
-                    args.get(i)
-                        .ok_or_else(|| io::Error::other("Missing value for --site"))?
-                        .clone(),
-                );
-            }
-            "--key" => {
-                i += 1;
-                key_opt = Some(
-                    args.get(i)
-                        .ok_or_else(|| io::Error::other("Missing value for --key"))?
-                        .clone(),
-                );
-            }
+            "--replace" => replace = true,
+            "--site" => site = Some(value()?),
+            "--key" => name = Some(value()?),
+            "--out" => out = Some(value()?),
+            "-h" | "--help" => pos.clear(),
             flag if flag.starts_with('-') => {
                 return Err(io::Error::other(format!(
                     "Unknown flag: {flag}\n{STORAGE_HELP}"
                 )));
             }
-            other => pos.push(other.to_owned()),
+            other => pos.push(other),
         }
-        i += 1;
     }
-
-    match pos.first().map(String::as_str) {
-        Some("put") => {
-            let file_arg = pos.get(1).ok_or_else(|| {
-                io::Error::other("Usage: room-cli storage put <file> [--site SLUG] [--key PATH]")
-            })?;
-            let path = PathBuf::from(file_arg);
-            let meta = fs::metadata(&path)?;
+    // With --site, a hosted website's public files. Without it, the user's own private ones.
+    let path = if site.is_some() {
+        "/hosting"
+    } else {
+        "/storage"
+    };
+    let call = |action: &str, mut body: Value| {
+        body["action"] = json!(format!("storage-{action}"));
+        body["slug"] = json!(site);
+        crate::mac::request(crate::mac::SOCKET, "POST", path, Some(body))
+    };
+    let file_name = |path: &str| {
+        let name = Path::new(path).file_name().and_then(OsStr::to_str);
+        name.unwrap_or("file").to_owned()
+    };
+    let reply = match pos[..] {
+        ["put", file] => {
+            let (path, meta) = (Path::new(file), fs::metadata(file)?);
             if !meta.is_file() {
-                return Err(io::Error::other(format!("Not a file: {file_arg}")));
+                return Err(io::Error::other(format!("Not a file: {file}")));
             }
-            let key = key_opt.unwrap_or_else(|| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-                    .to_owned()
-            });
-            let ct = mime_for(&path);
-            let init = call_hosting(json!({ "action": "storage-init", "slug": site, "key": key, "size": meta.len(), "contentType": ct })).await?;
-            let upload_url = init["uploadUrl"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("Missing uploadUrl"))?
-                .to_owned();
-            let resolved_slug = init["slug"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("Missing slug"))?
-                .to_owned();
-            let resolved_key = init["key"].as_str().unwrap_or(&key).to_owned();
-            let resolved_ct = init["contentType"].as_str().unwrap_or(ct).to_owned();
-            put_file(http_client()?, upload_url, path, resolved_ct).await?;
-            let commit = call_hosting(
-                json!({ "action": "storage-commit", "slug": resolved_slug, "key": resolved_key }),
-            )
-            .await?;
-            if as_json {
-                println!("{commit}");
-            } else {
-                println!("{}", commit["url"].as_str().unwrap_or(""));
-            }
-            Ok(0)
+            let key = name.unwrap_or_else(|| file_name(file));
+            let init = json!({ "key": key, "size": meta.len(), "contentType": mime_for(path), "replace": replace });
+            let init = call("init", init).await?;
+            put_file(text(&init, "uploadUrl")?, path, text(&init, "contentType")?).await?;
+            call("commit", json!({ "key": init["key"] })).await?
         }
-        Some("list") => {
-            let reply = call_hosting(json!({ "action": "storage-list", "slug": site })).await?;
-            if as_json {
-                println!("{reply}");
-            } else if let Some(files) = reply["files"].as_array() {
-                if files.is_empty() {
-                    println!("No stored files.");
-                } else {
-                    for f in files {
-                        println!(
-                            "{}  {} bytes  {}",
-                            f["key"].as_str().unwrap_or(""),
-                            f["size"].as_u64().unwrap_or(0),
-                            f["url"].as_str().unwrap_or("")
-                        );
-                    }
-                }
+        ["get", key] => {
+            let out = out.unwrap_or_else(|| file_name(key));
+            if Path::new(&out).exists() {
+                return Err(io::Error::other(format!(
+                    "{out} already exists. Pass --out."
+                )));
             }
-            Ok(0)
+            let mut link = call("link", json!({ "key": key })).await?;
+            let args = ["--remove-on-error", "-o", &out, text(&link, "url")?].map(OsStr::new);
+            curl(&args).await?;
+            link["text"] = json!(format!("Saved {out}"));
+            link
         }
-        Some("delete") => {
-            let key = pos.get(1).ok_or_else(|| {
-                io::Error::other("Usage: room-cli storage delete <key> [--site SLUG]")
-            })?;
-            let reply =
-                call_hosting(json!({ "action": "storage-delete", "slug": site, "key": key }))
-                    .await?;
-            if as_json {
-                println!("{reply}");
-            } else {
-                println!("Deleted {key}");
-            }
-            Ok(0)
-        }
+        [action @ ("list" | "usage")] => call(action, json!({})).await?,
+        [action @ ("link" | "delete"), key] => call(action, json!({ "key": key })).await?,
         _ => {
             print!("{STORAGE_HELP}");
-            Ok(0)
+            return Ok(0);
         }
+    };
+    if as_json {
+        println!("{reply}");
+    } else {
+        println!("{}", text(&reply, "text")?);
     }
+    Ok(0)
 }

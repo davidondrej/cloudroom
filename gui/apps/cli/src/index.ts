@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { installWindowsProgramSearchGuard } from "@cloudroom/process-utils/windows";
 import { Command, CommanderError } from "commander";
 import {
   CORE_COMMAND_GROUPS,
@@ -11,6 +12,8 @@ import {
 import type { CliRuntimeContext } from "./context-env.js";
 import { maybeReexecViaRoomCli } from "./room-cli-reexec.js";
 import { formatCloudroomVersion, resolveRoomCliVersion } from "./version.js";
+
+installWindowsProgramSearchGuard();
 
 if (process.platform === "win32" && process.env.ROOM_CLI_ARGV !== undefined) {
   process.argv = [...process.argv.slice(0, 2), ...(JSON.parse(process.env.ROOM_CLI_ARGV) as string[])];

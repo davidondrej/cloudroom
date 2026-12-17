@@ -77,6 +77,7 @@ import {
 } from "./SidebarWindowedItems";
 import { TopLevelSidebarSection } from "./TopLevelSidebarSection";
 import {
+  ghostRowsAtom,
   sidebarCollapsedThreadSectionsAtom,
   type CollapsibleSidebarSectionId,
   type SidebarSectionId,
@@ -1096,6 +1097,7 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
     () => new Set(),
   );
   const [focusItemKey, setFocusItemKey] = useState<string>();
+  const ghostRows = useAtomValue(ghostRowsAtom)?.rows(projectId) ?? null;
   const allRootItems = useMemo(
     () =>
       providedRootItems ??
@@ -1144,7 +1146,7 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
   }
 
   if (rootItems.length === 0) {
-    return (
+    return ghostRows ?? (
       <EmptyState
         message={
           threadListState.status === "unavailable"
@@ -1191,6 +1193,7 @@ export const ProjectThreadTree = memo(function ProjectThreadTree({
           Show more
         </button>
       ) : null}
+      {ghostRows}
     </>
   );
 });

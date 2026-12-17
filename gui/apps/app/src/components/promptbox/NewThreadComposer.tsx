@@ -113,7 +113,7 @@ import {
   type PromptDraftScope,
 } from "@/hooks/usePromptDraftStorage";
 import { usePromptBoxMachinePreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
-import { agentExecutionTarget, saveNewThreadMachine, saveStartedMachine, startingExecutionTarget } from "@/hooks/useStartingMachine";
+import { agentExecutionTarget, saveNewThreadMachine, SELECT_CLOUD_EVENT, startingExecutionTarget } from "@/hooks/useStartingMachine";
 import { useCloudVps, vpsSummary } from "@/components/settings/VpsSettings";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
@@ -586,12 +586,6 @@ function resolvePanelThreadId(
     reuseThreadOptions.find((option) => option.environmentId === environmentId)
       ?.threads[0]?.id ?? null
   );
-}
-
-const SELECT_CLOUD_EVENT = "cloudroom:select-cloud";
-export function selectCloudForNewThreads() {
-  saveStartedMachine("cloud");
-  window.dispatchEvent(new Event(SELECT_CLOUD_EVENT));
 }
 
 async function runWithBusyFlag<T>(

@@ -211,7 +211,13 @@ export default async function plugin(room: RoomPluginApi) {
     },
     githubRepos: async () => {
       const github = await room.sdk.cloudroom.updateEnvironment({ action: "githubRepos" });
-      return { login: github.login ?? null, repos: github.available ?? [] };
+      return { login: github.login ?? null, repos: github.available ?? [], pushed: github.pushed ?? {} };
+    },
+    github: async ({ action, requestId }) => {
+      const cloud = room.sdk.cloudroom;
+      const auth = action === "login" ? await cloud.githubLogin(requestId) : action === "cancel" ? await cloud.cancelGithubLogin(requestId) : await cloud.githubAuth();
+      const url = auth.verification_url && new URL(auth.verification_url).origin === "https://github.com" ? auth.verification_url : null;
+      return { state: auth.state, code: auth.user_code, url, message: auth.message };
     },
   });
 }

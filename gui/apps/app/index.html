@@ -306,6 +306,42 @@
           document.getElementById("apple-touch-icon").href;
         window.__roomBoot("load");
         document.documentElement.dataset.boot = "";
+        // Start the first boot request while the JS bundle downloads and parses.
+        if (
+          navigator.onLine !== false &&
+          typeof fetch === "function" &&
+          !/\bElectron\//.test(navigator.userAgent)
+        ) {
+          if (
+            document.querySelector(
+              'meta[name="cloudroom-mac-offline"][content="1"]',
+            )
+          ) {
+            var bootReq = fetch("/__cloud/threads?include=projects", {
+              cache: "no-store",
+            });
+            bootReq.catch(function () {});
+            window.__roomEarlyCloudBoot = bootReq;
+          } else {
+            var ac =
+              typeof AbortController === "function"
+                ? new AbortController()
+                : null;
+            var probeReq = fetch("/api/v1/system/version", {
+              cache: "no-store",
+              signal: ac ? ac.signal : undefined,
+            });
+            probeReq.catch(function () {});
+            window.__roomEarlyProbe = {
+              promise: probeReq,
+              abort: ac
+                ? function () {
+                    ac.abort();
+                  }
+                : null,
+            };
+          }
+        }
       })();
     </script>
     <div id="root"></div>

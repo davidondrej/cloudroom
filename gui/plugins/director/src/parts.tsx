@@ -19,7 +19,8 @@ export const SLOT = "[data-sidebar-top-slot]";
 export const ICONS = ["Rank", "Target", "Zap", "Star", "Brain", "Eye", "Explore", "Workflow", "Terminal", "Globe", "Puzzle", "Coffee", "Play"];
 /** The first is the default; "" is the app's own color. */
 export const COLORS = ["#a78bfa", "", "#7dd3fc", "#fdba74", "#f9a8d4", "#fca5a5", "#ffffff"];
-export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["10 min", 10], ["15 min", 15], ["30 min", 30], ["1 hour", 60], ["2 hours", 120], ["6 hours", 360]];
+/** The slider's stops, in minutes. */
+export const INTERVALS: ReadonlyArray<number> = [2, 5, 10, 15, 30, 60, 120, 360];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
@@ -91,7 +92,7 @@ export function timeLeft(at: number): string {
 
 const darkness = new Map<string, boolean>();
 /** True when a CSS color is dark, so the icon on it has to be light. */
-function isDark(color: string): boolean {
+export function isDark(color: string): boolean {
   const known = darkness.get(color);
   if (known !== undefined) return known;
   const paint = document.createElement("canvas").getContext("2d");

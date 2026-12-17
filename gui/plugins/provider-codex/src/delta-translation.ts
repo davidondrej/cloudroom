@@ -50,6 +50,7 @@ import {
   imageViewPresentation,
   mcpToolPresentation,
   planStepsPresentation,
+  sleepPresentation,
 } from "./presentation.js";
 import {
   CODEX_GOAL_EXTENSION_KIND,
@@ -1202,6 +1203,25 @@ function translateCodexItemShape(
         status: "completed",
         approvalDenied: false,
       };
+    case "sleep": {
+      const durationMs =
+        typeof parsedItem.durationMs === "number"
+          ? parsedItem.durationMs
+          : undefined;
+      return {
+        kind: "translated",
+        shape: {
+          type: "tool",
+          tool: "sleep",
+          ...(durationMs === undefined
+            ? {}
+            : { args: { durationMs }, durationMs }),
+        },
+        presentation: sleepPresentation(durationMs),
+        status: "completed",
+        approvalDenied: false,
+      };
+    }
     case "imageGeneration": {
       const path = parsedItem.savedPath ?? null;
       const prompt = parsedItem.revisedPrompt;

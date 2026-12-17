@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { experimental_Icon as Icon, useRpc } from "@cloudroom/plugin-sdk/app";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { experimental_Icon as Icon, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import type { OrgChange, orgRpcContract, OrgSettings } from "./contract.js";
 
 type Org = NonNullable<OrgSettings["org"]>;
@@ -14,6 +14,10 @@ export function SettingsTab({ pane }: { pane: "settings" | "environment" }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => { void rpc.call("settings", {}).then(setView, (failure) => setError(errorText(failure))); }, [rpc]);
+  const [list, setList] = useState<Github | null>(null);
+  const reload = useCallback(() => void rpc.call("githubRepos", {}).then(setList, () => setList({ login: null, repos: [] })), [rpc]);
+  useEffect(reload, [reload]);
+  const github: GithubRepos = { list, named: (repo) => list?.repos.find(same(repo)) ?? repo, reload };
   const change: Change = async (input) => {
     setBusy(true); setError(null);
     try { setView(await rpc.call("settings", { change: input })); return true; }
@@ -23,15 +27,15 @@ export function SettingsTab({ pane }: { pane: "settings" | "environment" }) {
   const org = view?.org;
   const shown = error && <p role="alert" className="text-xs text-destructive">{error}</p>;
   if (!org) return shown || (!view && <p className="text-xs text-muted-foreground">Loading…</p>);
-  if (pane === "environment") return <div className="space-y-6"><Environment org={org} busy={busy} change={change} />{shown}</div>;
+  if (pane === "environment") return <div className="space-y-6"><Environment org={org} busy={busy} change={change} github={github} />{shown}</div>;
   return (
     <div className="space-y-6">
       <div className="grid items-start gap-4 md:grid-cols-2">
         <Members org={org} email={view.email} busy={busy} change={change} />
-        <Repos title="Repos" repos={org.repos} admin={org.role === "admin"} busy={busy} save={(repos) => change({ action: "repos", repos })} />
+        <Repos title="Repos" repos={org.repos} open={!org.repos.length} admin={org.role === "admin"} busy={busy} save={(repos) => change({ action: "repos", repos })} github={github} />
       </div>
       <Permissions org={org} busy={busy} change={change} />
-      <Prompts org={org} busy={busy} change={change} />
+      <Prompts org={org} busy={busy} change={change} named={github.named} />
       <div className="grid gap-4 md:grid-cols-2">
         <Editor title="Your sharing rule" wrap value={org.sharing} max={2000} busy={busy} save={(text) => change({ action: "sharing", text })}
           placeholder="Leave it empty to use the default rule." />
@@ -137,56 +141,117 @@ function InviteLink({ link, seats, busy, change }: { link: string; seats: number
   );
 }
 
-const RECENT = 8;
-const repoFromText = (text: string) => text.trim().replace(/^(https?:\/\/)?(www\.)?github\.com\//i, "").split(/[/?#]/).slice(0, 2).join("/").replace(/\.git$/i, "").toLowerCase();
+/** `owner/name` from a GitHub link, or the text as typed. */
+const repoFromText = (text: string) => text.trim().replace(/^(https?:\/\/)?(www\.)?github\.com\//i, "").split(/[/?#]/).slice(0, 2).join("/").replace(/\.git$/i, "");
+const same = (repo: string) => (each: string) => each.toLowerCase() === repo.toLowerCase();
+type Github = { login: string | null; repos: string[]; pushed?: Record<string, number> };
+/** The account's GitHub repos: the picker's list, GitHub's casing for a saved repo, and a reload once GitHub is connected. */
+type GithubRepos = { list: Github | null; named: (repo: string) => string; reload: () => void };
+const ago = (time: number) => {
+  const minutes = Math.max(1, Math.round((Date.now() - time) / 60_000));
+  return minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
+};
 
-// One picker for the team's repos and the shared environment's extra repos.
-function Repos({ title, repos, admin, busy, save }: { title: string; repos: string[]; admin: boolean; busy: boolean; save: (repos: string[]) => unknown }) {
-  const rpc = useRpc<typeof orgRpcContract>();
-  const [github, setGithub] = useState<{ login: string | null; repos: string[] } | null>(null);
-  const [search, setSearch] = useState("");
-  useEffect(() => { if (admin) void rpc.call("githubRepos", {}).then(setGithub, () => setGithub({ login: null, repos: [] })); }, [rpc, admin]);
-  const same = (repo: string) => (each: string) => each.toLowerCase() === repo.toLowerCase();
-  const picked = (repo: string) => repos.some(same(repo));
-  const toggle = (repo: string) => void save(picked(repo) ? repos.filter((each) => !same(repo)(each)) : [...repos, repo]);
-  const label = (repo: string) => (github?.login && repo.split("/")[0]?.toLowerCase() === github.login.toLowerCase() ? repo.split("/")[1] : repo);
-  const chip = (repo: string, on: boolean, onClick?: () => void) => (
-    <button key={repo} type="button" title={repo} aria-pressed={on} disabled={!onClick || busy} onClick={onClick}
-      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs ${on ? "border-primary/40 bg-primary/15 text-primary" : "border-dashed border-border text-muted-foreground enabled:hover:text-foreground"}`}>
-      <Icon name={on ? "Check" : "Plus"} className="size-3" />{label(repo)}
-    </button>
-  );
-  if (!admin) return (
-    <Section title={title} count={repos.length}>
-      <div className="flex flex-wrap gap-1.5 p-4">{repos.length ? repos.map((repo) => chip(repo, true)) : <p className="text-xs text-muted-foreground">No repos yet. Admins pick them.</p>}</div>
-    </Section>
-  );
-  const available = github?.repos ?? [], query = search.trim().toLowerCase(), typed = repoFromText(search);
-  const recent = available.slice(0, RECENT);
-  const shown = query ? [...available, ...repos.filter((repo) => !available.some(same(repo)))].filter((repo) => repo.toLowerCase().includes(query) || repo.toLowerCase() === typed).slice(0, 30)
-    : [...recent, ...repos.filter((repo) => !recent.some(same(repo)))];
-  const addTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && !shown.some(same(typed));
+// A list of repos, always `owner/name` in GitHub's casing where known: the team's, and the shared environment's extra
+// ones. Admins add more with one fixed-height picker over their GitHub repos (or a pasted link), and connect GitHub right
+// in it. `open` starts with the picker open. Matches /org on the website.
+function Repos({ title, repos, open = false, admin, busy, save, github: { list, named, reload } }: { title: string; repos: string[]; open?: boolean; admin: boolean; busy: boolean; save: (repos: string[]) => unknown; github: GithubRepos }) {
+  const [adding, setAdding] = useState(admin && open);
+  const toggle = (repo: string) => void save(repos.some(same(repo)) ? repos.filter((each) => !same(repo)(each)) : [...repos, repo]);
   return (
-    <Section title={title} count={repos.length}>
-      <div className="space-y-3 p-4">
-        <div className="flex flex-wrap gap-1.5">
-          {shown.map((repo) => chip(repo, picked(repo), () => toggle(repo)))}
-          {addTyped && chip(typed, false, () => { if (!picked(typed)) toggle(typed); setSearch(""); })}
-        </div>
-        <label className="flex items-center gap-2 rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground focus-within:border-foreground/30">
-          <Icon name="Search" className="size-3.5" />
-          <input value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search GitHub repos"
-            placeholder={available.length ? `Search all ${available.length} repos, or paste a link` : "Paste a GitHub link, or connect GitHub in Settings → Cloud environment"}
-            className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground" />
-        </label>
-      </div>
+    <Section title={title} count={repos.length} action={admin && (
+      <button type="button" className={adding ? button : primary} onClick={() => setAdding(!adding)}><Icon name={adding ? "Check" : "Plus"} className="size-3.5" />{adding ? "Done" : "Add repo"}</button>
+    )}>
+      {adding && <RepoPicker repos={repos} github={list} busy={busy} toggle={toggle} connected={reload} close={() => setAdding(false)} />}
+      {repos.length ? (
+        <ul className="divide-y divide-border">{repos.map((repo) => (
+          <li key={repo} className="flex items-center gap-3 px-4 py-2.5">
+            <span className="min-w-0 flex-1 text-sm text-foreground"><RepoName repo={named(repo)} /></span>
+            {admin && <button type="button" className="text-muted-foreground enabled:hover:text-destructive" disabled={busy} aria-label={`Remove ${named(repo)}`} onClick={() => toggle(repo)}><Icon name="X" className="size-3.5" /></button>}
+          </li>
+        ))}</ul>
+      ) : !adding && <p className="px-4 py-3 text-xs text-muted-foreground">No repos yet.{admin ? "" : " Admins pick them."}</p>}
     </Section>
+  );
+}
+
+/** Keeps the arrow-key row in view by scrolling only the list, never the page. */
+const reveal = (list: HTMLElement | null, index: number) => {
+  const row = list?.querySelectorAll('[role="option"]')[index];
+  if (!list || !row) return;
+  const box = list.getBoundingClientRect(), at = row.getBoundingClientRect();
+  if (at.top < box.top) list.scrollTop -= box.top - at.top;
+  else if (at.bottom > box.bottom) list.scrollTop += at.bottom - box.bottom;
+};
+
+function RepoPicker({ repos, github, busy, toggle, connected, close }: { repos: string[]; github: Github | null; busy: boolean; toggle: (repo: string) => void; connected: () => void; close: () => void }) {
+  const [search, setSearch] = useState("");
+  const [active, setActive] = useState(0);
+  const list = useRef<HTMLDivElement>(null);
+  const available = github?.repos ?? [], query = search.trim().toLowerCase(), typed = repoFromText(search);
+  const picked = (repo: string) => repos.some(same(repo));
+  const addTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && !available.some(same(typed)) && !picked(typed);
+  const options = [...(addTyped ? [typed] : []), ...(query ? available.filter((repo) => repo.toLowerCase().includes(query) || repo.toLowerCase() === typed.toLowerCase()) : available)];
+  const pick = (repo: string) => { if (busy) return; toggle(repo); if (addTyped && repo === typed) setSearch(""); };
+  const keys = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); const next = Math.max(0, Math.min(options.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))); setActive(next); reveal(list.current, next); }
+    else if (event.key === "Enter") { event.preventDefault(); if (options[active]) pick(options[active]); }
+    else if (event.key === "Escape") close();
+  };
+  return (
+    <div className="border-b border-border">
+      <label className="flex items-center gap-2 border-b border-border px-4 py-2.5 text-xs text-muted-foreground">
+        <Icon name="Search" className="size-3.5 shrink-0" />
+        <input autoFocus value={search} onKeyDown={keys} onChange={(event) => { setSearch(event.target.value); setActive(0); }} aria-label="Search GitHub repos" autoComplete="off" spellCheck={false}
+          placeholder={github?.login ? "Search your GitHub repos, or paste a link" : "Paste a GitHub link"} className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground" />
+      </label>
+      <div ref={list} className="h-56 overflow-y-auto">
+        {options.length ? (
+          <ul role="listbox" aria-label="GitHub repos" className="py-1">{options.map((repo, index) => (
+            <li key={repo} role="option" aria-selected={picked(repo)}
+              onMouseEnter={() => setActive(index)} onMouseDown={(event) => event.preventDefault()} onClick={() => pick(repo)}
+              className={`flex cursor-pointer items-center gap-2.5 px-4 py-1.5 text-sm text-foreground ${index === active ? "bg-muted" : ""}`}>
+              {addTyped && repo === typed
+                ? <><Icon name="Plus" className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">Add {typed}</span></>
+                : <><span className={`grid size-4 shrink-0 place-items-center rounded border ${picked(repo) ? "border-primary bg-primary text-primary-foreground" : "border-border"}`}>{picked(repo) && <Icon name="Check" className="size-3" />}</span><RepoName repo={repo} plain />{github?.pushed?.[repo] && <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">{ago(github.pushed[repo])}</span>}</>}
+            </li>
+          ))}</ul>
+        ) : github && !github.login ? <ConnectGithub connected={connected} />
+          : <p className="grid h-full place-items-center px-4 text-center text-xs text-muted-foreground">{github ? "No repos match. Paste a GitHub link to add any repo." : "Loading your GitHub repos…"}</p>}
+      </div>
+      <div className="flex justify-between border-t border-border px-4 py-1.5 text-[10px] text-muted-foreground"><span>↑↓ move · Enter picks</span><span>{repos.length} picked</span></div>
+    </div>
+  );
+}
+
+type GithubAuth = { state: string; code: string | null; url: string | null; message: string | null };
+/** GitHub's device flow, like Settings → Cloud environment's Connect GitHub, right in the picker. */
+function ConnectGithub({ connected }: { connected: () => void }) {
+  const rpc = useRpc<typeof orgRpcContract>();
+  const navigate = useRoomNavigate();
+  const [requestId] = useState(() => crypto.randomUUID());
+  const [auth, setAuth] = useState<GithubAuth | null>(null);
+  const waiting = auth?.state === "waiting";
+  const call = useCallback((action: "status" | "login" | "cancel") => void rpc.call("github", { action, requestId }).then(
+    (next) => { setAuth(next); if (next.state === "connected") connected(); },
+    (failure) => setAuth({ state: "error", code: null, url: null, message: errorText(failure) })), [rpc, requestId, connected]);
+  useEffect(() => { if (!waiting) return; const timer = setInterval(() => call("status"), 1500); return () => clearInterval(timer); }, [waiting, call]);
+  const open = () => { if (auth?.code) void navigator.clipboard.writeText(auth.code).catch(() => undefined); if (auth?.url) navigate.openUrl(auth.url); };
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
+      {auth?.code ? <span className="font-mono text-lg font-semibold tracking-[0.2em] text-foreground">{auth.code}</span> : <Icon name="Github" className="size-6 text-muted-foreground" />}
+      <p className="text-xs text-muted-foreground">{waiting ? (auth.code ? "Paste this code on github.com. This box updates by itself." : "Finish on github.com. This box updates by itself.") : "Connect GitHub to pick your team's repos. Or paste any GitHub link above."}</p>
+      {waiting
+        ? <span className="flex gap-2"><button type="button" className={primary} onClick={open}><Icon name={auth.code ? "Copy" : "Github"} className="size-3.5" />{auth.code ? "Copy & open GitHub" : "Open GitHub"}</button><button type="button" className={button} onClick={() => call("cancel")}>Cancel</button></span>
+        : <button type="button" className={primary} disabled={auth?.state === "connected"} onClick={() => call("login")}><Icon name="Github" className="size-3.5" />Connect GitHub</button>}
+      {auth?.message && <p role="alert" className="text-xs text-destructive">{auth.message}</p>}
+    </div>
   );
 }
 
 // The team's shared Cloud environment (docs/scopes/org-cloud-environment.md): admins edit, members see names only.
 // Matches the Environment tab of /org on the website; keep the two in sync.
-function Environment({ org, busy, change }: { org: Org; busy: boolean; change: Change }) {
+function Environment({ org, busy, change, github }: { org: Org; busy: boolean; change: Change; github: GithubRepos }) {
   const admin = org.role === "admin", shared = org.environment, save = (patch: object) => change({ action: "environment", ...patch });
   return (
     <>
@@ -200,7 +265,7 @@ function Environment({ org, busy, change }: { org: Org; busy: boolean; change: C
           note="Shared addresses only. Each teammate signs in to a server themselves." set={(name, url) => save({ mcp: { name, url } })} />
       </div>
       <div className="grid items-start gap-4 md:grid-cols-2">
-        <Repos title="Extra repos" repos={shared.repos} admin={admin} busy={busy} save={(repos) => save({ repos })} />
+        <Repos title="Extra repos" repos={shared.repos} admin={admin} busy={busy} save={(repos) => save({ repos })} github={github} />
         <Editor title="Setup script" value={shared.setup} max={20000} busy={busy} readOnly={!admin} save={(setup) => save({ setup })}
           placeholder={admin ? "# Runs once in each new team sandbox.\npip install -q duckdb" : "No setup script."} />
       </div>
@@ -258,7 +323,7 @@ function Permissions({ org, busy, change }: { org: Org; busy: boolean; change: C
   );
 }
 
-function Prompts({ org, busy, change }: { org: Org; busy: boolean; change: Change }) {
+function Prompts({ org, busy, change, named }: { org: Org; busy: boolean; change: Change; named: (repo: string) => string }) {
   const global = <Editor title="Global system prompt" value={org.instructions} placeholder={"Use pnpm. Never push to main.\nRun the tests before opening a PR."} max={4000} busy={busy}
     readOnly={!org.canEditRules} save={(text) => change({ action: "instructions", text })} />;
   if (!org.repos.length) return global;
@@ -266,16 +331,16 @@ function Prompts({ org, busy, change }: { org: Org; busy: boolean; change: Chang
     <div className="grid items-start gap-4 md:grid-cols-[2fr_3fr]">
       {global}
       <div className="space-y-4">{org.repos.map((repo) => (
-        <Editor key={repo} title={<RepoName repo={repo} />} label={`System prompt for ${repo}`} value={org.repo_rules[repo] ?? ""} max={4000} busy={busy} readOnly={!org.canEditRules}
+        <Editor key={repo} title={<RepoName repo={named(repo)} />} label={`System prompt for ${named(repo)}`} value={org.repo_rules[repo] ?? ""} max={4000} busy={busy} readOnly={!org.canEditRules}
           placeholder={org.canEditRules ? "Only for this repo." : "No system prompt for this repo."} save={(text) => change({ action: "repoRules", repo, text })} />
       ))}</div>
     </div>
   );
 }
 
-function RepoName({ repo }: { repo: string }) {
+function RepoName({ repo, plain = false }: { repo: string; plain?: boolean }) {
   const [owner, name] = repo.split("/");
-  return <span className="flex items-center gap-1.5"><Icon name="Github" className="size-3.5" /><span><span className="text-muted-foreground">{owner}/</span>{name}</span></span>;
+  return <span className="flex min-w-0 items-center gap-1.5">{!plain && <Icon name="Github" className="size-3.5 shrink-0" />}<span className="truncate"><span className="text-muted-foreground">{owner}/</span>{name}</span></span>;
 }
 
 function SharingNote() {

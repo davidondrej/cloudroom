@@ -64,6 +64,13 @@ experimental_data })` submits now and carries plugin-owned JSON to dispatch
   `"expanded" | "compact" | "zen"`; `draft` is
   `{ text, isEmpty, attachmentCount }`; `run` is
   `{ isRunning, isSubmitting }`.
+- `experimental_useThreadVoice({ threadId })` → `{ canStart, state, words,
+waveform, unsent, sentAt, start, send, cancel }` — record a voice message for
+  a thread outside its message box. Draw your own buttons: `start()`, then
+  `send()` or `cancel()`. `state` is `"idle" | "starting" | "recording" |
+"sending"`. `words` is `{ settled, changing }` while live words are on, else
+  null, so don't rely on it. Give `waveform` a parent with a size. When `unsent`
+  is `"failed"`, open the thread: it shows the message with Try again.
 - `experimental_useCodeTheme()` → `{ mode, name, theme }` — the code theme bb
   is currently rendering with. `mode` is `"light" | "dark"`, `name` is the
   registered theme name for that mode, and `theme` is the resolved **VS Code

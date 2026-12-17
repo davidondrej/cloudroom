@@ -64,7 +64,7 @@ const SAFE_SETTING = z.union([z.string().max(MAX_SETTING_LENGTH), z.number(), z.
 // switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
 const LOCAL_SETTINGS = {
   machineServerUrl: true, defaultMachineAccess: true, commandGuardEnabled: true, macCommandReviewEnabled: true,
-  machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true,
+  machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true, streamerMode: true,
 } as const;
 
 const mcpEntrySchema = z.object({

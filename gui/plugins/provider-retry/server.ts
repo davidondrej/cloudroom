@@ -26,11 +26,25 @@ type QueuedRetry = {
 const agentsSchema = z.array(
   z.object({ providerId: z.string(), model: z.string(), reasoningLevel: z.string() }),
 );
+const refusalFallbackSchema = z.enum(["off", "uncensored", "gemini"]);
+
 export const loopFallbackRpcContract = defineRpcContract({
-  /** Loops at a plan limit: the switch, and the agents that take over, in order. The website keeps and checks both. */
+  /** Loops at a plan limit (switch + ordered agents) and opt-in soft-refusal fallback. The website keeps and checks all three. */
   loopFallback: {
-    input: z.object({ fallback: z.boolean().optional(), agents: agentsSchema.optional() }).strict(),
-    output: z.object({ fallback: z.boolean(), agents: agentsSchema }).strict(),
+    input: z
+      .object({
+        fallback: z.boolean().optional(),
+        agents: agentsSchema.optional(),
+        refusalFallback: refusalFallbackSchema.optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        fallback: z.boolean(),
+        agents: agentsSchema,
+        refusalFallback: refusalFallbackSchema,
+      })
+      .strict(),
   },
 });
 
@@ -258,13 +272,16 @@ export default async function plugin(room: RoomPluginApi) {
   });
 
   room.rpc.register(loopFallbackRpcContract, {
-    async loopFallback({ fallback, agents }) {
+    async loopFallback({ fallback, agents, refusalFallback }) {
       const saved = await room.sdk.cloudroom.automations({
         action: "settings",
         ...(fallback === undefined ? {} : { fallback }),
         ...(agents && {
           agents: agents.map(({ providerId: harness, model, reasoningLevel: reasoning }) => ({ harness, model, reasoning })),
         }),
+        ...(refusalFallback === undefined
+          ? {}
+          : { refusal_fallback: refusalFallback }),
       });
       return {
         fallback: saved.fallback !== false,
@@ -273,6 +290,7 @@ export default async function plugin(room: RoomPluginApi) {
           model: model!,
           reasoningLevel: reasoning ?? "high",
         })),
+        refusalFallback: saved.refusal_fallback ?? "off",
       };
     },
   });

@@ -23,7 +23,7 @@ import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReached
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, focusThreads, mergeSeen, pruneSeen } from "./src/pick.js";
-import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
+import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, ownCount, parseScanProposal, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
@@ -106,7 +106,7 @@ export type Config = z.infer<typeof configSchema>;
 export const DEFAULTS: Config = {
   // Off until the user turns the timer on (David, 2026-11-22).
   ping: false,
-  minutes: 60,
+  minutes: DEFAULT_MINUTES,
   role: DEFAULT_ROLE,
   prompt: DEFAULT_PING,
   agent: { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
@@ -353,14 +353,17 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const look = await kv.get<number>("look");
   let tour: boolean | "replay" = look == null || (await kv.get<boolean>("tour")) === true;
   if (look == null) await kv.set("tour", true);
-  // Once: a Director still on the old default look (Target, the app's color) moves to the new default.
-  if (look !== 2) {
-    if (stored.icon === "Target" && stored.color === "") {
+  // Once: a Director still on an old default moves to the new one.
+  if (look !== 3) {
+    if (look !== 2 && stored.icon === "Target" && stored.color === "") {
       delete stored.icon;
       delete stored.color;
-      await kv.set("config", stored);
     }
-    await kv.set("look", 2);
+    // The old 1 hour was saved along with the auto-picked agent, so only a Director that ran can have chosen it.
+    const ran = stored.ping || (await kv.get<{ threadId?: string | null }>("state"))?.threadId;
+    if (stored.minutes === 60 && !ran) delete stored.minutes;
+    await kv.set("config", stored);
+    await kv.set("look", 3);
   }
   let config = mergeConfig(DEFAULTS, stored);
   let state: State = stateSchema
@@ -887,7 +890,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** After a Cloud spawn/send failure, stay on Local fallback for 10 minutes so we don't thrash on every message. */
   const CLOUD_FALLBACK_COOLDOWN_MS = 10 * 60_000;
   let cloudFailedUntil = 0;
-  /** A failed migration waits a day: pings are hourly, so the 10-minute cooldown alone retried on every one. */
+  /** A failed migration waits a day: pings are 30 minutes apart by default, so the 10-minute cooldown alone retried on every one. */
   const MIGRATE_RETRY_MS = 24 * 60 * 60_000;
   type MessagePayload = string | ((targetThreadId: string, hadError?: boolean) => string);
   const resolvePayload = (payload: MessagePayload, targetThreadId: string, hadError = false) =>
@@ -1381,6 +1384,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     const picked = focusThreads(rows, {
       ...options,
+      minutes: config.minutes,
       pinnedOnly: config.pinnedOnly,
       projectIds: config.projectIds,
       busyParentIds,
@@ -1557,6 +1561,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           if (blockedProviders) {
             const skipped = focusThreads(rows, {
               now,
+              minutes: config.minutes,
               seen,
               pinnedOnly: config.pinnedOnly,
               projectIds: config.projectIds,

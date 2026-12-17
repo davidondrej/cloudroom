@@ -24,7 +24,7 @@ import * as sharedUiIcon from "@cloudroom/shared-ui/icon";
 import * as browserDimming from "@/hooks/useBrowserDimmingModal";
 import { createDebouncedCallbackScheduler } from "@cloudroom/domain";
 import { RoomHttpError } from "@cloudroom/sdk/browser";
-import type { QueryClient } from "@tanstack/react-query";
+import { CancelledError, type QueryClient } from "@tanstack/react-query";
 import { markEnabledPluginListStale } from "@/hooks/cache-owners/plugin-cache-owner";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
 import { createRecordingToast } from "@/lib/notifications/plugin-toast-recording";
@@ -251,14 +251,25 @@ export function installPluginRuntime(): void {
   host.__bbPluginRuntime = runtime;
 }
 
+/** Going to the background cancels every read. All plugins wait for this one, so it asks again. */
+async function fetchEnabledPlugins(queryClient: QueryClient) {
+  for (;;) {
+    try {
+      return await queryClient.fetchQuery(
+        pluginListQueryOptions({ enabled: true }),
+      );
+    } catch (error) {
+      if (!(error instanceof CancelledError)) throw error;
+    }
+  }
+}
+
 export async function fetchFrontendCandidates(
   queryClient: QueryClient = appQueryClient,
 ): Promise<PluginFrontendCandidate[]> {
   let plugins;
   try {
-    plugins = await queryClient.fetchQuery(
-      pluginListQueryOptions({ enabled: true }),
-    );
+    plugins = await fetchEnabledPlugins(queryClient);
   } catch (error) {
     setServerPluginsStarting(false);
     if (

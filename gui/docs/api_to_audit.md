@@ -2112,6 +2112,25 @@ bundle loads in the same deferred boot pass as every other plugin's.
    sufficient for the first-party extension kinds before a third party
    relies on a web-only upgrade.
 
+## `experimental_useThreadVoice` (`@get-bb/plugin-sdk/app`)
+
+**What it does.** `experimental_useThreadVoice({ threadId })` lets a plugin's
+own UI record a voice message for a thread outside that thread's message box.
+It uses the box's recorder, saved audio, live words, and quiet retries. The
+plugin draws the controls; `waveform` is the app's own. `send()` sends the text
+as a new message, or queues it while the thread is busy, and never touches the
+thread's draft. Leaving the page mid-recording saves the text to the thread's
+draft instead. Only one recording can have the mic, so `start()` does nothing
+while a message box records. Requires SDK 0.6.59. The Director's row on the
+phone's home is the only consumer.
+
+**Audit before stabilizing.**
+
+1. **Element in a result.** Decide whether `waveform` should be its own
+   component that takes the stream.
+2. **Mic taken.** `start()` is silent when another box records. Decide whether
+   `canStart` should say so.
+
 ## `experimental_NewThreadComposer` (`@get-bb/plugin-sdk/app`)
 
 **Kept experimental (2026-08-22).** zero consumers; items 1 (a newly required create-thread field going missing silently) and 6 (projectless switching) need a consumer to validate.

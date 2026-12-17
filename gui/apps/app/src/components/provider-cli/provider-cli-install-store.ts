@@ -29,6 +29,7 @@ const PROVIDER_CLI_FAILURE_LOG_TRUNCATION_MARKER =
 interface ProviderCliInstallJob {
   hostId: string;
   issue: ProviderCliInstallTarget;
+  onInstalled?: () => void;
 }
 
 export interface ProviderCliInstallFailure {
@@ -316,6 +317,7 @@ function runInstall(job: ProviderCliInstallJob): void {
       if (completedEvent?.success) {
         settling = true;
         settleInstalledJob(hostId, jobKey);
+        job.onInstalled?.();
         return;
       }
 

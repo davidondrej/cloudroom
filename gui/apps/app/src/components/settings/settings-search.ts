@@ -69,6 +69,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Markdown formatting in prompt box", "rich text composer editor"],
     ["Prompt suggestions", "predict next prompt ghost text tab autocomplete"],
     ["Skill suggestions", "save as skill card repeat workflow hint nudge"],
+    ["Collapse finished turns", "timeline worked for flat expand fold"],
     ["Default thread followup behavior", "queue steer enter follow up message"],
   ]),
   ...entries("general", "Links", [
@@ -100,8 +101,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Microphone", "mic audio dictation voice"],
   ]),
   ...entries("general", "Privacy & diagnostics", [
-    ["Streamer mode", "hide secrets api keys emails screen share recording privacy broadcast"],
-    ["Also hide", "streamer mode own words names numbers list"],
     ["Share usage data and setup errors", "telemetry analytics privacy"],
     ["Send agent feedback", "bug reports privacy"],
     ["Show diagnostic events", "debug logs errors"],
@@ -115,6 +114,11 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("push-notifications", undefined, [["Notifications", "alerts push"]]),
   ...entries("keep-awake", undefined, [["Keep Awake", "sleep caffeinate"]]),
+  ...entries("streamer-mode", undefined, [
+    ["Streamer mode", "hide secrets api keys emails screen share recording privacy broadcast obs loom quicktime auto"],
+    ["While recording", "streamer mode auto detect obs loom screen studio quicktime streamlabs xsplit"],
+    ["Also hide", "own words names numbers list"],
+  ]),
   ...entries("custom-instructions", undefined, [
     ["Custom instructions", "agents.md prompt rules"],
   ]),
@@ -183,7 +187,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("providers", undefined, [
     ["Harness", "providers claude code codex pi acp cli install harnesses agents version update auto-update login log in connect cloud mac"],
     ["Not installed", "install add agent cli harness provider"],
-    ["Collapse finished turns", "timeline"],
   ]),
   ...entries("defaults", "Defaults", [
     ["Starting machine", "cloud local last used new thread"],
@@ -200,7 +203,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Setup script", "install sandbox startup cli clis tools"],
     ["Commit email", "git author email private noreply github work company commits"],
     ["Commit signing", "git sign ssh gpg verified commits signature key"],
-    ["Cloud suggestions", "laptop hints battery memory disk internet nudge hide"],
+    ["Cloud suggestions", "laptop hints battery cpu memory disk internet nudge hide"],
   ]),
   ...entries("auto-delete", "Auto-delete", [
     ["Delete unused cloud threads after", "retention delete old cloud threads sessions history days year never"],
@@ -259,6 +262,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("limits", "Fallback for loops", [
     ["Fallback for loops", "loops automations fallback agent model switch provider claude codex antigravity plan subscription limit"],
+    ["Switch provider on soft refusal", "loops refusal fallback uncensored gemini jev"],
   ]),
   ...entries("limits", "Codex context window", [
     ["Codex context window", "codex context window 258k 272k 475k 500k 828k 872k 1m model_context_window tokens"],

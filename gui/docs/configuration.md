@@ -206,24 +206,22 @@ modifier shortcut on Windows and Linux. Existing saved preferences are preserved
 Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
-The "Streamer mode" toggle in Settings → General hides private things on screen
-while you record or share your screen: API keys, emails, IP addresses, and your
-own list under "Also hide" (kept on this computer). A hidden value shows what it
-is, like "API key", and a click copies the real one. Only what is drawn changes.
-It does not cover images, PDFs, the terminal, or the built-in browser.
+The optional Streamer mode plugin hides private things on screen while you record
+or share your screen: API keys, passwords, emails, IP addresses, and your own list
+under "Also hide" (kept on this computer). Install it on the Plugins page, then
+click the mask next to the settings gear to hide or show everything. Its settings
+are in Settings → General → Streamer mode. A hidden value shows what it is, like
+"API key", and a click copies the real one. Only what is drawn changes. It does
+not cover images, PDFs, the terminal, or the built-in browser.
 
-It also hides every `customModels`
-entry from `~/.bb/config.json`, and every listed model that isn't public yet, in
-all model lists: the web and mobile pickers, `bb provider models`, and
-`sdk.providers.models`. Turn it on before a screen share so a private or
-early-access model id does not appear. A new Claude model also stays hidden
-until `MODEL_LEVELS` knows it. It defaults to off. The entries stay in `config.json`, and a thread that names a hidden model
-explicitly still runs with it. Default model resolution for a new thread also
-keeps the full list, so a provider whose only models are custom still starts.
-A composer whose stored selection is a hidden model treats it as unavailable
-and falls back to the provider default; the next send records that default, so
-select the custom model again after you turn streamer mode off. Set it with
-`bb settings general streamerMode <true|false>`.
+Models that aren't public yet, and every `customModels` entry from
+`~/.bb/config.json`, stay in every model list and can be picked. On screen, only
+the first letter of their names shows. `bb provider models` and
+`sdk.providers.models` keep the full names.
+
+`bb settings general streamerMode <true|false>` is the same switch. It defaults to
+off. Turning it on installs the plugin if needed, and turning the plugin off or
+removing it turns it off.
 
 The "New branch prefix" field in Settings → General sets the text bb
 puts in front of every branch name it creates for a managed worktree or a new
@@ -269,19 +267,14 @@ Agents that can be installed but are not appear under "Not installed" with an
 Install button. Settings → Updates covers Cloudroom itself and other machines'
 CLIs; it links here for this Mac's agents.
 
-The "Collapse finished turns" switches in Settings → Agents → Harness choose, per
-provider, how a finished turn appears in the thread timeline. Collapsed, the
-turn's work folds into one "Worked for" row and the final answer stays
-visible. Flat, every step of the finished turn stays visible, as it was while
-the turn ran, under a "Worked for" row that only shows the duration. Each provider declares its default (`completedTurnDisplay` on
-its registration): every first-party provider defaults to collapsed. Your choice is stored in
-`providerCompletedTurnDisplay`, a map of provider id to `collapse` or `flat`;
-a provider without an entry uses its default. The display applies to existing
-threads as well as new ones, and to the conversation outline and
-`bb thread log`. Set it with
-`bb settings completed-turns <provider-id> <collapse|flat|default>`, where
-`default` removes your entry, and list every provider's current display with
-`bb settings completed-turns`.
+The "Collapse finished turns" switch in Settings → General → Threads & editing
+chooses how finished turns appear in the thread timeline across all harnesses
+(stored in `collapseFinishedTurns`, default `true`). Collapsed, a turn's work
+folds into one "Worked for" row and the final answer stays visible. Flat, every
+step stays visible under a "Worked for" row that only shows the duration. The
+setting applies to existing threads as well as new ones, and to the conversation
+outline and `room-cli thread log`. Inspect or change it with
+`room-cli settings completed-turns [collapse|flat|default]`.
 
 Each provider's own options live on its plugin: Codex memory and native
 subagents under the Codex provider plugin, and Claude Code memory, native
@@ -530,9 +523,8 @@ an invalid entry with a warning and keeps the rest of the config.
 
 Each entry appears in `bb provider models <providerId>` and in the model
 picker after the provider's own catalog. The provider catalog wins on a model
-id collision. The "Streamer mode" General setting
-(`bb settings general streamerMode true`) hides every entry from these lists
-until you turn it off again.
+id collision. While Streamer mode is on, only the first letter of an entry's name
+shows on screen.
 
 A `customModels` entry only makes the id selectable; the provider must still
 accept it. Built-in providers such as `claude-code` and `codex` accept

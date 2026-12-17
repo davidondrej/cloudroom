@@ -85,6 +85,9 @@ const RECORDING_BITS_PER_SECOND = 24_000;
 // The server and website transcribe at most 25 MiB; the spare MiB covers the last chunk and upload overhead (#3708).
 const MAX_RECORDING_BYTES = 24 * 1024 * 1024;
 
+/** The recorder that has the mic, in any message box or row. A second one can mute it on iPhones. */
+let micRecorder: MediaRecorder | null = null;
+
 function resolveRecordingErrorMessage(
   error: unknown,
   hasPreferredAudioInput = false,
@@ -265,6 +268,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     if (openingRef.current || (state !== "idle" && state !== "error")) {
       return;
     }
+    if (micRecorder?.state === "recording") return;
 
     const promptContext = options.getPromptContext?.();
     const opening = {};
@@ -428,6 +432,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       recorder.onstop = handleStop;
 
       recorder.start(VOICE_CHUNK_MS);
+      micRecorder = recorder;
     } catch (error) {
       void stopLiveVoice?.();
       if (openingRef.current !== opening) return;

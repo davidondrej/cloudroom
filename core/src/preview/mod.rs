@@ -111,6 +111,8 @@ struct Live {
 /// Keep the original installation for sign-out and older helpers. Only a known computer ID matches other installs.
 pub(crate) struct Remembered {
     pub device: String,
+    /// Sent with a loop's computer, so a refusal names it even if it never connected here.
+    pub name: Option<String>,
     computer: Mutex<Option<String>>,
 }
 
@@ -121,6 +123,7 @@ impl Remembered {
         let device = data.as_str().or_else(|| data["device"].as_str())?;
         valid_device(device).then(|| Self {
             device: device.to_owned(),
+            name: data["name"].as_str().map(str::to_owned),
             // Ignore the former hardware-based field. Keep the installation ID for migration.
             computer: Mutex::new(data["picker"].as_str().map(str::to_owned)),
         })
@@ -131,7 +134,7 @@ impl Remembered {
     }
 
     fn save(&self, directory: &Path) {
-        let data = json!({"device":self.device, "picker":self.computer()});
+        let data = json!({"device":self.device, "name":self.name, "picker":self.computer()});
         let _ = atomic(&directory.join("pinned.json"), &data);
     }
 }
@@ -266,9 +269,17 @@ impl Previews {
         } else {
             Saved::default()
         };
-        // Only a pick with Remember is saved (#3007).
+        // Only a pick with Remember is saved (#3007). Without one, a loop's thread keeps to its loop's computer, which the
+        // website sends at each start.
         let remembered = (setup.as_ref())
-            .and_then(|_| fs::read(directory.join("pinned.json")).ok())
+            .and_then(|_| {
+                let home = || {
+                    std::env::var("CLOUDROOM_COMPUTER")
+                        .ok()
+                        .map(String::into_bytes)
+                };
+                fs::read(directory.join("pinned.json")).ok().or_else(home)
+            })
             .and_then(|bytes| Remembered::load(&bytes))
             .map(Arc::new);
         Ok(Arc::new(Self {
@@ -431,6 +442,7 @@ impl Previews {
             });
             let pick = Remembered {
                 device: device.to_owned(),
+                name: None,
                 computer: Mutex::new(computer),
             };
             pick.save(&self.directory);

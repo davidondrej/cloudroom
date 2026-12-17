@@ -18,7 +18,6 @@ import {
   type UiPreferenceValue,
 } from "@cloudroom/domain";
 import { RoomHttpError } from "@cloudroom/sdk";
-import type { SystemProviderInfo } from "@cloudroom/server-contract";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
@@ -33,14 +32,6 @@ const ALLOWED_MODIFIERS = new Set([
   "alt",
   "shift",
 ]);
-
-interface TurnDisplayRow {
-  completedTurnDisplay: CompletedTurnDisplay;
-  displayName: string;
-  providerDefault: CompletedTurnDisplay;
-  providerId: string;
-  source: "setting" | "provider-default";
-}
 
 function parseBoolWord(raw: string): boolean {
   if (raw === "true" || raw === "on") return true;
@@ -103,61 +94,15 @@ function applyGeneralSetting(
   );
 }
 
-function buildTurnDisplayRow(
-  settings: AppSettings,
-  provider: SystemProviderInfo,
-): TurnDisplayRow {
-  const override = settings.providerCompletedTurnDisplay[provider.id];
-  return {
-    providerId: provider.id,
-    displayName: provider.displayName,
-    completedTurnDisplay: override ?? provider.completedTurnDisplay,
-    providerDefault: provider.completedTurnDisplay,
-    source: override === undefined ? "provider-default" : "setting",
-  };
-}
-
-function renderTurnDisplayTable(rows: readonly TurnDisplayRow[]): void {
-  const cells = rows.map((r) => [
-    r.providerId,
-    r.displayName,
-    r.completedTurnDisplay,
-    r.source === "setting" ? "setting" : "provider default",
-  ]);
-  printBorderlessTable(
-    {
-      head: ["ID", "Name", "Finished turns", "Source"],
-      colWidths: columnWidths(cells, [2, 4, 14, 6]),
-      trimTrailingWhitespace: true,
-    },
-    cells,
-  );
-}
-
-function applyTurnDisplayOverride(
-  settings: AppSettings,
-  providerId: string,
-  rawDisplay: string,
-): AppSettings {
-  let nextVal: CompletedTurnDisplay | null;
-  if (rawDisplay === "default") {
-    nextVal = null;
-  } else {
-    const parsed = completedTurnDisplaySchema.safeParse(rawDisplay);
-    if (!parsed.success) {
-      throw new Error(
-        `Invalid finished turn display '${rawDisplay}'. Use collapse, flat, or default.`,
-      );
-    }
-    nextVal = parsed.data;
+function parseCompletedTurnDisplay(rawDisplay: string): CompletedTurnDisplay {
+  if (rawDisplay === "default") return "collapse";
+  const parsed = completedTurnDisplaySchema.safeParse(rawDisplay);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid finished turn display '${rawDisplay}'. Use collapse, flat, or default.`,
+    );
   }
-  const nextMap = { ...settings.providerCompletedTurnDisplay };
-  if (nextVal === null) delete nextMap[providerId];
-  else nextMap[providerId] = nextVal;
-  return appSettingsSchema.strip().parse({
-    ...settings,
-    providerCompletedTurnDisplay: nextMap,
-  });
+  return parsed.data;
 }
 
 /** Sends only the toggled key, so the others keep following their defaults (#4567). */
@@ -256,63 +201,40 @@ export function registerSettingsCommands(
     );
 
   settings
-    .command("completed-turns [providerId] [display]")
+    .command("completed-turns [display]")
     .description(
-      "Show or set whether each provider's finished turns collapse or stay flat (collapse, flat, or default)",
+      "Show or set whether finished turns collapse or stay flat (collapse, flat, or default)",
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(
-        async (
-          providerId: string | undefined,
-          display: string | undefined,
-          opts: JsonOutputOptions,
-        ) => {
-          const sdk = createCliRoomSdk(getUrl());
-          const [cfg, providers] = await Promise.all([
-            sdk.system.config(),
-            sdk.providers.list(),
-          ]);
+      action(async (display: string | undefined, opts: JsonOutputOptions) => {
+        const sdk = createCliRoomSdk(getUrl());
+        const cfg = await sdk.system.config();
+        const result = (collapseFinishedTurns: boolean) => ({
+          collapseFinishedTurns,
+          completedTurnDisplay: collapseFinishedTurns
+            ? ("collapse" as const)
+            : ("flat" as const),
+        });
 
-          if (providerId === undefined) {
-            const rows = providers.map((p) =>
-              buildTurnDisplayRow(cfg.generalSettings, p),
-            );
-            if (outputJson(opts, rows)) return;
-            if (rows.length === 0) {
-              console.log("No providers available");
-              return;
-            }
-            renderTurnDisplayTable(rows);
-            return;
-          }
+        if (display === undefined) {
+          const current = result(cfg.generalSettings.collapseFinishedTurns);
+          if (outputJson(opts, current)) return;
+          console.log(`Finished turns: ${current.completedTurnDisplay}`);
+          return;
+        }
 
-          const provider = providers.find((p) => p.id === providerId);
-          if (!provider) {
-            const ids = providers.map((p) => p.id).join(", ");
-            throw new Error(
-              `Unknown provider '${providerId}'. Known providers: ${ids}.`,
-            );
-          }
-
-          if (display === undefined) {
-            const row = buildTurnDisplayRow(cfg.generalSettings, provider);
-            if (outputJson(opts, row)) return;
-            renderTurnDisplayTable([row]);
-            return;
-          }
-
-          const updated = await sdk.system.updateGeneralSettings(
-            applyTurnDisplayOverride(cfg.generalSettings, provider.id, display),
-          );
-          const row = buildTurnDisplayRow(updated, provider);
-          if (outputJson(opts, row)) return;
-          const src = row.source === "setting" ? "setting" : "provider default";
-          console.log(
-            `${provider.id} finished turns: ${row.completedTurnDisplay} (${src})`,
-          );
-        },
-      ),
+        const nextDisplay = parseCompletedTurnDisplay(display);
+        const updated = await sdk.system.updateGeneralSettings(
+          appSettingsSchema.strip().parse({
+            ...cfg.generalSettings,
+            collapseFinishedTurns: nextDisplay === "collapse",
+          }),
+        );
+        const next = result(updated.collapseFinishedTurns);
+        if (outputJson(opts, next)) return;
+        console.log(`Finished turns: ${next.completedTurnDisplay}`);
+      }),
     );
 
   registerUiPreferenceSubcommands(settings, getUrl);

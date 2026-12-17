@@ -3373,9 +3373,15 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
 
 it("loop list --active leaves out finished wakes, Local and Cloud, before paging (#3644)", async () => {
   const room = createAutomationServiceRoom();
+  let lookupDown = false;
   const threads = {
     ...room.sdk.threads,
-    get: async () => ({ projectId: "proj_test", providerId: "codex" }),
+    get: async ({ threadId }: { threadId: string }) => {
+      // Another project's loop has its project as its home, never a thread to look up.
+      if ((lookupDown && threadId === "thr_done") || threadId === "proj_other")
+        throw Object.assign(new Error("offline"), { status: 500 });
+      return { projectId: "proj_test", providerId: "codex" };
+    },
     defaultExecutionOptions: async () => ({
       model: "gpt-5",
       permissionMode: "full",
@@ -3384,11 +3390,15 @@ it("loop list --active leaves out finished wakes, Local and Cloud, before paging
   const cloud = (name: string, enabled: boolean) => ({
     id: name,
     name,
-    thread_id: "thr_cloud",
+    thread_id: enabled ? "thr_cloud" : "thr_done",
     enabled,
   });
   const automations = async () => ({
-    automations: [cloud("cloud off", false), cloud("cloud on", true)],
+    automations: [
+      cloud("cloud off", false),
+      cloud("cloud on", true),
+      { ...cloud("other project", true), thread_id: "proj_other" },
+    ],
   });
   const sdk = {
     ...room.sdk,
@@ -3421,12 +3431,19 @@ it("loop list --active leaves out finished wakes, Local and Cloud, before paging
   };
   const list = ["list", "--project", "proj_test"];
   expect(await names(...list)).toHaveLength(6);
+  expect(await names(...list, "--limit", "9")).toHaveLength(6);
   expect((await names(...list, "--active")).sort()).toEqual(
     ["cloud on", "Wake: broken", "Wake: running", "Wake: waiting"].sort(),
   );
   const page = ["--active", "--limit", "1", "--offset", "3"];
   expect(await names(...list, ...page)).toEqual(["cloud on"]);
-  expect(await names("list", "--cloud", "--active")).toEqual(["cloud on"]);
+  // A finished Cloud loop's thread isn't looked up, so its failed lookup can't fail an active page.
+  lookupDown = true;
+  expect(await names(...list, ...page)).toEqual(["cloud on"]);
+  expect(await names("list", "--cloud", "--active")).toEqual([
+    "cloud on",
+    "other project",
+  ]);
 });
 
 it("a bare number, PowerShell's unquoted 1d, says to use 24h instead of making a 2001 date (#3207)", async () => {
@@ -5359,7 +5376,7 @@ sys.path.insert(0, sys.argv[1]); import readers
 readers.PENDING = 0
 def run(first, retry, reason, cyber=False):
     status = retry if retry in ("pending", "error") else "idle"
-    second = {"success": "good | line", "limit": "You've hit your limit · resets 3pm (UTC) PRIVATE", "indented": "Notice:\\n\\tYou've hit your limit - resets at 2:00 PM PRIVATE", "utc24": "Claude's plan limit (not Cloudroom's). Resumes at 07:00 UTC, or as soon as you switch accounts. Claude said: PRIVATE", "utc12": "You've hit your limit - resets at 2:00 PM UTC PRIVATE", "unrelated": "PRIVATE: nightly job resets at 14:30 UTC"}.get(retry, "")
+    second = {"success": "good | line", "limit": "You've hit your limit · resets 3pm (UTC) PRIVATE", "indented": "Notice:\\n\\tYou've hit your limit - resets at 2:00 PM PRIVATE", "utc24": "Claude's plan limit (not Cloudroom's). Resumes at 07:00 UTC, or as soon as you switch accounts. Claude said: PRIVATE", "utc12": "You've hit your limit - resets at 2:00 PM UTC PRIVATE", "weekly": "Claude's plan limit (not Cloudroom's). Switch accounts to keep working. Claude said: You've hit your weekly limit · resets Nov 30 at 8pm (America/New_York) PRIVATE", "codex": "You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Dec 16th, 2026 6:39\\u202fPM. PRIVATE", "offset": "You've hit your limit · resets 14:30 UTC+2 PRIVATE", "unrelated": "PRIVATE: nightly job resets at 14:30 UTC"}.get(retry, "")
     def cli(_, cmd, *args, **kwargs):
         if cmd == "list": result = [{"id": "t1", "status": "idle"}, {"id": "t2", "status": status}]
         elif cmd == "output": result = {"output": first if args[0] == "t1" else second}
@@ -5390,6 +5407,32 @@ assert readers.answer_reason("  You’ve hit your session limit · resets 1:50pm
 assert readers.answer_reason("You've hit your limit - resets at 2:00 PM") == "reader reported a usage limit (resets 2:00 PM)"
 assert readers.answer_reason("You've hit your session limit · resets 14:30 (America/Los_Angeles) PRIVATE") == "reader reported a usage limit (resets 14:30 America/Los_Angeles)"
 assert readers.answer_reason("You've hit your limit - resets at 14:30 America PRIVATE") == "reader reported a usage limit (resets 14:30)"
+assert readers.answer_reason("You've hit your limit - resets at 2:00\\u202fPM (America/New_York) PRIVATE") == "reader reported a usage limit (resets 2:00 PM America/New_York)"
+assert readers.answer_reason("You've hit your limit · resets 14:30\\u00a0UTC PRIVATE") == "reader reported a usage limit (resets 14:30 UTC)"
+assert readers.answer_reason("You've hit your limit · resets 3pm UTC-5 PRIVATE") == "reader reported a usage limit (resets 3pm UTC-5)"
+assert readers.answer_reason("You've hit your limit · resets 14:30 (UTC+05:30) PRIVATE") == "reader reported a usage limit (resets 14:30 UTC+05:30)"
+assert readers.answer_reason("You've hit your limit · resets 3pm (Etc/GMT+5) PRIVATE") == "reader reported a usage limit (resets 3pm Etc/GMT+5)"
+assert readers.answer_reason("You've hit your limit · resets 14:30 UTC+99 PRIVATE") == "reader reported a usage limit (resets 14:30)"
+assert readers.answer_reason("You've hit your weekly limit · resets Dec 16, 11am (UTC) PRIVATE") == "reader reported a usage limit (resets Dec 16, 11am UTC)"
+assert readers.answer_reason("You've hit your usage limit. Try again at Dec 16, 2026 6:39 PM. PRIVATE") == "reader reported a usage limit (resets Dec 16, 2026 6:39 PM)"
+assert readers.answer_reason("You've hit your weekly limit · resets Nov 1st at 8pm (America/New_York) PRIVATE") == "reader reported a usage limit (resets Nov 1st at 8pm America/New_York)"
+assert readers.answer_reason("You've hit your weekly limit · resets 2026-12-16T14:30-05:00 PRIVATE") == "reader reported a usage limit (resets 2026-12-16 14:30 -05:00)"
+assert readers.answer_reason("You've hit your limit · resets 2026-12-16 14:30:00-05:00 PRIVATE") == "reader reported a usage limit (resets 2026-12-16 14:30:00 -05:00)"
+assert readers.answer_reason("You've hit your limit · resets 14:30-0500 PRIVATE") == "reader reported a usage limit (resets 14:30 -0500)"
+assert readers.answer_reason("You've hit your limit · resets 3pm-05:00 PRIVATE") == "reader reported a usage limit (resets 3pm -05:00)"
+assert readers.answer_reason("You've hit your limit · resets 14:30 GMT\\u22125 PRIVATE") == "reader reported a usage limit (resets 14:30 GMT-5)"
+assert readers.answer_reason("You've hit your limit · resets 14:30-99:99 PRIVATE") == "reader reported a usage limit"
+assert readers.answer_reason("You've hit your limit · resets 10:00-15:00 PRIVATE") == "reader reported a usage limit"
+assert readers.answer_reason("You've hit your limit · resets 2:00 PM-3:00 PM PRIVATE") == "reader reported a usage limit"
+assert readers.answer_reason("You've hit your limit · resets 2:00 PM: try later PRIVATE") == "reader reported a usage limit (resets 2:00 PM)"
+assert readers.answer_reason("You've hit your limit · resets 14:30 UTC: try later PRIVATE") == "reader reported a usage limit (resets 14:30 UTC)"
+assert readers.answer_reason("You've hit your limit · resets 14:30:99 UTC PRIVATE") == "reader reported a usage limit"
+assert readers.answer_reason("You've hit your limit · resets 2:00 PM:05 PRIVATE") == "reader reported a usage limit"
+assert readers.answer_reason("Claude's plan limit (not Cloudroom's). Resumes at 07:00UTC, or as soon as you switch accounts.") == "reader reported a usage limit (resets 07:00 UTC)"
+assert readers.answer_reason("You've hit your limit · resets 14:30Z PRIVATE") == "reader reported a usage limit (resets 14:30 UTC)"
+assert readers.answer_reason("You've hit your limit · resets 3pm(UTC) PRIVATE") == "reader reported a usage limit (resets 3pm UTC)"
+assert readers.answer_reason("You've hit your limit · resets 14:30 (PRIVATE)") == "reader reported a usage limit (resets 14:30)"
+assert readers.answer_reason("You've hit your limit · resets 14:30 (secret/repo)") == "reader reported a usage limit (resets 14:30)"
 run("You’ve hit your session limit · PRIVATE", "refused", "reader reported a usage limit; retry failed: Cloud full")
 run("Notice:\\n  You’ve hit your session limit · resets 3pm (UTC) PRIVATE", "refused", "reader reported a usage limit (resets 3pm UTC); retry failed: Cloud full")
 clone = "error | - | could not clone the repo | -"
@@ -5401,6 +5444,9 @@ run("", "limit", "reader reported a usage limit (resets 3pm UTC)")
 run("", "indented", "reader reported a usage limit (resets 2:00 PM)")
 run("", "utc24", "reader reported a usage limit (resets 07:00 UTC)", cyber=True)
 run("", "utc12", "reader reported a usage limit (resets 2:00 PM UTC)")
+run("", "weekly", "reader reported a usage limit (resets Nov 30 at 8pm America/New_York)", cyber=True)
+run("", "codex", "reader reported a usage limit (resets Dec 16th, 2026 6:39 PM)")
+run("", "offset", "reader reported a usage limit (resets 14:30 UTC+2)")
 run("", "unrelated", "answer contained no scan lines")
 run("You've hit your usage limit.", "success", None)
 with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
@@ -5412,6 +5458,219 @@ with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO(
     readers.wait(d, 5)
     text = out.getvalue()
     assert "2 of 3 readers answered only: reader reported a usage limit (resets 3pm UTC)" in text and "could not run:" not in text and "PRIVATE" not in text and readers.load(d)["readers"]["02"]["output"] == "", text`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
+  });
+
+  it("wait keeps try-1 error or pending refusal reasons across retries and reads idle readers first (#3982)", () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import contextlib, io, json, subprocess, sys, tempfile, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1]); import readers
+readers.PENDING = 0
+concurrent = "You have 5 Cloud threads running at once (Free plan limit: 5). Wait for an idle thread to sleep, or upgrade to Pro."
+hourly = "You started 5 new Cloud threads in the last hour, the Free plan's limit. The next one can start at Dec 17, 05:06 UTC."
+auth = "Connect your Claude subscription to use Claude Code in Cloud. Your prompt is saved."
+limit = "Claude's plan limit (not Cloudroom's). Resumes at 07:00 UTC, or as soon as you switch accounts. Claude said: You've hit your session limit · resets 7am (UTC)"
+
+def run(t1_status, t1_show, t2_mode, t2_show=None, t2_out="", spawn_err=None, cyber=False):
+    def cli(*a, check=False, timeout=None):
+        cmd = a[:2]
+        if cmd == ("thread", "list"):
+            rows = [{"id": "t1", "status": t1_status}] if t1_status else []
+            if t2_mode in ("pending", "error", "idle"): rows.append({"id": "t2", "status": t2_mode})
+            return subprocess.CompletedProcess(a, 0, json.dumps(rows), "")
+        if cmd == ("thread", "spawn"):
+            if spawn_err is not None: raise subprocess.CalledProcessError(1, ["room-cli", *a], "", f"Error: {spawn_err}\\n")
+            return subprocess.CompletedProcess(a, 0, json.dumps({"id": "t2", "status": "pending"}), "")
+        if cmd == ("thread", "show"):
+            payload = t1_show if a[2] == "t1" else (t2_show or {"thread": {"status": t2_mode}})
+            return subprocess.CompletedProcess(a, 0, json.dumps(payload), "")
+        if cmd == ("thread", "output"):
+            return subprocess.CompletedProcess(a, 0, json.dumps({"output": t2_out}), "")
+        return subprocess.CompletedProcess(a, 0, "{}", "")
+    readers.cli = cli
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as buf:
+        (Path(d) / "slices").mkdir()
+        (Path(d) / "slices/slice-01.txt").write_text("Repo: example/x\\n### c-12345678 PRIVATE\\n")
+        readers.save(d, {"provider": "p", "model": "m", "all": ["t1"], "title": "Cyber scan" if cyber else None,
+                         "readers": {"01": {"id": "t1", "tries": 1, "at": time.time() - 400}}})
+        readers.wait(d, 5)
+        if spawn_err is None: readers.wait(d, 5)
+        text, lines = buf.getvalue(), (Path(d) / "lines.txt").read_text()
+        assert "PRIVATE" not in text + lines, text
+        return text, lines, readers.load(d)["readers"]["01"]
+
+# Try-1 auth error + try-2 hourly 429 spawn refusal keeps both in stdout and Cyber lines.txt.
+t, l, _ = run("error", {"thread": {"status": "error"}, "cloud": {"error": auth}}, "refused", spawn_err=f"Failed to create thread: HTTP 429: {hourly}", cyber=True)
+assert f"Readers 01 could not run: {auth}; retry failed: Failed to create thread: HTTP 429: {hourly}" in t and ", never started:" not in t, t
+assert f"not checked: {auth}; retry failed: Failed to create thread: HTTP 429: {hourly}" in l, l
+
+# Try-1 Core plan-limit error keeps reset time when try-2 hits Free 5-at-once cap.
+t, _, _ = run("error", {"thread": {"status": "error"}, "lastError": limit}, "refused", spawn_err=f"Failed to create thread: HTTP 429: {concurrent}")
+assert f"Readers 01 could not run: {limit}; retry failed: Failed to create thread: HTTP 429: {concurrent}" in t, t
+
+# Try-1 5-at-once cap + same 429 spawn refusal deduplicates cleanly and keeps never started.
+t, l, _ = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "refused", spawn_err=f"Failed to create thread: HTTP 429: {concurrent}", cyber=True)
+assert ", never started: 01" in t and t.count(concurrent) == 1 and "retry failed" not in t and f"not checked: {concurrent}" in l, t
+
+# Try-1 5-at-once cap + different hourly 429 spawn refusal keeps both and keeps never started.
+t, _, _ = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "refused", spawn_err=f"Failed to create thread: HTTP 429: {hourly}")
+assert ", never started: 01" in t and f"Readers 01 could not run: {concurrent}; retry failed: Failed to create thread: HTTP 429: {hourly}" in t, t
+
+# Try-1 auth error + try-2 stuck pending keeps auth error and labels retry never started.
+t, l, _ = run("error", {"thread": {"status": "error"}, "cloud": {"error": auth}}, "pending", t2_show={"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, cyber=True)
+assert ", never started:" not in t and f"Readers 01 could not run: {auth}; retry never started: {concurrent}" in t and f"not checked: {auth}; retry never started: {concurrent}" in l, t
+
+# Try-1 error with no output or reason + try-2 stuck pending: only the retry never started; a try-1 stuck pending still never started.
+t, l, _ = run("error", {"thread": {"status": "error"}}, "pending", t2_show={"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, cyber=True)
+assert ", never started:" not in t and f"Readers 01 could not run: no output; retry never started: {concurrent}" in t and f"not checked: no output; retry never started: {concurrent}" in l, t
+t, _, saved = run("pending", {"thread": {"status": "pending"}}, "pending")
+assert ", never started: 01" in t and "first" not in saved, (t, saved)
+# Resumed after a Stop archived try 1 (gone from thread list): a lookup that saw it pending, or nothing, is no run.
+for show in ({"thread": {"status": "pending"}}, {}):
+    t, _, saved = run(None, show, "pending")
+    assert ", never started: 01" in t and "first" not in saved, (t, saved)
+for mode, out in (("idle", "c-12345678 | good line"), ("idle", "c-1234567f | invented chat"), ("error", "")):
+    t, _, saved = run("error", {"thread": {"status": "error"}}, mode, t2_out=out)
+    assert "retry never started" not in t and "first" not in saved and "first_empty" not in saved, (t, saved)
+
+# Try-1 5-at-once cap + try-2 stuck pending deduplicates same cap, falls back when try-2 show is empty, and keeps never started.
+t, _, _ = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "pending", t2_show={"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}})
+assert ", never started: 01" in t and t.count(concurrent) == 1 and "retry never started" not in t, t
+t, _, _ = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "pending", t2_show={"thread": {"status": "pending"}})
+assert ", never started: 01" in t and f"Readers 01 could not run: {concurrent}; retry never started" in t, t
+
+# Try-1 5-at-once cap + try-2 idle empty keeps try-1 cap without never started; retry success clears saved flags.
+t, _, _ = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "idle", t2_out="")
+assert ", never started:" not in t and f"Readers 01 could not run: {concurrent}; retry failed: no output" in t, t
+t, _, saved = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "idle", t2_out="c-12345678 | good line")
+assert t.endswith("\\ndone\\n") and "first" not in saved and "first_stuck" not in saved, (t, saved)
+
+# Finished idle readers are read before try-1 error readers query thread show or restart.
+order = []
+def order_cli(*a, check=False, timeout=None):
+    order.append(a[:3])
+    if a[:2] == ("thread", "list"): return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "error"}, {"id": "t2", "status": "idle"}]), "")
+    if a[:2] == ("thread", "output"): return subprocess.CompletedProcess(a, 0, json.dumps({"output": "c-12345678 | ok"}), "")
+    if a[:2] == ("thread", "show"): return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "error"}, "cloud": {"error": auth}}), "")
+    if a[:2] == ("thread", "spawn"): return subprocess.CompletedProcess(a, 0, json.dumps({"id": "t3", "status": "pending"}), "")
+    return subprocess.CompletedProcess(a, 0, "{}", "")
+readers.cli = order_cli
+with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+    (Path(d) / "slices").mkdir()
+    (Path(d) / "slices/slice-01.txt").write_text("Repo: example/x\\n")
+    readers.save(d, {"provider": "p", "model": "m", "all": ["t1", "t2"],
+                     "readers": {"01": {"id": "t1", "tries": 1}, "02": {"id": "t2", "tries": 1}}})
+    readers.wait(d, 5)
+assert order.index(("thread", "output", "t2")) < order.index(("thread", "show", "t1")), order
+
+# Slow archive/spawn does not drain the 15s show_reason allowance across 10 readers; slow show_reason still caps at 5s/reader and 15s total.
+orig_time = readers.time.time
+try:
+    clock = [1000.0]
+    readers.time.time = lambda: clock[0]
+    shows = []
+    def slow_retry_cli(*a, check=False, timeout=None):
+        if a[:2] == ("thread", "list"): return subprocess.CompletedProcess(a, 0, json.dumps([{"id": f"t{i}", "status": "error"} for i in range(1, 11)]), "")
+        if a[:2] == ("thread", "show"):
+            shows.append((a[2], timeout))
+            clock[0] += 0.2
+            return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "error"}, "cloud": {"error": auth}}), "")
+        if a[:2] == ("thread", "archive"):
+            clock[0] += 1.0
+            return subprocess.CompletedProcess(a, 0, "{}", "")
+        if a[:2] == ("thread", "spawn"):
+            clock[0] += 1.5
+            raise subprocess.CalledProcessError(1, ["room-cli", *a], "", f"Error: Failed to create thread: HTTP 429: {hourly}\\n")
+        return subprocess.CompletedProcess(a, 0, "{}", "")
+    readers.cli = slow_retry_cli
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+        (Path(d) / "slices").mkdir()
+        for i in range(1, 11): (Path(d) / f"slices/slice-{i:02d}.txt").write_text("Repo: example/x\\n")
+        readers.save(d, {"provider": "p", "model": "m", "all": [f"t{i}" for i in range(1, 11)],
+                         "readers": {f"{i:02d}": {"id": f"t{i}", "tries": 1, "at": 900.0} for i in range(1, 11)}})
+        readers.wait(d, 540)
+        st = readers.load(d)["readers"]
+    assert len(shows) == 10 and all(t == 5 for _, t in shows) and all(st[f"{i:02d}"].get("first") == auth for i in range(1, 11)), (shows, st)
+
+    clock = [1000.0]
+    cap_timeouts = []
+    def slow_show_cli(*a, check=False, timeout=None):
+        if a[:2] == ("thread", "list"): return subprocess.CompletedProcess(a, 0, json.dumps([{"id": f"t{i}", "status": "error"} for i in range(1, 6)]), "")
+        if a[:2] == ("thread", "show"):
+            cap_timeouts.append((a[2], timeout))
+            clock[0] += 4.0
+            return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "error"}, "cloud": {"error": auth}}), "")
+        if a[:2] == ("thread", "spawn"): return subprocess.CompletedProcess(a, 0, json.dumps({"id": f"r{len(cap_timeouts)}", "status": "pending"}), "")
+        return subprocess.CompletedProcess(a, 0, "{}", "")
+    readers.cli = slow_show_cli
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+        (Path(d) / "slices").mkdir()
+        for i in range(1, 6): (Path(d) / f"slices/slice-{i:02d}.txt").write_text("Repo: example/x\\n")
+        readers.save(d, {"provider": "p", "model": "m", "all": [f"t{i}" for i in range(1, 6)],
+                         "readers": {f"{i:02d}": {"id": f"t{i}", "tries": 1, "at": 900.0} for i in range(1, 6)}})
+        readers.wait(d, 19)
+    assert cap_timeouts == [("t1", 5), ("t2", 5), ("t3", 5), ("t4", 3.0)], cap_timeouts
+
+    # When show_reason consumes the remaining --max time (exact equality or overshoot), skip archive/spawn and keep reader state intact.
+    for elapsed in (3.0, 3.5):
+        clock = [1000.0]
+        seen = []
+        def deadline_cli(*a, check=False, timeout=None):
+            seen.append((a[:2], timeout))
+            if a[:2] == ("thread", "list"):
+                clock[0] += 2.0
+                return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "error"}]), "")
+            if a[:2] == ("thread", "show"):
+                clock[0] += elapsed
+                return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "error"}, "cloud": {"error": auth}}), "")
+            return subprocess.CompletedProcess(a, 0, "{}", "")
+        readers.cli = deadline_cli
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as buf:
+            (Path(d) / "slices").mkdir()
+            (Path(d) / "slices/slice-01.txt").write_text("Repo: example/x\\n")
+            readers.save(d, {"provider": "p", "model": "m", "all": ["t1"],
+                             "readers": {"01": {"id": "t1", "tries": 1, "at": 900.0}}})
+            readers.wait(d, 5)
+            kept = readers.load(d)["readers"]["01"]
+        assert [t for c, t in seen if c == ("thread", "show")] == [3.0], seen
+        assert not any(c in (("thread", "archive"), ("thread", "spawn")) for c, _ in seen), seen
+        assert kept == {"id": "t1", "tries": 1, "at": 900.0} and buf.getvalue().strip().startswith("running:"), (kept, buf.getvalue())
+
+    # A slow idle output read that reaches --max (equality or overshoot) never archives or retries the failed reader.
+    for elapsed in (3.0, 3.5):
+        clock = [1000.0]
+        seen = []
+        def idle_deadline_cli(*a, check=False, timeout=None):
+            seen.append(a[:2])
+            if a[:2] == ("thread", "list"):
+                clock[0] += 2.0
+                return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "idle"}]), "")
+            if a[:2] == ("thread", "output"):
+                clock[0] += elapsed
+                return subprocess.CompletedProcess(a, 0, json.dumps({"output": limit}), "")
+            return subprocess.CompletedProcess(a, 0, json.dumps({"id": "t2"}), "")
+        readers.cli = idle_deadline_cli
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as buf:
+            (Path(d) / "slices").mkdir()
+            (Path(d) / "slices/slice-01.txt").write_text("Repo: example/x\\n")
+            readers.save(d, {"provider": "p", "model": "m", "all": ["t1"],
+                             "readers": {"01": {"id": "t1", "tries": 1, "at": 900.0}}})
+            readers.wait(d, 5)
+            kept = readers.load(d)["readers"]["01"]
+        assert ("thread", "archive") not in seen and ("thread", "spawn") not in seen, seen
+        assert kept == {"id": "t1", "tries": 1, "at": 900.0} and buf.getvalue().strip().startswith("running:"), (kept, buf.getvalue())
+finally:
+    readers.time.time = orig_time`,
         join(import.meta.dirname, "../skills/workflow-scan"),
       ],
       { encoding: "utf8" },

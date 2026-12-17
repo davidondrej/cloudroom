@@ -1056,6 +1056,15 @@ function handleChildNotification(
       return;
     }
   }
+  if (
+    method === "thread/tokenUsage/updated" &&
+    session.codexThreadId !== null &&
+    isRecord(params) &&
+    typeof params.threadId === "string" &&
+    params.threadId !== session.codexThreadId
+  ) {
+    return;
+  }
   const deltas = session.translator.translateEvent(
     toProviderRuntimeEvent(method, params),
   );

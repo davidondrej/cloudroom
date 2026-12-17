@@ -8,6 +8,7 @@ import {
   getLatestThreadSequence,
   getThread,
   hasQueuedThreadNoticeWaitingForTurnEnd,
+  isHermesLostTurnErrorText,
   isLiveStreamEventType,
   listStoredEventRows,
   listStoredTurnCompletedKeys,
@@ -653,10 +654,18 @@ async function applyEventEffects(
 
       if (
         event.type === "provider/error" &&
-        event.willRetry !== true &&
-        event.errorInfo?.providerCode === "modelNotFound"
+        event.willRetry !== true
       ) {
-        refreshThreadModelCatalog(deps, entry.threadId);
+        if (event.errorInfo?.providerCode === "modelNotFound") {
+          refreshThreadModelCatalog(deps, entry.threadId);
+        }
+        const errText = `${event.detail ?? ""} ${event.message ?? ""}`;
+        if (
+          isHermesLostTurnErrorText(errText) &&
+          getThread(deps.db, entry.threadId)?.providerId === "acp-hermes-agent"
+        ) {
+          deps.hub.notifyThread(entry.threadId, ["queue-changed"]);
+        }
       }
     } catch (error) {
       deps.logger.error(

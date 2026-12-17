@@ -51,6 +51,8 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
   };
   const others = page?.people.filter((person) => !person.you && person.joined).length ?? 0;
   const full = !!limit && limit.max !== null && limit.used >= limit.max;
+  // The iOS and Android app never points at buying (App Review 3.1.3(f)).
+  const native = "cloudroomNative" in window;
   const team = page?.team ?? [], unshared = team.filter((mate) => mate.state === "none").length;
 
   return (
@@ -69,8 +71,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
             {limit?.max === 0 ? (
               <div className={`${card} flex items-center justify-between gap-3 px-4 py-3`}>
                 <span className="text-sm">Sharing a project needs a paid plan. The people you invite don't need one.</span>
-                {/* The iOS and Android app never points at buying (App Review 3.1.3(f)). */}
-                {!("cloudroomNative" in window) && <button type="button" className={primary} onClick={() => navigate.openUrl(BILLING_URL)}>See plans</button>}
+                {!native && <button type="button" className={primary} onClick={() => navigate.openUrl(BILLING_URL)}>See plans</button>}
               </div>
             ) : (
               <form onSubmit={(event) => void invite(event)} className={`${card} space-y-2 px-4 py-3`}>
@@ -91,8 +92,8 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                   <button type="submit" className={primary} disabled={busy || full || !email.trim()}>Share</button>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {full ? `${limit.used} of ${limit.max} shares used. Remove one, or ` : "They get an email, and accept in the Cloudroom app."}
-                  {full && <button type="button" className="underline hover:text-foreground" onClick={() => navigate.openUrl(BILLING_URL)}>upgrade for more</button>}
+                  {full ? `${limit.used} of ${limit.max} shares used. Remove one${native ? "" : ", or "}` : "They get an email, and accept in the Cloudroom app."}
+                  {full && !native && <button type="button" className="underline hover:text-foreground" onClick={() => navigate.openUrl(BILLING_URL)}>upgrade for more</button>}
                   {full ? "." : limit && limit.max !== null ? ` ${limit.used} of ${limit.max} shares used.` : ""}
                 </p>
               </form>

@@ -67,6 +67,7 @@ import {
   serverByHandle,
   serverById,
   sessionLookup,
+  sessionWithServerLookup,
   setServerName,
   sha256Hex,
   type Server,
@@ -169,6 +170,7 @@ const MAC_HEADER = "x-cloudroom-mac";
 const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_HASHED_ASSET = /^\/assets\/[^/]+$/;
 const EDGE_ONLY_PATHS = /^\/(?:edge-plugins\/.+|edge-plugins\.json)$/;
 const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|director|secrets|gpu|push-notifications|streamer-mode)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
@@ -1034,6 +1036,23 @@ function publicAppFile(request: Request, url: URL, env: Env): Promise<Response> 
   return env.ASSETS && request.method === "GET" && PUBLIC_APP_FILES.test(url.pathname) ? env.ASSETS.fetch(request) : null;
 }
 
+/** Exact content-hashed Vite bundles from our own trusted deployment serve straight from edge before D1/DO/Mac.
+ *  Older/dev builds whose hash isn't in ASSETS miss (404) and fall through to the authenticated per-Mac path. */
+async function edgeHashedAsset(request: Request, url: URL, env: Env): Promise<Response | null> {
+  if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  if (!EDGE_HASHED_ASSET.test(url.pathname)) return null;
+  const asset = await env.ASSETS.fetch(request).catch(() => null);
+  if (!asset?.ok || (asset.headers.get("content-type") ?? "").startsWith("text/html")) {
+    void asset?.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (request.method === "HEAD") void asset.body?.cancel().catch(() => {});
+  const response = new Response(request.method === "HEAD" ? null : asset.body, asset);
+  response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+  response.headers.set("cache-control", "public, max-age=31536000, immutable");
+  return response;
+}
+
 /** A browser can only save an install download, never open it as a page on cloudroom.run. */
 function installFile(response: Response, contentType: string): Response {
   const download = new Response(response.body, response);
@@ -1085,6 +1104,8 @@ async function visitor(
   if (server.vps) return target === null || url.pathname.startsWith("/__") ? text("Not found\n", 404) : vpsForward(request, env, server, target);
 
   if (server.ownerServerId === null && target === null) {
+    const hashed = await edgeHashedAsset(request, url, env);
+    if (hashed) return hashed;
     const installType = request.method === "GET" ? INSTALL_FILES.get(url.pathname) : undefined;
     if (installType !== undefined) {
       return installFile(await callMac(stub, requestForTunnelDo(request, null)), installType);
@@ -1543,11 +1564,13 @@ async function pageMac(
 async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/__signin") return signIn(request, env, ctx);
   if (request.method === "POST" && url.pathname === "/__app-signin") return appSignIn(request, env, ctx);
+  const hashed = await edgeHashedAsset(request, url, env);
+  if (hashed) return hashed;
   const token = sessionToken(request);
-  const lookup = token ? await sessionLookup(env.DB, token) : { status: "missing" as const };
+  const lookup = token ? await sessionWithServerLookup(env.DB, token) : { status: "missing" as const };
   const session = lookup.status === "active" ? lookup.session : null;
   const sessionRevoked = lookup.status === "revoked";
-  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row from D1.
+  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row.
   const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
   if (cloudPath !== undefined) {
     if (!token || !session?.userId || session.target !== null) {
@@ -1560,7 +1583,7 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
     }
     return cloud(request, cloudPath, url, env, token, session.userId);
   }
-  const picked = session?.userId && session.target === null ? await serverById(env.DB, session.serverId) : null;
+  const picked = lookup.status === "active" && session?.userId && session.target === null ? lookup.server : null;
   if (!token || !session?.userId || !picked || picked.userId !== session.userId) {
     const mac = url.searchParams.get("mac") ?? "";
     if (url.pathname === "/__share" && HANDLE.test(mac)) {

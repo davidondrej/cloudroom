@@ -12,7 +12,7 @@ export const TASK_SORTS = ["manual", "priority", "due"] as const;
 export const THREAD_LIVE_STATUSES = ["starting", "working", "idle", "completed", "failed"] as const;
 export const PRESET_ENV_KINDS = ["project-default", "new-worktree"] as const;
 export const PRESET_PERMISSIONS = ["accept-edits", "auto", "full"] as const;
-export const PRESET_REASONING = ["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra"] as const;
+export const PRESET_REASONING = ["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra", "persistent"] as const;
 export const PRESET_SERVICE_TIERS = ["default", "fast"] as const;
 
 export const ULID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;

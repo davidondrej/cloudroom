@@ -412,7 +412,10 @@ function buildCustomModel(
     private: true,
     description: "Custom model from config.json",
     supportedReasoningEfforts: reasoningEffortsForLevels(
-      getSupportedReasoningLevelsForProvider(registry, customModel.providerId),
+      // Only offer Persistent when the model itself advertises it.
+      getSupportedReasoningLevelsForProvider(registry, customModel.providerId).filter(
+        (level) => level !== "persistent",
+      ),
     ),
     defaultReasoningEffort: "medium",
     isDefault: false,

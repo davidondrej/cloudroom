@@ -28,6 +28,7 @@ const thread = () => ({
 });
 vi.mock("./plan-limit-agents", () => ({
   CLOUDROOM_AGENT_ID: "cloudroom-agent",
+  GEMINI_AGENT_ID: "acp-antigravity",
   UNCENSORED_AGENT_ID: "uncensored",
   usePlanLimitAgents: () => ({
     thread: thread(),

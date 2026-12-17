@@ -453,6 +453,32 @@ function registerQueueSubcommands(
     );
 
   queue
+    .command("clear <threadId>")
+    .description("Delete all queued messages on a thread")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (threadId: string, opts: { json?: boolean }) => {
+        const sdk = createCliRoomSdk(getUrl());
+        const rows = await sdk.threads.queuedMessages.list({ threadId });
+        const deleted: string[] = [];
+        for (const row of rows) {
+          await sdk.threads.queuedMessages.delete({
+            threadId,
+            queuedMessageId: row.id,
+          });
+          deleted.push(row.id);
+        }
+        if (outputJson(opts, { threadId, deleted, count: deleted.length }))
+          return;
+        console.log(
+          deleted.length === 0
+            ? "No queued messages to clear"
+            : `Cleared ${deleted.length} queued ${deleted.length === 1 ? "message" : "messages"}`,
+        );
+      }),
+    );
+
+  queue
     .command("reorder <threadId> <messageId>")
     .description("Move a queued message between adjacent messages")
     .option("--after <id>", "Previous queued message, or omit for the start")

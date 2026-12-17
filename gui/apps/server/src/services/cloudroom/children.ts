@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { cloudroomCommands, cloudroomThreads, threads } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
 import {
   COMPUTER,
   DIRECTOR_PLUGIN_ID,
@@ -38,7 +38,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, chatAnswer, OTHER_ENVIRONMENT, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, chatAnswer, handleThreadQueueRequest, isThreadWriteAction, OTHER_ENVIRONMENT, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, type CloudQueueAccess, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -47,6 +47,7 @@ export interface ChildrenHooks {
   create: (request: CreateThreadRequest, awaitingCore?: boolean) => Promise<Thread>;
   enqueue: (threadId: string, id: string, action: Command["command"], input: object, at?: number) => void;
   currentReasoning: (threadId: string, saved: Binding) => string;
+  cloudQueue: CloudQueueAccess;
 }
 
 /** Coordinates Cloud subagents, child adoption, parent labels, agent forks, and child turn reports. */
@@ -531,7 +532,7 @@ export class CloudChildren {
           await this.outsideRefusal(parent, "tell", child)
             .then((refusal) => {
               if (refusal) throw new ApiError(403, "thread_access", refusal);
-              this.requireActiveSender(parentThread.id);
+              this.rt.host.requireActiveSender(parentThread.id);
               return this.tellOther(parentThread.id, child, text, once("tell"));
             })
             .catch((error: unknown) => this.rt.host.warn("A message to another thread was not sent", error, { threadId: parentThread.id }));
@@ -651,9 +652,10 @@ export class CloudChildren {
    *  their parent's sandbox (ADR 0286). Only live requests of this account count. The computer holding the thread
    *  answers; home answers a search, and a thread no computer holds after a moment. */
   async threadRequest(parent: Binding, client: CloudroomClient, record: SessionRecord): Promise<void> {
-    const deadline = (record.timestamp_ms ?? Date.now()) + THREAD_REQUEST_MS - 3_000;
-    const live = async () => !this.rt.stopped && Date.now() < deadline && !await this.rt.otherAccountThread(binding(this.rt.host.db, parent.threadId) ?? parent);
     const parsed = threadRequestSchema.safeParse(record.data);
+    const wait = parsed.success && parsed.data.action === "stop" ? THREAD_STOP_REQUEST_MS : THREAD_REQUEST_MS;
+    const deadline = (record.timestamp_ms ?? Date.now()) + wait - 3_000;
+    const live = async () => !this.rt.stopped && Date.now() < deadline && !await this.rt.otherAccountThread(binding(this.rt.host.db, parent.threadId) ?? parent);
     const key = `${parent.threadId}:${parsed.data?.id}`;
     if (!parsed.success || this.threadRequests.has(key) || !await live()) return;
     const request = parsed.data, home = this.rt.isHome(parent.threadId);
@@ -672,15 +674,18 @@ export class CloudChildren {
       if (refusal) throw new ApiError(403, "thread_access", refusal);
       // The sender can be archived during authorization, even while its shared sandbox stays awake.
       if (!await live()) return;
-      this.requireActiveSender(parent.threadId);
+      this.rt.host.requireActiveSender(parent.threadId);
       if (request.action === "search") answer = { output: searchAnswer(this.rt.host.localThreads(request.search, request.archived, SEARCH_LIMIT + 1)) };
-      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
+      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? (request.action === "stop" ? "To stop this thread, run `room-cli thread stop --self`." : "That is this thread: its chat is already in your context.") : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
       else if (request.action === "read") {
         // Read again after the access check, which can take seconds: its state and failure are now's, not the request's.
         const target = this.rt.host.getThread(held.id) ?? held;
         const { messages, cut } = this.rt.host.recentMessages(held.id, THREAD_MESSAGES);
-        answer = { output: chatAnswer(target, messages, cut, request.all, this.rt.host.failure(target)) };
+        const queuedCount = target.executionTarget === "cloud" ? this.hooks.cloudQueue.queue(target.id).length : this.rt.host.queuedMessageCount(held.id);
+        answer = { output: chatAnswer(target, messages, cut, request.all, this.rt.host.failure(target), queuedCount) };
       }
+      else if (request.action === "stop") answer = { output: await this.stopOther(held, `relay_stop_${createHash("sha256").update(`${parent.threadId}:${request.id}`).digest("hex").slice(0, 40)}`) };
+      else if (request.action !== "tell") answer = { output: await handleThreadQueueRequest(this.rt.host, this.hooks.cloudQueue, held, request) };
       else {
         // A tell sent again under its request ID (`--request-id`) gets the first answer and is delivered once.
         const sent = `${parent.threadId}:${request.key ?? request.id}`;
@@ -693,33 +698,16 @@ export class CloudChildren {
     if (await live()) await this.answerChild(client, parent, request.id, answer);
   }
 
-  private requireActiveSender(threadId: string): void {
-    const sender = this.rt.host.db
-      .select({
-        archivedAt: threads.archivedAt,
-        deletedAt: threads.deletedAt,
-      })
-      .from(threads)
-      .where(eq(threads.id, threadId))
-      .get();
-    if (!sender || sender.archivedAt !== null || sender.deletedAt !== null) {
-      throw new ApiError(
-        409,
-        "thread_inactive",
-        "The sending thread is no longer active.",
-      );
-    }
-  }
-
   /** Why `caller` may not reach `target` (or search) through this computer, or null (`accessRefusal`): the account's
    *  level, and the key list, Mac access and Cloud environment of the sandbox it runs in, read together; a failed check
    *  is unconfirmed. A thread in the caller's own sandbox, such as its shared child or sibling, is never outside: it has
    *  the same Core and keys. */
   private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null): Promise<string | null> {
     const sandbox = sandboxThread((binding(this.rt.host.db, caller.threadId) ?? caller).coreUrl);
-    if (sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
+    if (action !== "stop" && sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
     // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell to its
     // parent always works; a read still needs every key and the Mac, since that parent may hold them (ADR 0342).
+    // A stop is downward-only without Full access; outside threads need Director or Full + full sandbox reach.
     // The user's own Cloud Director thread is also allowed to read and unblock Local threads (ADR 20261201-155723),
     // while still requiring every sandbox key and the Mac (`accessRefusal`).
     const callerThread = this.rt.host.getThread(caller.threadId);
@@ -733,10 +721,12 @@ export class CloudChildren {
     // and a Cloud thread sharing another sandbox as that sandbox's. The Director watches them all.
     let above = target?.parentThreadId ?? null;
     for (let depth = 0; above && above !== caller.threadId && depth < 64; depth++) above = this.rt.host.getThread(above)?.parentThreadId ?? null;
-    const own = parent || isDirector || above === caller.threadId;
+    // A stop of a thread under the caller works at any level, like `stop CHILD_ID`.
+    if (action === "stop" && above === caller.threadId) return null;
+    const own = (parent && !isThreadWriteAction(action)) || (parent && action === "tell") || isDirector || above === caller.threadId;
     const theirs = own || target?.executionTarget !== "cloud" ? null : sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "");
     const [setting, reach, home] = await Promise.all([
-      tree || isDirector ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
+      (tree && (action === "tell" || !isThreadWriteAction(action))) || isDirector || above === caller.threadId ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
       this.rt.sandboxReach(caller.threadId, caller).catch(() => undefined),
       theirs ? this.rt.sandboxes.sandboxReach(theirs).then((found) => found?.environment, () => undefined) : null,
     ]);
@@ -761,14 +751,29 @@ export class CloudChildren {
     return saved && sandboxThread(saved.coreUrl) !== target.id && !await this.rt.otherAccountThread(saved) ? target : null;
   }
 
+  private async stopOther(target: Thread, id: string) {
+    if (target.archivedAt) return { id: target.id, state: "archived", note: "That thread is archived, so nothing runs." };
+    if (target.executionTarget === "local") return this.rt.host.stopLocal(target);
+    const saved = binding(this.rt.host.db, target.id);
+    if (!saved?.sessionId) throw new ApiError(409, "cloudroom_missing_binding", "It has not started yet, so there is nothing to stop.");
+    const client = await this.rt.client(saved, false, undefined, true).catch((error: unknown) => {
+      if (error instanceof SandboxAsleep) return null;
+      throw error;
+    });
+    if (!client) return { id: target.id, state: "asleep", note: "Its sandbox is asleep, so nothing is running." };
+    // A live stop, like the app's: no `after` guard, since the saved turn ID can be stale (it is never cleared).
+    const { receipt } = await client.stop(saved.sessionId, id);
+    return { id: target.id, state: receipt.state, note: "Stop sent." };
+  }
+
   private async tellOther(sender: string, target: Thread, said: string, id: string) {
     if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
     // An older Core passes an agent's words on as they were written.
     const text = defuseInstructions(said);
-    let sent: { state: string; status?: string } = { state: "queued" };
+    let sent: { state: string; status?: string; queuedMessageId?: string } = { state: "queued" };
     if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender);
     else this.queuePrompt(target.id, id, `[message from thread:${sender}${directorSenderNote(this.rt.host.getThread(sender))}]\n\n${text}`, sender);
-    return { id: target.id, state: sent.state, note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
+    return { id: target.id, state: sent.state, ...(sent.queuedMessageId ? { queuedMessageId: sent.queuedMessageId } : {}), note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
   }
 
   /** True when Core confirmed the child. A refusal is final; a network error is retried briefly. */

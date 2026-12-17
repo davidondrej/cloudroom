@@ -5,7 +5,7 @@ use crate::{
     preview::Peer,
     session::{
         Manager,
-        thread::{Failure, caller, fail},
+        thread::{Failure, caller, fail, website},
     },
 };
 use axum::{
@@ -47,26 +47,8 @@ async fn gpu(
     if input.argv.len() > 200 {
         return Err(fail(StatusCode::BAD_REQUEST, "Too many words"));
     }
-    let Some(api) = &m.history.api else {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "Run room-cli gpu from a Cloudroom cloud thread",
-        ));
-    };
     // Copying a large folder on the GPU box can use most of the website's 60 seconds.
-    let reply = api
-        .post_waking("gpu", &json!({"argv": input.argv}))
-        .await
-        .map_err(|error| match error {
-            crate::session::history::ApiError::Status(status, message) => fail(
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                &message,
-            ),
-            error => fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("Could not reach Cloudroom: {error}"),
-            ),
-        })?;
+    let reply = website(&m, "gpu", &json!({"argv": input.argv})).await?;
     if let Some(approval) = reply.get("approval").filter(|a| a.is_object()) {
         m.note(&session, "gpu_request", approval.clone())
             .map_err(|error| {

@@ -1,15 +1,17 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { InstallProgress, useTicking } from "@/components/ClaudeConnection";
 import {
+  autoUpdateProgress,
   buildProviderCliIssue,
   hasProviderCliAction,
   useProviderCliInstallRunner,
 } from "@/components/provider-cli/provider-cli-install";
 import { autoStartProviderCliInstall, providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
+import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
@@ -17,28 +19,42 @@ import { useThisComputer } from "@/hooks/useHostDaemon";
 import { sdk } from "@/lib/sdk";
 
 const MISSING_CLI = /Cloudroom could not find the (Claude Code|Codex) CLI/;
+// The host daemon's provider_cli_unsupported_version message.
+// It may name the version and the file, and the path can hold spaces.
+const OUTDATED_CLI = /Provider "([^"]+)"[^\n]* is too old for this operation/;
 const PROVIDERS = { "Claude Code": "claude-code", Codex: "codex" } as const;
 
-export function missingProviderCli(detail: string | null) {
-  const name = detail?.match(MISSING_CLI)?.[1] as
-    | keyof typeof PROVIDERS
-    | undefined;
-  // The error names the vendor's install page: the way out when Cloudroom can't install the CLI itself.
-  const installUrl = detail?.match(/https:\/\/[^\s)]+/)?.[0];
-  return name ? { name, provider: PROVIDERS[name], installUrl } : null;
-}
-
-export function MissingProviderCliRow({
-  threadId,
-  name,
-  provider,
-  installUrl,
-  className,
-}: {
-  threadId: string;
+export interface ProviderCliProblem {
+  kind: "missing" | "outdated";
   name: string;
   provider: string;
   installUrl?: string;
+}
+
+export function providerCliProblem(detail: string | null): ProviderCliProblem | null {
+  const missing = detail?.match(MISSING_CLI)?.[1] as
+    | keyof typeof PROVIDERS
+    | undefined;
+  if (missing) {
+    // The error names the vendor's install page: the way out when Cloudroom can't install the CLI itself.
+    const installUrl = detail?.match(/https:\/\/[^\s)]+/)?.[0];
+    return { kind: "missing", name: missing, provider: PROVIDERS[missing], installUrl };
+  }
+  const outdated = detail?.match(OUTDATED_CLI)?.[1];
+  if (!outdated) return null;
+  const name = Object.entries(PROVIDERS).find(([, id]) => id === outdated)?.[0] ?? outdated;
+  return { kind: "outdated", name, provider: outdated };
+}
+
+export function ProviderCliProblemRow({
+  threadId,
+  problem: { kind, name: fallbackName, provider, installUrl },
+  detail,
+  className,
+}: {
+  threadId: string;
+  problem: ProviderCliProblem;
+  detail: string | null;
   className?: string;
 }) {
   const thread = useThread(threadId);
@@ -46,7 +62,27 @@ export function MissingProviderCliRow({
   const environment = useEnvironment(thread.data?.environmentId);
   const hostId = environment.data?.hostId ?? null;
   const cliStatus = useHostProviderCliStatus({ hostId });
-  const status = cliStatus.data?.[provider];
+  const queryClient = useQueryClient();
+  const failed = thread.data?.status === "error";
+  // The status is cached for the session and may predate this failure, so a failed thread refreshes it before
+  // trusting it (a stale "up to date" would retry into the same error; a stale "too old" would update for nothing).
+  const [refreshed, setRefreshed] = useState(false);
+  const mustRefresh = hostId !== null && failed;
+  useEffect(() => {
+    if (!mustRefresh || !hostId) return;
+    let live = true;
+    void invalidateHostProviderCliStatus({ queryClient, hostId }).finally(() => {
+      if (live) setRefreshed(true);
+    });
+    return () => {
+      live = false;
+    };
+  }, [mustRefresh, hostId, queryClient]);
+  const trusted = refreshed || !mustRefresh;
+  const status = trusted ? cliStatus.data?.[provider] : undefined;
+  const name = status?.displayName ?? fallbackName;
+  const outdated = kind === "outdated";
+  const ok = status?.installed === true && (!outdated || !status.versionUnsupported);
   const issue = status ? buildProviderCliIssue({ provider, status }) : null;
   const { busyJobKeys, queuedJobKeys, runningJob, runningJobKey, startInstall } =
     useProviderCliInstallRunner();
@@ -54,43 +90,44 @@ export function MissingProviderCliRow({
   const installing = jobKey !== null && busyJobKeys.has(jobKey);
   const since = jobKey !== null && runningJobKey === jobKey ? runningJob?.startedAt : undefined;
   const now = useTicking(since);
-  const failed = thread.data?.status === "error";
   const retry = useMutation({
     mutationFn: () =>
-      sdk.threads.retry({ threadId, reason: `Installed ${name} CLI` }),
+      sdk.threads.retry({ threadId, reason: `${outdated ? "Updated" : "Installed"} ${name} CLI` }),
     meta: { showErrorToast: false },
   });
   const { mutate: retryNow } = retry;
   const retryAfterInstall = useRef(false);
-  // Install by itself, then retry (ADR 20261111-123959). Before paint, so the row never flashes its fallback first.
+  // Install or update by itself, then retry (ADR 20261111-123959). Before paint, so the row never flashes its fallback
+  // first.
   useLayoutEffect(() => {
-    if (!hostId || !issue || status?.installed || !hasProviderCliAction(issue)) return;
+    if (!hostId || !issue || ok || !hasProviderCliAction(issue)) return;
     retryAfterInstall.current = true;
     autoStartProviderCliInstall({ hostId, issue });
-  }, [hostId, issue, status?.installed]);
+  }, [hostId, issue, ok]);
+  // Only a thread still in error retries, so a Stop is never overridden.
   useEffect(() => {
-    if (status?.installed && retryAfterInstall.current) {
+    if (ok && retryAfterInstall.current) {
       retryAfterInstall.current = false;
       if (failed) retryNow();
     }
-  }, [status?.installed, failed, retryNow]);
+  }, [ok, failed, retryNow]);
 
   // A setup step, not an error: only `stuck` (nothing is installing and nothing will) shows a warning and buttons.
-  const state = status?.installed
+  const state = ok
     ? "ready"
-    : installing
+    : installing || (outdated && status !== undefined && autoUpdateProgress(status) !== null)
       ? "setup"
-      : environment.isLoading || cliStatus.isLoading
+      : environment.isLoading || cliStatus.isLoading || !trusted
         ? "checking"
         : "stuck";
   const title = {
     ready: `${name} is ready`,
     setup:
       jobKey !== null && queuedJobKeys.has(jobKey)
-        ? "Waiting for another install to finish…"
-        : `Setting up ${name} on ${here}…`,
+        ? `Waiting for another ${outdated ? "update" : "install"} to finish…`
+        : `${outdated ? "Updating" : "Setting up"} ${name} on ${here}…`,
     checking: `Checking ${name} on ${here}…`,
-    stuck: `${name} couldn't be installed automatically`,
+    stuck: `${name} couldn't be ${outdated ? "updated" : "installed"} automatically`,
   }[state];
 
   return (
@@ -113,8 +150,10 @@ export function MissingProviderCliRow({
             since={since}
             label={
               now - since > 60_000
-                ? "Still installing. A slow connection can take several minutes."
-                : "First time only. Your message sends by itself when it's done."
+                ? `Still ${outdated ? "updating" : "installing"}. A slow connection can take several minutes.`
+                : outdated
+                  ? "Your message sends by itself when it's done."
+                  : "First time only. Your message sends by itself when it's done."
             }
           />
         </div>
@@ -136,6 +175,9 @@ export function MissingProviderCliRow({
           , then click Retry.
         </p>
       )}
+      {state === "stuck" && outdated && !(issue && hasProviderCliAction(issue)) && detail && (
+        <p className="pl-7 text-sm text-muted-foreground">{detail} Then click Retry.</p>
+      )}
       {(state === "stuck" || state === "ready") && !retry.isPending && (
         <div className="flex flex-wrap items-center gap-2 pl-7 empty:hidden">
           {state === "stuck" && hostId && issue && hasProviderCliAction(issue) && (
@@ -148,7 +190,7 @@ export function MissingProviderCliRow({
               }}
             >
               <Icon name="Download" className="size-3.5" aria-hidden />
-              Install {name} CLI
+              {outdated ? "Update" : "Install"} {name} CLI
             </Button>
           )}
           {failed && (

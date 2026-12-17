@@ -11,6 +11,7 @@ import {
   getAppSettings,
   getAppKeybindingOverrides,
   getExperiments,
+  getInstalledPlugin,
   getStoredFaviconColor,
   getStoredThemeId,
   hasActiveThreadAttention,
@@ -28,6 +29,7 @@ import {
   resolveCodeTheme,
   type AppKeybindingOverrides,
   type AppTheme,
+  type CompletedTurnDisplay,
 } from "@cloudroom/domain";
 import {
   publicApiRoutes,
@@ -51,6 +53,7 @@ import {
   listMachineProviders,
 } from "../services/plugins/plugin-machine-provider-registry.js";
 import type { ServerAppDeps, ServerRuntimeConfig } from "../types.js";
+import { STREAMER_MODE_PLUGIN } from "../services/plugins/builtin-registry.js";
 import type { PluginService } from "../services/plugins/plugin-service.js";
 import { ApiError } from "../errors.js";
 import { worktreeDiskStatus } from "../services/environments/worktree-storage.js";
@@ -257,7 +260,8 @@ export function registerSystemRoutes(
     return {
       ...settings,
       showUnhandledProviderEvents: settings.showDiagnosticEvents,
-      // Retired; older apps and CLIs still require it when they read settings.
+      // Retired; older apps and CLIs still require these when they read settings.
+      providerCompletedTurnDisplay: {} as Record<string, CompletedTurnDisplay>,
       providerOrder: [] as string[],
     };
   }
@@ -288,6 +292,7 @@ export function registerSystemRoutes(
       );
     const {
       showUnhandledProviderEvents,
+      providerCompletedTurnDisplay: _retiredProviderCompletedTurnDisplay,
       providerOrder: _retiredProviderOrder,
       ...settings
     } = payload;
@@ -298,6 +303,8 @@ export function registerSystemRoutes(
         : undefined;
     const updatedSettings = appSettingsSchema.parse({
       ...settings,
+      collapseFinishedTurns:
+        settings.collapseFinishedTurns ?? current.collapseFinishedTurns,
       telemetryEnabled: settings.telemetryEnabled ?? current.telemetryEnabled,
       commandGuardEnabled: settings.commandGuardEnabled ?? current.commandGuardEnabled,
       systemPromptEnabled: settings.systemPromptEnabled ?? current.systemPromptEnabled,
@@ -330,6 +337,9 @@ export function registerSystemRoutes(
         "forbidden",
         "Turn off Command Guard or Mac command review on the computer, not remotely",
       );
+    if (updatedSettings.streamerMode && !getInstalledPlugin(deps.db, STREAMER_MODE_PLUGIN)?.enabled) {
+      await pluginService.installOfficialPlugin(STREAMER_MODE_PLUGIN);
+    }
     if (updatedSettings.macCommandReviewEnabled !== current.macCommandReviewEnabled) {
       await setMacCommandReview(deps, updatedSettings.macCommandReviewEnabled);
     }

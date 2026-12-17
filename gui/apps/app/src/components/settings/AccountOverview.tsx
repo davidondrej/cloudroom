@@ -22,6 +22,7 @@ import { sdk } from "@/lib/sdk";
 import { openUpgrade } from "@/lib/upgrade-prompt";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { inNativeApp } from "@/lib/upgrade-prompt";
+import { nativeApp } from "@/lib/native-app";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
 type PlanUsage = NonNullable<CloudroomStatus["planUsage"]>;
@@ -29,6 +30,8 @@ const TILE_CLASS = "grid size-8 shrink-0 place-items-center rounded-lg bg-foregr
 const openBilling = () => openUpgrade("settings_account");
 /** The one booking page for paying customers (docs/scopes/calls.md#one-booking-page). The website picks the calendar. */
 const CALL_URL = "https://www.cloudroom.dev/call?from=app";
+/** The website's Settings at Delete account, also the Play Console's deletion link (#4748). A sign-in returns there. */
+export const DELETE_ACCOUNT_URL = "https://www.cloudroom.dev/settings?from=delete#delete-account";
 /** The cheque's paper, like the invite tickets'. */
 const PAPER: CSSProperties = { backgroundColor: "#f3ecdb", backgroundImage: "repeating-linear-gradient(90deg, transparent 0 22px, rgba(120,100,60,.05) 22px 23px)" };
 const count = (value: number) => Math.floor(value).toLocaleString("en-US");
@@ -66,6 +69,8 @@ export function AccountOverview({ email: real, onSignOut }: { email: string; onS
         </>}
         {callEligible && <ActionRow icon="Calendar" title="Book a 1:1 call" detail="+20,000 credits if you show up" external onClick={() => openUrlInExternalBrowser(CALL_URL)} />}
         <ActionRow icon="LogOut" title="Sign out" detail="Cloud agents keep running" onClick={onSignOut} />
+        {/* The stores want deletion inside the app: it opens the website's in the system browser (#4748). */}
+        {inNativeApp() && <ActionRow icon="Trash2" title="Delete account" detail="On cloudroom.dev, in your browser" external onClick={() => nativeApp()?.openExternal(DELETE_ACCOUNT_URL)} />}
       </div>
     </div>
     <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)]">
@@ -107,7 +112,7 @@ function MembershipCard({ email, plan, login, usage }: { email: string; plan: st
       <p className="mt-1.5 flex items-center justify-between gap-3 text-2xs tabular-nums">
         {extra > 0
           ? <><span className="font-semibold">{count(extra)} extra · used last</span><span className="ml-auto font-semibold opacity-65">{count(left)} of {count(usage.creditsLimit)} plan</span></>
-          : <span className="opacity-65">{plan === "free" && usage.creditsLimit === 0 ? "Add credits or upgrade for Cloud." : refillText(usage.resetsAt, undefined, plan)}</span>}
+          : <span className="opacity-65">{plan === "free" && usage.creditsLimit === 0 ? !inNativeApp() && "Add credits or upgrade for Cloud." : refillText(usage.resetsAt, undefined, plan)}</span>}
         <SeeUsage />
       </p>
     </div>}

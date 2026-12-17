@@ -77,6 +77,8 @@ export function cloudBackgroundCommandEvent(frame: Data, base: CloudEventBase, s
   if (!rawId) return null;
   const id = `task:${rawId}`;
   if (claude ? frame.subtype === "task_started" && frame.task_type === LOCAL_BASH_TASK_TYPE : frame.status === "running") {
+    // Claude registers foreground Bash calls >3s with `is_backgrounded: false`; only truly backgrounded commands get a divider.
+    if (claude && frame.is_backgrounded === false) return null;
     if (!claude && started(id) !== null) return null;
     return { ...base, type: "item/backgroundTask/progress", item: {
       type: "backgroundTask", id, familyId: rawId, taskType: LOCAL_BASH_TASK_TYPE,

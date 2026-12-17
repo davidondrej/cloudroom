@@ -3,11 +3,11 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createProjectSource, listProjectSourcesByProjectIds, listPublicProjects, setProjectHidden, type StoredEventRow } from "@cloudroom/db";
-import { hermesHome, tarCommand } from "@cloudroom/process-utils";
+import { ensureDataTempDir, hermesHome, tarCommand } from "@cloudroom/process-utils";
 import type { AppDeps } from "../../types.js";
 import { resolveSystemProviderModels } from "../system/execution-options.js";
 import { getProviderInstallations } from "../system/provider-installations.js";
@@ -414,7 +414,7 @@ async function rebuildClaudeSession(deps: AppDeps, session: Found): Promise<stri
 }
 
 export async function conductorExport(deps: AppDeps, input: string): Promise<{ sessions: Found[]; cleanup: () => Promise<void> }> {
-  const unzipped = /\.zip$/i.test(input) ? await unzipExport(input) : null;
+  const unzipped = /\.zip$/i.test(input) ? await unzipExport(input, deps.config.dataDir) : null;
   const cleanup = async () => { if (unzipped) await rm(unzipped, { recursive: true, force: true }); };
   try {
     const root = await exportRoot(unzipped ?? input);
@@ -531,8 +531,8 @@ async function readExportJson(path: string): Promise<Line | null> {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
-async function unzipExport(file: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "conductor-export-"));
+async function unzipExport(file: string, dataDir: string): Promise<string> {
+  const dir = await mkdtemp(join(ensureDataTempDir(dataDir), "conductor-export-"));
   const [command, args] = process.platform === "linux" ? ["unzip", ["-q", file, "-d", dir]] : [tarCommand(), ["-xf", file, "-C", dir]];
   try {
     await execFileAsync(command, args, { timeout: 120_000, windowsHide: true });

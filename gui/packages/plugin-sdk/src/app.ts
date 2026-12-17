@@ -127,6 +127,9 @@ export const experimental_NewThreadComposer = runtimeComponent(
 export const experimental_VoiceInputTextarea = runtimeComponent(
   "experimental_VoiceInputTextarea",
 );
+export const experimental_useThreadVoice = runtimeFunction(
+  "experimental_useThreadVoice",
+);
 export const experimental_ProviderModelPicker = runtimeComponent(
   "experimental_ProviderModelPicker",
 );

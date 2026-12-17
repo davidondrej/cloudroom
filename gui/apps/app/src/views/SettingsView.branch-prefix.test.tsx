@@ -21,10 +21,12 @@ function renderSection(overrides?: {
   return render(
     <>
       <GeneralSettingsSection
+        collapseFinishedTurns
         desktopBrowserAvailable={false}
         generalSettingsDisabled={false}
         managedBranchPrefix={overrides?.managedBranchPrefix ?? "bb/"}
         navigateToThreadAfterCreate={false}
+        onCollapseFinishedTurnsChange={vi.fn()}
         onManagedBranchPrefixChange={
           overrides?.onManagedBranchPrefixChange ?? vi.fn()
         }

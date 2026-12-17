@@ -436,6 +436,8 @@ struct Relayed {
     action: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    target_request_id: Option<String>,
     /// A report: the child's thread ID and title, from the website's records, and how its turn ended.
     #[serde(default)]
     child: Option<String>,
@@ -447,6 +449,130 @@ struct Relayed {
     error: Option<String>,
     #[serde(default)]
     reply: Option<String>,
+}
+
+/// Whether a prompt ID is protected as an initial or teleport handoff prompt.
+fn is_protected_prompt(session: &Session, id: &str) -> bool {
+    session.first_prompt.as_deref() == Some(id)
+        || session.receipts.get(id).is_some_and(|r| {
+            r.input["teleport_handoff"] == true || r.input["retry_of_first"] == true
+        })
+}
+
+/// Whether a queued request ID is a cancellable follow-up prompt (not active, initial, handoff, or cancelled).
+fn is_queued_follow_up(session: &Session, id: &str) -> bool {
+    session.current_request.as_deref() != Some(id)
+        && !is_protected_prompt(session, id)
+        && !session.prompts.get(id).is_some_and(|p| p.cancelled)
+        && session
+            .receipts
+            .get(id)
+            .is_some_and(|r| r.command == "prompt")
+}
+
+/// Cancels one pending queued follow-up prompt on a local Core session, preserving initial/handoff prompts.
+pub(super) fn delete_session_queued(
+    m: &Arc<Manager>,
+    session_id: &str,
+    request_id: String,
+    target: &str,
+) -> Result<(), Failure> {
+    {
+        let local = m.local.lock().unwrap();
+        let Some(session) = local.sessions.get(session_id) else {
+            return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
+        };
+        if is_protected_prompt(session, target) {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "Initial or handoff prompt cannot be deleted from the queue.",
+            ));
+        }
+    }
+    let _ = m
+        .command(
+            session_id,
+            request_id,
+            "cancel",
+            json!({"target_request_id": target}),
+        )
+        .map_err(session_failure)?;
+    Ok(())
+}
+
+/// Pending queued prompts of a local Core session, with Cloudroom's own instructions stripped.
+pub(super) fn session_queue_json(session: &Session) -> Value {
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for id in &session.queue {
+        if !seen.insert(id.as_str()) || !is_queued_follow_up(session, id) {
+            continue;
+        }
+        let raw = super::prompt::latest(&session.prompts, &session.receipts, id)
+            .map(super::prompt::text)
+            .unwrap_or_default();
+        let text: String = super::prompt::visible_text(&raw)
+            .chars()
+            .take(4_000)
+            .collect();
+        let sent = session
+            .receipts
+            .get(id)
+            .and_then(|r| r.input["sent"].as_u64());
+        let mut entry = json!({
+            "id": id,
+            "text": text,
+            "pausedByStop": session.queue_paused,
+        });
+        if let Some(sent) = sent {
+            entry["createdAt"] = json!(sent);
+        }
+        items.push(entry);
+    }
+    json!({
+        "state": session.state,
+        "paused": session.queue_paused,
+        "queuedMessages": items,
+        "truncated": false,
+    })
+}
+
+/// Cancels every pending queued prompt on a local Core session, skipping any that started concurrently.
+pub(super) fn clear_session_queue(
+    m: &Arc<Manager>,
+    session_id: &str,
+    request_prefix: &str,
+) -> Result<Value, Failure> {
+    let pending: Vec<String> = {
+        let local = m.local.lock().unwrap();
+        let Some(session) = local.sessions.get(session_id) else {
+            return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
+        };
+        let mut seen = HashSet::new();
+        session
+            .queue
+            .iter()
+            .filter(|id| seen.insert(id.as_str()) && is_queued_follow_up(session, id))
+            .cloned()
+            .collect()
+    };
+    let mut deleted = Vec::new();
+    for (index, target) in pending.into_iter().enumerate() {
+        let req_id = format!("{request_prefix}_{index}");
+        match m.command(
+            session_id,
+            req_id,
+            "cancel",
+            json!({"target_request_id": target}),
+        ) {
+            Ok(_) => deleted.push(target),
+            Err(super::Error::Conflict(
+                "queued message is no longer pending" | "queued message is already being sent",
+            )) => continue,
+            Err(error) => return Err(session_failure(error)),
+        }
+    }
+    Ok(json!({ "deleted": deleted, "count": deleted.len() }))
 }
 
 /// A message for this session from a related thread in another sandbox. A retried request does nothing new.
@@ -554,6 +680,26 @@ async fn receive(
             let receipt = (m.compact_then(&id, request, then)).map_err(session_failure)?;
             let note = compact_note(&receipt);
             return Ok(Json(json!({"id":id,"state":receipt.state,"note":note})));
+        }
+        "queue_list" => {
+            let local = m.local.lock().unwrap();
+            let Some(session) = local.sessions.get(&id) else {
+                return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
+            };
+            return Ok(Json(session_queue_json(session)));
+        }
+        "queue_delete" => {
+            let target = input
+                .target_request_id
+                .filter(|t| !t.is_empty() && t.len() <= 120)
+                .ok_or_else(|| bad("invalid target_request_id"))?;
+            delete_session_queued(&m, &id, request, &target)?;
+            return Ok(Json(json!({"id": id, "deleted": target})));
+        }
+        "queue_clear" => {
+            let mut cleared = clear_session_queue(&m, &id, &request)?;
+            cleared["id"] = json!(id);
+            return Ok(Json(cleared));
         }
         // Like `thread archive --self`: the app archives it whenever it next reads the thread.
         "archive" => {
@@ -2514,5 +2660,52 @@ mod tests {
         assert_eq!(shown("asleep", Some("archived"), false, true), "archived");
         assert_eq!(shown("asleep", Some("archived"), false, false), "asleep");
         assert_eq!(shown("asleep", Some("replied"), false, false), "asleep");
+    }
+
+    /// `room-cli thread queue list|clear` (#4950): only pending follow-ups show, without Cloudroom's own instructions;
+    /// the first prompt, a teleport handoff, the running prompt and a cancelled one never do.
+    #[test]
+    fn queue_lists_only_pending_follow_ups_without_hidden_instructions() {
+        let receipt = |id: &str, input: Value| super::super::Receipt {
+            request_id: id.into(),
+            command: "prompt".into(),
+            input,
+            state: "accepted".into(),
+            model: None,
+            provider: None,
+            workspace: None,
+            error: None,
+        };
+        let mut session = Session {
+            first_prompt: Some("first".into()),
+            current_request: Some("running".into()),
+            queue: ["first", "handoff", "running", "follow", "follow"]
+                .map(String::from)
+                .to_vec(),
+            ..Session::default()
+        };
+        for (id, input) in [
+            ("first", json!({"text": "start"})),
+            (
+                "handoff",
+                json!({"text": "moved", "teleport_handoff": true}),
+            ),
+            ("running", json!({"text": "busy"})),
+            (
+                "follow",
+                json!({"text": "next<cloudroom_custom_instructions>secret</cloudroom_custom_instructions>", "sent": 7}),
+            ),
+        ] {
+            session.receipts.insert(id.into(), receipt(id, input));
+        }
+        let listed = session_queue_json(&session);
+        let items = listed["queuedMessages"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{listed}");
+        assert_eq!(items[0]["id"], "follow");
+        assert_eq!(items[0]["text"], "next");
+        assert_eq!(items[0]["createdAt"], 7);
+        assert!(is_protected_prompt(&session, "first"));
+        assert!(is_protected_prompt(&session, "handoff"));
+        assert!(!is_queued_follow_up(&session, "running"));
     }
 }

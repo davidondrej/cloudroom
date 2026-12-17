@@ -25,10 +25,10 @@ import { V175_RUN_REASON, type CallRow, type RunRow, type WorkflowStore } from "
 const MAX_NOTIFICATION_ATTEMPTS = 5;
 const WORKFLOW_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-const VALID_REASONING = new Set(["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra"]);
+const VALID_REASONING = new Set(["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra", "persistent"]);
 const VALID_PERMISSIONS = new Set(["accept-edits", "auto", "full"]);
 
-type ReasoningEnum = "none" | "low" | "medium" | "high" | "xhigh" | "ultracode" | "max" | "ultra";
+type ReasoningEnum = "none" | "low" | "medium" | "high" | "xhigh" | "ultracode" | "max" | "ultra" | "persistent";
 type PermissionEnum = "accept-edits" | "auto" | "full";
 
 export interface SourceInput {

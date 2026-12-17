@@ -363,6 +363,9 @@ export interface CloudAutomation {
   secrets?: string[] | null;
   /** Whether a fresh-thread Cloud loop's runs and script sandbox may use `room-cli mac`, decoupled from `secrets`. */
   allow_mac?: boolean | null;
+  /** The one computer its runs use for Mac commands, and whether it is this one (null: this one can't be). `name` is null
+   *  until it has one. */
+  computer?: { name: string | null; here?: boolean | null };
   /** Keeps its exact model instead of its family's newest (--pin-model, ADR 20261214-222358). */
   pin_model?: boolean;
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): it runs no agent, its `prompt` holds Jev's questions
@@ -391,7 +394,7 @@ export interface CloudLoopRun {
   actions: string[] | null;
 }
 /** `harness` is Core's harness name or the app's provider ID; only fresh-thread loops pick an agent. */
-export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null; fallback?: boolean };
+export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; computer?: "this"; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null; fallback?: boolean };
 /** Webhook events the website holds for one Local webhook loop on this Mac (ADR 0262). Ack the batch once its run starts. */
 export interface CloudHookBatch {
   local: string;
@@ -419,8 +422,8 @@ export type CloudAutomationRequest =
   | { action: "hook" | "unhook"; local: string }
   | { action: "events"; local: string[] }
   | { action: "ack"; batches: string[] }
-  // Loops at plan limits: read or set stop-at-limit (ADR 0292), fallback, and the agents loops fall back to, in order.
-  | { action: "settings"; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudAutomationFields["agents"] }
+  // Loops at plan limits (ADR 0292, 0345) and opt-in soft-refusal fallback (ADR 20261217-090337).
+  | { action: "settings"; cached?: boolean; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudAutomationFields["agents"]; refusal_fallback?: "off" | "uncensored" | "gemini" }
   // A Cloud loop run's `room-cli loop report` from its thread that Teleport to Local moved here (#3566); `next` is --next in ms.
   | {
       action: "report";
@@ -433,7 +436,7 @@ export type CloudAutomationRequest =
     }
   // Loop run records (ADR 0298): a Local loop run's `room-cli loop report`, saved with Cloud runs.
   | { action: "report"; local: string; run: string; thread: string; name: string; started_at: string; outcome: string; confidence: string; reason: string; actions: string[] };
-export type CloudAutomationResponse = { connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudLoopAgent[]; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
+export type CloudAutomationResponse = { connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudLoopAgent[]; refusal_fallback?: "off" | "uncensored" | "gemini"; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
 /** Weighted tokens the listed threads used since `threadsSince`, and all of the provider's threads since `totalSince`. */
 export type TokenUsageRequest = { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number };
 export type TokenUsageResponse = { total: number; threads: Record<string, number> };
@@ -491,6 +494,26 @@ export interface CloudAccountSwitch { from: string; to: string }
 
 export interface ClaudeAccountInput { action?: "login" | "cancel" | "complete" | "setup-token" | "key" | "token"; requestId?: string; code?: string; state?: string; apiKey?: string; token?: string; plan?: string; follow?: boolean; switched?: CloudAccountSwitch }
 
+export type AntigravityAuthInput =
+  | { action: "status" }
+  | { action: "refresh" }
+  | { action: "disconnect" }
+  | { action: "begin"; requestId: string }
+  | { action: "complete"; ticket: string; code: string }
+  | { action: "cancel"; ticket: string }
+  | { action: "key"; requestId: string; apiKey: string };
+
+export interface AntigravityAuthResult {
+  connected?: boolean;
+  email?: string | null;
+  catalog?: string | null;
+  refreshDue?: boolean;
+  url?: string;
+  ticket?: string;
+  cancelled?: boolean;
+  restart?: boolean;
+}
+
 export interface CloudroomArea {
   claudeAuth(input?: ClaudeAccountInput, signal?: AbortSignal): Promise<CloudroomCodexAuth>;
   /** Lists, signs in, selects, renames, orders, or removes Codex accounts. `list` answers `{ signedIn, accounts }`,
@@ -505,6 +528,8 @@ export interface CloudroomArea {
   cursorAccount(input: { requestId: string; apiKey: string | null; follow?: boolean; switched?: CloudAccountSwitch }): Promise<CloudroomCodexAuth>;
   /** The Accounts plugin's Antigravity account in use becomes the Cloud login. */
   antigravityAccount(input: { oauth: Record<string, unknown>; switched?: CloudAccountSwitch }): Promise<{ connected?: boolean; email?: string | null; catalog?: string | null }>;
+  /** Cloud Antigravity login status and sign-in actions (Google OAuth, Gemini API key, disconnect). */
+  antigravityAuth(input: AntigravityAuthInput, signal?: AbortSignal): Promise<AntigravityAuthResult>;
   /** Current Cloud Antigravity login state (non-secret). */
   antigravityStatus(signal?: AbortSignal): Promise<{ connected?: boolean; email?: string | null }>;
   piApiKey(provider: string, apiKey: string): Promise<{ providers: string[] }>;
@@ -538,6 +563,7 @@ export interface CloudroomArea {
   addGithubRepo(input: { repo: string; verify?: boolean }): Promise<{ projectId: string }>;
   /** Another project a new thread's prompt looks like it belongs in, or null. */
   projectSuggestion(input: { prompt: string; projectId: string }, signal?: AbortSignal): Promise<{ projectId: string | null }>;
+  refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
   promptSuggestionEvent(input: { threadId: string; action: "shown" | "accepted" }): Promise<{ ok: boolean }>;
   /** A skill to save, when this thread just finished a job the user keeps repeating (docs/scopes/skill-suggestions.md). */
@@ -768,7 +794,7 @@ export type NativeSessionBatch =
   | { conductorApp: boolean };
 
 export interface SessionImportResult {
-  imported: { harness: NativeSession["harness"]; id: string; threadId: string; title: string }[];
+  imported: { harness: NativeSession["harness"]; id: string; threadId: string; projectId: string; title: string }[];
   skipped: { harness: NativeSession["harness"]; id: string; title: string; reason: string }[];
 }
 
@@ -801,6 +827,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     cursorApiKey: (requestId, apiKey) => transport.readJson(request("/cursor/key", { requestId, apiKey })) as Promise<CloudroomCodexAuth>,
     cursorAccount: (input) => transport.readJson(request("/cursor/account", input)) as Promise<CloudroomCodexAuth>,
     antigravityAccount: (input) => transport.readJson(request("/antigravity", { action: "sync", ...input })) as Promise<{ connected?: boolean; email?: string | null; catalog?: string | null }>,
+    antigravityAuth: (input, signal) => transport.readJson(request("/antigravity", input, signal)) as Promise<AntigravityAuthResult>,
     antigravityStatus: (signal) => transport.readJson(request("/antigravity", { action: "status" }, signal)) as Promise<{ connected?: boolean; email?: string | null }>,
     piApiKey: (provider, apiKey) => transport.readJson(request("/pi/key", { provider, apiKey })) as Promise<{ providers: string[] }>,
     codexAuth: (signal) => transport.readJson(request("/codex", undefined, signal)) as Promise<CloudroomCodexAuth>,
@@ -815,6 +842,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     addGitlabRepo: (input) => transport.readJson(request("/repo-suggestions/gitlab",input)) as Promise<{projectId:string}>,
     addGithubRepo: (input) => transport.readJson(request("/repo-suggestions/github", input)) as Promise<{ projectId: string }>,
     projectSuggestion: (input, signal) => transport.readJson(request("/project-suggestion", input, signal)) as Promise<{ projectId: string | null }>,
+    refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
     promptSuggestionEvent: (input) => transport.readJson(request("/prompt-suggestion/event", input)) as Promise<{ ok: boolean }>,
     skillSuggestion: (input, signal) => transport.readJson(request("/skill-suggestion", input, signal)) as Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>,

@@ -53,7 +53,7 @@ export default function plugin(room: RoomPluginApi) {
       supportsThreadArchive: true,
       supportsThreadRename: true,
       permissionModes: ["accept-edits", "auto", "full"],
-      reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     },
     reasoningLevels: [
       { id: "low", label: "Low" },
@@ -65,6 +65,11 @@ export default function plugin(room: RoomPluginApi) {
         id: "ultra",
         label: "Ultra",
         description: "Max effort plus automatic task delegation.",
+      },
+      {
+        id: "persistent",
+        label: "Persistent",
+        description: "Keep working for hours on one request. May use more tokens.",
       },
     ],
     serviceTiers: [

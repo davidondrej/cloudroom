@@ -557,8 +557,10 @@ export function createRpcHandlers(
         trackScan("start_failed", { reason: month === 0 ? "threads" : "threads_hour", kind, ...source });
         const reset = Date.parse(usage?.resetsAt ?? "");
         const when = month > 0 ? "in about an hour (Free starts 5 Cloud threads an hour)"
-          : Number.isFinite(reset) ? `after ${new Date(reset).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : "when they reset";
-        throw new Error(`Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: try again ${when}, or upgrade at https://www.cloudroom.dev/billing`);
+          : Number.isFinite(reset) ? `after ${new Date(reset).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : null;
+        throw new Error(when
+          ? `Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: try again ${when}, or upgrade at https://www.cloudroom.dev/billing`
+          : "Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: add credits or upgrade at https://www.cloudroom.dev/billing");
       }
       const free = readers === null ? "" : ` Free plan: at most ${readers} readers, and Local loops.`;
       const [claude, codex] = await Promise.all([

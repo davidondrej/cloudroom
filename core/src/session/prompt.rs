@@ -619,6 +619,7 @@ impl Transcript {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_markdown(
         &self,
         prompts: &BTreeMap<String, PromptState>,
@@ -627,6 +628,7 @@ impl Transcript {
         before_target: Option<&str>,
         history_chars: usize,
         tail_chars: usize,
+        omit_last_reply: bool,
     ) -> io::Result<Option<(String, String)>> {
         let end = if let Some(target) = before_target {
             let cut = self
@@ -667,7 +669,7 @@ impl Transcript {
         if entries.is_empty() && before.is_empty() {
             return Ok(None);
         }
-        let blocks: Vec<String> = before
+        let mut blocks: Vec<String> = before
             .into_iter()
             .chain(entries.iter().filter_map(|entry| match entry {
                 TranscriptEntry::Prompt { turn } => {
@@ -684,6 +686,16 @@ impl Transcript {
                 }
             }))
             .collect();
+        if omit_last_reply
+            && blocks
+                .last()
+                .is_some_and(|block| block.starts_with("## Agent\n\n"))
+        {
+            blocks.pop();
+        }
+        if blocks.is_empty() {
+            return Ok(None);
+        }
         // Newest first until the limit; a single block longer than what's left keeps its end.
         let fit = |limit: usize| {
             let (mut kept, mut size) = (Vec::new(), 0);

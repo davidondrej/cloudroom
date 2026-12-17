@@ -97,3 +97,20 @@ it("hides the email in the settings account menu and on the Account page while S
     window.localStorage.removeItem("cloudroom.streamer-mode");
   }
 });
+it("offers Delete account in the native app only, opening the website's in the system browser (#4748)", async () => {
+  vi.mocked(sdk.projects.list).mockResolvedValue([]);
+  vi.mocked(sdk.cloudroom.status).mockResolvedValue({ ...signedOut, account: { id: "account", email: "member@example.invalid" }, error: null });
+  mount();
+  await screen.findAllByText("member@example.invalid");
+  expect(screen.queryByRole("button", { name: "Delete account" })).toBeNull();
+  cleanup();
+  const openExternal = vi.fn();
+  Object.defineProperty(window, "cloudroomNative", { value: { version: 1, platform: "android", openExternal }, configurable: true });
+  try {
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete account" }));
+    expect(openExternal).toHaveBeenCalledWith("https://www.cloudroom.dev/settings?from=delete#delete-account");
+  } finally {
+    delete (window as { cloudroomNative?: unknown }).cloudroomNative;
+  }
+});

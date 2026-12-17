@@ -3655,3 +3655,143 @@ it("keeps a canonical disclosure ID when completed reasoning gains a delegation 
   });
   expect(completed?.id).not.toBe(live.activeThinking?.id);
 });
+
+it("flushes buffered command output alongside unclosed tool starts and marks each interrupted turn with its own timestamp", () => {
+  const turn1 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-1",
+  });
+  const turn2 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-2",
+  });
+  const rows = buildTimelineRows(
+    fromRows([
+      turn1.turnStarted({ seq: 1, createdAt: 100 }),
+      turn1.toolCallStarted({
+        seq: 2,
+        createdAt: 101,
+        itemId: "tc-unclosed",
+        tool: "Write",
+      }),
+      turn1.commandStarted({
+        seq: 3,
+        createdAt: 102,
+        itemId: "cmd-1",
+        command: "echo hi",
+      }),
+      turn1.commandOutputDelta({
+        seq: 4,
+        createdAt: 103,
+        itemId: "cmd-1",
+        delta: "partial-no-newline",
+      }),
+      turn1.turnCompleted({ seq: 5, createdAt: 150, status: "interrupted" }),
+      turn2.turnStarted({ seq: 6, createdAt: 200 }),
+      turn2.toolCallStarted({
+        seq: 7,
+        createdAt: 201,
+        itemId: "tc-2",
+        tool: "Write",
+      }),
+      turn2.turnCompleted({ seq: 8, createdAt: 250, status: "failed" }),
+    ]),
+    "active",
+  );
+  const workRows = rows.flatMap((row) =>
+    row.kind === "turn" ? (row.children ?? []) : [row],
+  );
+  const cmd = workRows.find(
+    (row) =>
+      row.kind === "work" &&
+      row.workKind === "command" &&
+      row.callId === "cmd-1",
+  );
+  const tc1 = workRows.find(
+    (row) =>
+      row.kind === "work" &&
+      row.workKind === "tool" &&
+      row.callId === "tc-unclosed",
+  );
+  const tc2 = workRows.find(
+    (row) =>
+      row.kind === "work" && row.workKind === "tool" && row.callId === "tc-2",
+  );
+  expect(cmd).toMatchObject({
+    output: "partial-no-newline",
+    status: "interrupted",
+    completedAt: 150,
+  });
+  expect(tc1).toMatchObject({ status: "interrupted", completedAt: 150 });
+  expect(tc2).toMatchObject({ status: "interrupted", completedAt: 250 });
+});
+
+it("splits a spanning turn at external human-user boundaries via sorted binary search", () => {
+  const turn1 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-1",
+  });
+  const turn2 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-2",
+  });
+  const rows = buildTimelineRows(
+    fromRows([
+      turn1.turnStarted({ seq: 1, createdAt: 100 }),
+      turn1.toolCallStarted({
+        seq: 2,
+        createdAt: 101,
+        itemId: "tc-1",
+        tool: "Write",
+      }),
+      turn1.assistantCompleted({
+        seq: 3,
+        createdAt: 102,
+        itemId: "msg-1",
+        text: "Before boundary",
+      }),
+      turn2.clientTurnRequested({
+        seq: 4,
+        createdAt: 103,
+        requestId: "creq_23456789ab",
+        text: "Interleaved prompt",
+      }),
+      turn1.toolCallStarted({
+        seq: 5,
+        createdAt: 104,
+        itemId: "tc-2",
+        tool: "Write",
+      }),
+      turn1.assistantCompleted({
+        seq: 6,
+        createdAt: 105,
+        itemId: "msg-2",
+        text: "After boundary",
+      }),
+      turn1.turnCompleted({ seq: 7, createdAt: 106, status: "completed" }),
+      turn2.turnStarted({ seq: 8, createdAt: 107 }),
+      turn2.inputAccepted({
+        seq: 9,
+        createdAt: 108,
+        clientRequestId: "creq_23456789ab",
+      }),
+      turn2.assistantCompleted({
+        seq: 10,
+        createdAt: 109,
+        itemId: "msg-3",
+        text: "Second reply",
+      }),
+      turn2.turnCompleted({ seq: 11, createdAt: 110, status: "completed" }),
+    ]),
+    "idle",
+  );
+  const conversationTexts = rows
+    .filter((row) => row.kind === "conversation")
+    .map((row) => `${row.role}:${row.text}`);
+  expect(conversationTexts).toEqual([
+    "assistant:Before boundary",
+    "user:Interleaved prompt",
+    "assistant:After boundary",
+    "assistant:Second reply",
+  ]);
+});

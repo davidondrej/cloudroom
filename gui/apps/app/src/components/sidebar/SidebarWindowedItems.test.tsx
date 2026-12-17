@@ -203,6 +203,36 @@ describe("SidebarWindowedItems", () => {
     ).toHaveLength(3);
   });
 
+  it("measures rows only down to the margin and mounts a row reordered into view", () => {
+    let rowReads = 0;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(
+      function (this: HTMLElement) {
+        if (!this.hasAttribute("data-sidebar-windowed-item")) {
+          return VIEWPORT_RECT;
+        }
+        rowReads += 1;
+        const index = [...(this.parentElement?.children ?? [])].indexOf(this);
+        return new DOMRect(0, index * 30, 300, 30);
+      },
+    );
+    const keys = Array.from({ length: 100 }, (_, index) => `k${index}`);
+    const tree = (itemKeys: string[]) => (
+      <SidebarWindowedItems
+        itemKeys={itemKeys}
+        estimateRows={() => 1}
+        renderItem={(index) => <span data-testid={`real-${itemKeys[index]}`} />}
+      />
+    );
+    const { rerender } = render(tree(keys));
+    // 500px viewport + 720px margin: rows 0-40 mount, row 41 ends the scan.
+    expect(screen.getByTestId("real-k40")).toBeTruthy();
+    expect(screen.queryByTestId("real-k41")).toBeNull();
+    expect(rowReads).toBe(42);
+
+    rerender(tree(["k99", ...keys.slice(0, 99)]));
+    expect(screen.getByTestId("real-k99")).toBeTruthy();
+  });
+
   it("realizes every row when no scroll container can be found", () => {
     sidebarMocks.scrollElementRef = { current: null };
 

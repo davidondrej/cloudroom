@@ -39,7 +39,7 @@ Schedules:
 Agent execution:
 
   --prompt <text> --provider <id> --model <model>
-  [--reasoning <none|low|medium|high|xhigh|ultracode|max|ultra>]
+  [--reasoning <none|low|medium|high|xhigh|ultracode|max|ultra|persistent>]
   [--service-tier <default|fast>]
   [--permission-mode <accept-edits|auto|full>]
   [--environment <environment-id|path> | --new-environment worktree]

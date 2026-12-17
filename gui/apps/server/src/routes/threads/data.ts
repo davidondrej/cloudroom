@@ -6,10 +6,11 @@ import {
 } from "../../services/cloudroom/teleport-local.js";
 import { extractThreadContextWindowUsage } from "@cloudroom/thread-view";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
-import { clearTimelineOrderingContextCache } from "../../services/threads/timeline-context-order.js";
+import { forgetTimelineOrderingContext } from "../../services/threads/timeline-context-order.js";
 import path from "node:path";
 import {
   getAppSettings,
+  getThread,
   getThreadPluginMetadata,
   patchThreadPluginMetadata,
   getLatestCompletedThreadContextClearSequence,
@@ -23,7 +24,6 @@ import {
 import type { Hono } from "hono";
 import {
   LEGACY_CHAT_FILE_COPIES_FOLDER,
-  DEFAULT_COMPLETED_TURN_DISPLAY,
   PROMPT_HISTORY_ENTRY_LIMIT,
   threadEventItemTypeValues,
   threadEventTypeSchema,
@@ -93,7 +93,10 @@ import {
   createThreadTimelineCache,
 } from "../../services/threads/timeline-cache.js";
 import { createTimelineLatestRowsCache } from "../../services/threads/timeline-latest-rows-cache.js";
-import { forgetLatestTimelineSelections } from "../../services/threads/timeline-selection-memo.js";
+import {
+  forgetLatestTimelineSelections,
+  hasTimelineSelectionMemoEntry,
+} from "../../services/threads/timeline-selection-memo.js";
 import {
   DEFAULT_MAX_INLINE_OUTPUT_CHARS,
   truncateTimelineResponseOutputs,
@@ -142,15 +145,9 @@ function resolveThreadProviderDisplayName(
 }
 
 function resolveThreadCompletedTurnDisplay(
-  deps: Pick<AppDeps, "providerRegistry">,
   settings: AppSettings,
-  providerId: string,
 ): CompletedTurnDisplay {
-  return (
-    settings.providerCompletedTurnDisplay[providerId] ??
-    deps.providerRegistry.get(providerId)?.info.completedTurnDisplay ??
-    DEFAULT_COMPLETED_TURN_DISPLAY
-  );
+  return settings.collapseFinishedTurns ? "collapse" : "flat";
 }
 
 function validateFilePath(filePath: string): void {
@@ -401,15 +398,32 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   const timelineLatestRowsCache = createTimelineLatestRowsCache();
   let timelineInvalidationEpoch = 0;
   deps.hub.onChangedMessage((message) => {
-    if (
-      message.entity === "thread" &&
-      message.changes.includes("history-rewritten")
-    ) {
+    if (message.entity !== "thread") {
+      return;
+    }
+    const shouldEvict =
+      message.changes.includes("history-rewritten") ||
+      message.changes.includes("thread-deleted") ||
+      (message.changes.includes("archived-changed") &&
+        message.metadata?.archived === true);
+    if (shouldEvict) {
       timelineInvalidationEpoch += 1;
-      clearTimelineOrderingContextCache(deps.db);
+      forgetTimelineOrderingContext(deps.db, message.id);
       forgetLatestTimelineSelections(deps.db, message.id);
       timelineCache.invalidateThread(message.id);
       timelineLatestRowsCache.invalidateThread(message.id);
+      return;
+    }
+    if (message.changes.includes("status-changed")) {
+      const status = message.metadata?.statusChange?.status;
+      if (
+        status !== undefined
+          ? status !== "active"
+          : hasTimelineSelectionMemoEntry(deps.db, message.id) &&
+            getThread(deps.db, message.id)?.status !== "active"
+      ) {
+        forgetLatestTimelineSelections(deps.db, message.id);
+      }
     }
   });
   const slowTimelineBuildLogger = createSlowThreadTimelineBuildLogger({
@@ -496,11 +510,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     );
     const settings = getAppSettings(deps.db);
     const includeDiagnosticOperations = settings.showDiagnosticEvents;
-    const completedTurnDisplay = resolveThreadCompletedTurnDisplay(
-      deps,
-      settings,
-      thread.providerId,
-    );
+    const completedTurnDisplay = resolveThreadCompletedTurnDisplay(settings);
     const hasJournal = Boolean(deps.historyStore?.hasHistory(thread.id));
     const maxSeq = Math.max(
       getLatestThreadSequence(deps.db, { threadId: thread.id }),
@@ -623,9 +633,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     );
     const outlineOptions = {
       completedTurnDisplay: resolveThreadCompletedTurnDisplay(
-        deps,
         getAppSettings(deps.db),
-        thread.providerId,
       ),
       maxSeq,
       ...(providerDisplayName === undefined ? {} : { providerDisplayName }),
@@ -682,11 +690,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     const settings = getAppSettings(deps.db);
     const detailArgs = {
       beforeCursor: query.beforeCursor,
-      completedTurnDisplay: resolveThreadCompletedTurnDisplay(
-        deps,
-        settings,
-        thread.providerId,
-      ),
+      completedTurnDisplay: resolveThreadCompletedTurnDisplay(settings),
       includeDiagnosticOperations: settings.showDiagnosticEvents,
       providerDisplayName: resolveThreadProviderDisplayName(
         deps,

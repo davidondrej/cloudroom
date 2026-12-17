@@ -89,22 +89,11 @@ export class CloudLifecycle {
         if (!stillArchived()) return;
         const effects: Promise<unknown>[] = [];
         if (last && !coreInUse(this.rt.host.db, saved.coreUrl)) {
-          effects.push((async () => {
-            for (let tries = 1; ; tries++) {
-              if (!stillArchived() || coreInUse(this.rt.host.db, saved.coreUrl)) return;
-              try {
-                await this.rt.sandboxes.archive(sandbox);
-                if (stillArchived()) this.rt.sync.archivedOnWebsite(sandbox, true);
-                return;
-              } catch (error) {
-                if (!(error instanceof CloudroomConnectionError) || tries >= 15 || this.rt.stopped) {
-                  this.rt.host.warn("The thread's sandbox could not be archived; it sleeps on its own", error, { threadId });
-                  return;
-                }
-              }
-              await new Promise((resolve) => setTimeout(resolve, 2_000).unref());
-            }
-          })());
+          effects.push(this.rt.sync.archiveOnWebsite(sandbox, {
+            fastTries: 15,
+            stillWanted: () => stillArchived() && !coreInUse(this.rt.host.db, saved.coreUrl),
+            onWarn: (error) => this.rt.host.warn("The thread's sandbox could not be archived; will retry", error, { threadId }),
+          }));
         } else if (sandbox !== threadId && session) {
           effects.push(this.archiveShared(saved, true));
         }
@@ -184,6 +173,7 @@ export class CloudLifecycle {
     const restore = { at: Infinity }, entry = this.rt.state(sandbox), before = entry.restore;
     entry.restore = restore;
     if (!retry) entry.undo = threadId;
+    void this.rt.sync.cancelArchive(sandbox);
     let skipped = false;
     try {
       await this.rt.inArchiveOrder(sandbox, async () => {
@@ -245,9 +235,12 @@ export class CloudLifecycle {
     for (const { id } of own) this.rt.detach(id);
     this.archiving = this.archiving.then(async () => {
       for (const { id, session } of own) {
-        await this.rt.sandboxes.archive(id).catch((error: unknown) => this.rt.host.warn("A deleted project's Cloud thread could not be archived", error, { threadId: id }));
+        await this.rt.sync.archiveOnWebsite(id, {
+          fromProjectDelete: true,
+          onWarn: (error) => this.rt.host.warn("A deleted project's Cloud thread could not be archived; will retry", error, { threadId: id }),
+        });
         if (session) await this.rt.sandboxes.automations({ action: "archived", thread: id, session }).catch((error: unknown) => this.rt.host.warn("The thread's cloud automations could not be paused", error, { threadId: id }));
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        await new Promise((resolve) => setTimeout(resolve, 1_000).unref());
       }
     });
   }
@@ -495,7 +488,7 @@ export class CloudLifecycle {
   /** ADR 0211: a new Core session in the old session's folder. A thread whose agent never started (a side chat, or a
    *  failed first start, say on a missing login) switches right in SQLite; there is no session to move yet.
    *  Returns true when the switch already restarted the thread's failed first prompt on the new agent. */
-  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
     const saved = binding(this.rt.host.db, thread.id);
     const initial = command(this.rt.host.db, `first_${thread.id}`);
     // A fork's start copies its source's session, so it keeps that agent.
@@ -585,7 +578,7 @@ export class CloudLifecycle {
    *  its loops, and closes the old session. Older Cores start a new session here, and the app sends its own history. */
   private async restartSession(
     thread: Thread,
-    target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; workspace?: { workspace: string; workspace_name?: string }; projectId?: string; refusal: string },
+    target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean; workspace?: { workspace: string; workspace_name?: string }; projectId?: string; refusal: string },
     prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>,
     apply: (tx: DbTransaction, started: { sessionId: string; startRequestId: string; reasoning: string }) => void,
     onStep?: (step: string) => void,
@@ -653,7 +646,8 @@ export class CloudLifecycle {
       const ids = roomIds(capabilities, thread.id, target.projectId ?? thread.projectId);
       if (continues.value) {
         onStep?.("continue");
-        const started = await client.continueSession(startRequestId, CLOUD_HARNESSES[target.providerId], oldSession, { model, reasoning, ...(provider ? { provider } : {}), ...workspace, ...ids }).catch((error: unknown) => {
+        const omit = target.omitLastReply && feature(capabilities, "continue_omit_last_reply") ? { omit_last_reply: true } : {};
+        const started = await client.continueSession(startRequestId, CLOUD_HARNESSES[target.providerId], oldSession, { model, reasoning, ...(provider ? { provider } : {}), ...workspace, ...ids, ...omit }).catch((error: unknown) => {
           throw new ApiError(error instanceof CloudroomError && error.status === 409 ? 409 : 503, "cloudroom_switch", `${HARNESS_NAMES[target.providerId as CloudProvider]} couldn't take over in Cloud, so this thread wasn't changed. ${publicError(error)}`);
         });
         if (started.pending) throw new ApiError(409, "cloudroom_switch_pending", "The switch is still finishing in Cloud. This thread shows the new agent once it's done.");

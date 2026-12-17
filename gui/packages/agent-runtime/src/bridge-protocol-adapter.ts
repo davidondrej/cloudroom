@@ -123,10 +123,19 @@ function toBridgeWireOptions(
     approvalReviewer,
     permissionEscalation,
   } = options;
-  const providerOptions = {
+  const providerOptions: Record<string, unknown> = {
     ...staticProviderOptions,
     ...options.providerOptions,
   };
+  // Each thread's sandbox writes only its own storage folder, never another thread's.
+  const threadStorage = envVars?.ROOM_THREAD_STORAGE;
+  if (threadStorage) {
+    const roots = providerOptions.additionalWorkspaceWriteRoots;
+    providerOptions.additionalWorkspaceWriteRoots = [
+      ...(Array.isArray(roots) ? roots : []),
+      threadStorage,
+    ];
+  }
   return {
     ...(model !== undefined ? { model } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),

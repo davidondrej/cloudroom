@@ -50,6 +50,7 @@ import {
 import {
   selectPostTurnSwitchRowsFromTail,
   THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+  toConversationOutlinePreview,
   toThreadEventWithMeta,
 } from "./timeline.js";
 
@@ -58,7 +59,6 @@ const CONTEXT_USAGE_TYPES = new Set<ThreadEventType>([
   "thread/contextWindowUsage/updated",
   "thread/compacted",
 ]);
-const OUTLINE_PREVIEW_MAX_CHARS = 200;
 const CONTEXT_USAGE_HISTORY_MAX_TURNS = 40;
 
 function toMetaEvent(row: StoredEventRow): ThreadEventWithMeta {
@@ -528,11 +528,7 @@ export function buildThreadConversationOutlineFromJournal(
   const items: ThreadConversationOutlineItem[] = [];
   for (const row of timeline.rows) {
     if (row.kind !== "conversation") continue;
-    const normalized = row.text.replace(/\s+/gu, " ").trim();
-    const preview =
-      normalized.length <= OUTLINE_PREVIEW_MAX_CHARS
-        ? normalized
-        : normalized.slice(0, OUTLINE_PREVIEW_MAX_CHARS).trimEnd();
+    const preview = toConversationOutlinePreview(row.text);
     const imageCount = row.attachments
       ? row.attachments.webImages + row.attachments.localImages
       : 0;

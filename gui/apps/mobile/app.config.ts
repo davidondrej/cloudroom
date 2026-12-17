@@ -1,11 +1,13 @@
 // The Cloudroom iOS and Android app (phone roadmap Phase 5): a WebView around the phone app, plus what only native
 // code can do. The app reads its addresses from here (expo-constants), so the JS and Info.plist always agree.
 import type { ExpoConfig } from "expo/config";
+import { AndroidConfig, withAndroidManifest, type ConfigPlugin } from "expo/config-plugins";
 
 // The phone app the WebView shows, and the website whose /m signs the app in. Staging builds set both.
 const appUrl = process.env.CLOUDROOM_APP_URL || "https://app.cloudroom.run";
 const siteUrl = process.env.CLOUDROOM_SITE_URL || "https://www.cloudroom.dev";
 const appHost = new URL(appUrl).hostname;
+const appOrigin = new URL(appUrl).origin;
 // App-Bound Domains: the only way WKWebView runs service workers. An entry binds its whole registrable domain, so the
 // app checks the exact host itself (src/rules.ts). The sign-in page opens in the system browser, so it needs none.
 const appBound = appHost.endsWith(".cloudroom.run") ? "cloudroom.run" : appHost;
@@ -14,6 +16,14 @@ const version = "1.0.0";
 // Dev builds (CLOUDROOM_BUNDLE_ID=dev.cloudroom.app.dev) stay free-team friendly. Never sign with another team.
 const bundleId = process.env.CLOUDROOM_BUNDLE_ID || "dev.cloudroom.app";
 const release = bundleId === "dev.cloudroom.app";
+
+// Android checks the top frame in native code (patches/react-native-webview@14.0.1.patch, CloudroomTopFrame): JS
+// answers too late there. The patch reads the app's exact origin from this manifest entry.
+const withAppOrigin: ConfigPlugin = (config) =>
+  withAndroidManifest(config, (mod) => {
+    AndroidConfig.Manifest.addMetaDataItemToMainApplication(AndroidConfig.Manifest.getMainApplicationOrThrow(mod.modResults), "dev.cloudroom.APP_ORIGIN", appOrigin);
+    return mod;
+  });
 
 const config: ExpoConfig = {
   name: "Cloudroom",
@@ -51,7 +61,14 @@ const config: ExpoConfig = {
   },
   android: {
     package: bundleId,
+    // Play needs a higher one on each upload: scripts/android-build.sh passes Unix seconds.
+    versionCode: Number(process.env.CLOUDROOM_BUILD_NUMBER) || 1,
     permissions: ["RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "CAMERA"],
+    // React Native's template asks for drawing over other apps (a dev-menu need), which Play counts as sensitive, and
+    // expo-secure-store for biometrics, which the app never uses.
+    blockedPermissions: ["android.permission.SYSTEM_ALERT_WINDOW", "android.permission.USE_BIOMETRIC", "android.permission.USE_FINGERPRINT"],
+    // No Google backup: it would copy the WebView's session cookie to a new phone. Sign in again there.
+    allowBackup: false,
     softwareKeyboardLayoutMode: "resize",
     adaptiveIcon: { backgroundColor: "#457500", foregroundImage: "./assets/adaptive-foreground.png" },
     predictiveBackGestureEnabled: false,
@@ -69,4 +86,4 @@ const config: ExpoConfig = {
   },
 };
 
-export default config;
+export default withAppOrigin(config);

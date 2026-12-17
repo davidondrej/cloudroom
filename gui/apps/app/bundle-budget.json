@@ -47,8 +47,8 @@
     "`node scripts/why-eager.mjs --from=views/SplitWorkspaceRoute.tsx <package>`",
     "to print the static chain that pulled a package into the closure."
   ],
-  "maxBootBytes": 1722912,
-  "maxBootBrotliBytes": 429072,
+  "maxBootBytes": 1452509,
+  "maxBootBrotliBytes": 394830,
   "forbiddenBootPackages": [
     "@pierre/diffs",
     "@pierre/theming",
@@ -74,8 +74,62 @@
   },
   "routeClosures": {
     "SplitWorkspaceRoute": {
-      "maxBytes": 2268430,
-      "maxBrotliBytes": 605332,
+      "maxBytes": 115074,
+      "maxBrotliBytes": 27948,
+      "forbiddenPackages": [
+        "@pierre/diffs",
+        "@pierre/theming",
+        "@shikijs/core",
+        "@shikijs/engine-javascript",
+        "@shikijs/engine-oniguruma",
+        "@shikijs/langs",
+        "@shikijs/vscode-textmate",
+        "ghostty-web",
+        "katex",
+        "mermaid",
+        "oniguruma-to-es",
+        "shiki"
+      ]
+    },
+    "RootComposeView": {
+      "maxBytes": 1912297,
+      "maxBrotliBytes": 594457,
+      "forbiddenPackages": [
+        "@pierre/diffs",
+        "@pierre/theming",
+        "@shikijs/core",
+        "@shikijs/engine-javascript",
+        "@shikijs/engine-oniguruma",
+        "@shikijs/langs",
+        "@shikijs/vscode-textmate",
+        "ghostty-web",
+        "katex",
+        "mermaid",
+        "oniguruma-to-es",
+        "shiki"
+      ]
+    },
+    "ThreadDetailView": {
+      "maxBytes": 3230708,
+      "maxBrotliBytes": 953395,
+      "forbiddenPackages": [
+        "@pierre/diffs",
+        "@pierre/theming",
+        "@shikijs/core",
+        "@shikijs/engine-javascript",
+        "@shikijs/engine-oniguruma",
+        "@shikijs/langs",
+        "@shikijs/vscode-textmate",
+        "ghostty-web",
+        "katex",
+        "mermaid",
+        "oniguruma-to-es",
+        "shiki"
+      ]
+    },
+    "SplitThreadArea": {
+      "maxBytes": 3572673,
+      "maxBrotliBytes": 1067488,
       "forbiddenPackages": [
         "@pierre/diffs",
         "@pierre/theming",

@@ -96,7 +96,7 @@ import {
   CHRONOLOGICAL_CONTAINER_ID,
   compareByCreatedAtDescending,
   compareStandardThreads,
-  isThreadRunning,
+  sortsAsRunning,
   createSidebarProjectIdResolver,
   isSidebarProjectThread,
   NO_MACHINE_GROUP_KEY,
@@ -123,6 +123,7 @@ import {
 import {
   collapsedProjectIdsAtom,
   collapsedSidebarSectionIdsAtom,
+  ghostRowsAtom,
   sidebarChronologicalSortAtom,
   sidebarCollapsedThreadSectionsAtom,
   sidebarCollapsedMachinesAtom,
@@ -458,7 +459,7 @@ export function getSidebarThreadComparator(
     const comparison = base(left, right);
     if (
       normalizedSort === "updated" &&
-      isThreadRunning(left) !== isThreadRunning(right)
+      sortsAsRunning(left) !== sortsAsRunning(right)
     ) {
       return comparison;
     }
@@ -1053,6 +1054,7 @@ function ProjectModeSections({
     () => threads.filter((thread) => !effectivePinnedThreadIds.has(thread.id)),
     [effectivePinnedThreadIds, threads],
   );
+  const isEmpty = useAtomValue(ghostRowsAtom) === null && projectRows.length === 0;
 
   return (
     <ReorderableModeSections
@@ -1061,7 +1063,7 @@ function ProjectModeSections({
       threads={nonPinnedThreads}
       entitySectionIds={projectSectionIds}
       entityGroupItems={projectGroups}
-      hasThreadsSection={personalThreads.length > 0 || projectRows.length === 0}
+      hasThreadsSection={personalThreads.length > 0 || isEmpty}
       looseProjectId={PERSONAL_PROJECT_ID}
       looseThreads={personalThreads}
       looseItems={personalItems}

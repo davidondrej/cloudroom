@@ -14,7 +14,7 @@ import { useNavigate } from "react-router";
 import { arrayMove } from "@/lib/sortable";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
-import { COMPUTER, COMPUTER_TITLE, type AppSettings, type CompletedTurnDisplay, type ProviderInfo } from "@cloudroom/domain";
+import { COMPUTER, COMPUTER_TITLE, type AppSettings, type ProviderInfo } from "@cloudroom/domain";
 import {
   UPDATE_STATE_PRESENTATION,
   type UpdateState,
@@ -44,13 +44,10 @@ import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
 } from "@/components/dialogs/ConfirmDeleteDialog";
+import { notOffered } from "@/lib/native-app";
 import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
 import { allSystemExecutionOptionsQueryKeyPrefix, systemConfigQueryKey } from "@/hooks/queries/query-keys";
-import {
-  ResourceDetailConfigurationSection,
-  ResourceDetailPanel,
-} from "@cloudroom/shared-ui/resource-list";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -66,6 +63,7 @@ import {
   buildProviderCliIssue,
   canAutoUpdateProviderCli,
   hasProviderCliAction,
+  missingProviderTarget,
   useProviderCliInstallRunner,
   type ProviderCliInstallTarget,
 } from "@/components/provider-cli/provider-cli-install";
@@ -128,25 +126,6 @@ function inOrder(
     return index === -1 ? ids.length : index;
   };
   return [...providers].sort((a, b) => at(a.id) - at(b.id));
-}
-
-function withProviderCompletedTurnDisplay(
-  settings: AppSettings,
-  provider: ProviderInfo,
-  display: CompletedTurnDisplay,
-): AppSettings {
-  const overrides = Object.fromEntries(
-    Object.entries(settings.providerCompletedTurnDisplay).filter(
-      ([providerId]) => providerId !== provider.id,
-    ),
-  );
-  return {
-    ...settings,
-    providerCompletedTurnDisplay:
-      display === provider.completedTurnDisplay
-        ? overrides
-        : { ...overrides, [provider.id]: display },
-  };
 }
 
 function ProviderRowIcon({ provider }: { provider: ProviderInfo }) {
@@ -1097,7 +1076,7 @@ function ProviderSetupButton({
       label={`Install ${provider.displayName}`}
       onClick={() => {
         if (state.canInstall)
-          startInstall({ hostId, issue: hiddenProviderTarget(provider) });
+          startInstall({ hostId, issue: missingProviderTarget(provider) });
         else if (installUrl) openUrlInExternalBrowser(installUrl);
       }}
     >
@@ -1109,21 +1088,6 @@ function ProviderSetupButton({
 interface InstallableProvider {
   provider: ProviderInfo;
   target: ProviderCliInstallTarget;
-}
-
-function hiddenProviderTarget(
-  provider: ProviderInfo,
-): ProviderCliInstallTarget {
-  return {
-    provider: provider.id,
-    status: { displayName: provider.displayName },
-    action: {
-      kind: "install",
-      label: "Install",
-      command: `install ${provider.displayName}`,
-    },
-    fingerprint: `${provider.id}:missing`,
-  };
 }
 
 function NotInstalledRow({
@@ -1271,46 +1235,6 @@ function useInstalledProviderCheck() {
   };
 }
 
-interface CompletedTurnDisplayRowProps {
-  disabled: boolean;
-  generalSettings: AppSettings;
-  onGeneralSettingsChange: ProvidersSettingsSectionProps["onGeneralSettingsChange"];
-  provider: ProviderInfo;
-}
-
-function CompletedTurnDisplayRow({
-  disabled,
-  generalSettings,
-  onGeneralSettingsChange,
-  provider,
-}: CompletedTurnDisplayRowProps) {
-  const display =
-    generalSettings.providerCompletedTurnDisplay[provider.id] ??
-    provider.completedTurnDisplay;
-  return (
-    <SettingsRow>
-      <ProviderRowIcon provider={provider} />
-      <span className="min-w-0 flex-1 truncate font-medium">
-        {provider.displayName}
-      </span>
-      <Switch
-        checked={display === "collapse"}
-        disabled={disabled}
-        aria-label={`Collapse finished ${provider.displayName} turns`}
-        onCheckedChange={(checked) =>
-          onGeneralSettingsChange(
-            withProviderCompletedTurnDisplay(
-              generalSettings,
-              provider,
-              checked ? "collapse" : "flat",
-            ),
-          )
-        }
-      />
-    </SettingsRow>
-  );
-}
-
 export function ProvidersSettingsSection({
   disabled,
   generalSettings,
@@ -1335,7 +1259,7 @@ export function ProvidersSettingsSection({
   const allProviders = inOrder(serverProviders, optimisticOrder);
   const hidden = new Set(generalSettings.hiddenProviderIds);
   const providers = allProviders.filter(
-    (provider) => isInstalled(provider) && !hidden.has(provider.id),
+    (provider) => isInstalled(provider) && !hidden.has(provider.id) && !notOffered(provider.id),
   );
   const defaultProviderId =
     generalSettings.defaultProviderId ?? allProviders[0]?.id ?? null;
@@ -1388,7 +1312,7 @@ export function ProvidersSettingsSection({
     }),
     ...hiddenInstallable.map((provider) => ({
       provider,
-      target: hiddenProviderTarget(provider),
+      target: missingProviderTarget(provider),
     })),
   ].filter(({ provider }) => !hidden.has(provider.id));
   const removed = [...allProviders, ...hiddenInstallable].filter(
@@ -1587,39 +1511,5 @@ function RemovedRow({
         Add back
       </Button>
     </SettingsRow>
-  );
-}
-
-export function ProviderTurnDisplaySection({
-  disabled,
-  generalSettings,
-  onGeneralSettingsChange,
-  pluginId,
-}: ProvidersSettingsSectionProps & { pluginId: string }) {
-  const { isInstalled } = useInstalledProviderCheck();
-  const providers = (useSystemProviders().data ?? []).filter(
-    (provider) => provider.pluginId === pluginId && isInstalled(provider),
-  );
-  if (providers.length === 0) return null;
-  return (
-    <ResourceDetailConfigurationSection label="Collapse finished turns">
-      <p className="text-xs text-muted-foreground">
-        When a turn finishes, fold its work into one Worked for row and keep the
-        final answer visible.
-      </p>
-      <ResourceDetailPanel surface="recessed" className="border-0 bg-surface-recessed px-3 py-1">
-        <SettingsRowList>
-          {providers.map((provider) => (
-            <CompletedTurnDisplayRow
-              key={provider.id}
-              disabled={disabled}
-              generalSettings={generalSettings}
-              onGeneralSettingsChange={onGeneralSettingsChange}
-              provider={provider}
-            />
-          ))}
-        </SettingsRowList>
-      </ResourceDetailPanel>
-    </ResourceDetailConfigurationSection>
   );
 }

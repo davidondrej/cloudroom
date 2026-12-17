@@ -37,6 +37,7 @@ import {
   SettingsSection,
 } from "@/components/ui/settings-section";
 import { appToast } from "@/components/ui/app-toast";
+import { CopyButton } from "@/components/ui/copy-button";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
 import { MacAccessSection } from "@/components/settings/CloudroomAccountSettings";
 import {
@@ -67,6 +68,8 @@ import { useHostDaemon } from "@/hooks/useHostDaemon";
 import {
   formatHostUpdateStatus,
   hostCanRetryUpdate,
+  hostRepairCommand,
+  hostUpdateIsStalled,
 } from "@/lib/host-update-status";
 import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
@@ -437,6 +440,13 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
     (candidate) => candidate.host.id === host.id,
   );
   const updateStatus = formatHostUpdateStatus(host);
+  // The app's own daemon updates with the app, so only installer machines get the repair.
+  const repairCommand =
+    !isPrimary &&
+    host.id !== localDaemonHostId &&
+    hostUpdateIsStalled(host, now)
+      ? hostRepairCommand(host, systemConfig.data?.serverAccess)
+      : null;
 
   return (
     <MachinePageFrame
@@ -563,6 +573,19 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
               </Button>
             ) : null}
           </SettingsDetailRow>
+          {repairCommand === null ? null : (
+            <SettingsRow className="flex-col items-stretch gap-2">
+              <span className="text-subtle-foreground">
+                If this machine doesn't update in a few minutes, run this on it:
+              </span>
+              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/30 p-3">
+                <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
+                  {repairCommand}
+                </code>
+                <CopyButton text={repairCommand} label="Copy repair command" />
+              </div>
+            </SettingsRow>
+          )}
         </SettingsRowList>
       </SettingsSection>
 

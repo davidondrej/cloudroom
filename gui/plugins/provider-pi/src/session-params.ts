@@ -21,6 +21,7 @@ function toPiThinkingLevel(
       return reasoningLevel;
     case "ultracode":
     case "ultra":
+    case "persistent":
     case undefined:
       return undefined;
   }

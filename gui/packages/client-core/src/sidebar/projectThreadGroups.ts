@@ -96,12 +96,22 @@ export function isThreadRunning(
   return thread.status === "active" || thread.status === "starting";
 }
 
+/** Working threads sort first. An imported chat is `starting` for a moment too, with an old date and no purpose yet: it keeps its place (#4669). */
+export function sortsAsRunning(thread: ThreadListEntry): boolean {
+  const importing =
+    thread.status === "starting" &&
+    !thread.purpose &&
+    thread.executionTarget !== "cloud" &&
+    thread.updatedAt - thread.latestAttentionAt > 3_600_000;
+  return isThreadRunning(thread) && !importing;
+}
+
 export function compareStandardThreads(
   left: ThreadListEntry,
   right: ThreadListEntry,
 ): number {
-  const leftIsActive = isThreadRunning(left);
-  const rightIsActive = isThreadRunning(right);
+  const leftIsActive = sortsAsRunning(left);
+  const rightIsActive = sortsAsRunning(right);
 
   if (leftIsActive !== rightIsActive) {
     return leftIsActive ? -1 : 1;

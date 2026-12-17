@@ -2,16 +2,19 @@
 // No other module in the Cloudroom command stack may import from ../threads/, ../plugins/, or ../system/.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, desc, eq, gt, isNull, max, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, max, notInArray, sql } from "drizzle-orm";
 import {
   createThread,
+  deleteQueuedThreadMessage,
   events,
   findLastCompletedRootStoredTurn,
   getAppSettings,
-  getLatestStoredThreadEventOfTypes,
   getProject,
+  getQueuedThreadMessage,
   getThread,
   getThreadExecutionOverride,
+  isThreadQueueAutoSendPaused,
+  listQueuedThreadMessages,
   pinThread,
   setThreadExecutionOverride,
   threads,
@@ -25,7 +28,7 @@ import { ApiError } from "../../errors.js";
 import { failureIssue } from "./thread-access.js";
 import type { AppDeps, LoggedPendingInteractionWorkSessionDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { createKeyedLock } from "../lib/async-deduper.js";
-import { cloudTurnsElsewhere, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
+import { cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { pruneThreadEventHistory } from "../system/event-pruning.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
 import type { createThreadFromRequest } from "../threads/thread-create.js";
@@ -41,7 +44,7 @@ import { getLeadingAgentOnlyInput, resolveDeferredFirstTurnContext } from "../th
 import { buildSuggestedBranchName } from "../threads/thread-create-helpers.js";
 import { getLastThreadOutput, getTurnOutputs } from "../threads/thread-data.js";
 import { threadBusyMessage } from "../threads/thread-context-mutation-guard.js";
-import { loadFailedTurn } from "../threads/turn-failed.js";
+import { failureHold, loadFailedTurn } from "../threads/turn-failed.js";
 import { isRepeatedChildReport, rememberChildReport, type ChildTurnReport } from "../threads/child-thread-notifications.js";
 import { appendClientTurnEvent, getLastExecutionOptions } from "../threads/thread-events.js";
 import { copyForkSourceHistory } from "../threads/thread-fork-history.js";
@@ -50,6 +53,7 @@ import { assertValidParentThread, isParentNotifiableChildThread } from "../threa
 import { buildThreadStatusChangeMetadata } from "../threads/thread-runtime-display.js";
 import { deriveTitleFallback, shouldGenerateThreadTitle } from "../threads/title-generation.js";
 import { messagesFromRows, threadMessageRows, type ThreadMessage } from "../threads/thread-transcript.js";
+import { toListedThreadQueuedMessages, toThreadQueuedMessage } from "../threads/thread-queued-messages.js";
 import { resolvePluginProviderEnv } from "../plugins/plugin-agent-contributions.js";
 import { cloudPromptLimit, hashedRequestId } from "./protocol.js";
 import { binding, type Command } from "./store.js";
@@ -113,6 +117,10 @@ export class CloudHostBridge {
   }
 
   getThread(threadId: string, db: DbQueryConnection = this.deps.db) { return getThread(db, threadId); }
+  requireActiveSender(threadId: string): void {
+    const sender = this.deps.db.select({ archivedAt: threads.archivedAt, deletedAt: threads.deletedAt }).from(threads).where(eq(threads.id, threadId)).get();
+    if (!sender || sender.archivedAt !== null || sender.deletedAt !== null) throw new ApiError(409, "thread_inactive", "The sending thread is no longer active.");
+  }
   getProject(projectId: string) { return getProject(this.deps.db, projectId); }
   getAppSettings() { return getAppSettings(this.deps.db); }
   getExecutionOverride(threadId: string) { return getThreadExecutionOverride(this.deps.db, threadId); }
@@ -157,14 +165,60 @@ export class CloudHostBridge {
   failure(thread: Thread): string | null {
     if (thread.status !== "error") return null;
     const after = loadFailedTurn(this.deps.db, thread.id)?.requestSequence ?? 0;
-    const latest = (types: ("provider/error" | "system/error" | "system/thread/interrupted")[]) => {
-      const row = getLatestStoredThreadEventOfTypes(this.deps.db, { threadId: thread.id, types, afterSequence: after });
-      try { return row ? JSON.parse(row.data) as { errorInfo?: { category?: unknown }; cause?: unknown; code?: unknown } | null : null; } catch { return null; }
+    const rows = this.deps.db
+      .select({ type: events.type, data: events.data })
+      .from(events)
+      .where(and(
+        eq(events.threadId, thread.id),
+        gt(events.sequence, after),
+        inArray(events.type, ["provider/error", "system/error", "client/turn/rejected", "system/thread/interrupted", "turn/completed"]),
+      ))
+      .orderBy(desc(events.sequence))
+      .limit(20)
+      .all();
+    const specific: unknown[] = [];
+    let hasProviderError = false, hasCommandFailed = false, hasTurnFailed = false;
+    const seen = new Set<string>();
+    const providerCodes = (info: unknown): unknown[] => {
+      if (!info || typeof info !== "object") return [];
+      const { category, providerCode, httpStatusCode } = info as { category?: unknown; providerCode?: unknown; httpStatusCode?: unknown };
+      const refined = providerCode === "modelNotFound" || providerCode === "model_not_found" || providerCode === "llamacpp_disconnected" ? providerCode : undefined;
+      const http = typeof httpStatusCode === "number" ? `http-${httpStatusCode}` : undefined;
+      const authHttp = http === "http-401" || http === "http-403" ? http : undefined;
+      return [refined, authHttp, category, providerCode, http];
     };
-    const data = latest(["provider/error", "system/error"]);
-    // A failed host command names no reason of its own; the attempt's stop may (`host-connection-lost`).
-    const stop = data?.code === "thread_command_failed" ? latest(["system/thread/interrupted"])?.cause : undefined;
-    return failureIssue([data?.errorInfo?.category, data?.cause, stop, data?.code]);
+    for (const row of rows) {
+      let data: Record<string, unknown> | null = null;
+      try { data = JSON.parse(row.data) as Record<string, unknown>; } catch { continue; }
+      if (!data) continue;
+      if (row.type === "provider/error") {
+        if (data.willRetry === true || seen.has("provider/error")) continue;
+        seen.add("provider/error");
+        specific.push(...providerCodes(data.errorInfo));
+        hasProviderError = true;
+      } else if (row.type === "system/error") {
+        if (data.code === "provider_reconnect" || seen.has("system/error")) continue;
+        seen.add("system/error");
+        if (data.cause !== "command_failed") specific.push(data.cause);
+        if (data.code !== "thread_command_failed") specific.push(data.code);
+        if (data.cause === "command_failed" || data.code === "thread_command_failed") hasCommandFailed = true;
+      } else if (row.type === "system/thread/interrupted" && !seen.has("system/thread/interrupted")) {
+        seen.add("system/thread/interrupted");
+        specific.push(data.cause, data.reason);
+      } else if (row.type === "client/turn/rejected" && !seen.has("client/turn/rejected")) {
+        seen.add("client/turn/rejected");
+        specific.push(data.reason);
+      } else if (row.type === "turn/completed" && data.status === "failed" && !seen.has("turn/completed")) {
+        seen.add("turn/completed");
+        hasTurnFailed = true;
+      }
+    }
+    return failureIssue([
+      ...specific,
+      hasProviderError && "provider-error",
+      hasCommandFailed && "command-failed",
+      hasTurnFailed && "turn-failed",
+    ]);
   }
 
   /** The visible Local threads whose title holds `search`, newest first. */
@@ -179,18 +233,93 @@ export class CloudHostBridge {
 
   /** A Cloud agent's message to a Local thread, labeled with its sender like any agent message (ADR 0286). A queued
    *  one says what it waits for, or that a person must release it (#3184). */
-  async tellLocal(target: Thread, text: string, senderThreadId: string): Promise<{ state: string; status?: string }> {
+  async tellLocal(target: Thread, text: string, senderThreadId: string): Promise<{ state: string; status?: string; queuedMessageId?: string }> {
     const [{ acceptThreadSendRequest }, { describeCoreWait }] = await Promise.all([import("../threads/thread-send-request.js"), import("../threads/queued-messages.js")]);
     const sent = await acceptThreadSendRequest(this.deps as LoggedPendingInteractionWorkSessionDeps, {
       thread: target, payload: { input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", senderThreadId },
     });
     if (sent.delivery !== "queued") return { state: sent.delivery };
     const held = sent.queuedMessage;
-    if (held.pausedByStop) return { state: "queued", status: "Held: the user stopped that thread, so it waits until they message it. Don't send it again." };
-    if (held.waitingOn?.kind === "repeated-message") return { state: "queued", status: "Held: this exact message already ran several times in a row; someone must send or cancel it. Don't send it again." };
+    if (held.pausedByStop) return { state: "queued", queuedMessageId: held.id, status: "Held: that thread's queue is paused (Stop or lost-turn recovery), so it waits until resumed or sent explicitly. Don't send it again." };
+    if (held.waitingOn?.kind === "repeated-message") return { state: "queued", queuedMessageId: held.id, status: "Held: this exact message already ran several times in a row; someone must send or cancel it. Don't send it again." };
+    const current = this.getThread(target.id) ?? target;
+    if (held.waitingOn?.kind === "thread-busy" && failureHold(this.deps.db, current) === "sign-in") {
+      return { state: "queued", queuedMessageId: held.id, status: "Held: its agent isn't signed in, or its login expired, so it waits until the user signs in. Don't send it again." };
+    }
     // describeCoreWait speaks to the user; here the reader is the sending agent.
     const why = held.waitingOn?.kind === "interaction" ? "the thread is waiting for the user to answer a pending question" : describeCoreWait(held.waitingOn);
-    return { state: "queued", status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
+    return { state: "queued", queuedMessageId: held.id, status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
+  }
+
+  queuedMessageCount(threadId: string): number {
+    return listQueuedThreadMessages(this.deps.db, threadId).length;
+  }
+
+  queuedMessages(threadId: string) {
+    const rows = listQueuedThreadMessages(this.deps.db, threadId);
+    return { paused: isThreadQueueAutoSendPaused(this.deps.db, threadId), messages: toListedThreadQueuedMessages(this.deps.db, rows) };
+  }
+
+  deleteQueuedLocal(threadId: string, queuedMessageId: string): void {
+    const row = getQueuedThreadMessage(this.deps.db, queuedMessageId);
+    if (!row || row.threadId !== threadId) throw new ApiError(404, "invalid_request", "Queued message not found");
+    if (row.claimedAt !== null) throw new ApiError(409, "invalid_request", "Queued message is already being sent");
+    if (!deleteQueuedThreadMessage(this.deps.db, this.deps.hub, queuedMessageId)) throw new ApiError(404, "invalid_request", "Queued message not found");
+    emitPluginMessageCancelled(toThreadQueuedMessage(row));
+  }
+
+  clearQueuedLocal(threadId: string): { deleted: string[]; count: number } {
+    const rows = listQueuedThreadMessages(this.deps.db, threadId);
+    const deleted: string[] = [];
+    for (const row of rows) {
+      if (!deleteQueuedThreadMessage(this.deps.db, this.deps.hub, row.id)) continue;
+      emitPluginMessageCancelled(toThreadQueuedMessage(row));
+      deleted.push(row.id);
+    }
+    return { deleted, count: deleted.length };
+  }
+
+  /** Stops a Local thread on this computer for a Cloud agent (same cleanup as `POST /threads/:id/stop`, ending processes like Local CLI stop). */
+  async stopLocal(target: Thread): Promise<{ id: string; state: string; cancelledRetries?: number; note: string }> {
+    const current = getThread(this.deps.db, target.id);
+    if (!current || current.deletedAt) throw new ApiError(404, "thread_not_found", "Thread not found.");
+    if (current.archivedAt) return { id: current.id, state: "archived", note: "That thread is archived, so nothing runs." };
+    const [
+      { resolveThreadHostCommandEnvironment },
+      { cancelPendingThreadTeleport },
+      { cancelRetriesForExplicitStop },
+      { cancelDirectorySwitchContinue },
+      { cancelInterruptedThreadStartInput },
+      { isNoticeHeldByWorkflow },
+      { appendThreadInterruptedEventInTransaction },
+      { stopThreadForCurrentState },
+      { teleports },
+    ] = await Promise.all([
+      import("../threads/thread-command-environment.js"),
+      import("../threads/thread-teleport.js"),
+      import("../threads/turn-retry.js"),
+      import("../threads/thread-worktree-move.js"),
+      import("../threads/thread-startup-store.js"),
+      import("../threads/queued-messages.js"),
+      import("../threads/thread-events.js"),
+      import("../threads/thread-lifecycle.js"),
+      import("./teleport.js"),
+    ]);
+    const deps = this.deps as LoggedPendingInteractionWorkSessionDeps;
+    const environment = resolveThreadHostCommandEnvironment({ db: deps.db, thread: current });
+    teleports(deps as AppDeps).abandon(current.id);
+    cancelPendingThreadTeleport(deps.db, current.id);
+    const cancelledRetries = cancelRetriesForExplicitStop(deps, current.id);
+    cancelDirectorySwitchContinue(current.id);
+    cancelInterruptedThreadStartInput(deps.db, current.id);
+    if (current.status === "error" || (current.status === "idle" && isNoticeHeldByWorkflow(deps.db, current))) {
+      deps.db.transaction((tx) => appendThreadInterruptedEventInTransaction(tx, { threadId: current.id, reason: "manual-stop", liveStreamBuffer: deps.liveStreamBuffer }));
+      deps.hub.notifyThread(current.id, ["events-appended"], { eventTypes: ["system/thread/interrupted"] });
+    }
+    await stopThreadForCurrentState(deps, current, environment, { endProcesses: true });
+    const after = getThread(deps.db, current.id);
+    const state = after?.archivedAt ? "archived" : (after?.status ?? "idle");
+    return { id: current.id, state, ...(cancelledRetries > 0 ? { cancelledRetries } : {}), note: "Stopped on the user's computer." };
   }
 
   lastCloudUpdatedAt(): number | null {

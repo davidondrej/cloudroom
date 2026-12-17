@@ -505,6 +505,32 @@ describe("pi delta translation equivalence", () => {
     ]);
   });
 
+  it("names thinking budget exhaustion when length stop produced only thinking", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const events = harness.translate({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "thinking", thinking: "Still thinking..." }],
+          stopReason: "length",
+          usage: { output: 4096 },
+        },
+      ],
+      willRetry: false,
+    });
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "provider/error",
+          message: "Thinking used the full output limit",
+          errorInfo: expect.objectContaining({ category: "max-output-tokens" }),
+        }),
+      ]),
+    );
+  });
+
   it.each([
     ["Pi compacted it for an overflow", 5, true],
     ["nothing came out (Pi's isContextOverflow)", 0, false],

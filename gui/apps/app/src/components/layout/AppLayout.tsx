@@ -3,7 +3,15 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { pluginCommandId } from "@cloudroom/domain";
 import { flushSync } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
@@ -24,9 +32,12 @@ import {
   ThreadTitleMentionResourcesProvider,
   useSidebarThreadTitleMentionResources,
 } from "@/components/thread/ThreadTitleMentions";
+import { OptionalLazy } from "@/components/AppErrorBoundary";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
-import { CommandPalette } from "@/components/commands/CommandPalette";
-import { NotificationCenter } from "@/components/notifications/NotificationCenter";
+import type { CommandPaletteInitialOpen } from "@/components/commands/CommandPalette";
+import { getActiveThreadPanelOpener } from "@/components/plugin/plugin-thread-panel-navigation";
+import { buildPluginPaletteActions } from "@/lib/command-palette/palette-plugin-actions";
+import { usePluginSlots } from "@/lib/plugin-slots";
 import {
   resolveAutomationBreadcrumbs,
   resolvePluginsWorkspaceHeaderMeta,
@@ -34,17 +45,7 @@ import {
   resolveToolsBreadcrumbs,
 } from "@/components/tools/tools-navigation";
 import { AppBreadcrumbs } from "./AppBreadcrumbs";
-import {
-  DesktopUpdateBanner,
-  GitForWindowsBanner,
-} from "./DesktopUpdateBanner";
-import { LowDiskBanner } from "./LowDiskBanner";
-import { CloudLoginBanner } from "./CloudLoginBanner";
-import { ProviderLoginListener } from "@/components/settings/ProviderLoginButton";
 import { runAppUpdateCheck } from "@/components/settings/app-update-check-store";
-import { CloudPausedBanner } from "./CloudPausedBanner";
-import { RenewalBanner } from "./RenewalBanner";
-import { OtherMacStatus } from "./OtherMacStatus";
 import { resourceRouteLabelAtom } from "./resourceRouteLabelAtom";
 import { AppPageHeader } from "./AppPageHeader";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
@@ -59,9 +60,7 @@ import { useRouteState } from "@/hooks/useRouteState";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { APP_OVERLAY_LAYER } from "@/components/ui/app-overlay-layers";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import { ProjectActionsProvider } from "@/components/project/ProjectActionsProvider";
-import { PluginAppOverlays } from "@/components/plugin/PluginAppOverlays";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
 import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import {
@@ -107,6 +106,7 @@ import { CloudroomVersionMark } from "./CloudroomVersionMark";
 import {
   useAppCommandHandler,
   useAppCommandShortcut,
+  useIndexedAppCommandHandlers,
 } from "@/components/commands/AppCommandProvider";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
@@ -871,24 +871,24 @@ export function AppLayout({ children }: AppLayoutProps) {
                       meta={meta}
                     />
                   ) : null}
-                  <OtherMacStatus />
+                  {getRoomDesktopInfo() !== null ? (
+                    <OptionalLazy>
+                      <LazyOtherMacStatus />
+                    </OptionalLazy>
+                  ) : null}
                   <TopBanners
                     ownsWindowTopLeft={!showHeader}
                     reserveMacosTrafficLights={reserveMacosTrafficLights}
                   >
-                    <GitForWindowsBanner />
-                    <DesktopUpdateBanner />
-                    <LowDiskBanner />
-                    <CloudPausedBanner />
-                    <RenewalBanner />
-                    <CloudLoginBanner
-                      threadId={threadId ?? null}
-                      onLoops={
-                        pluginPanelMatch?.params.pluginId === "automations"
-                      }
-                    />
+                    <OptionalLazy>
+                      <LazyAppTopBanners
+                        threadId={threadId ?? null}
+                        onLoops={
+                          pluginPanelMatch?.params.pluginId === "automations"
+                        }
+                      />
+                    </OptionalLazy>
                   </TopBanners>
-                  <ProviderLoginListener />
                   <main
                     ref={mainRef}
                     className="flex min-h-0 flex-1 flex-col p-4 md:p-5"
@@ -905,30 +905,158 @@ export function AppLayout({ children }: AppLayoutProps) {
                 usesDesktopChrome={usesDesktopChrome}
               />
             </SidebarStateBridge>
-            <PluginAppOverlays />
+            <OptionalLazy>
+              <LazyPluginAppOverlays />
+            </OptionalLazy>
             <IframeDragGuardOverlay
               active={isSidebarResizing}
               cursor="col-resize"
             />
-            <CommandPalette
+            <DeferredCommandPalette
               threadId={threadId ?? null}
               projectId={projectId ?? null}
             />
-            <NotificationCenter />
-            <ProjectPathDialog
-              target={quickCreateProject.projectPathDialog.target}
-              pending={quickCreateProject.isCreating}
-              platform={quickCreateProject.platform}
-              hostId={quickCreateProject.hostId}
-              hostName={quickCreateProject.hostName}
-              hosts={quickCreateProject.hosts}
-              onOpenChange={quickCreateProject.projectPathDialog.onOpenChange}
-              onSubmit={quickCreateProject.submitProjectPath}
-            />
+            <OptionalLazy>
+              <LazyNotificationCenter />
+            </OptionalLazy>
+            {quickCreateProject.projectPathDialog.target !== null ? (
+              <OptionalLazy>
+                <LazyProjectPathDialog
+                  target={quickCreateProject.projectPathDialog.target}
+                  pending={quickCreateProject.isCreating}
+                  platform={quickCreateProject.platform}
+                  hostId={quickCreateProject.hostId}
+                  hostName={quickCreateProject.hostName}
+                  hosts={quickCreateProject.hosts}
+                  onOpenChange={
+                    quickCreateProject.projectPathDialog.onOpenChange
+                  }
+                  onSubmit={quickCreateProject.submitProjectPath}
+                />
+              </OptionalLazy>
+            ) : null}
           </ThreadActionsProvider>
         </ThreadTitleMentionResourcesProvider>
       </ProjectActionsProvider>
       <CloudroomVersionMark />
     </TooltipProvider>
+  );
+}
+
+const LazyAppTopBanners = lazy(() =>
+  import("@/components/AppOverlays").then((m) => ({
+    default: m.AppTopBanners,
+  })),
+);
+
+const LazyOtherMacStatus = lazy(() =>
+  import("./OtherMacStatus").then((m) => ({
+    default: m.OtherMacStatus,
+  })),
+);
+
+const LazyPluginAppOverlays = lazy(() =>
+  import("@/components/plugin/PluginAppOverlays").then((m) => ({
+    default: m.PluginAppOverlays,
+  })),
+);
+
+const LazyNotificationCenter = lazy(() =>
+  import("@/components/notifications/NotificationCenter").then((m) => ({
+    default: m.NotificationCenter,
+  })),
+);
+
+const LazyCommandPalette = lazy(() =>
+  import("@/components/commands/CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
+
+const LazyProjectPathDialog = lazy(() =>
+  import("@/components/dialogs/ProjectPathDialog").then((m) => ({
+    default: m.ProjectPathDialog,
+  })),
+);
+
+function DeferredCommandPalette({
+  threadId,
+  projectId,
+}: {
+  threadId: string | null;
+  projectId: string | null;
+}) {
+  const [initialOpen, setInitialOpen] =
+    useState<CommandPaletteInitialOpen | null>(null);
+  const [ready, setReady] = useState(false);
+  const requestOpen = useCallback(
+    (mode: "commands" | "threads", target: EventTarget | null) => {
+      const resolvedTarget =
+        target ??
+        (typeof document === "undefined" ? null : document.activeElement);
+      setInitialOpen((current) => ({
+        mode,
+        target: resolvedTarget,
+        seq: (current?.seq ?? 0) + 1,
+      }));
+    },
+    [],
+  );
+  const handleReady = useCallback(() => {
+    setReady(true);
+  }, []);
+
+  const pluginSlots = usePluginSlots();
+  const pluginCommandIds = useMemo(
+    () =>
+      pluginSlots.commandPaletteActions.map((command) =>
+        pluginCommandId(command.pluginId, command.id),
+      ),
+    [pluginSlots.commandPaletteActions],
+  );
+  useIndexedAppCommandHandlers(pluginCommandIds, (index) => {
+    const slot = pluginSlots.commandPaletteActions[index];
+    if (!slot) return false;
+    const action = buildPluginPaletteActions({
+      slots: [slot],
+      threadId,
+      projectId,
+      openThreadPanel: getActiveThreadPanelOpener(),
+    })[0];
+    if (!action) return false;
+    action.run();
+    return true;
+  });
+
+  useAppCommandHandler(
+    "palette.open",
+    (invocation) => {
+      requestOpen("commands", invocation.target);
+      return true;
+    },
+    -1,
+    !ready,
+  );
+
+  useAppCommandHandler(
+    "thread.search",
+    (invocation) => {
+      requestOpen("threads", invocation.target);
+      return true;
+    },
+    -1,
+    !ready,
+  );
+
+  if (initialOpen === null) return null;
+  return (
+    <OptionalLazy>
+      <LazyCommandPalette
+        threadId={threadId}
+        projectId={projectId}
+        initialOpen={initialOpen}
+        onReady={handleReady}
+      />
+    </OptionalLazy>
   );
 }

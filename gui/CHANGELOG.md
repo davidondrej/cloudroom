@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 208
+
+Claude sign-in works on Macs again (2026-12-17)
+
+### Changes
+
+- Connecting Claude on a Mac works again.
+- New users with only a few threads see their chats from Claude Code, Codex, and other apps faded in the sidebar, and import them all in one click.
+- Local models on Pi no longer fail when a reply runs out of room: they keep going by themselves, and one click switches the thread to Uncensored.
+- The phone home screen puts the Director first, with a mic that sends your words straight to it.
+- Codex models that support it get a Persistent effort for long tasks.
+- Streamer mode can turn itself on while you record your screen.
+- Long threads open faster and use less memory, and finished Claude Code turns fold away cleanly.
+- Security fixes.
+
 ## 207
 
 A first agent for everyone (2026-12-17)

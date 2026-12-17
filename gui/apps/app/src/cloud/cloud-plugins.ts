@@ -12,7 +12,9 @@ interface EdgePluginManifestEntry {
 }
 
 const EDGE_PLUGIN_IDS = new Set(["automations", "director", "secrets", "gpu", "push-notifications", "streamer-mode"]);
-const ALWAYS_ENABLED_EDGE_PLUGIN_IDS = new Set(["automations", "secrets", "gpu", "push-notifications", "streamer-mode"]);
+const ALWAYS_ENABLED_EDGE_PLUGIN_IDS = new Set(["automations", "secrets", "gpu", "push-notifications"]);
+/** Shown only when the computer has it installed. */
+const OPTIONAL_EDGE_PLUGIN_ID = "streamer-mode";
 const EDGE_SDK_MAJOR = 0;
 const EDGE_SDK_VERSION = "0.6.56";
 
@@ -137,7 +139,7 @@ export class CloudPlugins {
       }
     }
     for (const [id, plugin] of edgeById) {
-      if (!seen.has(id)) merged.push(plugin);
+      if (!seen.has(id) && id !== OPTIONAL_EDGE_PLUGIN_ID) merged.push(plugin);
     }
     return { plugins: merged };
   }

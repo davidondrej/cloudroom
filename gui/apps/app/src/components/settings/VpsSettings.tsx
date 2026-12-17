@@ -126,7 +126,17 @@ export function ConnectVpsDialog({ open, onOpenChange }: { open: boolean; onOpen
   );
 }
 
-function Step({ n, title, detail, children }: { n: number; title: string; detail?: string; children?: ReactNode }) {
+export function Step({
+  n,
+  title,
+  detail,
+  children,
+}: {
+  n: number;
+  title: string;
+  detail?: string;
+  children?: ReactNode;
+}) {
   return (
     <li className="flex items-start gap-3">
       <span className="mt-px grid size-5.5 shrink-0 place-items-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">{n}</span>

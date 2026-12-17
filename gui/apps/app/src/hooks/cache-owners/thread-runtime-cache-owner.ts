@@ -20,9 +20,13 @@ import type {
   TimelineConversationAttachments,
   TimelineRow,
   UpdateQueuedMessageRequest,
+  UpdateThreadRequest,
 } from "@cloudroom/server-contract";
 import type { AppCreateThreadRequest } from "@cloudroom/client-core";
-import { OPTIMISTIC_TIMELINE_ROW_ID_PREFIX } from "@cloudroom/client-core";
+import {
+  OPTIMISTIC_TIMELINE_ROW_ID_PREFIX,
+  shouldQueueFollowUpMessage,
+} from "@cloudroom/client-core";
 import { collectPromptAttachments } from "@/lib/prompt-attachments";
 import { prependPromptHistoryEntry } from "@/lib/prompt-history";
 import {
@@ -323,6 +327,12 @@ function getCachedDefaultExecutionOptions(
   );
 }
 
+export const OPTIMISTIC_QUEUED_MESSAGE_ID_PREFIX = "optimistic-queued-";
+
+export function isOptimisticQueuedMessageId(id: string): boolean {
+  return id.startsWith(OPTIMISTIC_QUEUED_MESSAGE_ID_PREFIX);
+}
+
 function buildOptimisticQueuedMessage({
   createdAt,
   queryClient,
@@ -338,7 +348,7 @@ function buildOptimisticQueuedMessage({
       : null;
 
   return {
-    id: `optimistic-queued-${randomId()}`,
+    id: `${OPTIMISTIC_QUEUED_MESSAGE_ID_PREFIX}${randomId()}`,
     initiator: "user",
     senderThreadId: null,
     threadId: request.id,
@@ -566,14 +576,58 @@ function optimisticTurnRequestKind({
   return "message";
 }
 
+function hasPendingHarnessSwitch(
+  queryClient: QueryClient,
+  threadId: string,
+  thread: ThreadWithRuntime | undefined,
+): boolean {
+  return queryClient
+    .getMutationCache()
+    .findAll({
+      mutationKey: ["thread-update", threadId],
+      exact: true,
+      status: "pending",
+    })
+    .some((mutation) => {
+      const variables = mutation.state.variables as
+        | UpdateThreadRequest
+        | undefined;
+      if (!variables) return false;
+      if (variables.resend === true) return true;
+      if (
+        variables.providerId !== undefined &&
+        variables.providerId !== thread?.providerId
+      ) {
+        return true;
+      }
+      return (
+        thread?.executionTarget === "cloud" &&
+        typeof variables.model === "string" &&
+        variables.idleSessionOnly !== true
+      );
+    });
+}
+
 function requestWillOptimisticallyQueue(
+  queryClient: QueryClient,
   request: SendThreadMessageMutationRequest,
   thread: ThreadWithRuntime | undefined,
 ): boolean {
-  return (
-    (request.sendAt !== undefined && request.sendAt > Date.now()) ||
-    (request.mode === "queue-if-active" && thread?.status === "active")
-  );
+  if (request.sendAt !== undefined && request.sendAt > Date.now()) {
+    return true;
+  }
+  if (request.mode !== "queue-if-active") {
+    return false;
+  }
+  if (
+    thread?.status === "active" ||
+    thread?.status === "pending" ||
+    (thread?.runtime?.displayStatus !== undefined &&
+      shouldQueueFollowUpMessage(thread.runtime.displayStatus))
+  ) {
+    return true;
+  }
+  return hasPendingHarnessSwitch(queryClient, request.id, thread);
 }
 
 export function buildOptimisticUserMessageRow({
@@ -867,7 +921,7 @@ export async function beginSendThreadMessageTransaction({
   const previousThread = queryClient.getQueryData<ThreadResponse>(
     threadQueryKey(request.id),
   );
-  if (requestWillOptimisticallyQueue(request, previousThread)) {
+  if (requestWillOptimisticallyQueue(queryClient, request, previousThread)) {
     const transaction = insertOptimisticQueuedMessage({
       queryClient,
       request,
@@ -957,7 +1011,9 @@ export function applySendThreadMessageSuccess({
         : false;
     reconcileAuthoritativeQueuedMessage({
       insertWhenMissing:
-        transaction === undefined || optimisticTimelineRowRemoved,
+        transaction === undefined ||
+        transaction.kind === "queued-message" ||
+        optimisticTimelineRowRemoved,
       optimisticQueuedMessageId:
         transaction?.kind === "queued-message"
           ? transaction.optimisticQueuedMessageId

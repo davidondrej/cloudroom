@@ -8,6 +8,7 @@ import {
   installSafeProcessDiagnostics,
   installSocketTypeOfServiceGuard,
   raiseAutoSelectFamilyAttemptTimeout,
+  installWindowsProgramSearchGuard,
   writeSafeProcessDiagnosticReport,
 } from "@cloudroom/process-utils";
 import { fillAccountHome } from "./host-platform.js";
@@ -78,6 +79,7 @@ const isMainModule =
   fileURLToPath(import.meta.url) === entrypointPath;
 
 if (isMainModule) {
+  installWindowsProgramSearchGuard();
   // Providers and every child inherit it, also on machines installed before the
   // unit set HOME (#3834).
   fillAccountHome(process.env);

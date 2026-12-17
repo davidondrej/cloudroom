@@ -85,9 +85,9 @@ import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
 import { GoogleVerifyRow, isGoogleVerifyRow } from "./GoogleVerifyRow.js";
 import {
-  MissingProviderCliRow,
-  missingProviderCli,
-} from "./MissingProviderCliRow.js";
+  ProviderCliProblemRow,
+  providerCliProblem,
+} from "./ProviderCliProblemRow.js";
 import {
   PlanLimitAccountSwitchedRow,
   PlanLimitPastRow,
@@ -1924,17 +1924,17 @@ function TimelineRowView({
     );
   }
 
-  const missingCli =
+  const errorText =
     row.kind === "system" && row.systemKind === "error"
-      ? missingProviderCli(row.detail ?? row.title)
+      ? (row.detail ?? row.title)
       : null;
-  if (missingCli) {
+  const cliProblem = providerCliProblem(errorText);
+  if (cliProblem) {
     return (
-      <MissingProviderCliRow
+      <ProviderCliProblemRow
         threadId={row.threadId}
-        name={missingCli.name}
-        provider={missingCli.provider}
-        installUrl={missingCli.installUrl}
+        problem={cliProblem}
+        detail={errorText}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );

@@ -9,7 +9,7 @@ import {
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
 import { AntigravityLogin, readAgyLogin } from "./src/antigravity.js";
-import { profilePlan, profileUsage } from "./src/claude.js";
+import { ClaudeLogin, profilePlan, profileUsage } from "./src/claude.js";
 import { limitMark } from "./src/limit-mark.js";
 
 const dirs: string[] = [];
@@ -2158,3 +2158,45 @@ it("Antigravity Add on Windows says it is macOS and Linux only, never to install
     platform.mockRestore();
   }
 });
+
+it.skipIf(process.platform === "win32")(
+  "ClaudeLogin does not warn after opening the browser when CLI exits with sensitive output",
+  async () => {
+    const dataDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "accounts-claude-exit-"),
+    );
+    dirs.push(dataDir);
+    const bin = path.join(dataDir, "bin");
+    await fs.mkdir(bin, { recursive: true });
+    await fs.writeFile(
+      path.join(bin, "claude"),
+      `#!/bin/sh
+"$BROWSER" "https://claude.ai/oauth/authorize?code=true&state=test"
+sleep 0.35
+echo "Proxy http://proxyuser:proxypass@proxy.corp:8080 failed for alice@corp.com at /Users/alice/secret" >&2
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH ?? ""}`);
+    const warnings: string[] = [];
+    const login = new ClaudeLogin(
+      dataDir,
+      () => undefined,
+      (message) => warnings.push(message),
+    );
+    try {
+      const { sessionId } = login.start();
+      await vi.waitFor(
+        () => {
+          expect(() => login.poll(sessionId)).toThrow();
+        },
+        { timeout: 5_000 },
+      );
+      expect(warnings).toEqual([]);
+    } finally {
+      login.stopAll();
+      vi.unstubAllEnvs();
+    }
+  },
+);

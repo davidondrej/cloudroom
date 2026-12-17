@@ -36,10 +36,7 @@ export const appSettingsSchema = z
     steerActiveThreadOnEnter: z.boolean(),
     showDiagnosticEvents: z.boolean(),
     defaultProviderId: z.string().min(1).nullable(),
-    providerCompletedTurnDisplay: z.record(
-      z.string().min(1),
-      completedTurnDisplaySchema,
-    ),
+    collapseFinishedTurns: z.boolean().default(true),
     streamerMode: z.boolean(),
     telemetryEnabled: z.boolean(),
     commandGuardEnabled: z.boolean().default(true),
@@ -78,7 +75,7 @@ export const defaultAppSettings: AppSettings = {
   steerActiveThreadOnEnter: false,
   showDiagnosticEvents: false,
   defaultProviderId: null,
-  providerCompletedTurnDisplay: {},
+  collapseFinishedTurns: true,
   streamerMode: false,
   telemetryEnabled: true,
   commandGuardEnabled: true,
@@ -99,6 +96,7 @@ export const defaultAppSettings: AppSettings = {
 
 export const appSettingsUpdateSchema = z.union([
   appSettingsSchema.extend({
+    collapseFinishedTurns: z.boolean().optional(),
     commandGuardEnabled: z.boolean().optional(),
     systemPromptEnabled: z.boolean().optional(),
     bugReportsEnabled: z.boolean().optional(),
@@ -111,10 +109,15 @@ export const appSettingsUpdateSchema = z.union([
     customProviderOrder: z.array(z.string().min(1)).optional(),
     telemetryEnabled: z.boolean().optional(),
     showUnhandledProviderEvents: z.boolean().optional(),
+    // Retired: replaced by collapseFinishedTurns. Older apps still send it.
+    providerCompletedTurnDisplay: z
+      .record(z.string().min(1), completedTurnDisplaySchema)
+      .optional(),
     // Retired: harness order now follows usage. Older apps still send it.
     providerOrder: z.array(z.string()).optional(),
   }),
   appSettingsSchema.omit({ showDiagnosticEvents: true }).extend({
+    collapseFinishedTurns: z.boolean().optional(),
     commandGuardEnabled: z.boolean().optional(),
     systemPromptEnabled: z.boolean().optional(),
     bugReportsEnabled: z.boolean().optional(),
@@ -127,6 +130,9 @@ export const appSettingsUpdateSchema = z.union([
     customProviderOrder: z.array(z.string().min(1)).optional(),
     telemetryEnabled: z.boolean().optional(),
     showUnhandledProviderEvents: z.boolean(),
+    providerCompletedTurnDisplay: z
+      .record(z.string().min(1), completedTurnDisplaySchema)
+      .optional(),
     providerOrder: z.array(z.string()).optional(),
   }),
 ]);

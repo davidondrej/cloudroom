@@ -1067,20 +1067,44 @@ export function assembleTimelineRows(
   );
   let earliestExternalBoundary: number | undefined;
   if (humanUserRows.length > 0) {
+    let sortedHumanUserRows = humanUserRows;
+    for (let i = 1; i < humanUserRows.length; i += 1) {
+      if (
+        humanUserRows[i - 1]!.sourceSeqStart > humanUserRows[i]!.sourceSeqStart
+      ) {
+        sortedHumanUserRows = [...humanUserRows].sort(
+          (a, b) => a.sourceSeqStart - b.sourceSeqStart,
+        );
+        break;
+      }
+    }
     for (const [turnId, turn] of turnsById) {
-      const seqs = new Set<number>();
-      for (const u of humanUserRows) {
-        if (
-          u.sourceSeqStart > turn.sourceSeqStart &&
-          u.sourceSeqStart < turn.sourceSeqEnd &&
-          u.turnId !== turnId
-        ) {
-          seqs.add(u.sourceSeqStart);
+      let lo = 0;
+      let hi = sortedHumanUserRows.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sortedHumanUserRows[mid]!.sourceSeqStart <= turn.sourceSeqStart) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
         }
       }
-      if (seqs.size > 0) {
-        turn.externalUserBoundarySeqs = [...seqs].sort((a, b) => a - b);
-        const first = turn.externalUserBoundarySeqs[0]!;
+      const seqs: number[] = [];
+      for (let i = lo; i < sortedHumanUserRows.length; i += 1) {
+        const u = sortedHumanUserRows[i]!;
+        if (u.sourceSeqStart >= turn.sourceSeqEnd) {
+          break;
+        }
+        if (
+          u.turnId !== turnId &&
+          (seqs.length === 0 || seqs[seqs.length - 1] !== u.sourceSeqStart)
+        ) {
+          seqs.push(u.sourceSeqStart);
+        }
+      }
+      if (seqs.length > 0) {
+        turn.externalUserBoundarySeqs = seqs;
+        const first = seqs[0]!;
         if (
           earliestExternalBoundary === undefined ||
           first < earliestExternalBoundary

@@ -150,8 +150,11 @@ export function toCanonicalPiModelId(
 function getPiReasoningEfforts(model: PiCatalogModel): ModelReasoningEffort[] {
   // Local GGUF/Ollama models have inconsistent Jinja templates for reasoning_effort;
   // omit effort overrides so Cloudroom never sends an unsupported default like "medium".
+  // Ollama turns "none" into think=false, so its reasoning models also get Medium: the model's own default (#4111).
   if (isLocalProviderId(model.provider)) {
-    return [NONE_REASONING_EFFORT];
+    return model.provider === "ollama" && model.reasoning
+      ? [NONE_REASONING_EFFORT, MEDIUM_REASONING_EFFORT]
+      : [NONE_REASONING_EFFORT];
   }
   const supportedLevels = new Set(model.supportedThinkingLevels);
   const efforts: ModelReasoningEffort[] = [];

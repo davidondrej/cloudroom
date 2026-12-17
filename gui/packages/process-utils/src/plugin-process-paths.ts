@@ -113,6 +113,8 @@ function ownPrivateDir(realDataDir: string, name: string, create = true): string
 // cannot write Cloudroom's data folder, so the folder goes in `.cloudroom-tmp`
 // under the plugin's data folder. Its real path is returned, so no symlink in
 // it can be swapped.
+export const DATA_TEMP_DIR_NAME = ".cloudroom-tmp";
+
 async function privateDataTempDir(dataDir: string): Promise<string> {
   await mkdir(dataDir, { recursive: true });
   const realDataDir = await realpath(dataDir);
@@ -122,7 +124,7 @@ async function privateDataTempDir(dataDir: string): Promise<string> {
       `Another account can change ${realDataDir} or a folder above it. Make these folders writable only by you.`,
     );
   }
-  return ownPrivateDir(realDataDir, ".cloudroom-tmp");
+  return ownPrivateDir(realDataDir, DATA_TEMP_DIR_NAME);
 }
 
 /** Makes a plugin process's temp folder in its data folder, never in the OS temp folder. */
@@ -149,7 +151,7 @@ export async function createPluginProcessTempDir(args: {
  * folder above it.
  */
 export function ensureDataTempDir(dataDir: string): string {
-  return ensureDataPrivateDir(dataDir, ".cloudroom-tmp");
+  return ensureDataPrivateDir(dataDir, DATA_TEMP_DIR_NAME);
 }
 
 /**
@@ -212,6 +214,7 @@ export const CALLER_PROOF_DIR_NAME = "caller-proofs";
 
 // Listed folders that something writes while agents run.
 const PRIVATE_DATA_DIRS = [
+  DATA_TEMP_DIR_NAME,
   THREAD_HISTORY_DIR_NAME,
   CACHE_DIR_NAME,
   SEARCH_INDEX_DIR_NAME,
@@ -378,11 +381,14 @@ export function privateDataPaths(dataDir: string | undefined): string[] {
   // Leave out paths inside a listed folder, like `plugins/snapshots/secrets`:
   // the folder covers them, and Codex's Linux sandbox fails to start when an
   // existing one is hidden under it (#2579).
-  const proofs = join(root, CALLER_PROOF_DIR_NAME);
+  const guarded = [
+    join(root, CALLER_PROOF_DIR_NAME),
+    join(root, DATA_TEMP_DIR_NAME),
+  ];
   return paths.filter(
     (path) =>
       !paths.some((dir) => path.startsWith(dir + sep)) &&
-      (path !== proofs || !isNonFolder(proofs)),
+      (!guarded.includes(path) || !isNonFolder(path)),
   );
 }
 

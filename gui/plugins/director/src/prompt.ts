@@ -102,12 +102,14 @@ Rules:
 - Re-check status right before sending. If running again or the user replied after the ping, do nothing.`;
 
 export const DEFAULT_PING = "Continue from your last check and unblock the next obvious thread.";
+/** How often a new Director wakes up (David, 2026-12-17; 1 hour before). */
+export const DEFAULT_MINUTES = 30;
 const LEGACY_DEFAULT_PING = "Review the stopped threads in your focus, pick what matters most, and unblock the obvious ones.";
 
 export const INTRO =
   "You were just set up. In two short sentences, tell me what you will do at each ping. Do nothing else.";
 
-const every = (minutes: number) => (minutes % 60 === 0 ? `${minutes / 60} hour${minutes === 60 ? "" : "s"}` : `${minutes} min`);
+export const every = (minutes: number) => (minutes % 60 === 0 ? `${minutes / 60} hour${minutes === 60 ? "" : "s"}` : `${minutes} min`);
 
 /** Sent once, the first time an untaught Director is opened or pinged: it explains itself and how to work with it. */
 export function welcome(facts: { ping: boolean; minutes: number; watching: string; goal: number | null }): string {

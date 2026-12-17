@@ -96,6 +96,8 @@ function startMask(mine: RegExp | null): () => void {
   const boxOf = new Map<Block, Element>();
   const pending = new Set<Block>();
   const labelImages = new Map<string, { image: string; w: number; h: number }>();
+  /** Label images that are not on the page yet. */
+  const newImages: [name: string, value: string][] = [];
   const fields = new Set<HTMLElement>();
   const swapped = new Set<[el: Element, name: string, real: string]>();
   const inlineCache = new Map<Element, boolean>();
@@ -276,7 +278,7 @@ function startMask(mine: RegExp | null): () => void {
       context.textBaseline = "middle";
       context.fillText(text, 1, h / 2 + 0.5);
       const name = `--streamer-mode-label-${labelImages.size}`;
-      document.documentElement.style.setProperty(name, `url(${canvas.toDataURL()})`);
+      newImages.push([name, `url(${canvas.toDataURL()})`]);
       made = { image: `var(${name})`, w, h };
       labelImages.set(key, made);
     }
@@ -326,9 +328,12 @@ function startMask(mine: RegExp | null): () => void {
           }
         }
         // Dots where no word fits, so no box is empty.
-        const label = [...hit.labels, "•••", "•"]
-          .map((text) => labelImage(text, Math.max(8, Math.min(12, size - 2)), style.color))
-          .find((image) => image && image.w <= w - 6);
+        let label: ReturnType<typeof labelImage> = null;
+        for (const text of [...hit.labels, "•••", "•"]) {
+          label = labelImage(text, Math.max(8, Math.min(12, size - 2)), style.color);
+          if (!label || label.w <= w - 6) break;
+          label = null;
+        }
         if (label) tile.layers.push([label.image, snap(line.left + (w - label.w) / 2) - dx, snap(top + (h - label.h) / 2) - dy, label.w, label.h]);
         if (!boxed) {
           const fill = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" rx="4" fill="${style.color}" fill-opacity=".055"/></svg>`;
@@ -413,6 +418,8 @@ function startMask(mine: RegExp | null): () => void {
       }
     }
     pending.clear();
+    // After all the measuring: each one makes the browser style the whole page again.
+    for (const [name, value] of newImages.splice(0)) document.documentElement.style.setProperty(name, value);
     for (const host of touched) draw(host);
     inlineCache.clear();
   };

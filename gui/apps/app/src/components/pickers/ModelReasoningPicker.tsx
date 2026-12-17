@@ -1358,7 +1358,12 @@ export function ModelReasoningPicker({
       className={cn(halfClassName, "min-w-0 shrink-[0.001] rounded-r-lg")}
     >
       <span
-        className="grid min-w-0 text-left text-subtle-foreground"
+        className={cn(
+          "grid min-w-0 text-left",
+          reasoningValue === "persistent"
+            ? PERSISTENT_EFFORT_CLASS_NAME
+            : "text-subtle-foreground",
+        )}
         title={`Reasoning effort: ${reasoningLabel}`}
       >
         {reasoningLabels.map((label) => (
@@ -2043,6 +2048,10 @@ function MenuRowButton({
   );
 }
 
+// Persistent is a separate mode that can run for hours, so it stands out while selected.
+const PERSISTENT_EFFORT_CLASS_NAME =
+  "font-medium text-[light-dark(oklch(0.52_0.22_300),oklch(0.79_0.14_304))]";
+
 function ReasoningEffortMenu({
   open,
   onOpenChange,
@@ -2085,6 +2094,10 @@ function ReasoningEffortMenu({
         </DropdownMenuLabel>
         {options.map((option) => {
           const selected = option.value === value;
+          const persistentClassName =
+            selected &&
+            option.value === "persistent" &&
+            PERSISTENT_EFFORT_CLASS_NAME;
           return (
             <DropdownMenuItem
               key={option.value}
@@ -2103,12 +2116,13 @@ function ReasoningEffortMenu({
                     ),
               )}
             >
-              {option.label}
+              <span className={cn(persistentClassName)}>{option.label}</span>
               {isCompactViewport ? null : (
                 <Icon
                   name="Check"
                   className={cn(
-                    "size-3.5 shrink-0 text-foreground",
+                    "size-3.5 shrink-0",
+                    persistentClassName || "text-foreground",
                     selected ? "opacity-100" : "opacity-0",
                   )}
                 />

@@ -48,6 +48,16 @@ function isReadRootEscapeError(error: unknown): boolean {
   );
 }
 
+// A plain browser download of the route the preview reads, so a phone or another browser can save a Local file (#4074).
+function downloadFrom(url: string, path: string): void {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = path.split(/[\\/]/).at(-1) ?? "";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
 function toPreviewBinding(q: UseQueryResult<FilePreview>) {
   return {
     error: q.error,
@@ -131,6 +141,13 @@ export function WorkspaceFilePreviewTabContent({
     Boolean(environmentId) &&
     envQuery.isLoading;
 
+  // The tab's own worktree, not the thread's current one: a kept tab can belong to another worktree.
+  const downloadUrl =
+    source?.kind === "working-tree" &&
+    environmentId &&
+    envProjectId !== undefined
+      ? buildProjectFileContentUrl(envProjectId, activePath, { environmentId })
+      : null;
   const activeEdit = useAgentFileEdit(threadId, activePath);
   const fileQuery = useEnvironmentFilePreview(
     environmentId,
@@ -232,6 +249,9 @@ export function WorkspaceFilePreviewTabContent({
         onOpenInEditor={onOpenInEditor}
         onRevealInFinder={onRevealInFinder}
         onOpenInBrowser={onOpenInBrowser}
+        onDownload={
+          downloadUrl ? () => downloadFrom(downloadUrl, activePath) : undefined
+        }
         statusLabel={statusLabel}
       />
     </AgentFileEditContext.Provider>
@@ -342,6 +362,7 @@ export function HostFilePreviewTabContent({
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
   onOpenInBrowser?: (path: string) => void;
+  /** Defaults to a browser download of the file. */
   onDownload?: (path: string) => void;
   threadId: string;
 }) {
@@ -374,7 +395,14 @@ export function HostFilePreviewTabContent({
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
       onOpenInBrowser={onOpenInBrowser}
-      onDownload={onDownload}
+      onDownload={
+        onDownload ??
+        (() =>
+          downloadFrom(
+            buildThreadHostFileContentUrl(threadId, activePath),
+            activePath,
+          ))
+      }
       statusLabel={null}
     />
   );
@@ -447,6 +475,7 @@ export function ThreadStorageFilePreviewTabContent({
   const q = useThreadStorageFilePreview(threadId, activePath, {
     enabled: isPanelOpen,
   });
+  const rawUrl = buildThreadStorageRawContentUrl(threadId, activePath);
   const routing = useMemo(
     () =>
       buildMarkdownFileImageRouting({
@@ -464,13 +493,14 @@ export function ThreadStorageFilePreviewTabContent({
       {...toPreviewBinding(q)}
       activePath={activePath}
       copyPath={copyPath}
-      htmlPreviewUrl={buildThreadStorageRawContentUrl(threadId, activePath)}
+      htmlPreviewUrl={rawUrl}
       lineRange={lineRange}
       markdownLinkRouting={routing}
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
       onOpenInBrowser={onOpenInBrowser}
+      onDownload={() => downloadFrom(rawUrl, activePath)}
       statusLabel={null}
     />
   );

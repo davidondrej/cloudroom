@@ -11,13 +11,21 @@ export function reconcileReasoningLevel(
   }
   if (supported.includes(previous)) return previous;
 
-  const effectivePrevious = previous === "ultracode" ? "xhigh" : previous;
+  // Persistent is opt-in. Never select it as the nearest effort.
+  const ordinary = supported.filter((level) => level !== "persistent");
+  if (!ordinary.length) return supported[0];
+  const effectivePrevious =
+    previous === "ultracode"
+      ? "xhigh"
+      : previous === "persistent"
+        ? "max"
+        : previous;
   if (supported.includes(effectivePrevious)) return effectivePrevious;
 
   const previousRank = reasoningRank(effectivePrevious);
-  let bestLevel = supported[0];
+  let bestLevel = ordinary[0];
   let bestDistance = Math.abs(reasoningRank(bestLevel) - previousRank);
-  for (const candidate of supported.slice(1)) {
+  for (const candidate of ordinary.slice(1)) {
     const distance = Math.abs(reasoningRank(candidate) - previousRank);
     if (distance < bestDistance) {
       bestLevel = candidate;

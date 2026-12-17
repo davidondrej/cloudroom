@@ -55,6 +55,7 @@ import { getDatabaseMaintenanceActivity } from "../src/data/maintenance.js";
 import { replaceStoredProviderModelCatalog } from "../src/data/provider-model-catalogs.js";
 import { openSession } from "../src/data/sessions.js";
 import {
+  isThreadQueueAutoSendPaused,
   listDueScheduledQueuedThreadMessages,
   listQueuedThreadMessagesByWaitHolder,
 } from "../src/data/queued-thread-messages.js";
@@ -416,6 +417,18 @@ describe("slow query index plans", () => {
       expect(details).toMatch(/USING INDEX events_thread_type_sequence_idx/u);
       expect(details).not.toMatch(/events_thread_sequence_idx/u);
     }
+
+    db.$client.close();
+  });
+
+  it("finds the queue pause's interruption through the thread/type index, not every event (#4950)", () => {
+    const { db, thread } = setup();
+    const captured = captureStatements(db, () => {
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(false);
+    });
+    const details = captured.map((query) => queryPlanDetails({ db, ...query })).join("\n");
+    expect(details).toMatch(/SEARCH queue_pause_interruption USING INDEX events_thread_type_sequence_idx/u);
+    expect(details).not.toMatch(/queue_pause_interruption USING INDEX events_thread_sequence_idx/u);
 
     db.$client.close();
   });

@@ -49,6 +49,37 @@ describe("pi model list", () => {
     });
   });
 
+  it("offers None and Medium only on Ollama reasoning models among local ones (#4111)", () => {
+    const local = (provider: string, id: string, reasoning: boolean) => ({
+      id,
+      name: id,
+      provider,
+      reasoning,
+      input: ["text"],
+      supportedThinkingLevels: ["off"],
+    });
+    const { models } = buildPiAvailableModels({
+      models: [
+        local("ollama", "qwen3:8b", true),
+        local("ollama", "llama3.2:3b", false),
+        local("llamacpp", "qwen3-8b", true),
+        local("lmstudio", "qwen3-8b", true),
+      ],
+    });
+
+    expect(
+      models.map((model) => [
+        model.supportedReasoningEfforts.map((effort) => effort.reasoningEffort),
+        model.defaultReasoningEffort,
+      ]),
+    ).toEqual([
+      [["none", "medium"], "medium"],
+      [["none"], "none"],
+      [["none"], "none"],
+      [["none"], "none"],
+    ]);
+  });
+
   it("routes dated Pi versions to the selected-only bucket", () => {
     const { models, selectedOnlyModels } = buildPiAvailableModels({
       models: [

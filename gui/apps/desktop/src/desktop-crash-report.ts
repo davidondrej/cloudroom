@@ -309,9 +309,10 @@ function readHostCpuTimes() {
 /** Samples Electron process CPU/RAM every 30s; logs spikes immediately and a baseline every 5 min. */
 export function startProcessMetricsLog(
   log: (message: string) => void,
-  onMetrics?: (metrics: readonly ProcessMetric[]) => void,
+  onMetrics?: (metrics: readonly ProcessMetric[], elapsedMs: number) => void,
 ): () => void {
   let lastCpu = readHostCpuTimes();
+  let lastSample = Date.now();
   let ticks = 0;
   // Prime Chromium's per-process CPU counters and capture initial RAM so early crashes still have context.
   try { summarizeProcessMetrics(app.getAppMetrics()); } catch {}
@@ -323,7 +324,9 @@ export function startProcessMetricsLog(
       : 0;
     lastCpu = nowCpu;
     const metrics = app.getAppMetrics();
-    onMetrics?.(metrics);
+    const now = Date.now();
+    onMetrics?.(metrics, now - lastSample);
+    lastSample = now;
     const { rendererCpu, rendererMb, rendererCount, gpuCpu, gpuMb, browserCpu, browserMb } = summarizeProcessMetrics(metrics);
     const spike = rendererCpu >= RENDERER_CPU_SPIKE || gpuCpu >= GPU_CPU_SPIKE || rendererMb >= RENDERER_MB_SPIKE;
     if (!spike && ticks % BASELINE_EVERY_SAMPLES !== 0) return;

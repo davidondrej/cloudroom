@@ -1113,7 +1113,7 @@ describe("RuntimeManager", () => {
     ]);
   });
 
-  it("passes thread storage root to created runtimes as a workspace-write root", async () => {
+  it("never makes the shared thread storage root a workspace-write root", async () => {
     const provisionWorkspace = createProvisionWorkspaceMock("/tmp/env-1");
     const runtimeOptions: RuntimeOptionsRef = { current: null };
     const manager = new RuntimeManager({
@@ -1130,9 +1130,10 @@ describe("RuntimeManager", () => {
       workspacePath: "/tmp/env-1",
     });
 
-    expect(runtimeOptions.current?.additionalWorkspaceWriteRoots).toEqual([
+    expect(runtimeOptions.current?.additionalWorkspaceWriteRoots).toEqual([]);
+    expect(runtimeOptions.current?.threadStorageRootPath).toBe(
       "/tmp/bb-thread-storage",
-    ]);
+    );
   });
 
   it("passes shell env through to created runtimes", async () => {

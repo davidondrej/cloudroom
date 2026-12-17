@@ -7,12 +7,14 @@ import { join } from "node:path";
 import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Thread } from "@cloudroom/domain";
-import { cloudroomThreads, createRemoteProject, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, unpinThread, updateThread } from "@cloudroom/db";
-import { DIRECTOR_PLUGIN_ID, reasoningLevelSchema } from "@cloudroom/domain";
+import { cloudroomThreads, createEventId, createRemoteProject, events, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, unpinThread, updateThread } from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID, reasoningLevelSchema, THREAD_HARNESS_SWITCH_OPERATION, threadScope } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { copyThreadAttachmentsToProject } from "../projects/attachments.js";
+import { appendThreadEventInTransaction } from "../threads/thread-events.js";
+import { CloudroomConnectionError, CloudroomError } from "./client.js";
 import { ELSEWHERE, type CloudThreadStates } from "./cloud-threads.js";
 import { isCloudProvider } from "./events.js";
 import { cloudRepository } from "./project-copy.js";
@@ -32,6 +34,7 @@ export interface SyncHost {
   detach(threadId: string): void;
   adopted(threadId: string, awake: boolean): void;
   resendLabel(threadId: string, change: string): void;
+  inArchiveOrder?: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
   archiveRequest?: (threadId: string, liveThreadIds?: string[], websiteHasIt?: boolean) => void;
 }
 
@@ -50,6 +53,8 @@ const syncSchema = z.object({
   pendingDeletes: z.array(z.string()).default([]),
   /** Sandbox-owning threads deleted here per owning account whose website remove call has not yet succeeded. */
   pendingDeletesByAccount: z.record(z.string(), z.array(z.string())).default({}),
+  /** Sandbox-owning threads archived here per owning account whose website archive call has not yet succeeded. */
+  pendingArchivesByAccount: z.record(z.string(), z.array(z.string())).default({}),
   /** The website's project ID → this computer's, for projects found by repo or name. */
   projects: z.record(z.string(), z.string()).default({}),
   /** A Cloud thread's sandbox went to sleep: the row's `updated_at` when this computer first saw it asleep. */
@@ -73,13 +78,15 @@ const syncSchema = z.object({
   pins: z.record(z.string(), z.string()).default({}),
   /** Upgraded installs already advanced `cursor` past pins older apps ignored; backfilled once when false. */
   pinsSynced: z.boolean().default(false),
+  /** Upgraded installs already advanced `cursor` past open rows whose archive failed earlier; scanned once when false. */
+  archivesSynced: z.boolean().default(false),
   /** Children the user restored here under their archived parent (`--keep-parent`, Undo), by child: the parent they
    *  keep while it stays archived. Dropped once that's no longer so (`keeps`). */
   keptParents: z.record(z.string(), z.string()).default({}),
 });
 type SyncState = z.infer<typeof syncSchema>;
 
-const PAUSE_MS = 5_000, FRESH_MS = 10 * 60_000, DEFERRED_MAX = 2_000, LABEL_MS = 3_600_000, RETRY_MS = 30_000, BLIP_MS = 61_000;
+const PAUSE_MS = 5_000, FRESH_MS = 10 * 60_000, DEFERRED_MAX = 2_000, LABEL_MS = 3_600_000, RETRY_MS = 30_000, BLIP_MS = 61_000, ARCHIVE_WOKE_GRACE_MS = 5 * 60_000;
 /** The week the website's awake answer names launches for (web `RUNS_WINDOW_MS`). */
 const LAUNCH_WINDOW_MS = 7 * 86_400_000;
 const repo = (url: string | null | undefined) => url?.toLowerCase().replace(/\.git$/, "").replace(/\/$/, "") ?? null;
@@ -88,6 +95,35 @@ const isAlreadyGone = (error: unknown): boolean => {
   const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : 0;
   return status === 404;
 };
+export function classifyArchiveError(error: unknown): "retry" | "pause" | "drop" {
+  if (error instanceof CloudroomConnectionError || !(error instanceof CloudroomError)) return "retry";
+  if (error.code === "cloud_paused" || error.status === 401 || error.status === 429) return "pause";
+  if (error.status === null || error.status === 408 || error.status >= 500) return "retry";
+  // Plain 409 without a permanent error code (e.g. "This thread changed while it was being archived. Try again.").
+  if (error.status === 409 && !error.code) return "retry";
+  return "drop";
+}
+const pendingFor = (map: Record<string, string[]>, account: string): string[] => map[account] ?? [];
+const addPending = (map: Record<string, string[]>, account: string, threadId: string): boolean => {
+  const list = map[account] ?? [];
+  if (list.includes(threadId)) return false;
+  map[account] = [...list, threadId];
+  return true;
+};
+const dropPending = (map: Record<string, string[]>, account: string, threadId: string): boolean => {
+  const list = map[account];
+  if (!list?.includes(threadId)) return false;
+  const next = list.filter((id) => id !== threadId);
+  if (next.length) map[account] = next;
+  else delete map[account];
+  return true;
+};
+const cleanPendingMap = (raw: Record<string, string[]>): Record<string, string[]> => {
+  const out: Record<string, string[]> = {};
+  for (const [owner, ids] of Object.entries(raw)) if (ids.length) out[owner] = [...new Set(ids)];
+  return out;
+};
+const waitUnref = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
 /** Asleep or cold since, per thread, for the Thread cleanup loop (`room-cli thread list --json`). */
 export const asleepSince = new Map<string, string>();
 
@@ -104,13 +140,15 @@ export class CloudSync {
   private tunnel = false;
   private stopped = false;
   private every = { up: 3_600_000, down: 600_000 };
-  private repairs: string[] = [];
   private readonly removing = new Set<string>();
+  private readonly archiving = new Set<string>();
   /** Kept parents `keptParent` holds before it reads the state: rows applied meanwhile keep them too (`keeps`). */
   private readonly keeping = new Map<string, string>();
   private flushingDeletes: Promise<void> | null = null;
+  private flushingArchives: Promise<void> | null = null;
   private tag = "";
   private pinBackfillUnsupported = false;
+  private archiveBackfillUnsupported = false;
   private pinsPushed = false;
   constructor(private readonly deps: Pick<AppDeps, "db" | "hub" | "config"> & Partial<Pick<AppDeps, "logger">>, private readonly host: SyncHost) {}
 
@@ -132,16 +170,14 @@ export class CloudSync {
         return syncSchema.parse({});
       })
       .then((saved) => {
-        const pendingByAccount: Record<string, string[]> = {};
-        for (const [owner, ids] of Object.entries(saved.pendingDeletesByAccount)) {
-          if (ids.length) pendingByAccount[owner] = [...new Set(ids)];
-        }
+        const pendingDeletesByAccount = cleanPendingMap(saved.pendingDeletesByAccount);
         if (saved.account && saved.pendingDeletes.length) {
-          pendingByAccount[saved.account] = [...new Set([...(pendingByAccount[saved.account] ?? []), ...saved.pendingDeletes])];
+          pendingDeletesByAccount[saved.account] = [...new Set([...(pendingDeletesByAccount[saved.account] ?? []), ...saved.pendingDeletes])];
         }
+        const pendingArchivesByAccount = cleanPendingMap(saved.pendingArchivesByAccount);
         const state = saved.account === account
-          ? { ...saved, pendingDeletes: [], pendingDeletesByAccount: pendingByAccount }
-          : syncSchema.parse({ account, pendingDeletesByAccount: pendingByAccount });
+          ? { ...saved, pendingDeletes: [], pendingDeletesByAccount, pendingArchivesByAccount }
+          : syncSchema.parse({ account, pendingDeletesByAccount, pendingArchivesByAccount });
         asleepSince.clear();
         for (const [id, at] of Object.entries(state.asleep)) asleepSince.set(id, at);
         return state;
@@ -211,7 +247,8 @@ export class CloudSync {
     const account = (await this.host.sandboxes.account().catch(() => null))?.userId;
     if (!account) return;
     const preState = await this.state();
-    if (preState && this.pendingDeletesFor(preState, account).length) this.kickPendingDeletes(account, preState);
+    if (preState && pendingFor(preState.pendingDeletesByAccount, account).length) this.kickPendingDeletes(account, preState);
+    if (preState && pendingFor(preState.pendingArchivesByAccount, account).length) this.kickPendingArchives(account, preState);
     const follows = await this.host.sandboxes.followsThreads(true);
     if (follows === null) {
       this.deps.logger?.warn("Cloud threads not listed: the website didn't answer whether it lists them");
@@ -273,7 +310,7 @@ export class CloudSync {
       state.cursor = page.next;
       more = page.more;
       if (!more) {
-        if (state.first) state.pinsSynced = true;
+        if (state.first) { state.pinsSynced = true; state.archivesSynced = true; }
         state.first = false;
       }
       await this.save();
@@ -290,8 +327,9 @@ export class CloudSync {
     }
     if (!state.first && !state.pinsSynced) await this.backfillPins(account, state);
     if (!state.first && !this.pinsPushed) await this.pushLocalPins(account, state);
+    if (!state.first && !state.archivesSynced) await this.backfillArchives(account, state);
     await this.cascadeMissed();
-    void this.repair();
+    if (pendingFor(state.pendingArchivesByAccount, account).length) this.kickPendingArchives(account, state);
   }
 
   /** Upgraded installs already advanced `cursor` past pins older apps ignored: fetch pinned rows once without moving
@@ -410,7 +448,10 @@ export class CloudSync {
   ): void {
     if (row.state === "deleted") {
       state.deleted = state.deleted.filter((id) => id !== row.thread);
-      if (state.account) this.dropPendingDelete(state, state.account, row.thread);
+      if (state.account) {
+        dropPending(state.pendingDeletesByAccount, state.account, row.thread);
+        dropPending(state.pendingArchivesByAccount, state.account, row.thread);
+      }
     }
     if (asleep(row)) { state.asleep[row.thread] ??= row.updated_at; asleepSince.set(row.thread, state.asleep[row.thread]!); }
     else { delete state.asleep[row.thread]; asleepSince.delete(row.thread); }
@@ -436,6 +477,7 @@ export class CloudSync {
     // Moved to a computer, or deleted, on the session this thread is on: a later session (Teleport back to Cloud) isn't.
     if (row.state === "deleted" || row.state === "local") {
       if (row.session !== saved.sessionId) return;
+      if (state.account) dropPending(state.pendingArchivesByAccount, state.account, thread.id);
       this.host.detach(thread.id);
       this.local?.remove(thread);
       this.host.threadStates.set(thread.id, null);
@@ -445,6 +487,7 @@ export class CloudSync {
     // it again closed the thread under the user, and the open row that followed left it closed.
     if (row.state === "archived" && !this.host.restoredSince(thread.id, this.asked)) {
       if (!state.archived.includes(thread.id)) state.archived.push(thread.id);
+      if (state.account) dropPending(state.pendingArchivesByAccount, state.account, thread.id);
       const pending = this.host.threadStates.get(thread.id);
       // An agent archived it on home: main's archive from the parent, so idle children go with it and working ones stay.
       if (pending?.cascade && this.host.isHome(thread.id) && !thread.archivedAt) {
@@ -457,13 +500,14 @@ export class CloudSync {
       } else if (!thread.archivedAt) this.local?.archive(thread);
     }
     if (row.state === "open" && thread.archivedAt) {
-      // Only an archive the website had is undone by an open row: a restore. One it never got (busy, or a side chat
-      // kept the sandbox) stays archived, and on the first sync an older app's archive made here goes to the website,
-      // unless another open thread here still uses the sandbox (main never archived the row then).
+      // Only an archive the website had is undone by an open row: a restore. One it never got (busy, offline, or a side
+      // chat kept the sandbox) stays archived, and is queued to re-send unless it woke well after the archive.
       if (state.archived.includes(thread.id)) {
         state.archived = state.archived.filter((id) => id !== thread.id);
         this.local?.unarchive(thread);
-      } else if (first && asleep(row) && Date.parse(row.updated_at) < thread.archivedAt - FRESH_MS && !coreInUse(this.deps.db, saved.coreUrl)) this.repairs.push(thread.id);
+      } else if (state.account && this.shouldRepairArchive(row, thread.archivedAt, saved.coreUrl, state)) {
+        addPending(state.pendingArchivesByAccount, state.account, thread.id);
+      }
     }
     // A change made here that the website hasn't taken yet wins over the row. The website shows an untitled thread's
     // fallback (its first words), which is no title: taking it would stop the generated one.
@@ -483,7 +527,28 @@ export class CloudSync {
       saveBinding(this.deps.db, thread.id, { sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), cursor: 0, nativeId: null, turnId: null, error: null });
       this.host.threadStates.set(thread.id, { home: null, from: null, ...known, session: row.session, actFrom: null, before: [saved.sessionId, ...known?.before ?? []].filter((id): id is string => Boolean(id)).slice(0, 5) });
     }
-    if (row.harness && isCloudProvider(row.harness) && row.harness !== thread.providerId) updateThread(this.deps.db, buffer, thread.id, { providerId: row.harness });
+    if (row.harness && isCloudProvider(row.harness) && row.harness !== thread.providerId) {
+      const nextProvider = row.harness;
+      this.deps.db.transaction((tx) => {
+        updateThread(tx, buffer, thread.id, { providerId: nextProvider });
+        // A thread with no history here yet loads every session when opened (stream.ts `earlierSessions`); a row now
+        // would skip that load. With no token events here, there is nothing for the switch to split anyway.
+        if (!tx.select({ id: events.id }).from(events).where(eq(events.threadId, thread.id)).limit(1).get()) return;
+        appendThreadEventInTransaction(tx, {
+          threadId: thread.id,
+          environmentId: thread.environmentId,
+          type: "system/operation",
+          scope: threadScope(),
+          data: {
+            operation: THREAD_HARNESS_SWITCH_OPERATION,
+            operationId: createEventId(),
+            status: "completed",
+            message: `Switched from ${thread.providerId} to ${nextProvider}.`,
+            metadata: { from: thread.providerId, to: nextProvider },
+          },
+        });
+      });
+    }
     // A model or effort picked here wins over the row until Core and the website have it; a new session always wins.
     const pickedHere = () => unsent.includes("model") || commands(this.deps.db, thread.id).some((item) => item.command === "model" && item.state === "sending");
     if (row.model && row.model !== saved.model && (row.session !== saved.sessionId || !pickedHere())) saveBinding(this.deps.db, thread.id, { model: row.model });
@@ -701,30 +766,46 @@ export class CloudSync {
     await this.save();
   }
 
-  /** First sync: the archives sent to the website, 5 s apart. */
-  private async repair(): Promise<void> {
-    for (let threadId = this.repairs.shift(); threadId; threadId = this.repairs.shift()) {
-      if (getThread(this.deps.db, threadId)?.archivedAt) await this.host.sandboxes.archive(threadId).catch((error: unknown) => this.deps.logger?.warn({ threadId, error: String(error) }, "An archive made here could not reach the website"));
-      await new Promise((resolve) => setTimeout(resolve, PAUSE_MS));
+  private shouldRepairArchive(row: ThreadChange, archivedAt: number, coreUrl: string, state: SyncState): boolean {
+    if (row.state !== "open" || coreUrl !== SANDBOX_PREFIX + row.thread) return false;
+    if (state.archived.includes(row.thread) || state.deleted.includes(row.thread) || coreInUse(this.deps.db, coreUrl)) return false;
+    const woke = row.woke_at ? Date.parse(row.woke_at) : 0;
+    return !Number.isFinite(woke) || woke <= archivedAt + ARCHIVE_WOKE_GRACE_MS;
+  }
+
+  /** Upgraded installs already advanced `cursor` past open rows whose archive never reached the website: scan open rows
+   *  once without moving `cursor`, queueing any archived locally here that the website never confirmed archived. */
+  private async backfillArchives(account: string, state: SyncState): Promise<void> {
+    if (this.archiveBackfillUnsupported) return;
+    const archivedLocal = new Map(
+      this.deps.db.select({ id: threads.id, archivedAt: threads.archivedAt, coreUrl: cloudroomThreads.coreUrl })
+        .from(threads).innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+        .where(and(isNotNull(threads.archivedAt), isNull(threads.deletedAt))).all()
+        .filter((row) => row.coreUrl === SANDBOX_PREFIX + row.id && !state.archived.includes(row.id) && !coreInUse(this.deps.db, row.coreUrl))
+        .map((row) => [row.id, row.archivedAt!]),
+    );
+    if (!archivedLocal.size) { state.archivesSynced = true; await this.save(); return; }
+    let cursor: string | null = null;
+    try {
+      for (let more = true; more;) {
+        const page = await this.host.sandboxes.threads(cursor, { openOnly: true });
+        if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
+        for (const row of page.threads) {
+          const archivedAt = archivedLocal.get(row.thread);
+          if (archivedAt !== undefined && this.shouldRepairArchive(row, archivedAt, SANDBOX_PREFIX + row.thread, state)) {
+            addPending(state.pendingArchivesByAccount, account, row.thread);
+          }
+        }
+        cursor = page.next;
+        more = page.more;
+      }
+      state.archivesSynced = true;
+      await this.save();
+    } catch (error) {
+      const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : 0;
+      if (status === 400) { this.archiveBackfillUnsupported = true; return; }
+      this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Missed Cloud thread archives could not be backfilled");
     }
-  }
-
-  private pendingDeletesFor(state: SyncState, account: string): string[] {
-    return state.pendingDeletesByAccount[account] ?? [];
-  }
-
-  private addPendingDelete(state: SyncState, account: string, threadId: string): void {
-    const list = state.pendingDeletesByAccount[account] ?? [];
-    if (!list.includes(threadId)) state.pendingDeletesByAccount[account] = [...list, threadId];
-  }
-
-  private dropPendingDelete(state: SyncState, account: string, threadId: string): boolean {
-    const list = state.pendingDeletesByAccount[account];
-    if (!list?.includes(threadId)) return false;
-    const next = list.filter((id) => id !== threadId);
-    if (next.length) state.pendingDeletesByAccount[account] = next;
-    else delete state.pendingDeletesByAccount[account];
-    return true;
   }
 
   /** A delete made here: never adopted back before the website lists it deleted.
@@ -733,7 +814,10 @@ export class CloudSync {
     const state = await this.state();
     if (!state) return;
     if (!state.deleted.includes(threadId)) state.deleted.push(threadId);
-    if (queueRemove && state.account) this.addPendingDelete(state, state.account, threadId);
+    if (state.account) {
+      if (queueRemove) addPending(state.pendingDeletesByAccount, state.account, threadId);
+      dropPending(state.pendingArchivesByAccount, state.account, threadId);
+    }
     state.archived = state.archived.filter((id) => id !== threadId);
     delete state.labels[threadId];
     delete state.efforts[threadId];
@@ -765,7 +849,7 @@ export class CloudSync {
     if (await this.tryRemove(threadId, onWarn)) {
       if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account) return;
       const state = await this.state();
-      if (state && this.dropPendingDelete(state, account, threadId)) await this.save();
+      if (state && dropPending(state.pendingDeletesByAccount, account, threadId)) await this.save();
       return;
     }
     this.later(BLIP_MS);
@@ -781,7 +865,7 @@ export class CloudSync {
 
   /** Retries queued sandbox removals that failed offline or during a blip, until confirmed or 404. */
   private async flushPendingDeletes(account: string, state: SyncState): Promise<void> {
-    for (const threadId of [...this.pendingDeletesFor(state, account)]) {
+    for (const threadId of [...pendingFor(state.pendingDeletesByAccount, account)]) {
       if (this.stopped) return;
       if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
       if (this.removing.has(threadId)) continue;
@@ -789,9 +873,139 @@ export class CloudSync {
         this.deps.logger?.warn({ threadId, error: error instanceof Error ? error.message : String(error) }, "A pending Cloud thread delete could not reach the website"),
       );
       if (done && (await this.host.sandboxes.account().catch(() => null))?.userId === account && state === await this.state()) {
-        if (this.dropPendingDelete(state, account, threadId)) await this.save();
+        if (dropPending(state.pendingDeletesByAccount, account, threadId)) await this.save();
       }
     }
+  }
+
+  /** Drops a queued sandbox archive after an Undo or restore so a late retry can never re-archive it. */
+  async cancelArchive(threadId: string): Promise<void> {
+    const state = await this.state();
+    if (!state?.account) return;
+    if (dropPending(state.pendingArchivesByAccount, state.account, threadId)) await this.save();
+  }
+
+  private canStillArchive(threadId: string, state: SyncState, account: string): boolean {
+    if (state.deleted.includes(threadId) || pendingFor(state.pendingDeletesByAccount, account).includes(threadId)) return false;
+    const current = getThread(this.deps.db, threadId);
+    if (current && (current.archivedAt === null || current.deletedAt !== null)) return false;
+    return !coreInUse(this.deps.db, SANDBOX_PREFIX + threadId);
+  }
+
+  private async finishArchive(account: string, threadId: string, markArchived: boolean): Promise<void> {
+    if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account) return;
+    const state = await this.state();
+    if (!state) return;
+    let changed = dropPending(state.pendingArchivesByAccount, account, threadId);
+    if (markArchived && !state.archived.includes(threadId)) { state.archived = [...state.archived, threadId]; changed = true; }
+    if (changed) await this.save();
+  }
+
+  /** Archives a sandbox-owning Cloud thread on the website, persisting it in `pendingArchivesByAccount` so slow wakes,
+   *  offline blips, transient errors, or app quits retry automatically. Callers holding `inArchiveOrder` call this directly. */
+  async archiveOnWebsite(
+    threadId: string,
+    options: { fastTries?: number; fromProjectDelete?: boolean; stillWanted?: () => boolean; onWarn?: (error: unknown) => void } = {},
+  ): Promise<void> {
+    const { fastTries = 1, fromProjectDelete = false, stillWanted = () => true, onWarn } = options;
+    const account = (await this.host.sandboxes.account().catch(() => null))?.userId;
+    if (!account) return;
+    const initial = await this.state();
+    if (!initial || this.stopped || (!fromProjectDelete && !stillWanted())) return;
+    if (addPending(initial.pendingArchivesByAccount, account, threadId)) await this.save();
+    if (this.archiving.has(threadId)) return;
+    this.archiving.add(threadId);
+    try {
+      for (let tries = 1; ; tries++) {
+        if (this.stopped) return;
+        if (!stillWanted()) { await this.finishArchive(account, threadId, false); return; }
+        try {
+          await this.host.sandboxes.archive(threadId);
+          await this.finishArchive(account, threadId, !fromProjectDelete && stillWanted());
+          return;
+        } catch (error) {
+          const kind = classifyArchiveError(error);
+          if (kind === "drop") {
+            onWarn?.(error);
+            await this.finishArchive(account, threadId, false);
+            return;
+          }
+          if (this.stopped) return;
+          if (!stillWanted()) { await this.finishArchive(account, threadId, false); return; }
+          if (kind === "pause" || tries >= fastTries) {
+            onWarn?.(error);
+            if (!(error instanceof CloudroomError && error.status === 401)) this.later(BLIP_MS);
+            return;
+          }
+        }
+        await waitUnref(2_000);
+      }
+    } finally {
+      this.archiving.delete(threadId);
+    }
+  }
+
+  /** Kicks off queued sandbox archives without blocking Cloud thread listing. */
+  private kickPendingArchives(account: string, state: SyncState): void {
+    if (this.flushingArchives) return;
+    this.flushingArchives = this.flushPendingArchives(account, state)
+      .catch((error: unknown) => this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Pending Cloud thread archives could not be flushed"))
+      .finally(() => { this.flushingArchives = null; });
+  }
+
+  /** Drains queued sandbox archives sequentially (5 s apart so sleeping boxes never wake in a burst), under `inArchiveOrder`. */
+  private async flushPendingArchives(account: string, state: SyncState): Promise<void> {
+    const tried = new Set<string>();
+    let needsRetry = false, pausedAuth = false, sent = 0;
+    while (!this.stopped) {
+      if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
+      const threadId = pendingFor(state.pendingArchivesByAccount, account).find((id) => !tried.has(id) && !this.archiving.has(id));
+      if (!threadId) break;
+      tried.add(threadId);
+      if (sent > 0) {
+        await waitUnref(PAUSE_MS);
+        if (this.stopped) return;
+        if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
+      }
+      const runLocked = this.host.inArchiveOrder ?? (<T>(_key: string, fn: () => Promise<T>) => fn());
+      let stopPass = false;
+      await runLocked(threadId, async () => {
+        if (this.stopped || this.archiving.has(threadId)) return;
+        if (!pendingFor(state.pendingArchivesByAccount, account).includes(threadId)) return;
+        if (!this.canStillArchive(threadId, state, account)) {
+          if (dropPending(state.pendingArchivesByAccount, account, threadId)) await this.save();
+          return;
+        }
+        this.archiving.add(threadId);
+        sent += 1;
+        try {
+          await this.host.sandboxes.archive(threadId);
+          const session = binding(this.deps.db, threadId)?.sessionId;
+          const stillLocallyArchived = getThread(this.deps.db, threadId)?.archivedAt != null;
+          await this.finishArchive(account, threadId, stillLocallyArchived);
+          if (session && stillLocallyArchived) {
+            void this.host.sandboxes.automations?.({ action: "archived", thread: threadId, session })
+              .catch((error: unknown) => this.deps.logger?.warn({ threadId, error: error instanceof Error ? error.message : String(error) }, "The thread's cloud automations could not be paused"));
+          }
+        } catch (error) {
+          const kind = classifyArchiveError(error);
+          this.deps.logger?.warn({ threadId, error: error instanceof Error ? error.message : String(error) }, "A pending Cloud thread archive could not reach the website");
+          if (kind === "drop") {
+            await this.finishArchive(account, threadId, false);
+          } else {
+            needsRetry = true;
+            if (kind === "pause") {
+              pausedAuth = error instanceof CloudroomError && error.status === 401;
+              stopPass = true;
+            }
+          }
+        } finally {
+          this.archiving.delete(threadId);
+        }
+      });
+      if (stopPass) break;
+    }
+    if (needsRetry && !pausedAuth && !this.stopped) this.later(BLIP_MS);
   }
 
   /** A label change the website didn't take (`sent`: it did now, or refused it for good). The hour counts from the
@@ -809,9 +1023,13 @@ export class CloudSync {
   async archivedOnWebsite(threadId: string, archived: boolean): Promise<void> {
     const state = await this.state();
     if (!state) return;
+    let changed = false;
+    if (!archived && state.account) changed = dropPending(state.pendingArchivesByAccount, state.account, threadId);
     const had = state.archived.includes(threadId);
-    if (archived === had) return;
-    state.archived = archived ? [...state.archived, threadId] : state.archived.filter((id) => id !== threadId);
-    await this.save();
+    if (archived !== had) {
+      state.archived = archived ? [...state.archived, threadId] : state.archived.filter((id) => id !== threadId);
+      changed = true;
+    }
+    if (changed) await this.save();
   }
 }

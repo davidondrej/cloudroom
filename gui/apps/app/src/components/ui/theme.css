@@ -615,13 +615,6 @@
     );
   }
 
-  [data-sidebar-sticky-stack]
-    [data-sidebar-sticky-project-item]
-    > :not([hidden])
-    ~ :not([hidden]) {
-    margin-top: var(--room-sidebar-sticky-row-gap);
-  }
-
   /* Section-variant trees (Pinned, projectless Threads) have no project tier:
      the hierarchy is label -> parents. Drop the parent base up one level so the
      first parent pins directly under the section label instead of reserving an

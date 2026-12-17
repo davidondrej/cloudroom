@@ -13,6 +13,7 @@ import { PluginProviderModelPicker } from "@/components/plugin/PluginProviderMod
 import { PluginPermissionModePicker } from "@/components/plugin/PluginPermissionModePicker";
 import { PluginSourceCode } from "@/components/plugin/PluginSourceCode";
 import { PluginThreadChat } from "@/components/plugin/PluginThreadChat";
+import { usePluginThreadVoice } from "@/components/plugin/usePluginThreadVoice";
 import { PluginUrlLink } from "@/components/plugin/PluginUrlLink";
 import { ExperimentalFileLink } from "@/components/plugin/ExperimentalFileLink";
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
@@ -70,6 +71,7 @@ export const pluginSdkAppImplementation = installDeprecatedAliases(
     experimental_FileLink: ExperimentalFileLink,
     UrlLink: PluginUrlLink,
     experimental_NewThreadComposer: PluginNewThreadComposer,
+    experimental_useThreadVoice: usePluginThreadVoice,
     experimental_ProviderModelPicker: PluginProviderModelPicker,
     experimental_PermissionModePicker: PluginPermissionModePicker,
     experimental_BranchPicker: PluginBranchPicker,

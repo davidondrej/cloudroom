@@ -31,6 +31,10 @@ export const BUILTIN_PLUGINS_DIRECTORY_NAME = "builtin-plugins";
 
 export const ALWAYS_ENABLED_PLUGIN_ERROR = "This built-in plugin is always on.";
 
+/** The mode is on only while its plugin is: turning it on installs the plugin, and it goes off with the plugin
+ *  (docs/scopes/streamer-mode.md). */
+export const STREAMER_MODE_PLUGIN = "streamer-mode";
+
 const REPO_PLUGINS_DIRECTORY_NAME = "plugins";
 
 /**
@@ -204,13 +208,6 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "wallpaper",
     defaultEnabled: true,
   },
-  // Its own switch turns it on, so the plugin is always there (docs/scopes/streamer-mode.md).
-  {
-    name: "streamer-mode",
-    pluginId: "streamer-mode",
-    defaultEnabled: true,
-    alwaysEnabled: true,
-  },
   {
     name: "provider-acp",
     pluginId: "provider-acp",
@@ -331,6 +328,11 @@ export const OFFICIAL_PLUGINS = [
   {
     name: "skill-cleanup",
     pluginId: "skill-cleanup",
+    defaultEnabled: true,
+  },
+  {
+    name: STREAMER_MODE_PLUGIN,
+    pluginId: STREAMER_MODE_PLUGIN,
     defaultEnabled: true,
   },
   {

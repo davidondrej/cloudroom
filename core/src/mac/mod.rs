@@ -1343,7 +1343,14 @@ async fn local_status(
 ) -> Result<Json<Value>> {
     local_auth(&m, peer)?;
     let mac = &m.mac;
-    let connected = match attach(mac, Duration::ZERO).await {
+    let wait = match pick::kept(&m, peer).await {
+        Ok(wait) => wait,
+        Err(Failure(_, away)) => {
+            let reason = kept_off(&m).await.map_or(away, str::to_owned);
+            return Ok(Json(json!({"connected":false,"reason":reason,"mac":null})));
+        }
+    };
+    let connected = match attach(mac, wait).await {
         Some((_, device, ..)) => mac.probe(&device, ACK).await,
         None => false,
     };
@@ -1385,6 +1392,7 @@ fn agent_router() -> Router<Arc<Manager>> {
         .merge(crate::gpu::agent_routes())
         .merge(crate::sandbox::agent_routes())
         .merge(crate::hosting::agent_routes())
+        .merge(crate::decide::agent_routes())
         .layer(DefaultBodyLimit::max(BODY))
 }
 
@@ -2247,6 +2255,49 @@ mod tests {
         assert!(m.previews.remembered().is_some());
         m.previews.revoke(&b).unwrap();
         assert!(m.previews.remembered().is_none() && m.previews.pinned().is_none());
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_follows_the_loops_computer_not_the_one_that_paired_first() {
+        let config = pick_config();
+        let (home, other) = ("a".repeat(32), "b".repeat(32));
+        let saved = serde_json::json!({"device":home,"name":"Pro"}).to_string();
+        std::fs::write(config.state_dir.join("previews/pinned.json"), saved).unwrap();
+        let m = super::Manager::open(config.clone()).unwrap();
+        let device = serde_json::json!({"device":other,"public_key":format!("ssh-ed25519 {}", "A".repeat(68))});
+        (m.previews.pair(serde_json::from_value(device).unwrap())).unwrap();
+        m.mac.record_seen(&other, None, Some("Air"), None, false);
+        let (events, _jobs) = tokio::sync::mpsc::channel(1);
+        let answers = super::StreamConn {
+            generation: 0,
+            boot: None,
+            fetch: false,
+            ping: false,
+            paired: true,
+            events,
+            stale: false,
+        };
+        m.mac
+            .devices
+            .lock()
+            .unwrap()
+            .get_mut(&other)
+            .unwrap()
+            .stream = Some(answers);
+        let agent = super::Peer(m.previews.agent().map(|(_, uid)| uid), None);
+        let status = super::local_status(
+            axum::extract::State(m.clone()),
+            axum::extract::ConnectInfo(agent),
+        );
+        let status = status.await.unwrap().0;
+        assert_eq!(status["connected"], false);
+        assert!(status["reason"].as_str().unwrap().contains("\"Pro\""));
+        // Once it is back, it takes the sandbox from the other one.
+        m.mac.record_seen(&home, None, None, None, false);
+        let wait = super::pick::kept(&m, agent).await.unwrap();
+        assert_eq!(wait, super::pick::PICKED);
+        assert!(!m.previews.paired(&other));
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 

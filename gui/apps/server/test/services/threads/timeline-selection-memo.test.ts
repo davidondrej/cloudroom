@@ -10,10 +10,12 @@ import {
   createThread,
   deleteThreadEventSuffixInTransaction,
   getLatestThreadSequence,
+  LiveStreamBuffer,
   noopNotifier,
   pruneContextWindowUsageEventsBeforeSequence,
   pruneResolvedItemDeltas,
 } from "@cloudroom/db";
+import { buildThreadTimelineWithProfile } from "../../../src/services/threads/timeline.js";
 import { pruneThreadEventHistory } from "../../../src/services/system/event-pruning.js";
 import {
   clearTimelineOrderingContextCache,
@@ -24,8 +26,11 @@ import {
   countTimelineSelectionMemoEntries,
   forgetLatestTimelineSelections,
   lookupLatestTimelineSelection,
+  readTimelineSelectionMemoDataChars,
+  readTimelineSelectionMemoRetainedRows,
   rememberLatestTimelineSelection,
   TIMELINE_SELECTION_MEMO_MAX_ENTRIES,
+  TIMELINE_SELECTION_MEMO_MAX_ROWS,
 } from "../../../src/services/threads/timeline-selection-memo.js";
 import { createTestProviderRegistry } from "../../helpers/provider-registry.js";
 import {
@@ -743,7 +748,7 @@ describe("latest timeline selection memo", () => {
     });
   });
 
-  it("reuses the selection for root deltas and plain items, and rebuilds for tool calls", () => {
+  it("reuses the selection for root deltas, plain items and childless tool calls, and rebuilds for parented rows or tool calls with children", () => {
     withTestThread((testThread) => {
       const args = latestArgs("default");
       append(testThread, [
@@ -814,8 +819,12 @@ describe("latest timeline selection memo", () => {
       expect(selectionWasReused(plainKinds.profile)).toBe(true);
 
       append(testThread, [agentToolCall("item/started", "turn-1", "agent-1")]);
-      const toolCall = expectWarmEqualsCold(testThread, args, "tool call");
-      expect(selectionWasReused(toolCall.profile)).toBe(false);
+      const toolCall = expectWarmEqualsCold(
+        testThread,
+        args,
+        "childless tool call",
+      );
+      expect(selectionWasReused(toolCall.profile)).toBe(true);
 
       append(testThread, [
         deltaRow(
@@ -836,6 +845,16 @@ describe("latest timeline selection memo", () => {
       ]);
       const parented = expectWarmEqualsCold(testThread, args, "parented");
       expect(selectionWasReused(parented.profile)).toBe(false);
+
+      append(testThread, [
+        agentToolCall("item/completed", "turn-1", "agent-1"),
+      ]);
+      const delegatingCompleted = expectWarmEqualsCold(
+        testThread,
+        args,
+        "tool call with child rows",
+      );
+      expect(selectionWasReused(delegatingCompleted.profile)).toBe(false);
     });
   });
 
@@ -1267,6 +1286,576 @@ describe("latest timeline selection memo", () => {
       );
       expect(second.response.contextBoundarySeq).not.toBeNull();
       expect(countTimelineSelectionMemoEntries(testThread.db)).toBe(1);
+    });
+  });
+
+  it("skips budget-floor and context-window queries on warm hits and older pages, and refreshes on usage or compaction updates", () => {
+    withTestThread((testThread) => {
+      const state = initialState();
+      const args = latestArgs("default");
+      append(testThread, [
+        ...startTurn(state),
+        contextUsage("turn-1", 1_000),
+        completeTurn(state, "turn-1"),
+        ...startTurn(state),
+        messageStarted("turn-2", "message-2"),
+        ...Array.from({ length: 30 }, (_, index) =>
+          messageDelta("turn-2", "message-2", `w${index} `),
+        ),
+      ]);
+      const initial = expectWarmEqualsCold(testThread, args, "initial");
+      expect(initial.response.timelinePage.returnedSegmentCount).toBe(1);
+      expect(initial.response.contextWindowUsage?.usedTokens).toBe(1_000);
+
+      const budgetFloorSql = expect.stringContaining("offset ?");
+      const usageHistorySql = expect.stringContaining(
+        "contextWindowUsage.usedTokens",
+      );
+      const compactionSql = expect.stringContaining(
+        'union all select "turn_id" from "events"',
+      );
+      const usageLatestSql = expect.stringContaining(
+        'json_extract("events"."data", ?) IS NOT NULL',
+      );
+
+      const prepare = vi.spyOn(testThread.db.$client, "prepare");
+      try {
+        // Unchanged maxSeq skips budget-floor, usage, history, and compaction queries.
+        const unchanged = expectWarmEqualsCold(testThread, args, "unchanged");
+        expect(selectionWasReused(unchanged.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(budgetFloorSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageLatestSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageHistorySql);
+        expect(prepare).not.toHaveBeenCalledWith(compactionSql);
+
+        // Appending a delta when budgetFloorDefined && count === 1 also skips those queries.
+        prepare.mockClear();
+        append(testThread, [messageDelta("turn-2", "message-2", "more ")]);
+        const afterDelta = expectWarmEqualsCold(testThread, args, "delta");
+        expect(selectionWasReused(afterDelta.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(budgetFloorSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageLatestSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageHistorySql);
+        expect(prepare).not.toHaveBeenCalledWith(compactionSql);
+
+        // Appending context usage refreshes usage and history while keeping compaction count cached.
+        prepare.mockClear();
+        append(testThread, [contextUsage("turn-2", 9_000)]);
+        const afterUsage = expectWarmEqualsCold(testThread, args, "usage");
+        expect(selectionWasReused(afterUsage.profile)).toBe(true);
+        expect(afterUsage.response.contextWindowUsage?.usedTokens).toBe(9_000);
+        expect(prepare).toHaveBeenCalledWith(usageHistorySql);
+        expect(prepare).not.toHaveBeenCalledWith(compactionSql);
+
+        // Appending a completed contextCompaction item refreshes compaction count while keeping usage cached.
+        prepare.mockClear();
+        append(testThread, [
+          itemRow("item/completed", "turn-2", {
+            id: "compact-2",
+            type: "contextCompaction",
+          }),
+        ]);
+        const afterCompact = expectWarmEqualsCold(testThread, args, "compact");
+        expect(selectionWasReused(afterCompact.profile)).toBe(true);
+        expect(afterCompact.response.contextWindowUsage?.compactions).toBe(1);
+        expect(prepare).toHaveBeenCalledWith(compactionSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageHistorySql);
+
+        // A selection-memo miss (new turn) still reuses cached usage and compaction counts.
+        prepare.mockClear();
+        append(testThread, [
+          completeTurn(state, "turn-2"),
+          ...startTurn(state),
+        ]);
+        const afterNewTurn = expectWarmEqualsCold(
+          testThread,
+          args,
+          "new turn miss",
+        );
+        expect(selectionWasReused(afterNewTurn.profile)).toBe(false);
+        expect(afterNewTurn.response.contextWindowUsage?.usedTokens).toBe(
+          9_000,
+        );
+        expect(afterNewTurn.response.contextWindowUsage?.compactions).toBe(1);
+        expect(prepare).not.toHaveBeenCalledWith(usageLatestSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageHistorySql);
+        expect(prepare).not.toHaveBeenCalledWith(compactionSql);
+
+        // A nested turn/started invalidates cached usage and compaction counts (isNotNestedTurnUsageEvent).
+        prepare.mockClear();
+        append(testThread, [
+          {
+            data: {},
+            parentToolCallId: "agent-nested",
+            turnId: "turn-2",
+            type: "turn/started",
+          },
+        ]);
+        const afterNestedStart = expectWarmEqualsCold(
+          testThread,
+          args,
+          "nested turn/started",
+        );
+        expect(afterNestedStart.response.contextWindowUsage?.usedTokens).toBe(
+          1_000,
+        );
+        expect(
+          afterNestedStart.response.contextWindowUsage?.compactions,
+        ).toBeUndefined();
+        expect(prepare).toHaveBeenCalledWith(usageHistorySql);
+        expect(prepare).toHaveBeenCalledWith(compactionSql);
+
+        // Older pages skip unused context-window queries.
+        prepare.mockClear();
+        const olderCursor = afterNestedStart.response.timelinePage.olderCursor!;
+        expect(olderCursor).not.toBeNull();
+        expectWarmEqualsCold(
+          testThread,
+          {
+            ...args,
+            page: {
+              beforeCursor: olderCursor,
+              kind: "older",
+              segmentLimit: args.page.segmentLimit,
+            },
+          },
+          "older page",
+        );
+        expect(prepare).not.toHaveBeenCalledWith(usageLatestSql);
+        expect(prepare).not.toHaveBeenCalledWith(usageHistorySql);
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+  });
+
+  it("skips budget-floor queries within sequence headroom, accounts for cached usage rows, and reuses compacted prepared events", () => {
+    withTestThread((testThread) => {
+      const state = initialState();
+      const args: BuildArgs = {
+        eventBudget: 25,
+        includeDiagnosticOperations: false,
+        page: { kind: "latest", segmentLimit: 3 },
+        variant: "default",
+      };
+      // Seed 3 turns so budgetFloorDefined === true and count === 2 with sequence headroom.
+      append(testThread, [
+        ...startTurn(state),
+        ...Array.from({ length: 18 }, (_, i) =>
+          messageDelta("turn-1", "m1", `a${i}`),
+        ),
+        completeTurn(state, "turn-1"),
+        ...startTurn(state),
+        completeTurn(state, "turn-2"),
+        ...startTurn(state),
+        messageStarted("turn-3", "m3"),
+      ]);
+      const initial = expectWarmEqualsCold(testThread, args, "multi-segment");
+      expect(initial.response.timelinePage.returnedSegmentCount).toBe(2);
+      const charsWithoutUsage = readTimelineSelectionMemoDataChars(
+        testThread.db,
+      );
+      append(testThread, [contextUsage("turn-3", 4_000)]);
+      expectWarmEqualsCold(testThread, args, "usage accounted");
+      const charsWithUsage = readTimelineSelectionMemoDataChars(testThread.db);
+      expect(charsWithUsage).toBeGreaterThan(charsWithoutUsage);
+
+      const budgetFloorSql = expect.stringContaining("offset ?");
+      const prepare = vi.spyOn(testThread.db.$client, "prepare");
+      try {
+        append(testThread, [messageDelta("turn-3", "m3", "within-headroom")]);
+        const withinHeadroom = expectWarmEqualsCold(
+          testThread,
+          args,
+          "within sequence headroom",
+        );
+        expect(selectionWasReused(withinHeadroom.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(budgetFloorSql);
+      } finally {
+        prepare.mockRestore();
+      }
+
+      // Cross the 1,000-delta compaction threshold and verify incremental warm refreshes match cold builds.
+      const largeArgs: BuildArgs = {
+        eventBudget: 2_000,
+        includeDiagnosticOperations: false,
+        page: { kind: "latest", segmentLimit: 3 },
+        variant: "default",
+      };
+      append(testThread, [
+        ...Array.from({ length: 1_010 }, (_, i) =>
+          messageDelta("turn-3", "m3", `d${i} `),
+        ),
+        itemRow("item/completed", "turn-3", {
+          id: "m3",
+          text: "completed body",
+          type: "agentMessage",
+        }),
+        messageStarted("turn-3", "m4"),
+      ]);
+      const compacted = expectWarmEqualsCold(
+        testThread,
+        largeArgs,
+        "compacted initial",
+      );
+      expect(compacted.profile.compactedEventCount).toBeLessThan(
+        compacted.profile.decodedEventCount,
+      );
+      append(testThread, [messageDelta("turn-3", "m4", "streaming-after ")]);
+      const afterOpenDelta = expectWarmEqualsCold(
+        testThread,
+        largeArgs,
+        "compacted warm delta",
+      );
+      expect(selectionWasReused(afterOpenDelta.profile)).toBe(true);
+      append(testThread, [messageDelta("turn-3", "m3", "late-delta")]);
+      const afterLateDelta = expectWarmEqualsCold(
+        testThread,
+        largeArgs,
+        "compacted late delta for completed message",
+      );
+      expect(selectionWasReused(afterLateDelta.profile)).toBe(true);
+
+      // Transient live-stream deltas extend compacted prepared events without mutating the cached entry.
+      const liveStreamBuffer = new LiveStreamBuffer();
+      liveStreamBuffer.push({
+        createdAt: Date.now(),
+        data: JSON.stringify({ delta: "ephemeral\n", itemId: "m4" }),
+        itemId: "m4",
+        itemKind: null,
+        parentToolCallId: null,
+        providerThreadId,
+        scopeKind: "turn",
+        threadId: testThread.thread.id,
+        turnId: "turn-3",
+        type: "item/agentMessage/delta",
+      });
+      const headSeq = getLatestThreadSequence(testThread.db, {
+        threadId: testThread.thread.id,
+      });
+      const liveOptions = {
+        completedTurnDisplay: "collapse" as const,
+        eventBudget: largeArgs.eventBudget,
+        includeDiagnosticOperations: false,
+        liveStreamBuffer,
+        maxInlineOutputChars: 32_000,
+        maxSeq: headSeq,
+        page: largeArgs.page,
+      };
+      const liveBuilt = buildThreadTimelineWithProfile(
+        testThread.db,
+        testThread.thread,
+        liveOptions,
+      );
+      clearCrossBuildTimelineCaches(testThread.coldDb);
+      const liveCold = buildThreadTimelineWithProfile(
+        testThread.coldDb,
+        testThread.thread,
+        liveOptions,
+      );
+      expect(selectionWasReused(liveBuilt.profile)).toBe(true);
+      expect(JSON.stringify(liveBuilt.response)).toBe(
+        JSON.stringify(liveCold.response),
+      );
+      expect(JSON.stringify(liveBuilt.response)).toContain("ephemeral");
+      expectWarmEqualsCold(testThread, largeArgs, "after transient live tick");
+
+      // Accounting: forgetting clears tracked dataChars and retainedRows back to 0.
+      forgetLatestTimelineSelections(testThread.db, testThread.thread.id);
+      expect(readTimelineSelectionMemoDataChars(testThread.db)).toBe(0);
+      expect(readTimelineSelectionMemoRetainedRows(testThread.db)).toBe(0);
+    });
+  });
+
+  it("caps total retained rows across small-row threads and shrinks retained rows on compaction", () => {
+    withTestThread((testThread) => {
+      const args: BuildArgs = {
+        eventBudget: 2_000,
+        includeDiagnosticOperations: false,
+        page: { kind: "latest", segmentLimit: 3 },
+        variant: "default",
+      };
+      const deltaRowsPerThread = 5_500;
+      const threadCount =
+        Math.ceil(TIMELINE_SELECTION_MEMO_MAX_ROWS / deltaRowsPerThread) + 2;
+      const threads = Array.from({ length: threadCount }, () =>
+        createThread(testThread.db, noopNotifier, {
+          projectId: testThread.projectId,
+          providerId: "codex",
+          status: "active",
+        }),
+      );
+      const insertStmt = testThread.db.$client.prepare(
+        `INSERT INTO events (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      testThread.db.$client.transaction(() => {
+        for (const thread of threads) {
+          const baseRows = [
+            ...startTurn(initialState()),
+            messageStarted("turn-1", "m1"),
+          ];
+          baseRows.forEach((spec, index) => {
+            const seq = index + 1;
+            const turnId = spec.turnId ?? null;
+            insertStmt.run(
+              `evt_${thread.id}_${seq}`,
+              thread.id,
+              turnId === null ? "thread" : "turn",
+              turnId,
+              turnId === null ? null : providerThreadId,
+              seq,
+              spec.type,
+              spec.itemId ?? null,
+              spec.itemKind ?? null,
+              null,
+              JSON.stringify(spec.data ?? {}),
+              1_800_000_000_000 + seq * 1_000,
+            );
+          });
+          for (let i = 0; i < deltaRowsPerThread; i += 1) {
+            const seq = baseRows.length + i + 1;
+            insertStmt.run(
+              `evt_${thread.id}_${seq}`,
+              thread.id,
+              "turn",
+              "turn-1",
+              providerThreadId,
+              seq,
+              "item/agentMessage/delta",
+              "m1",
+              null,
+              null,
+              '{"delta":"a","itemId":"m1"}',
+              1_800_000_000_000 + seq * 1_000,
+            );
+          }
+        }
+      })();
+
+      for (const thread of threads) {
+        buildRouteTimelinePage({
+          ...args,
+          db: testThread.db,
+          registry,
+          thread,
+        });
+      }
+      expect(countTimelineSelectionMemoEntries(testThread.db)).toBeLessThan(
+        threadCount,
+      );
+      expect(
+        readTimelineSelectionMemoRetainedRows(testThread.db),
+      ).toBeLessThanOrEqual(TIMELINE_SELECTION_MEMO_MAX_ROWS);
+
+      // Completing the newest thread compacts its retained rows down from >5,500 to <20.
+      const newest = threads[threads.length - 1]!;
+      const retainedBeforeCompact = readTimelineSelectionMemoRetainedRows(
+        testThread.db,
+      );
+      append({ db: testThread.db, thread: newest }, [
+        itemRow("item/completed", "turn-1", {
+          id: "m1",
+          text: "done",
+          type: "agentMessage",
+        }),
+      ]);
+      const afterCompact = buildRouteTimelinePage({
+        ...args,
+        db: testThread.db,
+        registry,
+        thread: newest,
+      });
+      expect(selectionWasReused(afterCompact.profile)).toBe(true);
+      expect(readTimelineSelectionMemoRetainedRows(testThread.db)).toBeLessThan(
+        retainedBeforeCompact - 5_000,
+      );
+    });
+  });
+
+  it("compacts incrementally across threshold crossing, new completions, 0-delta late deltas, and decode failures", () => {
+    withTestThread((testThread) => {
+      const args: BuildArgs = {
+        eventBudget: 2_000,
+        includeDiagnosticOperations: false,
+        page: { kind: "latest", segmentLimit: 3 },
+        variant: "default",
+      };
+      append(testThread, [
+        ...startTurn(initialState()),
+        messageStarted("turn-1", "m1"),
+        ...Array.from({ length: 995 }, (_, i) =>
+          messageDelta("turn-1", "m1", `a${i} `),
+        ),
+        itemRow("item/completed", "turn-1", {
+          id: "m1",
+          text: "m1 full",
+          type: "agentMessage",
+        }),
+        messageStarted("turn-1", "m2"),
+        ...Array.from({ length: 4 }, (_, i) =>
+          messageDelta("turn-1", "m2", `b${i} `),
+        ),
+      ]);
+      const belowThreshold = expectWarmEqualsCold(
+        testThread,
+        args,
+        "below threshold",
+      );
+      expect(belowThreshold.profile.compactedEventCount).toBe(
+        belowThreshold.profile.decodedEventCount,
+      );
+
+      // Warm delta #1,000 crosses the compaction threshold incrementally.
+      append(testThread, [messageDelta("turn-1", "m2", "cross ")]);
+      const crossed = expectWarmEqualsCold(testThread, args, "crossed 1000");
+      expect(selectionWasReused(crossed.profile)).toBe(true);
+      expect(crossed.profile.compactedEventCount).toBeLessThan(
+        crossed.profile.decodedEventCount,
+      );
+
+      // Completing m2 after compaction drops its extra deltas while keeping parity.
+      append(testThread, [
+        itemRow("item/completed", "turn-1", {
+          id: "m2",
+          text: "m2 full",
+          type: "agentMessage",
+        }),
+      ]);
+      const completedM2 = expectWarmEqualsCold(
+        testThread,
+        args,
+        "post-compaction completion",
+      );
+      expect(selectionWasReused(completedM2.profile)).toBe(true);
+
+      // A completed message with zero prior deltas keeps its first late delta and drops the second.
+      append(testThread, [
+        itemRow("item/completed", "turn-1", {
+          id: "m3",
+          text: "m3 instant",
+          type: "agentMessage",
+        }),
+      ]);
+      expectWarmEqualsCold(testThread, args, "0-delta completion");
+      append(testThread, [
+        messageDelta("turn-1", "m3", "late-1"),
+        messageDelta("turn-1", "m3", "late-2"),
+      ]);
+      const lateM3 = expectWarmEqualsCold(
+        testThread,
+        args,
+        "0-delta late pair",
+      );
+      expect(selectionWasReused(lateM3.profile)).toBe(true);
+      append(testThread, [messageDelta("turn-1", "m3", "late-3")]);
+      const lateM3Again = expectWarmEqualsCold(
+        testThread,
+        args,
+        "already-kept late delta",
+      );
+      expect(selectionWasReused(lateM3Again.profile)).toBe(true);
+
+      // A corrupt appended row fails decode without advancing or corrupting the memo entry.
+      const charsBefore = readTimelineSelectionMemoDataChars(testThread.db);
+      const rowsBefore = readTimelineSelectionMemoRetainedRows(testThread.db);
+      const badSeq =
+        getLatestThreadSequence(testThread.db, {
+          threadId: testThread.thread.id,
+        }) + 1;
+      testThread.db.$client
+        .prepare(
+          `INSERT INTO events (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
+           VALUES (?, ?, NULL, 'turn', 'turn-1', ?, ?, 'item/agentMessage/delta', 'm4', NULL, NULL, '{bad json', ?)`,
+        )
+        .run(
+          `evt_bad_${badSeq}`,
+          testThread.thread.id,
+          providerThreadId,
+          badSeq,
+          1_800_000_000_000 + badSeq * 1_000,
+        );
+      expect(() =>
+        buildRouteTimelinePage({
+          ...args,
+          db: testThread.db,
+          registry,
+          thread: testThread.thread,
+        }),
+      ).toThrow(/not valid JSON/u);
+      expect(readTimelineSelectionMemoDataChars(testThread.db)).toBe(
+        charsBefore,
+      );
+      expect(readTimelineSelectionMemoRetainedRows(testThread.db)).toBe(
+        rowsBefore,
+      );
+      testThread.db.$client
+        .prepare("DELETE FROM events WHERE thread_id = ? AND sequence = ?")
+        .run(testThread.thread.id, badSeq);
+      append(testThread, [messageDelta("turn-1", "m4", "recovered")]);
+      const recovered = expectWarmEqualsCold(
+        testThread,
+        args,
+        "recovered after decode error",
+      );
+      expect(selectionWasReused(recovered.profile)).toBe(true);
+    });
+  });
+
+  it("skips the repeat child probe when a childless tool call completes, and re-probes after a child row", () => {
+    withTestThread((testThread) => {
+      const args = latestArgs("default");
+      append(testThread, [
+        ...startTurn(initialState()),
+        messageStarted("turn-1", "message-1"),
+      ]);
+      expectWarmEqualsCold(testThread, args, "initial");
+
+      const childProbeSql = expect.stringContaining(
+        "events_parent_tool_call_thread_parent_sequence_idx",
+      );
+      const prepare = vi.spyOn(testThread.db.$client, "prepare");
+      try {
+        append(testThread, [agentToolCall("item/started", "turn-1", "tc-1")]);
+        const started = expectWarmEqualsCold(testThread, args, "tc-1 started");
+        expect(selectionWasReused(started.profile)).toBe(true);
+        expect(prepare).toHaveBeenCalledWith(childProbeSql);
+
+        prepare.mockClear();
+        append(testThread, [agentToolCall("item/completed", "turn-1", "tc-1")]);
+        const completed = expectWarmEqualsCold(
+          testThread,
+          args,
+          "tc-1 completed",
+        );
+        expect(selectionWasReused(completed.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(childProbeSql);
+
+        append(testThread, [agentToolCall("item/started", "turn-1", "tc-2")]);
+        expect(
+          selectionWasReused(
+            expectWarmEqualsCold(testThread, args, "tc-2 started").profile,
+          ),
+        ).toBe(true);
+        append(testThread, [childCommand("turn-1", "child-1", "tc-2")]);
+        expect(
+          selectionWasReused(
+            expectWarmEqualsCold(testThread, args, "tc-2 child").profile,
+          ),
+        ).toBe(false);
+
+        prepare.mockClear();
+        append(testThread, [agentToolCall("item/completed", "turn-1", "tc-2")]);
+        const completedWithChild = expectWarmEqualsCold(
+          testThread,
+          args,
+          "tc-2 completed",
+        );
+        expect(selectionWasReused(completedWithChild.profile)).toBe(false);
+        expect(prepare).toHaveBeenCalledWith(childProbeSql);
+      } finally {
+        prepare.mockRestore();
+      }
     });
   });
 

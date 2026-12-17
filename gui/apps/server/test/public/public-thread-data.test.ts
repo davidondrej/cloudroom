@@ -57,6 +57,8 @@ import {
   saveBinding,
   saveCommandState,
 } from "../../src/services/cloudroom/store.js";
+import { buildThreadStatusChangeMetadata } from "../../src/services/threads/thread-runtime-display.js";
+import { countTimelineOrderingContextEntries } from "../../src/services/threads/timeline-context-order.js";
 import { countTimelineSelectionMemoEntries } from "../../src/services/threads/timeline-selection-memo.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import {
@@ -5606,6 +5608,179 @@ describe("public thread data routes", () => {
       } finally {
         prepare.mockRestore();
       }
+    });
+  });
+
+  it("keeps sibling ordering context warm on history-rewritten and evicts archived or deleted threads", async () => {
+    await withTestHarness(async (harness) => {
+      const { project } = seedThreadFixture(harness);
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "prov-a",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-a"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "prov-b",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-b"),
+        data: {},
+      });
+      const readTimeline = async (id: string) =>
+        threadTimelineResponseSchema.parse(
+          await readJson(
+            await harness.app.request(`/api/v1/threads/${id}/timeline`),
+          ),
+        );
+
+      await readTimeline(thread.id);
+      await readTimeline(sibling.id);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(2);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // Rewriting thread A evicts only A; sibling B's ordering context stays warm across a toolCall rebuild.
+      harness.deps.hub.notifyThread(thread.id, ["history-rewritten"]);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(1);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "prov-b",
+        sequence: 2,
+        type: "item/started",
+        scope: turnScope("turn-b"),
+        data: {
+          item: {
+            type: "toolCall",
+            id: "sib-tool-1",
+            tool: "Read",
+            arguments: { path: "/a" },
+            status: "pending",
+          },
+        },
+      });
+      const prepare = vi.spyOn(harness.db.$client, "prepare");
+      try {
+        await readTimeline(sibling.id);
+        expect(prepare).not.toHaveBeenCalledWith(
+          expect.stringContaining("json_extract(\"data\", '$.requestId')"),
+        );
+      } finally {
+        prepare.mockRestore();
+      }
+
+      // Unarchiving leaves warm caches alone; archiving or deleting evicts that thread.
+      harness.deps.hub.notifyThread(sibling.id, ["archived-changed"], {
+        archived: false,
+      });
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(1);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      harness.deps.hub.notifyThread(sibling.id, ["archived-changed"], {
+        archived: true,
+      });
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(0);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(0);
+
+      await readTimeline(sibling.id);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(1);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      harness.deps.hub.notifyThread(sibling.id, ["thread-deleted"]);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(0);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(0);
+    });
+  });
+
+  it("evicts only the finished thread's cached timeline selection on non-active status-changed", async () => {
+    await withTestHarness(async (harness) => {
+      const { project } = seedThreadFixture(harness);
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "prov-a",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-a"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "prov-b",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("turn-b"),
+        data: {},
+      });
+      const readTimeline = async (id: string) =>
+        threadTimelineResponseSchema.parse(
+          await readJson(
+            await harness.app.request(`/api/v1/threads/${id}/timeline`),
+          ),
+        );
+
+      await readTimeline(thread.id);
+      await readTimeline(sibling.id);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(2);
+
+      // Active status-changed keeps both cached selections warm.
+      harness.deps.hub.notifyThread(
+        thread.id,
+        ["status-changed"],
+        buildThreadStatusChangeMetadata(harness.deps, thread),
+      );
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // Idle status-changed with metadata evicts only the finished thread's selection memo.
+      harness.deps.hub.notifyThread(
+        thread.id,
+        ["status-changed"],
+        buildThreadStatusChangeMetadata(harness.deps, {
+          ...thread,
+          status: "idle",
+        }),
+      );
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+      expect(countTimelineOrderingContextEntries(harness.db)).toBe(2);
+
+      // Without statusChange metadata, a DB-idle thread is still evicted while sibling stays warm.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "prov-a",
+        sequence: 2,
+        type: "item/started",
+        scope: turnScope("turn-a"),
+        data: { item: { id: "msg-a", text: "", type: "agentMessage" } },
+      });
+      await readTimeline(thread.id);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+      harness.db
+        .update(threads)
+        .set({ status: "idle" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      harness.deps.hub.notifyThread(thread.id, ["status-changed"]);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
     });
   });
 });

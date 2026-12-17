@@ -71,7 +71,7 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
             : day ? "You used Free's Cloud Credits this month" : "You used Free's Cloud Credits"}
         </p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          {day ? `Cloud starts again on ${day}.` : "Add credits or upgrade to keep running Cloud threads."} Local threads are free and unlimited, so you can keep going right now.
+          {day ? `Cloud starts again on ${day}.` : !inNativeApp() && "Add credits or upgrade to keep running Cloud threads."} Local threads are free and unlimited, so you can keep going right now.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
@@ -82,7 +82,7 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
             <Icon name="Laptop" aria-hidden />
             Run it on Local
           </Button>
-          <span className="text-xs text-muted-foreground">Pro is $50/month</span>
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">Pro is $50/month</span>}
         </div>
       </div>
     </section>
@@ -281,7 +281,7 @@ export function CreditsExplainer() {
 }
 
 const PRO_REASONS = [
-  "Pro gives you 55,000 Cloud Credits a month. Free gives you 1,000.",
+  "Pro gives you 55,000 Cloud Credits a month. Free gives you 1,000 one-time.",
   "Pro runs up to 50 concurrent Cloud agents and 20 active Loops. Free runs 5 and 2.",
   "Pro gets priority ahead of Free accounts when Cloud servers get busy.",
   "Pro keeps your chat history up to 1 year. Free keeps 7 days.",

@@ -14,6 +14,8 @@ import {
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   isStandaloneBuiltinCompactCommand,
+  SOFT_REFUSAL_CODE,
+  SOFT_REFUSAL_CONTINUE_TEXT,
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
@@ -201,9 +203,11 @@ async function switchThenResend(
 ): Promise<HarnessSwitchResend | null> {
   // A Cloud thread whose start failed resends its own first message on the new agent; a nudge would come after it.
   let restarted = false;
+  let softRefusal = false;
   const from = await withThreadContextClearGuard(threadId, async () => {
     if (run.late) throw switchTimeout();
     const thread = requireSwitchableThread(deps, threadId);
+    softRefusal = hasTrailingSoftRefusal(deps.db, threadId);
     run.cloud = isCloudThread(thread);
     if (run.cloud) {
       const providerId = normalizeCloudProvider(
@@ -229,6 +233,7 @@ async function switchThenResend(
             `[Cloudroom] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
             thread.projectId,
             history,
+            softRefusal,
           );
       // An unstarted side chat gets no "Switched from" divider, only the hidden note a model pick writes, which tells
       // its queue that rows saved before it hold the old agent's model (#4018).
@@ -276,7 +281,11 @@ async function switchThenResend(
     if (run.cloud) {
       restarted = await cloudroom(deps).switchHarness(
         thread,
-        { ...target, reasoningLevel: target.reasoningLevel ?? null },
+        {
+          ...target,
+          reasoningLevel: target.reasoningLevel ?? null,
+          ...(softRefusal ? { omitLastReply: true } : {}),
+        },
         prepare,
         (step) => { run.step = step; },
       );
@@ -336,7 +345,7 @@ async function switchThenResend(
   if (!options.resend) return null;
   if (restarted) return { delivery: "starting" };
   run.step = "resend";
-  return resendAfterSwitch(deps, threadId, replyBy, () => run.late);
+  return resendAfterSwitch(deps, threadId, replyBy, () => run.late, softRefusal);
 }
 
 /** An agent that can't build its launch options (say Cloudroom Agent, signed out) says why before the current one stops. */
@@ -368,12 +377,15 @@ async function resendAfterSwitch(
   threadId: string,
   replyBy = Date.now() + RESEND_REPLY_WITHIN_MS,
   isLate = () => false,
+  softRefusal = false,
 ): Promise<HarnessSwitchResend> {
   const thread = getThread(deps.db, threadId);
   if (!thread) throw new ApiError(404, "thread_not_found", "Thread not found");
   const nudge: PromptInput = {
     type: "text",
-    text: HARNESS_SWITCH_CONTINUE_TEXT,
+    text: softRefusal
+      ? SOFT_REFUSAL_CONTINUE_TEXT
+      : HARNESS_SWITCH_CONTINUE_TEXT,
     mentions: [],
     visibility: "agent-only",
   };
@@ -717,17 +729,39 @@ export function requireSwitchableThread(
   return thread;
 }
 
+/** True when the thread's latest terminal event is our soft-refusal marker (ADR 20261216-203801). */
+function hasTrailingSoftRefusal(
+  db: LoggedPendingInteractionWorkSessionDeps["db"],
+  threadId: string,
+): boolean {
+  const row = getLatestStoredThreadEventOfTypes(db, {
+    threadId,
+    types: ["system/error", "turn/started", "client/turn/requested"],
+  });
+  if (!row || row.type !== "system/error") return false;
+  try {
+    return (JSON.parse(row.data) as { code?: unknown }).code === SOFT_REFUSAL_CODE;
+  } catch {
+    return false;
+  }
+}
+
 export async function historySeed(
   deps: Pick<LoggedPendingInteractionWorkSessionDeps, "config" | "db" | "historyStore">,
   thread: Thread,
   intro: string,
   projectId = thread.projectId,
   rows = historyRows(deps, thread),
+  omitTrailingAgentReply = false,
 ): Promise<PromptInput[]> {
+  const messages = messagesFromRows(rows);
+  if (omitTrailingAgentReply && messages.at(-1)?.role === "agent") {
+    messages.pop();
+  }
   return messagesSeed(
     deps.config.dataDir,
     projectId,
-    messagesFromRows(rows),
+    messages,
     intro,
   );
 }

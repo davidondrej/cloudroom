@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
 import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -13,7 +13,7 @@ import { createGzip } from "node:zlib";
 import { z } from "zod";
 import { getProject, getThread, listProjectSourcesByProjectIds, replaceProjectGitRemoteUrl, setProjectGitRemoteUrlIfMissing } from "@cloudroom/db";
 import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
-import { tarCommand } from "@cloudroom/process-utils";
+import { ensureDataTempDir, tarCommand } from "@cloudroom/process-utils";
 import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
@@ -321,7 +321,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   const prefix = cloneError ? "" : job.prefix ?? "";
   let partial: string | undefined, late: string | undefined, sent = false;
   if (job.localPath) {
-    const folder = await mkdtemp(join(tmpdir(), "cloudroom-copy-"));
+    const folder = await mkdtemp(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-copy-"));
     const archive = join(folder, "project.tgz");
     try {
       const packed = await packProject(job.localPath, scope, archive, job.noEnv, job.repository);

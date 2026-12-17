@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
+import { useAtom, useSetAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
@@ -9,7 +9,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { ClaudeConnectionButton, useClaudeConnection, useInstallPercent } from "@/components/ClaudeConnection";
 import { openCodexConnection } from "@/components/CodexConnectionPanel";
-import { selectCloudForNewThreads } from "@/components/promptbox/NewThreadComposer";
+import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
+import { onboardingOpenAtom } from "@/lib/popups";
 import { ImportChats } from "@/components/settings/ImportChats";
 import { useOwnCoreConnection } from "@/components/settings/SelfHostedCoreForm";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
@@ -38,7 +39,6 @@ import { sdk } from "@/lib/sdk";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
 const dismissedAtom = atomWithStorage("cloudroom.setup.dismissed", false, booleanLocalStorage, { getOnInit: true });
-const openAtom = atom(false);
 // Auto-open sign-in at most once on a fresh desktop install (ADR 20261215-123826, docs/scopes/onboarding.md).
 // Legacy "auto_done" from the retired 20% holdout also counts as done.
 const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false, createLocalStorageSyncStorage<boolean>({ parse: (value) => value === "true" || value === '"auto_done"', serialize: String }), { getOnInit: true });
@@ -100,12 +100,9 @@ export function useSetupProgress() {
   return { account, ownCore, ready, offline, agents, codex, github, gitlab, done, complete: done.every(Boolean), checking: account.isPending };
 }
 
-/** True while setup is open, so a pop-up waits for it to close. */
-export const useOnboardingOpen = () => useAtomValue(openAtom);
-
 export function Onboarding() {
   const [dismissed, setDismissed] = useAtom(dismissedAtom);
-  const [open, setOpen] = useAtom(openAtom);
+  const [open, setOpen] = useAtom(onboardingOpenAtom);
   const projects = useSidebarNavigation().data?.projects;
   const account = useCloudroomAccount();
   // No account and no Core of their own. Setup never locks: the app works without sign-in (ADR 20261116-210853).
@@ -526,7 +523,7 @@ const FIELD = "h-11 w-full border border-(--ob-line) bg-(--ob-card) px-3.5 text-
 function OwnCoreStep() {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
-  const keepOpen = useSetAtom(openAtom);
+  const keepOpen = useSetAtom(onboardingOpenAtom);
   const connect = useOwnCoreConnection(() => keepOpen(true));
   const failure = connect.failure;
   return (

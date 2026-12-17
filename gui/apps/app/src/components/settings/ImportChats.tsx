@@ -1,10 +1,11 @@
 import { COMPUTER } from "@cloudroom/domain";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useAtomValue } from "jotai";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
 import { SettingsSection } from "@/components/ui/settings-section.js";
-import { useImportConductorExport, useImportSessions, useNativeSessions } from "@/hooks/queries/cloudroom-queries";
+import { importProgressAtom, useImportConductorExport, useImportSessions, useNativeSessions } from "@/hooks/queries/cloudroom-queries";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
@@ -44,11 +45,11 @@ const ConductorLogo = ({ className }: { className?: string }) => (
   </svg>
 );
 
-function AppLogo({ id }: { id: Harness }) {
+export function AppLogo({ id, className = "size-5" }: { id: string; className?: string }) {
   const provider = useSystemProviders().data?.find((entry) => entry.id === id);
-  if (id === "conductor") return <span className="flex shrink-0"><ConductorLogo className="size-5" /></span>;
+  if (id === "conductor") return <span className="flex shrink-0"><ConductorLogo className={className} /></span>;
   const Logo = getProviderIconInfo("agent", id, provider ?? null).icon;
-  return <span className="flex shrink-0" style={provider && getProviderIconTintStyle(provider)}><Logo className="size-5" /></span>;
+  return <span className="flex shrink-0" style={provider && getProviderIconTintStyle(provider)}><Logo className={className} /></span>;
 }
 
 export function Chip({ children, menu, className = CHIP, disabled }: { children: ReactNode; menu: ReactNode; className?: string; disabled?: boolean }) {
@@ -65,9 +66,9 @@ export function Chip({ children, menu, className = CHIP, disabled }: { children:
   );
 }
 
-const chatCount = (n: number) => `${n} chat${n === 1 ? "" : "s"}`;
+export const chatCount = (n: number) => `${n} chat${n === 1 ? "" : "s"}`;
 
-function reportImport({ imported, skipped }: { imported: unknown[]; skipped: { reason: string }[] }) {
+export function reportImport({ imported, skipped }: { imported: unknown[]; skipped: { reason: string }[] }) {
   appToast.success(`Imported ${chatCount(imported.length)}`);
   if (skipped.length) appToast.error(`${skipped.length} skipped. First reason: ${skipped[0]!.reason}`);
 }
@@ -93,7 +94,7 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
   const { localHostId } = useHostDaemon();
   const [days, setDays] = useState<number | null>(30);
   const [off, setOff] = useState<Set<Harness>>(new Set());
-  const [progress, setProgress] = useState({ done: 0, total: 0 });
+  const progress = useAtomValue(importProgressAtom);
   const [showSearch, setShowSearch] = useState(false);
   useEffect(() => {
     if (scan.end) return;
@@ -129,7 +130,6 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
     return next;
   });
   const searching = !scan.end;
-  const importing = importSessions.isPending;
   const rangeMenu = RANGES.map(([label, value]) => (
     <DropdownMenuItem key={label} onSelect={() => setDays(value)}>
       <Icon name="Check" className={value === days ? "size-3.5" : "size-3.5 opacity-0"} aria-hidden />
@@ -139,9 +139,8 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
   const start = () => {
     if (!localHostId) return appToast.error(`This ${COMPUTER} is not connected yet. Try again in a moment.`);
     const chosen = selected.flatMap(row => (row.chats ?? []).map(chat => ({ ...chat, harness: row.id }))).sort((a, b) => b.updatedAt - a.updatedAt);
-    setProgress({ done: 0, total: chosen.length });
     // mutateAsync, not mutate callbacks: the toasts still show after this screen closes.
-    importSessions.mutateAsync({ hostId: localHostId, sessions: chosen.map(({ harness, id }) => ({ harness, id })), onProgress: (done) => setProgress((current) => ({ ...current, done })) }).then(
+    importSessions.mutateAsync({ hostId: localHostId, sessions: chosen.map(({ harness, id }) => ({ harness, id })) }).then(
       reportImport,
       (error: Error) => appToast.error(error.message),
     );
@@ -157,18 +156,18 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
             : <Icon name="CircleCheck" className="size-6 text-primary" aria-hidden />}
           {searching && !count ? `Searching this ${COMPUTER}` : `${chatCount(count)} ${off.size ? "selected" : "found"}`}
         </span>
-        <Chip menu={rangeMenu} disabled={importing} className="flex h-8 items-center gap-2 rounded-md border border-foreground/10 bg-accent px-2.5 font-medium">
+        <Chip menu={rangeMenu} disabled={!!progress} className="flex h-8 items-center gap-2 rounded-md border border-foreground/10 bg-accent px-2.5 font-medium">
           <Icon name="Calendar" className="size-4 text-subtle-foreground" aria-hidden />
           <span className="first-letter:uppercase">{RANGES.find(([, value]) => value === days)![0]}</span>
         </Chip>
-        <button type="button" disabled={searching || !count || importing || scan.isFetching || !!scan.error} onClick={start}
+        <button type="button" disabled={searching || !count || !!progress || scan.isFetching || !!scan.error} onClick={start}
           className="h-8 min-w-[132px] rounded-md @max-[33rem]/import:flex-1 bg-primary px-3 font-semibold text-primary-foreground tabular-nums hover:opacity-90 disabled:bg-muted disabled:text-subtle-foreground">
-          {importing ? `Importing ${progress.done} of ${progress.total}…` : searching || !count ? "Import chats" : `Import ${chatCount(count)}`}
+          {progress ? `Importing ${progress.done} of ${progress.total}…` : searching || !count ? "Import chats" : `Import ${chatCount(count)}`}
         </button>
       </div>
       {rows.map(({ id, name, chats, error }, i) => (
         <div key={id} className="flex min-h-[49px] items-center gap-3 border-t border-foreground/10">
-          <button type="button" aria-pressed={!off.has(id)} disabled={!chats || !!error || importing} onClick={() => toggle(id)}
+          <button type="button" aria-pressed={!off.has(id)} disabled={!chats || !!error || !!progress} onClick={() => toggle(id)}
             className="flex min-h-12 flex-1 items-center gap-3 text-left text-sm font-medium enabled:hover:text-primary aria-[pressed=false]:opacity-60">
             <AppLogo id={id} />
             <span className="mr-auto">{name}{TEXT_ONLY_APPS.has(id) && <span className="text-xs text-subtle-foreground"> · text only</span>}</span>
@@ -186,7 +185,7 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
         </div>
       ))}
       {scan.error && <p role="alert" className="text-destructive-text">{scan.error.message} {retry}</p>}
-      {importing && <p className="text-(--ic-muted)">This keeps going if you leave this screen.</p>}
+      {progress && <p className="text-(--ic-muted)">This keeps going if you leave this screen.</p>}
       {outcome}
       {exportLink}
     </div>

@@ -477,7 +477,7 @@ describe("mobile recents hierarchy interaction", () => {
     expect(childTile.className).toContain("opacity-60");
 
     for (const tile of [parentTile, childTile]) {
-      expect(tile.className).toContain("border-border-seam");
+      expect(tile.className).toContain("border-foreground/10");
       expect(tile.className).toContain("bg-surface-raised");
     }
 

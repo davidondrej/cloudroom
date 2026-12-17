@@ -1,4 +1,5 @@
 import type { EnvironmentDiffFileQuery } from "@cloudroom/server-contract";
+import { macIsOff } from "@/cloud/cloud-mode";
 import { apiClient, toRelativeUrl } from "./api-server";
 
 function encodePathSegments(path: string): string {
@@ -57,6 +58,11 @@ export function buildThreadHostFileContentUrl(
   threadId: string,
   path: string,
 ): string {
+  // With the Mac off, an <img> never reaches the in-page stand-in (it only answers fetch), so the website reads the
+  // image from the Cloud thread's sandbox instead.
+  if (macIsOff()) {
+    return `/__cloud/threads/${encodeURIComponent(threadId)}/image?${new URLSearchParams({ path })}`;
+  }
   return toRelativeUrl(
     apiClient.threads[":id"]["host-files"].content.$url({
       param: { id: threadId },

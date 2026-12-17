@@ -4,31 +4,25 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
 import { useInstallPercent } from "@/components/ClaudeConnection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/sdk";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
+import {
+  CLOUD_LOGIN_FIXED_EVENT,
+  openChildSignIn,
+  openCodexConnection,
+  openCursorConnection,
+  openTeleportLogin,
+} from "@/lib/cloud-reconnect";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
-const eventName = "cloudroom:connect-codex";
-export function openCodexConnection(threadId?: string) {
-  window.dispatchEvent(new CustomEvent(eventName, { detail: threadId ?? null }));
-}
+export {
+  openChildSignIn,
+  openCodexConnection,
+  openCursorConnection,
+  openTeleportLogin,
+};
 
-export function openCursorConnection(threadId?: string) {
-  window.dispatchEvent(new CustomEvent("cloudroom:connect-cursor", { detail: threadId ?? null }));
-}
-/** Signs in for a child that failed on its login, then continues by itself: retries a child that never started
- *  (`child`), or asks the parent to run the task again. */
-export function openChildSignIn(provider: "codex" | "cursor", target: { child: string } | { parent: string; label: string }) {
-  window.dispatchEvent(new CustomEvent(provider === "cursor" ? "cloudroom:connect-cursor" : eventName, { detail: target }));
-}
-export function openTeleportLogin(error: unknown, providerId: string): boolean {
-  if (!(error instanceof RoomHttpError) || error.code !== "teleport_login_required") return false;
-  if (providerId === "acp-cursor") openCursorConnection();
-  else if (providerId === "codex") openCodexConnection();
-  else return false;
-  return true;
-}
+const eventName = "cloudroom:connect-codex";
 export function useCloudLogin(provider: "codex" | "cursor", enabled = true) {
   const account = useCloudroomAccount();
   return useQuery({

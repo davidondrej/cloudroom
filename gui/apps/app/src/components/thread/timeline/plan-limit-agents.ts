@@ -95,8 +95,15 @@ export const UNCENSORED_AGENT_ID = "uncensored";
 export const UNCENSORED_DEFAULT_MODEL =
   "uncensored/deepseek-v4-1-flash-1214-uncensored";
 
-/** Every other signed-in agent this thread can switch to, each on its matching model, the Claude ↔ Codex pair first. */
-export function usePlanLimitAgents(threadId: string) {
+export const GEMINI_AGENT_ID = "acp-antigravity";
+
+/** Every other signed-in agent this thread can switch to, each on its matching model.
+ *  On refusals, Gemini (Antigravity) is preferred second right after Uncensored (ADR 20261216-230236);
+ *  otherwise the Claude ↔ Codex pair comes first. */
+export function usePlanLimitAgents(
+  threadId: string,
+  options: { refusal?: boolean } = {},
+) {
   const thread = useThread(threadId).data;
   const isCloud = thread?.executionTarget === "cloud";
   const providerId = thread?.providerId ?? "";
@@ -255,9 +262,13 @@ export function usePlanLimitAgents(threadId: string) {
         },
       ];
     })
-    // The Claude ↔ Codex pair first, then agents with the same model.
+    // On refusals, prefer Gemini (Antigravity) first among other harnesses; otherwise Claude ↔ Codex first.
     .sort(
       (a, b) =>
+        (options.refusal
+          ? Number(b.providerId === GEMINI_AGENT_ID) -
+            Number(a.providerId === GEMINI_AGENT_ID)
+          : 0) ||
         Number(paired(b.providerId)) - Number(paired(a.providerId)) ||
         Number(sameAs(b)) - Number(sameAs(a)),
     );

@@ -1168,7 +1168,7 @@ describe("QueuedMessagesList", () => {
       makeQueuedMessage("q_code_block", "```ts\nconst value = 1;\n```"),
     ]);
 
-    expect(queryByLabelText("Copy code")).toBeNull();
+    expect(container.querySelector("[data-code-copy]")).toBeNull();
     expect(queryByLabelText("Wrap long lines")).toBeNull();
     expect(container.querySelector("pre")).toBeNull();
     expect(container.querySelector("code")?.textContent).toContain(

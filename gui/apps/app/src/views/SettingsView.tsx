@@ -65,10 +65,7 @@ import {
 } from "@/hooks/useCloudIconStyle";
 import { useProjectLogos } from "@/components/pickers/ProjectLogo";
 import { useCorners, type Corners } from "@/hooks/useCorners";
-import {
-  ProviderTurnDisplaySection,
-  ProvidersSettingsSection,
-} from "@/components/settings/ProvidersSettingsSection";
+import { ProvidersSettingsSection } from "@/components/settings/ProvidersSettingsSection";
 import { CodeRendererSettings } from "@/components/settings/CodeRendererSettings";
 import {
   AutoLiftActiveProjectsSetting,
@@ -91,7 +88,6 @@ import { useSettingsNavState } from "@/components/settings/settings-nav";
 import { useRevealSettingsTarget } from "@/components/settings/settings-search";
 import {
   findSettingsNavGroup,
-  GENERAL_PAGE_PLUGINS,
   getSettingsGroupLinks,
   type SettingsNavLink,
 } from "@/components/settings/settings-sections";
@@ -218,10 +214,12 @@ interface AppearanceSettingsSectionProps {
 }
 
 interface GeneralSettingsSectionProps {
+  collapseFinishedTurns: boolean;
   desktopBrowserAvailable: boolean;
   generalSettingsDisabled: boolean;
   managedBranchPrefix: string;
   navigateToThreadAfterCreate: boolean;
+  onCollapseFinishedTurnsChange: (enabled: boolean) => void;
   onManagedBranchPrefixChange: (prefix: string) => Promise<void> | void;
   onNavigateToThreadAfterCreateChange: (enabled: boolean) => void;
   onOpenLinksInAppBrowserChange: (enabled: boolean) => void;
@@ -929,10 +927,12 @@ function OpenAtLoginSettingsSection() {
 }
 
 export function GeneralSettingsSection({
+  collapseFinishedTurns,
   desktopBrowserAvailable,
   generalSettingsDisabled,
   managedBranchPrefix,
   navigateToThreadAfterCreate,
+  onCollapseFinishedTurnsChange,
   onManagedBranchPrefixChange,
   onNavigateToThreadAfterCreateChange,
   onOpenLinksInAppBrowserChange,
@@ -971,6 +971,18 @@ export function GeneralSettingsSection({
 
           <PromptSuggestionsSetting />
           <SkillSuggestionsSetting />
+
+          <SettingsWithControl
+            label="Collapse finished turns"
+            description="When a turn finishes, fold its work into one Worked for row and keep the final answer visible."
+          >
+            <Switch
+              checked={collapseFinishedTurns}
+              disabled={generalSettingsDisabled}
+              onCheckedChange={onCollapseFinishedTurnsChange}
+              aria-label="Collapse finished turns"
+            />
+          </SettingsWithControl>
 
           <SettingsWithControl
             label={FOLLOW_UP_BEHAVIOR_SETTING_LABEL}
@@ -1050,16 +1062,13 @@ export function PrivacySettingsSection({
   return (
     <SettingsSection title="Privacy & diagnostics">
       <div className="space-y-5">
-        {/* Streamer mode: its switch and the user's own list of things to hide (plugins/streamer-mode). */}
-        <PluginSettingsSections pluginId="streamer-mode" />
-
         <SettingsWithControl
           label="Share usage data and setup errors"
           description={
             (telemetryAllowed
-              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), hourly app responsiveness numbers (window freezes, memory use, thread open times), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, Director counts (pings, actions by type, clicks, mode changes, and a daily settings summary — never lessons, prompts, or thread names), background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), Pi sign-in attempts, cancellations, results and model loading problems (fixed codes only), agent CLI install and auto-update outcomes (public agent name, versions, exit/failure code, timing, and scrubbed error output — custom agents are masked with no error text), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), a cause label for failed or silent turns (Cloudroom, provider, setup or unknown) and the stage and provider error code of Local and Cloud failures when available, scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, elapsed time, attempt number, public model and recognized local engine for Local Hermes failures, or, when Cloudroom's background process is replaced during a Local turn, what restarted (computer, app, or that process), how long it was gone, its connection's close code, and, if it died, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs (with recent renderer/GPU memory, renderer count, app uptime, and free and total memory when a window or helper crashes), setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, and which upgrade offers, failed renewal warnings, billing buttons, and Uncensored unlock/confirmation choices you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. You can manage emails separately in Settings on the web.`
+              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), hourly app responsiveness numbers (window freezes, memory use, thread open times), hourly CPU summaries for Cloudroom’s desktop interface only (average, peak, time at or above 10% and time measured), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, Director counts (pings, actions by type, clicks, mode changes, and a daily settings summary — never lessons, prompts, or thread names), background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), Pi sign-in attempts, cancellations, results and model loading problems (fixed codes only), agent CLI install and auto-update outcomes (public agent name, versions, exit/failure code, timing, and scrubbed error output — custom agents are masked with no error text), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), a cause label for failed or silent turns (Cloudroom, provider, setup or unknown) and the stage and provider error code of Local and Cloud failures when available, scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, elapsed time, attempt number, public model and recognized local engine for Local Hermes failures, or, when Cloudroom's background process is replaced during a Local turn, what restarted (computer, app, or that process), how long it was gone, its connection's close code, and, if it died, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs (with recent renderer/GPU memory, renderer count, app uptime, and free and total memory when a window or helper crashes), setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, which sidebar suggestions to import chats or sign in to an agent you see, click, close, or finish, and which upgrade offers, failed renewal warnings, billing buttons, and Uncensored unlock/confirmation choices you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. You can manage emails separately in Settings on the web.`
               : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server.") +
-            " Cloud servers separately record why cached skills and instructions needed a refresh, download speeds, install times, overlapping installs, and bandwidth use during startup. When computer access is on, Cloudroom sends a code based on a local random value to list your computer once. The code differs by account and works independently of usage reporting. See cloudroom.dev/privacy."
+            " Cloud servers separately record why cached skills and instructions needed a refresh, download speeds, install times, overlapping installs, and bandwidth use during startup. Our servers also record the cost, token counts, and response times of Cloudroom and Uncensored model calls. Short agent replies matching refusal wording are checked via TypeSafe Jev (zero data retention, never stored) so Cloudroom can offer switching to another agent; for Loops, this is off by default in Settings → Agents → Limits. When computer access is on, Cloudroom sends a code based on a local random value to list your computer once. The code differs by account and works independently of usage reporting. When an agent runs room-cli decide, the files it checks go to AI models that keep nothing, also with this off. Files you store with room-cli storage or publish with room-cli deploy are uploaded to us whatever this switch says. Even when usage sharing is off, your browser sends the Compute CLI code to check and approve sign-in. The terminal sends a verification value to finish or cancel it. The CLI sends its browser-issued key and ID to activate it after saving and to revoke it on logout or replacement. If revocation is unconfirmed, it keeps a private copy and retries on the next login or logout. See cloudroom.dev/privacy."
           }
         >
           <Switch
@@ -1121,30 +1130,7 @@ function SettingsPluginPage({
   /** Flows inside a Settings tab instead of scrolling on its own. */
   inFlow?: boolean;
 }) {
-  const systemConfigQuery = useSystemConfig();
-  const updateGeneralSettingsMutation = useUpdateGeneralSettings();
-  return (
-    <PluginDetailPaneView
-      key={pluginId}
-      pluginId={pluginId}
-      inFlow={inFlow}
-      settings={
-        <ProviderTurnDisplaySection
-          disabled={
-            systemConfigQuery.data === undefined ||
-            updateGeneralSettingsMutation.isPending
-          }
-          generalSettings={
-            systemConfigQuery.data?.generalSettings ?? defaultAppSettings
-          }
-          onGeneralSettingsChange={(next) =>
-            updateGeneralSettingsMutation.mutateAsync(next)
-          }
-          pluginId={pluginId}
-        />
-      }
-    />
-  );
+  return <PluginDetailPaneView key={pluginId} pluginId={pluginId} inFlow={inFlow} />;
 }
 
 export function SettingsPluginsContent() {
@@ -1207,10 +1193,6 @@ export function SettingsView() {
   const searchTargetKey = useRevealSettingsTarget(SETTINGS_CONTENT_ID);
   if (hasUnknownSection) {
     return <Navigate to={SETTINGS_ROUTE_PATH} replace />;
-  }
-  const settingsTarget = GENERAL_PAGE_PLUGINS.get(activePluginId ?? "");
-  if (settingsTarget) {
-    return <Navigate to={SETTINGS_ROUTE_PATH} state={{ settingsTarget }} replace />;
   }
   const groupTabs = (
     <SettingsGroupTabs
@@ -1420,9 +1402,13 @@ export function SettingsView() {
     content = (
       <>
         <GeneralSettingsSection
+          collapseFinishedTurns={generalSettings.collapseFinishedTurns}
           desktopBrowserAvailable={desktopBrowserAvailable}
           generalSettingsDisabled={generalSettingsDisabled}
           managedBranchPrefix={generalSettings.managedBranchPrefix}
+          onCollapseFinishedTurnsChange={setGeneralSetting(
+            "collapseFinishedTurns",
+          )}
           onManagedBranchPrefixChange={async (prefix) => {
             await updateGeneralSettingsMutation.mutateAsync({
               ...generalSettings,

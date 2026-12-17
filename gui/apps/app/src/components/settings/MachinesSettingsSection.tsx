@@ -5,6 +5,13 @@ import type { SystemMachineProvider } from "@cloudroom/server-contract";
 import { RETRY_ACTION_ICON } from "@cloudroom/domain/update-state";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@cloudroom/shared-ui/dialog";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -21,13 +28,18 @@ import {
 } from "@cloudroom/shared-ui/tooltip";
 import { AddMachineDialog } from "@/components/dialogs/AddMachineDialog";
 import { MachineAccessControls } from "@/components/settings/MachineAccessSettings";
-import { ConnectVpsDialog, VpsMachineRow, useCloudVps } from "@/components/settings/VpsSettings";
+import {
+  ConnectVpsDialog,
+  Step,
+  VpsMachineRow,
+  useCloudVps,
+} from "@/components/settings/VpsSettings";
 import { MacAccessControl } from "@/components/settings/CloudroomAccountSettings";
 import { OsTile, PlaceChip, osFromPlatform, type OsKind } from "@/components/machines/OsTile";
 import { getSettingsSectionRoutePath } from "@/components/settings/settings-sections";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { DESKTOP_DOWNLOAD_URL } from "@/hooks/useDesktopUpdateInfo";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { useClipboardCopy } from "@/lib/clipboard";
 import { appToast } from "@/components/ui/app-toast";
 import { MachineLifecycleActions } from "@/components/machines/MachineLifecycleActions";
 import {
@@ -519,6 +531,7 @@ function AddPlaceRow() {
   const vps = useCloudVps();
   const [connectingVps, setConnectingVps] = useState(false);
   const [addingMachine, setAddingMachine] = useState(false);
+  const [addingComputer, setAddingComputer] = useState(false);
   if (!account.data?.account || account.data.signingIn) {
     return (
       <>
@@ -543,7 +556,7 @@ function AddPlaceRow() {
         <DropdownMenuContent align="start" className="w-80 p-1.5">
           <DropdownMenuItem
             className="items-start gap-2.5 px-2.5 py-2"
-            onSelect={() => openUrlInExternalBrowser(DESKTOP_DOWNLOAD_URL)}
+            onSelect={() => setAddingComputer(true)}
           >
             <Icon name="Laptop" className="mt-0.5" aria-hidden />
             <span className="min-w-0">
@@ -570,7 +583,49 @@ function AddPlaceRow() {
         </DropdownMenuContent>
       </DropdownMenu>
       <ConnectVpsDialog open={connectingVps} onOpenChange={setConnectingVps} />
+      <AddComputerDialog
+        email={account.data.account.email}
+        open={addingComputer}
+        onOpenChange={setAddingComputer}
+      />
     </>
+  );
+}
+
+// The download is for the other computer, so this explains the steps there instead of downloading here (#1218).
+function AddComputerDialog({
+  email,
+  open,
+  onOpenChange,
+}: {
+  email: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { copied, copy } = useClipboardCopy({ text: DESKTOP_DOWNLOAD_URL });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange} modal={false}>
+      {/* The "Add a machine" menu takes focus back as it closes. Losing focus must not close this dialog (#1116). */}
+      <DialogContent
+        className="max-w-md"
+        onFocusOutside={(event) => event.preventDefault()}
+      >
+        <DialogHeader>
+          <DialogTitle>Add a {COMPUTER}</DialogTitle>
+          <DialogDescription>On the other {COMPUTER}:</DialogDescription>
+        </DialogHeader>
+        <ol className="flex flex-col gap-4">
+          <Step n={1} title="Download Cloudroom">
+            <div>
+              <Button size="sm" onClick={() => void copy()}>
+                {copied ? "Copied" : "Copy link"}
+              </Button>
+            </div>
+          </Step>
+          <Step n={2} title="Sign in with this account" detail={email} />
+        </ol>
+      </DialogContent>
+    </Dialog>
   );
 }
 

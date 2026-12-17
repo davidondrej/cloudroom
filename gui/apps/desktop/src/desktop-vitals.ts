@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { statfsSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
-import { cpus, homedir } from "node:os";
+import { cpus, freemem, homedir, totalmem } from "node:os";
 import { promisify } from "node:util";
 import { powerMonitor } from "electron";
 import { z } from "zod";
 import type { RoomDesktopVitals } from "@cloudroom/desktop-contract";
 
 const run = promisify(execFile);
+const isMac = process.platform === "darwin";
 const SAMPLE_MS = 15_000;
 const CPU_BUSY = 0.9;
 const MEMORY_RED = 4;
@@ -36,6 +37,14 @@ async function read(file: string, args: string[]): Promise<string> {
   return (await run(file, args, { timeout: 2_000 })).stdout;
 }
 
+async function memoryPressure(): Promise<number> {
+  if (isMac) return Number(await read("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]).catch(() => "0"));
+  // Node reports available physical memory on Windows and MemAvailable on Linux, including reclaimable cache.
+  const available = freemem() / totalmem();
+  if (available < 0.1) return MEMORY_RED;
+  return available < 0.2 ? 2 : 1;
+}
+
 async function battery(): Promise<number | null> {
   if (!powerMonitor.isOnBatteryPower()) return null;
   const percent = Number(/(\d+)%/.exec(await read("/usr/bin/pmset", ["-g", "batt"]).catch(() => ""))?.[1]);
@@ -52,7 +61,7 @@ function diskGb(): { diskFreeGb: number | null; diskTotalGb: number | null } {
 }
 
 /** `agents.working` lists the Local threads working right now. `agents.quitFile` is where `noteQuit` saved the last quit. */
-export function startMacVitals(onChange: (vitals: RoomDesktopVitals) => void, agents: { working: () => Promise<string[]>; quitFile: string }): () => void {
+export function startDesktopVitals(onChange: (vitals: RoomDesktopVitals) => void, agents: { working: () => Promise<string[]>; quitFile: string }): () => void {
   let vitals = CALM;
   // Kept here the whole time, so a card can show how its limit was reached. Sent only while the limit is hit.
   let cpu: number[] = [];
@@ -81,13 +90,13 @@ export function startMacVitals(onChange: (vitals: RoomDesktopVitals) => void, ag
     const used = times.total > last.total ? 1 - (times.idle - last.idle) / (times.total - last.total) : 0;
     last = times;
     lastAt = now;
-    const pressure = Number(await read("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]).catch(() => "0"));
+    const pressure = await memoryPressure();
     cpu = [...cpu, Math.round(used * 100)].slice(-HISTORY);
     memory = [...memory, pressure].slice(-HISTORY);
-    const heat = HEAT[powerMonitor.getCurrentThermalState()] ?? null;
+    const heat = isMac ? HEAT[powerMonitor.getCurrentThermalState()] ?? null : null;
     const since = (on: boolean, at: number | null) => (on ? (at ?? now) : null);
     publish({
-      battery: await battery(),
+      battery: isMac ? await battery() : null,
       cpuBusySince: since(used > CPU_BUSY, vitals.cpuBusySince),
       memoryRedSince: since(pressure >= MEMORY_RED, vitals.memoryRedSince),
       hotSince: since(heat !== null, vitals.hotSince),
@@ -114,14 +123,14 @@ export function startMacVitals(onChange: (vitals: RoomDesktopVitals) => void, ag
     // Nothing starts while the Mac sleeps: what works the moment it wakes was working when it fell asleep.
     if (from !== null) void agents.working().then((threads) => paused("sleep", from, threads), () => undefined);
   };
-  void readFile(agents.quitFile, "utf8").then(async (text) => {
+  if (isMac) void readFile(agents.quitFile, "utf8").then(async (text) => {
     await rm(agents.quitFile, { force: true });
     const quit = quitSchema.parse(JSON.parse(text));
     paused("quit", quit.at, quit.threads);
   }).catch(() => undefined);
   const timer = setInterval(() => void sample(), SAMPLE_MS);
   timer.unref();
-  powerMonitor.on("suspend", suspend);
+  if (isMac) powerMonitor.on("suspend", suspend);
   powerMonitor.on("resume", resume);
   return () => {
     clearInterval(timer);

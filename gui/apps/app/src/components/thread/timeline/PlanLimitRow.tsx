@@ -44,6 +44,7 @@ import {
 import { AntigravityCloudDialog } from "@/components/AntigravityCloudLogin";
 import {
   CLOUDROOM_AGENT_ID,
+  GEMINI_AGENT_ID,
   usePlanLimitAgents,
   type PlanLimitAgent,
 } from "./plan-limit-agents";
@@ -127,7 +128,7 @@ export function PlanLimitRow({
     cloudroomAgent,
     cloudroomAgentMissing,
     uncensoredAgent,
-  } = usePlanLimitAgents(threadId);
+  } = usePlanLimitAgents(threadId, { refusal });
   // Cloudroom Agent that isn't on this computer yet is installed by the same click, then takes over.
   const agentInstall = useProviderCliFix(
     CLOUDROOM_AGENT_ID,
@@ -373,7 +374,14 @@ export function PlanLimitRow({
   const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
   const inUse = accounts.inUse;
   const listed = accounts.others;
-  const vendor = thread.providerId === "codex" ? "OpenAI" : name;
+  const vendor =
+    thread.providerId === "codex"
+      ? "OpenAI"
+      : thread.providerId === "claude-code"
+        ? "Anthropic"
+        : thread.providerId === "acp-antigravity"
+          ? "Google"
+          : name;
   const SelfIcon = self?.icon;
   const retryAt = refusal
     ? null
@@ -383,6 +391,10 @@ export function PlanLimitRow({
   const setupFailed = setup === "failed" && !installing && !cloudroomAgent;
   // Setup keeps the button while the agent is neither missing nor listed yet.
   const offersAgent = cloudroomAgent !== null || canInstall || setup !== null;
+  const freeAgents = agents.filter((agent) => agent.resetsAt === null);
+  const otherFreeAgents = primary
+    ? freeAgents.filter((agent) => agent.providerId !== primary.providerId)
+    : [];
   const uncensoredButton = uncensoredAgent ? (
     <SplitButton
       logo={uncensoredAgent}
@@ -480,14 +492,48 @@ export function PlanLimitRow({
             </SplitButton>
           ) : null}
           {primary ? (
-            <ContinuePicker
-              key={primary.providerId}
-              primary={primary}
-              agents={agents.filter((agent) => agent.resetsAt === null)}
-              environmentId={environmentId}
-              hideLocalOnly={isCloud}
-              onPick={switchTo}
-            />
+            refusal && primary.providerId === GEMINI_AGENT_ID ? (
+              <SplitButton
+                logo={primary}
+                label="Continue with Gemini"
+                onClick={() => switchTo(primary)}
+                menuLabel="Continue on"
+                moreLabel="Choose model or agent"
+              >
+                {primary.models.map((choice) => (
+                  <MenuRow
+                    key={choice.model}
+                    logo={primary}
+                    label={choice.modelLabel}
+                    detail={choice.detail}
+                    onSelect={() => switchTo({ ...primary, ...choice })}
+                  />
+                ))}
+                {otherFreeAgents.length > 0 ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    {otherFreeAgents.map((other) => (
+                      <MenuRow
+                        key={other.providerId}
+                        logo={other}
+                        label={other.name}
+                        detail={other.modelLabel}
+                        onSelect={() => switchTo(other)}
+                      />
+                    ))}
+                  </>
+                ) : null}
+              </SplitButton>
+            ) : (
+              <ContinuePicker
+                key={primary.providerId}
+                primary={primary}
+                agents={freeAgents}
+                environmentId={environmentId}
+                hideLocalOnly={isCloud}
+                onPick={switchTo}
+              />
+            )
           ) : null}
           {!refusal ? uncensoredButton : null}
           {offersAgent ? (

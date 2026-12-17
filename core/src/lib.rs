@@ -7,6 +7,8 @@ pub mod compute;
 pub mod computer_use;
 #[cfg(unix)]
 pub mod config;
+#[cfg(unix)]
+pub mod decide;
 pub mod fs;
 pub mod git;
 #[cfg(unix)]
@@ -122,6 +124,8 @@ pub const FEATURES: &[&str] = &[
     "compute",
     // Elastic Machines V1 (`room-cli sandbox status|resize`, ADR 20261215-164307).
     "sandbox_resize",
+    // `continue_from` accepts `omit_last_reply` to strip a soft-refused assistant turn (ADR 20261216-203801).
+    "continue_omit_last_reply",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the

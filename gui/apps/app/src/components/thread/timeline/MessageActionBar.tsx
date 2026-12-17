@@ -48,12 +48,14 @@ interface MessageActionBarProps {
   onEdit?: () => void;
   onFork?: () => void;
   onSendToMain?: () => void;
+  /** Reports this AI reply to the Cloudroom team (#4747). */
+  onReport?: () => void;
   disabled?: boolean;
   pluginActions?: readonly ThreadTimelinePluginMessageAction[];
 }
 
 interface MessageOverflowAction {
-  icon: "Copy" | "Edit" | "ArrowTurnDown" | "Fork" | "ArrowTurnBackward";
+  icon: "Copy" | "Edit" | "ArrowTurnDown" | "Fork" | "ArrowTurnBackward" | "AlertTriangle";
   plugin?: { pluginId: string | null; icon: string | null };
   key?: string;
   label: string;
@@ -468,6 +470,7 @@ export function MessageActionBar({
   onEdit,
   onFork,
   onSendToMain,
+  onReport,
   disabled,
   pluginActions = [],
 }: MessageActionBarProps) {
@@ -613,6 +616,9 @@ export function MessageActionBar({
       label: action.label,
       onSelect: action.onSelect,
     })),
+    ...(onReport
+      ? [{ icon: "AlertTriangle" as const, label: "Report", onSelect: onReport }]
+      : []),
   ];
 
   if (actions.length === 0) {

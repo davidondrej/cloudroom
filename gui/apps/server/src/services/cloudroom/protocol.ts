@@ -174,6 +174,7 @@ export const capabilitiesSchema = z.object({
   subagents: z.boolean().default(false),
   long_prompts: z.boolean().default(false),
   cloud_threads: z.boolean().default(false),
+  continue_omit_last_reply: z.boolean().default(false),
   room_ids: z.boolean().default(false),
   set_effort: z.boolean().default(false),
   harnesses: z.array(z.object({

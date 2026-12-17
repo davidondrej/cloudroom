@@ -187,7 +187,7 @@ function SandboxResizeCard({ interaction, submit, cancel }: PluginPendingInterac
         <p style={{ fontSize: 15, color: "rgba(250,250,250,0.6)" }}>{p.reason}</p>
         <p style={{ fontSize: 15, fontWeight: 600, color: LIME }}>{priceLine}</p>
         <p style={{ fontSize: 13, lineHeight: 1.5, color: "rgba(250,250,250,0.6)" }}>
-          Upgrades from {fromSpec}. Sandbox restarts briefly; files and chat stay safe.
+          Upgrades from {fromSpec}. Covers future resizes up to this size in this thread. The sandbox restarts: files and chat stay, running processes stop.
         </p>
         {errorText ? <p style={{ fontSize: 13, lineHeight: 1.4, color: "#f87171" }}>{errorText}</p> : null}
         <div style={{ display: "flex", gap: 6, marginTop: 14 }}>

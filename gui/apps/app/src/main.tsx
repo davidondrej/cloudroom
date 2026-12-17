@@ -1,7 +1,21 @@
 import { Icon } from "@cloudroom/shared-ui/icon";
+import {
+  isStreamerModeOffered,
+  setDetectedRecordingApp,
+  setRecordingDetectSupported,
+  streamerModeSetting,
+  subscribeStreamerMode,
+} from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { LaunchHandoff } from "@/components/LaunchHandoff";
-import { StrictMode, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  StrictMode,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { COMPUTER } from "@cloudroom/domain";
 import { createRoot } from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -16,15 +30,14 @@ import {
   registerPhoneWorker,
   reloadWhenMacGoesOffline,
 } from "./cloud/cloud-mode";
-import { installCloudServer } from "./cloud/cloud-server";
 import { viewingOtherMac } from "./cloud/mac-connection";
 import { keepOtherMacOnScreen } from "./cloud/other-mac";
 import {
   AppErrorBoundary,
+  OptionalLazy,
   reloadForMissingCode,
 } from "./components/AppErrorBoundary";
 import { AppToaster } from "./components/AppToaster";
-import { HumanClickRequests } from "./components/plugin/HumanClickRequests";
 import { isFirefoxAndroid } from "./components/layout/useMobileVisualViewportHeight";
 import { appToast } from "./components/ui/app-toast";
 import { useCloudroomAccount } from "./hooks/queries/cloudroom-queries";
@@ -80,6 +93,27 @@ document.documentElement.toggleAttribute(
 // be wrong: the page loses focus to the in-app browser view, and Electron's state can
 // disagree with the page.
 const desktopApi = getRoomDesktopInfo();
+if (desktopApi?.setRecordingDetect) {
+  setRecordingDetectSupported(true);
+  desktopApi.onChange((info) => {
+    setDetectedRecordingApp(
+      streamerModeSetting() === "auto" && isStreamerModeOffered()
+        ? (info.recordingApp ?? null)
+        : null,
+    );
+  });
+  let lastAutoDetect: boolean | null = null;
+  const syncRecordingDetect = () => {
+    const auto = streamerModeSetting() === "auto" && isStreamerModeOffered();
+    setDetectedRecordingApp(auto ? (desktopApi.recordingApp ?? null) : null);
+    if (auto !== lastAutoDetect) {
+      lastAutoDetect = auto;
+      desktopApi.setRecordingDetect?.(auto);
+    }
+  };
+  subscribeStreamerMode(syncRecordingDetect);
+  syncRecordingDetect();
+}
 subscribeVoiceRecordingActive((active) => {
   desktopApi?.setVoiceActive?.(active);
 });
@@ -253,6 +287,12 @@ function OfflinePill() {
   );
 }
 
+const LazyHumanClickRequests = lazy(() =>
+  import("./components/plugin/HumanClickRequests").then((m) => ({
+    default: m.HumanClickRequests,
+  })),
+);
+
 function render() {
   root.render(
     <StrictMode>
@@ -272,7 +312,9 @@ function render() {
               !isPhoneRelay() &&
               !viewingOtherMac() && (
                 <>
-                  <HumanClickRequests />
+                  <OptionalLazy>
+                    <LazyHumanClickRequests />
+                  </OptionalLazy>
                   <SkillsOwnerNotice />
                 </>
               )
@@ -284,6 +326,27 @@ function render() {
   );
 }
 
+function BootCrash({ error }: { error: unknown }): never {
+  throw error instanceof Error ? error : new Error(String(error));
+}
+
+function renderBootError(error: unknown) {
+  reloadForMissingCode(error instanceof Error ? error.message : String(error));
+  root.render(
+    <StrictMode>
+      <BootDone />
+      <AppErrorBoundary>
+        <BootCrash error={error} />
+      </AppErrorBoundary>
+    </StrictMode>,
+  );
+}
+
+async function bootCloudServer() {
+  const { installCloudServer } = await import("./cloud/cloud-server");
+  installCloudServer();
+}
+
 if (viewingOtherMac()) {
   // The desktop app showing another Mac stays on it through a drop. It never reloads into Cloud threads like a phone.
   keepOfflineCopy();
@@ -293,15 +356,19 @@ if (viewingOtherMac()) {
   document.documentElement.dataset.cloudroomPhone = "true";
   if (edgeFallbackOffline()) {
     bootStep("offline");
-    installCloudServer();
     registerPhoneWorker();
-    render();
+    void bootCloudServer().then(render, renderBootError);
   } else {
     bootStep("connect");
-    void macOffline().then((offline) => {
+    void macOffline().then(async (offline) => {
       bootStep(offline ? "offline" : "open");
       if (offline) {
-        installCloudServer();
+        try {
+          await bootCloudServer();
+        } catch (error) {
+          renderBootError(error);
+          return;
+        }
         registerPhoneWorker();
       } else {
         keepOfflineCopy();

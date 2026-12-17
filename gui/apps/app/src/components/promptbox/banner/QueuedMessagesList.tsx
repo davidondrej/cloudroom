@@ -52,6 +52,7 @@ import type {
   ThreadQueuedMessage,
 } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
+import { isOptimisticQueuedMessageId } from "@/hooks/cache-owners/thread-runtime-cache-owner";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS,
@@ -1832,6 +1833,7 @@ export function QueuedMessagesList({
       inlineEditorInserted = true;
     }
     if (queuedMessage.id !== inlineEditor?.queuedMessageId) {
+      const isOptimisticRow = isOptimisticQueuedMessageId(queuedMessage.id);
       queueItems.push(
         <QueuedMessageRow
           key={queuedMessage.id}
@@ -1850,12 +1852,12 @@ export function QueuedMessagesList({
           index={messageIndex}
           isProcessing={processingMessageId === queuedMessage.id}
           processingLabel={processingLabel}
-          dragDisabled={sortingDisabled || inlineEditor !== undefined}
+          dragDisabled={sortingDisabled || inlineEditor !== undefined || isOptimisticRow}
           showDragHandle={reorderable}
           sendAction={sendAction}
-          sendDisabled={sendDisabled}
+          sendDisabled={sendDisabled || isOptimisticRow}
           sendBlocked={sendFirstOnly && messageIndex > 0}
-          actionDisabled={actionDisabled}
+          actionDisabled={actionDisabled || isOptimisticRow}
           mobileActionsExpanded={expandedMobileActionsId === queuedMessage.id}
           onExpandMobileActions={setExpandedMobileActionsId}
           compact={mode !== "workspace"}

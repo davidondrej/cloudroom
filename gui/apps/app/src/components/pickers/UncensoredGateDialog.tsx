@@ -198,14 +198,14 @@ export function UncensoredGateDialog({
               {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
             </div>
             <DialogFooter className="sm:items-center sm:justify-between">
-              <a
+              {!inNativeApp() && <a
                 href="https://www.cloudroom.dev/docs/cloud-credits#uncensored-models"
                 target="_blank"
                 rel="noreferrer"
                 className="text-xs text-muted-foreground underline underline-offset-2"
               >
                 Model pricing
-              </a>
+              </a>}
               <div className="flex items-center gap-2">
                 <Button type="button" variant="ghost" onClick={handleDismiss} disabled={busy}>
                   Cancel
@@ -242,8 +242,9 @@ export function UncensoredGateDialog({
                   <Icon name="CreditCard" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="text-foreground">Cloud Credits</span>
                 </div>
-                {/* One click per amount, $20 default, no $10 button (David, 2026-12-16, option 1A). */}
-                <div className="flex items-center gap-1.5">
+                {/* One click per amount, $20 default, no $10 button (David, 2026-12-16, option 1A). None in the
+                    native app (App Review 3.1.3(f), Google Play payments, #4746). */}
+                {!inNativeApp() && <div className="flex items-center gap-1.5">
                   {[20, 50, 100].map((usd) => (
                     <Button
                       key={usd}
@@ -267,7 +268,7 @@ export function UncensoredGateDialog({
                       </a>
                     </Button>
                   ))}
-                </div>
+                </div>}
               </div>
             </div>
             {/* No purchase links in the native app (App Review 3.1.3(f)). */}

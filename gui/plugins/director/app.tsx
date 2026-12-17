@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { definePluginApp, useRoomContext, useRoomNavigate, useSidebarSplitLayout } from "@cloudroom/plugin-sdk/app";
+import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Glyph, SLOT, message, observeSlots, taught, useDirector, useTrack } from "./src/parts.js";
 import { Discovery } from "./src/discovery.js";
 import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
 import { DirectorModal } from "./src/modal.js";
 import { DirectorModeCard } from "./src/mode-card.js";
+import { PHONE_SLOT, PhoneRow } from "./src/phone-row.js";
 import { DirectorScanCard } from "./src/scan-card.js";
 import { DirectorTour } from "./src/tour.js";
 
@@ -16,10 +18,36 @@ const NUDGE_TICK_MS = 5_000;
 /** Two rounds of the 1300 ms animation. */
 const NUDGE_MS = 2_700;
 
-/** True while the user can see the Director's row: the window is visible and focused, and the row is not hidden or behind a closed drawer. */
+/** True while the user can see a Director row: the window is visible and focused, and the row is not hidden or behind a closed drawer. */
 function present(): boolean {
-  const slot = document.querySelector(SLOT);
-  return slot !== null && document.visibilityState === "visible" && document.hasFocus() && slot.closest("[inert]") === null && slot.checkVisibility?.({ visibilityProperty: true }) !== false;
+  return (
+    document.visibilityState === "visible" &&
+    document.hasFocus() &&
+    [...document.querySelectorAll(`${SLOT},${PHONE_SLOT}`)].some((slot) => slot.closest("[inert]") === null && slot.checkVisibility?.({ visibilityProperty: true }) !== false)
+  );
+}
+
+/** The spot the app marks for a row. The app remounts it on its own (Settings swaps the sidebar's out), so follow it across remounts. */
+function useSlot(selector: string, isWanted = true): Element | null {
+  const [slot, setSlot] = useState<Element | null>(null);
+  useEffect(() => {
+    if (!isWanted) return;
+    let current: Element | null = null;
+    const stop = observeSlots(() => {
+      if (current?.isConnected) return true;
+      const next = document.querySelector(selector);
+      if (next !== current) {
+        current = next;
+        setSlot(next);
+      }
+      return current !== null;
+    });
+    return () => {
+      stop();
+      setSlot(null);
+    };
+  }, [selector, isWanted]);
+  return slot;
 }
 
 /** The nudge that is playing (1, 2 or 3), or 0. `since` is when the Director began to wait, or null; a new wait starts over. */
@@ -92,7 +120,9 @@ function Row() {
   const navigate = useRoomNavigate();
   const { threadId: activeThreadId } = useRoomContext();
   const splitLayout = useSidebarSplitLayout();
-  const [slot, setSlot] = useState<Element | null>(null);
+  const slot = useSlot(SLOT);
+  // Only looked for on phones: a missing spot is searched for on every change of the page.
+  const phoneSlot = useSlot(PHONE_SLOT, useIsCompactViewport());
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
@@ -126,27 +156,25 @@ function Row() {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
   }, []);
 
-  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it across remounts.
+  // Back on the phone's home, from a chat or another app: what the Director did meanwhile shows at once.
   useEffect(() => {
-    let current: Element | null = null;
-    return observeSlots(() => {
-      if (current?.isConnected) return true;
-      const next = document.querySelector(SLOT);
-      if (next !== current) {
-        current = next;
-        setSlot(next);
-      }
-      return current !== null;
-    });
-  }, []);
+    if (phoneSlot === null) return;
+    const refreshIfVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    refreshIfVisible();
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => document.removeEventListener("visibilitychange", refreshIfVisible);
+  }, [phoneSlot, refresh]);
 
   const threadId = view?.threadId ?? null;
   const active = threadId !== null && activeThreadId === threadId;
   const visible = active || (threadId !== null && (splitLayout?.panes.some((pane) => pane.threadId === threadId) ?? false));
-  // Leaving the Director's thread means it was read, so the unread indicator is asked for again.
+  // Leaving the Director's thread means it was read: shown at once, then asked for again.
   useEffect(() => {
-    if (!visible) refresh();
-  }, [visible, refresh]);
+    if (visible) return () => setView((prev) => prev && { ...prev, unread: false });
+    refresh();
+  }, [visible, refresh, setView]);
 
   // While unread and not open, the Director waits for the user, so its icon nudges now and then.
   const nudge = useNudge(view?.unread === true && !view.running && !visible ? view.attentionAt : null);
@@ -182,7 +210,7 @@ function Row() {
   };
   const byline = view ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
   const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} active={visible} color={view.config.color} mode={mode} onModeChange={changeMode} /> : null;
-  if (slot === null || view === null || learning === null) return <>{byline}{logsHost}</>;
+  if ((slot === null && phoneSlot === null) || view === null || learning === null) return <>{byline}{logsHost}</>;
   const { config } = view;
   const open = () => {
     closeDigest();
@@ -288,7 +316,8 @@ function Row() {
 
   return (
     <>
-      {createPortal(
+      {phoneSlot ? createPortal(<PhoneRow view={view} opening={opening} error={error} nudge={nudge} onOpen={open} />, phoneSlot) : null}
+      {slot ? createPortal(
         // The mark puts the row inside the plugin's own stylesheet scope.
         // 10px below: the sticky label under it paints a 10px sidebar-colored strip above itself.
         <div className="mb-2.5" data-room-plugin="director">
@@ -379,7 +408,7 @@ function Row() {
           ) : null}
         </div>,
         slot,
-      )}
+      ) : null}
       {digestRect && showBars && !settings && unreadActivity && unreadActivity.items.length > 0
         ? createPortal(
             <div

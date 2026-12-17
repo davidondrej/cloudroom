@@ -8,7 +8,8 @@
     "ios": "expo run:ios",
     "android": "expo run:android",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/*.test.ts"
+    "test": "node --test src/*.test.ts",
+    "test:android": "d=$(mktemp -d) && javac -d \"$d\" node_modules/react-native-webview/android/src/main/java/com/reactnativecommunity/webview/CloudroomTopFrame.java scripts/TopFrameTest.java && java -cp \"$d\" TopFrameTest src/top-frame-cases.txt"
   },
   "dependencies": {
     "expo": "~58.0.0",

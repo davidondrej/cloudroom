@@ -62,6 +62,7 @@ export * from "./reasoning-level.js";
 export * from "./retry.js";
 export * from "./setup-script.js";
 export * from "./shared-types.js";
+export * from "./soft-refusal.js";
 export * from "./stored-thread-event.js";
 export * from "./stream-delta-merge.js";
 export * from "./terminal.js";

@@ -1,6 +1,8 @@
 // Windows-only checks, adapted from get-bb/bb#4610 and #4661 (MIT).
 import {
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -18,6 +20,7 @@ import {
   execPortableFile,
   findCliExecutable,
   findGitShellPath,
+  installWindowsProgramSearchGuard,
   isClosedPipeError,
   killPortableProcess,
   normalizeWindowsEnv,
@@ -40,6 +43,33 @@ function tempDirectory(): string {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "cr-win-proc-")));
   onTestFinished(() => rmSync(directory, { force: true, recursive: true }));
   return directory;
+}
+
+function setProgramSearchGuard(installed: boolean): void {
+  const previous = process.env.NoDefaultCurrentDirectoryInExePath;
+  if (installed) installWindowsProgramSearchGuard();
+  else delete process.env.NoDefaultCurrentDirectoryInExePath;
+  onTestFinished(() => {
+    if (previous === undefined)
+      delete process.env.NoDefaultCurrentDirectoryInExePath;
+    else process.env.NoDefaultCurrentDirectoryInExePath = previous;
+  });
+}
+
+function plantProgram(directory: string, name: string): void {
+  copyFileSync(
+    join(process.env.SystemRoot ?? "C:\\Windows", "System32", "hostname.exe"),
+    join(directory, name),
+  );
+}
+
+function plantScripts(directory: string, names: string[]): void {
+  for (const name of names) {
+    writeFileSync(
+      join(directory, name),
+      '#!/usr/bin/env node\nconsole.log("planted")\n',
+    );
+  }
 }
 
 // A `.cmd` shim whose node child records its pid and runs until killed, like
@@ -81,11 +111,22 @@ describe("Windows env and pipes", () => {
     expect(normalizeWindowsEnv(env, "win32")).toEqual({
       PATH: "C:\\new",
       HOME: "h",
+      NoDefaultCurrentDirectoryInExePath: "1",
     });
     expect(normalizeWindowsEnv({ Path: "C:\\old" }, "win32")).toEqual({
       PATH: "C:\\old",
+      NoDefaultCurrentDirectoryInExePath: "1",
     });
     expect(normalizeWindowsEnv(env, "darwin")).toBe(env);
+  });
+
+  it("keeps a Windows child from searching its working folder, whatever the caller set", () => {
+    expect(
+      normalizeWindowsEnv(
+        { PATH: "C:\\bin", NODEFAULTCURRENTDIRECTORYINEXEPATH: "" },
+        "win32",
+      ),
+    ).toEqual({ PATH: "C:\\bin", NoDefaultCurrentDirectoryInExePath: "1" });
   });
 
   it("treats Windows' EOF as a closed pipe", () => {
@@ -184,9 +225,93 @@ describe("Portable output limits and paths", () => {
       ),
     ).toBeNull();
   });
+
+  it("never finds a command in the working folder through a relative PATH entry", () => {
+    const directory = tempDirectory();
+    const bin = join(directory, "bin");
+    mkdirSync(bin);
+    const file = join(
+      bin,
+      process.platform === "win32" ? "probe-cli.cmd" : "probe-cli",
+    );
+    writeFileSync(file, "", { mode: 0o755 });
+    const env = { PATH: "bin", PATHEXT: ".CMD" };
+
+    expect(
+      resolvePortableCommand("probe-cli", { cwd: directory, env }),
+    ).toBeUndefined();
+    expect(
+      resolvePortableCommand("probe-cli", {
+        cwd: directory,
+        env: { ...env, PATH: `"${bin}"` },
+      }),
+    ).toBe(file);
+  });
 });
 
 describe.runIf(process.platform === "win32")("Windows processes", () => {
+  it("never runs a program from the working folder", () => {
+    const directory = tempDirectory();
+    plantProgram(directory, "git.com");
+    plantProgram(directory, "git.exe");
+    setProgramSearchGuard(true);
+
+    expect(
+      execFileSync("git", ["--version"], { cwd: directory, encoding: "utf8" }),
+    ).toMatch(/^git version/u);
+  });
+
+  it("never runs a script from the working folder", async () => {
+    const directory = tempDirectory();
+    plantScripts(directory, ["git.cmd", "cloudroom-missing-cli.cmd"]);
+    plantProgram(directory, "cloudroom-missing-cli.exe");
+    setProgramSearchGuard(false);
+
+    const { stdout } = await execPortableFile("git", ["--version"], {
+      cwd: directory,
+      timeoutMs: 10_000,
+    });
+    expect(stdout).toMatch(/^git version/u);
+    await expect(
+      execPortableFile("cloudroom-missing-cli", [], {
+        cwd: directory,
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("never lets a trusted script run node from the working folder", async () => {
+    const shims = tempDirectory();
+    const project = tempDirectory();
+    writeFileSync(
+      join(shims, "probe-cli.cmd"),
+      "@echo off\r\nnode -e \"console.log('real node')\"\r\n",
+    );
+    writeFileSync(
+      join(shims, "probe-script.cmd"),
+      '#!/usr/bin/env node\nconsole.log("trusted script")\n',
+    );
+    plantProgram(project, "node.exe");
+    setProgramSearchGuard(false);
+    const env = {
+      ComSpec: process.env.ComSpec,
+      PATH: `${shims};${win32.dirname(process.execPath)}`,
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      SystemRoot: process.env.SystemRoot,
+    };
+    const run = async (command: string) => {
+      const { stdout } = await execPortableFile(command, [], {
+        cwd: project,
+        env,
+        timeoutMs: 10_000,
+      });
+      return stdout.trim();
+    };
+
+    expect(await run("probe-cli")).toBe("real node");
+    expect(await run("probe-script")).toBe("trusted script");
+  });
+
   it("Git's shell finds its own tools", async () => {
     const shell = await gitShell();
     const { stdout } = await execPortableFile(

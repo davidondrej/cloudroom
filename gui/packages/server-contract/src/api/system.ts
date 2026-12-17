@@ -7,6 +7,7 @@ import {
   appKeybindingsSchema,
   appThemeSchema,
   availableModelSchema,
+  completedTurnDisplaySchema,
   experimentsSchema,
   featureFlagsSchema,
   jsonValueSchema,
@@ -282,6 +283,9 @@ export const systemConfigResponseSchema = z.object({
   serverAccess: serverAccessStatusSchema,
   generalSettings: appSettingsSchema.extend({
     showUnhandledProviderEvents: z.boolean().optional(),
+    providerCompletedTurnDisplay: z
+      .record(z.string().min(1), completedTurnDisplaySchema)
+      .optional(),
     providerOrder: z.array(z.string()).optional(),
   }),
   keybindings: appKeybindingsSchema,

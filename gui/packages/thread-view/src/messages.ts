@@ -1,4 +1,5 @@
 import {
+  SOFT_REFUSAL_CODE,
   THREAD_ACCOUNT_SWITCH_OPERATION,
   THREAD_CONTEXT_CLEAR_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
@@ -118,6 +119,7 @@ const PROVIDER_PLAN_LIMIT_RE =
 const CODEX_POLICY_CODES = new Set([
   "cyberPolicy",
   "misalignmentPolicyViolation",
+  SOFT_REFUSAL_CODE,
 ]);
 const RECONNECT_LINE_RE = /^Reconnecting\.\.\.\s+\d+\/\d+$/u;
 export const HIDDEN_OPERATIONS: ReadonlySet<string> = new Set<string>([

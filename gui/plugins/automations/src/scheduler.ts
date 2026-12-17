@@ -210,6 +210,7 @@ async function recovered(
 ): Promise<boolean> {
   if (
     run.failureKind === "reported" ||
+    run.failureKind === "refused" ||
     recoverableRun(db, run.id) === null ||
     (await savedReports(room, [run.id], [])).runs.get(run.id)?.status ===
       "failed" ||

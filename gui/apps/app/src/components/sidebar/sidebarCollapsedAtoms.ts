@@ -5,6 +5,7 @@ import {
 } from "@cloudroom/domain";
 import { moveProjectToTopOfSectionOrder } from "@cloudroom/client-core";
 import { atom } from "jotai";
+import type { ReactNode } from "react";
 import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 
@@ -14,6 +15,9 @@ export type {
 } from "@cloudroom/client-core";
 
 export type { SidebarChronologicalSort, SidebarOrganizationMode };
+
+/** Draws a project's faded chats under its threads (GhostChats.tsx, loaded on demand). Always null for active users, so their list pays nothing. */
+export const ghostRowsAtom = atom<{ rows: (projectId: string | undefined) => ReactNode } | null>(null);
 
 export const collapsedProjectIdsAtom = createSyncedPreferenceAtom(
   "sidebar.collapsedProjects",

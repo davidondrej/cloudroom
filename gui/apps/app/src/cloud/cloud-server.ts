@@ -1913,26 +1913,11 @@ class CloudServer {
     );
   }
 
-  private async turnDisplay(
-    providerId: string | undefined,
-  ): Promise<CompletedTurnDisplay> {
-    const [config, providers] = await Promise.all([
-      this.saved("/api/v1/system/config"),
-      this.saved("/api/v1/system/providers"),
-    ]);
-    const chosen = object(
-      object(object(config).generalSettings).providerCompletedTurnDisplay,
-    )[providerId ?? ""];
-    const list = Array.isArray(providers)
-      ? providers
-      : Array.isArray(object(providers).providers)
-        ? (object(providers).providers as unknown[])
-        : [];
-    const fallback = list
-      .map(object)
-      .find((provider) => provider.id === providerId)?.completedTurnDisplay;
-    const display = chosen ?? fallback;
-    return display === "flat" || display === "collapse" ? display : "collapse";
+  private async turnDisplay(): Promise<CompletedTurnDisplay> {
+    const config = await this.saved("/api/v1/system/config");
+    return object(object(config).generalSettings).collapseFinishedTurns === false
+      ? "flat"
+      : "collapse";
   }
 
   private async threadGet(
@@ -1964,7 +1949,7 @@ class CloudServer {
         .catch(() => null)
         .then(async (entry) => ({
           entry,
-          display: await this.turnDisplay(entry?.providerId).catch(
+          display: await this.turnDisplay().catch(
             () => "collapse" as const,
           ),
         }));

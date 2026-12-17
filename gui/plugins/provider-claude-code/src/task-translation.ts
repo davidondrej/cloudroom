@@ -291,7 +291,10 @@ export function translateClaudeTaskMessage(
       workflowName: message.workflow_name,
       description: message.description,
       taskStatus: "running",
-      skipTranscript: message.skip_transcript ?? false,
+      // Claude emits task_started with is_backgrounded: false for foreground Bash calls >3s; hide unless backgrounded.
+      skipTranscript:
+        (message.skip_transcript ?? false) ||
+        (taskType === LOCAL_BASH_TASK_TYPE && message.is_backgrounded === false),
       phasesByIndex: new Map(),
       agentsByIndex: new Map(),
       usage: undefined,
@@ -344,6 +347,14 @@ export function translateClaudeTaskMessage(
     }
     if (patch.error !== undefined) {
       task.error = patch.error;
+    }
+    if (
+      patch.is_backgrounded === true &&
+      task.taskType === LOCAL_BASH_TASK_TYPE &&
+      task.skipTranscript
+    ) {
+      task.skipTranscript = false;
+      statusChanged = true;
     }
     return [buildClaudeTaskProgressDelta(task, statusChanged)];
   }

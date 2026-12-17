@@ -63,6 +63,9 @@ const SYSTEM_CONFIG_QUERY_KEY = "systemConfig";
 const UI_PREFERENCES_QUERY_KEY = "uiPreferences";
 const SYSTEM_THEME_QUERY_KEY = "systemTheme";
 export const SYSTEM_EXECUTION_OPTIONS_QUERY_KEY = "systemExecutionOptions";
+export const LOCAL_MODEL_DOWNLOADS_QUERY_KEY = [
+  "cloudroom-local-model-downloads",
+] as const;
 const SYSTEM_CLI_SKILLS_QUERY_KEY = "systemCliSkills";
 const SYSTEM_WORKTREE_STORAGE_QUERY_KEY = "systemWorktreeStorage";
 const SYSTEM_SKILL_USAGE_QUERY_KEY = "systemSkillUsage";

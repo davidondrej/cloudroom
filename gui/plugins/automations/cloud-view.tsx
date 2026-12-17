@@ -44,6 +44,8 @@ export type CloudAutomation = {
   secrets?: string[] | null;
   /** Whether a fresh-thread Cloud loop's runs and script sandbox may use `room-cli mac`, decoupled from `secrets`. */
   allow_mac?: boolean | null;
+  /** The one computer its runs use for Mac commands; `here` false offers this one instead. */
+  computer?: { name: string | null; here?: boolean | null };
   /** Optional named Cloud environment override for this loop's runs (ADR 20261201-163000). */
   environment_id?: string | null;
   /** Opt-in git change gate (--if-changed, ADR 20261203-111112): true (default branch) or branch name. */
@@ -63,6 +65,7 @@ export type CloudAutomationChanges = {
   agents?: { harness: string; model: string; reasoning?: string }[];
   secrets?: string[];
   allow_mac?: boolean;
+  computer?: "this";
   fallback?: boolean;
   /** With `prompt` (Jev's questions) and `jev_action`, saved together for a Jev loop. */
   script?: string;

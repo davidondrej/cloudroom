@@ -12,6 +12,7 @@ export const {
   experimental_FileLink,
   UrlLink,
   experimental_NewThreadComposer,
+  experimental_useThreadVoice,
   experimental_ProviderModelPicker,
   experimental_PermissionModePicker,
   experimental_BranchPicker,

@@ -303,7 +303,7 @@ pub(super) async fn choose(
     // Nothing guesses a remembered computer is gone (#3007): one that isn't online gets time to come back.
     let away = match &remembered {
         Some(pick) => {
-            if let Ok(Ok(wait)) = tokio::time::timeout(BACK, restore(m, pick, false)).await {
+            if let Ok(wait) = returned(m, pick).await {
                 return Ok(wait);
             }
             // A protected pairing needs a click. An offline computer stays on the card exactly once.
@@ -374,11 +374,7 @@ pub(super) async fn choose(
     if online.len() < 2 {
         return unasked().await;
     }
-    let Some(session) = peer
-        .1
-        .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
-        .filter(|s| !m.unattended_loop(s) && mac.pick.streams.lock().unwrap().contains_key(s))
-    else {
+    let Some(session) = askable(m, peer) else {
         return unasked().await;
     };
     let id = format!(
@@ -446,6 +442,36 @@ pub(super) async fn choose(
     Ok(pin(m, &device, answer.remember))
 }
 
+/// The session behind a command, if an open app can show its user the card. Never during a loop's unattended turn.
+fn askable(m: &Manager, peer: Peer) -> Option<String> {
+    let session = m.harness_session(&crate::secrets::ancestors(peer.1?))?;
+    let shown = || m.mac.pick.streams.lock().unwrap().contains_key(&session);
+    (!m.unattended_loop(&session) && shown()).then_some(session)
+}
+
+/// Waits for a remembered computer to come back. On a fresh sandbox as long as `attach`: its helper finds new ones once
+/// a minute.
+async fn returned(
+    m: &Manager,
+    pick: &Arc<Remembered>,
+) -> std::result::Result<Option<Duration>, ()> {
+    let fresh = !cfg!(test) && m.mac.since.lock().unwrap().elapsed() < super::FRESH;
+    let wait = if fresh { super::ATTACH } else { BACK };
+    (tokio::time::timeout(wait, restore(m, pick, false)).await).unwrap_or(Err(()))
+}
+
+/// `choose` for `mac status`, which runs nothing: how long the remembered computer may take to connect, or the refusal
+/// while it is away and nobody can be asked for another one.
+pub(super) async fn kept(m: &Manager, peer: Peer) -> Result<Duration> {
+    let Some(pick) = m.previews.remembered() else {
+        return Ok(Duration::ZERO);
+    };
+    match returned(m, &pick).await {
+        Err(()) if askable(m, peer).is_none() => Err(unavailable(m, &pick.device)),
+        back => Ok(back.ok().flatten().unwrap_or_default()),
+    }
+}
+
 /// While the card is open a protected pairing can become available. Before the card, ask immediately
 /// if the computer is online but blocked. A sign-out or another pick ends this wait without restoring it.
 async fn restore(
@@ -482,7 +508,8 @@ async fn restore(
 
 /// The usual refusal for an offline paired Mac, naming the remembered computer the user picked for this thread.
 fn unavailable(m: &Manager, device: &str) -> Failure {
-    let name = m.mac.name_of(device).map_or_else(
+    let saved = || m.previews.remembered()?.name.clone();
+    let name = m.mac.name_of(device).or_else(saved).map_or_else(
         || " This sandbox uses the computer the user picked for this thread.".to_owned(),
         |name| format!(" This sandbox uses the Mac \"{name}\"."),
     );

@@ -15,6 +15,8 @@ Read the installed SDK declarations for the exact current signatures.
 - `experimental_FileLink`
 - `UrlLink`
 - `experimental_NewThreadComposer`
+- `experimental_useThreadVoice` — record a voice message for a thread from your
+  own UI
 - `experimental_ProviderModelPicker`
 - `experimental_PermissionModePicker`
 - `experimental_BranchPicker` — the host's branch picker with its options
@@ -196,6 +198,7 @@ Read the installed SDK declarations for the exact current signatures.
 - `ExperimentalLiveFileTarget`
 - `ExperimentalFileLocation`
 - `ExperimentalFileOpenOptions`
+- `ExperimentalThreadVoice`
 - `ExperimentalFileLinkProps`
 - `ExperimentalAppPanelSurface`
 - `ExperimentalFixedTabTargetState`

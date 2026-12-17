@@ -107,6 +107,11 @@ export class CloudQueue {
     });
   }
 
+  paused(threadId: string): boolean {
+    const saved = binding(this.rt.host.db, threadId);
+    return saved ? this.stopHeld(saved) : false;
+  }
+
   /** Stop pauses Core's queue until a resume, even across turns Core starts itself (#967). Only the session that Stop
    *  paused shows it, and a resume sent after that Stop, still on its way, already lifts it. Delivery never reads this. */
   private stopHeld(saved: Binding): boolean {

@@ -11,6 +11,11 @@ const UNSAVED = "cloudroom.streamer-mode.unsaved";
 const CHANGED = "cloudroom:streamer-mode";
 /** Privacy mode's old switch, which hid only emails. It counts until this switch is first set. */
 const OLD_PRIVACY_MODE_KEY = "cloudroom.privacy-mode";
+// Kept on window in RAM only so separately-bundled plugins share live detector state without writing to disk.
+const RECORDING_APP_PROP = "__cloudroomRecordingApp";
+const RECORDING_DETECT_SUPPORTED_PROP = "__cloudroomRecordingDetectSupported";
+
+export type StreamerModeSetting = "off" | "auto" | "always";
 
 function stored(key: string): string | null {
   try {
@@ -20,11 +25,15 @@ function stored(key: string): string | null {
   }
 }
 
+function notify(): void {
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(CHANGED));
+}
+
 function save(key: string, value: string): void {
   try {
     window.localStorage.setItem(key, value);
   } catch {}
-  window.dispatchEvent(new Event(CHANGED));
+  notify();
 }
 
 /** Follows changes made in this window and, unless `otherWindows` is false, in the app's other windows. */
@@ -37,24 +46,93 @@ export function subscribeStreamerMode(listener: () => void, otherWindows = true)
   };
 }
 
-export const isStreamerModeOn = (): boolean => (stored(ON) ?? stored(OLD_PRIVACY_MODE_KEY)) === "1";
+export function streamerModeSetting(): StreamerModeSetting {
+  const raw = stored(ON) ?? stored(OLD_PRIVACY_MODE_KEY);
+  if (raw === "auto") return "auto";
+  return raw === "1" ? "always" : "off";
+}
+
+export function detectedRecordingApp(): string | null {
+  if (typeof window === "undefined") return null;
+  const value = (window as unknown as Record<string, unknown>)[RECORDING_APP_PROP];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+export function setDetectedRecordingApp(app: string | null): void {
+  if (typeof window === "undefined") return;
+  const next = app && app.length > 0 ? app : null;
+  if (detectedRecordingApp() === next) return;
+  (window as unknown as Record<string, unknown>)[RECORDING_APP_PROP] = next;
+  notify();
+}
+
+export function isRecordingDetectSupported(): boolean {
+  if (typeof window === "undefined") return false;
+  return (window as unknown as Record<string, unknown>)[RECORDING_DETECT_SUPPORTED_PROP] === true;
+}
+
+export function setRecordingDetectSupported(supported: boolean): void {
+  if (typeof window === "undefined") return;
+  if (isRecordingDetectSupported() === supported) return;
+  (window as unknown as Record<string, unknown>)[RECORDING_DETECT_SUPPORTED_PROP] = supported;
+  notify();
+}
+
+export const isStreamerModeOn = (): boolean => {
+  const mode = streamerModeSetting();
+  return mode === "always" || (mode === "auto" && detectedRecordingApp() !== null);
+};
 /** A flip made on this device that the app has not saved yet (useStreamerModeSync). Until it has, the flip wins. */
 export const isStreamerModeUnsaved = (): boolean => stored(UNSAVED) === "1" || (stored(ON) === null && isStreamerModeOn());
 
-function flip(on: boolean, unsaved: boolean): void {
+export function markStreamerModeSaved(): void {
+  try {
+    window.localStorage.removeItem(UNSAVED);
+  } catch {}
+}
+
+function writeSetting(mode: StreamerModeSetting, unsaved: boolean): void {
   try {
     window.localStorage.removeItem(OLD_PRIVACY_MODE_KEY);
     if (unsaved) window.localStorage.setItem(UNSAVED, "1");
     else window.localStorage.removeItem(UNSAVED);
   } catch {}
-  save(ON, on ? "1" : "0");
+  save(ON, mode === "always" ? "1" : mode === "auto" ? "auto" : "0");
 }
-export const setStreamerMode = (on: boolean): void => flip(on, true);
+export const setStreamerModeSetting = (mode: StreamerModeSetting): void => writeSetting(mode, true);
+export const setStreamerMode = (on: boolean): void => writeSetting(on ? "always" : "off", true);
 /** For the app: the switch takes the saved setting's own value, so there is nothing left to save. */
-export const setSavedStreamerMode = (on: boolean): void => flip(on, false);
+export const setSavedStreamerMode = (on: boolean): void => writeSetting(on ? "always" : "off", false);
 
 export function useStreamerMode(): [boolean, (on: boolean) => void] {
   return [useSyncExternalStore(subscribeStreamerMode, isStreamerModeOn, () => false), setStreamerMode];
+}
+
+const OFFERED = "__cloudroomStreamerModeOffered";
+export const isStreamerModeOffered = (): boolean =>
+  typeof window !== "undefined" && Reflect.get(window, OFFERED) === true;
+/** For the plugin: it is on in this window, so other places can show the switch too. Returns the undo. */
+export function offerStreamerMode(): () => void {
+  const offer = (offered: boolean): void => {
+    Object.assign(window, { [OFFERED]: offered });
+    window.dispatchEvent(new Event(CHANGED));
+  };
+  offer(true);
+  return () => offer(false);
+}
+export const useStreamerModeOffered = (): boolean =>
+  useSyncExternalStore(subscribeStreamerMode, isStreamerModeOffered, () => false);
+
+export function useStreamerModeSetting(): [StreamerModeSetting, (mode: StreamerModeSetting) => void] {
+  return [useSyncExternalStore(subscribeStreamerMode, streamerModeSetting, () => "off"), setStreamerModeSetting];
+}
+
+export function useDetectedRecordingApp(): string | null {
+  return useSyncExternalStore(subscribeStreamerMode, detectedRecordingApp, () => null);
+}
+
+export function useRecordingDetectSupported(): boolean {
+  return useSyncExternalStore(subscribeStreamerMode, isRecordingDetectSupported, () => false);
 }
 
 const NONE: readonly string[] = [];

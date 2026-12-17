@@ -41,6 +41,7 @@ export function mapRoomReasoningLevelToCodex(
     case "xhigh":
     case "max":
     case "ultra":
+    case "persistent":
       return level;
   }
 }

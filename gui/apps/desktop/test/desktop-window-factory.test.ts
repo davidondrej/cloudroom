@@ -56,9 +56,13 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
       this.addedDictionaryWords.push(word);
       return true;
     },
+    availableSpellCheckerLanguages: ["en-US"],
+    getSpellCheckerLanguages: () => ["en-US"],
+    isSpellCheckerEnabled: () => true,
     setSpellCheckerEnabled: (enabled) => {
       this.spellCheckerEnabledValues.push(enabled);
     },
+    setSpellCheckerLanguages: () => {},
     once: () => {},
   };
   public readonly contextMenuListeners: Parameters<
@@ -268,9 +272,9 @@ describe("desktop window factory", () => {
     expect(createdWindows[0]?.options.titleBarStyle).toBe("hiddenInset");
     expect(createdWindows[0]?.options).not.toHaveProperty("autoHideMenuBar");
     expect(createdWindows[0]?.options.webPreferences?.spellcheck).toBe(true);
-    expect(createdWindows[0]?.webContents.spellCheckerEnabledValues).toEqual([
-      true,
-    ]);
+    expect(createdWindows[0]?.webContents.spellCheckerEnabledValues).toEqual(
+      [],
+    );
     expect(createdWindows[0]?.options.trafficLightPosition).toEqual({
       x: 18,
       y: 18,

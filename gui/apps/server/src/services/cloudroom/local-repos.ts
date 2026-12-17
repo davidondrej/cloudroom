@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 export interface LocalRepo { name: string; path: string; updatedAt: number; remote: string | null }
 
-const MAC_PRIVACY_FOLDERS = new Set(["Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"]);
+export const MAC_PRIVACY_FOLDERS = new Set(["Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"]);
 const ROOTS = ["", "code", "Code", "Projects", "projects", "Developer", "dev", "src", "repos", "GitHub", "work"];
 /** Where Visual Studio and GitHub Desktop clone on Windows. A Mac asks before anything reads ~/Documents. */
 const WINDOWS_ROOTS: [string, string][] = process.platform === "win32" ? [["source", "repos"], ["Documents", "GitHub"]] : [];

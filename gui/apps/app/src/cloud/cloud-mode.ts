@@ -2,10 +2,9 @@ import { COMPUTER } from "@cloudroom/domain";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 import { wsManager } from "@/lib/ws";
 
-export { isPhoneRelay } from "./phone-relay";
+import { isPhoneApp } from "./phone-relay";
 
-export const isPhoneApp = () =>
-  window.location.hostname === "app.cloudroom.run";
+export { isPhoneApp, isPhoneRelay } from "./phone-relay";
 
 export async function openMacOnPhone(handle: string): Promise<void> {
   const response = await fetch("/__mac", {
@@ -70,6 +69,32 @@ export const tunnelTimedOut = (response: Response) =>
 let bootMac: string | null | undefined;
 const nativeFetch = globalThis.fetch.bind(globalThis);
 
+type EarlyProbe = {
+  promise: Promise<Response>;
+  abort?: (() => void) | null;
+};
+
+type EarlyBootGlobals = typeof window & {
+  __roomEarlyProbe?: EarlyProbe;
+  __roomEarlyCloudBoot?: Promise<Response>;
+};
+
+export function takeEarlyFetch(key: "__roomEarlyProbe"): EarlyProbe | null;
+export function takeEarlyFetch(
+  key: "__roomEarlyCloudBoot",
+): Promise<Response> | null;
+export function takeEarlyFetch(
+  key: "__roomEarlyProbe" | "__roomEarlyCloudBoot",
+): EarlyProbe | Promise<Response> | null {
+  if (typeof window === "undefined") return null;
+  const globals = window as EarlyBootGlobals;
+  const value = globals[key] ?? null;
+  delete globals[key];
+  return value;
+}
+
+export const currentBootMac = (): string | null => bootMac ?? null;
+
 export async function startupMac(): Promise<string | null> {
   if (bootMac) return bootMac;
   if (!isPhoneApp()) return window.location.hostname;
@@ -90,11 +115,23 @@ type ProbeResult =
 const probeMac = async (
   timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<ProbeResult> => {
+  const early = takeEarlyFetch("__roomEarlyProbe");
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const response = await nativeFetch("/api/v1/system/version", {
-      cache: "no-store",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const response = early
+      ? await Promise.race([
+          early.promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              early.abort?.();
+              reject(new DOMException("Timed out", "TimeoutError"));
+            }, timeoutMs);
+          }),
+        ])
+      : await nativeFetch("/api/v1/system/version", {
+          cache: "no-store",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
     if (bootMac === undefined) {
       bootMac =
         response.headers.get("x-cloudroom-mac") ??
@@ -111,6 +148,8 @@ const probeMac = async (
       (error.name === "TimeoutError" || error.name === "AbortError")
       ? { kind: "timeout" }
       : { kind: "error" };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 };
 

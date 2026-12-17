@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { threadScope, type PromptInput } from "@cloudroom/domain";
+import { threadScope, turnScope, type PromptInput } from "@cloudroom/domain";
 import { noopNotifier } from "../../src/notifier.js";
 import { insertEvents } from "../../src/data/events.js";
 import {
@@ -9,6 +9,7 @@ import {
   deleteClaimedQueuedThreadMessageInTransaction,
   deleteQueuedThreadMessage,
   getQueuedThreadMessage,
+  isThreadQueueAutoSendPaused,
   listIdleThreadsWithQueuedMessages,
   listQueuedThreadMessages,
   releaseQueuedMessageClaim,
@@ -656,6 +657,78 @@ describe("queued thread messages", () => {
       );
     },
   );
+
+  describe("Hermes lost-turn pause", () => {
+    function hermesSetup(providerId = "acp-hermes-agent") {
+      const { db, project } = setup();
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId,
+        status: "idle",
+      });
+      let sequence = 0;
+      const add = (
+        type: "provider/error" | "client/turn/requested" | "turn/input/accepted" | "turn/started",
+        data: Record<string, unknown>,
+        turnId?: string,
+      ) =>
+        insertEvents(db, noopNotifier, [
+          {
+            threadId: thread.id,
+            sequence: ++sequence,
+            type,
+            scope: turnId ? turnScope(turnId) : threadScope(),
+            itemId: null,
+            itemKind: null,
+            parentToolCallId: null,
+            data: JSON.stringify(data),
+          },
+        ]);
+      const lostTurn = () =>
+        add("provider/error", {
+          message: "Internal error: Gateway disconnected; turn outcome is unknown.",
+        });
+      const turn = (requestId: string, text: string, turnId: string, accepted = true) => {
+        add("client/turn/requested", {
+          direction: "outbound",
+          requestId,
+          input: [{ type: "text", text, mentions: [] }],
+        });
+        if (accepted) add("turn/input/accepted", { clientRequestId: requestId }, turnId);
+        add("turn/started", {}, turnId);
+      };
+      return { db, thread, lostTurn, turn, add };
+    }
+
+    it("pauses after a gateway disconnect and stays paused across /discard", () => {
+      const { db, thread, lostTurn, turn } = hermesSetup();
+      lostTurn();
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(true);
+      turn("req_discard", "  /discard exec_123 ", "turn_discard");
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(true);
+      turn("req_normal", "carry on", "turn_normal");
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(false);
+    });
+
+    it("pauses on unknown_execution, and a rejected normal send does not lift it for a later /discard", () => {
+      const { db, thread, add, turn } = hermesSetup();
+      add("provider/error", { message: "turn failed", detail: "unknown_execution: exec_9" });
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(true);
+      add("client/turn/requested", {
+        direction: "outbound",
+        requestId: "req_rejected",
+        input: [{ type: "text", text: "do the next thing", mentions: [] }],
+      });
+      turn("req_discard", "/discard", "turn_discard");
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(true);
+    });
+
+    it("never pauses other providers on the same error text", () => {
+      const { db, thread, lostTurn } = hermesSetup("codex");
+      lostTurn();
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(false);
+    });
+  });
 
   it("lets a row the user asked for during the stop out of the manual-stop pause", () => {
     const { db, project } = setup();

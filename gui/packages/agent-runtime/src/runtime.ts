@@ -1,3 +1,4 @@
+import { lstatSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { nodeModeExecPath } from "@cloudroom/process-utils";
@@ -328,6 +329,22 @@ function resolveThreadStoragePath(
     return undefined;
   }
   return path.join(rootPath, args.threadId);
+}
+
+/** The thread's storage folder, created if missing: its sandbox may write only this folder, not the parent, so it
+ *  can't create it. A link there, which an older sandbox could plant, would let it write wherever the link points, so
+ *  it counts as no folder. */
+function ensureThreadStorage(
+  args: ResolveThreadStoragePathArgs,
+): string | undefined {
+  const folder = resolveThreadStoragePath(args);
+  try {
+    if (folder) {
+      mkdirSync(folder, { recursive: true });
+      if (lstatSync(folder).isSymbolicLink()) return undefined;
+    }
+  } catch {}
+  return folder;
 }
 
 function assertAbsoluteSkillRoots(
@@ -1510,16 +1527,17 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     envVars: Record<string, string>;
     entries: ResolvedThreadEnvironmentEntry[];
   } {
+    const threadStoragePath = ensureThreadStorage({
+      options,
+      threadId: args.threadId,
+    });
     return resolveThreadEnvironment({
       baseShellEnv: options.shellEnv,
       contributedEnv: args.contributedEnv,
       ownEnv: { ...process.env, ...options.env },
       environmentId: args.environmentId,
       projectId: args.projectId,
-      threadStoragePath: resolveThreadStoragePath({
-        options,
-        threadId: args.threadId,
-      }),
+      threadStoragePath,
       threadId: args.threadId,
     });
   }

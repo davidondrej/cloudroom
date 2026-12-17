@@ -234,6 +234,7 @@ export const claudeTaskStartedMessageSchema = claudeSystemMessageSchema
     description: z.string(),
     subagent_type: z.string().optional(),
     task_type: z.string().optional(),
+    is_backgrounded: z.boolean().optional(),
     workflow_name: z.string().optional(),
     prompt: z.string().optional(),
     skip_transcript: z.boolean().optional(),

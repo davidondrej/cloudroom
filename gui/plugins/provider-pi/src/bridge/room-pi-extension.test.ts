@@ -1,10 +1,18 @@
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import {
+  formatSkillsForPrompt,
+  ModelRuntime,
+  type Skill,
+} from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { getSupportedThinkingLevels } from "./catalog.js";
 import {
   fitLocalMaxTokens,
+  fitLocalSystemPrompt,
   fitUncensoredRequest,
   registerLocalProviders,
+  ROOM_PI_EXTENSION_SOURCE,
+  shouldContinueLocalLength,
+  stripLocalReasoningEffort,
 } from "./room-pi-extension.js";
 
 it("sends Uncensored at most 10 images and under 4 MiB, dropping the oldest (#3829)", () => {
@@ -29,42 +37,531 @@ it("undoes Pi's max_tokens 1 for a local server with a small context (#3978)", (
   expect(sent("vllm", 1)).toBeUndefined();
   expect(sent("mlx", 1)).toBe(1);
   expect(sent("llamacpp", 4096)).toBe(4096);
+
+  const llamaPayload: Record<string, unknown> = { max_tokens: 1 };
+  fitLocalMaxTokens(llamaPayload, {
+    provider: "llamacpp",
+    maxTokens: 8192,
+    reasoning: true,
+  });
+  expect(llamaPayload).toEqual({
+    max_tokens: 8192,
+    reasoning_budget_tokens: 3686,
+    reasoning_budget_message: "\n\nI have enough to act now.\n",
+  });
+
+  const nonReasoning: Record<string, unknown> = { max_tokens: 8192 };
+  fitLocalMaxTokens(nonReasoning, {
+    provider: "llamacpp",
+    maxTokens: 8192,
+    reasoning: false,
+  });
+  expect(nonReasoning).toEqual({ max_tokens: 8192 });
+
+  const ollamaPayload: Record<string, unknown> = { max_tokens: 8192 };
+  fitLocalMaxTokens(ollamaPayload, {
+    provider: "ollama",
+    maxTokens: 8192,
+    reasoning: true,
+  });
+  expect(ollamaPayload).toEqual({ max_tokens: 8192 });
 });
 
-it("attaches local compat flags per model so Pi keeps them through registerProvider", async () => {
+it("auto-continues local output-limit cutoffs only when visible progress was made", () => {
+  const local = { provider: "llamacpp", maxTokens: 4096 };
+  const partial = [
+    {
+      role: "assistant",
+      stopReason: "length",
+      usage: { output: 4096 },
+      content: [{ type: "text", text: "Halfway done" }],
+    },
+  ];
+  expect(shouldContinueLocalLength(partial, local, 0, false)).toBe(true);
+  expect(shouldContinueLocalLength(partial, local, 1, false)).toBe(true);
+  expect(shouldContinueLocalLength(partial, local, 2, false)).toBe(false);
+  expect(shouldContinueLocalLength(partial, local, 0, true)).toBe(false);
+  expect(
+    shouldContinueLocalLength(partial, { provider: "anthropic", maxTokens: 4096 }, 0, false),
+  ).toBe(false);
+  // Context-clamped (< maxTokens): let Pi's overflow compaction handle it.
+  expect(
+    shouldContinueLocalLength(
+      [{ ...partial[0], usage: { output: 512 } }],
+      local,
+      0,
+      false,
+    ),
+  ).toBe(false);
+  // Thinking-only loop (0 visible text): do not retry blindly.
+  expect(
+    shouldContinueLocalLength(
+      [
+        {
+          role: "assistant",
+          stopReason: "length",
+          usage: { output: 4096 },
+          content: [{ type: "thinking", thinking: "looping forever..." }],
+        },
+      ],
+      local,
+      0,
+      false,
+    ),
+  ).toBe(false);
+});
+
+const localModel = (id: string, reasoning: boolean) => ({
+  id,
+  name: id,
+  reasoning,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 32768,
+  maxTokens: 8192,
+});
+
+async function localRuntime() {
   const runtime = await ModelRuntime.create({
     modelsPath: null,
     allowModelNetwork: false,
   });
   registerLocalProviders(
-    runtime as unknown as { registerProvider: (name: string, config: Record<string, unknown>) => void },
+    runtime as unknown as {
+      registerProvider: (name: string, config: Record<string, unknown>) => void;
+    },
     JSON.stringify([
       {
         id: "ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
         apiKey: "ollama",
         models: [
-          {
-            id: "qwen4-35b-a3b-uncensored",
-            name: "Qwen4 35B-A3B Uncensored",
-            reasoning: true,
-            input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: 32768,
-            maxTokens: 8192,
-          },
+          localModel("qwen4-35b-a3b-uncensored", true),
+          localModel("llama3.2:3b", false),
         ],
+      },
+      {
+        id: "llamacpp",
+        baseUrl: "http://127.0.0.1:9931/v1",
+        apiKey: "local",
+        models: [localModel("qwen3-8b.gguf", true)],
       },
     ]),
   );
+  return runtime;
+}
 
-  const model = runtime.getModel("ollama", "qwen4-35b-a3b-uncensored");
-  expect(model?.compat).toEqual({
+it("attaches local compat flags per model so Pi keeps them through registerProvider", async () => {
+  const runtime = await localRuntime();
+  const defaultCompat = {
     supportsStore: false,
     supportsDeveloperRole: false,
     supportsReasoningEffort: false,
     supportsStrictMode: false,
     maxTokensField: "max_tokens",
+  };
+  const llamacpp = runtime.getModel("llamacpp", "qwen3-8b.gguf");
+  expect(llamacpp?.compat).toEqual(defaultCompat);
+  expect(getSupportedThinkingLevels(llamacpp!)).toEqual(["off"]);
+  expect(runtime.getModel("ollama", "llama3.2:3b")?.compat).toEqual(
+    defaultCompat,
+  );
+  expect(runtime.getModel("ollama", "qwen4-35b-a3b-uncensored")).toMatchObject({
+    thinkingLevelMap: { off: "none" },
+    compat: {
+      ...defaultCompat,
+      supportsReasoningEffort: true,
+      thinkingFormat: "ant-ling",
+    },
   });
-  expect(getSupportedThinkingLevels(model!)).toEqual(["off"]);
+});
+
+it("sends Ollama reasoning_effort none only for None, even on compaction's unhooked request (#4111)", async () => {
+  const runtime = await localRuntime();
+  // Compaction calls Pi's stream without before_provider_request, so check Pi's own payload.
+  const payload = async (
+    provider: string,
+    id: string,
+    reasoning?: "medium",
+  ) => {
+    let sent: Record<string, unknown> = {};
+    await runtime
+      .streamSimple(
+        runtime.getModel(provider, id)!,
+        { messages: [] },
+        {
+          apiKey: "local",
+          ...(reasoning ? { reasoning } : {}),
+          onPayload: (body) => {
+            sent = body as Record<string, unknown>;
+            throw new Error("captured");
+          },
+        },
+      )
+      .result();
+    return sent;
+  };
+  expect(await payload("ollama", "qwen4-35b-a3b-uncensored")).toMatchObject({
+    reasoning_effort: "none",
+  });
+  expect(
+    await payload("ollama", "qwen4-35b-a3b-uncensored", "medium"),
+  ).not.toHaveProperty("reasoning_effort");
+  expect(await payload("ollama", "llama3.2:3b")).not.toHaveProperty(
+    "reasoning_effort",
+  );
+  expect(await payload("llamacpp", "qwen3-8b.gguf")).not.toHaveProperty(
+    "reasoning_effort",
+  );
+
+  const hooked = (provider: string, effort: string) => {
+    const body: Record<string, unknown> = { reasoning_effort: effort };
+    stripLocalReasoningEffort(body, { provider });
+    return body;
+  };
+  expect(hooked("ollama", "none")).toEqual({ reasoning_effort: "none" });
+  expect(hooked("ollama", "medium")).toEqual({});
+  expect(hooked("llamacpp", "none")).toEqual({});
+});
+
+function makeTestSkill(
+  name: string,
+  filePath: string,
+  description: string,
+  disableModelInvocation = false,
+): Skill {
+  return {
+    name,
+    description,
+    filePath,
+    baseDir: filePath.replace(/\/SKILL\.md$/u, ""),
+    sourceInfo: {
+      path: filePath,
+      source: "local",
+      scope: "user",
+      origin: "top-level",
+      baseDir: filePath.replace(/\/SKILL\.md$/u, ""),
+    },
+    disableModelInvocation,
+  };
+}
+
+it("fits live Pi 0.86+ prompts against actual serialized size without charging hidden skills (#4372)", () => {
+  const skills: Skill[] = [
+    makeTestSkill(
+      "hidden-global",
+      "/app/global-skills/hidden/SKILL.md",
+      "H".repeat(250),
+      true,
+    ),
+    makeTestSkill(
+      "user-0",
+      "/home/u/.agents/skills/u0/SKILL.md",
+      `Use "quotes" & <xml> ${"U".repeat(160)}`,
+    ),
+    makeTestSkill(
+      "user-1",
+      "/home/u/.agents/skills/u1/SKILL.md",
+      `Use "quotes" & <xml> ${"U".repeat(160)}`,
+    ),
+    makeTestSkill(
+      "project-0",
+      "/repo/.agents/skills/p0/SKILL.md",
+      `Project "rules" & 'checks' ${"P".repeat(140)}`,
+    ),
+    makeTestSkill(
+      "global-0",
+      "/app/global-skills/g0/SKILL.md",
+      `Global "core" & <guide> ${"G".repeat(140)}`,
+    ),
+  ];
+  const opts = {
+    cwd: "/repo",
+    customPrompt: "C".repeat(2_000),
+    appendSystemPrompt: "A".repeat(500),
+    sections: { custom: "S".repeat(500) },
+    contextFiles: [
+      { path: "/AGENTS.md", content: "Shared rules\n" },
+      { path: "/repo/AGENTS.md", content: "Shared rules" },
+    ],
+    skills,
+  };
+  const render = () =>
+    [
+      opts.customPrompt,
+      opts.appendSystemPrompt,
+      `<custom>\n${opts.sections.custom}\n</custom>`,
+      `<project_context>\n${opts.contextFiles.map((f) => `<project_instructions path="${f.path}">\n${f.content}\n</project_instructions>`).join("\n\n")}\n</project_context>`,
+      opts.skills.some((s) => !s.disableModelInvocation)
+        ? `<skills>\n${formatSkillsForPrompt(opts.skills).trim()}\n</skills>`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  const event = {
+    get systemPrompt() {
+      return render();
+    },
+    systemPromptOptions: opts,
+  };
+  // Budget = Math.floor(2400 * 1.8) = 4320 chars: fits non-skills (~3160) + wrapper (~320) + 2 visible skills.
+  const result = fitLocalSystemPrompt(opts, { contextWindow: 2400 }, event);
+  expect(result).toBeUndefined();
+  expect(opts.contextFiles).toHaveLength(1);
+  expect(event.systemPrompt.length).toBeLessThanOrEqual(Math.floor(2400 * 1.8));
+  expect(opts.skills.map((s) => s.name)).toEqual([
+    "global-0",
+    "project-0",
+    "hidden-global",
+  ]);
+});
+
+it("returns a fitted systemPrompt on Pi 0.84-0.85 without mutating shared options (#4372)", () => {
+  const skills: Skill[] = [
+    makeTestSkill(
+      "user-0",
+      "/home/u/.agents/skills/u0/SKILL.md",
+      `Desc "a" & 'b' ${"U".repeat(160)}`,
+    ),
+    makeTestSkill(
+      "global-0",
+      "/app/global-skills/g0/SKILL.md",
+      `Global "core" ${"G".repeat(140)}`,
+    ),
+    makeTestSkill(
+      "hidden-0",
+      "/app/global-skills/h0/SKILL.md",
+      "H".repeat(250),
+      true,
+    ),
+  ];
+  const opts = {
+    cwd: "/repo",
+    contextFiles: [
+      { path: "/AGENTS.md", content: "Dup instructions" },
+      { path: "/repo/AGENTS.md", content: "Dup instructions\n" },
+    ],
+    skills,
+  };
+  const basePrompt =
+    "P".repeat(2_600) +
+    "\n\n<project_context>\n\nProject-specific instructions and guidelines:\n\n" +
+    opts.contextFiles
+      .map(
+        (f) =>
+          `<project_instructions path="${f.path}">\n${f.content}\n</project_instructions>\n\n`,
+      )
+      .join("") +
+    "</project_context>\n" +
+    formatSkillsForPrompt(skills) +
+    "\nCurrent working directory: /repo";
+
+  // Small window fits deduped context + global-0 only, leaving shared opts untouched for model switches.
+  const fitted = fitLocalSystemPrompt(
+    opts,
+    { contextWindow: 2000 },
+    { systemPrompt: basePrompt, systemPromptOptions: opts },
+  );
+  expect(fitted?.systemPrompt.length).toBeLessThanOrEqual(
+    Math.floor(2000 * 1.8),
+  );
+  expect(fitted?.systemPrompt.match(/<project_instructions /gu)).toHaveLength(
+    1,
+  );
+  expect(fitted?.systemPrompt).toContain("<name>global-0</name>");
+  expect(fitted?.systemPrompt).not.toContain("<name>user-0</name>");
+  expect(opts.contextFiles).toHaveLength(2);
+  expect(opts.skills).toHaveLength(3);
+
+  // Tiny window drops the skills section and intro completely while keeping user context.
+  const tiny = fitLocalSystemPrompt(
+    opts,
+    { contextWindow: 1500 },
+    { systemPrompt: basePrompt, systemPromptOptions: opts },
+  );
+  expect(tiny?.systemPrompt).toContain("Dup instructions");
+  expect(tiny?.systemPrompt).not.toContain("<available_skills>");
+  expect(tiny?.systemPrompt).not.toContain("The following skills provide");
+});
+
+it("fits an earlier forced prompt on Pi 0.86+ while keeping its additions (#4372)", () => {
+  const makeFixture = () => {
+    const skills: Skill[] = [
+      makeTestSkill(
+        "user-0",
+        "/home/u/.agents/skills/u0/SKILL.md",
+        "U".repeat(220),
+      ),
+      makeTestSkill(
+        "project-0",
+        "/repo/.agents/skills/p0/SKILL.md",
+        "P".repeat(220),
+      ),
+      makeTestSkill(
+        "global-0",
+        "/app/global-skills/g0/SKILL.md",
+        "G".repeat(220),
+      ),
+      makeTestSkill(
+        "hidden-0",
+        "/app/global-skills/h0/SKILL.md",
+        "H".repeat(220),
+        true,
+      ),
+    ];
+    const contextFiles = [
+      { path: "/AGENTS.md", content: "Shared rules" },
+      { path: "/repo/CLAUDE.md", content: "Shared rules\n" },
+    ];
+    const forced = [
+      "P".repeat(2_000),
+      `<project_context>\nProject-specific instructions and guidelines:\n\n${contextFiles
+        .map(
+          (f) =>
+            `<project_instructions path="${f.path}">\n${f.content}\n</project_instructions>`,
+        )
+        .join("\n\n")}\n</project_context>`,
+      `<skills>\n${formatSkillsForPrompt(skills).trim()}\n</skills>`,
+      "<cwd>\n/repo\n</cwd>",
+      "Earlier extension note.",
+    ].join("\n\n");
+    const opts = {
+      cwd: "/repo",
+      forceSystemPrompt: forced,
+      contextFiles,
+      skills,
+    };
+    const event = {
+      get systemPrompt() {
+        return opts.forceSystemPrompt;
+      },
+      systemPromptOptions: opts,
+    };
+    return { opts, event };
+  };
+
+  const partial = makeFixture();
+  const fitted = fitLocalSystemPrompt(
+    partial.opts,
+    { contextWindow: 1850 },
+    partial.event,
+  );
+  expect(fitted?.systemPrompt.length).toBeLessThanOrEqual(
+    Math.floor(1850 * 1.8),
+  );
+  expect(fitted?.systemPrompt.match(/<project_instructions /gu)).toHaveLength(
+    1,
+  );
+  expect(fitted?.systemPrompt).toContain("<name>global-0</name>");
+  expect(fitted?.systemPrompt).toContain("<name>project-0</name>");
+  expect(fitted?.systemPrompt).not.toContain("<name>user-0</name>");
+  expect(fitted?.systemPrompt).toContain("Earlier extension note.");
+  expect(partial.opts.contextFiles).toHaveLength(1);
+  expect(partial.opts.skills.map((s) => s.name)).toEqual([
+    "global-0",
+    "project-0",
+    "hidden-0",
+  ]);
+
+  const tiny = makeFixture();
+  const dropped = fitLocalSystemPrompt(
+    tiny.opts,
+    { contextWindow: 1200 },
+    tiny.event,
+  );
+  expect(dropped?.systemPrompt).toContain("Shared rules");
+  expect(dropped?.systemPrompt).toContain("Earlier extension note.");
+  expect(dropped?.systemPrompt).not.toContain("<skills>");
+  expect(dropped?.systemPrompt).not.toContain("</skills>");
+  expect(dropped?.systemPrompt).not.toContain("\n\n\n");
+  expect(tiny.opts.skills.map((s) => s.name)).toEqual(["hidden-0"]);
+});
+
+it("keeps repeated skills intro text in user instructions when dropping all skills (#4372)", () => {
+  const skills: Skill[] = [
+    makeTestSkill(
+      "user-0",
+      "/home/u/.agents/skills/u0/SKILL.md",
+      "U".repeat(300),
+    ),
+  ];
+  const opts = { cwd: "/repo", contextFiles: [], skills };
+  const userPrefix =
+    "P".repeat(2_400) +
+    "\n\nThe following skills provide specialized instructions for specific tasks.\n" +
+    "User rule: never delete this line.";
+  const basePrompt =
+    userPrefix +
+    formatSkillsForPrompt(skills) +
+    "\nCurrent working directory: /repo";
+
+  const tiny = fitLocalSystemPrompt(
+    opts,
+    { contextWindow: 1200 },
+    { systemPrompt: basePrompt, systemPromptOptions: opts },
+  );
+  expect(tiny?.systemPrompt).toBe(
+    `${userPrefix}\nCurrent working directory: /repo`,
+  );
+});
+
+it("skips skill XML work when the prompt already fits (#4372)", () => {
+  let descReads = 0;
+  const skill = {
+    name: "s0",
+    filePath: "/repo/.agents/skills/s0/SKILL.md",
+    get description() {
+      descReads += 1;
+      return "Short description";
+    },
+    disableModelInvocation: false,
+  };
+  const opts = { cwd: "/repo", skills: [skill] };
+  fitLocalSystemPrompt(
+    opts,
+    { contextWindow: 8192 },
+    {
+      get systemPrompt() {
+        return "Short prompt";
+      },
+      systemPromptOptions: opts,
+    },
+  );
+  fitLocalSystemPrompt(
+    opts,
+    { contextWindow: 8192 },
+    { systemPrompt: "Short prompt", systemPromptOptions: opts },
+  );
+  fitLocalSystemPrompt(
+    { ...opts, forceSystemPrompt: "Short forced prompt" },
+    { contextWindow: 8192 },
+    {
+      get systemPrompt() {
+        return "Short forced prompt";
+      },
+    },
+  );
+  expect(descReads).toBe(0);
+});
+
+it("serializes fitLocalSystemPrompt into ROOM_PI_EXTENSION_SOURCE without bundler helpers (#4372)", () => {
+  expect(ROOM_PI_EXTENSION_SOURCE).not.toMatch(/\b__name\s*\(/u);
+  const start = ROOM_PI_EXTENSION_SOURCE.indexOf(
+    "const fitLocalSystemPrompt = ",
+  );
+  const end = ROOM_PI_EXTENSION_SOURCE.indexOf("import { readFileSync");
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const fn = new Function(
+    `${ROOM_PI_EXTENSION_SOURCE.slice(start, end)}; return fitLocalSystemPrompt;`,
+  )() as typeof fitLocalSystemPrompt;
+  const opts = {
+    cwd: "/repo",
+    skills: [
+      makeTestSkill("u0", "/home/u/u0/SKILL.md", "U".repeat(300)),
+      makeTestSkill("g0", "/app/global-skills/g0/SKILL.md", "G".repeat(300)),
+    ],
+  };
+  fn(opts, { contextWindow: 2150 });
+  expect(opts.skills.map((s) => s.name)).toEqual(["g0"]);
 });

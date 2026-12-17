@@ -460,6 +460,7 @@ export {
   hasQueuedRetryOfTurnRequest,
   hasQueuedThreadMessages,
   hasQueuedThreadNoticeWaitingForTurnEnd,
+  isHermesLostTurnErrorText,
   isOrdinaryTurnEndQueuedMessage,
   isThreadQueueAutoSendPaused,
   listDueScheduledQueuedThreadMessages,

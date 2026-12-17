@@ -2973,6 +2973,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       ? [{ icon: "Bug" as const, label: "Report a bug", onSelect: reportBug }]
       : []),
   ];
+  // On a phone it would cover the messages. Each message has its own side chat button there.
+  const startSideChat =
+    isSideChatThread || renderSecondaryPanelAsDrawer
+      ? undefined
+      : sideChatAction?.onSelect;
   const timelineHeader = (
     <ThreadDetailHeader
       actionsMenu={
@@ -2988,7 +2993,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       isSecondaryPanelOpen={isSecondaryPanelOpen}
       onClosePane={onRequestClose ?? undefined}
       onToggleSecondaryPanel={toggleSecondaryPanel}
-      onStartSideChat={isSideChatThread ? undefined : sideChatAction?.onSelect}
+      onStartSideChat={startSideChat}
       pluginActions={
         <PluginThreadHeaderActions
           threadId={thread.id}
@@ -3292,7 +3297,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                 {showSubagentBar ? (
                   <SubagentBar
                     childThreads={childThreadSubsetQuery.data ?? []}
-                    reserveRight={!isSideChatThread && sideChatAction != null}
+                    reserveRight={startSideChat != null}
                   />
                 ) : null}
               </>

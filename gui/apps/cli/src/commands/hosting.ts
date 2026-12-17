@@ -1,5 +1,9 @@
-import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { lstat, readdir, rm, stat } from "node:fs/promises";
+import { request } from "node:https";
 import { basename, extname, join, relative, resolve } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { Command } from "commander";
 import { action } from "../action.js";
 import { cliFetch } from "../client.js";
@@ -12,24 +16,26 @@ const MIME: Record<string, string> = {
   ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
   ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
   ".ico": "image/x-icon", ".woff2": "font/woff2", ".woff": "font/woff", ".pdf": "application/pdf",
-  ".txt": "text/plain", ".xml": "application/xml", ".mp4": "video/mp4", ".webm": "video/webm",
+  ".txt": "text/plain", ".xml": "application/xml", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
 };
 
 type SiteSummary = { slug: string; url: string; visibility: string; status: string };
-type LocalFile = { rel: string; full: string; size: number; contentType: string };
+export type LocalFile = { rel: string; full: string; size: number; contentType: string };
 
 const mimeFor = (filePath: string) => MIME[extname(filePath).toLowerCase()] ?? "application/octet-stream";
 
-async function callHosting<T>(baseUrl: string, body: Record<string, unknown>): Promise<T> {
-  const res = await cliFetch(`${baseUrl}/api/v1/cloudroom/account/hosting`, {
+/** Sends `body` to the website as this account, through the app's server. */
+export async function callAccount<T>(baseUrl: string, path: string, body: Record<string, unknown>): Promise<T> {
+  const res = await cliFetch(`${baseUrl}/api/v1/cloudroom/account/${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
   const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string } & T;
-  if (!res.ok) throw new Error(data.message ?? data.error ?? `Hosting request failed (HTTP ${res.status})`);
+  if (!res.ok) throw new Error(data.message ?? data.error ?? `Cloudroom ${path} request failed (HTTP ${res.status})`);
   return data;
 }
+const callHosting = <T>(baseUrl: string, body: Record<string, unknown>, product: "hosting" | "storage" = "hosting") => callAccount<T>(baseUrl, product, body);
 
 async function isDir(p: string): Promise<boolean> {
   return stat(p).then((s) => s.isDirectory(), () => false);
@@ -53,7 +59,7 @@ async function resolveDeployDir(dirArg?: string): Promise<string> {
   throw new Error("No build folder found (checked dist/, build/, out/, and ./index.html). Pass a directory: room-cli deploy <dir>.");
 }
 
-async function collectFiles(root: string, dir: string, out: LocalFile[]): Promise<void> {
+export async function collectFiles(root: string, dir: string, out: LocalFile[]): Promise<void> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const name = entry.name;
     if (name === ".DS_Store" || name === ".env" || name.startsWith(".env.") || IGNORED_DIRS.has(name)) continue;
@@ -70,14 +76,20 @@ async function collectFiles(root: string, dir: string, out: LocalFile[]): Promis
   }
 }
 
-async function uploadToR2(url: string, fullPath: string, contentType: string): Promise<void> {
-  const bytes = await readFile(fullPath);
-  const res = await fetch(url, {
-    method: "PUT",
-    headers: { "content-type": contentType, "content-length": String(bytes.byteLength) },
-    body: bytes,
-  });
-  if (!res.ok) throw new Error(`Upload failed for ${basename(fullPath)} (HTTP ${res.status})`);
+/** Streams the file from disk, so a 5 GB video never sits in memory. A dropped or stalled upload starts over twice. */
+async function uploadToR2(url: string, fullPath: string, contentType: string, retries = 2): Promise<void> {
+  const { size } = await stat(fullPath);
+  const failure = await new Promise<string | null>((done, reject) => {
+    const upload = request(url, { method: "PUT", timeout: 60_000, headers: { "content-type": contentType, "content-length": size } }, (res) => {
+      res.resume();
+      done(res.statusCode === 200 ? null : `HTTP ${res.statusCode}`);
+    });
+    upload.on("timeout", () => upload.destroy(new Error("stalled for a minute")));
+    upload.on("error", reject); // pipeline stops listening once the file is sent, before R2 answers.
+    pipeline(createReadStream(fullPath), upload).catch(reject);
+  }).catch((error: unknown) => String(error));
+  if (failure && retries > 0) return uploadToR2(url, fullPath, contentType, retries - 1);
+  if (failure) throw new Error(`Upload failed for ${basename(fullPath)} (${failure})`);
 }
 
 async function uploadAll(items: { uploadUrl: string; full: string; contentType: string }[]): Promise<void> {
@@ -163,42 +175,38 @@ export function registerDeployCommands(program: Command, getUrl: () => string): 
   );
 }
 
+type StorageOptions = JsonOutputOptions & { site?: string; key?: string; out?: string; replace?: boolean };
+type StorageReply = { key: string; text: string; url: string; uploadUrl: string; contentType: string };
+
+/** The user's own private files (docs/scopes/storage-offering.md). With `--site`, a hosted website's public ones. */
 export function registerStorageCommands(program: Command, getUrl: () => string): void {
-  const storage = program.command("storage").description("Upload and manage hosted app files on *.cloudroom.page");
+  const storage = program.command("storage").description("Store private files up to 5 GB each, and pay only for what you store");
+  const call = (action: string, opts: StorageOptions, body: Record<string, unknown> = {}) =>
+    callHosting<StorageReply>(getUrl(), { action: `storage-${action}`, slug: opts.site, ...body }, opts.site ? "hosting" : "storage");
+  const print = (opts: StorageOptions, reply: StorageReply) => { if (!outputJson(opts, reply)) console.log(reply.text); };
+  const add = (usage: string, description: string, run: (arg: string, opts: StorageOptions) => Promise<StorageReply>) =>
+    storage.command(usage).description(description).option("--json", "Print JSON")
+      .action(action(async (...args: unknown[]) => { const opts = args.at(-2) as StorageOptions; print(opts, await run(String(args[0]), opts)); }));
+  const SITE = ["--site <slug>", "Use a hosted website's public files instead"] as const;
 
-  storage.command("put <file>").description("Upload an asset file and print its hosted URL")
-    .option("--site <slug>", "Target hosted site slug")
-    .option("--key <path>", "Storage path inside /_storage/")
-    .option("--json", "Print JSON")
-    .action(action(async (file: string, opts: JsonOutputOptions & { site?: string; key?: string }) => {
-      const full = resolve(file);
-      const info = await stat(full);
-      if (!info.isFile()) throw new Error(`Not a file: ${file}`);
-      const key = opts.key ?? basename(full);
-      const contentType = mimeFor(full);
-      const init = await callHosting<{ slug: string; key: string; contentType: string; uploadUrl: string }>(getUrl(), {
-        action: "storage-init", slug: opts.site, key, size: info.size, contentType,
-      });
-      await uploadToR2(init.uploadUrl, full, init.contentType);
-      const commit = await callHosting<{ url: string }>(getUrl(), {
-        action: "storage-commit", slug: init.slug, key: init.key,
-      });
-      if (!outputJson(opts, commit)) console.log(commit.url);
-    }));
-
-  storage.command("list").description("List stored app files").option("--site <slug>", "Target hosted site slug").option("--json", "Print JSON").action(
-    action(async (opts: JsonOutputOptions & { site?: string }) => {
-      const res = await callHosting<{ files: { key: string; size: number; url: string }[] }>(getUrl(), { action: "storage-list", slug: opts.site });
-      if (outputJson(opts, res)) return;
-      if (!res.files.length) { console.log("No stored files."); return; }
-      for (const f of res.files) console.log(`${f.key}  ${f.size} bytes  ${f.url}`);
-    }),
-  );
-
-  storage.command("delete <key>").description("Delete a stored app file").option("--site <slug>", "Target hosted site slug").option("--json", "Print JSON").action(
-    action(async (key: string, opts: JsonOutputOptions & { site?: string }) => {
-      const res = await callHosting<{ deleted: string }>(getUrl(), { action: "storage-delete", slug: opts.site, key });
-      if (!outputJson(opts, res)) console.log(`Deleted ${res.deleted}`);
-    }),
-  );
+  add("put <file>", "Upload a file", async (file, opts) => {
+    const full = resolve(file), info = await stat(full);
+    if (!info.isFile()) throw new Error(`Not a file: ${file}`);
+    const init = await call("init", opts, { key: opts.key ?? basename(full), size: info.size, contentType: mimeFor(full), replace: opts.replace });
+    await uploadToR2(init.uploadUrl, full, init.contentType);
+    return call("commit", opts, { key: init.key });
+  }).option("--key <name>", "Name to store it under, like clients/acme/cut-1.mp4").option("--replace", "Replace the stored file with this name").option(...SITE);
+  add("get <key>", "Download a file", async (key, opts) => {
+    const link = await call("link", opts, { key }), out = resolve(opts.out ?? basename(key)), res = await fetch(link.url);
+    if (!res.ok || !res.body) throw new Error(`Download failed for ${key} (HTTP ${res.status})`);
+    await pipeline(Readable.fromWeb(res.body as never), createWriteStream(out, { flags: "wx" })).catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") await rm(out, { force: true });
+      throw error;
+    });
+    return { ...link, text: `Saved ${out}` };
+  }).option("--out <path>", "Where to save it (default: its name, in this folder)");
+  add("list", "List stored files", (_, opts) => call("list", opts)).option(...SITE);
+  add("link <key>", "Print a link that opens a file for 1 hour", (key, opts) => call("link", opts, { key }));
+  add("delete <key>", "Delete a file", (key, opts) => call("delete", opts, { key })).option(...SITE);
+  add("usage", "Show how much you store and the Cloud Credits it uses", (_, opts) => call("usage", opts));
 }

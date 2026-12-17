@@ -11,7 +11,7 @@
     "name": "Streamer mode",
     "description": "Hide API keys, emails, IP addresses, and your own list of words on screen while you record or share your screen.",
     "branding": {
-      "icon": "EyeOff"
+      "icon": "./icons/mask.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx"

@@ -723,4 +723,39 @@ describe("prompt editor serialization", () => {
       { type: "text", text: " " },
     ]);
   });
+
+  it("does not parse Markdown delimiters inside mention ranges in rich text mode", () => {
+    const first = "@app/_components/Header.tsx";
+    const second = "@app/_components/Footer.tsx";
+    const text = `> ${first} and ${second}`;
+    const value: PromptEditorValue = {
+      text,
+      mentions: [
+        {
+          start: 2,
+          end: 2 + first.length,
+          resource: {
+            kind: "path",
+            source: "workspace",
+            entryKind: "file",
+            path: "app/_components/Header.tsx",
+            label: "Header.tsx",
+          },
+        },
+        {
+          start: 2 + first.length + " and ".length,
+          end: text.length,
+          resource: {
+            kind: "path",
+            source: "workspace",
+            entryKind: "file",
+            path: "app/_components/Footer.tsx",
+            label: "Footer.tsx",
+          },
+        },
+      ],
+    };
+
+    expect(roundTripRichMarkdown(value)).toEqual(value);
+  });
 });

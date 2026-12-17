@@ -510,6 +510,17 @@ export function hasQueuedThreadNoticeWaitingForTurnEnd(
   );
 }
 
+export function isHermesLostTurnErrorText(
+  text: string | null | undefined,
+): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("unknown_execution") ||
+    lower.includes("gateway disconnected")
+  );
+}
+
 function manuallyStoppedQueuePauseQuery(
   db: DbQueryConnection,
   threadId: string | typeof threads.id,
@@ -518,26 +529,112 @@ function manuallyStoppedQueuePauseQuery(
   const laterInterruption = alias(events, "queue_pause_later_interruption");
   const laterRootTurnStart = alias(events, "queue_pause_later_turn_start");
   const laterTurnRequest = alias(events, "queue_pause_later_turn_request");
+  const acceptedTurnInput = alias(events, "queue_pause_accepted_turn_input");
+  const prevTurnRequest = alias(events, "queue_pause_prev_turn_request");
+  const pauseThread = alias(threads, "queue_pause_thread");
+  const requestThread = alias(threads, "queue_pause_request_thread");
+  const isManualStop = and(
+    eq(interruption.type, "system/thread/interrupted"),
+    sql`json_extract(${interruption.data}, '$.reason') IN ('manual-stop', 'memory-limit')`,
+    notExists(
+      db
+        .select({ sequence: laterInterruption.sequence })
+        .from(laterInterruption)
+        .where(
+          and(
+            eq(laterInterruption.threadId, interruption.threadId),
+            eq(laterInterruption.type, "system/thread/interrupted"),
+            sql`${laterInterruption.sequence} > ${interruption.sequence}`,
+          ),
+        ),
+    ),
+  );
+  // A Hermes gateway restart leaves the in-flight turn in an unknown state until
+  // `/discard <id>` runs. Hold queued messages across both the failure and the
+  // `/discard` recovery turn so obsolete queued orders never auto-drain.
+  const isHermesLostTurn = and(
+    eq(interruption.type, "provider/error"),
+    exists(
+      db
+        .select({ id: pauseThread.id })
+        .from(pauseThread)
+        .where(
+          and(
+            eq(pauseThread.id, interruption.threadId),
+            eq(pauseThread.providerId, "acp-hermes-agent"),
+          ),
+        ),
+    ),
+    sql`(
+      lower(coalesce(json_extract(${interruption.data}, '$.detail'), '') || ' ' || coalesce(json_extract(${interruption.data}, '$.message'), '')) LIKE '%unknown_execution%'
+      OR lower(coalesce(json_extract(${interruption.data}, '$.detail'), '') || ' ' || coalesce(json_extract(${interruption.data}, '$.message'), '')) LIKE '%gateway disconnected%'
+    )`,
+  );
+  const isNotHermesDiscardRequest = sql`NOT (
+    EXISTS (
+      SELECT 1 FROM ${threads} AS ${requestThread}
+      WHERE ${requestThread.id} = ${laterTurnRequest.threadId}
+        AND ${requestThread.providerId} = 'acp-hermes-agent'
+    )
+    AND json_array_length(json_extract(${laterTurnRequest.data}, '$.input')) = 1
+    AND json_extract(${laterTurnRequest.data}, '$.input[0].type') = 'text'
+    AND (
+      lower(trim(json_extract(${laterTurnRequest.data}, '$.input[0].text'), ' ' || char(9) || char(10) || char(13))) = '/discard'
+      OR lower(ltrim(json_extract(${laterTurnRequest.data}, '$.input[0].text'), ' ' || char(9) || char(10) || char(13))) LIKE '/discard %'
+    )
+  )`;
+  const matchesRootTurnStart = or(
+    exists(
+      db
+        .select({ sequence: acceptedTurnInput.sequence })
+        .from(acceptedTurnInput)
+        .where(
+          and(
+            eq(acceptedTurnInput.threadId, laterRootTurnStart.threadId),
+            eq(acceptedTurnInput.type, "turn/input/accepted"),
+            eq(acceptedTurnInput.turnId, laterRootTurnStart.turnId),
+            sql`json_extract(${acceptedTurnInput.data}, '$.clientRequestId') = json_extract(${laterTurnRequest.data}, '$.requestId')`,
+          ),
+        ),
+    ),
+    and(
+      notExists(
+        db
+          .select({ sequence: acceptedTurnInput.sequence })
+          .from(acceptedTurnInput)
+          .where(
+            and(
+              eq(acceptedTurnInput.threadId, laterRootTurnStart.threadId),
+              eq(acceptedTurnInput.type, "turn/input/accepted"),
+              eq(acceptedTurnInput.turnId, laterRootTurnStart.turnId),
+              sql`json_extract(${acceptedTurnInput.data}, '$.clientRequestId') IS NOT NULL`,
+            ),
+          ),
+      ),
+      notExists(
+        db
+          .select({ sequence: prevTurnRequest.sequence })
+          .from(prevTurnRequest)
+          .where(
+            and(
+              eq(prevTurnRequest.threadId, laterRootTurnStart.threadId),
+              eq(prevTurnRequest.type, "client/turn/requested"),
+              sql`${prevTurnRequest.sequence} > ${laterTurnRequest.sequence}`,
+              sql`${prevTurnRequest.sequence} < ${laterRootTurnStart.sequence}`,
+            ),
+          ),
+      ),
+    ),
+  );
   return db
     .select({ sequence: interruption.sequence })
     .from(interruption)
     .where(
       and(
         sql`${interruption.threadId} = ${threadId}`,
-        eq(interruption.type, "system/thread/interrupted"),
-        sql`json_extract(${interruption.data}, '$.reason') IN ('manual-stop', 'memory-limit')`,
-        notExists(
-          db
-            .select({ sequence: laterInterruption.sequence })
-            .from(laterInterruption)
-            .where(
-              and(
-                eq(laterInterruption.threadId, interruption.threadId),
-                eq(laterInterruption.type, "system/thread/interrupted"),
-                sql`${laterInterruption.sequence} > ${interruption.sequence}`,
-              ),
-            ),
-        ),
+        // Kept outside the OR so SQLite still uses events_thread_type_sequence_idx instead of every event in the thread.
+        inArray(interruption.type, ["system/thread/interrupted", "provider/error"]),
+        or(isManualStop, isHermesLostTurn),
         notExists(
           db
             .select({ sequence: laterRootTurnStart.sequence })
@@ -558,6 +655,8 @@ function manuallyStoppedQueuePauseQuery(
                         eq(laterTurnRequest.type, "client/turn/requested"),
                         sql`${laterTurnRequest.sequence} > ${interruption.sequence}`,
                         sql`${laterTurnRequest.sequence} < ${laterRootTurnStart.sequence}`,
+                        matchesRootTurnStart,
+                        isNotHermesDiscardRequest,
                       ),
                     ),
                 ),

@@ -52,6 +52,7 @@ describe("core environment scripts", () => {
     );
     expect(env).toEqual({
       HOME: "h",
+      NoDefaultCurrentDirectoryInExePath: "1",
       PATH: ["C:\\Git\\usr\\bin", "C:\\cr\\bin;C:\\Windows"].join(delimiter),
     });
   });

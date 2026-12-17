@@ -106,6 +106,7 @@ function useSettingsStoryState() {
     ...defaultAppTheme,
     faviconColor: "red",
   });
+  const [collapseFinishedTurns, setCollapseFinishedTurns] = useState(true);
   const [navigateToThreadAfterCreate, setNavigateToThreadAfterCreate] =
     useState(false);
   const [openLinksInAppBrowser, setOpenLinksInAppBrowser] = useState(false);
@@ -127,6 +128,7 @@ function useSettingsStoryState() {
 
   return {
     appearance,
+    collapseFinishedTurns,
     directoryTargetId,
     fileTargetId,
     managedBranchPrefix,
@@ -140,6 +142,7 @@ function useSettingsStoryState() {
     setTelemetryEnabled,
     showDiagnosticEvents,
     setAppearance,
+    setCollapseFinishedTurns,
     setDirectoryTargetId,
     setFileTargetId,
     setManagedBranchPrefix,
@@ -181,9 +184,11 @@ function GeneralSettingsStory({
   return (
     <>
       <GeneralSettingsSection
+        collapseFinishedTurns={state.collapseFinishedTurns}
         desktopBrowserAvailable={desktopBrowserAvailable}
         generalSettingsDisabled={false}
         managedBranchPrefix={state.managedBranchPrefix}
+        onCollapseFinishedTurnsChange={state.setCollapseFinishedTurns}
         onManagedBranchPrefixChange={state.setManagedBranchPrefix}
         navigateToThreadAfterCreate={state.navigateToThreadAfterCreate}
         onNavigateToThreadAfterCreateChange={

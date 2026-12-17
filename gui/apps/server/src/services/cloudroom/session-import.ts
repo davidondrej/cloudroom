@@ -35,7 +35,7 @@ import { antigravitySessions, cursorSessions, opencodeSessions } from "./session
 export type SessionHarness = "claude-code" | "codex" | MoreHarness;
 export interface NativeSession { harness: SessionHarness; id: string; title: string; cwd: string; updatedAt: number }
 export interface SessionImportResult {
-  imported: { harness: SessionHarness; id: string; threadId: string; title: string }[];
+  imported: { harness: SessionHarness; id: string; threadId: string; projectId: string; title: string }[];
   skipped: { harness: SessionHarness; id: string; title: string; reason: string }[];
 }
 
@@ -54,6 +54,8 @@ export const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(),
 const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const OWN_CODEX_ORIGINATORS = /^(bb|cloudroom|cloud_agents|codex_exec|teleport)/;
 const execFileAsync = promisify(execFile);
+// The Codex app gives each chat without a project its own folder in here. They share one project (#4189).
+const CODEX_SCRATCH = /^(.*[\\/]Documents[\\/]Codex)[\\/]\d{4}-\d\d-\d\d[\\/][^\\/]+$/;
 // Codex's model history adds these to user messages: setup context, AGENTS.md, shell commands, interrupts, image tags.
 const CODEX_CONTEXT = /^(<(environment_context|user_instructions|user_shell_command|user_action|turn_aborted|subagent_notification|skill)>[\s\S]*<\/\2>|# AGENTS\.md instructions for [\s\S]*<\/INSTRUCTIONS>|<\/?image\b[^>]*>)$/i;
 const SCRIPT = "run by a script or another app, Cloudroom included", EMPTY = "with no messages";
@@ -170,7 +172,7 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
       if (session.native?.id) map[`${session.native.harness}:${session.native.id}`] = thread.id;
       await writeFile(mapPath, JSON.stringify(map, null, 2), { mode: 0o600 });
       if (await waitForStart(deps, thread.id) === "error") skip(`Copied to ${thread.id}, but it could not be set up. Open it to retry.`);
-      else result.imported.push({ harness, id, threadId: thread.id, title: session.title });
+      else result.imported.push({ harness, id, threadId: thread.id, projectId: thread.projectId, title: session.title });
     } catch (error) {
       skip(error instanceof Error ? error.message : String(error));
     }
@@ -378,7 +380,8 @@ async function codexSessions(files: string[], options: FileScan, t3Error?: strin
     if (!first && !lines.some((line) => line.type === "turn_context")) return EMPTY;
     // On Windows the mtime often stays at the session start while Codex appends. Compressed files fall back to it.
     const updatedAt = await lastMessageAt(path, info, (line) => (["event", "response"] as const).some((format) => codexMessage(line, "UserMessage", format) || codexMessage(line, "AgentMessage", format)));
-    return { id: meta.id, title: shorten(first ?? "Untitled Codex chat"), cwd: stripWindowsVerbatimPrefix(meta.cwd), updatedAt, path, fromT3: /^t3[ _-]?code$/i.test(meta.originator ?? "") };
+    const cwd = stripWindowsVerbatimPrefix(meta.cwd), project = cwd.match(CODEX_SCRATCH)?.[1];
+    return { id: meta.id, title: shorten(first ?? "Untitled Codex chat"), cwd, ...project ? { project, projectName: "Codex chats" } : {}, updatedAt, path, fromT3: /^t3[ _-]?code$/i.test(meta.originator ?? "") };
   });
   return compact(chats.map(({ fromT3, ...chat }) => {
     if (t3Error && fromT3) return options.exclude("from T3 Code while its database is unreadable");

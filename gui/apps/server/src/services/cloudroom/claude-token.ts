@@ -123,17 +123,25 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
     reportAgentConnect("claude", "failed", { code: "missing_terminal", cliPlace: cliPlace(binary) });
     throw failed(NO_TERMINAL);
   }
-  const stopChild = () => { try { process.kill(-child.pid!); } catch { /* already gone */ } };
+  const stopChild = () => {
+    child.stdin?.destroy();
+    if (child.pid && child.pid > 0) {
+      try { process.kill(-child.pid); } catch { /* already gone */ }
+    }
+  };
+  let output = "";
+  let pasted = false;
+  let saving = false;
   const run = newRun(id, () => finish("Claude sign-in was cancelled."), async (code) => {
     if (run.done || !child.stdin?.writable) throw failed("Sign-in expired. Start again.");
+    pasted = true;
     child.stdin.write(`${code}\r`);
   });
-  let output = "";
-  let saving = false;
   const finish = (error: string | null) => {
     if (run.done) return;
     Object.assign(run, { done: true, error });
-    try { reportSetupToken(error, output, binary, run); } catch { /* telemetry never blocks sign-in */ }
+    // Omit screen output after a code paste so PTY-echoed codes never enter telemetry.
+    try { reportSetupToken(error, pasted ? "" : output, binary, run); } catch { /* telemetry never blocks sign-in */ }
     clearTimeout(timer);
     clearTimeout(linkTimer);
     clearInterval(poll);
@@ -147,6 +155,7 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
     if (sawLink(run, url, () => clearTimeout(linkTimer))) clearInterval(poll);
   }, 250);
   child.stdout.on("data", (chunk: Buffer) => {
+    if (run.done) return;
     output = (output + chunk.toString()).slice(-65536);
     const token = readClaudeToken(output);
     if (!token || saving) return;
@@ -155,7 +164,7 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
     save(token).then(() => finish(null), (error: unknown) => finish(error instanceof Error ? error.message : String(error)));
   });
   child.on("error", () => finish("Could not start Claude Code on this computer."));
-  child.on("close", () => { if (!saving) finish("Claude sign-in did not finish. Try again."); });
+  child.on("close", () => { if (!saving && !run.done) finish("Claude sign-in did not finish. Try again."); });
   return run;
 }
 
@@ -181,8 +190,10 @@ function runWindowsSetupToken(deps: AppDeps, id: string, binary: string, save: (
 
 /** Polls the daemon's setup-token run. A failed call (the daemon disconnected) ends the sign-in at once. */
 export function runDaemonSetupToken(id: string, binary: string, save: (token: string) => Promise<unknown>, step: SetupTokenStep, report = true): TokenRun {
+  let pasted = false;
   const run = newRun(id, () => finish("Claude sign-in was cancelled."), async (code) => {
     if (run.done) throw failed("Sign-in expired. Start again.");
+    pasted = true;
     const result = await step("input", code);
     if (result.state !== "running" && !result.token) throw failed("Sign-in expired. Start again.");
   });
@@ -191,7 +202,7 @@ export function runDaemonSetupToken(id: string, binary: string, save: (token: st
   const finish = (error: string | null) => {
     if (run.done) return;
     Object.assign(run, { done: true, error });
-    if (report) try { reportSetupToken(error, screen.join("\n"), binary, run); } catch { /* telemetry never blocks sign-in */ }
+    if (report) try { reportSetupToken(error, pasted ? "" : screen.join("\n"), binary, run); } catch { /* telemetry never blocks sign-in */ }
     clearTimeout(timer);
     clearTimeout(linkTimer);
     clearTimeout(next);

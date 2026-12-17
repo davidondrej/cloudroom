@@ -48,9 +48,12 @@ export async function helperThreads(deps: Deps): Promise<Set<string> | null> {
   return new Set((await readFile(join(folder(deps), "own-threads"), "utf8").catch(() => "")).split(/\s+/).filter(Boolean));
 }
 
+/** The helper's own settings, or null before setup: its device, and the code all this computer's installations share. */
+export const helperConfig = (deps: Deps): Promise<{ device?: string; computer?: string } | null> => readFile(join(folder(deps), "config.json"), "utf8").then(text => JSON.parse(text), () => null);
+
 /** This Mac's helper device, the one that takes Mac jobs from cloud sandboxes, or null before setup. */
 export async function helperDevice(deps: Deps): Promise<string | null> {
-  const config = await readFile(join(folder(deps), "config.json"), "utf8").then(text => JSON.parse(text), () => null);
+  const config = await helperConfig(deps);
   return typeof config?.device === "string" && /^[0-9a-f]{32}$/.test(config.device) ? config.device : null;
 }
 

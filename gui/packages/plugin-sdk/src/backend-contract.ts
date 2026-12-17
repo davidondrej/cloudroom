@@ -1304,15 +1304,7 @@ export type PluginProviderPermissionMode = "accept-edits" | "auto" | "full";
  * declared ladder is a fallback only: precise per-model reasoning sets come
  * from the provider's model list at runtime.
  */
-export type PluginProviderReasoningLevel =
-  | "none"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "ultracode"
-  | "max"
-  | "ultra";
+export type PluginProviderReasoningLevel = ReasoningLevel;
 
 /**
  * Composer actions a provider supports, by name only. The skills

@@ -1,5 +1,8 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { disableGlobalCursorStyles } from "@cloudroom/shared-ui/lib/resizable-panels";
 import { PANE_FOCUS_APP_COMMAND_IDS } from "@cloudroom/domain";
+
+disableGlobalCursorStyles();
 import { useAtom, useAtomValue, useStore } from "jotai";
 import {
   Activity,

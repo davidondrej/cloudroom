@@ -7,7 +7,7 @@ import {
 import { once } from "node:events";
 import { brotliCompressSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { test } from "node:test";
-import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./client.ts";
+import { antigravitySignInRequired, authRequiredMessages, CloudroomClient, CloudroomConnectionError, CloudroomError } from "./client.ts";
 
 async function fixture(
   handler: (
@@ -101,6 +101,20 @@ test("reports allowlisted rejections, keeps temporary conflicts retryable, and s
     body = { code: "claude_auth_unavailable", error };
     await assert.rejects(service.client.start("rejected", "claude-code"), (rejected: unknown) => rejected instanceof CloudroomError && rejected.retryable && rejected.message === `Claude Code in Cloud didn't answer the login check. Cloudroom tries again by itself.${shown}`);
   }
+  // Antigravity auth rejection guides users to Settings / CLI and stays recognized in authRequiredMessages (#4094).
+  body = { code: "antigravity_auth_required", error: "SECRET-CANARY" };
+  await assert.rejects(service.client.start("rejected", "antigravity"), (rejected: unknown) =>
+    rejected instanceof CloudroomError &&
+    rejected.code === "antigravity_auth_required" &&
+    !rejected.retryable &&
+    rejected.message === antigravitySignInRequired &&
+    rejected.message.includes("to use Antigravity in Cloud") &&
+    rejected.message.includes("Settings → Agents → Harness → Antigravity") &&
+    rejected.message.includes("`room-cli cloud antigravity` on the computer running the Cloudroom app") &&
+    rejected.message.includes("Local `agy` logins do not sync to Cloud"),
+  );
+  assert(authRequiredMessages.has(antigravitySignInRequired));
+  assert(authRequiredMessages.has("Sign in with Google or enter a Gemini API key to use Antigravity in Cloud. Your prompt is saved."));
 });
 
 test("attachment failures distinguish permissions and size without disclosing server details or retrying", async (t) => {

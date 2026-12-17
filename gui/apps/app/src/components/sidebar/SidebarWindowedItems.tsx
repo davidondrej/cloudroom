@@ -272,14 +272,13 @@ export function SidebarWindowedItems({
       const viewport = scrollElement.getBoundingClientRect();
       const viewportTop = viewport.top - WINDOW_VIEWPORT_MARGIN_PX;
       const viewportBottom = viewport.bottom + WINDOW_VIEWPORT_MARGIN_PX;
-      for (const [key, element] of wrapperByKeyRef.current) {
-        if (next.has(key) || !keySet.has(key)) {
-          continue;
-        }
-        const rect = element.getBoundingClientRect();
-        if (rect.bottom >= viewportTop && rect.top <= viewportBottom) {
-          next.add(key);
-        }
+      // Rows stack in itemKeys order: stop at the first one below the margin
+      // instead of measuring every offscreen placeholder on each reorder.
+      for (const key of itemKeys) {
+        const rect = wrapperByKeyRef.current.get(key)?.getBoundingClientRect();
+        if (!rect) continue;
+        if (rect.top > viewportBottom) break;
+        if (rect.bottom >= viewportTop) next.add(key);
       }
     }
 

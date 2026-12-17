@@ -2205,6 +2205,156 @@ describe("events", () => {
     db.$client.close();
   });
 
+  it("matches full json_extract status filtering on large structural tool results", () => {
+    const { db, thread } = setup();
+    const largeResult = "r".repeat(12_000);
+    const largeArgs = {
+      nested: { status: "completed", escaped: 'quote "status":"completed" \\' },
+      pad: "a".repeat(3_000),
+    };
+    const startTool = (sequence: number, itemId: string) => ({
+      threadId: thread.id,
+      sequence,
+      scope: turnScope("turn-1"),
+      type: "item/started" as const,
+      itemId,
+      itemKind: "toolCall" as const,
+      parentToolCallId: null,
+      data: JSON.stringify({
+        item: {
+          type: "toolCall",
+          id: itemId,
+          tool: "fixture",
+          status: "pending",
+        },
+      }),
+    });
+    const completeTool = (sequence: number, itemId: string, data: string) => ({
+      threadId: thread.id,
+      sequence,
+      scope: turnScope("turn-1"),
+      type: "item/completed" as const,
+      itemId,
+      itemKind: "toolCall" as const,
+      parentToolCallId: null,
+      data,
+    });
+
+    insertEvents(db, noopNotifier, [
+      // 1-2: prefix fast path -> completed omitted
+      startTool(1, "large-completed"),
+      completeTool(
+        2,
+        "large-completed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-completed",
+            tool: "fixture",
+            arguments: { path: "/a.ts" },
+            status: "completed",
+            result: largeResult,
+          },
+        }),
+      ),
+      // 3-4: nested status:"completed" in arguments + outer status:"failed" -> kept
+      startTool(3, "large-nested-arg-failed"),
+      completeTool(
+        4,
+        "large-nested-arg-failed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-nested-arg-failed",
+            tool: "fixture",
+            arguments: {
+              nested: { status: "completed" },
+              text: 'escaped "status":"completed" \\',
+            },
+            status: "failed",
+            result: largeResult,
+          },
+        }),
+      ),
+      // 5-6: status past the 2 KiB prefix (fallback to json_extract) -> failed kept
+      startTool(5, "large-late-status-failed"),
+      completeTool(
+        6,
+        "large-late-status-failed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-late-status-failed",
+            tool: "fixture",
+            arguments: largeArgs,
+            status: "failed",
+            result: largeResult,
+          },
+        }),
+      ),
+      // 7-8: status past the 2 KiB prefix (fallback to json_extract) -> completed omitted
+      startTool(7, "large-late-status-completed"),
+      completeTool(
+        8,
+        "large-late-status-completed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-late-status-completed",
+            tool: "fixture",
+            result: largeResult,
+            status: "completed",
+          },
+        }),
+      ),
+      // 9-10: escaped key & null status (fallback to json_extract) -> escaped failed kept, null omitted
+      startTool(9, "large-escaped-failed"),
+      completeTool(
+        10,
+        "large-escaped-failed",
+        `{"item":{"type":"toolCall","id":"large-escaped-failed","tool":"fixture","\\u0073tatus":"failed","result":"${largeResult}"}}`,
+      ),
+      startTool(11, "large-null-status"),
+      completeTool(
+        12,
+        "large-null-status",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-null-status",
+            tool: "fixture",
+            status: null,
+            result: largeResult,
+          },
+        }),
+      ),
+      // 13: large orphan completion without earlier start -> kept via NOT EXISTS
+      completeTool(
+        13,
+        "large-orphan-completed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-orphan-completed",
+            tool: "fixture",
+            status: "completed",
+            result: largeResult,
+          },
+        }),
+      ),
+    ]);
+
+    const rows = listStoredConversationOutlineEventRows(db, {
+      sequenceStart: 0,
+      threadId: thread.id,
+    });
+
+    expect(rows.map((row) => row.sequence)).toEqual([
+      1, 3, 4, 5, 6, 7, 9, 10, 11, 13,
+    ]);
+    db.$client.close();
+  });
+
   it("lists accepted input rows for requested client turn sequences", () => {
     const { db, thread } = setup();
 

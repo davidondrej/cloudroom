@@ -108,7 +108,7 @@ export function toSdkEffort(
 ): ClaudeSdkReasoningEffort {
   if (reasoningLevel === "ultracode") return "xhigh";
   if (reasoningLevel === "none") return "low";
-  if (reasoningLevel === "ultra") return "max";
+  if (reasoningLevel === "ultra" || reasoningLevel === "persistent") return "max";
   return reasoningLevel;
 }
 

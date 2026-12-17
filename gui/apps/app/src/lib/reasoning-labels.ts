@@ -9,6 +9,7 @@ const FALLBACK_REASONING_LABELS: Record<ReasoningLevel, string> = {
   ultracode: "Ultracode",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 export type ReasoningLabelSource = Pick<ProviderInfo, "reasoningLevels">;

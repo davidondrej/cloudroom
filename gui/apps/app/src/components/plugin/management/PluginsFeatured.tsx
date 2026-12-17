@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ResourceInstallControl } from "@cloudroom/shared-ui/resource-list";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -19,7 +20,7 @@ type Glyph =
   | "target"
   | "swap"
   | "archive"
-  | "github"
+  | "mask"
   | "merge";
 
 const PAPER = "#eee6d4";
@@ -68,7 +69,7 @@ const OURS: {
   text: string;
   glyph: Glyph;
   inks: [string, string];
-  label?: string;
+  label?: ReactNode;
 }[] = [
   {
     id: "director",
@@ -108,11 +109,18 @@ const OURS: {
     glyph: "archive",
     inks: [TEAL, BLUE],
   },
+  // David's pick of six (2026-12-17): the mask in a camera frame, with a recording light.
   {
-    id: "github",
-    text: "Send issues and PRs\u00a0to\u00a0agents.",
-    glyph: "github",
-    inks: [PINK, YELLOW],
+    id: "streamer-mode",
+    text: "Hides secrets while\u00a0you\u00a0record.",
+    glyph: "mask",
+    inks: [RED, YELLOW],
+    label: (
+      <>
+        <span className="mr-1.5 inline-block size-[7px] rounded-full bg-current align-[-0.5px]" />
+        REC
+      </>
+    ),
   },
   {
     id: "repo-sync",
@@ -236,12 +244,22 @@ function Drawing({
           <path d="M50 74V52M39 61L50 50L61 61" {...line} strokeWidth={8} />
         </>
       );
-    case "github":
-      // GitHub's mark, the plugin's Github icon.
+    case "mask":
+      // Streamer mode's icon in a camera frame.
       return (
-        <g transform="translate(8 8) scale(3.5)" fill={ink}>
-          <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
-        </g>
+        <>
+          <path
+            d="M5 30V21A9 9 0 0 1 14 12H23M67 12H76A9 9 0 0 1 85 21V30M85 62V71A9 9 0 0 1 76 80H67M23 80H14A9 9 0 0 1 5 71V62"
+            {...line}
+            strokeWidth={8}
+          />
+          <path
+            transform="translate(7.8 8.8) scale(3.1)"
+            fill={ink}
+            fillRule="evenodd"
+            d="M12 8.8C9.6 7.2 6.3 6.6 3.2 7.2C2.5 7.35 2.1 7.95 2.15 8.6C2.5 13.3 4.4 17.2 7.9 17.2C10.1 17.2 10.8 14.8 12 14.8C13.2 14.8 13.9 17.2 16.1 17.2C19.6 17.2 21.5 13.3 21.85 8.6C21.9 7.95 21.5 7.35 20.8 7.2C17.7 6.6 14.4 7.2 12 8.8ZM5.4 11.2C6.4 10 8.8 10.1 9.8 11.9C8.8 13.3 6.3 13.2 5.4 11.2ZM18.6 11.2C17.6 10 15.2 10.1 14.2 11.9C15.2 13.3 17.7 13.2 18.6 11.2Z"
+          />
+        </>
       );
     case "merge":
       // RepoSync's GitMerge icon.
@@ -305,7 +323,7 @@ function Print({
   glyph: Glyph;
   inks: [string, string];
   number: number;
-  label?: string;
+  label?: ReactNode;
 }) {
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0">

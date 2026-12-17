@@ -62,6 +62,13 @@ export function startingExecutionTarget(
   return getDefaultStore().get(startingMachineAtom) === "last" && localSticks(projectId) ? "local" : "cloud";
 }
 
+export const SELECT_CLOUD_EVENT = "cloudroom:select-cloud";
+
+export function selectCloudForNewThreads() {
+  saveStartedMachine("cloud");
+  window.dispatchEvent(new Event(SELECT_CLOUD_EVENT));
+}
+
 export function agentExecutionTarget(
   target: "local" | "cloud",
   cloudPicked: boolean,

@@ -200,7 +200,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 3_894, output: 19_470, cachedInput: 389 },
+            creditsPer1M: { input: 4_700, output: 23_500, cachedInput: 470 },
           },
           description: "Frontier 2.8T abliterated coding & reasoning model (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
