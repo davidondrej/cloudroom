@@ -40,21 +40,21 @@
 
 ## Agent Instructions
 
-- Add `AGENTS.md` to the cloudroom data dir (usually `~/.gui-cloudroom/AGENTS.md`) to inject
-  user-level default instructions for every provider-backed thread across all
-  projects.
-- Local threads only: add `.cloudroom/AGENTS.md` (or the older `.bb/AGENTS.md`)
-  at a workspace root to inject repo-specific instructions into every Local
-  thread that runs there. Track the workspace file with git so fresh managed
-  worktrees include it.
-- cloudroom appends data-dir instructions first, then workspace instructions, to the
-  thread system prompt for all providers when a provider session starts.
+- To set defaults for Local threads across projects, add `AGENTS.md` to the
+  Cloudroom data directory. The packaged app uses `~/.gui-cloudroom/AGENTS.md`
+  by default.
+- For repo-specific instructions in Local threads, add `.cloudroom/AGENTS.md`
+  at the workspace root. Cloudroom uses `.bb/AGENTS.md` only if that file is
+  missing. Track the file with git so fresh managed worktrees include it.
+- When a Local thread starts a provider session, Cloudroom appends user
+  instructions first, then workspace instructions, to the system prompt.
 - Only the plural `AGENTS.md` is read, only from those exact locations (no
   parent-directory walk); an empty file is ignored. Run
   `room-cli guide agent-configuration` for details (it also covers Local project
   skills in `.cloudroom/skills/` or `.bb/skills/`).
-- Cloud threads, shared-sandbox children included, never read a workspace's
-  `.cloudroom/` or `.bb/` files. Commit the harness's own files at the repo
+- For Cloud threads, including shared-sandbox children, Cloudroom skips
+  `<dataDir>/AGENTS.md` and the workspace instructions and skills in
+  `.cloudroom/` and `.bb/`. Commit the harness's own files at the repo
   root: Claude Code reads `CLAUDE.md` and `.claude/skills/<name>/SKILL.md`;
   Codex reads `AGENTS.md` and `.agents/skills/<name>/SKILL.md`. Put
   `@AGENTS.md` in `CLAUDE.md` to share one file.

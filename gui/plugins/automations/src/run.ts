@@ -34,7 +34,7 @@ import {
   type AutomationRunRow,
   type Db,
 } from "./data.js";
-import { fallbackNote, loopAgent, type FallbackSdk } from "./fallback.js";
+import { fallbackNote, loopAgent, moveThread, passOver, type FallbackSdk } from "./fallback.js";
 import { offeredModelsRead, type ModelsRoom } from "./provider-permissions.js";
 import { publishAutomationChange } from "./realtime.js";
 import { savedReports } from "./review.js";
@@ -503,7 +503,10 @@ export async function executeAgentRun(
     try {
       spawned = await room.sdk.threads.spawn(input);
     } catch (error) {
-      if (!unanswered(error)) throw error;
+      if (!unanswered(error)) {
+        passOver(args.automation.id, agent.providerId, "failed");
+        throw error;
+      }
       // A slow create (a first clone, a waking machine) can outlast the request and still make the thread. The run's
       // ID names it, so asking once more gets it, not a second one, and the run links the work it started (#1293),
       // like `room-cli thread spawn`. Unawaited, so other due loops don't wait; the running run blocks this loop's.
@@ -665,6 +668,7 @@ async function reuseTargetThreadForRun(
     return false;
   }
 
+  const note = await moveThread(room.sdk, db, args.automation, args.execution, thread as SdkThread & { providerId?: string });
   setAutomationRunThread(db, {
     runId: args.run.id,
     threadId: args.targetThreadId,
@@ -678,7 +682,7 @@ async function reuseTargetThreadForRun(
         text: renderAutomationDueMessage({
           automationId: args.automation.id,
           name: args.automation.name,
-          prompt: withEvents(withGitChanges(args.execution.prompt + ask, args.gitSummary ?? null), args.events),
+          prompt: withEvents(withGitChanges(note + args.execution.prompt + ask, args.gitSummary ?? null), args.events),
         }),
         mentions: [],
       },
@@ -837,8 +841,10 @@ export async function closeAutomationRunForSettledThread(
     rateLimited?: boolean;
     /** The agent whose login failed this turn. */
     signIn?: string;
-    /** The provider refused the work: the run fails, and its retry goes to the other provider (fallback.ts). */
+    /** The provider refused the work: the run fails, and its retry goes to a fallback agent (fallback.ts). */
     refused?: boolean;
+    /** The agent a failed turn ran on. */
+    provider?: string;
   },
 ): Promise<boolean> {
   const runs = listRunningAutomationRunsByThread(db, args.threadId);
@@ -886,6 +892,7 @@ export async function closeAutomationRunForSettledThread(
               now,
             });
     if (!closed) continue;
+    if (args.provider) passOver(closed.automationId, args.provider, args.refused ? "refused" : args.rateLimited ? "limit" : "failed");
     const automation = getAutomation(db, closed.automationId);
     if (automation) changedProjects.add(automation.projectId);
   }

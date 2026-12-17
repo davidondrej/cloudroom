@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -489,11 +489,59 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     });
   });
 
+  it("lists a Claude Desktop chat moved to another folder under the folder it now lives in (#4690)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-claude-moved-"));
+    const scratch = join(root, "scratch"), real = join(root, "real"), claudeDir = join(root, "claude", "projects", real.replace(/[^a-zA-Z0-9]/g, "-"));
+    for (const dir of [scratch, real, claudeDir]) await mkdir(dir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root, "claude"));
+    const reply = { type: "assistant", message: { model: "claude-test", content: [{ type: "text", text: "Done." }] } };
+    await writeFile(join(claudeDir, "claude-moved.jsonl"), [
+      { type: "user", cwd: scratch, message: { role: "user", content: "Start here" } }, { ...reply, cwd: scratch },
+      { type: "user", cwd: real, message: { role: "user", content: "Now in the real project" } }, { ...reply, cwd: real },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await withTestHarness(async (harness) => {
+      expect((await listNativeSessions(harness.deps)).map(({ id, cwd }) => [id, cwd])).toEqual([["claude-moved", real]]);
+      // A folder Claude can't enter (root and Windows ignore mode 000): keep the first cwd, as before.
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        await chmod(real, 0o000);
+        expect((await listNativeSessions(harness.deps)).map(({ id, cwd }) => [id, cwd])).toEqual([["claude-moved", scratch]]);
+        await chmod(real, 0o755);
+      }
+      // A file where the new folder was: keep the first cwd, as before.
+      await rm(real, { recursive: true });
+      await writeFile(real, "");
+      expect((await listNativeSessions(harness.deps)).map(({ id, cwd }) => [id, cwd])).toEqual([["claude-moved", scratch]]);
+    });
+  });
+
   it("finds a Claude Desktop chat's folder where Windows Claude Desktop moved it, only when exactly one matches (#2314)", () => {
     const env = { APPDATA: "C:\\Users\\me\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" }, base = "C:\\Users\\me\\AppData\\Local\\Claude-Data";
-    const fs = (packages: string[], existing: string[]) => ({ exists: (path: string) => existing.includes(path), list: (dir: string) => (dir === base ? packages : []) });
+    const fs = (pkgs: string[], dirs: string[], files: string[] = []) => ({
+      stat: (path: string) => {
+        if (dirs.includes(path)) return statSync(import.meta.dirname);
+        if (files.includes(path)) return statSync(import.meta.filename);
+        return undefined;
+      },
+      list: (dir: string) => (dir === base ? pkgs : []),
+    });
     const old = "c:/users/me/appdata/roaming/claude/scratch/abc", moved = (pkg: string) => `${base}\\${pkg}\\scratch\\abc`;
     expect(movedClaudeFolder(old, "win32", env, fs(["pkg", "other"], [moved("pkg")]))).toBe(moved("pkg"));
+    const collision = fs(
+      ["pkg", "other"],
+      [moved("pkg")],
+      [old, moved("other")],
+    );
+    expect(movedClaudeFolder(old, "win32", env, collision)).toBe(moved("pkg"));
+    const fileOnly = fs(["pkg"], [], [moved("pkg")]);
+    expect(movedClaudeFolder(old, "win32", env, fileOnly)).toBe(old);
+    const unreadable = {
+      ...fileOnly,
+      stat: () => {
+        throw new Error("EACCES");
+      },
+    };
+    expect(movedClaudeFolder(old, "win32", env, unreadable)).toBe(old);
     for (const [cwd, packages, existing, platform] of [
       [old, ["pkg", "other"], [moved("pkg"), moved("other")], "win32"],
       [old, ["pkg"], [], "win32"],

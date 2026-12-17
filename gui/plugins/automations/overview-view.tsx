@@ -1552,6 +1552,29 @@ function sortByName(
   );
 }
 
+function isCompletedLocalOneShot({ automation }: OverviewEntry, now: number): boolean {
+  if ("problem" in automation) return false;
+  return (
+    getOneShotLifecycle({
+      enabled: automation.enabled,
+      trigger: automation.trigger,
+      runCount: automation.runCount,
+      lastRunStatus: automation.lastRunStatus,
+      now,
+    }) === "completed"
+  );
+}
+
+function isCompletedCloudOneShot(automation: CloudAutomation): boolean {
+  return (
+    !automation.enabled &&
+    automation.cron === null &&
+    !isCloudWebhook(automation) &&
+    automation.runs > 0 &&
+    !automation.last_error
+  );
+}
+
 function cloudLifecycleSortRank(automation: CloudAutomation): number {
   const once = automation.cron === null && !isCloudWebhook(automation);
   if (!automation.enabled) return once && automation.runs > 0 ? 3 : 2;
@@ -1886,17 +1909,19 @@ export function AutomationOverviewView({
   for (const entry of entries ?? []) {
     if (isActiveEntry(entry) || localPause(entry.automation))
       countRepo(entry.project.id, entry.project.name);
-    else offCount += 1;
+    else if (!isCompletedLocalOneShot(entry, now)) offCount += 1;
   }
   for (const automation of cloudRows) {
     if (automation.enabled || cloudPause(automation))
       countRepo(automation.project_id);
-    else offCount += 1;
+    else if (!isCompletedCloudOneShot(automation)) offCount += 1;
   }
   const repoItems = [...repos.values()].sort(
     (left, right) =>
       right.count - left.count || left.label.localeCompare(right.label),
   );
+  const visibleLoopCount =
+    repoItems.reduce((sum, item) => sum + item.count, 0) + offCount;
   const activeScope =
     scope === "all" || scope === "off" || repos.has(scope) ? scope : "all";
   // A picked repo that left the menu stays on All, so turning its loop back on doesn't hide the rest (#2869).
@@ -2104,11 +2129,19 @@ export function AutomationOverviewView({
       const offRest = [
         ...visibleEntries
           .filter(
-            (entry) => !isActiveEntry(entry) && !localPause(entry.automation),
+            (entry) =>
+              !isActiveEntry(entry) &&
+              !localPause(entry.automation) &&
+              !isCompletedLocalOneShot(entry, now),
           )
           .map(localItem),
         ...visibleCloud
-          .filter((automation) => !automation.enabled && !cloudPause(automation))
+          .filter(
+            (automation) =>
+              !automation.enabled &&
+              !cloudPause(automation) &&
+              !isCompletedCloudOneShot(automation),
+          )
           .map(cloudItem),
       ];
       const offItems =
@@ -2348,7 +2381,7 @@ export function AutomationOverviewView({
         {
           id: "installed",
           label: "Overview",
-          count: loading ? undefined : entries.length + cloudRows.length,
+          count: loading ? undefined : visibleLoopCount,
         },
         {
           id: "review",

@@ -66,10 +66,12 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
       <Icon name="Cloud" className="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground">
-          {limit.kind === "threads" ? "You used Free's 10 Cloud threads this month" : "You used Free's Cloud Credits this month"}
+          {limit.kind === "threads"
+            ? day ? "You used Free's 10 Cloud threads this month" : "You used Free's 10 Cloud threads"
+            : day ? "You used Free's Cloud Credits this month" : "You used Free's Cloud Credits"}
         </p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          {day ? `Cloud starts again on ${day}.` : "Cloud starts again when your credits refill."} Local threads are free and unlimited, so you can keep going right now.
+          {day ? `Cloud starts again on ${day}.` : "Add credits or upgrade to keep running Cloud threads."} Local threads are free and unlimited, so you can keep going right now.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
@@ -133,10 +135,11 @@ const share = (used: number, limit: number) => limit > 0 ? Math.min(used / limit
  *  right, so extra reads as used last, as it is (ADR 0317). Without extra credits it is the plan's bar alone. */
 /** When plan credits refill, all at once (ADR 20261108-142517). A paid plan's wait for that payment, charged during
  *  the day, so it's late only once the day is over. Older websites send none. */
-export function refillText(resetsAt: string | null | undefined, now = Date.now()) {
+export function refillText(resetsAt: string | null | undefined, now = Date.now(), plan?: string | null) {
   const date = refillDate(resetsAt, now);
   if (date) return `Your credits refill on ${date}.`;
-  return resetsAt ? "Your credits refill once your next payment goes through." : "Your credits refill every month.";
+  if (resetsAt) return "Your credits refill once your next payment goes through.";
+  return plan === "free" ? "One-time starter credits." : "Your credits refill every month.";
 }
 
 /** The refill day, like "Dec 24"; null when unknown or that payment is late. */
@@ -192,7 +195,7 @@ export function PlanCard() {
         <p className="mb-1.5 text-sm text-foreground"><span className={cn("font-semibold", low && "text-warning")}>{Math.floor(planLeft + extra).toLocaleString("en-US")}</span> Cloud Credits left</p>
         {extra > 0
           ? <CreditsBar className="h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName="bg-primary" edgeClassName="border-surface-raised-solid" />
-          : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${share(planLeft, limit) * 100}%` }} /></div>}
+          : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} /></div>}
       </div>
       {!inNativeApp() && <div className="mt-3 flex justify-end">
         <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Get more credits<Icon name="ArrowRight" aria-hidden /></Button>
@@ -221,7 +224,7 @@ function PlanMeter({ plan, used, limit, extra, extraTotal, onExpand }: { plan: s
       {extra > 0
         ? <CreditsBar className="mt-1.5 h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName={calm ? "bg-primary" : "bg-warning"} edgeClassName="border-sidebar" />
         : <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-foreground/10">
-          <div className={cn("h-full rounded-full", out ? "bg-destructive" : calm ? "bg-primary" : "bg-warning")} style={{ width: `${share(planLeft, limit) * 100}%` }} />
+          <div className={cn("h-full rounded-full", out ? "bg-destructive" : calm ? "bg-primary" : "bg-warning")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} />
         </div>}
     </div>
   );

@@ -245,7 +245,12 @@ const SILENT_WORK_ITEM_TYPES: ReadonlySet<ThreadEventItemType> = new Set([
   "imageGeneration",
 ]);
 /** A `thread/delta` with no deltas: the bridge's heartbeat (#3600). */
-const heartbeatParamsSchema = z.object({ deltas: z.tuple([]) });
+const heartbeatParamsSchema = z.object({
+  deltas: z.tuple([]),
+  completedCommand: z
+    .object({ providerTurnId: z.string(), providerItemId: z.string() })
+    .optional(),
+});
 const piCompactionSchema = z.object({
   threadId: z.string(),
   requestId: z.number(),
@@ -383,7 +388,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     {
       lastEventMs: number;
       warned: boolean;
-      runningItemIds: Set<string>;
+      /** Command id to its turn id. Other running tools wait for item/completed. */
+      runningItems: Map<string, string | null>;
       retries: number;
       lastRetry: string;
     }
@@ -466,7 +472,6 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       clearThreadRuntimeConfig(threadId);
       turnState.clearThread(threadId);
       backgroundWorkState.clearThread(threadId);
-      openTurnActivity.delete(threadId);
       threadEventGrammar.clearThread(threadId);
     },
     onStderr: options.onStderr,
@@ -873,6 +878,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     threadsRetryingBridgeRestartOnIdle.delete(threadId);
     idleProviderSessionSinceMsByThreadId.delete(threadId);
     pendingTurnStarts.delete(threadId);
+    openTurnActivity.delete(threadId);
     threadGoalState.clearThread(threadId);
     threadRuntimeConfigs.delete(threadId);
   }
@@ -1031,7 +1037,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     const entry = openTurnActivity.get(event.threadId) ?? {
       lastEventMs: Date.now(),
       warned: false,
-      runningItemIds: new Set<string>(),
+      runningItems: new Map<string, string | null>(),
       retries: 0,
       lastRetry: "",
     };
@@ -1047,9 +1053,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       event.type === "item/started" &&
       SILENT_WORK_ITEM_TYPES.has(event.item.type)
     ) {
-      entry.runningItemIds.add(event.item.id);
+      entry.runningItems.set(
+        event.item.id,
+        event.item.type === "commandExecution" && event.scope.kind === "turn"
+          ? event.scope.turnId
+          : null,
+      );
     } else if (event.type === "item/completed") {
-      entry.runningItemIds.delete(event.item.id);
+      entry.runningItems.delete(event.item.id);
     }
   }
 
@@ -1079,7 +1090,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       }
       entry.lastEventMs = Math.min(nowMs, entry.lastEventMs + lateMs);
       if (
-        entry.runningItemIds.size > 0 ||
+        entry.runningItems.size > 0 ||
         toolCalls.hasThread(threadId) ||
         interactiveRequests.hasThread(threadId) ||
         backgroundWorkState.hasOpenThreadWork(threadId)
@@ -1621,18 +1632,31 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         Date.now() + (active ? 5 * 60_000 : turnStartWatchdogThresholdMs);
       return;
     }
-    // An empty batch is the bridge's heartbeat: a tool still runs (#3600).
+    // An empty batch is the bridge's heartbeat (#3600).
     if (
       args.parsed.method === THREAD_DELTA_NOTIFICATION_METHOD &&
       sourceThreadId !== undefined &&
-      args.proc.identity.threadIds.has(sourceThreadId) &&
-      heartbeatParamsSchema.safeParse(args.parsed.params).success
+      args.proc.identity.threadIds.has(sourceThreadId)
     ) {
-      const entry = openTurnActivity.get(sourceThreadId);
-      if (entry !== undefined) {
+      const heartbeat = heartbeatParamsSchema.safeParse(args.parsed.params);
+      if (heartbeat.success) {
+        const entry = openTurnActivity.get(sourceThreadId);
+        if (!entry) return;
+        // Codex can hold a finished command's close until its raw output or
+        // the turn ends. Neither may arrive on a silent turn (#3718).
+        const command = heartbeat.data.completedCommand;
+        if (command) {
+          const { providerTurnId, providerItemId } = command;
+          const { adapter } = args.proc;
+          const itemId = adapter.getBbItemId(sourceThreadId, providerItemId);
+          const turnId = adapter.getBbTurnId(sourceThreadId, providerTurnId);
+          if (!itemId || !turnId || entry.runningItems.get(itemId) !== turnId)
+            return;
+          entry.runningItems.delete(itemId);
+        }
         markTurnProgress(entry);
+        return;
       }
-      return;
     }
     const recoveryHint = args.proc.adapter.decodeRecoveryHint?.(args.parsed);
     if (recoveryHint !== null && recoveryHint !== undefined) {
@@ -2616,6 +2640,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
               // A provider can start its next turn before the old steer's reply.
               if (turnState.getActiveTurnId(threadId) === expectedTurnId) {
                 turnState.clearThread(threadId);
+                openTurnActivity.delete(threadId);
               }
               return {
                 status: "stale",

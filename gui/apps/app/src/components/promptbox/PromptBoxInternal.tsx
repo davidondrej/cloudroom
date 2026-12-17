@@ -56,12 +56,12 @@ import {
   PromptAttachmentFailures,
   PromptCollapseButton,
   PromptDropOverlay,
-  PromptVoiceRecoveryBar,
   usePromptFileDrop,
   usePromptHeightAnimation,
   usePromptVoiceAction,
   type PromptSubmitState,
 } from "./PromptBoxView";
+import { UnsentVoiceChips } from "./UnsentVoiceChips";
 import {
   focusEditorAtEnd,
   useLatest,
@@ -504,6 +504,9 @@ export function PromptBoxInternal({
   };
 
   const coveredByVoice = isVoiceActive ? true : undefined;
+  // A thread shows its unsent voice messages in the chat. A new thread has no chat yet, so they wait in the box.
+  const unsentVoiceScope =
+    voice?.draftScope?.kind === "thread" ? undefined : voice?.draftScope;
   const attachmentPreviewProps = {
     attachments,
     attachmentProjectId,
@@ -551,7 +554,6 @@ export function PromptBoxInternal({
           direction={fileDrop.direction}
           isCompact={isCompact}
         />
-        {!isVoiceActive ? <PromptVoiceRecoveryBar /> : null}
         {modeHeader ? (
           <div inert={coveredByVoice} className="px-3 pt-1.5">
             {modeHeader}
@@ -594,7 +596,12 @@ export function PromptBoxInternal({
               </div>
             ) : null}
             {isCompact ? (
-              <AttachmentPreview compact {...attachmentPreviewProps} />
+              <>
+                {unsentVoiceScope ? (
+                  <UnsentVoiceChips compact scope={unsentVoiceScope} />
+                ) : null}
+                <AttachmentPreview compact {...attachmentPreviewProps} />
+              </>
             ) : null}
             <div
               data-promptbox-input-region=""
@@ -669,6 +676,9 @@ export function PromptBoxInternal({
 
             {isCompact ? null : (
               <div data-promptbox-expanded-only="" inert={coveredByVoice}>
+                {unsentVoiceScope ? (
+                  <UnsentVoiceChips scope={unsentVoiceScope} />
+                ) : null}
                 <AttachmentPreview
                   uploadingImageCount={uploadingImageCount}
                   {...attachmentPreviewProps}

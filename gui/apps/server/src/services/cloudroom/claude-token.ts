@@ -85,17 +85,23 @@ const isSignInUrl = (value: string) => {
 };
 
 
+const SETUP_TOKEN_TIMEOUT_MS = 5 * 60_000;
+const PRE_LINK_TIMEOUT_MS = 45_000;
+const NO_LINK_ERROR = "Claude Code did not produce a sign-in link within 45 seconds. Try again, or use an API key.";
+
 /** For telemetry: `linkMs` is when Claude printed its sign-in link (null: it never did), `seenAt` the last time a screen
  *  read this sign-in's status, so a timeout tells "the user left" from "the user watched it hang". */
-interface TokenRun { id: string; url: string | null; error: string | null; done: boolean; stop: () => void; started: number; linkMs: number | null; seenAt: number | null }
+interface TokenRun { id: string; url: string | null; error: string | null; done: boolean; stop: () => void; submitCode: (code: string) => Promise<void>; started: number; linkMs: number | null; seenAt: number | null }
 let tokenRun: TokenRun | null = null;
-const newRun = (id: string, stop: () => void): TokenRun => ({ id, url: null, error: null, done: false, stop, started: Date.now(), linkMs: null, seenAt: null });
+const newRun = (id: string, stop: () => void, submitCode: (code: string) => Promise<void>): TokenRun => ({ id, url: null, error: null, done: false, stop, submitCode, started: Date.now(), linkMs: null, seenAt: null });
 
 /** Keeps Claude's sign-in link once it is a real one, and when it first appeared. */
-function sawLink(run: TokenRun, url: string | null | undefined): boolean {
+function sawLink(run: TokenRun, url: string | null | undefined, onFirstLink?: () => void): boolean {
   if (!url || !isSignInUrl(url)) return false;
+  const first = run.url === null;
   run.url = url;
   run.linkMs ??= Date.now() - run.started;
+  if (first) onFirstLink?.();
   return true;
 }
 
@@ -118,7 +124,10 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
     throw failed(NO_TERMINAL);
   }
   const stopChild = () => { try { process.kill(-child.pid!); } catch { /* already gone */ } };
-  const run = newRun(id, () => finish("Claude sign-in was cancelled."));
+  const run = newRun(id, () => finish("Claude sign-in was cancelled."), async (code) => {
+    if (run.done || !child.stdin?.writable) throw failed("Sign-in expired. Start again.");
+    child.stdin.write(`${code}\r`);
+  });
   let output = "";
   let saving = false;
   const finish = (error: string | null) => {
@@ -126,14 +135,16 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
     Object.assign(run, { done: true, error });
     try { reportSetupToken(error, output, binary, run); } catch { /* telemetry never blocks sign-in */ }
     clearTimeout(timer);
+    clearTimeout(linkTimer);
     clearInterval(poll);
     stopChild();
     rmSync(dir, { recursive: true, force: true });
   };
-  const timer = setTimeout(() => finish("Claude sign-in timed out. Try again."), 5 * 60_000);
+  const timer = setTimeout(() => finish("Claude sign-in timed out. Try again."), SETUP_TOKEN_TIMEOUT_MS);
+  const linkTimer = setTimeout(() => { if (!run.url) finish(NO_LINK_ERROR); }, PRE_LINK_TIMEOUT_MS);
   const poll = setInterval(() => {
     const url = (() => { try { return readFileSync(`${browser}.url`, "utf8").trim(); } catch { return ""; } })();
-    if (sawLink(run, url)) clearInterval(poll);
+    if (sawLink(run, url, () => clearTimeout(linkTimer))) clearInterval(poll);
   }, 250);
   child.stdout.on("data", (chunk: Buffer) => {
     output = (output + chunk.toString()).slice(-65536);
@@ -148,23 +159,33 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
   return run;
 }
 
-type SetupTokenStep = (action: "start" | "read" | "cancel") => Promise<HostDaemonOnlineRpcResult<"claude.setup_token">>;
+type SetupTokenStep = (action: "start" | "read" | "input" | "cancel", input?: string) => Promise<HostDaemonOnlineRpcResult<"claude.setup_token">>;
 
 /** Windows has no `script`, so setup-token runs in a private pseudo-terminal in this PC's host daemon. Its output never
  *  becomes a terminal session; the daemon hands back only Claude's link and, once approved, the token. */
 function runWindowsSetupToken(deps: AppDeps, id: string, binary: string, save: (token: string) => Promise<unknown>, report = true): TokenRun {
   const hostId = resolvePrimaryHostId(deps);
   if (!hostId) throw failed("This PC's local host is not ready yet. Try again in a moment.");
-  return runDaemonSetupToken(id, binary, save, (action) => callHostOnlineRpc(deps, {
+  return runDaemonSetupToken(id, binary, save, (action, input) => callHostOnlineRpc(deps, {
     hostId,
     timeoutMs: 15_000,
-    command: { type: "claude.setup_token", action, runId: id, ...(action === "start" ? { binary } : {}) },
+    command: {
+      type: "claude.setup_token",
+      action,
+      runId: id,
+      ...(action === "start" ? { binary } : {}),
+      ...(action === "input" && input ? { input } : {}),
+    },
   }), report);
 }
 
 /** Polls the daemon's setup-token run. A failed call (the daemon disconnected) ends the sign-in at once. */
 export function runDaemonSetupToken(id: string, binary: string, save: (token: string) => Promise<unknown>, step: SetupTokenStep, report = true): TokenRun {
-  const run = newRun(id, () => finish("Claude sign-in was cancelled."));
+  const run = newRun(id, () => finish("Claude sign-in was cancelled."), async (code) => {
+    if (run.done) throw failed("Sign-in expired. Start again.");
+    const result = await step("input", code);
+    if (result.state !== "running" && !result.token) throw failed("Sign-in expired. Start again.");
+  });
   let screen: string[] = [];
   let next: NodeJS.Timeout | undefined;
   const finish = (error: string | null) => {
@@ -172,16 +193,19 @@ export function runDaemonSetupToken(id: string, binary: string, save: (token: st
     Object.assign(run, { done: true, error });
     if (report) try { reportSetupToken(error, screen.join("\n"), binary, run); } catch { /* telemetry never blocks sign-in */ }
     clearTimeout(timer);
+    clearTimeout(linkTimer);
     clearTimeout(next);
     void step("cancel").catch(() => {});
   };
-  const timer = setTimeout(() => finish("Claude sign-in timed out. Try again."), 5 * 60_000);
+  const timer = setTimeout(() => finish("Claude sign-in timed out. Try again."), SETUP_TOKEN_TIMEOUT_MS);
+  const linkTimer = setTimeout(() => { if (!run.url) finish(NO_LINK_ERROR); }, PRE_LINK_TIMEOUT_MS);
   const check = (action: "start" | "read") => void step(action).then((result) => {
     if (run.done) return;
     screen = result.screen;
-    sawLink(run, result.url);
+    sawLink(run, result.url, () => clearTimeout(linkTimer));
     if (result.token) {
       clearTimeout(timer);
+      clearTimeout(linkTimer);
       void step("cancel").catch(() => {});
       save(result.token).then(() => finish(null), (error: unknown) => finish(error instanceof Error ? error.message : String(error)));
       return;
@@ -209,6 +233,7 @@ export function startWindowsSetupToken(deps: AppDeps) {
 const SETUP_TOKEN_CODES: Record<string, string> = {
   "Claude sign-in was cancelled.": "cancelled",
   "Claude sign-in timed out. Try again.": "timed_out",
+  [NO_LINK_ERROR]: "no_link_timeout",
   "Claude sign-in did not finish. Try again.": "exited_without_token",
   "Could not start Claude Code on this computer.": "could_not_start",
   "Cloudroom lost this PC's host during Claude sign-in. Try again.": "host_lost",
@@ -272,6 +297,25 @@ export async function connectClaude(id: string, save: (token: string) => Promise
   }).catch((error: unknown) => {
     if (installWait === wait) wait.error = error instanceof Error ? error.message : String(error);
   });
+}
+
+/** True when a local `claude setup-token` run is waiting for approval or a pasted code. */
+export function hasActiveClaudeTokenRun(): boolean {
+  return Boolean(tokenRun && !tokenRun.done);
+}
+
+/** Feeds a pasted one-time code into the running `claude setup-token` prompt and waits briefly for it to finish. */
+export async function submitClaudeTokenCode(code: string): Promise<void> {
+  const clean = code.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!clean || clean.startsWith("sk-ant-")) {
+    throw failed("Paste the one-time code from this sign-in, not a token or API key.");
+  }
+  const run = tokenRun;
+  if (!run || run.done) throw failed("Sign-in expired. Start again.");
+  await run.submitCode(clean);
+  for (let waited = 0; !run.done && waited < 4_000; waited += 200) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
 }
 
 /** Stops the running sign-in, or the sign-in waiting for its install; false when neither was running. The install itself goes on. */

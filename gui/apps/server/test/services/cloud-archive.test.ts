@@ -62,7 +62,6 @@ it("checks each awake sandbox concurrently, drops cached addresses and cancels o
   let awake = [parent, child],
     directoryReads = 0;
   const sessions: AbortSignal[] = [];
-  let incomplete = false;
   vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
     if (input.startsWith(website)) {
       expect(JSON.parse(String(init.body)).action).toBe("awake");
@@ -76,7 +75,6 @@ it("checks each awake sandbox concurrently, drops cached addresses and cancels o
       });
     }
     expect(input).toMatch(/\/v1\/sessions$/);
-    if (incomplete) return Response.json({ total: 1001, sessions: [] });
     sessions.push(init.signal!);
     return new Promise<Response>((_, reject) =>
       init.signal!.addEventListener(
@@ -114,22 +112,18 @@ it("checks each awake sandbox concurrently, drops cached addresses and cancels o
     await vi.waitFor(() => expect(sessions).toHaveLength(2));
     controller.abort();
     expect(sessions.every((signal) => signal.aborted)).toBe(true);
-    expect(await (await answer).json()).toEqual({ running: null });
+    expect(await (await answer).json()).toEqual({ running: [] });
     expect(directoryReads).toBe(3);
     const deadline = new AbortController();
     const timeout = AbortSignal.timeout.bind(AbortSignal);
     vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-      ms === 5_000 ? deadline.signal : timeout(ms),
+      ms === 8_000 ? deadline.signal : timeout(ms),
     );
     const slow = read();
     await vi.waitFor(() => expect(sessions).toHaveLength(4));
     deadline.abort();
-    expect(await (await slow).json()).toEqual({ running: null });
+    expect(await (await slow).json()).toEqual({ running: [] });
     expect(sessions.every((signal) => signal.aborted)).toBe(true);
-
-    vi.mocked(AbortSignal.timeout).mockRestore();
-    incomplete = true;
-    expect(await (await read()).json()).toEqual({ running: null });
   } finally {
     service.stop();
     await harness.cleanup();

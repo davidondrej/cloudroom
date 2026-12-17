@@ -21,6 +21,7 @@ export const syncedStateSchema = z.object({
 export const CLOUD_DIRECTOR_PROVIDERS = new Set([
   "codex",
   "pi",
+  "uncensored",
   "claude-code",
   "acp-cursor",
   "acp-fx",
@@ -40,9 +41,15 @@ export interface CloudStatusLike {
   signedOut?: boolean;
   selfHosted?: boolean;
   cloudPaused?: boolean;
-  cloudLimit?: unknown;
+  cloudLimit?: { kind: string } | null;
+  planUsage?: { credits: number | null; creditsLimit: number; extraCredits?: number } | null;
   cloudQueue?: unknown;
   cloudCapacity?: unknown;
+}
+
+export function outOfCredits(status: CloudStatusLike | null): boolean {
+  const usage = status?.planUsage;
+  return status?.cloudLimit?.kind === "credits" || Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits);
 }
 
 /** True when this account can run the Director in Cloud right now. Any missing requirement silently falls back to Local. */
@@ -52,6 +59,8 @@ export function canRunDirectorInCloud(status: CloudStatusLike | null | undefined
   if (status.cloudLimit || status.cloudQueue || status.cloudCapacity) return false;
   return CLOUD_DIRECTOR_PROVIDERS.has(providerId);
 }
+
+export const creditRetrySchema = z.object({ at: z.number(), until: z.number() }).nullable().optional();
 
 const remoteStateSchema = z.object({
   role: z.string().nullable().optional(),
@@ -66,6 +75,7 @@ const remoteStateSchema = z.object({
   offeredMilestones: z.array(z.number().int().positive()).optional(),
   synced: syncedStateSchema.nullable().catch(null).optional(),
   activeAgent: agentSpecSchema.nullable().catch(null).optional(),
+  creditRetry: creditRetrySchema,
   limitedAgents: z.record(z.string(), z.number()).catch({}).optional(),
 }).passthrough();
 

@@ -14,12 +14,13 @@ import {
   hostDaemonServerWsMessageSchema,
 } from "@cloudroom/host-daemon-contract";
 import {
+  encodeClientTurnRequestIdNumber,
   threadScope,
   turnScope,
   type ClientTurnRequestId,
   type ThreadEvent,
 } from "@cloudroom/domain";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { settleDanglingBackgroundTasks } from "../../src/services/threads/background-task-reconciliation.js";
 import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
 import { buildTurnFailedEvent } from "../../src/services/threads/turn-failed.js";
@@ -31,6 +32,7 @@ import {
   requestThreadStopForCurrentState,
 } from "../../src/services/threads/thread-lifecycle.js";
 import { runStartupRecoverySweep } from "../../src/services/system/periodic-sweeps.js";
+import { applyTurnCompletedEvent } from "../../src/internal/turn-completed-events.js";
 import {
   handleDaemonSocketClosed,
   startRunningTurnDeadlinesAfterRestart,
@@ -42,6 +44,7 @@ import {
 import {
   createTestDaemonEventEnvelope,
   internalAuthHeaders,
+  listQueuedThreadCommands,
 } from "../helpers/commands.js";
 import {
   seedEnvironment,
@@ -937,6 +940,111 @@ describe("active thread disconnect reconciliation triggers", () => {
       expect(getThread(harness.deps.db, failed.id)?.status).toBe("error");
     });
   });
+
+  it.each([
+    ["revived", "active", "idle"],
+    ["finished offline", "error", "idle"],
+    ["top-level", "active", "idle"],
+    ["top-level", "error", "idle"],
+    ["wrong request", "error", "error"],
+    ["also stopped", "error", "error"],
+  ] as const)(
+    "settles a late success only for its accepted request after host loss (%s, %s, #3460)",
+    async (scenario, status, expected) => {
+      await withTestHarness(async (harness) => {
+        const { deps, db } = harness;
+        const { session, thread: parent } = seedThreadFixture(harness);
+        const { projectId, environmentId } = parent;
+        const isChild = scenario !== "top-level";
+        const { id: threadId } = seedThread(deps, {
+          environmentId,
+          projectId,
+          parentThreadId: isChild ? parent.id : null,
+          status,
+        });
+        seedThreadRuntimeState(deps, {
+          threadId: parent.id,
+          environmentId,
+          providerThreadId: "parent",
+        });
+        const turn = {
+          threadId,
+          providerThreadId: "review",
+          scope: turnScope("t1"),
+        };
+        const completed = {
+          ...turn,
+          type: "turn/completed",
+          status: "completed",
+        } as const;
+        seedThreadRuntimeState(deps, { ...turn, environmentId });
+        const clientRequestId = encodeClientTurnRequestIdNumber({
+          value: scenario === "wrong request" ? 2 : 1,
+        });
+        const stop = {
+          threadId,
+          type: "system/thread/interrupted" as const,
+          scope: threadScope(),
+        };
+        seedStoredEvent(deps, {
+          ...stop,
+          sequence: 3,
+          data: {
+            reason: "host-daemon-restarted",
+            cause: "host-connection-lost",
+          },
+        });
+        if (scenario === "also stopped") {
+          seedStoredEvent(deps, {
+            ...stop,
+            sequence: 4,
+            data: { reason: "manual-stop" },
+          });
+        }
+        vi.useFakeTimers();
+        const prepare = vi.spyOn(db.$client, "prepare");
+        onTestFinished(() => prepare.mockRestore());
+        const response = await harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents([
+              { threadId, event: { ...turn, type: "turn/started" } },
+              {
+                threadId,
+                event: {
+                  ...turn,
+                  type: "turn/input/accepted",
+                  clientRequestId,
+                },
+              },
+              { threadId, event: completed },
+            ]),
+          }),
+        });
+        expect(response.status).toBe(200);
+        expect(getThread(db, threadId)?.status).toBe(expected);
+        if (expected === "idle") {
+          // The early interruption check already proved host loss.
+          expect(prepare).not.toHaveBeenCalledWith(
+            expect.stringMatching(/count\(\*\).*host-daemon-restarted/),
+          );
+          // A replay needs only the thread row, even with its full turn history.
+          prepare.mockClear();
+          applyTurnCompletedEvent(deps, completed, 2);
+          expect(prepare).toHaveBeenCalledTimes(1);
+        }
+        await vi.advanceTimersByTimeAsync(3_000);
+        vi.useRealTimers();
+        const notices = () =>
+          listQueuedThreadCommands(harness, "turn.submit", parent.id);
+        await expect
+          .poll(notices)
+          .toHaveLength(isChild && expected === "idle" ? 1 : 0);
+      });
+    },
+  );
 
   it("settles a thread still active after its turn completed at a restart, not one whose newest turn didn't (#3460)", async () => {
     await withTestHarness(async (harness) => {

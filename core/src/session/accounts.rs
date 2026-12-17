@@ -1126,6 +1126,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_codex_switch_seen_only_in_auth_json_never_restarts_it_at_a_limited_turns_end() {
+        // #4068: that path stays as before for Codex; the switch applies at its next idle restart.
+        let dir = std::env::temp_dir().join(format!("cloudroom-codex-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join(".codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let login = |account: &str| {
+            let auth = format!(r#"{{"tokens":{{"account_id":"{account}"}}}}"#);
+            std::fs::write(home.join("auth.json"), auth).unwrap();
+        };
+        login("fake-account-a");
+        let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/core_fixture.py");
+        let profile = crate::config::HarnessConfig {
+            binary,
+            home: home.clone(),
+            model: "fixture".into(),
+            provider: None,
+        };
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.join("state"),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: runtime::Kind::Codex,
+            harnesses: [(runtime::Kind::Codex, profile)].into(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let manager = Manager::open(config.clone()).unwrap();
+        let (handle, _events) = runtime::Handle::spawn_guarded(
+            &config,
+            runtime::Kind::Codex,
+            None,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut local = manager.local.lock().unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"codex"}});
+        local.append("a", "receipt", start, None).unwrap();
+        let native = json!({"id":"n1","path":"/n1.jsonl"});
+        local.append("a", "native_identity", native, None).unwrap();
+        local
+            .append("a", "state", json!({"state":"running"}), None)
+            .unwrap();
+        local
+            .append("a", "usage_limited", json!({"harness":"codex"}), None)
+            .unwrap();
+        let session = local.sessions.get_mut("a").unwrap();
+        (session.handle, session.ready) = (Some(handle.clone()), true);
+        login("fake-account-b");
+        manager.advance(&mut local, "a", true);
+        assert!(!local.sessions["a"].releasing);
+        handle.request_shutdown();
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn antigravity_switched_resumes_limited_sessions() {
         let dir = std::env::temp_dir().join(format!("cloudroom-agy-switch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

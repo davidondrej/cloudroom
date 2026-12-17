@@ -184,7 +184,7 @@ export function StrikeWarning() {
           <div className="mx-auto grid max-w-[1160px] items-center gap-10 px-6 py-10 md:grid-cols-[1.3fr_1fr] md:gap-20 md:px-12 md:py-[60px]">
             <div>
               <p className={`text-[12.5px] font-semibold tracking-[0.16em] uppercase ${isSoft ? "text-amber-400" : "text-destructive-text"}`}>
-                {isSoft ? "Uncensored warning · 3 of 4" : "Strike 1 of 2"}
+                {isSoft ? `Uncensored warning · ${active.step ?? "3 of 4"}` : "Strike 1 of 2"}
               </p>
               <DialogPrimitive.Title className="mt-4 text-[34px] leading-[1.03] font-semibold tracking-[-0.03em] text-foreground md:text-[54px]">
                 {isSoft ? "This breaks our Uncensored rules." : "This broke our Terms of Service."}

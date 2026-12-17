@@ -77,10 +77,14 @@ export function resolveModelCatalogSelection({
     if (fullCatalog.some((model) => model.model === rawSelectedModel)) {
       return rawSelectedModel;
     }
-    const prefixed = fullCatalog.filter((model) =>
-      model.model.endsWith(`/${rawSelectedModel}`),
+    // The same model by another ID: with its provider's prefix, or at 1M context, the only size Claude Code lists
+    // Opus in (claude-opus-5-5 became the default, Opus 5).
+    const same = fullCatalog.filter(
+      ({ model }) =>
+        model.endsWith(`/${rawSelectedModel}`) ||
+        model === `${rawSelectedModel}[1m]`,
     );
-    return prefixed.length === 1 ? prefixed[0].model : rawSelectedModel;
+    return same.length === 1 ? same[0].model : rawSelectedModel;
   })();
 
   const availableModels = [...models];

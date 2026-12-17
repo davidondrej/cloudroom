@@ -510,12 +510,12 @@ export function PlanLimitRow({
                 <LogoIcon logo={agentOf(CLOUDROOM_AGENT_ID)} className="size-3.5" />
               )}
               {installing
-                ? "Installing Cloudroom Agent"
+                ? "Installing Cloudroom"
                 : settingUp
-                  ? "Checking Cloudroom Agent"
+                  ? "Checking Cloudroom"
                   : setupFailed
-                    ? "Retry Cloudroom Agent"
-                    : "Continue with Cloudroom Agent"}
+                    ? "Retry Cloudroom"
+                    : "Continue with Cloudroom"}
             </Button>
           ) : null}
           {retryAt ? (
@@ -546,7 +546,7 @@ export function PlanLimitRow({
           ) : null}
           {setupFailed ? (
             <span role="status" className="text-sm text-muted-foreground">
-              Cloudroom Agent didn't finish setting up.
+              Cloudroom didn't finish setting up.
             </span>
           ) : null}
         </div>

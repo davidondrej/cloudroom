@@ -2,7 +2,7 @@ import {
   ActionMenuItem,
   ActionMenuSeparator,
 } from "@/components/ui/action-menu-items";
-import { isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   ContextMenu,
@@ -80,7 +80,7 @@ interface ThreadActionsMenuItemsProps extends ThreadActionsMenuBaseProps {
 }
 
 export function canTeleportLocalThread(thread: Thread): boolean {
-  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "uncensored", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.originPluginId !== DIRECTOR_PLUGIN_ID && thread.archivedAt == null && ["codex", "pi", "uncensored", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
 }
 
 /** Each cloud thread works on its own branch; the user decides how the work comes back (docs/scopes/sandboxes.md). */
@@ -99,7 +99,7 @@ export function teleportLocalLabel(thread: Pick<Thread, "providerId">): string {
 }
 
 export function canTeleportThread(thread: Thread): boolean {
-  return thread.executionTarget !== "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget !== "cloud" && !thread.parentThreadId && thread.originPluginId !== DIRECTOR_PLUGIN_ID && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["cancelled", "error"].includes(thread.teleport.phase));
 }
 
 function ThreadSectionMoveMenu({

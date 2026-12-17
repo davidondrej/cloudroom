@@ -430,6 +430,7 @@ export function AgentStack({
   if (view.resolvingAgent) {
     return <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>;
   }
+  const { creditOffer } = view;
   const fallbacks = config.fallbacks ?? [];
   const hasFallbacks = fallbacks.length > 0;
   const addFallback = () => {
@@ -459,6 +460,11 @@ export function AgentStack({
 
   return (
     <div className="space-y-1">
+      {creditOffer ? (
+        <button type="button" className="cursor-pointer text-xs text-muted-foreground hover:text-foreground" onClick={() => save({ agent: creditOffer.agent })}>
+          Use {creditOffer.name} with Cloud Credits
+        </button>
+      ) : null}
       <div className="flex min-h-8 items-center gap-2">
         {hasFallbacks ? (
           <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-subtle-foreground">1</span>
@@ -519,6 +525,9 @@ export function AgentStack({
       ) : null}
       {hasFallbacks ? (
         <p className="pt-1 text-xs text-muted-foreground">Switches down the list when a model or plan hits a limit.</p>
+      ) : null}
+      {[config.agent, ...fallbacks].some((a) => a.providerId === "uncensored") ? (
+        <p className="pt-1 text-xs text-muted-foreground">Uncensored uses Cloud Credits for every turn, including scheduled pings.</p>
       ) : null}
       {switching ? (
         <p className="pt-1 text-xs text-muted-foreground">Switching agent…</p>

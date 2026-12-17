@@ -683,6 +683,7 @@ function dropCloudroomSchema(db: DbConnection): void {
   db.$client.exec("DROP INDEX IF EXISTS threads_execution_target_updated_idx");
   db.$client.exec("DROP INDEX IF EXISTS threads_local_starting_idx");
   db.$client.exec("DROP INDEX IF EXISTS threads_deleted_at_idx");
+  db.$client.exec("DROP INDEX IF EXISTS events_provider_thread_id_idx");
   if (
     db.$client
       .prepare<[], TableInfoRow>("PRAGMA table_info(plugin_state_snapshots)")
@@ -4589,6 +4590,7 @@ describe("migrate", () => {
         "events_item_lifecycle_thread_item_sequence_idx",
         "events_parent_tool_call_thread_parent_sequence_idx",
         "events_plan_steps_thread_sequence_idx",
+        "events_provider_thread_id_idx",
         "events_thread_sequence_idx",
         "events_thread_state_thread_sequence_idx",
         "events_thread_turn_type_item_sequence_idx",

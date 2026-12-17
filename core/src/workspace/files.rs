@@ -89,7 +89,7 @@ fn check(cwd: &Path, waited: Duration) -> Option<Copy> {
         (Some(_), _) => None,
         // Threads without a project start in the bare workspace root, where nothing is ever copied.
         (None, _) if cwd == Path::new(ROOT) => Some(Copy::NoProject),
-        (None, _) if !looks_empty(cwd) => Some(Copy::NotRunning),
+        (None, _) if !looks_empty(cwd, Path::new(ROOT)) => Some(Copy::NotRunning),
         // No status and no files: the copy never started, or its status never arrived (#337).
         (None, _) if waited >= GRACE => Some(Copy::Missing),
         (None, _) => None,
@@ -132,11 +132,12 @@ async fn wait(cwd: &Path) -> io::Result<i32> {
         match copy {
             // A copy that says ready but left nothing here may have failed quietly (#604). A new project can be empty
             // on purpose, so warn instead of failing.
-            Some(Copy::Ready(folder)) if looks_empty(&folder) => {
+            Some(Copy::Ready(folder)) if looks_empty(&folder, Path::new(ROOT)) => {
                 println!(
-                    "Cloudroom finished copying, but {} is empty. If the project should have files, do not wait for them: if it is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`.",
+                    "Cloudroom finished copying, but {} holds no project files. If the project should have files, do not wait for them: if it is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`.",
                     folder.display()
                 );
+                print!("{}", checkouts(&folder, Path::new(REPOS)));
                 return Ok(0);
             }
             Some(Copy::Ready(folder)) => {
@@ -180,7 +181,7 @@ async fn wait(cwd: &Path) -> io::Result<i32> {
             }
             Some(Copy::Missing) => {
                 println!(
-                    "No project copy is running, and this folder is empty, so the project files are missing. Do not wait for them: if the project is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`."
+                    "No project copy is running, and this folder holds no project files (at most `.env` files), so they are missing. Do not wait for them: if the project is on GitHub, clone it into this folder; otherwise pull what you need from the user's Mac with `room-cli mac pull`."
                 );
                 print!("{}", checkouts(cwd, Path::new(REPOS)));
                 return Ok(1);
@@ -417,13 +418,16 @@ async fn stopped() {
 fn go_ahead(cwd: &Path) {
     let Some(folder) = status_file(cwd)
         .map(|(folder, _)| folder)
-        .or_else(|| project_folder(cwd))
+        .or_else(|| project_folder(cwd, Path::new(ROOT)))
     else {
         return;
     };
     let lock = std::fs::File::open(&folder);
     let _held = lock.as_ref().map(std::fs::File::lock);
-    let _ = std::fs::write(beside(&folder, GAVE_UP), "");
+    let _ = std::fs::write(
+        beside(&folder, GAVE_UP),
+        "`room-cli files wait` let the agent go ahead, so copied edits that land later go aside. It does not say whether the copy worked: `room-cli files wait`, run in the project folder, says that.\n",
+    );
 }
 
 /// The app touched this copy's heartbeat (not an earlier copy's, from before its `copying`), then went silent.
@@ -446,9 +450,9 @@ fn beside(folder: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
-/// The folder right under the workspace root that `cwd` is in, which is where the app copies the project.
-fn project_folder(cwd: &Path) -> Option<PathBuf> {
-    let root = std::fs::canonicalize(ROOT).ok()?;
+/// The folder right under the workspace root (`/code`) that `cwd` is in, which is where the app copies the project.
+fn project_folder(cwd: &Path, root: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
     cwd.ancestors()
         .find(|folder| folder.parent() == Some(root.as_path()))
         .map(Path::to_path_buf)
@@ -490,12 +494,20 @@ fn target(cwd: &Path, root: &Path) -> Option<PathBuf> {
     marked.next().is_none().then_some(one)
 }
 
-/// Empty apart from Cloudroom's own `.cloudroom` folder (attachments, notes).
-fn looks_empty(folder: &Path) -> bool {
+/// Holds no project, judged by the names right in `folder`: nothing but Cloudroom's own `.cloudroom` folder
+/// (attachments, notes). In the project's own folder right under `root`, `.env*` names count as nothing too, as in the
+/// app's `cloudFolder`: a copy that sends only those leaves no status (#3505), but only as plain files, never a folder
+/// or link. Any other name, `.git` included, is files.
+fn looks_empty(folder: &Path, root: &Path) -> bool {
+    let top = project_folder(folder, root).is_some_and(|top| top == folder);
     std::fs::read_dir(folder).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .all(|entry| entry.file_name() == ".cloudroom")
+        entries.flatten().all(|entry| {
+            let name = entry.file_name();
+            name == ".cloudroom"
+                || top
+                    && name.to_string_lossy().starts_with(".env")
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
     })
 }
 
@@ -573,6 +585,32 @@ mod tests {
         assert_eq!(wait(&picked).await.unwrap(), 1);
         assert_eq!(wait_from(&home, &picked).await.unwrap(), 0);
         assert_eq!(wait_from(&picked, &picked).await.unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_project_folder_with_only_env_files_holds_no_project() {
+        let (dir, root, _) = scratch("envonly");
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join(".cloudroom")).unwrap();
+        std::fs::write(app.join(".env"), "A=1").unwrap();
+        std::fs::write(app.join(".env.local"), "B=2").unwrap();
+        assert!(looks_empty(&app, &root));
+        // As on main: a subfolder's `.env`, a nested one, and a `.git` of any kind count as files.
+        std::fs::create_dir_all(app.join("web")).unwrap();
+        std::fs::write(app.join("web/.env"), "C=3").unwrap();
+        assert!(!looks_empty(&app.join("web"), &root));
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_dir_all(app.join("web")).unwrap();
+        std::fs::create_dir_all(app.join(".env-tools")).unwrap();
+        std::fs::write(app.join(".env-tools/index.ts"), "").unwrap();
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_dir_all(app.join(".env-tools")).unwrap();
+        std::os::unix::fs::symlink(".env", app.join(".env.link")).unwrap();
+        assert!(!looks_empty(&app, &root));
+        std::fs::remove_file(app.join(".env.link")).unwrap();
+        std::os::unix::fs::symlink("missing", app.join(".git")).unwrap();
+        assert!(!looks_empty(&app, &root));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

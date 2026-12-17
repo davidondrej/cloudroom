@@ -119,6 +119,7 @@ import { requestCloudThreadWake, useCloudThreadWake } from "@/hooks/useCloudThre
 import { useOptionalPaneContext } from "./PaneContext";
 import { useLatestRef } from "@/hooks/useLatestRef";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
+import type { PromptVoiceTarget } from "@/hooks/useUnsentVoice";
 import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { useProjectDisplayName } from "@/hooks/queries/sidebar-navigation-query";
 import {
@@ -293,6 +294,7 @@ interface InlineDraftComposerOptions {
   textEffects: FollowUpPromptBoxProps["textEffects"];
   threadRuntimeDisplayStatus: FollowUpComposerProps["threadRuntimeDisplayStatus"];
   typeahead: FollowUpPromptBoxProps["typeahead"];
+  voiceTarget: PromptVoiceTarget;
   collapseResetKey: string;
 }
 
@@ -324,6 +326,7 @@ function buildInlineDraftComposer(options: InlineDraftComposerOptions) {
           steerActiveThreadOnEnter: false,
           submitMode: options.submitMode,
           threadRuntimeDisplayStatus: options.threadRuntimeDisplayStatus,
+          voiceTarget: options.voiceTarget,
         }}
         pluginComposerHost={options.pluginComposerHost}
         pluginComposerScope={options.pluginComposerHost.scope}
@@ -1762,13 +1765,17 @@ export function ThreadDetailPromptArea({
     [thread.id],
   );
   const threadTitle = getThreadDisplayTitle(thread);
-  const voiceTarget = useMemo(
+  const inlineVoiceTarget = useMemo(
     () => ({
       draftScope: { kind: "thread" as const, projectId, threadId: thread.id },
       label: threadTitle,
-      send: handleSend,
+      inline: true,
     }),
-    [handleSend, projectId, thread.id, threadTitle],
+    [projectId, thread.id, threadTitle],
+  );
+  const voiceTarget = useMemo(
+    () => ({ ...inlineVoiceTarget, inline: false, send: handleSend }),
+    [handleSend, inlineVoiceTarget],
   );
   const bottomComposerConfig = useMemo<FollowUpComposerProps>(
     () => ({
@@ -2260,6 +2267,7 @@ export function ThreadDetailPromptArea({
         textEffects: queuedComposerTextEffects,
         threadRuntimeDisplayStatus: runtimeDisplayStatus,
         typeahead: inlineTypeaheadConfig,
+        voiceTarget: inlineVoiceTarget,
         collapseResetKey: `queued-message:${queuedMessageId}`,
       }),
     };
@@ -2290,6 +2298,7 @@ export function ThreadDetailPromptArea({
     setActiveComposerDraft,
     thread.id,
     inlineTypeaheadConfig,
+    inlineVoiceTarget,
   ]);
   usePublishPluginComposerHost(
     queuedMessageEditor
@@ -2387,6 +2396,7 @@ export function ThreadDetailPromptArea({
           textEffects: sentMessageComposerTextEffects,
           threadRuntimeDisplayStatus: runtimeDisplayStatus,
           typeahead: inlineTypeaheadConfig,
+          voiceTarget: inlineVoiceTarget,
           collapseResetKey: `sent-message:${operationId}`,
         })}
       </InlineMessageEditorFrame>,
@@ -2413,6 +2423,7 @@ export function ThreadDetailPromptArea({
     sentMessagePluginComposerHost,
     thread.id,
     inlineTypeaheadConfig,
+    inlineVoiceTarget,
   ]);
   const childPendingInteractionBanners = useMemo(
     () =>

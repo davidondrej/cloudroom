@@ -1,8 +1,10 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
-import { fallbackAgents } from "../lib/template-agents.js";
 import type { TemplateAgent as LoopAgent } from "../templates.js";
 import {
+  decodeAutomationRow,
+  getAutomation,
   listAutomationRuns,
+  updateAutomation,
   type AutomationRow,
   type Db,
 } from "./data.js";
@@ -16,37 +18,46 @@ export type FallbackSdk = {
   threads: {
     get?(args: { threadId: string }): Promise<unknown>;
     stop?(args: { threadId: string }): Promise<unknown>;
-  };
+  } & Partial<Pick<RoomPluginApi["sdk"]["threads"], "defaultExecutionOptions" | "update">>;
 };
-const OTHER_PROVIDER: Record<string, string> = {
-  "claude-code": "codex",
-  codex: "claude-code",
-};
-// Agents whose usage this Mac can't read: unknown counts as free, and being ready decides.
-const NO_USAGE = new Set(["acp-antigravity"]);
+/** The website's own preset (web/lib/automations.ts), for an app that can't read the account's list, say signed out. */
+const PRESET: LoopAgent[] = [
+  { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high" },
+  { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
+  { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high" },
+];
 const USAGE_CACHE_MS = 60_000;
 const LIMIT_SUSPECT_MS = 10 * 60_000;
-const SETTING_CACHE_MS = 10 * 60_000;
+const LIST_CACHE_MS = 10 * 60_000;
 const CAN_RUN_TIMEOUT_MS = 5_000;
 const usageCache = new Map<
   string,
   {
     at: number;
     windows:
-      | { usedPercent: number; resetsAt: string | null; model?: unknown }[]
+      | { label: string; usedPercent: number; resetsAt: string | null; model?: unknown }[]
       | null;
   }
 >();
-// After a refusal, the loop runs on the other provider for a week (ADR 20261119-091500). Kept until the app restarts.
-const REFUSAL_HOLD_MS = 7 * 86_400_000;
-const refusedUntil = new Map<string, number>();
+// How long a loop passes over an agent after its run there: a week once refused (ADR 20261119-091500), an hour once it
+// stopped at a limit, or failed as a fallback. By loop and provider, kept until the app restarts.
+const HOLD_MS = { refused: 7 * 86_400_000, limit: 3_600_000, failed: 3_600_000 };
+type Hold = keyof typeof HOLD_MS;
+const holds = new Map<string, { until: number; why: Hold }>();
+export function passOver(automationId: string, providerId: string, why: Hold): void {
+  holds.set(`${automationId}:${providerId}`, { until: Date.now() + HOLD_MS[why], why });
+}
+function holdOn(automationId: string, providerId: string): Hold | null {
+  const hold = holds.get(`${automationId}:${providerId}`);
+  return hold && hold.until > Date.now() ? hold.why : null;
+}
 // A provider seen at its limit stays suspect until the full window resets, or 10 minutes when the reset is unknown (#1807).
 const limitedUntil = new Map<string, number>();
 // Loops whose last run switched: the next one checks usage again, so an unknown reset can't send it back early.
 const switched = new Set<string>();
-// The Switch setting is on the website: one read, shared while it runs, serves every loop on this Mac for 10 minutes,
-// so a change either way applies within 10 minutes.
-let setting: { at: number; on: Promise<boolean> } | null = null;
+// The account's list is on the website: one read, shared while it runs, serves every loop on this Mac for 10 minutes,
+// so a change applies within 10 minutes.
+let list: { at: number; agents: Promise<LoopAgent[]> } | null = null;
 
 async function safely<T>(
   call: () => Promise<T> | undefined,
@@ -70,7 +81,7 @@ async function atLimit(
     const usage = (
       await safely(() => sdk.system?.usageLimits({ providerId }))
     )?.[providerId];
-    windows = usage?.status === "ok" ? usage.windows : null;
+    windows = usage?.status === "ok" && usage.windows.length > 0 ? usage.windows : null;
     usageCache.set(providerId, { at: Date.now(), windows });
   }
   if (windows === null) return null;
@@ -78,7 +89,9 @@ async function atLimit(
     (window) =>
       window.usedPercent >= 100 &&
       (typeof window.model !== "string" ||
-        model.toLowerCase().includes(window.model)),
+        model.toLowerCase().includes(window.model)) &&
+      // Antigravity counts other makers' models apart from Gemini.
+      !(window.label.endsWith("3P") && model.startsWith("gemini")),
   );
   if (full.length)
     limitedUntil.set(
@@ -118,20 +131,28 @@ async function canRun(
   );
 }
 
-function fallbackOn(sdk: FallbackSdk): Promise<boolean> {
-  if (setting && Date.now() - setting.at < SETTING_CACHE_MS) return setting.on;
+/** The agents loops fall back to, in order (docs/scopes/loop-fallback.md); none while that is off. */
+function fallbackList(sdk: FallbackSdk): Promise<LoopAgent[]> {
+  if (list && Date.now() - list.at < LIST_CACHE_MS) return list.agents;
   const read = {
     at: Date.now(),
-    on: safely(() => sdk.cloudroom?.automations({ action: "settings" })).then(
-      (settings) => {
+    agents: safely(() => sdk.cloudroom?.automations({ action: "settings" })).then(
+      (saved): LoopAgent[] => {
         // A failed read isn't kept, so the next run reads again.
-        if (!settings && setting === read) setting = null;
-        return settings?.fallback !== false;
+        if (!saved && list === read) list = null;
+        if (saved?.fallback === false) return [];
+        return (
+          saved?.agents?.map(({ provider, model, reasoning }) => ({
+            providerId: provider,
+            model: model!,
+            ...(reasoning ? { reasoningLevel: reasoning as LoopAgent["reasoningLevel"] } : {}),
+          })) ?? PRESET
+        );
       },
     ),
   };
-  setting = read;
-  return read.on;
+  list = read;
+  return read.agents;
 }
 
 // The last run that ended. The newest run is this one, still running.
@@ -166,28 +187,69 @@ async function nextAgent(
   return order[0]!;
 }
 
+/** Whether the loop's own agent can't take its next run: it's at its plan limit, or refused a recent run. */
+async function isOut(
+  sdk: FallbackSdk,
+  automation: AutomationRow,
+  own: LoopAgent,
+  failed: boolean,
+): Promise<boolean> {
+  const hold = holdOn(automation.id, own.providerId);
+  const suspect =
+    switched.delete(automation.id) ||
+    failed ||
+    (limitedUntil.get(own.providerId) ?? 0) > Date.now();
+  const limit = suspect && (await atLimit(sdk, own.providerId, own.model, failed));
+  // When usage can't be read, a run that just stopped at a limit still says so.
+  return hold === "refused" || limit === true || (limit === null && hold === "limit");
+}
+
+/** The first of the account's fallback agents that can run the loop: on another provider, not passed over, not at its
+ *  limit, and ready where the loop runs. None while fallback is off, for the account or this loop. */
+async function takeover(
+  sdk: FallbackSdk,
+  automation: AutomationRow,
+  execution: AgentExecution,
+): Promise<LoopAgent | undefined> {
+  if (execution.fallback === false) return undefined;
+  for (const agent of await fallbackList(sdk)) {
+    if (
+      agent.providerId !== execution.providerId &&
+      !holdOn(automation.id, agent.providerId) &&
+      (await atLimit(sdk, agent.providerId, agent.model, false)) !== true &&
+      (await canRun(sdk, agent.providerId, execution.environment))
+    )
+      return agent;
+  }
+  return undefined;
+}
+
+/** A plan-limit skip counts as a failed run here, or a limit that never fails a run would never switch (#1807). */
+const lastFailed = (db: Db, automation: AutomationRow) =>
+  automation.lastRunStatus === "failed" ||
+  (automation.lastRunStatus === "skipped" && limitSkipped(db, automation.id));
+
 export async function loopAgent(
   sdk: FallbackSdk,
   db: Db,
   automation: AutomationRow,
   execution: AgentExecution,
 ): Promise<LoopAgent> {
-  // A plan-limit skip counts as a failed run here, or a limit that never fails a run would never switch (#1807).
-  const failed =
-    automation.lastRunStatus === "failed" ||
-    (automation.lastRunStatus === "skipped" && limitSkipped(db, automation.id));
-  // Agents that take turns skip to their next one instead of falling back. A failed last run's retries would redo its
-  // work on its own agent, so Stop cancels them first, as below; if it can't, this run stays on the last run's agent.
+  const failed = lastFailed(db, automation);
+  // The last run's retries would redo its work, so Stop cancels them before another agent takes over. A webhook run's
+  // retry carries its own events, which the website no longer has: it stays, as on Cloud loops.
+  const stopped = async () =>
+    !failed ||
+    automation.triggerType === "webhook" ||
+    !automation.lastRunThreadId ||
+    (await stopLastRun(sdk, automation.lastRunThreadId));
+  // Agents that take turns skip to their next one instead of falling back. If the last run can't be stopped, this one
+  // stays on its agent.
   if (execution.agents && execution.agents.length > 1) {
     const { agents } = execution;
-    if (
-      failed &&
-      automation.triggerType !== "webhook" &&
-      automation.lastRunThreadId &&
-      !(await stopLastRun(sdk, automation.lastRunThreadId))
-    )
-      return agents[(automation.runCount + agents.length - 1) % agents.length]!;
-    return nextAgent(sdk, automation, { ...execution, agents });
+    return (await stopped())
+      ? nextAgent(sdk, automation, { ...execution, agents })
+      : agents[(automation.runCount + agents.length - 1) % agents.length]!;
   }
   const own: LoopAgent = {
     providerId: execution.providerId,
@@ -197,51 +259,62 @@ export async function loopAgent(
       ? {}
       : { serviceTier: execution.serviceTier }),
   };
-  // A refused last run holds this loop's own agent for a week, only when it ran there: one already on the other agent
-  // (at a limit) refused there, so the hold would send the loop to the agent that refused. The retry already switches.
-  const held = `${automation.id}:${execution.providerId}`;
-  if (
-    failed &&
-    lastEnded(db, automation.id)?.failureKind === "refused" &&
-    (await ranOn(sdk, automation.lastRunThreadId)) === execution.providerId
-  )
-    refusedUntil.set(held, Date.now() + REFUSAL_HOLD_MS);
-  const refused = (refusedUntil.get(held) ?? 0) > Date.now();
-  const suspect =
-    switched.delete(automation.id) ||
-    failed ||
-    (limitedUntil.get(execution.providerId) ?? 0) > Date.now();
-  if (
-    !OTHER_PROVIDER[execution.providerId] ||
-    (!refused &&
-      (!suspect ||
-        (await atLimit(sdk, execution.providerId, execution.model, failed)) !==
-          true))
-  )
-    return own;
-  // Local checks first: the setting is read only when another agent could take over. The first one free and ready wins.
-  let other: LoopAgent | undefined;
-  for (const agent of fallbackAgents(execution)) {
-    const limit = await atLimit(sdk, agent.providerId, agent.model, false);
-    if (
-      (NO_USAGE.has(agent.providerId) ? limit !== true : limit === false) &&
-      (await canRun(sdk, agent.providerId, execution.environment))
-    ) {
-      other = agent;
-      break;
-    }
-  }
-  if (!other || !(await fallbackOn(sdk))) return own;
-  // A webhook run's retry carries its own events, which the website no longer has: it stays, as on Cloud loops.
-  if (
-    failed &&
-    automation.triggerType !== "webhook" &&
-    automation.lastRunThreadId &&
-    !(await stopLastRun(sdk, automation.lastRunThreadId))
-  )
-    return own;
+  if (!(await isOut(sdk, automation, own, failed))) return own;
+  const other = await takeover(sdk, automation, execution);
+  if (!other || !(await stopped())) return own;
   switched.add(automation.id);
   return other;
+}
+
+/** Before a repeating loop re-prompts its own thread: at its agent's limit the thread moves to a fallback agent, with
+ *  its conversation, and goes back once its own is free. Never while it works. Once someone picks another agent for the
+ *  thread, that one is its own. Returns the line the run's prompt starts with. */
+export async function moveThread(
+  sdk: FallbackSdk,
+  db: Db,
+  automation: AutomationRow,
+  execution: AgentExecution,
+  thread: { id: string; status: string; providerId?: string; environmentId?: string | null; executionTarget?: string },
+): Promise<string> {
+  const { id: threadId, providerId, environmentId } = thread;
+  const repeats = automation.triggerType === "schedule" || automation.triggerType === "interval";
+  if (!repeats || !providerId || thread.executionTarget === "cloud") return "";
+  const options = await safely(() => sdk.threads.defaultExecutionOptions?.({ threadId }));
+  if (!options) return "";
+  const now: LoopAgent = { providerId, model: options.model, reasoningLevel: options.reasoningLevel };
+  const from = execution.moved?.to === providerId ? execution.moved.from : undefined;
+  const own: AgentExecution = {
+    ...execution,
+    ...now,
+    ...from,
+    agents: undefined,
+    ...(environmentId ? { environment: { type: "reuse", environmentId } } : {}),
+  };
+  // Off its own agent, it checks that one before every run, after an app restart too.
+  if (from) switched.add(automation.id);
+  const out = await isOut(sdk, automation, own, lastFailed(db, automation));
+  const idle = thread.status === "idle" || thread.status === "error";
+  // It stays on its own agent, or on the one it moved to while that one works.
+  const stays = !idle || (from ? out && !holdOn(automation.id, providerId) : !out);
+  let agent = stays ? undefined : out ? await takeover(sdk, automation, own) : from;
+  while (agent) {
+    const to = { providerId: agent.providerId, model: agent.model, reasoningLevel: agent.reasoningLevel };
+    if (await safely(() => sdk.threads.update?.({ threadId, ...to }))) {
+      const latest = getAutomation(db, automation.id);
+      const saved = latest && decodeAutomationRow(latest).automation;
+      if (saved && !("problem" in saved) && saved.execution.mode === "agent")
+        updateAutomation(db, {
+          projectId: automation.projectId,
+          automationId: automation.id,
+          patch: { execution: { ...saved.execution, moved: out ? { to: to.providerId, from: from ?? now } : undefined } },
+          keepPauseAge: true,
+        });
+      return fallbackNote(automation, own, agent);
+    }
+    passOver(automation.id, to.providerId, "failed");
+    agent = out ? await takeover(sdk, automation, own) : undefined;
+  }
+  return fallbackNote(automation, own, now);
 }
 
 const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity" };
@@ -257,22 +330,10 @@ export function fallbackNote(
   if (agent.providerId === execution.providerId || (execution.agents?.length ?? 0) > 1) return "";
   const own = NAMES[execution.providerId] ?? execution.providerId;
   const why =
-    (refusedUntil.get(`${automation.id}:${execution.providerId}`) ?? 0) > Date.now()
+    holdOn(automation.id, execution.providerId) === "refused"
       ? `${own} refused one of its recent runs`
       : `${own} is at its plan limit`;
   return `Note from Cloudroom: this run is on ${NAMES[agent.providerId] ?? agent.providerId} · ${agent.model} instead of this loop's own ${own}${execution.model ? ` · ${execution.model}` : ""}, because ${why}. Say so in your reply and your report. If the task needs a tool you don't have here, report needs-you and stop instead of working around it.\n\n`;
-}
-
-/** The agent a run's thread ran on, or null when unknown. */
-async function ranOn(
-  sdk: FallbackSdk,
-  threadId: string | null,
-): Promise<string | null> {
-  if (!threadId) return null;
-  const thread = (await safely(() => sdk.threads.get?.({ threadId }))) as {
-    providerId?: unknown;
-  } | null;
-  return typeof thread?.providerId === "string" ? thread.providerId : null;
 }
 
 // The last run's retries would redo its work on the limited provider. As after a failed run, Stop cancels them all,

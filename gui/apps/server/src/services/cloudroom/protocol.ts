@@ -175,6 +175,7 @@ export const capabilitiesSchema = z.object({
   long_prompts: z.boolean().default(false),
   cloud_threads: z.boolean().default(false),
   room_ids: z.boolean().default(false),
+  set_effort: z.boolean().default(false),
   harnesses: z.array(z.object({
     id: z.string(),
     model: z.string(),
@@ -205,10 +206,10 @@ export const capabilitiesSchema = z.object({
 });
 export type Capabilities = z.infer<typeof capabilitiesSchema>;
 
-/** A queued model pick (changeModel), with what the thread ran before it for when Core doesn't take it. */
+/** A queued model or effort pick, with what the thread ran before it for when Core doesn't take it. */
 export const modelPickSchema = z.object({
   idleSessionId: z.string().optional(),
-  model: z.string(),
+  model: z.string().optional(),
   reasoning: z.string(),
   before: z.object({ model: z.string(), reasoning: z.string(), override: reasoningLevelSchema.nullable() }),
 });
@@ -240,10 +241,10 @@ export type Landed = (error?: string, client?: CloudroomClient, partial?: string
 export type LabelChange = "start" | "backfill" | "title" | "model" | "parent" | "project" | "pin" | "switch";
 
 export const LABEL_FIELDS: Record<LabelChange, string[]> = {
-  start: ["title", "project_name", "project", "session", "harness", "model", "parent", "hidden"],
+  start: ["title", "project_name", "project", "session", "harness", "model", "reasoning", "parent", "hidden", "pinned_at"],
   backfill: ["session", "hidden"],
   title: ["title"],
-  model: ["harness", "model"],
+  model: ["harness", "model", "reasoning"],
   parent: ["parent"],
   project: ["project", "project_name"],
   pin: ["pinned_at"],
@@ -710,7 +711,7 @@ export async function waitQuietSession(db: DbQueryConnection, client: CloudroomC
     signal.throwIfAborted();
     const session = await client.session(saved.sessionId!, signal);
     const caughtUp = (binding(db, saved.threadId)?.cursor ?? 0) >= session.last_sequence && !["pending", "starting"].includes(statusOf(session.state) ?? "");
-    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId).some((c) => c.state === "sending");
+    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId, "sending").some((c) => c.command !== "model");
     if (busy) throw new ApiError(409, "thread_busy", "Wait until the agent and its queued messages finish, then switch.");
     if (caughtUp) return session;
     const remaining = deadline - Date.now();

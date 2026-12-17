@@ -736,12 +736,18 @@ impl Manager {
 
     /// A model pick for Claude or Hermes, which switch in their session (`set_model`); other agents keep their launch model.
     /// Returns the effort it runs with: the one asked for, or the session's nearest one the model takes.
+    /// Without a model, any agent that takes an effort per turn changes only that (`set_effort`).
     pub async fn check_model_switch(
         &self,
         id: &str,
-        model: &str,
+        model: Option<&str>,
         reasoning: Option<&str>,
     ) -> Result<String> {
+        let Some(model) = model else {
+            let level = reasoning.ok_or(Error::Conflict("pick a model or an effort"))?;
+            self.check_prompt_reasoning(id, Some(level)).await?;
+            return Ok(level.to_owned());
+        };
         if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
             return Err(Error::Conflict("invalid model"));
         }

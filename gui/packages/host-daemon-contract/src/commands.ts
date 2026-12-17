@@ -571,9 +571,10 @@ const hostListPathsCommandSchema = z
 const claudeSetupTokenCommandSchema = z
   .object({
     type: z.literal("claude.setup_token"),
-    action: z.enum(["start", "read", "cancel"]),
+    action: z.enum(["start", "read", "input", "cancel"]),
     runId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
     binary: z.string().min(1).optional(),
+    input: z.string().min(1).max(2048).optional(),
   })
   .strict();
 

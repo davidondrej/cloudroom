@@ -283,7 +283,7 @@ function Tickets({ data, save, done, refetch, checking }: {
             <>
               <span className="-rotate-[4deg] border-2 border-[#29251e]/70 px-1.5 font-black tracking-[0.15em] text-[#29251e]">FREE</span>
               <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />Unlimited Local loops</span>
-              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />10 Cloud threads every month</span>
+              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />10 Cloud threads included</span>
               <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />Upgrade to Pro for 24/7 Cloud loops</span>
             </>
           ) : (

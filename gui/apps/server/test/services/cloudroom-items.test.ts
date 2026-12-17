@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { cloudroomThreads, createThread, events } from "@cloudroom/db";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import type { Json } from "../../src/services/cloudroom/client.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
 import { getTurnOutputs } from "../../src/services/threads/thread-data.js";
@@ -119,6 +119,39 @@ it("a Cloud Claude Code turn's earlier replies are kept for its images, not just
     expect(getTurnOutputs(db, thread.id, "t1")).toEqual(["![Shot](/code/a.png)", "Done"]);
     // A turn ID no saved reply has (a receipt without one, older rows) gives only the thread's last reply, as main did.
     expect(getTurnOutputs(db, thread.id, "42")).toEqual(["Done"]);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+it("a Cloud Codex steer into a turn Codex never started joins the running turn, so history still restores (#4703)", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { db, hub } = harness.deps;
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(db, hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://core", startRequestId: "start", sessionId: "cr_items", nativeId: "native", model: "m", reasoning: "medium" }).run();
+    let sequence = 0;
+    const send: Send = (kind, data, native) => void projectRecord(db, thread.id, {
+      sequence: ++sequence, timestamp_ms: 1700000000000 + sequence, session_id: "cr_items", kind, data,
+      ...(native ? { native: JSON.stringify(native) } : {}),
+    });
+    send("receipt", { request_id: "t1", command: "prompt", state: "accepted", input: { text: "check" } });
+    send("state", { state: "starting_turn", request_id: "t1" });
+    send("native_event", { harness: "codex" }, { method: "turn/started", params: { threadId: "native", turn: { id: "turn" } } });
+    // A child's notice becomes the newest request, but Codex takes it into the running turn: no turn/started of its own.
+    send("receipt", { request_id: "notice_abc", command: "prompt", state: "accepted", input: { text: "child done" } });
+    send("state", { state: "starting_turn", request_id: "notice_abc" });
+    const steer = { request_id: "steer-1", command: "steer", input: { target_request_id: "notice_abc", text: "course correct" } };
+    send("receipt", { ...steer, state: "accepted" });
+    send("receipt", { ...steer, state: "completed" });
+    const accepted = db.select({ turnId: events.turnId }).from(events).where(and(eq(events.threadId, thread.id), eq(events.type, "turn/input/accepted"))).all();
+    expect(accepted.map((row) => row.turnId)).toEqual(["t1", "t1"]);
+    // The steer names that turn too, so it stays a steer, not an editable message.
+    const requested = db.select({ data: events.data }).from(events).where(and(eq(events.threadId, thread.id), eq(events.type, "client/turn/requested"))).all()
+      .map((row) => JSON.parse(row.data)).find((event) => event.target.kind === "steer");
+    expect(requested?.target.expectedTurnId).toBe("t1");
   } finally {
     await harness.cleanup();
   }

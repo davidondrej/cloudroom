@@ -1,5 +1,7 @@
 import { COMPUTER } from "@cloudroom/domain";
 import type { Hono, MiddlewareHandler } from "hono";
+import { stream } from "hono/streaming";
+import type { NativeSessionBatch } from "@cloudroom/sdk";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import type { PluginCatalogService } from "../plugin-catalog/plugin-catalog-service.js";
@@ -11,7 +13,7 @@ import { z } from "zod";
 import { piSetupEventSchema, threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
-import { cloudroom, isCloudThread } from "./commands.js";
+import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
 import { openHostedBrowserTab } from "./hosting-tab.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
@@ -27,14 +29,14 @@ import {
   teleportProgress,
 } from "./store.js";
 import { browserRequestProblem } from "../../browser-request-guard.js";
-import { cancelClaudeToken, claudePlan, connectClaude, isClaudeApiKey, withClaudeTokenRun } from "./claude-token.js";
+import { cancelClaudeToken, claudePlan, connectClaude, hasActiveClaudeTokenRun, isClaudeApiKey, submitClaudeTokenCode, withClaudeTokenRun } from "./claude-token.js";
 import { startClaudeVersionSync } from "./harness-versions.js";
 import { macAgentWarnings, macHermesSignIn, macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
 import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
 import { importRoomThreads } from "./bb-import.js";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
+import { claudeHome, findSessions, importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
@@ -74,6 +76,7 @@ import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repo
 import { projectSuggestion } from "./project-nudge.js";
 import { promptSuggestion, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
+import { startsAgentsByHand } from "../system/agent-starts.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
@@ -194,7 +197,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const thread = getThread(deps.db, context.req.param("id"));
     if (!thread) return context.json({ message: "Thread not found" }, 404);
     const cloud = listThreadWithDescendants(deps, thread).filter((item) => item.executionTarget === "cloud" && !item.archivedAt && !item.deletedAt);
-    const signal = AbortSignal.any([context.req.raw.signal, AbortSignal.timeout(5_000)]);
+    const signal = AbortSignal.any([context.req.raw.signal, AbortSignal.timeout(8_000)]);
     return context.json({ running: await cloudroom(deps).runningInCloud(cloud.map(item => item.id), signal) });
   });
   app.get("/api/v1/cloudroom/connect", async context => context.json(await connectAccount(deps)));
@@ -217,6 +220,18 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(await importRoomThreads(deps, input.hostId));
   });
   app.get("/api/v1/cloudroom/import/sessions", async context => {
+    if (context.req.header("Accept") === "application/x-ndjson") {
+      context.header("Content-Type", "application/x-ndjson; charset=utf-8");
+      context.header("Cache-Control", "no-store");
+      return stream(context, async output => {
+        const send = (batch: NativeSessionBatch) => output.writeln(JSON.stringify(batch));
+        await findSessions(deps, claudeHome(), {
+          signal: context.req.raw.signal,
+          report: (harness, chats, error) => void send({ harness, sessions: chats.map(({ id, updatedAt }) => ({ id, updatedAt })), error }),
+        });
+        await send({ conductorApp: conductorAppFound() });
+      });
+    }
     const left: LeftOut = { skipped: [], leftOut: [] };
     const sessions = await listNativeSessions(deps, context.req.query("claudeConfigDir") || undefined, left);
     return context.json({ sessions, ...left, conductorApp: conductorAppFound() });
@@ -319,7 +334,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const state = await popupState(deps, context.req.query("fresh") === "1");
     if (!state) return context.json(null);
     const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
-    return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state) });
+    return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state), byHand: startsAgentsByHand(deps.db, await importedThreadIds(deps)) });
   });
   // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
@@ -881,6 +896,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     app.post(`/api/v1/cloudroom/account/claude/${action}`, async context => {
       const input = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), ...(action === "complete" ? { code: z.string().min(1).max(2048), state: z.string().min(1).max(512) } : {}) }).strict().parse(await context.req.json());
       if (action === "cancel" && cancelClaudeToken()) return context.json(await claudeStatus());
+      if (action === "complete" && hasActiveClaudeTokenRun()) {
+        const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+        if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
+        await submitClaudeTokenCode(String("code" in input ? input.code : ""));
+        return context.json(await claudeStatus());
+      }
       return context.json(await cloudroom(deps).claudeAuth(action, input.requestId, "code" in input ? String(input.code) : undefined, "state" in input ? String(input.state) : undefined));
     });
   }
@@ -1167,11 +1188,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/threads/:id/wake", async (context) => {
     const { reason } = await context.req.json<{ reason?: unknown }>().catch(() => ({ reason: undefined }));
     const id = context.req.param("id");
+    if (reason === "hover") return context.json({ ok: true }, 202);
     if (reason === "retry") {
       void cloudroom(deps).retryReconnect(id).catch(() => {});
       return context.json({ ok: true }, 202);
     }
-    void cloudroom(deps).wakeAhead(id, reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
+    void cloudroom(deps).wakeAhead(id, reason === "typing" ? "thread_typing" : "thread_view", true).catch(() => {});
     return context.json({ ok: true }, 202);
   });
   app.post("/api/v1/cloudroom/preload", async (context) => {

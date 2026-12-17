@@ -35,12 +35,13 @@ export function useUpdateExperiments() {
   });
 }
 
-export function useUpdateGeneralSettings() {
+export function useUpdateGeneralSettings({ showErrorToast = true } = {}) {
   const queryClient = useQueryClient();
 
   return useMutation({
     meta: {
       errorMessage: "Failed to update general settings.",
+      showErrorToast,
     },
     mutationFn: (settings: AppSettings) =>
       sdk.system.updateGeneralSettings(settings),

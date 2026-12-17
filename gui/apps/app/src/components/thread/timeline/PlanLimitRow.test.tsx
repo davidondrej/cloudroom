@@ -74,7 +74,7 @@ it("omits inherited reasoningLevel on Local plan-limit switches and keeps it on 
   h.providerId = "claude-code";
   h.cloudroomAgent = {
     providerId: "cloudroom-agent",
-    name: "Cloudroom Agent",
+    name: "Cloudroom",
     icon: () => null,
     tint: undefined,
     model: "llamacpp/qwen",
@@ -87,7 +87,7 @@ it("omits inherited reasoningLevel on Local plan-limit switches and keeps it on 
 
   h.executionTarget = "local";
   show();
-  fireEvent.click(screen.getByRole("button", { name: "Continue with Cloudroom Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue with Cloudroom" }));
   const localPayload = h.updateMutate.mock.calls[0]?.[0] as Record<string, unknown>;
   expect(localPayload).toEqual({
     id: "thr",
@@ -101,7 +101,7 @@ it("omits inherited reasoningLevel on Local plan-limit switches and keeps it on 
   h.updateMutate.mockClear();
   h.executionTarget = "cloud";
   show();
-  fireEvent.click(screen.getByRole("button", { name: "Continue with Cloudroom Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue with Cloudroom" }));
   expect(h.updateMutate.mock.calls[0]?.[0]).toEqual({
     id: "thr",
     providerId: "cloudroom-agent",

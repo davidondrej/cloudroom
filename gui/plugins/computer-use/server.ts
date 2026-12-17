@@ -965,7 +965,17 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     const threadId = ctx.threadId;
     if (!threadId) return fail("no_thread", "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).");
     const gen = releaseGen.get(threadId) ?? 0;
-    const { hostId, provider, cloud, status } = await threadInfo(threadId);
+    // A Cloud thread's call can land on a paired computer that hasn't adopted the thread (#4056): no card can show there.
+    const info = await threadInfo(threadId).catch((error: unknown) => {
+      if ((error as { status?: unknown } | null)?.status === 404) return null;
+      throw error;
+    });
+    if (!info)
+      return fail(
+        "thread_not_here",
+        "Cloudroom on the user's computer that ran this doesn't have this thread yet, so it can't show this thread's cards there. Tell the user this thread must first show in Cloudroom's sidebar on that computer (same account, with this thread's project there). Once it does, run the command again; don't retry before.",
+      );
+    const { hostId, provider, cloud, status } = info;
     if (!hostId) return fail("no_host", "This thread has no connected computer to control.");
     switch (argv[0]) {
       case "browser-active": {

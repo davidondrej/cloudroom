@@ -4,7 +4,7 @@ import { z } from "zod";
 import { PROVIDER_AUTH_FAILED_TITLE, type ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   ClaudeInlineSignIn,
@@ -242,7 +242,7 @@ function AddedClaudeInlineSignIn({
   onContinue: () => void;
   continuing: boolean;
 }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const remote = isRemoteBrowser();
   const [step, setStep] = useState<{ sessionId: string; url: string | null; second: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -449,7 +449,7 @@ export function AuthFailureRow({
     meta: { showErrorToast: false },
   });
   const [showDetail, setShowDetail] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
 
   const providerId = thread?.providerId ?? "claude-code";
   const provider = providers?.find((entry) => entry.id === providerId) ?? null;

@@ -332,16 +332,18 @@ fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
     assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
     assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
 
-    // 4. Corrupt checksum on the exact last frame above saved truncates that frame.
+    // 4. Corrupt checksum on a complete final frame fails closed without truncating it.
     let mut j = Journal::open(&dir.0).unwrap();
     j.set_wal(true);
     assert_eq!(j.append(b"r6-tail").unwrap(), 6);
     drop(j);
     let mut bytes = fs::read(&wal).unwrap();
+    let with_r6_len = bytes.len() as u64;
     *bytes.last_mut().unwrap() ^= 0xff;
     fs::write(&wal, &bytes).unwrap();
-    assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
-    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    assert!(Journal::open(&dir.0).is_err());
+    assert_eq!(fs::metadata(&wal).unwrap().len(), with_r6_len);
+    fs::write(&wal, &bytes[..clean_len as usize]).unwrap();
 
     // 5. Corrupt byte in frame 2's length fails closed via hdr_crc without truncating frames 3..5.
     let clean_bytes = fs::read(&wal).unwrap();
@@ -353,16 +355,16 @@ fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
     assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
     fs::write(&wal, &clean_bytes).unwrap();
 
-    // 6. Torn tail frame at or below saved or uploading cursor fails closed without truncating disk.
+    // 6. Incomplete tail frame at or below saved or uploading cursor fails closed without truncating disk.
     let mut j = Journal::open(&dir.0).unwrap();
     j.acknowledge(4).unwrap();
     j.begin_upload(5).unwrap();
     drop(j);
-    let mut bad_tail = clean_bytes.clone();
-    *bad_tail.last_mut().unwrap() ^= 0xff;
-    fs::write(&wal, &bad_tail).unwrap();
+    let mut short_tail = clean_bytes.clone();
+    short_tail.pop();
+    fs::write(&wal, &short_tail).unwrap();
     assert!(Journal::open(&dir.0).is_err());
-    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len - 1);
     fs::write(&wal, &clean_bytes).unwrap();
 
     // 7. Mixed journal (WAL + 2 legacy .record files): snapshot open still rejects corrupted WAL.

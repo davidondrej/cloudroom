@@ -31,6 +31,7 @@ import type {
   TimelineRow,
 } from "@cloudroom/server-contract";
 import { buildTimelineTurnSummaryDetailsFromJournal } from "../../../src/services/threads/history-timeline.js";
+import { paginateTimelineContents } from "../../../src/services/threads/timeline-content-pagination.js";
 import {
   buildTimelineTurnSummaryDetails as buildTurnDetailsPage,
   buildThreadTimelineWithProfile,
@@ -530,6 +531,25 @@ function walkAllPages(
 }
 
 describe("in-turn timeline windows", () => {
+  it("counts nested rows once up to the cursor", ({ onTestFinished }) => {
+    const { db, thread } = setup();
+    onTestFinished(() => {
+      db.$client.close();
+    });
+    seedTurns(db, thread, { completeLastTurn: true, itemsPerTurn: [3, 2] });
+    const { rows } = buildNestedPage(db, thread, LARGE_BUDGET, null).response;
+    expect(rows.filter((row) => row.kind === "turn")).toHaveLength(2);
+    for (const before of [1, 3, undefined]) {
+      const page = paginateTimelineContents(rows, before, 100, LARGE_BUDGET);
+      expect(page.remainingBytes).toBe(
+        LARGE_BUDGET - Buffer.byteLength(JSON.stringify(page.rows)),
+      );
+    }
+    expect(
+      paginateTimelineContents(rows, undefined, 1, LARGE_BUDGET).remainingBytes,
+    ).toBe(0);
+  });
+
   const expectSteerDetailsOwnership = (
     steerStatus: "accepted" | "rejected",
   ): void => {

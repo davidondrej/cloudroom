@@ -39,6 +39,14 @@ interface PiRpcModel {
   compat?: unknown;
 }
 
+const DEEPSEEK_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
+/** Retired Uncensored IDs that saved threads and loops still send; web/lib/uncensored.ts maps them too. */
+const RETIRED_MODELS: Readonly<Record<string, string>> = {
+  "uncensored/deepseek-v4-1-flash-1017-uncensored": DEEPSEEK_1214,
+  "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated": DEEPSEEK_1214,
+};
+export const currentPiModel = (model: string): string => RETIRED_MODELS[model] ?? model;
+
 export function getSupportedThinkingLevels(
   model: Pick<PiRpcModel, "provider" | "reasoning" | "thinkingLevelMap" | "compat">,
 ): string[] {

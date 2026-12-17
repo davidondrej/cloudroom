@@ -9,7 +9,7 @@ import {
 } from "./commands.js";
 import {
   DESKTOP_PREFIX,
-  defaultOpener,
+  defaultAppInvocation,
   desktopAppInvocation,
   fileManagerOpener,
   listLinuxTargets,
@@ -105,10 +105,7 @@ async function linuxOrWindowsInvocation(
     if (invocation !== null) return invocation;
   }
   if (args.targetId === "default-app") {
-    const exe =
-      (await defaultOpener(runtime)) ??
-      fail("target_unavailable", "Default app opener is unavailable");
-    return { file: exe, args: [existing.path], env: runtime.env };
+    return defaultAppInvocation(existing, runtime);
   }
   if (args.targetId === "file-manager") {
     const exe =

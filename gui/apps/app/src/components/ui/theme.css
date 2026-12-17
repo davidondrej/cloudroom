@@ -1387,13 +1387,6 @@
     animation: harness-fusion-strip var(--fusion-duration) steps(var(--spinner-frames)) infinite;
   }
 
-  /* The phone's running pill: lime pixels at rest, so the grid reads as running in every frame and the wave runs
-     brighter across it. */
-  .working-grid-lit i::before {
-    background: var(--primary);
-    opacity: 0.4;
-  }
-
   /*
    * A subagent's smaller cousin of the grid above: 2x2 pixels, lit one after
    * another clockwise. `--n` is a cell's place in the orbit; `--o` shifts the

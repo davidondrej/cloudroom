@@ -173,11 +173,14 @@ function stoppedAge(stoppedAt: number, now: number): string | null {
   return `${Math.floor(ms / 86_400_000)}d ago`;
 }
 
+/** Label for a thread with no project in pings and ping subjects. Not a real project name (#3627). */
+export const NO_PROJECT = "a project";
+
 // The title is JSON-quoted, so its own quote or a last backslash never ends it early.
 export const candidateLine = (c: PingCandidate, now: number) => {
   const age = stoppedAge(c.stoppedAt, now);
   const tags = [
-    oneLine(c.project) || "a project",
+    oneLine(c.project) || NO_PROJECT,
     c.target,
     ...(c.pinned ? ["pinned"] : []),
     ...(c.failed ? ["failed"] : []),

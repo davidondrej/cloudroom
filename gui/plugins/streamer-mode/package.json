@@ -1,0 +1,37 @@
+{
+  "name": "room-plugin-streamer-mode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hide API keys, emails, IP addresses, and your own list of words on screen while you record or share your screen.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Streamer mode",
+    "description": "Hide API keys, emails, IP addresses, and your own list of words on screen while you record or share your screen.",
+    "branding": {
+      "icon": "EyeOff"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/shared-ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

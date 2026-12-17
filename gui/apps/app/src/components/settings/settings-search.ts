@@ -100,7 +100,8 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Microphone", "mic audio dictation voice"],
   ]),
   ...entries("general", "Privacy & diagnostics", [
-    ["Streamer mode", "hide secrets screen share recording privacy"],
+    ["Streamer mode", "hide secrets api keys emails screen share recording privacy broadcast"],
+    ["Also hide", "streamer mode own words names numbers list"],
     ["Share usage data and setup errors", "telemetry analytics privacy"],
     ["Send agent feedback", "bug reports privacy"],
     ["Show diagnostic events", "debug logs errors"],
@@ -253,9 +254,11 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Command Guard", "safety dangerous commands rm block protect"],
   ]),
   ...entries("limits", "Retry", [
-    ["Retry", "provider retry overload rate limit wait reset loops fallback"],
+    ["Retry", "provider retry overload rate limit wait reset"],
     ["Maximum automatic wait", "retry subscription limit reset hours wait"],
-    ["Switch provider at a limit", "loops fallback claude codex subscription limit"],
+  ]),
+  ...entries("limits", "Fallback for loops", [
+    ["Fallback for loops", "loops automations fallback agent model switch provider claude codex antigravity plan subscription limit"],
   ]),
   ...entries("limits", "Codex context window", [
     ["Codex context window", "codex context window 258k 272k 475k 500k 828k 872k 1m model_context_window tokens"],

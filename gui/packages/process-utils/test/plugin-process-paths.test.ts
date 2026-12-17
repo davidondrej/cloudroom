@@ -355,6 +355,26 @@ it("denies the desktop app's profiles and other machine installs, never this dat
   expect(paths.some((path) => path.includes("Cloudroom Nightly"))).toBe(false);
 });
 
+it("denies the cloudroom CLI's config folder with its Compute API key, as Read-only Mac access does", async () => {
+  const home = await realpath(await makeRoot(tmpdir()));
+  for (const name of ["HOME", "USERPROFILE"]) vi.stubEnv(name, home);
+  vi.stubEnv("APPDATA", join(home, "AppData", "Roaming"));
+  // The CLI ignores XDG_CONFIG_HOME (cli/src/cloudroom.ts configPath).
+  vi.stubEnv("XDG_CONFIG_HOME", join(home, "elsewhere"));
+  const cli =
+    process.platform === "win32"
+      ? join(home, "AppData", "Roaming", "cloudroom")
+      : join(home, ".config", "cloudroom");
+  const dataDir = join(home, ".gui-cloudroom");
+  await mkdir(dataDir, { recursive: true });
+  expect(privateDataPaths(dataDir)).not.toContain(cli);
+
+  await mkdir(cli, { recursive: true });
+  await writeFile(join(cli, "config.json"), '{"key":"test-not-a-key"}\n');
+
+  expect(privateDataPaths(dataDir)).toContain(cli);
+});
+
 it("denies Pi bridge session transcripts in the data folder, default home, legacy home, and custom env dir (#4488)", async () => {
   const home = await realpath(await makeRoot(tmpdir()));
   for (const name of ["HOME", "USERPROFILE"]) vi.stubEnv(name, home);

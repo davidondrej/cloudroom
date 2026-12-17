@@ -3,6 +3,8 @@ import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 const LEGACY_KEY = "pending";
 const META_SEQ = -1;
 const VOICE_RELOAD_GRACE_MS = 2_000;
+/** How much audio each saved chunk holds. */
+export const VOICE_CHUNK_MS = 2_000;
 const activeIds = new Set<number>();
 const activeListeners = new Set<(active: boolean) => void>();
 let reloadBlockedUntil = 0;
@@ -31,6 +33,8 @@ export interface VoiceRecordingMeta {
 export interface SavedVoiceRecording {
   id: number;
   file: File;
+  /** About how long it is. */
+  seconds?: number;
   /** Set while the audio is kept after backup text: the text it last put in (#2896). */
   keptText?: string;
   /** Chunk 0, which holds the audio header, was never saved, so the file likely can't be played or transcribed. */
@@ -136,6 +140,10 @@ async function readRecordingValues(
   return {
     id,
     file: createRecordingFile(chunks, chunks[0]?.type || "audio/webm"),
+    // The last chunk is half full on average.
+    ...(id === 0
+      ? {}
+      : { seconds: Math.round(((chunks.length - 0.5) * VOICE_CHUNK_MS) / 1_000) }),
     ...(missingStart !== undefined ? { missingStart } : {}),
     ...(keptText !== undefined ? { keptText } : {}),
     ...(meta !== undefined ? { meta } : {}),
@@ -186,14 +194,6 @@ export async function loadVoiceRecordings(
     return [];
   }
   return saved;
-}
-
-export async function loadVoiceRecording(id: number): Promise<SavedVoiceRecording | null> {
-  try {
-    return await readRecordingValues(id);
-  } catch {
-    return null;
-  }
 }
 
 export function createRecordingFile(chunks: Blob[], mimeType: string): File {

@@ -235,6 +235,7 @@ pub fn pi_reasoning_accepted(level: &str) -> bool {
     level == "max" || PI_REASONING_LEVELS.contains(&level)
 }
 pub use agent_zero::REASONING_LEVELS as AGENT_ZERO_REASONING_LEVELS;
+pub use claude::keep_sessions as keep_claude_sessions;
 pub use devin::REASONING_LEVELS as DEVIN_REASONING_LEVELS;
 pub use droid::REASONING_LEVELS as DROID_REASONING_LEVELS;
 pub use hermes::REASONING_LEVELS as HERMES_REASONING_LEVELS;
@@ -602,7 +603,7 @@ pub struct Handle {
     system_prompt: Option<String>,
     room_env: RoomEnv,
     controls: Arc<tokio::sync::Mutex<()>>,
-    /// Claude's login when it started; it reads the login only then.
+    /// Claude's, Antigravity's or Codex's login when it started; each keeps that login until it restarts.
     login: Option<u64>,
     /// Claude's cloud MCP sign-ins when it started; it connects MCP servers only then.
     mcp_login: Option<u64>,
@@ -719,6 +720,7 @@ impl Handle {
         let login = match kind {
             Kind::Claude => Some(claude::login(config)),
             Kind::Antigravity => Some(antigravity::login(config)),
+            Kind::Codex => codex::login(config),
             _ => None,
         };
         let mcp_login = matches!(kind, Kind::Claude).then(|| claude::mcp_login(config));
@@ -965,14 +967,16 @@ impl Handle {
     pub(super) fn stderr_tail(&self) -> String {
         self.process.stderr_tail()
     }
-    /// A new Claude or Antigravity sign-in or API key was saved after this agent started.
+    /// A new Claude, Antigravity or Codex sign-in or API key was saved after this agent started.
     pub fn login_changed(&self, config: &Config) -> bool {
         let current = match self.kind {
-            Kind::Claude => claude::login(config),
-            Kind::Antigravity => antigravity::login(config),
+            Kind::Claude => Some(claude::login(config)),
+            Kind::Antigravity => Some(antigravity::login(config)),
+            Kind::Codex => codex::login(config),
             _ => return false,
         };
-        self.login.is_some_and(|login| login != current)
+        // Only a known login that differs counts; an unknown one (Codex mid-write) is no switch.
+        self.login.zip(current).is_some_and(|(old, new)| old != new)
     }
     /// A new cloud MCP sign-in was saved after this agent started.
     pub fn mcp_login_changed(&self, config: &Config) -> bool {
@@ -1585,6 +1589,21 @@ pub async fn reconcile(config: &Config) -> io::Result<()> {
         linux::Workload::clear(policy).await?;
     }
     Ok(())
+}
+
+/// True when `/bin/ps` confirms `pid` no longer exists or is already a zombie.
+pub fn process_exited(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+    else {
+        return false;
+    };
+    (output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty())
+        || (output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .trim_start()
+                .starts_with('Z'))
 }
 
 /// Unprotected tests never signal a saved PID: ownership cannot be proved after restart.

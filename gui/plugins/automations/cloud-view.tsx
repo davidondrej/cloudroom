@@ -50,6 +50,8 @@ export type CloudAutomation = {
   if_changed?: string | true | null;
   /** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
   backoff?: { max_ms: number; streak: number } | null;
+  /** `off`: it waits at its agent's plan limit instead of falling back (docs/scopes/loop-fallback.md). */
+  fallback?: { off?: boolean } | null;
 };
 export type CloudAutomationChanges = {
   prompt?: string;
@@ -61,6 +63,7 @@ export type CloudAutomationChanges = {
   agents?: { harness: string; model: string; reasoning?: string }[];
   secrets?: string[];
   allow_mac?: boolean;
+  fallback?: boolean;
   /** With `prompt` (Jev's questions) and `jev_action`, saved together for a Jev loop. */
   script?: string;
   jev_action?: string;

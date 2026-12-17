@@ -113,7 +113,6 @@ function useSettingsStoryState() {
   const [richTextEditing, setRichTextEditing] = useState(false);
   const [steerActiveThreadOnEnter, setSteerActiveThreadOnEnter] =
     useState(false);
-  const [streamerMode, setStreamerMode] = useState(false);
   const [telemetryEnabled, setTelemetryEnabled] = useState(true);
   const [managedBranchPrefix, setManagedBranchPrefix] = useState(
     defaultAppSettings.managedBranchPrefix,
@@ -137,7 +136,6 @@ function useSettingsStoryState() {
     rewriteLocalhostLinks,
     richTextEditing,
     steerActiveThreadOnEnter,
-    streamerMode,
     telemetryEnabled,
     setTelemetryEnabled,
     showDiagnosticEvents,
@@ -151,7 +149,6 @@ function useSettingsStoryState() {
     setRewriteLocalhostLinks,
     setRichTextEditing,
     setSteerActiveThreadOnEnter,
-    setStreamerMode,
     setShowDiagnosticEvents,
     setThemePreference,
     themePreference,
@@ -209,12 +206,10 @@ function GeneralSettingsStory({
       />
       <VoiceInputStory />
       <PrivacySettingsSection
-        onStreamerModeChange={state.setStreamerMode}
         telemetryEnabled={state.telemetryEnabled}
         onTelemetryEnabledChange={state.setTelemetryEnabled}
         bugReportsEnabled
         onBugReportsEnabledChange={() => {}}
-        streamerMode={state.streamerMode}
         disabled={false}
         enabled={state.showDiagnosticEvents}
         onEnabledChange={state.setShowDiagnosticEvents}

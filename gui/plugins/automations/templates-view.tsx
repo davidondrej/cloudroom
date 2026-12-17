@@ -371,7 +371,7 @@ function TemplateRepoPicker({
         {error && <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">{error}</p>}
         {freePlan && target === "cloud" && !template.localOnly ? (
           <p className="border-t border-foreground/10 px-3 py-2 text-2xs text-subtle-foreground">
-            Cloud runs count toward your 10 free Cloud threads/month.
+            Cloud runs count toward your 10 free Cloud threads.
           </p>
         ) : null}
       </PopoverContent>

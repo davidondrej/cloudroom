@@ -200,7 +200,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 5_841, output: 15_576, cachedInput: 584 },
+            creditsPer1M: { input: 3_894, output: 19_470, cachedInput: 389 },
           },
           description: "Frontier 2.8T abliterated coding & reasoning model (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
@@ -257,28 +257,6 @@ export default function plugin(room: RoomPluginApi): void {
           isDefault: false,
         },
         {
-          id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
-          displayName: "DeepSeek V4.1 Flash 1017 Abliterated",
-          parameterCount: "552B",
-          modelInfo: {
-            creator: "DeepSeek",
-            parameters: "552B",
-            contextWindow: 256_000,
-            vision: true,
-            zeroDataRetention: true,
-            creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
-          },
-          description: "Fast abliterated coding & reasoning (256k ctx, vision, ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "none", description: "Off" },
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: true,
-        },
-        {
           id: "uncensored/deepseek-v4-1-flash-1214-uncensored",
           displayName: "DeepSeek V4.1 Flash 1214 Uncensored",
           parameterCount: "552B",
@@ -288,7 +266,7 @@ export default function plugin(room: RoomPluginApi): void {
             contextWindow: 256_000,
             vision: true,
             zeroDataRetention: true,
-            creditsPer1M: { input: 468, output: 1_754, cachedInput: 74 },
+            creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
           },
           description: "Coding and reasoning with parallel tool calls (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
@@ -298,7 +276,7 @@ export default function plugin(room: RoomPluginApi): void {
             { reasoningEffort: "max", description: "Maximum" },
           ],
           defaultReasoningEffort: "high",
-          isDefault: false,
+          isDefault: true,
         },
         {
           id: "uncensored/glm-5-3-flash-uncensored",

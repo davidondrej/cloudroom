@@ -15,7 +15,7 @@ import {
 } from "../helpers/commands.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { pickerId } from "../../src/services/cloudroom/previews.js";
-import { appRequestId, installTag, readInstallTag } from "../../src/services/cloudroom/cloud-threads.js";
+import { appRequestId, CloudThreadStates, installTag, readInstallTag } from "../../src/services/cloudroom/cloud-threads.js";
 import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
 import {
   appendStartProgress,
@@ -1000,6 +1000,40 @@ it("lets a Cloud thread clear or keep its parent, re-links one in its own sandbo
   } finally { cloudroom(harness.deps).stop(); website.close(); await harness.cleanup(); }
 });
 
+it("a Cloud thread made pinned tells the website with its first label, and a pin the website lacks goes at app start (ADR 20261216-204144)", async () => {
+  const harness = await createTestAppHarness();
+  const labels: { thread: string; session?: string; pinned_at?: string }[] = [];
+  let lostId = "", tell = () => {};
+  const told = new Promise<void>(resolve => { tell = resolve; });
+  const website = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    const input = text ? JSON.parse(text) : {};
+    if (input.action === "label") labels.push(input);
+    if (labels.some(label => label.session === "cr_fresh" && label.pinned_at) && labels.some(label => label.thread === lostId && label.pinned_at)) tell();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(input.action === "threads" ? { threads: [], next: `${new Date().toISOString()}~`, more: false } : input.action === "label" ? { saved: true } : {}));
+  });
+  website.listen(0, "127.0.0.1"); await once(website, "listening");
+  const address = website.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  try {
+    const account = "11111111-1111-4111-8111-111111111111", { host } = seedHostSession(harness.deps), { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const [fresh, lost] = ["fresh", "lost"].map(name => {
+      const thread = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle", pinned: true });
+      harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: `cr_${name}`, startRequestId: `start_${name}`, model: "test-model", reasoning: "medium" }).run();
+      return thread;
+    });
+    lostId = lost!.id;
+    // `fresh` still owes its first label. `lost` sent its own before this fix, without its pin.
+    await writeFile(join(harness.deps.config.dataDir, "cloudroom-thread-sync.json"), JSON.stringify({ account, labels: { [fresh!.id]: { at: Date.now(), changes: ["start"] } } }));
+    await cloudroom(harness.deps).configure(null, { id: account, email: "pin@example.com" }, undefined, `http://127.0.0.1:${address.port}`, "a".repeat(64));
+    void cloudroom(harness.deps).sync.run();
+    await told;
+    const pin = (thread: { pinnedAt: number | null }) => new Date(thread.pinnedAt!).toISOString();
+    expect(labels).toContainEqual(expect.objectContaining({ thread: fresh!.id, session: "cr_fresh", pinned_at: pin(fresh!) }));
+    expect(labels).toContainEqual(expect.objectContaining({ thread: lostId, pinned_at: pin(lost!) }));
+  } finally { cloudroom(harness.deps).stop(); website.close(); await harness.cleanup(); }
+});
+
 it("shares a random picker ID only within one local cache and Cloudroom account", async () => {
   const root = await mkdtemp(join(tmpdir(), "cloudroom-picker-"));
   const cache = join(root, "cache");
@@ -1540,6 +1574,55 @@ it("skips live capabilities on cached Cloud model picks and rolls back via ?mode
   }
 });
 
+it("tells Core each effort pick, lists it, and sends it with each message to a Core too old for that", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const sent: unknown[] = [];
+  let tooOld = false;
+  const core = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, prompt_reasoning: true, set_effort: true, harnesses: [{ id: "codex", model: "test-model", reasoning_levels: ["low", "high", "max"] }] });
+    const command = req.url === "/v1/sessions/cr_pick/model" ? "model" : req.url === "/v1/sessions/cr_pick/prompts" ? "prompt" : null;
+    if (!command) return json({});
+    const { request_id, model, reasoning } = JSON.parse(text);
+    sent.push([command, model, reasoning]);
+    if (command === "model" && tooOld) return json({}, 422);
+    json({ session_id: "cr_pick", receipt: { request_id, command, state: "accepted", input: {} }, saving: {} }, 202);
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  try {
+    const coreUrl = `http://127.0.0.1:${address.port}`;
+    await service.configure({ url: coreUrl, token: "x".repeat(40), projectId: project.id });
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "codex", executionTarget: "cloud", status: "idle" });
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl, sessionId: "cr_pick", startRequestId: "pick", model: "test-model", reasoning: "low" }).run();
+    const request = (path: string, method: string, body?: object) => harness.app.request(`/api/v1/threads${path}`, { method, headers: { "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const listed = async () => (await (await request("", "GET")).json()).find((item: { id: string }) => item.id === thread.id).reasoningLevel;
+    expect((await request(`/${thread.id}`, "PATCH", { reasoningLevel: "high" })).status).toBe(200);
+    await expect.poll(() => sent).toEqual([["model", undefined, "high"]]);
+    expect(await listed()).toBe("high");
+    // Another device changed it meanwhile (cloud-sync): going back still reaches Core.
+    harness.db.update(threads).set({ reasoningLevelOverride: "max" }).where(eq(threads.id, thread.id)).run();
+    expect((await request(`/${thread.id}`, "PATCH", { reasoningLevel: "high" })).status).toBe(200);
+    await expect.poll(() => sent).toEqual([["model", undefined, "high"], ["model", undefined, "high"]]);
+    tooOld = true;
+    expect((await request(`/${thread.id}`, "PATCH", { reasoningLevel: "max" })).status).toBe(200);
+    await expect.poll(() => binding(harness.db, thread.id)?.reasoning).toBe("high");
+    expect(await listed()).toBe("max");
+    expect((await request(`/${thread.id}/send`, "POST", { mode: "auto", input: [{ type: "text", text: "go", mentions: [] }] })).status).toBe(200);
+    await expect.poll(() => sent.at(-1)).toEqual(["prompt", undefined, "max"]);
+  } finally {
+    service.stop();
+    core.closeAllConnections();
+    await new Promise<void>((resolve) => core.close(() => resolve()));
+    await harness.cleanup();
+  }
+});
+
 it("switches an older Cloud thread to the folder Core saved on its session, and refuses one with no known folder (#2934)", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1637,7 +1720,10 @@ it("switches an older Cloud thread to the folder Core saved on its session, and 
           reasoning: "medium",
         })
         .run();
+      // A pick still waiting for the old session neither blocks the switch nor reaches the new one.
+      harness.db.insert(cloudroomCommands).values({ id: `pick_${sessionId}`, threadId: thread.id, command: "model", input: JSON.stringify({ reasoning: "high", before: { model: "opus", reasoning: "medium", override: null } }), createdAt: Date.now() }).run();
       const res = await patch(thread.id, payload);
+      if (res.ok) expect(command(harness.db, `pick_${sessionId}`)?.state).toBe("cancelled");
       return { thread, res };
     };
     const legacy = await switchTo("cr_legacy");
@@ -2372,8 +2458,8 @@ it.each([
   }
 });
 
-it("lists again by itself a minute after a startup probe that wasn't a real no, and keeps an older website's no (#1655)", async () => {
-  // [answer, adopted a minute later with no signal, stopped while it asks]: only an older website's 400 means it doesn't
+it("lists again by itself 5 s after a startup probe that wasn't a real no, and keeps an older website's no (#1655)", async () => {
+  // [answer, adopted 5 s later with no signal, stopped while it asks]: only an older website's 400 means it doesn't
   // list threads; a stopped sync never asks again.
   let held: ServerResponse | undefined;
   const realTimeout = globalThis.setTimeout;
@@ -2408,7 +2494,7 @@ it("lists again by itself a minute after a startup probe that wasn't a real no, 
       if (stop) { await vi.waitFor(() => expect(held).toBeDefined()); service.sync.stop(); held!.socket?.destroy(); }
       await first;
       healthy = true;
-      await vi.advanceTimersByTimeAsync(59_000);
+      await vi.advanceTimersByTimeAsync(4_000);
       expect([name, probes, Boolean(getThread(harness.db, row.thread))]).toEqual([name, 1, false]);
       await vi.advanceTimersByTimeAsync(2_000);
       await vi.waitFor(() => expect([name, Boolean(getThread(harness.db, row.thread))]).toEqual([name, adopted]));
@@ -2633,6 +2719,63 @@ it("tells a Cloud parent once when Core keeps refusing its child's start for now
       expect({ id, after, sent: notices().length, first: command(harness.db, `first_${id}`)?.state }).toEqual({ id, after, sent, first: "sending" });
     }
     expect(notices()[0]).toMatch(/has not started: Cloud model discovery is unavailable.*don't spawn a replacement/);
+  } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
+});
+
+it("shows a cold sandbox still listing models on a first start's step, not as a failed thread, for 2 minutes (#3783)", async () => {
+  const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  let code = "model_catalog_unavailable", cut = false;
+  const core = createServer((req, res) => { if (cut && req.url === "/v1/sessions") return void req.socket.destroy(); res.writeHead(req.url === "/v1/sessions" ? 409 : 200, { "Content-Type": "application/json" }); res.end(JSON.stringify(req.url === "/v1/capabilities" ? { version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, harnesses: [{ id: "codex", model: "test-model" }] } : { error: code === "model_catalog_unavailable" ? "model catalog unavailable" : "Codex account could not be verified", code })); });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const url = `http://127.0.0.1:${(core.address() as { port: number }).port}`, now = Date.now();
+  try {
+    await service.configure({ url, token: "x".repeat(40), projectId: project.id });
+    // A new thread, one whose session Core lost after its first prompt went out (recovery), and one met right after a restart.
+    const [thread, recovering, restarted] = [0, 1, 2].map(() => createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "pending" }));
+    harness.db.insert(cloudroomThreads).values([thread, recovering, restarted].map(({ id }) => ({ threadId: id, coreUrl: url, startRequestId: `start_${id}`, model: "test-model", reasoning: "medium" }))).run();
+    harness.db.insert(cloudroomCommands).values([[thread.id, "sending"], [recovering.id, "completed"], [restarted.id, "sending"]].map(([id, state]) => ({ id: `first_${id}`, threadId: id, command: "prompt" as const, input: JSON.stringify({ text: "Start" }), state: state as "sending", createdAt: now }))).run();
+    harness.db.insert(cloudroomCommands).values({ id: "follow_up", threadId: recovering.id, command: "prompt", input: JSON.stringify({ text: "Next" }), state: "sending", createdAt: now }).run();
+    harness.db.transaction((tx) => appendStartProgress(tx, thread.id, [], "active", true));
+    const agentStep = () => harness.db.select().from(events).where(eq(events.threadId, thread.id)).all().filter(row => row.type === "system/thread-provisioning")
+      .flatMap(row => JSON.parse(row.data).entries as { key: string; text: string }[]).filter(entry => entry.key === "agent").at(-1)?.text;
+    const deliver = async (after: number, id = thread.id) => {
+      vi.spyOn(Date, "now").mockReturnValue(now + after);
+      await expect((service as unknown as { delivery: { deliver(id: string): Promise<void> } }).delivery.deliver(id)).rejects.toThrow();
+      vi.restoreAllMocks();
+    };
+    // Until the saved sessions are read after a restart, nobody knows the thread never had one: the error shows, as before.
+    const states = (service as unknown as { rt: { threadStates: { loaded: boolean } } }).rt.threadStates;
+    states.loaded = false;
+    await deliver(0, restarted.id);
+    expect(service.threadStatus(restarted.id)?.error).toBe("Cloud model discovery is unavailable. Your request will retry.");
+    states.loaded = true;
+    // Only a missing file means none were saved; any other read error (here, a folder) stays unknown.
+    const [missing, unreadable] = [join(harness.deps.config.dataDir, "none.json"), harness.deps.config.dataDir].map((path) => new CloudThreadStates(path));
+    await Promise.all([missing.ready, unreadable.ready]);
+    expect([missing.loaded, unreadable.loaded]).toEqual([true, false]);
+    // A login check refused first; the catalog wait that follows replaces its error.
+    code = "codex_auth_unavailable";
+    await deliver(0);
+    expect(service.threadStatus(thread.id)?.error).toBe("Codex in Cloud didn't answer the login check. Cloudroom tries again by itself.");
+    code = "model_catalog_unavailable";
+    await deliver(1_000);
+    expect({ error: service.threadStatus(thread.id)?.error, step: agentStep() }).toEqual({ error: null, step: "Starting Codex (Cloud model discovery is unavailable. Your request will retry.)" });
+    // A recovering thread keeps the error, as before.
+    await deliver(0, recovering.id);
+    expect(service.threadStatus(recovering.id)?.error).toBe("Cloud model discovery is unavailable. Your request will retry.");
+    // Still refused after 2 minutes: the thread says why, as before.
+    await deliver(120_000);
+    expect(service.threadStatus(thread.id)?.error).toBe("Cloud model discovery is unavailable. Your request will retry.");
+    // A brief disconnect restarts the 2 minutes, but never clears the cutoff's own error.
+    cut = true; await deliver(130_000); cut = false;
+    await deliver(131_000);
+    expect(service.threadStatus(thread.id)?.error).toBe("Cloud model discovery is unavailable. Your request will retry.");
+    expect(command(harness.db, `first_${thread.id}`)?.state).toBe("sending");
+    // A Retry of a failed start that meets the wait is queued, not failed.
+    saveCommandState(harness.db, thread.id, `first_${thread.id}`, "failed");
+    await expect(service.retryStart(thread.id)).resolves.toBeUndefined();
+    expect({ error: service.threadStatus(thread.id)?.error, first: command(harness.db, `first_${thread.id}`)?.state }).toEqual({ error: null, first: "sending" });
   } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
 });
 

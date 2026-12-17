@@ -203,6 +203,7 @@ type SignInActionInput =
 function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
   const [code, setCode] = useState("");
   const [manual, setManual] = useState(false);
+  const [showTokenCode, setShowTokenCode] = useState(false);
   const client = useQueryClient();
   const auth = useClaudeConnection(target, true, false, fresh);
   const elsewhere = useSignsInElsewhere();
@@ -245,10 +246,9 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
       };
       if (kind === "complete") {
         const [authorizationCode, state] = codeInput.split("#");
-        const expected = new URL(
-          (codeFlow ? auth.data?.manual_url : auth.data?.verification_url) ??
-            "",
-        ).searchParams.get("state");
+        const activeUrl =
+          (codeFlow ? auth.data?.manual_url : auth.data?.verification_url) ?? "";
+        const expected = new URL(activeUrl).searchParams.get("state");
         if (
           !authorizationCode ||
           !expected ||
@@ -258,7 +258,15 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
           throw new Error(
             "Paste the one-time code from this sign-in, not a token or API key.",
           );
-        input = { ...input, code: authorizationCode, state: expected };
+        const isSetupToken =
+          target.target === "cloud" &&
+          Boolean(activeUrl) &&
+          returnsToMac(activeUrl);
+        input = {
+          ...input,
+          code: isSetupToken ? codeInput : authorizationCode,
+          state: expected,
+        };
       }
       const result = await request(target, input).catch((error: unknown) => {
         throw tokenError ?? error;
@@ -286,9 +294,20 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
   const signInUrl = codeFlow
     ? auth.data?.manual_url
     : auth.data?.verification_url;
+  const tokenCodeReady =
+    target.target === "cloud" &&
+    state === "waiting" &&
+    Boolean(signInUrl) &&
+    returnsToMac(signInUrl!);
+  useEffect(() => {
+    setShowTokenCode(false);
+    if (!tokenCodeReady) return;
+    const timer = setTimeout(() => setShowTokenCode(true), 30_000);
+    return () => clearTimeout(timer);
+  }, [tokenCodeReady, auth.data?.login_id]);
   const pasteCode =
     target.target === "cloud"
-      ? Boolean(signInUrl) && !returnsToMac(signInUrl!)
+      ? Boolean(signInUrl) && (!returnsToMac(signInUrl!) || showTokenCode)
       : codeFlow;
   return {
     auth,
@@ -297,6 +316,9 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
     setCode,
     codeFlow,
     setManual,
+    tokenCodeReady,
+    showTokenCode,
+    setShowTokenCode,
     state,
     error,
     signInUrl,
@@ -327,6 +349,9 @@ export function ClaudeInlineSignIn({
     setCode,
     codeFlow,
     setManual,
+    tokenCodeReady,
+    showTokenCode,
+    setShowTokenCode,
     state,
     error,
     signInUrl,
@@ -417,6 +442,16 @@ export function ClaudeInlineSignIn({
               >
                 Use a code
               </Button>
+            ) : tokenCodeReady && !showTokenCode ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={() => setShowTokenCode(true)}
+              >
+                Have a code?
+              </Button>
             ) : null}
             <Button
               type="button"
@@ -433,7 +468,9 @@ export function ClaudeInlineSignIn({
             {!signInUrl
               ? "Getting the sign-in link…"
               : pasteCode
-                ? "Approve in your browser, then paste the one-time code."
+                ? tokenCodeReady
+                  ? "Approve in your browser, or paste the code from claude.ai."
+                  : "Approve in your browser, then paste the one-time code."
                 : "Approve in your browser. This updates automatically."}
           </p>
           {signInUrl ? (
@@ -531,6 +568,9 @@ export function ClaudeConnectionPanel({
     setCode,
     codeFlow,
     setManual,
+    tokenCodeReady,
+    showTokenCode,
+    setShowTokenCode,
     state,
     error,
     signInUrl,
@@ -589,7 +629,9 @@ export function ClaudeConnectionPanel({
             {!signInUrl
               ? "Getting the sign-in link…"
               : pasteCode
-                ? "Approve in your browser, then paste the one-time code."
+                ? tokenCodeReady
+                  ? "Approve in your browser, or paste the code from claude.ai."
+                  : "Approve in your browser, then paste the one-time code."
                 : "Approve in your browser. This updates automatically."}
           </p>
           {signInUrl && (
@@ -660,6 +702,16 @@ export function ClaudeConnectionPanel({
                   Use a code
                 </Button>
               )}
+            {tokenCodeReady && !showTokenCode && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs text-muted-foreground"
+                onClick={() => setShowTokenCode(true)}
+              >
+                Have a code?
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -670,6 +722,7 @@ export function ClaudeConnectionPanel({
               Cancel
             </Button>
           </div>
+          {target.target === "cloud" && <ClaudeApiKeyForm />}
         </>
       ) : auth.isError || state === "unavailable" ? (
         <Button

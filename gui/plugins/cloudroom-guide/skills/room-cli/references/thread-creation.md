@@ -109,10 +109,20 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
 - Stop a finished hidden worker with `room-cli thread stop <id>` to release its agent
   runtime promptly. Archive it first when it no longer belongs in active thread
   lists. Stop preserves the thread and supports a later resume.
-- Add remote execution machines from Settings → Machines. Its one-line
+- Add a remote execution machine, including a headless Linux server, from
+  Settings → Machines → Advanced → Remote hosts → Add a machine, or run
+  `room-cli machine create --provider manual`: it prints the same one-line
+  installer and waits until the machine connects. Run that installer on the
+  machine (over SSH for a headless server). `join-code` codes do not work
+  through Cloudroom Connect.
+  Signed out, first pick **Manual** under Connection method and save an HTTPS address the target can reach.
+  Run `room-cli machine create --provider manual` on the computer running the Cloudroom server; an enrolled host can't create machines (it gets HTTP 401 or 403).
+  The target needs Node.js 22.19 or newer and npm on `PATH`.
+  When the server is paired with Cloudroom Connect, the
   installer stores the machine's Cloudroom Connect credential locally and configures
   both the daemon protocol and agent-launched `room-cli` CLI to reach this Mac
-  through cloudroom.run; removing the machine revokes it. It uses
+  through cloudroom.run; removing the machine revokes it. With **Manual**, the
+  installer uses the saved server address instead. It uses
   the server's exact `/install/room-runtime.tgz` artifact and never falls back to npm. It installs under the enrollment's cloudroom data directory, without
   `sudo` or a global npm configuration, and enables daemon `--auto-update`.
   Newer protocol mismatches update that private install with a persisted

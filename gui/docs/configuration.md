@@ -206,7 +206,13 @@ modifier shortcut on Windows and Linux. Existing saved preferences are preserved
 Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
-The "Streamer mode" toggle in Settings → General hides every `customModels`
+The "Streamer mode" toggle in Settings → General hides private things on screen
+while you record or share your screen: API keys, emails, IP addresses, and your
+own list under "Also hide" (kept on this computer). A hidden value shows what it
+is, like "API key", and a click copies the real one. Only what is drawn changes.
+It does not cover images, PDFs, the terminal, or the built-in browser.
+
+It also hides every `customModels`
 entry from `~/.bb/config.json`, and every listed model that isn't public yet, in
 all model lists: the web and mobile pickers, `bb provider models`, and
 `sdk.providers.models`. Turn it on before a screen share so a private or
@@ -541,34 +547,20 @@ OpenCode agents; set the default agent in the OpenCode config instead.
 
 ## Agent Instructions
 
-bb can inject user-level and workspace-level agent instructions into every
-provider-backed thread's system prompt, alongside the skills convention.
+When a Local thread starts a provider session, Cloudroom appends user and
+workspace instructions to the system prompt after any plugin instructions.
 
-For user-level defaults across projects, create `AGENTS.md` in the bb data dir:
+1. `<dataDir>/AGENTS.md` sets defaults across projects. The packaged app uses
+   `~/.gui-cloudroom/AGENTS.md` by default.
+2. `<workspace>/.cloudroom/AGENTS.md` adds repo-specific instructions.
+   If it's missing, Cloudroom falls back to `<workspace>/.bb/AGENTS.md`.
 
-```
-<dataDir>/AGENTS.md
-```
+This applies to all providers. Empty or whitespace-only files add no instructions.
 
-For repo-specific guidance in Local threads, create `.bb/AGENTS.md` at the
-workspace root (`.cloudroom/AGENTS.md` is read first when present):
-
-```
-<workspace>/.bb/AGENTS.md
-```
-
-The file contents are appended alongside enabled plugin instructions when a
-provider session starts, so the guidance applies regardless of which provider
-runs. When both files exist, `<dataDir>/AGENTS.md` is appended first and
-`<workspace>/.bb/AGENTS.md` second. An empty or whitespace-only file is treated
-as absent.
-
-No agent loads `.bb/AGENTS.md` natively, and provider-native instruction files
-(`CLAUDE.md` for Claude Code, a repo-root `AGENTS.md` for Codex) remain
-provider-specific. bb reads the files above itself and injects them, so use them
-for guidance you want every bb thread to receive regardless of provider.
-Cloud threads never read the workspace file or workspace skills;
-run `room-cli guide agent-configuration` on the desktop for the files they use.
+For Cloud threads, Cloudroom skips these files and workspace skills in
+`.cloudroom/` and `.bb/`. For project instructions, commit the harness's own
+file at the repo root (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex).
+Run `room-cli guide agent-configuration` on the desktop for details.
 
 ## Skills
 

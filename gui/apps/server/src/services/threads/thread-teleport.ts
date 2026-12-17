@@ -2,6 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { createEventId, events, getProject, getThread } from "@cloudroom/db";
 import {
+  DIRECTOR_PLUGIN_ID,
   THREAD_TELEPORT_LOCAL_OPERATION,
   threadScope,
   type TeleportProgress,
@@ -292,6 +293,16 @@ export async function handleCloudAgentTeleportToLocal(
       THREAD_TELEPORT_LOCAL_OPERATION,
       "failed",
       "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
+    );
+    return;
+  }
+  if (thread.originPluginId === DIRECTOR_PLUGIN_ID) {
+    appendTeleportOperation(
+      deps,
+      thread,
+      THREAD_TELEPORT_LOCAL_OPERATION,
+      "failed",
+      "The Director thread can't be teleported. Use Reset chat in Director settings to start a fresh Director.",
     );
     return;
   }

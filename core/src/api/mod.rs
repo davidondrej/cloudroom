@@ -1533,11 +1533,12 @@ struct Model {
     request_id: String,
     #[serde(default)]
     idle_only: bool,
-    model: String,
+    model: Option<String>,
     reasoning: Option<String>,
 }
 
-/// The user's model pick: the session runs it from its next turn, whoever sends it (`set_model`).
+/// The user's model pick (`set_model`), or an effort alone (`set_effort`): the session runs it from its next turn,
+/// whoever sends it.
 async fn model(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
@@ -1554,11 +1555,16 @@ async fn model(
     } else {
         Some(
             manager
-                .check_model_switch(&id, &body.model, body.reasoning.as_deref())
+                .check_model_switch(&id, body.model.as_deref(), body.reasoning.as_deref())
                 .await?,
         )
     };
-    let mut input = json!({"model":body.model,"reasoning":reasoning});
+    // An effort alone is saved with the session's model, so an older Core that reads it back keeps that model.
+    let model = match body.model {
+        Some(model) => Some(model),
+        None => manager.session(&id).await?.model,
+    };
+    let mut input = json!({"model":model,"reasoning":reasoning});
     if body.idle_only {
         input["idle_only"] = json!(true);
     }

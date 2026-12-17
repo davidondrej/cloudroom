@@ -91,13 +91,17 @@ export class CloudThreadStates {
   private writing: Promise<void> | null = null;
   private dirty = false;
   readonly ready: Promise<void>;
+  /** The saved states were read, or none were ever saved. Until then (or on any other read error) a caller can't know a
+   *  thread never had a session (#3783). */
+  loaded = false;
   constructor(private readonly path: string) {
     this.ready = readFile(path, "utf8").then((text) => {
       for (const [id, state] of Object.entries(z.record(z.string(), z.unknown()).parse(JSON.parse(text)))) {
         const parsed = stateSchema.safeParse(state);
         if (parsed.success && !this.states.has(id)) this.states.set(id, parsed.data);
       }
-    }, () => {});
+      this.loaded = true;
+    }, (error: NodeJS.ErrnoException) => { this.loaded = error.code === "ENOENT"; });
   }
   get(threadId: string): CloudThreadState | undefined { return this.states.get(threadId); }
   set(threadId: string, state: CloudThreadState | null): void {

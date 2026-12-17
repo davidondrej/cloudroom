@@ -16,7 +16,8 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   // An idle thread's queue hides prompts still being sent, e.g. while a stopped thread's sandbox wakes (#4202).
   const idle = !["active", "pending", "starting"].includes(rt.host.getThread(threadId)?.status ?? "");
   for (const item of allCommands) {
-    if (item.state === "sending") pendingDelivery++;
+    // A model or effort pick isn't work: it may wait days for the next wake.
+    if (item.state === "sending" && item.command !== "model") pendingDelivery++;
     if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) {
       prompts.push(item);
       if (idle && item.state === "sending") undelivered++;

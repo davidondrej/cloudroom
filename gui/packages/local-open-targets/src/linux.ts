@@ -14,6 +14,7 @@ import {
   type WorkspaceOpenTargetRuntime,
 } from "./system.js";
 import { localShellArgs, remoteSshArgs } from "./terminal.js";
+import { assertSafeWindowsDefaultOpenPath } from "./windows.js";
 
 type Runtime = WorkspaceOpenTargetRuntime;
 
@@ -27,6 +28,85 @@ interface DesktopApp {
 export const DESKTOP_PREFIX = "desktop-app:";
 const WORKSPACE_CATEGORIES = ["FileManager", "TerminalEmulator", "TextEditor"];
 const TERMINALS = ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"];
+const LINUX_LAUNCHABLE_EXTENSIONS = new Set([
+  "appimage",
+  "bash",
+  "bat",
+  "cmd",
+  "command",
+  "csh",
+  "deb",
+  "desktop",
+  "exe",
+  "fish",
+  "flatpak",
+  "flatpakref",
+  "flatpakrepo",
+  "hta",
+  "jar",
+  "jnlp",
+  "kdelnk",
+  "ksh",
+  "lnk",
+  "msi",
+  "ps1",
+  "rpm",
+  "run",
+  "sh",
+  "snap",
+  "url",
+  "vbs",
+  "webloc",
+  "xdgapp",
+  "zsh",
+]);
+// Types `gio open` hands to an app runner, installer, or location handler instead of a viewer.
+const LINUX_LAUNCHABLE_TYPES = new Set([
+  "application/vnd.appimage",
+  "application/vnd.debian.binary-package",
+  "application/vnd.flatpak",
+  "application/vnd.flatpak.ref",
+  "application/vnd.flatpak.repo",
+  "application/vnd.microsoft.portable-executable",
+  "application/vnd.snap",
+  "application/x-appimage",
+  "application/x-csh",
+  "application/x-deb",
+  "application/x-desktop",
+  "application/x-executable",
+  "application/x-iso9660-appimage",
+  "application/x-java-archive",
+  "application/x-java-jnlp-file",
+  "application/x-ms-dos-executable",
+  "application/x-ms-ne-executable",
+  "application/x-ms-shortcut",
+  "application/x-msdownload",
+  "application/x-msi",
+  "application/x-mswinurl",
+  "application/x-pie-executable",
+  "application/x-redhat-package-manager",
+  "application/x-rpm",
+  "application/x-sharedlib",
+  "application/x-shellscript",
+]);
+
+function assertSafeLinuxDefaultOpenPath(targetPath: string): void {
+  const name = path.basename(targetPath);
+  if (/[\u0000-\u001f\u007f]/u.test(targetPath)) {
+    fail(
+      "path_not_openable",
+      `Can't open ${name}: path contains unsupported characters.`,
+    );
+  }
+  const dot = name.lastIndexOf(".");
+  const ext = dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+  if (ext !== "" && LINUX_LAUNCHABLE_EXTENSIONS.has(ext)) {
+    fail(
+      "path_not_openable",
+      `Can't open ${name}: it's an app, a program, or a location file.`,
+    );
+  }
+}
 
 async function firstExecutable(candidates: string[], runtime: Runtime) {
   for (const candidate of candidates) {
@@ -35,12 +115,91 @@ async function firstExecutable(candidates: string[], runtime: Runtime) {
   return null;
 }
 
+// `gio open` takes the app from the file's name when it has a known extension, as GNOME does.
+// `xdg-open` outside GNOME, KDE, and Xfce takes it from the content, which an agent controls: a
+// `chart.png` holding a script goes to the app for scripts. So Default App never uses it.
 export async function defaultOpener(runtime: Runtime) {
   if (runtime.platform !== "linux") return null;
-  return firstExecutable(
-    isWsl(runtime) ? ["wslview", "xdg-open"] : ["xdg-open"],
+  const exe = await firstExecutable(
+    isWsl(runtime) ? ["wslview", "gio"] : ["gio"],
     runtime,
   );
+  return exe === null
+    ? null
+    : { file: exe, args: exe === "gio" ? ["open"] : [] };
+}
+
+// A file with no extension, or one gio doesn't know, makes `gio open` pick the app from the
+// content, which an agent controls: `payload` holding a script goes to the app for scripts. So ask
+// gio which type it sees for the exact path `gio open` gets (gio guesses from that path's name, so
+// a `payload` link to `chart.png` sniffs the content), and refuse apps, programs, and location
+// files. Paths here have no line breaks, so a file name can't fake the type line.
+async function assertSafeGioContentType(
+  targetPath: string,
+  runtime: Runtime,
+): Promise<void> {
+  const { stdout } = await runtime
+    .execFile(
+      "gio",
+      ["info", "-a", "standard::content-type", "--", targetPath],
+      // gio translates its headings, never the attribute names.
+      { env: { ...runtime.env, LANGUAGE: "C", LC_ALL: "C" } },
+    )
+    .catch(() => ({ stdout: "" }));
+  const type = /^\s+standard::content-type:\s*(\S+)\s*$/mu.exec(stdout)?.[1];
+  if (type === undefined) {
+    fail(
+      "path_not_openable",
+      `Can't open ${path.basename(targetPath)}: can't tell what kind of file it is.`,
+    );
+  }
+  if (
+    LINUX_LAUNCHABLE_TYPES.has(type.toLowerCase()) ||
+    type.toLowerCase().startsWith("application/vnd.flatpak")
+  ) {
+    fail(
+      "path_not_openable",
+      `Can't open ${path.basename(targetPath)}: it's an app, a program, or a location file.`,
+    );
+  }
+}
+
+export async function defaultAppInvocation(
+  existing: ExistingPath,
+  runtime: Runtime,
+): Promise<Invocation> {
+  const opener =
+    (await defaultOpener(runtime)) ??
+    fail("target_unavailable", "Default app opener is unavailable");
+  // Folders open in the file manager, so their names don't matter (`next.js/` is a folder).
+  if (existing.type === "file") {
+    const check =
+      opener.file === "wslview"
+        ? (targetPath: string) =>
+            assertSafeWindowsDefaultOpenPath(targetPath, runtime.env)
+        : assertSafeLinuxDefaultOpenPath;
+    check(existing.path);
+    let real: string;
+    try {
+      real = await fs.realpath(existing.path);
+    } catch {
+      fail(
+        "path_not_found",
+        `Open target path does not exist: ${existing.path}`,
+      );
+    }
+    if (real !== existing.path) {
+      check(real);
+    }
+    if (opener.file === "gio") {
+      await assertSafeGioContentType(existing.path, runtime);
+    }
+  }
+  return {
+    file: opener.file,
+    args: [...opener.args, existing.path],
+    env: runtime.env,
+  };
 }
 
 export async function fileManagerOpener(runtime: Runtime) {

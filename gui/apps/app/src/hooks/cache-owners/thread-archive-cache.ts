@@ -1,7 +1,7 @@
 import { isThreadRunning } from "@cloudroom/client-core";
 import { atom } from "jotai";
 import type { QueryClient } from "@tanstack/react-query";
-import type { ThreadListEntry, ThreadWithRuntime } from "@cloudroom/domain";
+import type { Thread, ThreadListEntry, ThreadWithRuntime } from "@cloudroom/domain";
 import { threadQueryKey, threadsQueryKey } from "../queries/query-keys";
 import {
   applyToCachedSidebarNavigationThreads,
@@ -20,6 +20,23 @@ export const pendingArchiveFamiliesAtom = atom<readonly ReadonlySet<string>[]>(
 export const pendingArchiveIdsAtom = atom(
   (get) =>
     new Set(get(pendingArchiveFamiliesAtom).flatMap((family) => [...family])),
+);
+
+export interface ArchiveConfirmation {
+  thread: Thread;
+  runningCount: number;
+  familyIds: ReadonlySet<string>;
+}
+
+// Threads waiting on an Archive confirmation stay suppressed from auto-waking when rollback re-opens their pane.
+export const archiveConfirmationsAtom = atom<readonly ArchiveConfirmation[]>(
+  [],
+);
+export const archiveConfirmationIdsAtom = atom(
+  (get) =>
+    new Set(
+      get(archiveConfirmationsAtom).flatMap((item) => [...item.familyIds]),
+    ),
 );
 
 type CachedLiveThreadMatcher = (thread: ThreadListEntry) => boolean;

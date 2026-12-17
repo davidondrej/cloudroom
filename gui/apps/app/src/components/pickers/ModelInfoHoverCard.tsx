@@ -35,6 +35,18 @@ function formatCents(credits: number): string {
   return Number.isInteger(cents) ? `${cents}` : cents.toFixed(1);
 }
 
+/** Compact single-number typical turn estimate (e.g. "~3 cr", "<1 cr") for model rows and dropdown menus. */
+export function shortTurnCredits(
+  creditsPer1M: NonNullable<ModelInfo["creditsPer1M"]>,
+): string {
+  const raw =
+    creditsPer1M.input * 0.0018 +
+    creditsPer1M.output * 0.00075 +
+    (creditsPer1M.cachedInput ?? 0) * 0.005;
+  if (raw < 1) return "<1 cr";
+  return `~${Math.round(raw).toLocaleString("en-US")} cr`;
+}
+
 /** Rough typical coding turn (~1.8k–5.4k new input, ~0.75k–2.25k output, ~5k–15k cached input). */
 function typicalTurnEstimate(
   creditsPer1M: NonNullable<ModelInfo["creditsPer1M"]>,

@@ -1,6 +1,6 @@
 ---
 name: cyber-scan
-description: Scan the user's computer and active repos for security problems, show the findings, and suggest 2 loops that prevent them. Use when the Scans tab starts a Cyber scan or the user asks for one.
+description: Scan the user's active repos for security problems. Computer checks run only on macOS. Show the findings and suggest 2 preventive loops. Use when the Scans tab starts a Cyber scan or the user asks for one.
 ---
 
 # Cyber scan

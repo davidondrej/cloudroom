@@ -46,10 +46,8 @@ import {
   type TypeaheadConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
-import {
-  usePromptVoice,
-  type PromptVoiceTarget,
-} from "@/components/promptbox/usePromptVoice";
+import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
+import type { PromptVoiceTarget } from "@/hooks/useUnsentVoice";
 import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import {
@@ -149,7 +147,7 @@ export interface FollowUpComposerProps {
   steerActiveThreadOnEnter: boolean;
   submitMode: FollowUpSubmitMode;
   threadRuntimeDisplayStatus: ThreadRuntimeDisplayStatus;
-  /** Where voice text lands, and how it is sent, if the user leaves before transcription finishes. */
+  /** The chat voice recordings belong to: where their text lands, and how it is sent, after the user leaves. */
   voiceTarget?: PromptVoiceTarget;
 }
 

@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 206
+
+Streamer mode hides your secrets (2026-12-17)
+
+### Changes
+
+- Streamer mode hides API keys, passwords, emails, IP addresses, and your own list of words while you record or share your screen.
+- When a loop hits its plan limit, the next free agent takes over.
+- A voice message that fails to send stays in its own chat and retries by itself.
+- The Director can run on Uncensored models, and it keeps a more accurate record of its token usage.
+- Importing chats is faster and shows live progress for each app.
+- Local models pick a context size that fits your computer, and shrink it when memory runs out.
+- Cloudroom Agent is now just called Cloudroom, with a new icon.
+- Security fixes.
+
 ## 205
 
 Sandboxes grow while they run (2026-12-15)

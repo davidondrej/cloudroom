@@ -877,6 +877,24 @@ describe("latest timeline selection memo", () => {
     });
   });
 
+  it("keeps the live selection when an earlier snapshot is requested", () => {
+    withTestThread((testThread) => {
+      const earlier = append(testThread, startTurn(initialState()));
+      const head = append(testThread, [
+        agentToolCall("item/started", "turn-1", "agent-1"),
+      ]);
+      const read = (maxSeq: number) =>
+        expectWarmEqualsCold(
+          testThread,
+          { ...singleSegmentArgs, maxSeq },
+          String(maxSeq),
+        );
+      expect(read(head + 1).response.maxSeq).toBe(head);
+      expect(read(earlier).response.maxSeq).toBe(earlier);
+      expect(selectionWasReused(read(0).profile)).toBe(true);
+    });
+  });
+
   it("rebuilds a snapshot below the head without leaking later head state, and reuses at the head", () => {
     withTestThread((testThread) => {
       const state = initialState();

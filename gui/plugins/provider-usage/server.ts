@@ -43,6 +43,10 @@ const CLAUDE_MIN_GAP_MS = 5 * 60_000;
 const CLAUDE_POST_TURN_MIN_MS = 15_000;
 const CLAUDE_POST_TURN_MAX_MS = 45_000;
 const USAGE_UPDATED_EVENT = "usage-updated";
+// The Claude bridge's fixed words for a login that can't read usage (#4667). Only these exact words are kept and shown,
+// like a login state; every other error reads "Usage unavailable." as before.
+const CLAUDE_SIGN_IN_FOR_USAGE =
+  "This Claude login is a long-lived token that can't read usage. Sign in to Claude Code again (claude auth login) to see it.";
 const ACCOUNT_PROVIDERS = [
   "claude-code",
   "codex",
@@ -600,7 +604,17 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
       })
       .then((raw) => {
         const value = normalizeUsageMeasurement(raw);
-        if (value.usage.status === "error")
+        // A resource removed while its read ran keeps nothing.
+        if (!resourceMeta.has(key)) return value;
+        const before = measurements.get(key)?.value.usage;
+        const guidance =
+          value.usage.status === "error" &&
+          value.usage.message === CLAUDE_SIGN_IN_FOR_USAGE &&
+          !(
+            before?.status === "ok" &&
+            (before.windows.length > 0 || before.credits)
+          );
+        if (value.usage.status === "error" && !guidance)
           throw new Error("Usage could not be refreshed.");
         const observedAt = value.observedAt ?? Date.now();
         measurements.set(key, { value, loadedAt: Date.now() });
@@ -621,6 +635,12 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           persistTrajectory();
         }
         return value;
+      })
+      .catch((error: unknown) => {
+        // Guidance from an earlier read is stale once a read fails; it is the only error ever kept.
+        if (measurements.get(key)?.value.usage.status === "error")
+          measurements.delete(key);
+        throw error;
       })
       .finally(() => pending.delete(key));
     pending.set(key, { force, promise });
@@ -778,7 +798,11 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
       }
     }
     let evicted = false;
-    for (const key of [...measurements.keys()]) {
+    // Resources never measured are removed too, so a late reply for one keeps nothing.
+    for (const key of new Set([
+      ...measurements.keys(),
+      ...resourceMeta.keys(),
+    ])) {
       const owner = pluginIdFromKey(key);
       if (
         !keys.has(key) &&

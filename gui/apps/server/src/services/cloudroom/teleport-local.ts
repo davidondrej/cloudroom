@@ -22,7 +22,7 @@ import {
   threadPluginMetadata,
   threads,
 } from "@cloudroom/db";
-import { chatImagePaths, getHostPathComparisonKey, legacyChatFileCopySegments, PERSONAL_PROJECT_ID, THREAD_TELEPORT_LOCAL_OPERATION, threadScope, type PromptInput, type TeleportLocalStep, type Thread, COMPUTER } from "@cloudroom/domain";
+import { chatImagePaths, DIRECTOR_PLUGIN_ID, getHostPathComparisonKey, legacyChatFileCopySegments, PERSONAL_PROJECT_ID, THREAD_TELEPORT_LOCAL_OPERATION, threadScope, type PromptInput, type TeleportLocalStep, type Thread, COMPUTER } from "@cloudroom/domain";
 import { chatFileCopyPath, readRegularFile } from "@cloudroom/config/chat-file-copies";
 import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
 import { folderOpenerCommand, tarCommand } from "@cloudroom/process-utils";
@@ -178,6 +178,8 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     const hostId = thread.environmentId ? getEnvironment(deps.db, thread.environmentId)?.hostId : undefined;
     throw new ApiError(409, "teleport_unavailable", hostId && hostId === readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ? `This thread is already on this ${computer}.` : "This thread is not in Cloud.");
   }
+  if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
+    throw new ApiError(409, "teleport_unavailable", "The Director thread can't be teleported. Use Reset chat in Director settings to start a fresh Director.");
   if (!thread || thread.parentThreadId || thread.archivedAt || thread.deletedAt || !harness || !(harness in VM_SESSIONS))
     throw new ApiError(409, "teleport_unavailable", "Teleport to Local needs a Codex, Pi, Uncensored, Claude Code, opencode, Antigravity, or Cursor cloud parent thread.");
   const nativeId = getLastProviderThreadId(deps, threadId);

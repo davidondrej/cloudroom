@@ -373,10 +373,17 @@ export default async function plugin(room: RoomPluginApi) {
         ),
       ),
     );
-  const threadAccount = new Map<string, { id: string; key: string }>();
+  type ThreadAccount = { id: string; key: string; profile?: string };
+  const threadAccount = new Map<string, ThreadAccount>();
   // A helper call, such as thread naming, uses the account in use but has no thread to note.
-  const noteThreadAccount = (threadId: string | undefined, provider: Provider, id: string) => {
-    if (threadId !== undefined) threadAccount.set(threadId, { id, key: limitKey(provider, id) });
+  const noteThreadAccount = (
+    threadId: string | undefined,
+    provider: Provider,
+    id: string,
+  ) => {
+    const ran: ThreadAccount = { id, key: limitKey(provider, id) };
+    if (threadId !== undefined) threadAccount.set(threadId, ran);
+    return ran;
   };
   // A message that joins a running turn asks for the env again, but that turn keeps the Claude, Codex or Cursor it
   // began on until it ends. Only a new turn notes its thread, so a late limit stays the old account's (#1300).
@@ -858,8 +865,14 @@ export default async function plugin(room: RoomPluginApi) {
     const pending = pendingReads.get(key);
     if (pending && pending.mark === mark) {
       // Reload after a failure must get its own observation after the baseline.
-      if (pending.mode === "failure" && mode !== "failure")
-        return pending.done.then(() => refreshUsage(account, force, mode));
+      if (pending.mode === "failure" && mode !== "failure") {
+        const profile = local ? undefined : account.profile;
+        return pending.done.then(() => {
+          // Sign in again already starts a read for the replacement profile.
+          if (!local && account.profile !== profile) return;
+          return refreshUsage(account, force, mode);
+        });
+      }
       if (pending.mode === mode || !force) return pending.done;
     }
     const previous = usage.get(id);
@@ -1580,6 +1593,8 @@ export default async function plugin(room: RoomPluginApi) {
     existing.tier = account.tier ?? existing.tier;
     existing.profile = state.profile;
     existing.org = account.orgId;
+    // Discard the old login's pending result so the new login gets its own check.
+    pendingReads.delete(limitKey("claude-code", existing.id));
     if (old) void dropProfile(old);
     // The new login replaces the rejected one: its error clears now, not at the next usage read.
     const seen = usage.get(existing.id);
@@ -2424,7 +2439,7 @@ export default async function plugin(room: RoomPluginApi) {
       const threadId = await newTurn(context.threadId);
       await refreshMac();
       const id = current("claude-code");
-      noteThreadAccount(threadId, "claude-code", id);
+      const ran = noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
       const reason = `Cloudroom account ${account?.email ?? account?.id ?? mac?.email ?? LOCAL}`;
       // A token-only account works on any machine, so it never waits for host-id (#2758).
@@ -2440,6 +2455,8 @@ export default async function plugin(room: RoomPluginApi) {
       }
       // Remote machines lack this computer's profile folders, so send the saved 1-year token instead.
       const remote = await onAnotherMachine(context.hostId);
+      // Sign in again replaces the profile and paired machines' token together.
+      if (account?.profile) ran.profile = account.profile;
       if (remote) {
         const tokenId = account ? account.id : macCloudReady() ? LOCAL : null;
         const secret = tokenId ? await readSecret(tokenId).catch(() => null) : null;
@@ -2455,8 +2472,8 @@ export default async function plugin(room: RoomPluginApi) {
         return [];
       }
       noteOwnLogin(threadId, false);
-      if (account?.profile) {
-        const profile = profilePath(account.profile);
+      if (ran.profile) {
+        const profile = profilePath(ran.profile);
         await prepareProfile(profile).catch((error: unknown) =>
           room.log.warn(
             `Claude account folder not refreshed: ${error instanceof Error ? error.message : String(error)}`,
@@ -2534,6 +2551,7 @@ export default async function plugin(room: RoomPluginApi) {
   room.events.on("turn.failed", async (event) => {
     const category = event.errorInfo?.category;
     if (category !== "rate-limit" && category !== "unauthorized") return;
+    const observed = threadAccount.get(event.threadId);
     const thread = await room.sdk.threads
       .get({ threadId: event.threadId })
       .catch(() => null);
@@ -2541,11 +2559,11 @@ export default async function plugin(room: RoomPluginApi) {
     // expired and could not be refreshed"): that login needs Sign in again (#1979). Cloud threads use the one-year
     // token, and an organization block is no login problem.
     if (category === "unauthorized") {
-      const account = accounts.find(
-        (entry) => entry.id === threadAccount.get(event.threadId)?.id,
-      );
+      const account = accounts.find((entry) => entry.id === observed?.id);
       if (
         account &&
+        // Sign in again replaces the profile but keeps the account id.
+        (!account.profile || account.profile === observed?.profile) &&
         event.errorInfo?.providerCode !== "oauth_org_not_allowed" &&
         thread?.providerId === "claude-code" &&
         thread.executionTarget !== "cloud" &&
@@ -2562,7 +2580,6 @@ export default async function plugin(room: RoomPluginApi) {
     // The machine's own login hit its limit: no account here is limited, and no switch here moves the thread.
     if (onOwnLogin(thread)) return;
     // Local turns started before plugin startup have no known account. Cloud uses the selected login.
-    const observed = threadAccount.get(event.threadId);
     const ran = observed?.key.startsWith(`${provider.data}:`) ? observed : undefined;
     const used = ran?.id ?? current(provider.data);
     // Cloud Antigravity only matches the desktop pick once Cloud confirmed following it.

@@ -1032,7 +1032,11 @@ impl Adapter for Protocol {
                         && self.thinking.is_empty()
                     {
                         self.agy_pending.push_str(text);
-                        if !antigravity::NOT_FOUND.starts_with(self.agy_pending.trim()) {
+                        let pending = self.agy_pending.trim();
+                        if !antigravity::RETRIED
+                            .iter()
+                            .any(|(notice, _)| notice.starts_with(pending))
+                        {
                             self.flush_agy_prefix(state, &mut events);
                         }
                     } else {
@@ -1165,8 +1169,11 @@ impl Adapter for Protocol {
             && value.get("id") == self.prompt.as_ref()
         {
             let mut stop = value["result"]["stopReason"].as_str();
-            let not_found = self.agy_pending.trim() == antigravity::NOT_FOUND;
-            if not_found {
+            let pending = self.agy_pending.trim();
+            let refused = antigravity::RETRIED
+                .iter()
+                .find(|(notice, _)| *notice == pending);
+            if refused.is_some() {
                 self.agy_pending.clear();
                 // Stop can land between the warning and agy's normal end_turn.
                 if self.closing || self.cancel.is_some() {
@@ -1234,8 +1241,10 @@ impl Adapter for Protocol {
                     events.push(limited);
                 } else if agy_notice {
                     notice = antigravity::verify_error(&state.last_text);
-                } else if not_found && stop == Some("end_turn") {
-                    notice = Some(antigravity::NOT_FOUND_ERROR.to_owned());
+                } else if let Some((_, error)) = refused
+                    && stop == Some("end_turn")
+                {
+                    notice = Some((*error).to_owned());
                 }
                 // agy's executor errors end the turn the same way, even after earlier tool calls.
                 if notice.is_none()

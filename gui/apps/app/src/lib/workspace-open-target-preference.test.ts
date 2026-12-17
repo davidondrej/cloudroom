@@ -152,14 +152,38 @@ describe("resolvePreferredWorkspaceOpenFileTarget", () => {
     ).toBe(vscodeTarget);
   });
 
-  it("uses Default App for source files when a stored target is unavailable", () => {
+  it("uses Default App for documents when a stored target is unavailable", () => {
     expect(
       resolvePreferredWorkspaceOpenFileTarget({
-        path: "/tmp/src/file.ts",
+        path: "/tmp/report.pdf",
         preferredTargetId: "removed-editor",
         targets: [vscodeTarget, defaultAppTarget],
       }),
     ).toBe(defaultAppTarget);
+  });
+
+  it("uses Default App only for documents, and keeps a saved app", () => {
+    const kateTarget: WorkspaceOpenTarget = {
+      ...defaultAppTarget,
+      id: "desktop-app:org.kde.kate.desktop",
+      kind: "native-app",
+      label: "Kate",
+    };
+    const resolve = (path: string, preferredTargetId: string | null) =>
+      resolvePreferredWorkspaceOpenFileTarget({
+        path,
+        preferredTargetId,
+        targets: [defaultAppTarget, vscodeTarget, kateTarget],
+      });
+
+    // A saved Default App, a saved app that is gone, or no choice at all: a script goes to the
+    // editor, and a picture still opens in the OS's app.
+    for (const preferredTargetId of ["default-app", "removed-editor", null]) {
+      expect(resolve("/tmp/src/run.sh", preferredTargetId)).toBe(vscodeTarget);
+      expect(resolve("/tmp/chart", preferredTargetId)).toBe(vscodeTarget);
+    }
+    expect(resolve("/tmp/chart.png", "default-app")).toBe(defaultAppTarget);
+    expect(resolve("/tmp/src/main.ts", kateTarget.id)).toBe(kateTarget);
   });
 
   it("prefers editors for line-targeted opens even when the extension is viewable", () => {

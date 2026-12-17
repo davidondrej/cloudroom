@@ -8,13 +8,13 @@ import { z } from "zod";
 const VERSION = String.raw`[\s._-]*(\d+)(?:[._-](\d)(?!\d))?`;
 
 /** Each family with the version that was newest when this shipped, and the harness that gets new versions first.
- *  Sonnet and Gemini Carbon are allowed (David, 2026-11-27); `pick: false` keeps them off the buttons (Claude's call). */
+ *  `pick: false` is allowed but not recommended, so it gets no button: GPT Sol (David, 2026-12-16), Sonnet and Gemini Carbon (Claude's call). */
 const FAMILIES = [
   { pattern: new RegExp(`opus${VERSION}`, "i"), floor: 5.5, home: "claude-code", pick: true },
   { pattern: new RegExp(`gpt${VERSION}[\\s._-]*astra`, "i"), floor: 6.2, home: "codex", pick: true },
   { pattern: new RegExp(`fable${VERSION}`, "i"), floor: 5.2, home: "claude-code", pick: true },
   { pattern: new RegExp(`gemini${VERSION}[\\s._-]*neon`, "i"), floor: 4, home: "acp-antigravity", pick: true },
-  { pattern: new RegExp(`gpt${VERSION}[\\s._-]*sol(?![a-z])`, "i"), floor: 6.2, home: "codex", pick: true },
+  { pattern: new RegExp(`gpt${VERSION}[\\s._-]*sol(?![a-z])`, "i"), floor: 6.2, home: "codex", pick: false },
   { pattern: new RegExp(`sonnet${VERSION}`, "i"), floor: 5.5, home: "claude-code", pick: false },
   { pattern: new RegExp(`gemini${VERSION}[\\s._-]*carbon`, "i"), floor: 4, home: "acp-antigravity", pick: false },
 ] as const;
@@ -73,7 +73,7 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
     return known?.family === family && known.version >= (newest.get(family) ?? 0);
   };
   const current = read(agent.model);
-  const problem = current === null ? "weak" : isNewest(agent.model, current.family) ? null : "old";
+  const problem = agent.providerId === "uncensored" ? null : current === null ? "weak" : isNewest(agent.model, current.family) ? null : "old";
   const listed = lists.get(agent.providerId)?.find(({ id, model }) => id === agent.model || model === agent.model);
   // Each family's newest model, from its own harness first, then from the Director's harness. The shortest id skips "[1m]", "-fast" and "-batch".
   const picks = FAMILIES.filter(({ pick }) => pick).flatMap((family) => {
@@ -116,7 +116,7 @@ export function pickDefaultAgent(readyProviders: readonly string[], lists: Reado
   );
   const picked = candidates[0];
   if (picked) return { providerId: picked.providerId, model: picked.model, reasoningLevel: effort(picked.item) };
-  const providerId = ready.find((id) => VERIFIED_AUTH.has(id)) ?? ready[0]!;
+  const providerId = ready.includes("uncensored") ? "uncensored" : ready.find((id) => VERIFIED_AUTH.has(id)) ?? ready[0]!;
   const models = lists.get(providerId)!;
   const fallback = models.find((item) => item.isDefault) ?? models[0]!;
   return { providerId, model: fallback.model || fallback.id, reasoningLevel: effort(fallback) };

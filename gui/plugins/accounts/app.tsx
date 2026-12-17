@@ -36,7 +36,7 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -233,13 +233,13 @@ function AccountRow({
       window.resetsAt >= (account.limitedUntil ?? 0) - 60_000,
   );
   const [editing, setEditing] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const local = account.id === LOCAL;
   // A name belongs to a login, so "This Mac" needs one to be named.
   const renamable = !local || account.email !== null;
   // Only Claude reads this computer's login directly from `~/.claude.json`; Cursor offline and Codex API-key logins can have no email.
   const localSignedOut = local && provider === "claude-code" && account.email === null;
-  // Privacy mode hides emails. A name the user wrote stays.
+  // Streamer mode hides emails. A name the user wrote stays.
   const real = account.name ?? fallbackName(account, index, computer);
   const fallback = hideEmail(fallbackName(account, index, computer), privacy);
   const name = hideEmail(real, privacy);
@@ -493,7 +493,7 @@ const EMAIL_PART = /([\w.+-]+@[\w-]+(?:\.[\w-]+)+)/g;
 const EMAIL_PILL =
   "mx-0.5 inline-block rounded bg-foreground/[0.10] px-1.5 py-px font-medium text-foreground";
 
-// Splits an error message on email addresses so each email stands out in a subtle pill and still respects Privacy mode.
+// Splits an error message on email addresses so each email stands out in a subtle pill and still respects Streamer mode.
 function EmailPills({ text, privacy }: { text: string; privacy: boolean }) {
   return text.split(EMAIL_PART).map((part, index) =>
     index % 2 === 1 ? (
@@ -545,7 +545,7 @@ function SignInRow({
     remoteBlocked ? `Open Cloudroom on your ${computer.name} to sign in to Claude.` : null,
   );
   const [copied, setCopied] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
 
   useEffect(() => {
     if (remoteBlocked) return;
@@ -799,7 +799,7 @@ function CodeRow({
   close: () => void;
 }) {
   const navigate = useRoomNavigate();
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const [session, setSession] = useState<{ id: string; url: string } | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -949,7 +949,7 @@ function AccountsSection({
   // The account being switched to, and the one a finished switch names for a few seconds.
   const [picking, setPicking] = useState<string | null>(null);
   const [switched, setSwitched] = useState<string | null>(null);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const [loadError, setLoadError] = useState<string | null>(null);
   const latest = useRef(0);
   const load = useCallback(async (mode?: "stale" | "manual") => {
@@ -1331,7 +1331,7 @@ function AccountsPage() {
     const timer = window.setInterval(() => tick((count) => count + 1), 60_000);
     return () => window.clearInterval(timer);
   }, []);
-  const [privacy, setPrivacy] = usePrivacyMode();
+  const [privacy, setPrivacy] = useStreamerMode();
   // Rows name the computer Cloudroom runs on by its own OS, not this browser's: a Mac can show a Windows PC's page.
   // A failed read keeps this browser's guess; the next visit asks again.
   const sdk = useSdk();
@@ -1345,7 +1345,7 @@ function AccountsPage() {
     );
     return () => abort.abort();
   }, [sdk]);
-  // The user's own order of the harnesses, kept in the app's storage like Privacy mode.
+  // The user's own order of the harnesses, kept in the app's storage like Streamer mode.
   const [order, setOrder] = useState<string[]>(() => {
     try {
       return window.localStorage.getItem(ORDER_KEY)?.split(",") ?? [];
@@ -1417,7 +1417,7 @@ function AccountsPage() {
           <Icon name="RotateCcw" className={checking ? "motion-safe:animate-spin" : undefined} />
         </Button>
         <label className="flex cursor-pointer items-center gap-2">
-          Privacy mode
+          Streamer mode
           <Switch checked={privacy} onCheckedChange={setPrivacy} />
         </label>
       </div>

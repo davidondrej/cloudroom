@@ -933,3 +933,67 @@ for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[tokio::test]
+async fn a_codex_account_switch_restarts_an_idle_agent_but_a_token_refresh_does_not() {
+    // #4068: `codex app-server` keeps the account it started with and skips reloading another account's login.
+    let (dir, config) = fixture();
+    let auth_path = dir.0.join(".codex/auth.json");
+    let login = |account: &str, token: &str| {
+        let auth =
+            format!(r#"{{"tokens":{{"refresh_token":"{token}","account_id":"{account}"}}}}"#);
+        fs::write(&auth_path, auth).unwrap();
+    };
+    login("fake-account-a", "fake-1");
+    let (handle, _events) = runtime::Handle::spawn_guarded(
+        &config,
+        runtime::Kind::Codex,
+        None,
+        false,
+        false,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    login("fake-account-a", "fake-2");
+    assert!(!handle.login_changed(&config));
+    // A file briefly missing or half-written is unknown, not a switch.
+    fs::remove_file(&auth_path).unwrap();
+    assert!(!handle.login_changed(&config));
+    fs::write(&auth_path, "{\"tokens\":").unwrap();
+    assert!(!handle.login_changed(&config));
+    login("fake-account-a", "fake-3");
+    assert!(!handle.login_changed(&config));
+    // The agent owns the file: a FIFO, a device link, or a huge file is unknown and never blocks Core.
+    fs::remove_file(&auth_path).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&auth_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!handle.login_changed(&config));
+    fs::remove_file(&auth_path).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &auth_path).unwrap();
+    assert!(!handle.login_changed(&config));
+    fs::remove_file(&auth_path).unwrap();
+    let huge = format!(
+        r#"{{"tokens":{{"account_id":"fake-account-b"}},"pad":"{}"}}"#,
+        "x".repeat(70_000)
+    );
+    fs::write(&auth_path, huge).unwrap();
+    assert!(!handle.login_changed(&config));
+    login("fake-account-b", "fake-4");
+    assert!(handle.login_changed(&config));
+    handle.request_shutdown();
+}
+
+#[test]
+fn process_exited_tells_a_live_pid_from_a_reaped_one() {
+    assert!(!runtime::process_exited(std::process::id()));
+    let mut child = Command::new("/bin/true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    assert!(runtime::process_exited(pid));
+}

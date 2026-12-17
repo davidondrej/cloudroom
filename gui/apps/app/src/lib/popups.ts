@@ -9,7 +9,7 @@ export type Popup = (typeof ORDER)[number];
 type Detail = "starred" | "opened" | "already" | "migrated";
 export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
-export type Strike = { at: number; label: string; detail: string };
+export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
 type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };

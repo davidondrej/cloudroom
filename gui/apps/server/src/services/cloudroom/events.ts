@@ -90,6 +90,11 @@ function lastStartedTurn(db: DbQueryConnection, threadId: string): string | null
   return db.select({ turnId: events.turnId }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "turn/started"))).orderBy(desc(events.sequence)).limit(1).get()?.turnId ?? null;
 }
 
+// A request Codex took into the turn already running has no turn/started of its own: that running turn owns it (#2022).
+function owningTurn(db: DbQueryConnection, threadId: string, turnId: string): string | null {
+  return turnStarted(db, threadId, turnId) ? turnId : lastStartedTurn(db, threadId);
+}
+
 const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (completed:|was interrupted\.|failed or)/;
 
 function childNotice(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
@@ -411,8 +416,11 @@ export function projectRecords(
       }
       if (receipt.command === "steer" && receipt.state === "completed" && previous?.command === "steer" && saved.nativeId && !requestedTurns(tx, threadId).has(roomRequestId(previous.id))) {
         const target = z.object({ target_request_id: z.string() }).parse(JSON.parse(previous.input)).target_request_id;
-        emit(promptRequestedEvent(tx, saved, previous, target));
-        emit({ threadId, providerThreadId: saved.nativeId, scope: turnScope(target), type: "turn/input/accepted", clientRequestId: roomRequestId(previous.id) });
+        // Codex may never start the target turn (a child's notice it took into the running turn): history must still restore (#4703).
+        // The request names the same turn as the acceptance, or the timeline shows the steer as an editable message.
+        const accepted = owningTurn(tx, threadId, target);
+        emit(promptRequestedEvent(tx, saved, previous, accepted ?? target));
+        if (accepted) emit({ threadId, providerThreadId: saved.nativeId, scope: turnScope(accepted), type: "turn/input/accepted", clientRequestId: roomRequestId(previous.id) });
       }
     }
     if (record.kind === "receipt" && data.command === "rewind" && data.state === "accepted") saveStatus(tx, threadId, "starting");
@@ -660,7 +668,7 @@ export function projectRecords(
         const { method, params = {} } = parsed.data;
         // A follow-up can own saved.turnId before its turn starts while the turn before it still runs (shown idle
         // meanwhile, or taken by Codex into that turn): that turn's output stays with it, never dropped (#2022).
-        if (codexTurn?.request !== saved.turnId) codexTurn = { request: saved.turnId, turn: turnStarted(tx, threadId, saved.turnId) ? saved.turnId : lastStartedTurn(tx, threadId) };
+        if (codexTurn?.request !== saved.turnId) codexTurn = { request: saved.turnId, turn: owningTurn(tx, threadId, saved.turnId) };
         const turn = method === "turn/started" ? saved.turnId : codexTurn.turn;
         const late = !turn && method !== "error" && !method.startsWith("thread/goal/");
         if ((!params.threadId || params.threadId === saved.nativeId) && !late) {

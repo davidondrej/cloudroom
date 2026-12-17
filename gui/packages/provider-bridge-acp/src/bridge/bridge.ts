@@ -96,6 +96,7 @@ import {
   type AcpSessionParams,
   type AcpSkillRoot,
 } from "../session-params.js";
+import { ANTIGRAVITY_VERIFY_NOTICE } from "../antigravity.js";
 import { buildCursorParameterizedModelCatalog } from "../cursor-model-selection.js";
 import {
   acpInstallerCommand,
@@ -200,6 +201,15 @@ interface AcpThreadSession {
   translator: AcpDeltaTranslator;
   contextEstimate: AcpContextEstimate | undefined;
   lastExactContextWindow: number | undefined;
+  tokenTotals?: {
+    totalTokens: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    cacheReadInputTokens: number;
+    cacheWriteInputTokens: number;
+    outputTokens: number;
+    reasoningOutputTokens: number;
+  };
   model: string | undefined;
   configOptions: readonly AcpConfigOption[] | undefined;
   models: AcpSessionModels | undefined;
@@ -408,6 +418,49 @@ function emitContextEstimate(session: AcpThreadSession): void {
       estimated: true,
       attach: "open",
     },
+  ]);
+}
+
+/** Emits Antigravity's per-turn prompt usage (`result.usage`) as running `thread/tokenUsage/updated` totals (matching Cloud Core). */
+function emitPromptUsage(session: AcpThreadSession, result: Record<string, unknown>): void {
+  if (session.dialect.id !== "antigravity") return;
+  const raw = result["usage"];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const rec = raw as Record<string, unknown>;
+  const u = (k: string) => (typeof rec[k] === "number" && Number.isFinite(rec[k]) && rec[k] >= 0 ? rec[k] : 0);
+  const totalTokens = u("totalTokens");
+  if (totalTokens <= 0) return;
+  const cached = u("cachedReadTokens");
+  const last = {
+    totalTokens,
+    inputTokens: u("inputTokens") + cached,
+    cachedInputTokens: cached,
+    cacheReadInputTokens: cached,
+    cacheWriteInputTokens: u("cachedWriteTokens"),
+    outputTokens: u("outputTokens"),
+    reasoningOutputTokens: u("thoughtTokens"),
+  };
+  const prev = session.tokenTotals ?? {
+    totalTokens: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+  };
+  const total = {
+    totalTokens: prev.totalTokens + last.totalTokens,
+    inputTokens: prev.inputTokens + last.inputTokens,
+    cachedInputTokens: prev.cachedInputTokens + last.cachedInputTokens,
+    cacheReadInputTokens: prev.cacheReadInputTokens + last.cacheReadInputTokens,
+    cacheWriteInputTokens: prev.cacheWriteInputTokens + last.cacheWriteInputTokens,
+    outputTokens: prev.outputTokens + last.outputTokens,
+    reasoningOutputTokens: prev.reasoningOutputTokens + last.reasoningOutputTokens,
+  };
+  session.tokenTotals = total;
+  sendThreadDeltas(session.bbThreadId, [
+    { kind: "usage", total: { ...total }, last, modelContextWindow: session.lastExactContextWindow ?? null },
   ]);
 }
 
@@ -2672,6 +2725,7 @@ async function startAgentSession(
       session.pendingLoadUsageUpdate = undefined;
       if (loadUsageUpdate) {
         emittedLoadUsage = true;
+        session.lastExactContextWindow = loadUsageUpdate.size;
         emitStartNotification(ACP_UPDATE_METHOD, {
           threadId: session.bbThreadId,
           update: loadUsageUpdate,
@@ -2937,7 +2991,10 @@ function joinSteer(
         resultSchema: acpPromptResultSchemaFor(session.dialect),
       })
       .then(
-        (result) => result.stopReason,
+        (result) => {
+          emitPromptUsage(session, result);
+          return result.stopReason;
+        },
         (error: unknown) => {
           console.error("ACP steer failed:", error);
           return undefined;
@@ -3115,6 +3172,7 @@ function runPrompts(
 ): void {
   session.turnSettled = (async () => {
     let pending = [firstInput];
+    let refused: typeof pending | null = null;
     for (;;) {
       if (session.stopping) {
         for (const input of pending)
@@ -3148,8 +3206,9 @@ function runPrompts(
         if (session.connection.exited) {
           await promptResult;
         }
-        for (const input of pending) acceptTurnInput(session, input);
+        if (refused !== pending) for (const input of pending) acceptTurnInput(session, input);
         const result = await promptResult;
+        emitPromptUsage(session, result);
         session.wake.promptEnded();
         const lateText = session.dialect.lateTextMs;
         if (lateText !== undefined) await new Promise((resolve) => setTimeout(resolve, lateText));
@@ -3250,6 +3309,11 @@ function runPrompts(
       if (held !== null && held !== "decided") {
         const notice = limitNotice(session.dialect, held.text);
         if (stopReason === "end_turn" && !session.stopping && notice !== null && isFullNotice(session.dialect, notice)) {
+          // Google's account check can pass on a second try, so only a repeat fails the turn (#4829). Core does the same.
+          if (notice.trim() === ANTIGRAVITY_VERIFY_NOTICE && refused !== pending && !session.cancelRequested) {
+            refused = pending;
+            continue;
+          }
           dropQueuedTurnInputs(session, "ACP turn ended at the plan's limit");
           const other = session.dialect.noticeError?.(notice, {
             pid: session.connection.pid,
@@ -3333,6 +3397,7 @@ function startCompaction(
 
   session.turnSettled = promptResult
     .then((result) => {
+      emitPromptUsage(session, result);
       finish(
         result.stopReason === "end_turn"
           ? compactionOutcomeForEndTurn(
@@ -3467,6 +3532,10 @@ function handleAgentNotification(
     return;
   }
   session.contextEstimate?.addUpdate(parsed.data.update);
+  if (parsed.data.update.sessionUpdate === "usage_update") {
+    const usageUpdate = acpUsageUpdateSchema.safeParse(parsed.data.update);
+    if (usageUpdate.success) session.lastExactContextWindow = usageUpdate.data.size;
+  }
   session.wake.note(parsed.data.update);
   if (TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)) {
     session.turnOutput = true;

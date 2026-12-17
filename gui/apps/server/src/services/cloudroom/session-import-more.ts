@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -15,7 +15,8 @@ import { createThreadFromRequest } from "../threads/thread-create.js";
 import { messagesSeed } from "../threads/thread-harness-switch.js";
 import { localRepos } from "./local-repos.js";
 import { remoteKey } from "./project-copy.js";
-import { claudeHome, compact, headLines, historyRows, mapLimit, parseLine, readLines, shorten, tailLines, type Found, type Line, type Turn } from "./session-import.js";
+import { missingDir, scanFiles, type FileScan } from "./session-files.js";
+import { claudeHome, compact, headLines, historyRows, parseLine, readLines, shorten, tailLines, type Found, type Line, type Turn } from "./session-import.js";
 
 export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor";
 
@@ -38,18 +39,6 @@ const execFileAsync = promisify(execFile);
 
 export const isMoreHarness = (harness: string): harness is MoreHarness => harness in APPS;
 export const conductorAppFound = () => existsSync(dirname(conductorDb()));
-
-export async function moreSessions(deps: AppDeps): Promise<Found[]> {
-  await deps.providerRegistry.whenRegistrationsSettled();
-  const scan = async (harness: MoreHarness, find: () => Promise<Found[]>) => {
-    if ((harness === "pi" || harness === "acp-hermes-agent") && !deps.providerRegistry.get(harness)) return [];
-    return find().catch((error: unknown) => {
-      deps.logger.warn({ error, harness }, "Chat import scan failed");
-      return [];
-    });
-  };
-  return [...await scan("pi", piSessions), ...await scan("acp-hermes-agent", async () => hermesSessions()), ...await scan("conductor", async () => conductorSessions())];
-}
 
 export async function moreTurns(session: Found): Promise<Turn[]> {
   if (session.harness === "pi") return piTurns(session.path);
@@ -95,19 +84,17 @@ async function stagePiSession(session: Found): Promise<string> {
   return staged;
 }
 
-async function piSessions(): Promise<Found[]> {
+export async function piSessions(options: FileScan): Promise<Found[]> {
   const root = join(piAgentDir(), "sessions");
-  const files = (await readdir(root, { recursive: true }).catch(() => [] as string[])).filter((file) => file.endsWith(".jsonl"));
-  return compact(await mapLimit(files, async (file): Promise<Found | null> => {
-    const path = join(root, file);
-    const lines = await headLines(path, 256 * 1024).catch(() => []);
+  const files = (await readdir(root, { recursive: true }).catch(missingDir)).filter((file) => file.endsWith(".jsonl"));
+  return scanFiles(files.map(file => join(root, file)), options, async (path, info) => {
+    const lines = await headLines(path, 256 * 1024, info.size);
     const header = lines[0];
     const first = lines.map(piUserText).find(Boolean);
     if (header?.type !== "session" || typeof header.id !== "string" || !SAFE_ID.test(header.id) || typeof header.cwd !== "string" || !first) return null;
-    const name = [...await tailLines(path, 64 * 1024).catch(() => [])].reverse().find((line) => line.type === "session_info" && typeof line.name === "string")?.name as string | undefined;
-    const updatedAt = (await stat(path).catch(() => null))?.mtimeMs;
-    return updatedAt === undefined ? null : { harness: "pi", id: header.id, title: shorten(name || first), cwd: header.cwd, updatedAt, path };
-  }));
+    const name = [...await tailLines(path, 64 * 1024, info.size)].reverse().find((line) => line.type === "session_info" && typeof line.name === "string")?.name as string | undefined;
+    return { id: header.id, title: shorten(name || first), cwd: header.cwd, updatedAt: info.mtimeMs, path };
+  }, 4);
 }
 
 async function piTurns(path: string): Promise<Turn[]> {
@@ -138,7 +125,7 @@ function piUserText(line: Line): string | null {
   return line.type === "message" && line.message?.role === "user" ? contentText(line.message.content) : null;
 }
 
-function hermesSessions(): Found[] {
+export function hermesSessions(): Found[] {
   const path = hermesDb();
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {
@@ -219,7 +206,7 @@ function t3ReadError(error: unknown): string {
   return "Cloudroom couldn’t read your T3 Code chats. Check that T3 Code can open them.";
 }
 
-export function scanT3(deps: AppDeps): { sessions: Found[]; claimed: string[]; error?: string } {
+export function scanT3(deps: AppDeps, includeSessions: boolean): { sessions: Found[]; claimed: string[]; error?: string } {
   const dir = join(process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "userdata");
   try {
     // T3 upgrades by copying state.sqlite. Its old copy can still contain chats deleted since then.
@@ -232,7 +219,7 @@ export function scanT3(deps: AppDeps): { sessions: Found[]; claimed: string[]; e
         ${legacy ? "" : `UNION ALL SELECT json_extract(payload_json, '$.driver'), json_extract(payload_json, '$.nativeThreadRef.nativeId') FROM orchestration_v2_projection_provider_threads`}
       `).all() as { driver: string | null; id: string | null }[];
       const claimed = rows.flatMap(({ driver, id }) => (driver && id && T3_HARNESSES[driver] ? [`${T3_HARNESSES[driver]}:${id}`] : []));
-      return { sessions: t3Sessions(db, path, legacy), claimed };
+      return { sessions: includeSessions ? t3Sessions(db, path, legacy) : [], claimed };
     }, T3_READ_OPTIONS);
   } catch (error) {
     deps.logger.warn({ error }, "T3 Code chat scan failed");
@@ -322,7 +309,7 @@ function conductorSql(db: Database.Database) {
   };
 }
 
-function conductorSessions(): Found[] {
+export function conductorSessions(): Found[] {
   const path = conductorDb();
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {

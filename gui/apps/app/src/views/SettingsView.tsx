@@ -235,8 +235,6 @@ interface GeneralSettingsSectionProps {
 }
 
 interface PrivacySettingsSectionProps {
-  onStreamerModeChange: (enabled: boolean) => void;
-  streamerMode: boolean;
   telemetryAllowed?: boolean;
   telemetryEnabled: boolean;
   onTelemetryEnabledChange: (enabled: boolean) => void;
@@ -666,7 +664,6 @@ const FOLLOW_UP_BEHAVIOR_OPTIONS = [
       "Enter steers the run now. Command+Enter (Ctrl+Enter on Windows and Linux) adds a follow-up for later.",
   },
 ] as const;
-const STREAMER_MODE_SETTING_LABEL = "Streamer mode";
 const MANAGED_BRANCH_PREFIX_SETTING_LABEL = "New branch prefix";
 const MANAGED_BRANCH_PREFIX_EXAMPLE_SLUG = "fix-login-flow-thr_ab12cd34ef";
 
@@ -1041,8 +1038,6 @@ export function PrivacySettingsSection({
   disabled,
   enabled,
   onEnabledChange,
-  streamerMode,
-  onStreamerModeChange,
   telemetryAllowed = true,
   telemetryEnabled,
   onTelemetryEnabledChange,
@@ -1054,17 +1049,8 @@ export function PrivacySettingsSection({
   return (
     <SettingsSection title="Privacy & diagnostics">
       <div className="space-y-5">
-        <SettingsWithControl
-          label={STREAMER_MODE_SETTING_LABEL}
-          description="Hide custom models from config.json and models that aren't public yet in every model picker, so a screen share does not show them."
-        >
-          <Switch
-            checked={streamerMode}
-            disabled={disabled}
-            onCheckedChange={onStreamerModeChange}
-            aria-label={STREAMER_MODE_SETTING_LABEL}
-          />
-        </SettingsWithControl>
+        {/* Streamer mode: its switch and the user's own list of things to hide (plugins/streamer-mode). */}
+        <PluginSettingsSections pluginId="streamer-mode" />
 
         <SettingsWithControl
           label="Share usage data and setup errors"
@@ -1276,6 +1262,16 @@ export function SettingsView() {
   } else if (activeSection === "limits") {
     content = (
       <>
+        <SettingsSection
+          title="Fallback for loops"
+          description="For Local and Cloud loops."
+          plain
+        >
+          <PluginSettingsSections
+            pluginId="provider-retry"
+            showHeadings={false}
+          />
+        </SettingsSection>
         <CodexContextWindowSection />
         <SettingsSection
           title="Auto-compact"
@@ -1288,15 +1284,10 @@ export function SettingsView() {
           title="Retry"
           description="Retry turns after transient provider overloads and subscription limits reset."
           plain
-          bodyClassName="space-y-4"
         >
           <div className="rounded-lg bg-surface-recessed px-4 py-3.5">
             <PluginSettingsForm pluginId="provider-retry" />
           </div>
-          <PluginSettingsSections
-            pluginId="provider-retry"
-            showHeadings={false}
-          />
         </SettingsSection>
       </>
     );
@@ -1464,8 +1455,6 @@ export function SettingsView() {
           onMacCommandReviewEnabledChange={setGeneralSetting(
             "macCommandReviewEnabled",
           )}
-          streamerMode={generalSettings.streamerMode}
-          onStreamerModeChange={setGeneralSetting("streamerMode")}
           enabled={generalSettings.showDiagnosticEvents}
           disabled={generalSettingsDisabled}
           onEnabledChange={setGeneralSetting("showDiagnosticEvents")}

@@ -473,6 +473,8 @@ function applyAgentExecutionUpdate(
   }
   if (update.pinModel) next.pinModel = true;
   else if (update.pinModel === false) delete next.pinModel;
+  if (update.fallback) delete next.fallback;
+  else if (update.fallback === false) next.fallback = false;
   if (update.ifChanged === null) {
     delete next.ifChanged;
   } else if (update.ifChanged !== undefined) {
@@ -512,6 +514,7 @@ function applyAgentExecutionUpdate(
   )
     delete next.agents;
   if (update.target === undefined) return next;
+  delete next.moved;
   if (update.target.type === "target-thread") {
     return { ...next, targetThreadId: update.target.threadId };
   }

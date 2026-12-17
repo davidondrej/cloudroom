@@ -155,6 +155,7 @@ export default async function plugin(room: RoomPluginApi) {
       rateLimited: errorInfo?.category === "rate-limit",
       ...(signIn ? { signIn: thread.providerId } : {}),
       refused: errorInfo?.category === "policy",
+      provider: thread.providerId,
     });
     reviewChanged(thread.id);
     if (settled) scheduler.nudge();

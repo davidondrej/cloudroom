@@ -182,6 +182,8 @@ export interface CloudCreate {
   base_branch?: string;
   defer_prompt?: boolean;
   environment_id?: string;
+  /** Saved with the thread, so the pin never rides a second request a locked phone could drop. */
+  pinned?: boolean;
   /** Set only while usage data is on: the website then counts the message as sent from this surface. */
   surface?: string;
 }

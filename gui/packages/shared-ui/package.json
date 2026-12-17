@@ -289,10 +289,10 @@
       "types": "./src/lib/sidebar-cards.ts",
       "default": "./src/lib/sidebar-cards.ts"
     },
-    "./lib/privacy-mode": {
-      "source": "./src/lib/privacy-mode.ts",
-      "types": "./src/lib/privacy-mode.ts",
-      "default": "./src/lib/privacy-mode.ts"
+    "./lib/streamer-mode": {
+      "source": "./src/lib/streamer-mode.ts",
+      "types": "./src/lib/streamer-mode.ts",
+      "default": "./src/lib/streamer-mode.ts"
     },
     "./lib/usage-format": {
       "source": "./src/lib/usage-format.ts",

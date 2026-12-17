@@ -291,26 +291,26 @@ export async function getProviderInstallations(
 const installationTails = new WeakMap<object, Map<string, Promise<void>>>();
 export async function serializeProviderInstallation<T>(
   deps: WorkSessionDeps,
-  hostId: string,
+  key: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  let hosts = installationTails.get(deps.db);
-  if (!hosts) {
-    hosts = new Map();
-    installationTails.set(deps.db, hosts);
+  let queues = installationTails.get(deps.db);
+  if (!queues) {
+    queues = new Map();
+    installationTails.set(deps.db, queues);
   }
-  const previous = hosts.get(hostId) ?? Promise.resolve();
+  const previous = queues.get(key) ?? Promise.resolve();
   let release: () => void = () => {};
   const tail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  hosts.set(hostId, tail);
+  queues.set(key, tail);
   await previous;
   try {
     return await run();
   } finally {
     release();
-    if (hosts.get(hostId) === tail) hosts.delete(hostId);
+    if (queues.get(key) === tail) queues.delete(key);
   }
 }
 
@@ -347,7 +347,7 @@ export async function runProviderCliInstall(
   args.onAccepted?.();
   const result = await serializeProviderInstallation(
     deps,
-    args.hostId,
+    `${args.hostId}\0${args.provider}`,
     async () => {
       // Recheck the machine and update preference after waiting in the queue.
       if (

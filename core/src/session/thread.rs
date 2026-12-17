@@ -782,12 +782,25 @@ async fn own_child(
         if let Some(answer) = settle(false) {
             return answer;
         }
-        if !matches!(
-            tokio::time::timeout_at(deadline, changed.changed()).await,
-            Ok(Ok(()))
-        ) {
+        // The worker drives an archived thread's start only once it is restored (relay.rs), so the start is saved as
+        // always but this doesn't wait for it (#3616). Read here, after the save, so a restore before it still waits.
+        let archived = (m.local.lock().unwrap().sessions.get(parent)).is_some_and(|s| s.archived);
+        if archived
+            || !matches!(
+                tokio::time::timeout_at(deadline, changed.changed()).await,
+                Ok(Ok(()))
+            )
+        {
             if let Some(answer) = settle(true) {
                 return answer;
+            }
+            if archived {
+                return Err(fail(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!(
+                        "This thread is archived in Cloudroom, so its child is saved and starts once the thread is restored. Run the same command with --request-id {key} after it is restored (ask the user to restore it if it isn't) to get the child's ID; it never starts twice."
+                    ),
+                ));
             }
             // Why it waits, so a setup failing on every try isn't only "still starting" (#2643).
             let last = relay::last_try(&slot).map(|why| format!(" (last try: {why})"));
@@ -1352,7 +1365,7 @@ async fn tell(
     let text = tell_text(&input.text)?;
     let key = tell_key(input.request_id)?;
     let queue = input.mode.as_deref() == Some("queue");
-    send_tell(&m, sender, id, text, key, queue).await
+    send_tell(&m, sender, id, text, key, queue, true).await
 }
 
 /// An agent's `thread tell` message, checked. Its words never carry the envelope Cloudroom's own instructions come in
@@ -1370,7 +1383,8 @@ fn tell_text(text: &str) -> Result<String, Failure> {
 }
 
 /// A `tell` from session `sender` to thread `id` (`parent`: its parent, wherever it runs), as `thread tell` sends it.
-/// Core's own notices to a parent use it too (ADR 20261128-121637).
+/// Core's own notices to a parent use it too (ADR 20261128-121637). `hold`: an agent's own tell, which waits behind
+/// its sender's older one still queued; Core's notices never wait for that.
 pub(super) async fn send_tell(
     m: &Arc<Manager>,
     sender: String,
@@ -1378,6 +1392,7 @@ pub(super) async fn send_tell(
     text: String,
     key: String,
     queue: bool,
+    hold: bool,
 ) -> Result<Json<Value>, Failure> {
     let to_parent = id == "parent";
     let id = if to_parent {
@@ -1434,6 +1449,11 @@ pub(super) async fn send_tell(
     // A message from a thread above it always gets the child's report, even one that repeats its last (#1395).
     if under {
         prompt["from_parent"] = json!(true);
+    }
+    // Its sender, kept with it as a relayed tell's is: a newer tell from that sender never steers past it while it
+    // waits in the queue (#3074, #4327). A `--mode queue` tell holds nothing back.
+    if hold && !queue {
+        prompt["relay_from"] = json!(&sender);
     }
     let request = format!("tell_{key}");
     if under {
@@ -3106,23 +3126,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cloudroom-2908-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let config = crate::config::Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            token: String::new(),
-            state_dir: dir.clone(),
-            repository: dir.clone(),
-            api_url: Some(url),
-            store: "test".into(),
-            instance: None,
-            account_home: dir.clone(),
-            default_harness: crate::runtime::Kind::Codex,
-            harnesses: Default::default(),
-            storage: None,
-            rpc_timeout: Duration::from_secs(30),
-            diagnostic_upload: Duration::from_secs(1),
-            previous_exit_wait: Duration::ZERO,
-        };
-        let m = super::Manager::open(config).unwrap();
+        let m = manager(&dir, Some(url));
         let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
         m.note("p2908", "receipt", start).unwrap();
         m.watch_child_starts(&m.local.lock().unwrap());
@@ -3176,6 +3180,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A Manager in `dir`, as Core runs in a Cloud sandbox, with `api` as its website.
+    fn manager(dir: &std::path::Path, api: Option<String>) -> std::sync::Arc<super::Manager> {
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.into(),
+            repository: dir.into(),
+            api_url: api,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.into(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: std::time::Duration::from_secs(30),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        };
+        super::Manager::open(config).unwrap()
+    }
+
+    // #4327: a tell to a thread in this sandbox never said who sent it, so a newer tell from that sender steered into
+    // the running turn past the older one still queued, which arrived hours later. The queue's #3074 rule reads it.
+    #[tokio::test]
+    async fn a_tell_in_this_sandbox_names_its_sender_so_a_newer_one_never_passes_it() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-4327-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = manager(&dir, None);
+        let mut start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p4327", "receipt", start.clone()).unwrap();
+        start["input"]["parent_session"] = json!("p4327");
+        m.note("k4327", "receipt", start).unwrap();
+        for (key, queue) in [("a", false), ("b", true)] {
+            let tell = super::send_tell(
+                &m,
+                "p4327".into(),
+                "k4327".into(),
+                "hi".into(),
+                key.into(),
+                queue,
+                true,
+            );
+            let _ = tell.await;
+        }
+        // Core's own warning that the child went silent, to its parent.
+        let warn = "[Cloudroom] silent".to_owned();
+        super::super::children::tell_silent(m.clone(), "k4327".into(), "w".into(), warn).await;
+        let local = m.local.lock().unwrap();
+        let prompts = &local.sessions["k4327"].prompts;
+        assert_eq!(prompts["tell_a"].input["relay_from"], "p4327");
+        // `--mode queue` holds nothing back, as for a relayed tell, and Core's warning never waits behind a tell.
+        assert!(prompts["tell_b"].input.get("relay_from").is_none());
+        let warned = &local.sessions["p4327"].prompts["tell_w"];
+        assert!(warned.input.get("relay_from").is_none());
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #3616: the worker never drives an archived thread's start, so its spawn waited 75 s and said "still starting",
+    // on every retry. Now it says why at once, and the start is still saved for after a restore.
+    #[tokio::test]
+    async fn an_archived_thread_spawn_answers_at_once() {
+        use super::{SpawnBody, own_child};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("cloudroom-3616-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = manager(&dir, Some("http://127.0.0.1:9".into()));
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p3616", "receipt", start).unwrap();
+        let archive = json!({"archived":true});
+        m.note("p3616", "archive", archive.clone()).unwrap();
+        let spawn = |key: &str| {
+            let input: SpawnBody = serde_json::from_value(json!({"prompt":"go"})).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                own_child(&m, "p3616", key.into(), None, input),
+            )
+        };
+        let (status, body) = spawn("r3616").await.expect("never waits").unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.0["error"].as_str().unwrap().contains("archived"));
+        // Saved as before, so a restore (say, an Undo still on its way) lets the worker start it.
+        m.note("p3616", "unarchive", json!({})).unwrap();
+        let start = m.local.lock().unwrap().sessions["p3616"].child_starts["r3616"].clone();
+        assert!(!start.done && start.error.is_none() && start.body["prompt"] == "go");
+        // A named start refused only for now keeps answering with its child, archived or not.
+        m.note("p3616", "archive", archive).unwrap();
+        let start = json!({"request_id":"n3616","body":{}});
+        m.note("p3616", "child_start", start).unwrap();
+        let named = json!({"request_id":"n3616","child":"thr_kid","error":"capped","again":true});
+        m.note("p3616", "child_start_state", named).unwrap();
+        let answer = spawn("n3616").await.expect("never waits").unwrap();
+        assert_eq!(answer.0["id"], "thr_kid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // #3994: a Local thread a Teleport to Cloud left a sessionless row for got the website's 409 and was never asked
     // for on the user's computer. Now it is: that computer's answer wins, and its refusal leaves the website's.
     #[tokio::test]
@@ -3192,23 +3294,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cloudroom-3994-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let config = crate::config::Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            token: String::new(),
-            state_dir: dir.clone(),
-            repository: dir.clone(),
-            api_url: Some(url),
-            store: "test".into(),
-            instance: None,
-            account_home: dir.clone(),
-            default_harness: crate::runtime::Kind::Codex,
-            harnesses: Default::default(),
-            storage: None,
-            rpc_timeout: Duration::from_secs(30),
-            diagnostic_upload: Duration::from_secs(1),
-            previous_exit_wait: Duration::ZERO,
-        };
-        let m = super::Manager::open(config).unwrap();
+        let m = manager(&dir, Some(url));
         let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
         m.note("p3994", "receipt", start).unwrap();
         // The user's computer answers the request Core records for it.
@@ -3236,6 +3322,7 @@ mod tests {
                 "thr_local".into(),
                 "hi".into(),
                 key.into(),
+                true,
                 true,
             )
         };

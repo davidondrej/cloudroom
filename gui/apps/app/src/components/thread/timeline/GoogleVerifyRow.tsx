@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { googleVerifyLink, type ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SwitchAntigravityCloudButton } from "@/components/AntigravityCloudLogin";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
@@ -31,22 +31,13 @@ const linkOf = (row: ThreadTimelineViewRow): string | null =>
 /** Google blocked the Antigravity account until its owner passes a check (the bridge's `antigravityVerifyError`). */
 export const isGoogleVerifyRow = (row: ThreadTimelineViewRow): boolean => linkOf(row) !== null;
 
-function Card({ email, className, children }: { email?: string; className?: string | undefined; children?: ReactNode }) {
-  return (
-    <div className={cn("flex flex-col gap-3 py-1", className)}>
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-        <svg viewBox="0 0 24 24" className="size-[22px] shrink-0" aria-hidden="true">
-          {GOOGLE_G.map(([color, d]) => (
-            <path key={color} d={d} fill={color} />
-          ))}
-        </svg>
-        <p className="text-xl font-semibold tracking-tight text-foreground">Google paused this account</p>
-        {email ? <span className="pl-1 text-sm text-muted-foreground">{email}</span> : null}
-      </div>
-      {children}
-    </div>
-  );
-}
+const GoogleIcon = ({ className }: { className: string }) => (
+  <svg viewBox="0 0 24 24" className={cn("shrink-0", className)} aria-hidden="true">
+    {GOOGLE_G.map(([color, d]) => (
+      <path key={color} d={d} fill={color} />
+    ))}
+  </svg>
+);
 
 export function GoogleVerifyRow({
   row,
@@ -63,7 +54,10 @@ export function GoogleVerifyRow({
   return latest && providerId === ANTIGRAVITY ? (
     <LiveCard row={row} className={className} />
   ) : (
-    <Card className={className} />
+    <p className={cn("flex items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
+      <GoogleIcon className="size-3.5" />
+      Google asked to verify this account
+    </p>
   );
 }
 
@@ -77,7 +71,7 @@ function LiveCard({ row, className }: { row: ThreadTimelineViewRow; className?: 
   const accounts = usePlanLimitAccounts(ANTIGRAVITY, true, {
     enabled: !isCloud && (!hostId || hostId === primaryHostId),
   });
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const [others, setOthers] = useState(false);
   // A failed turn can be sent again. An older reply, or one from a Core without this error, left nothing to resend.
   const failed = thread?.status === "error";
@@ -112,10 +106,14 @@ function LiveCard({ row, className }: { row: ThreadTimelineViewRow; className?: 
   const busy = retry.isPending || account.isPending || update.isPending;
 
   return (
-    <Card
-      className={className}
-      {...(accounts.inUse ? { email: hideEmail(accounts.inUse.label, privacy) } : {})}
-    >
+    <div className={cn("flex flex-col gap-3 py-1", className)}>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <GoogleIcon className="size-[22px]" />
+        <p className="text-xl font-semibold tracking-tight text-foreground">Google paused this account</p>
+        {accounts.inUse ? (
+          <span className="pl-1 text-sm text-muted-foreground">{hideEmail(accounts.inUse.label, privacy)}</span>
+        ) : null}
+      </div>
       <ol className="list-decimal space-y-1 pl-5 text-foreground">
         <li>
           Click <b>Verify with Google</b> below.
@@ -184,6 +182,6 @@ function LiveCard({ row, className }: { row: ThreadTimelineViewRow; className?: 
           {retry.error.message.replace(/^HTTP \d+: /u, "")}
         </p>
       ) : null}
-    </Card>
+    </div>
   );
 }

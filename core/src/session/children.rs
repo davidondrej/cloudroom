@@ -210,6 +210,7 @@ pub(super) async fn tell_silent(m: Arc<Manager>, child: String, key: String, tex
             text.clone(),
             key.clone(),
             false,
+            false,
         );
         match sent.await {
             Err((status, _))
@@ -989,7 +990,8 @@ pub(super) fn notice(
         }
         _ => {
             let cause = error.map_or(String::new(), |e| {
-                let oom = if e.contains("signal 9") {
+                // Not a restart's own signal 9: Core stopped that agent (#4500).
+                let oom = if e.contains("signal 9") && !e.starts_with(super::RESTARTED) {
                     " Signal 9 usually means the sandbox ran out of memory."
                 } else {
                     ""
@@ -1443,17 +1445,30 @@ impl Manager {
         Ok((id, receipt))
     }
 
-    /// Resumes parent notices for spawned children after a restart. Turns the restart cut off are
-    /// not reported: the parent stopped too, and the app decides what runs next. One whose notice was already being
-    /// delivered ended before it, so that notice still falls back to the queue (#1579).
+    /// Resumes parent notices for spawned children after a restart. A turn a restart cut off is reported, as a child
+    /// in another sandbox reports it: a restart stops the parent and all its children at once, and the parent can't
+    /// tell which ones lost their turn (#4500). Only one this Core marked as reportable when it lost it, and not one older than
+    /// the parent's newest completed turn: that parent went on without it. Older Cores never reported those, so they
+    /// stay quiet. One whose notice was already being delivered ended before it, so that notice still falls back to
+    /// the queue (#1579).
     pub(super) fn watch_children(self: &Arc<Self>, local: &Local) {
         for child in local.sessions.values() {
             if notifies(child) {
                 let parent = (child.parent_session.as_ref()).and_then(|p| local.sessions.get(p));
+                let went_on = parent.and_then(|p| {
+                    (p.receipts.values())
+                        .filter(|r| r.state == "completed")
+                        .filter_map(|r| r.input["ended"].as_u64())
+                        .max()
+                });
                 let cut = child
                     .receipts
                     .values()
                     .filter(|r| matches!(r.state.as_str(), "unknown" | "unknown_after_restart"))
+                    .filter(|r| {
+                        r.input["restart"] != true
+                            || went_on.is_some_and(|at| r.input["ended"].as_u64() < Some(at))
+                    })
                     .filter(|r| {
                         let steer = notice_ids(&child.session_id, &r.request_id).0;
                         !parent.is_some_and(|p| p.receipts.contains_key(&steer))
@@ -1707,6 +1722,118 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4500: a Core restart stops a parent and its shared-sandbox children at once. The restarted parent hears of each
+    /// child's turn it cut, a self-started one too, but never of a loss an older Core left unreported, nor of one older
+    /// than the parent's newest completed turn.
+    #[tokio::test]
+    async fn a_restart_tells_the_parent_of_each_shared_childs_lost_turn_once() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-4500-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut local = Local::open(&dir).unwrap();
+            let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+            local.append("p", "receipt", start, None).unwrap();
+            let native = json!({"id":"native","path":"/native.jsonl"});
+            local.append("p", "native_identity", native, None).unwrap();
+            let done = json!({"request_id":"d","command":"prompt","state":"completed","input":{"ended":2}});
+            local.append("p", "receipt", done, None).unwrap();
+            let turns = [
+                (
+                    "k1",
+                    json!({"command":"prompt","state":"accepted","input":{"text":"go"}}),
+                ),
+                (
+                    "k2",
+                    json!({"command":"auto","state":"running","input":{"report":true}}),
+                ),
+                // A turn Core marked `unknown` that still ran.
+                (
+                    "k3",
+                    json!({"command":"prompt","state":"unknown","input":{"text":"go"}}),
+                ),
+                // One a stopping Core already marked, cut before it cleared the turn.
+                (
+                    "k4",
+                    json!({"command":"prompt","state":"unknown","input":{"ended":7,"restart":true},"error":"Cloudroom restarted while this ran; its result is unknown."}),
+                ),
+                // One whose delivery had timed out.
+                (
+                    "k5",
+                    json!({"command":"prompt","state":"delivered","input":{"text":"go"},"error":"delivery timed out"}),
+                ),
+                (
+                    "old",
+                    json!({"command":"prompt","state":"unknown","input":{"ended":5}}),
+                ),
+                (
+                    "past",
+                    json!({"command":"prompt","state":"unknown","input":{"ended":1,"restart":true}}),
+                ),
+            ];
+            for (kid, mut turn) in turns {
+                let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_session":"p","notify":true}});
+                local.append(kid, "receipt", start, None).unwrap();
+                turn["request_id"] = json!("t");
+                local.append(kid, "receipt", turn, None).unwrap();
+                // As `begin_turn` records it: the turn ran when Core stopped. The old ones' Cores settled them.
+                if kid.starts_with('k') {
+                    let ran = json!({"state":SessionState::StartingTurn,"request_id":"t"});
+                    local.append(kid, "state", ran, None).unwrap();
+                }
+            }
+        }
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = Manager::open(config).unwrap();
+        m.watch_children(&m.local.lock().unwrap());
+        let told = |kid: &str| m.receipt("p", &notice_ids(kid, "t").1);
+        for _ in 0..100 {
+            if ["k1", "k2", "k3", "k4", "k5"]
+                .iter()
+                .all(|kid| told(kid).is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Not cut twice: its end stays where the stopping Core saved it.
+        assert_eq!(m.receipt("k4", "t").unwrap().input["ended"], 7);
+        let error = m.receipt("k5", "t").unwrap().error.unwrap();
+        assert!(error.starts_with(super::RESTARTED) && error.ends_with("(delivery timed out)"));
+        for kid in ["k1", "k2", "k3", "k4", "k5"] {
+            let notice = told(kid).expect("each lost turn reaches its parent");
+            assert!(
+                notice.input["text"]
+                    .to_string()
+                    .contains("Cloudroom restarted")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(told("old").is_none() && told("past").is_none());
+        // The mark isn't the request's content: an identical retry is still the same request.
+        let k1 = m.local.lock().unwrap().sessions["k1"].clone();
+        assert!(Manager::retry(&k1, "t", "prompt", &json!({"text":"go"})).is_ok());
+        // A restart's own signal 9 isn't a full memory.
+        let why = super::super::restart_reason(Some(137));
+        assert!(!notice("k", None, "unknown_after_restart", Some(why), None).contains("memory"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// #3832: a restart fails a child's old messages from other threads, never a stopped queue's; its parent hears of
     /// the newest sent only, even after a later turn completes.

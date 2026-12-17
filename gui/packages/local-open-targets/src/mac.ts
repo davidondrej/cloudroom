@@ -19,8 +19,8 @@ import {
   appTarget,
   canOpenOverSsh,
   findAppPath,
-  findBundleApp,
   findBundlePaths,
+  isInAppFolder,
   lineInvocation,
   pathInvocation,
   sshInvocation,
@@ -43,25 +43,77 @@ type Runtime = WorkspaceOpenTargetRuntime;
 
 const GENERIC_PREFIX = "mac-app:";
 const FILE_APP_LIMIT = 5;
-const APPS_FOR_FILE_SCRIPT = `
+// What macOS knows about a name, read from the name alone (argv: its extension, and "file" or
+// "directory"). Asked about the item on disk, macOS lets whoever wrote it pick: for `chart.png`
+// that links to an app, the app opens itself. A file with no extension counts as plain text.
+// `types`: which of TYPE_CHECKS the name's type is. `runners`: the apps macOS lists for Unix
+// executables. `UTType` is reached through NSClassFromString: JXA can't import its framework.
+const TYPE_CHECKS = [
+  "com.apple.application",
+  "com.apple.bundle",
+  "public.stored-url",
+  "public.executable",
+  "public.script",
+  "public.source-code",
+];
+const APPS_FOR_NAME_SCRIPT = `
 function run(argv) {
   ObjC.import("AppKit");
-  const filePath = argv[0];
-  const url = $.NSURL.fileURLWithPath(filePath);
-  const applications = $.NSWorkspace.sharedWorkspace.URLsForApplicationsToOpenURL(url);
-  const output = [];
-  for (let index = 0; index < applications.count; index += 1) {
-    const applicationUrl = applications.objectAtIndex(index);
-    const bundle = $.NSBundle.bundleWithURL(applicationUrl);
-    const bundleId = bundle ? ObjC.unwrap(bundle.bundleIdentifier) : null;
-    output.push({
-      appPath: ObjC.unwrap(applicationUrl.path),
-      bundleId,
-    });
+  const UTType = $.NSClassFromString($("UTType"));
+  const workspace = $.NSWorkspace.sharedWorkspace;
+  const typeOf = (identifier) => UTType.typeWithIdentifier($(identifier));
+  const appOf = (url) => {
+    const bundle = $.NSBundle.bundleWithURL(url);
+    const bundleId = bundle.isNil() ? null : ObjC.unwrap(bundle.bundleIdentifier);
+    return {
+      appPath: ObjC.unwrap(url.path),
+      bundleId: typeof bundleId === "string" && bundleId !== "" ? bundleId : null,
+    };
+  };
+  const appsOf = (urls) => {
+    const apps = [];
+    for (let index = 0; index < urls.count; index += 1) {
+      apps.push(appOf(urls.objectAtIndex(index)));
+    }
+    return apps;
+  };
+  const extension = argv[0];
+  const kind = argv[1];
+  const type =
+    extension === ""
+      ? typeOf(kind === "directory" ? "public.folder" : "public.plain-text")
+      : UTType.typeWithFilenameExtensionConformingToType(
+          $(extension),
+          typeOf(kind === "directory" ? "public.directory" : "public.data"),
+        );
+  const runners = appsOf(
+    workspace.URLsForApplicationsToOpenContentType(typeOf("public.unix-executable")),
+  );
+  if (type === null || type.isNil()) {
+    return JSON.stringify({ types: [], defaultApp: null, apps: [], runners });
   }
-  return JSON.stringify(output);
+  const preferred = workspace.URLForApplicationToOpenContentType(type);
+  return JSON.stringify({
+    types: ${JSON.stringify(TYPE_CHECKS)}.filter((identifier) =>
+      type.conformsToType(typeOf(identifier)),
+    ),
+    defaultApp: preferred.isNil() ? null : appOf(preferred),
+    apps: appsOf(workspace.URLsForApplicationsToOpenContentType(type)),
+    runners,
+  });
 }
 `;
+// Apps that run or install what they open, apart from the terminals in `runners`.
+const RUNS_OR_INSTALLS = new Set([
+  "com.apple.AutomatorInstaller",
+  "com.apple.JarLauncher",
+  "com.apple.JavaLauncher",
+  "com.apple.installer",
+  "com.apple.mcx.ProfileHelper",
+  "com.apple.shortcuts",
+  "com.apple.systempreferences",
+  "org.python.PythonLauncher",
+]);
 // "folder" only when macOS reads the path as a real folder: no package, no symlink, no error.
 const PLAIN_FOLDER_SCRIPT = `
 function run(argv) {
@@ -82,14 +134,80 @@ function run(argv) {
     : "other";
 }
 `;
-const appsForFileSchema = z.array(
-  z
-    .object({
-      appPath: z.string().min(1),
-      bundleId: z.string().min(1).nullable(),
-    })
-    .strict(),
-);
+const nameAppSchema = z
+  .object({
+    appPath: z.string().min(1),
+    bundleId: z.string().min(1).nullable(),
+  })
+  .strict();
+type NameApp = z.infer<typeof nameAppSchema>;
+const appsForNameSchema = z
+  .object({
+    types: z.array(z.string()),
+    defaultApp: nameAppSchema.nullable(),
+    apps: z.array(nameAppSchema),
+    runners: z.array(nameAppSchema),
+  })
+  .strict();
+type AppsForName = z.infer<typeof appsForNameSchema>;
+
+// The extension macOS reads from a name: after its last dot, unless that dot starts the name.
+function nameExtension(name: string) {
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? "" : name.slice(dot + 1);
+}
+
+async function appsForName(
+  existing: ExistingPath,
+  runtime: Runtime,
+): Promise<AppsForName> {
+  const result = await runtime.execFile("osascript", [
+    "-l",
+    "JavaScript",
+    "-e",
+    APPS_FOR_NAME_SCRIPT,
+    "--",
+    nameExtension(path.basename(existing.path)),
+    existing.type,
+  ]);
+  return appsForNameSchema.parse(JSON.parse(result.stdout.trim()));
+}
+
+// Apps, code bundles, programs that aren't scripts, and location files: opened, they launch.
+function isLaunchable({ types }: AppsForName) {
+  const is = (identifier: string) => types.includes(identifier);
+  return (
+    is("com.apple.application") ||
+    is("com.apple.bundle") ||
+    is("public.stored-url") ||
+    (is("public.executable") &&
+      !is("public.script") &&
+      !is("public.source-code"))
+  );
+}
+
+// Why a file isn't handed to an app macOS lists for its name, or null when it can be. Terminals
+// and installers run or install what they open, whatever its name.
+function appProblem(
+  app: NameApp,
+  { runners }: AppsForName,
+  runtime: Runtime,
+): string | null {
+  const label = path.basename(app.appPath, ".app");
+  if (!isInAppFolder(app.appPath, runtime)) {
+    return `${label} isn't in an app folder`;
+  }
+  const runsFiles = runners.some((runner) =>
+    runner.bundleId === null
+      ? runner.appPath === app.appPath
+      : runner.bundleId === app.bundleId,
+  );
+  return runsFiles ||
+    RUNS_OR_INSTALLS.has(app.bundleId ?? "") ||
+    findAppByBundleId(app.bundleId ?? "")?.kind === "terminal"
+    ? `${label} runs or installs files`
+    : null;
+}
 
 async function plistValue(appPath: string, key: string, runtime: Runtime) {
   try {
@@ -160,18 +278,15 @@ async function knownTarget(
 }
 
 async function appsForFile(filePath: string, runtime: Runtime) {
-  if (!(await pathExists(filePath))) return [];
-  let found: z.infer<typeof appsForFileSchema>;
+  let found: NameApp[];
   try {
-    const result = await runtime.execFile("osascript", [
-      "-l",
-      "JavaScript",
-      "-e",
-      APPS_FOR_FILE_SCRIPT,
-      "--",
-      filePath,
-    ]);
-    found = appsForFileSchema.parse(JSON.parse(result.stdout.trim()));
+    const lookup = await appsForName(
+      await requireOpenablePath(filePath),
+      runtime,
+    );
+    found = isLaunchable(lookup)
+      ? []
+      : lookup.apps.filter((app) => appProblem(app, lookup, runtime) === null);
   } catch {
     return [];
   }
@@ -407,17 +522,79 @@ async function localInvocation(
       : null) ??
     (await lineInvocation(app, existing, at, runtime)) ??
     (await pathInvocation(app, existing, runtime)) ??
-    (await terminalInvocation(app, existing, at, runtime)) ?? {
-      file: "open",
-      args: app.mac ? ["-a", app.mac.name, "--", target] : ["--", target],
-    }
+    (await terminalInvocation(app, existing, at, runtime)) ??
+    // Never a bare `open -- <path>`: it lets the item on disk pick the app.
+    (app.mac === undefined
+      ? fail(
+          "target_unavailable",
+          `Workspace open target is unavailable: ${app.label}`,
+        )
+      : { file: "open", args: ["-a", app.mac.name, "--", target] })
   );
+}
+
+// Default App used to run `open -- <path>`, so macOS picked the app from the item on disk, which an
+// agent controls: a `chart.png` that links to an app launched the app. Default App (bundleId null)
+// and the apps listed for a file now take the app from the name and hand it the path as a document,
+// so an item swapped after any check launches nothing. They never open apps, programs, or location
+// files, and never use an app `appProblem` rules out. Default App only reveals folders.
+async function nameAppInvocation(
+  args: OpenPathInTargetArgs,
+  bundleId: string | null,
+  runtime: Runtime,
+): Promise<Invocation> {
+  const existing = await requireOpenablePath(args.path);
+  const name = path.basename(existing.path);
+  const lookup = await appsForName(existing, runtime).catch(() =>
+    fail("target_unavailable", `Can't find the apps for ${name}`),
+  );
+  if (isLaunchable(lookup)) {
+    fail(
+      "path_not_openable",
+      `Can't open ${name}: it's an app, a program, or a location file.`,
+    );
+  }
+  const app =
+    bundleId === null
+      ? lookup.defaultApp
+      : (lookup.apps.find(
+          (candidate) =>
+            candidate.bundleId === bundleId &&
+            appProblem(candidate, lookup, runtime) === null,
+        ) ??
+        lookup.apps.find((candidate) => candidate.bundleId === bundleId) ??
+        null);
+  if (app === null) {
+    if (bundleId === null && existing.type === "directory") {
+      return finderInvocation(existing, runtime);
+    }
+    fail(
+      "target_unavailable",
+      bundleId === null
+        ? `No default app opens ${name}. Pick an app in Open in.`
+        : `Workspace open target is unavailable: ${bundleId}`,
+    );
+  }
+  if (findAppByBundleId(app.bundleId ?? "")?.kind === "file-manager") {
+    return finderInvocation(existing, runtime);
+  }
+  const problem = appProblem(app, lookup, runtime);
+  if (problem !== null) {
+    fail(
+      "path_not_openable",
+      `Can't open ${name}: ${problem}. Pick another app in Open in.`,
+    );
+  }
+  return { file: "open", args: ["-a", app.appPath, "--", existing.path] };
 }
 
 export async function openOnMac(
   args: OpenPathInTargetArgs,
   runtime: Runtime,
 ): Promise<void> {
+  if (args.targetId === "default-app" && args.context.kind === "local") {
+    return launch(await nameAppInvocation(args, null, runtime), runtime);
+  }
   const bundleId = args.targetId.startsWith(GENERIC_PREFIX)
     ? args.targetId.slice(GENERIC_PREFIX.length)
     : null;
@@ -437,17 +614,7 @@ export async function openOnMac(
         `${args.targetId} cannot open remote SSH paths`,
       );
     }
-    const existing = await requireOpenablePath(args.path);
-    if ((await findBundleApp(bundleId, runtime)) === null) {
-      fail(
-        "target_unavailable",
-        `Workspace open target is unavailable: ${bundleId}`,
-      );
-    }
-    return launch(
-      { file: "open", args: ["-b", bundleId, "--", existing.path] },
-      runtime,
-    );
+    return launch(await nameAppInvocation(args, bundleId, runtime), runtime);
   }
   const app =
     knownByBundle ??

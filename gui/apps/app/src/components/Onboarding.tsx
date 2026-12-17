@@ -999,9 +999,9 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
   const openAtLogin = useOpenAtLoginSetting();
   const { localHostId } = useHostDaemon();
   const importRoom = useImportRoom();
-  const scan = useNativeSessions().data;
+  const scan = useNativeSessions();
   // An import empties the scan; keep "Import your work" with Continue instead of flipping to "No agent chats to import".
-  const empty = scan?.sessions.length === 0 && !scan.t3Error && !imported;
+  const empty = scan.empty && !imported;
   // Unless the scan found no chats, added folders stay on this step with a tick, and the lime Continue button leaves it.
   const addedPaths = new Set(added.map((folder) => folder.path));
   const suggested = useProjectSuggestions()?.repos.filter((repo) => repo.source === "mac").filter((repo) => !addedPaths.has(repo.path)) ?? [];
@@ -1052,7 +1052,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
     <>
       {empty ? <Heading lead="Start your first" mark="project" /> : <Heading lead="Import your" mark="work" />}
       <p className="mt-3 max-w-[560px] text-base text-(--ob-muted)">{empty ? "No agent chats to import. Pick a folder and your first agent starts there." : "Your agent chats move over. Originals stay untouched."}</p>
-      <div className="mt-7 dark:[&>div]:border-[#565656] dark:[&>div]:shadow-[6px_6px_0_var(--ob-shadow)] dark:[&>div_p_button]:border-[#525252] dark:[&>div_p_button]:bg-[#242424] dark:[&>div_p_button]:hover:bg-[#2c2c2c]">
+      <div className={cn("mt-7 max-w-[640px]", !empty && "rounded-lg bg-(--ob-card) px-4 py-3.5")}>
         <ImportChats
           onStart={() => { track("project", "started", "chat_import"); setImported(true); }}
           empty={(

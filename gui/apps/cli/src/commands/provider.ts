@@ -41,15 +41,25 @@ function renderProviders(list: SystemProviderInfo[]): void {
 
 function renderModels(models: AvailableModel[], providerId?: string): void {
   if (providerId) console.log(`Models for ${providerId}:`);
-  const rows = models.map((m) => [
-    m.model,
-    m.displayName ?? m.model,
-    m.isDefault ? "*" : "",
-  ]);
+  // Rates the JSON already has, for models billed in Cloud Credits such as Uncensored's (#4303).
+  const priced = models.some((m) => m.modelInfo?.creditsPer1M);
+  const rows = models.map((m) => {
+    const row = [m.model, m.displayName ?? m.model, m.isDefault ? "*" : ""];
+    if (!priced) return row;
+    const c = m.modelInfo?.creditsPer1M;
+    const cached =
+      c?.cachedInput !== undefined ? `, cached in ${c.cachedInput}` : "";
+    return [...row, c ? `in ${c.input}, out ${c.output}${cached}` : ""];
+  });
+  const head = ["Model", "Name", "Default"];
+  if (priced) head.push("Credits per 1M tokens");
   printBorderlessTable(
     {
-      head: ["Model", "Name", "Default"],
-      colWidths: columnWidths(rows, [5, 4, 7]),
+      head,
+      colWidths: columnWidths(
+        rows,
+        head.map((h) => h.length),
+      ),
       trimTrailingWhitespace: true,
     },
     rows,

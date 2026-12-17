@@ -74,6 +74,7 @@ import {
 import {
   closeAllPiCatalogs,
   createLiveContextWindowResolver,
+  currentPiModel,
   getPiCatalog,
   peekPiCatalog,
 } from "./catalog.js";
@@ -735,9 +736,10 @@ async function handleProviderHealth(
 }
 
 async function resolvePiModel(
-  modelStr: string,
+  requested: string,
   cwd: string,
 ): Promise<{ provider: string; id: string }> {
+  const modelStr = currentPiModel(requested);
   // Before the warm catalog: it may respawn its pi child with this path.
   const extensionPath = requireExtensionPath();
   const slashIdx = modelStr.indexOf("/");

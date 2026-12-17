@@ -289,6 +289,34 @@ describe("turn-start watchdog", () => {
     params: { threadId: "t1", deltas: [delta] },
   });
   it.each([
+    ...["turn-1", "other-turn"].map((providerTurnId) => ({
+      name: `checks silence with a deferred command close for ${providerTurnId} (#3718)`,
+      afterStart: [
+        threadDelta({ kind: "turn.open", providerTurnId: "other-turn" }),
+        threadDelta({
+          kind: "turn.boundary",
+          providerTurnId: "other-turn",
+          status: "completed",
+        }),
+        threadDelta({ kind: "turn.open", providerTurnId: "turn-1" }),
+        threadDelta({
+          kind: "item.open",
+          key: { providerItemId: "cmd" },
+          providerTurnId: "turn-1",
+          item: { type: "command", command: "echo hi", cwd: "/repo" },
+        }),
+        {
+          method: "thread/delta",
+          params: {
+            threadId: "t1",
+            deltas: [],
+            completedCommand: { providerTurnId, providerItemId: "cmd" },
+          },
+        },
+      ],
+      failed: null,
+      silent: providerTurnId === "turn-1",
+    })),
     {
       name: "fails a pending turn start when the bridge reports the session failed",
       // As ACP and Pi do: a settling error before any turn opened, then the bridge's own `error`.
@@ -353,6 +381,7 @@ describe("turn-start watchdog", () => {
   ] as {
     name: string;
     noAck?: true;
+    silent?: boolean;
     afterStart: Record<string, unknown>[];
     failed: Record<string, unknown> | null;
   }[])("$name", async (row) => {
@@ -393,6 +422,7 @@ describe("turn-start watchdog", () => {
         onEvent: (event) => events.push(event),
         onToolCall: async () => ({ contentItems: [], success: true }),
         turnStartWatchdog: { intervalMs: 25, stopAfterMs: 300 },
+        turnSilenceWatchdog: { thresholdMs: 100 },
       }),
       createScriptedEchoLaunch({
         pluginId: "provider-pending-error",
@@ -425,9 +455,20 @@ describe("turn-start watchdog", () => {
         row.failed ? isStartFailure : (event) => event.type === "turn/started",
       ),
     );
-    expect(events.some((event) => event.type === "provider/error")).toBe(
-      row.afterStart.length > 0,
-    );
+    if (row.silent !== undefined) {
+      await wait(400);
+      expect(
+        events.filter(
+          (event) =>
+            event.type === "system/error" &&
+            event.code === "provider_turn_silent",
+        ),
+      ).toHaveLength(row.silent ? 1 : 0);
+    } else {
+      expect(events.some((event) => event.type === "provider/error")).toBe(
+        row.afterStart.length > 0,
+      );
+    }
     if (row.failed) {
       expect(events.filter(isStartFailure)).toEqual([
         expect.objectContaining(row.failed),

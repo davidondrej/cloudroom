@@ -8,7 +8,7 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { CreditsBar } from "@/components/CloudQueue";
 import { useCloseMobileSidebar } from "@/components/ui/sidebar.js";
@@ -88,7 +88,7 @@ export function SettingsAccountMenu() {
   const navigate = useNavigate();
   const closeOnMobile = useCloseMobileSidebar();
   const [signOutOpen, setSignOutOpen] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const email = status?.signingIn ? undefined : status?.account?.email;
   const account = getSettingsSectionRoutePath("account");
 
@@ -117,7 +117,7 @@ export function SettingsAccountMenu() {
     );
   }
 
-  // Privacy mode hides the email here too, and the avatar's first letter with it.
+  // Streamer mode hides the email here too, and the avatar's first letter with it.
   const shown = hideEmail(email, privacy);
   const ready = status?.ready === true;
   const plan = status?.plan

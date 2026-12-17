@@ -158,6 +158,30 @@ describe("Claude Code credential loading", () => {
     });
   });
 
+  it.each([
+    [
+      "an inference-only setup token says to sign in again",
+      ["user:inference"],
+      0,
+    ],
+    ["malformed scopes read usage as before", "user:inference", 1],
+  ])("usage when %s", async (_case, scopes, calls) => {
+    saveLogin({ scopes, subscriptionType: null });
+
+    const result = await getClaudeProviderUsage();
+
+    expect(fetch).toHaveBeenCalledTimes(calls);
+    expect(result).toEqual({
+      supported: true,
+      usage: calls
+        ? expect.objectContaining({ status: "ok" })
+        : expect.objectContaining({
+            status: "error",
+            message: expect.stringContaining("Sign in to Claude Code again"),
+          }),
+    });
+  });
+
   it("enforces a Retry-After 429 cooldown across bridge restarts", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: false,

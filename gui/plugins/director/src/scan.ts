@@ -11,10 +11,8 @@ export const MIN_SCAN_THREADS = 5;
 export const MAX_STORED_SCANS = 10;
 /** Hard cap for the ephemeral digest synced on `scanPending` (matches web/lib/director.ts). */
 export const MAX_SCAN_DIGEST_CHARS = 12_000;
-/** Human messages across other threads before a mini-scan fires (Learning or Autonomous; ADR 20261205-093530). */
+/** Human messages across Local and Cloud threads per mini-scan (ADR 20261216-221030). */
 export const MINI_SCAN_THRESHOLD = 20;
-/** Pause auto mini-scans near Postgres's 100-lesson FIFO cap so hand-taught rules are never evicted. */
-export const MAX_AUTO_SCAN_LESSONS = 90;
 
 const LOOPS = "automations";
 /** Threads with the user's own messages one scan reads. */

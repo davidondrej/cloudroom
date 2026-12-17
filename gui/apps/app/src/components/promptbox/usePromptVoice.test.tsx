@@ -2,7 +2,6 @@
 
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { transcribeVoiceInput } from "@/lib/api";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import type { PromptBoxHandle } from "./PromptBoxInternal";
 import { usePromptVoice } from "./usePromptVoice";
@@ -32,16 +31,12 @@ afterEach(() => {
 });
 
 describe("usePromptVoice", () => {
-  it("waits for the completion transition after transcription resolves", async () => {
+  it("waits for the completion transition before the text goes in", async () => {
     vi.mocked(useVoiceInput).mockReturnValue({
       ...voiceInput,
       isRecording: false,
       isProcessing: true,
       isListening: false,
-    });
-    vi.mocked(transcribeVoiceInput).mockResolvedValue({
-      text: "Transcript",
-      source: "primary",
     });
 
     let finishTransition: (() => void) | undefined;
@@ -67,8 +62,10 @@ describe("usePromptVoice", () => {
 
     renderHook(() => usePromptVoice(promptBoxRef));
     const options = vi.mocked(useVoiceInput).mock.calls[0]?.[0];
-    const transcription = options?.onTranscribe({
-      file: new File([], "recording.webm", { type: "audio/webm" }),
+    const delivery = options?.onTranscript("Transcript", {
+      submit: false,
+      retry: false,
+      signal: new AbortController().signal,
       isShown: () => true,
     });
 
@@ -76,19 +73,12 @@ describe("usePromptVoice", () => {
       await Promise.resolve();
     });
     expect(playVoiceCompletionTransition).toHaveBeenCalledOnce();
-
-    let settled = false;
-    void transcription?.then(() => {
-      settled = true;
-    });
-    await Promise.resolve();
-    expect(settled).toBe(false);
+    expect(insertTextAtCursor).not.toHaveBeenCalled();
 
     finishTransition?.();
-    await expect(transcription).resolves.toEqual({
-      text: "Transcript",
-      source: "primary",
+    await delivery;
+    expect(insertTextAtCursor).toHaveBeenCalledWith("Transcript", {
+      atEnd: false,
     });
-    expect(insertTextAtCursor).not.toHaveBeenCalled();
   });
 });

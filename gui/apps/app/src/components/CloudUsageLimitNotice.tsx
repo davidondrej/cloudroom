@@ -46,7 +46,7 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
         <p className="flex items-center gap-2.5 text-base font-semibold text-foreground">
           <Icon name="Cloud" className="size-[18px] shrink-0 text-muted-foreground" aria-hidden />
           {launchCap
-            ? day ? `Free's 10 Cloud threads are used up until ${day}` : "You used Free's 10 Cloud threads this month"
+            ? day ? `Free's 10 Cloud threads are used up until ${day}` : "You used Free's 10 Cloud threads"
             : day ? `You're out of Cloud Credits until ${day}` : "You're out of Cloud Credits"}
         </p>
         {onRunLocal && <p className="pl-7 text-sm text-muted-foreground">Your message is saved and runs when Cloud is back. Or run it on your computer now, for free.</p>}

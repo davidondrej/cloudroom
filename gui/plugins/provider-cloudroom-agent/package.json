@@ -8,7 +8,7 @@
     "room": ">=0.0"
   },
   "room": {
-    "name": "Cloudroom Agent",
+    "name": "Cloudroom",
     "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on a mix of frontier models, paid with Cloud Credits.",
     "branding": {
       "icon": "Cloud",

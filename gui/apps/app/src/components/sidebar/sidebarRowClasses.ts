@@ -21,6 +21,10 @@ export const SIDEBAR_SUCCESS_STATUS_COLOR_CLASS = "text-success-foreground";
 export const SIDEBAR_SUCCESS_STATUS_DOT_CLASS =
   "size-[5px] rounded-full bg-muted-foreground/60 max-md:pointer-coarse:size-1.5";
 
+/** The soft yellow "Needs you" chip (David, 2026-11-13, design Y3), here and on the phone's home list. */
+export const SIDEBAR_NEEDS_YOU_CHIP_CLASS =
+  "rounded-full border border-attention/55 px-2 text-[11.5px] leading-[18px] font-semibold text-attention";
+
 const SIDEBAR_THREAD_ROW_BASE_PADDING_PX = 8;
 const SIDEBAR_THREAD_ROW_DEPTH_STEP_PX = 24;
 const SIDEBAR_THREAD_ROW_GLYPH_CENTER_OFFSET_PX = 7;

@@ -256,6 +256,7 @@ impl Local {
             journal,
             sessions: BTreeMap::new(),
             sequences: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
             changed,
             database_available: true,
             report_waits: false,
@@ -285,7 +286,7 @@ impl Local {
             // A first replay of a large journal can outlast the wake's wait, which then restarts Core.
             // Saved progress lets that next start continue from here.
             if sequence >= local.snapshot_at + SNAPSHOT_EVERY {
-                local.snapshot(sequence);
+                local.snapshot(sequence, true);
             }
         }
         Ok(local)
@@ -341,11 +342,13 @@ impl Local {
 
     /// Saves the replayed state. A failure only costs a longer replay at the next start.
     pub(super) fn save_snapshot(&mut self) {
-        self.snapshot(self.journal.last());
+        self.snapshot(self.journal.last(), true);
     }
 
-    /// `sequence` is the last record the state includes.
-    fn snapshot(&mut self, sequence: u64) {
+    /// `sequence` is the last record the state includes. When `sync_transcripts` is false (live periodic snapshots),
+    /// transcript encoding and fsync run off-lock on a blocking thread; startup/sleep/shutdown flush synchronously.
+    fn snapshot(&mut self, sequence: u64, sync_transcripts: bool) {
+        self.flush_dirty_transcripts(sync_transcripts);
         if sequence == self.snapshot_at {
             return;
         }
@@ -366,6 +369,83 @@ impl Local {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("Cloudroom could not save the replay snapshot: {error}"),
             Err(error) => eprintln!("Cloudroom could not encode the replay snapshot: {error}"),
+        }
+    }
+
+    fn flush_dirty_transcripts(&mut self, synchronous: bool) {
+        let dir = self.journal.directory().to_owned();
+        let mut to_remove = Vec::new();
+        let mut batch: Vec<(String, Option<prompt::Transcript>)> = Vec::new();
+        for (id, state) in self.transcripts.iter_mut() {
+            if !state.dirty {
+                continue;
+            }
+            if state.transcript.exceeds_cap() {
+                to_remove.push(id.clone());
+                batch.push((id.clone(), None));
+            } else {
+                state.dirty = false;
+                state.saved_sequence = state.transcript.sequence;
+                batch.push((id.clone(), Some(state.transcript.clone())));
+            }
+        }
+        for id in to_remove {
+            self.transcripts.remove(&id);
+        }
+        self.enforce_transcript_ram_cap(None);
+        if batch.is_empty() {
+            return;
+        }
+        let write = move || {
+            for (id, transcript) in batch {
+                match transcript {
+                    Some(transcript) => {
+                        if let Err(error) = prompt::save_transcript(&dir, &id, &transcript) {
+                            eprintln!("Cloudroom could not save transcript for {id}: {error}");
+                        }
+                    }
+                    None => prompt::remove_transcript(&dir, &id),
+                }
+            }
+        };
+        if !synchronous && let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(write);
+        } else {
+            write();
+        }
+    }
+
+    /// Keeps total cached transcript text across all sessions within `MAX_TOTAL_TRANSCRIPT_BYTES` by evicting the
+    /// oldest clean entries first (their files are already on disk).
+    pub(super) fn enforce_transcript_ram_cap(&mut self, keep: Option<&str>) {
+        let mut total: usize = self
+            .transcripts
+            .values()
+            .map(|state| state.transcript.text_bytes())
+            .sum();
+        if total <= prompt::MAX_TOTAL_TRANSCRIPT_BYTES {
+            return;
+        }
+        let mut candidates: Vec<(u64, String, usize)> = self
+            .transcripts
+            .iter()
+            .filter(|(id, state)| !state.dirty && keep != Some(id.as_str()))
+            .map(|(id, state)| {
+                (
+                    state.transcript.sequence,
+                    id.clone(),
+                    state.transcript.text_bytes(),
+                )
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(seq, _, _)| *seq);
+        for (_, id, bytes) in candidates {
+            if total <= prompt::MAX_TOTAL_TRANSCRIPT_BYTES {
+                break;
+            }
+            if self.transcripts.remove(&id).is_some() {
+                total = total.saturating_sub(bytes);
+            }
         }
     }
 
@@ -503,11 +583,13 @@ impl Local {
             }
             session.state = SessionState::Suspended;
             session.tokens_restored = true;
+            session.last_usage = None;
             let sequences = self.sequences.entry(record.session_id.clone()).or_default();
             sequences.truncate(before);
             sequences.push(record.sequence);
             return Ok(());
         }
+        let is_new = !self.sessions.contains_key(&record.session_id);
         let session = self
             .sessions
             .entry(record.session_id.clone())
@@ -516,6 +598,10 @@ impl Local {
                 state: SessionState::Starting,
                 ..Session::default()
             });
+        if is_new {
+            self.transcripts
+                .insert(record.session_id.clone(), prompt::TranscriptState::new());
+        }
         session.last_sequence = record.sequence;
         if matches!(record.kind.as_str(), "text_delta" | "thinking_delta")
             && record.data["delta"].as_str().is_some_and(|s| !s.is_empty())
@@ -907,6 +993,7 @@ impl Local {
                 session.native_offset = session.native_cursor["offset"].as_u64().unwrap_or(0);
                 session.checkpoint = None;
                 session.tokens_restored = true;
+                session.last_usage = None;
                 session.rewind_request = None;
                 session.state = SessionState::Idle;
                 if let Some(request) = record.data["request_id"].as_str()
@@ -953,6 +1040,7 @@ impl Local {
                 session.startup_reason = None;
                 session.recovery_attempted = false;
                 session.tokens_restored = true;
+                session.last_usage = None;
             }
             "archive" => {
                 session.archived = true;
@@ -998,6 +1086,7 @@ impl Local {
             "continued" => {
                 session.continued = Some(record.data.clone());
                 session.tokens_restored = true;
+                session.last_usage = None;
                 if session.last_app_prompt.is_none() && !record.data["last_app_prompt"].is_null() {
                     session.last_app_prompt = Some(record.data["last_app_prompt"].clone());
                 }
@@ -1140,6 +1229,7 @@ impl Local {
                 }
             }
             "usage" => {
+                session.last_usage = Some(record.data.clone());
                 if let Some(totals) = tokens::Tokens::of(&record.data, session.harness) {
                     session.tokens = totals;
                     session.tokens_restored = false;
@@ -1161,6 +1251,32 @@ impl Local {
             && session.first_prompt.is_none()
         {
             session.first_prompt = session.queue.first().cloned();
+        }
+        if session.state == SessionState::Closed {
+            self.transcripts.remove(&record.session_id);
+        } else if record.kind == "context_cleared" {
+            self.transcripts.insert(
+                record.session_id.clone(),
+                prompt::TranscriptState::cleared_at(record.sequence),
+            );
+        } else if let Some(state) = self.transcripts.get_mut(&record.session_id) {
+            let changed = state.transcript.apply_fields(
+                record.sequence,
+                &record.kind,
+                &record.data,
+                &session.prompts,
+                &session.receipts,
+            );
+            if state.transcript.exceeds_cap() {
+                self.transcripts.remove(&record.session_id);
+            } else if changed
+                || record.sequence
+                    >= state
+                        .saved_sequence
+                        .saturating_add(prompt::TRANSCRIPT_ADVANCE_EVERY)
+            {
+                state.dirty = true;
+            }
         }
         self.sequences
             .entry(record.session_id.clone())
@@ -1193,16 +1309,52 @@ impl Local {
         if items.is_empty() {
             return Ok(());
         }
-        if items.iter().any(|(kind, _, _)| *kind == "native_record") {
-            let current = self
-                .sessions
-                .get(session)
-                .ok_or_else(|| io::Error::other("native record has no session"))?;
-            let mut cursor = current.native_cursor.clone();
+        if items
+            .iter()
+            .any(|(kind, _, _)| matches!(*kind, "native_record" | "native_identity"))
+        {
+            let current = self.sessions.get(session);
+            let mut cursor = current.map_or(Value::Null, |s| s.native_cursor.clone());
+            let mut native_id = current.and_then(|s| s.native_id.clone());
+            let mut dispatched = current.is_some_and(|s| s.has_dispatched);
             for (kind, data, native) in &items {
-                if *kind == "native_record" {
-                    cursor =
-                        runtime::checkpoint(current.harness, &cursor, data, native.as_deref())?;
+                match *kind {
+                    "native_identity" => {
+                        let id = data["id"]
+                            .as_str()
+                            .ok_or_else(|| io::Error::other("missing native identity"))?;
+                        let changed = native_id.as_deref().is_some_and(|old| old != id);
+                        if changed && data["replaced"] != true && dispatched {
+                            return Err(io::Error::other("native identity changed"));
+                        }
+                        if changed {
+                            cursor = Value::Null;
+                        }
+                        native_id = Some(id.into());
+                    }
+                    "rewind" => {
+                        if let Some(id) = data["id"].as_str() {
+                            native_id = Some(id.into());
+                        }
+                        cursor = data["cursor"].clone();
+                    }
+                    "context_cleared" => {
+                        native_id = None;
+                        cursor = Value::Null;
+                        dispatched = false;
+                    }
+                    "state"
+                        if data["state"] == "starting_turn" && data["request_id"].is_string() =>
+                    {
+                        dispatched = true;
+                    }
+                    "native_record" => {
+                        let harness = current
+                            .ok_or_else(|| io::Error::other("native record has no session"))?
+                            .harness;
+                        cursor = runtime::checkpoint(harness, &cursor, data, native.as_deref())?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1236,17 +1388,23 @@ impl Local {
                 return Err(io::Error::new(error.kind(), Unwritten(error)));
             }
             for record in pending.by_ref().take(take) {
+                if let Err(error) = self.apply(&record) {
+                    self.journal.disable_writes();
+                    if let Some(seq) = last_applied {
+                        self.changed.send_replace(seq);
+                    }
+                    return Err(error);
+                }
                 if record.kind != "parent_report" && record.kind != "push_report" {
                     self.loud = record.sequence;
                 }
-                self.apply(&record)?;
                 last_applied = Some(record.sequence);
                 applied.push(record);
             }
             if let Some(seq) = last_applied
                 && seq >= self.snapshot_at + SNAPSHOT_EVERY
             {
-                self.snapshot(seq);
+                self.snapshot(seq, false);
             }
             idx = end;
         }
@@ -1760,6 +1918,87 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].kind, "usage");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_validates_native_identity_transitions_and_locks_on_apply_error() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-batch-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        let line = "{\"x\":1}\n";
+        let step = line.len() as u64;
+        local
+            .append("s", "native_identity", json!({"id":"n1","path":"/1"}), None)
+            .unwrap();
+        local
+            .append("s", "native_record", json!({"offset":0}), Some(line.into()))
+            .unwrap();
+
+        // Identity reset inside a batch must reject a stale pre-reset offset before writing to disk.
+        let before = local.journal.last();
+        let stale = local.append_batch(
+            "s",
+            vec![
+                ("native_identity", json!({"id":"n2","path":"/2"}), None),
+                ("native_record", json!({"offset":step}), Some(line.into())),
+            ],
+            &mut Vec::new(),
+        );
+        assert!(stale.is_err());
+        assert_eq!(local.journal.last(), before);
+        assert!(local.journal.writable());
+
+        // Matching reset offset 0 after identity change succeeds and replays cleanly.
+        let mut applied = Vec::new();
+        local
+            .append_batch(
+                "s",
+                vec![
+                    ("native_identity", json!({"id":"n2","path":"/2"}), None),
+                    ("native_record", json!({"offset":0}), Some(line.into())),
+                ],
+                &mut applied,
+            )
+            .unwrap();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(local.sessions["s"].native_id.as_deref(), Some("n2"));
+        assert_eq!(local.sessions["s"].native_offset, step);
+
+        // After a turn is dispatched, an unreplaced identity change fails before writing.
+        local
+            .append(
+                "s",
+                "state",
+                json!({"state":"starting_turn","request_id":"p1"}),
+                None,
+            )
+            .unwrap();
+        let before = local.journal.last();
+        assert!(
+            local
+                .append_batch(
+                    "s",
+                    vec![("native_identity", json!({"id":"n3","path":"/3"}), None)],
+                    &mut Vec::new(),
+                )
+                .is_err()
+        );
+        assert_eq!(local.journal.last(), before);
+        assert!(local.journal.writable());
+
+        // An unexpected apply() error after durable disk persistence locks the journal against further writes.
+        assert!(local.append("s", "receipt", json!({}), None).is_err());
+        assert!(!local.journal.writable());
+        assert!(local.append("s", "tick", json!({}), None).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

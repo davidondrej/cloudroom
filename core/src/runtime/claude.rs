@@ -119,6 +119,69 @@ pub(super) fn command(
     Ok((command, id))
 }
 
+/// Claude deletes every session unused for `cleanupPeriodDays` (30 by default) each time it starts, so an idle thread,
+/// like a sleeping shared-sandbox child, lost its conversation to the next start of another (#4148). As Local does, Core
+/// writes 10 years into the user's Claude settings once before it serves, unless they set a period or the file can't be
+/// read; a project's own settings still win (ADR 20261127-220906). It runs as the agent, who owns those files.
+pub async fn keep_sessions(config: Config) {
+    let Some(profile) = config.harnesses.get(&super::Kind::Claude) else {
+        return;
+    };
+    let mut command = Command::new("python3");
+    command
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .current_dir("/")
+        .args(["-I", "-c", KEEP_SESSIONS])
+        .arg(&profile.home)
+        .arg(config.account_home.join(".claude"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let run = async {
+        if let Some(p) = &config.storage {
+            super::linux::as_agent(&mut command, p.agent_uid, p.agent_gid, None, true)?;
+        }
+        command.status().await
+    };
+    if let Err(error) = run.await {
+        eprintln!("Claude's session retention was not set: {error}");
+    }
+}
+
+/// Never blocks on a FIFO: a non-regular file is left alone, as is one over 1 MiB, unreadable, or not a JSON object
+/// strict JSON can write back (`NaN`, `Infinity`, `1e309`), which Local would reject too.
+const KEEP_SESSIONS: &str = r#"
+import json, os, stat, sys
+def reject(constant):
+    raise ValueError(constant)
+def regular(fd):
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError('not a regular file')
+    return fd
+for folder in dict.fromkeys(sys.argv[1:]):
+    path = os.path.join(folder, 'settings.json')
+    try:
+        try:
+            with os.fdopen(regular(os.open(path, os.O_RDONLY | os.O_NONBLOCK)), 'rb') as file:
+                data = file.read((1 << 20) + 1)
+        except FileNotFoundError:
+            if not os.path.isdir(folder):
+                continue
+            data = b'{}'
+        settings = json.loads(data, parse_constant=reject) if len(data) <= 1 << 20 else None
+        if not isinstance(settings, dict) or 'cleanupPeriodDays' in settings:
+            continue
+        settings['cleanupPeriodDays'] = 3650
+        # In place, so a linked file (dotfiles) stays linked, as on Local.
+        with os.fdopen(regular(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)), 'wb') as file:
+            file.write((json.dumps(settings, indent=2, allow_nan=False) + '\n').encode())
+            file.truncate()
+    except (OSError, ValueError):
+        pass
+"#;
+
 /// The one-year token from `claude setup-token` (ADR 0121), then the user's plan on line two.
 /// Only core can read this file.
 pub(super) fn token_path(config: &Config) -> PathBuf {
@@ -1948,6 +2011,25 @@ pub(super) fn recover(
 mod tests {
     use super::*;
 
+    fn test_config(home: &Path) -> Config {
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: "t".repeat(32),
+            state_dir: home.into(),
+            repository: home.into(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home.into(),
+            default_harness: super::super::Kind::Claude,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: std::time::Duration::from_secs(1),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        }
+    }
+
     #[test]
     fn only_a_probe_skips_the_folders_own_claude_settings() {
         let home = std::env::temp_dir().join("cloudroom-test-1958");
@@ -1957,22 +2039,7 @@ mod tests {
             model: "haiku".into(),
             provider: None,
         };
-        let config = Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            token: "t".repeat(32),
-            state_dir: home.clone(),
-            repository: home.clone(),
-            api_url: None,
-            store: "test".into(),
-            instance: None,
-            account_home: home,
-            default_harness: super::super::Kind::Claude,
-            harnesses: Default::default(),
-            storage: None,
-            rpc_timeout: std::time::Duration::from_secs(1),
-            diagnostic_upload: std::time::Duration::from_secs(1),
-            previous_exit_wait: std::time::Duration::ZERO,
-        };
+        let config = test_config(&home);
         let args = |probe| {
             let (command, _) =
                 command(&config, &profile, None, None, (false, false), None, probe).unwrap();
@@ -1981,6 +2048,52 @@ mod tests {
         };
         assert!(args(true));
         assert!(!args(false));
+    }
+
+    #[tokio::test]
+    async fn claude_keeps_idle_sessions_unless_the_user_chose_a_period() {
+        let root = std::env::temp_dir().join(format!("cloudroom-test-4148-{}", std::process::id()));
+        let mut config = test_config(&root);
+        config.harnesses.insert(
+            super::super::Kind::Claude,
+            HarnessConfig {
+                binary: "claude".into(),
+                home: root.join("claude"),
+                model: "haiku".into(),
+                provider: None,
+            },
+        );
+        let file = root.join("claude/settings.json");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Absent: added. Another key: kept beside it. A period, or a broken file: untouched.
+        for (own, after) in [
+            (None, r#"{"cleanupPeriodDays":3650}"#),
+            (
+                Some(r#"{"model":"opus"}"#),
+                r#"{"cleanupPeriodDays":3650,"model":"opus"}"#,
+            ),
+            (
+                Some(r#"{"cleanupPeriodDays":7}"#),
+                r#"{"cleanupPeriodDays":7}"#,
+            ),
+        ] {
+            let _ = fs::remove_file(&file);
+            if let Some(own) = own {
+                fs::write(&file, own).unwrap();
+            }
+            keep_sessions(config.clone()).await;
+            let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved, serde_json::from_str::<Value>(after).unwrap());
+        }
+        for own in ["not json", r#"{"x":NaN}"#, r#"{"x":1e309}"#] {
+            fs::write(&file, own).unwrap();
+            keep_sessions(config.clone()).await;
+            assert_eq!(fs::read_to_string(&file).unwrap(), own);
+        }
+        // ~/.claude is missing here: nothing is created.
+        assert!(!root.join(".claude").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

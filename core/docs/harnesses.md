@@ -163,7 +163,7 @@ Hosted sandboxes copy the Mac's `config.toml` and every token in `credentials/` 
 
 Core starts Google's `agy acp` as the agent user. The API harness ID is `antigravity` and the desktop provider ID is `acp-antigravity`. Core applies the selected ACP `model` and `thought_level` and resumes the native conversation by ID. Effort can change between turns (`prompt_reasoning`). Core sets `thought_level` at start, on resume (Antigravity resets it), and before a turn with a new level, only when the model offers it; otherwise Antigravity keeps its default. Teleport copies only that conversation's SQLite backup.
 
-When agy's entire reply is `⚠ NOT_FOUND (code 404): Requested entity was not found.`, Core retries the prompt once in the same turn. A repeat fails the turn. Reasoning, tool activity, a permission request, steering or Stop prevent replay.
+When agy's entire reply is `⚠ NOT_FOUND (code 404): Requested entity was not found.` or `⚠ Verification Required` (Google's account check), Core retries the prompt once in the same turn. A repeat fails the turn. Reasoning, tool activity, a permission request, steering or Stop prevent replay.
 
 An ACP agent can keep working after its turn ended, as agy does when a command it left running finishes. That work gets an `auto` turn (ADR 20261121-143332): a new command, or a thought or message with text, at least 2 s after a prompt ended, opens it. It ends after 120 s without an update, or 10 minutes while a command it started still runs. Stop ends it as `interrupted`. A steer becomes its prompt. A prompt sent meanwhile waits for it. Non-daemon Antigravity commands still open when a turn ends are emitted as `background_task` records and keep the session awake until their `tool_call_update` finishes.
 

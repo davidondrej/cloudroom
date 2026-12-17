@@ -1,82 +1,69 @@
-import { Fragment, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
-  experimental_ProviderIcon as ProviderIcon,
+  experimental_ProviderModelPicker as AgentPicker,
   useRpc,
+  type ExperimentalProviderModelPickerValue as Agent,
 } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import type { loopFallbackRpcContract } from "./server.js";
 
-const MATCHING_MODELS = [
-  ["Fable 5.2", "GPT-6 Astra"],
-  ["Opus 5.5", "GPT-6.1 Sol"],
-  ["Sonnet 5.5", "GPT-6.1 Terra"],
-  ["Haiku 5.5", "GPT-6 Luna"],
-] as const;
+type Fallback = { fallback: boolean; agents: Agent[] };
+/** MAX_AGENTS on the website (web/lib/cloud-start.ts). */
+const MAX_AGENTS = 8;
+const ICON_BUTTON =
+  "flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-state-active hover:text-foreground";
+const TITLE = "Keep loops running at a limit";
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function ModelName({ providerId, name }: { providerId: string; name: string }) {
-  return (
-    <span className="flex min-w-0 items-center gap-2 text-sm text-foreground">
-      <ProviderIcon
-        providerKind="agent"
-        provider={{ id: providerId }}
-        fallback="Bot"
-        className="size-3.5 shrink-0"
-        aria-hidden
-      />
-      <span className="truncate">{name}</span>
-    </span>
-  );
-}
-
+/** The account's fallback for loops (docs/scopes/loop-fallback.md). */
 function LoopFallbackSettings() {
   const rpc = useRpc<typeof loopFallbackRpcContract>();
-  const [fallback, setFallback] = useState<boolean | null>(null);
+  const [saved, setSaved] = useState<Fallback | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const saves = useRef<Promise<unknown>>(Promise.resolve());
+  // The row whose picker the user opened. A picker also changes its value by itself, when its harness doesn't list the
+  // model: that is never saved.
+  const opened = useRef<number | null>(null);
+  const fail = (failed: unknown) => setError(failed instanceof Error ? failed.message : String(failed));
 
   useEffect(() => {
     let active = true;
     rpc.call("loopFallback", {}).then(
-      (saved) => {
-        if (active) setFallback(saved.fallback);
-      },
-      (loadError: unknown) => {
-        if (active) setError(errorMessage(loadError));
-      },
+      (loaded) => active && setSaved(loaded as Fallback),
+      (failed: unknown) => active && fail(failed),
     );
     return () => {
       active = false;
     };
   }, [rpc]);
 
-  function change(next: boolean): void {
-    const previous = fallback;
-    setFallback(next);
+  // One save at a time, so the last change is the one that stays.
+  function save(change: Partial<Fallback>): void {
+    setSaved(saved && { ...saved, ...change });
     setError(null);
-    rpc.call("loopFallback", { fallback: next }).then(
-      (saved) => setFallback(saved.fallback),
-      (saveError: unknown) => {
-        setFallback(previous);
-        setError(errorMessage(saveError));
-      },
-    );
+    saves.current = saves.current
+      .then(() => rpc.call("loopFallback", change))
+      .catch((failed: unknown) => {
+        setSaved(saved);
+        fail(failed);
+      });
+  }
+  function saveRows(agents: Agent[]): void {
+    opened.current = null;
+    save({ agents });
   }
 
+  const agents = saved?.agents ?? [];
   return (
-    <div className="w-full overflow-hidden rounded-md border border-border/60">
-      <div className="flex items-start justify-between gap-6 px-4 py-3">
-        <div className="min-w-0">
-          <h3 className="text-sm font-medium text-foreground">
-            Switch provider at a limit
-          </h3>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            A loop that hits a subscription limit runs on the other provider
-            right away, instead of failing or waiting for the reset.
+    <div className="divide-y divide-foreground/[0.07] overflow-hidden rounded-xl border border-foreground/[0.09]">
+      <div className="flex min-h-[62px] items-center gap-3.5 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-medium text-foreground">{TITLE}</h3>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {saved?.fallback === false
+              ? "Loops wait until their agent's limit resets."
+              : "The first connected, free agent below takes over until the limit resets."}
           </p>
           {error === null ? null : (
             <p className="mt-1 text-xs text-destructive" role="alert">
@@ -85,35 +72,72 @@ function LoopFallbackSettings() {
           )}
         </div>
         <Switch
-          checked={fallback ?? true}
-          disabled={fallback === null}
+          checked={saved?.fallback ?? true}
+          disabled={saved === null}
           size="default"
-          aria-label="Switch provider at a limit"
-          onCheckedChange={change}
+          aria-label={TITLE}
+          onCheckedChange={(fallback) => save({ fallback })}
         />
       </div>
-      <div className="border-t border-border/60 px-4 py-3">
-        <h3 className="text-sm font-medium text-foreground">Matching models</h3>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          Each loop gets the model of the same level, both ways.
-        </p>
-        <div className="mt-3 grid grid-cols-[1fr_auto_1fr] items-center gap-x-4 gap-y-2">
-          {MATCHING_MODELS.map(([claude, codex]) => (
-            <Fragment key={claude}>
-              <ModelName providerId="claude-code" name={claude} />
-              <Icon
-                name="DataTransfer"
-                className="size-3.5 text-muted-foreground"
-                aria-hidden
-              />
-              <ModelName providerId="codex" name={codex} />
-            </Fragment>
+      {saved?.fallback ? (
+        <div className="space-y-1 px-4 py-3">
+          {agents.map((agent, index) => (
+            <div
+              key={index}
+              className="flex min-h-8 items-center gap-2 rounded-lg pr-1 transition-colors hover:bg-state-hover/70"
+            >
+              <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-subtle-foreground">
+                {index + 1}
+              </span>
+              <div className="min-w-0" onClickCapture={() => { opened.current = index; }}>
+                <AgentPicker
+                  value={agent}
+                  onChange={(next) => {
+                    if (opened.current === index)
+                      save({ agents: agents.map((each, at) => (at === index ? next : each)) });
+                  }}
+                  allowProviderChange
+                  align="start"
+                />
+              </div>
+              <span className="ml-auto flex shrink-0 items-center gap-0.5">
+                {index > 0 ? (
+                  <button
+                    type="button"
+                    aria-label="Move fallback up"
+                    className={ICON_BUTTON}
+                    onClick={() =>
+                      saveRows([...agents.slice(0, index - 1), agent, agents[index - 1]!, ...agents.slice(index + 1)])
+                    }
+                  >
+                    <Icon name="ArrowUp" className="size-3.5" />
+                  </button>
+                ) : null}
+                {agents.length > 1 ? (
+                  <button
+                    type="button"
+                    aria-label="Remove fallback"
+                    className={ICON_BUTTON}
+                    onClick={() => saveRows(agents.filter((_, at) => at !== index))}
+                  >
+                    <Icon name="X" className="size-3.5" />
+                  </button>
+                ) : null}
+              </span>
+            </div>
           ))}
+          {agents.length > 0 && agents.length < MAX_AGENTS ? (
+            <button
+              type="button"
+              className="ml-4 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+              onClick={() => saveRows([...agents, agents.at(-1)!])}
+            >
+              <Icon name="Plus" className="size-3.5" />
+              <span>Add fallback</span>
+            </button>
+          ) : null}
         </div>
-        <p className="mt-3 text-xs text-muted-foreground">
-          Switching between your own accounts of one provider stays manual.
-        </p>
-      </div>
+      ) : null}
     </div>
   );
 }

@@ -48,6 +48,8 @@ pub const FEATURES: &[&str] = &[
     "resume",
     "launch_settings",
     "prompt_reasoning",
+    // `POST /v1/sessions/{id}/model` takes an effort without a model, for every agent that takes one per turn.
+    "set_effort",
     "workspaces",
     "sync",
     "mcp_sync",
@@ -194,6 +196,16 @@ pub async fn serve(mut config: config::Config) -> Result<(), Box<dyn std::error:
     };
     let listener = listener.expect("bound before the state directory opened");
     manager.check_storage().await;
+    // Awaited, so no restored Claude start can sweep idle sessions first (#4148).
+    if tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime::keep_claude_sessions(config.clone()),
+    )
+    .await
+    .is_err()
+    {
+        eprintln!("Claude's session retention was not set: timed out");
+    }
     runtime::warm_codex(&config).await;
     // Reconcile previous workloads before the API or storage guard can start work.
     manager.restore_all().await?;

@@ -248,6 +248,10 @@ const automationAgentExecutionSchema = z
     agents: z.array(loopAgentSchema).min(2).max(MAX_LOOP_AGENTS).optional(),
     /** Keeps the exact model. Without it each run takes the newest of its family (ADR 20261214-222358). */
     pinModel: z.literal(true).optional(),
+    /** Off: at its agent's plan limit this loop waits instead of falling back (docs/scopes/loop-fallback.md). */
+    fallback: z.literal(false).optional(),
+    /** While a fallback agent has the loop's own thread: that agent's provider, and the agent the thread goes back to. */
+    moved: z.object({ to: z.string(), from: loopAgentSchema }).strict().optional(),
     ifChanged: loopIfChangedSchema.optional(),
     backoff: loopBackoffSchema.optional(),
   })
@@ -331,6 +335,7 @@ const agentExecutionUpdateSchema = z
     /** A new list of agents that take turns; one agent ends the turns, and so does changing the agent alone. */
     agents: z.array(loopAgentSchema).min(1).max(MAX_LOOP_AGENTS).optional(),
     pinModel: z.boolean().optional(),
+    fallback: z.boolean().optional(),
     ifChanged: loopIfChangedSchema.nullable().optional(),
     backoff: loopBackoffSchema.nullable().optional(),
   })
@@ -346,6 +351,7 @@ const agentExecutionUpdateSchema = z
       value.permissionMode !== undefined ||
       value.target !== undefined ||
       value.pinModel !== undefined ||
+      value.fallback !== undefined ||
       value.ifChanged !== undefined ||
       value.backoff !== undefined,
     { message: "at least one agent execution field is required" },

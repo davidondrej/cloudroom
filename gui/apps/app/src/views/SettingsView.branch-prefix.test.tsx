@@ -42,8 +42,6 @@ function renderSection(overrides?: {
         disabled={false}
         enabled={false}
         onEnabledChange={vi.fn()}
-        onStreamerModeChange={vi.fn()}
-        streamerMode={false}
         telemetryAllowed={overrides?.telemetryAllowed ?? true}
         telemetryEnabled={overrides?.telemetryEnabled ?? true}
         onTelemetryEnabledChange={

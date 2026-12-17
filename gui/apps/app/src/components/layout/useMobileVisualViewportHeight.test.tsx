@@ -27,18 +27,14 @@ class FakeVisualViewport extends EventTarget implements VisualViewport {
 function VisualViewportShell({
   enabled,
   portaledShelf = false,
-  restoreImmediatelyOnKeyboardDismissal = true,
+  restoreIOSViewport = true,
 }: {
   enabled: boolean;
   portaledShelf?: boolean;
-  restoreImmediatelyOnKeyboardDismissal?: boolean;
+  restoreIOSViewport?: boolean;
 }) {
   const shellRef = useRef<HTMLDivElement>(null);
-  useMobileVisualViewportHeight(
-    shellRef,
-    enabled,
-    restoreImmediatelyOnKeyboardDismissal,
-  );
+  useMobileVisualViewportHeight(shellRef, enabled, restoreIOSViewport);
   return (
     <div>
       <div ref={shellRef} data-testid="shell">
@@ -216,10 +212,7 @@ describe("useMobileVisualViewportHeight", () => {
           async () =>
             withFakeVisualViewport(visualViewport, async () => {
               render(
-                <VisualViewportShell
-                  enabled
-                  restoreImmediatelyOnKeyboardDismissal={false}
-                />,
+                <VisualViewportShell enabled restoreIOSViewport={false} />,
               );
               const shell = screen.getByTestId("shell");
               const viewportStyleRoot = document.body;
@@ -294,7 +287,7 @@ describe("useMobileVisualViewportHeight", () => {
     });
   });
 
-  it("restores the shell immediately when keyboard focus leaves", async () => {
+  it("keeps the tapped control in place until the frame after focus leaves", async () => {
     const visualViewport = new FakeVisualViewport();
     visualViewport.offsetTop = 0;
     await withFakeVisualViewport(visualViewport, async () => {
@@ -302,23 +295,30 @@ describe("useMobileVisualViewportHeight", () => {
       const shell = screen.getByTestId("shell");
       const editor = screen.getByTestId("editor");
 
+      act(() => editor.focus());
       act(() => {
         visualViewport.height = 300;
         visualViewport.dispatchEvent(new Event("resize"));
       });
       await waitFor(() => expect(shell.style.height).toBe("300px"));
 
-      act(() => editor.focus());
       act(() => editor.blur());
+      expect(shell.style.height).toBe("300px");
+      await flushScheduledViewportPass();
       expect(shell.style.height).toBe("");
       expect(shell.style.top).toBe("");
 
       act(() => {
         visualViewport.height = 500;
-        visualViewport.dispatchEvent(new Event("resize"));
+        visualViewport.offsetTop = 340;
+        visualViewport.dispatchEvent(new Event("scroll"));
       });
-      await waitFor(() => expect(shell.style.height).toBe("500px"));
-      expect(shell.style.top).toBe("0px");
+      await waitFor(() => expect(shell.style.top).toBe("340px"));
+      expect(shell.style.height).toBe("500px");
+
+      visualViewport.offsetTop = 0;
+      window.dispatchEvent(new Event("pageshow"));
+      await waitFor(() => expect(shell.style.top).toBe("0px"));
     });
   });
 
@@ -519,7 +519,7 @@ describe("useMobileVisualViewportHeight", () => {
     );
   });
 
-  it("ignores visual viewport pans without a keyboard or an applied override", async () => {
+  it("ignores idle pans outside iOS without a keyboard or an applied override", async () => {
     const visualViewport = new FakeVisualViewport();
     visualViewport.offsetTop = 0;
     await withElementClientHeight(
@@ -527,7 +527,7 @@ describe("useMobileVisualViewportHeight", () => {
       () => 500,
       async () =>
         withFakeVisualViewport(visualViewport, async () => {
-          render(<VisualViewportShell enabled />);
+          render(<VisualViewportShell enabled restoreIOSViewport={false} />);
           const shell = screen.getByTestId("shell");
           const editor = screen.getByTestId("editor");
           expect(shell.style.height).toBe("");

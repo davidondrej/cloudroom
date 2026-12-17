@@ -1130,6 +1130,10 @@ function EmbeddedThreadChatWithComposer({
     () => ({ draftScope: composer.draftScope, send: handleSubmit }),
     [composer.draftScope, handleSubmit],
   );
+  const inlineVoiceTarget = useMemo(
+    () => ({ draftScope: composer.draftScope, inline: true }),
+    [composer.draftScope],
+  );
   const bottomComposerConfig = useMemo<FollowUpComposerProps>(
     () => ({
       history: {
@@ -1188,6 +1192,7 @@ function EmbeddedThreadChatWithComposer({
             steerActiveThreadOnEnter: false,
             submitMode: { kind: "ready" },
             threadRuntimeDisplayStatus: displayStatus,
+            voiceTarget: inlineVoiceTarget,
           }
         : null,
     [
@@ -1198,6 +1203,7 @@ function EmbeddedThreadChatWithComposer({
       handleChangeMessage,
       handleInlineComposerSubmit,
       inlineEditingQueuedMessage,
+      inlineVoiceTarget,
       isUpdateQueuedMessagePending,
       setActiveComposerDraft,
     ],

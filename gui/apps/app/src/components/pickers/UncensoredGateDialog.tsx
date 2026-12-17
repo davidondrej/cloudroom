@@ -240,11 +240,11 @@ export function UncensoredGateDialog({
               <div className="flex items-center justify-between gap-2 rounded-md bg-surface-recessed px-3 py-2.5">
                 <div className="flex items-center gap-2.5">
                   <Icon name="CreditCard" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="text-foreground">$10+ in Cloud Credits</span>
+                  <span className="text-foreground">Cloud Credits</span>
                 </div>
-                {/* One click per amount, $20 marked as the suggested one (David, 2026-12-11, option A). */}
+                {/* One click per amount, $20 default, no $10 button (David, 2026-12-16, option 1A). */}
                 <div className="flex items-center gap-1.5">
-                  {[10, 20, 50].map((usd) => (
+                  {[20, 50, 100].map((usd) => (
                     <Button
                       key={usd}
                       type="button"

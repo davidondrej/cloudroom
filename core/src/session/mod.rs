@@ -262,7 +262,7 @@ pub struct Session {
     #[serde(skip)]
     last_prompt_error: Option<String>,
     #[serde(skip)]
-    model: Option<String>,
+    pub model: Option<String>,
     #[serde(skip)]
     storage_warned: bool,
     #[serde(skip)]
@@ -330,6 +330,9 @@ pub struct Session {
     // The running totals of the last `usage` reading (tokens.rs).
     #[serde(skip)]
     tokens: tokens::Tokens,
+    // Last saved `usage` payload, so a Pi turn-end snapshot matching the last mid-turn reading isn't saved twice.
+    #[serde(skip)]
+    last_usage: Option<Value>,
     // Those totals when the running turn began, so a loop run reports only what its own turn used. None when unknown:
     // after a restart, or when a copied-in history's totals were not counted yet.
     #[serde(skip)]
@@ -609,8 +612,9 @@ type Result<T> = std::result::Result<T, Error>;
 struct Local {
     journal: Journal,
     sessions: BTreeMap<String, Session>,
-    // Status snapshots must not clone the potentially large replay index.
+    // Status snapshots must not clone the potentially large replay index or cached transcripts.
     sequences: BTreeMap<String, Vec<u64>>,
+    transcripts: BTreeMap<String, prompt::TranscriptState>,
     changed: watch::Sender<u64>,
     // Whether the last upload succeeded: true until one fails.
     database_available: bool,
@@ -713,13 +717,16 @@ fn expire_tells(local: &mut Local, session: &Session, max: u64) -> io::Result<()
 }
 
 /// Why a turn the last Core run left open ended: its exit status from the supervisor, else nothing guessed.
+/// How a turn a restart cut off begins its cause (`restart_reason`).
+pub(super) const RESTARTED: &str = "Cloudroom restarted";
+
 fn restart_reason(status: Option<u32>) -> String {
     let how = match status {
         Some(n @ 129..=192) => format!(" after signal {}", n - 128),
         Some(n @ 1..=128) => format!(" after exit status {n}"),
         _ => String::new(),
     };
-    format!("Cloudroom restarted{how} while this ran; its result is unknown.")
+    format!("{RESTARTED}{how} while this ran; its result is unknown.")
 }
 
 /// Ends a rewind whose agent is gone in one record: a thread lost, failed, asleep or closed stays so, never idle with
@@ -805,7 +812,13 @@ impl Manager {
                         | "unknown_after_restart"
                         | "cancelled"
                 );
-                if terminal {
+                // A shared child's turn Core marked `unknown` while it still ran was cut off here too (#4500).
+                // One a stopping Core already marked stays as it saved it.
+                let running = receipt.state == "unknown"
+                    && receipt.input["restart"] != true
+                    && session.parent_session.is_some()
+                    && session.current_request.as_deref() == Some(receipt.request_id.as_str());
+                if terminal && !running {
                     continue;
                 }
                 let queued =
@@ -857,6 +870,20 @@ impl Manager {
                             } else {
                                 restarted.clone()
                             }
+                        });
+                    }
+                    // A shared child's turn the restart cut off owes its parent a notice, with why (#4500).
+                    if !queued
+                        && !was_cancelled
+                        && matches!(receipt.command.as_str(), "prompt" | "auto")
+                        && session.parent_session.is_some()
+                    {
+                        receipt.input["restart"] = json!(true);
+                        // The restart leads, so an earlier error (a delivery timeout) doesn't read as the cause.
+                        receipt.error = Some(match receipt.error.take() {
+                            Some(e) if !e.starts_with(RESTARTED) => format!("{restarted} ({e})"),
+                            Some(e) => e,
+                            None => restarted.clone(),
                         });
                     }
                     local.append(
@@ -1150,21 +1177,32 @@ impl Manager {
     }
 
     pub async fn records(&self, session: &str, after: u64) -> Result<Vec<Record>> {
-        {
-            let mut guard = self.local.lock().unwrap();
-            let local = &mut *guard;
-            if let Some(sequences) = local.sequences.get(session) {
-                return sequences[sequences.partition_point(|id| *id <= after)..]
-                    .iter()
-                    .take(256)
-                    .map(|sequence| {
+        let sources = {
+            let local = self.local.lock().unwrap();
+            local.sequences.get(session).map(|sequences| {
+                let slice = &sequences[sequences.partition_point(|id| *id <= after)..];
+                let take = slice.len().min(256);
+                local.journal.locate_ids(&slice[..take])
+            })
+        };
+        if let Some(sources) = sources {
+            if sources.is_empty() {
+                return Ok(Vec::new());
+            }
+            return tokio::task::spawn_blocking(move || {
+                let mut cache = outbox::SegmentCache::default();
+                sources
+                    .into_iter()
+                    .map(|source| {
+                        let raw = source.read_cached(&mut cache)?;
                         let record: Record =
-                            serde_json::from_slice(&local.journal.read(*sequence)?)
-                                .map_err(io::Error::other)?;
+                            serde_json::from_slice(&raw).map_err(io::Error::other)?;
                         record.for_client()
                     })
-                    .collect();
-            }
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|e| Error::Storage(e.to_string()))?;
         }
         self.history
             .read(session, after)
@@ -1241,7 +1279,8 @@ impl Manager {
     }
 
     /// A request's content, as retries compare it. `plan_only` is guard metadata Core may add itself (an inherited
-    /// resume), and `ended` when its turn ended (#217), not the request's content. The thread and project IDs aren't
+    /// resume), and `ended` when its turn ended (#217) and `restart` that a restart cut it (#4500), not the request's
+    /// content. The thread and project IDs aren't
     /// either: a retry may add or drop them as the sender learns what Core knows (#199).
     fn content(input: &Value) -> Value {
         let mut input = input.clone();
@@ -1256,6 +1295,7 @@ impl Manager {
                 "sent",
                 "push",
                 "quiet",
+                "restart",
             ] {
                 fields.remove(key);
             }
@@ -2141,6 +2181,209 @@ impl Manager {
             .flatten()
     }
 
+    /// Loads `transcripts/<id>.json` off-lock (when present and valid), catches up any newer journal records in
+    /// off-lock batches without holding `self.local` across disk I/O, and installs the result into `Session::transcript`
+    /// when it still matches `last_sequence`. When `only_if_saved` is true, pre-upgrade sessions without a saved
+    /// transcript file return `None` immediately so wake never scans cold journal history.
+    async fn hydrate_transcript(
+        &self,
+        id: &str,
+        only_if_saved: bool,
+    ) -> Option<(
+        prompt::Transcript,
+        Arc<BTreeMap<String, prompt::PromptState>>,
+        Arc<BTreeMap<String, Receipt>>,
+    )> {
+        const HISTORY_SCAN_BATCH: usize = 2048;
+        const MAX_INSTALL_ATTEMPTS: usize = 8;
+
+        let state_dir = self.config.state_dir.clone();
+        let id_owned = id.to_owned();
+        let mut disk = tokio::task::spawn_blocking(move || {
+            if only_if_saved && !prompt::transcript_exists(&state_dir, &id_owned) {
+                return None;
+            }
+            prompt::load_transcript(&state_dir, &id_owned)
+        })
+        .await
+        .ok()
+        .flatten();
+        if only_if_saved && disk.is_none() {
+            return None;
+        }
+
+        let mut loaded_sequence = None;
+        let mut transcript = None::<prompt::Transcript>;
+        let (mut prompts, mut receipts);
+        let mut complete = true;
+
+        for _ in 0..MAX_INSTALL_ATTEMPTS {
+            let target_last = {
+                let local = self.local.lock().unwrap();
+                let s = local.sessions.get(id)?;
+                if only_if_saved
+                    && (local.transcripts.contains_key(id) || s.state == SessionState::Closed)
+                {
+                    return None;
+                }
+                if transcript.is_none() {
+                    let valid_disk = disk.take().filter(|saved| {
+                        saved.sequence <= s.last_sequence
+                            && (saved.sequence == 0
+                                || local.sequences.get(id).is_some_and(|seqs| {
+                                    seqs.binary_search(&saved.sequence).is_ok()
+                                }))
+                    });
+                    match valid_disk {
+                        Some(saved) => {
+                            loaded_sequence = Some(saved.sequence);
+                            transcript = Some(saved);
+                        }
+                        None if only_if_saved => return None,
+                        None => {
+                            loaded_sequence = None;
+                            transcript = Some(prompt::Transcript::new());
+                        }
+                    }
+                }
+                prompts = Arc::new(s.prompts.clone());
+                receipts = Arc::new(s.receipts.clone());
+                s.last_sequence
+            };
+
+            let mut current = transcript.take().unwrap();
+            let mut after = current.sequence;
+            while after < target_last {
+                let (sources, last_id) = {
+                    let local = self.local.lock().unwrap();
+                    let Some(sequences) = local.sequences.get(id) else {
+                        break;
+                    };
+                    let start = sequences.partition_point(|seq| *seq <= after);
+                    // Never read past `target_last`: `prompts` and `receipts` were snapshotted at `target_last`.
+                    let end = sequences.partition_point(|seq| *seq <= target_last);
+                    if start >= end {
+                        break;
+                    }
+                    let slice = &sequences[start..end.min(start + HISTORY_SCAN_BATCH)];
+                    (local.journal.locate_ids(slice), *slice.last().unwrap())
+                };
+                if sources.is_empty() {
+                    break;
+                }
+                let p = prompts.clone();
+                let r = receipts.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut cache = outbox::SegmentCache::default();
+                    let mut ok = true;
+                    for source in sources {
+                        let Ok(raw) = source.read_cached(&mut cache) else {
+                            ok = false;
+                            break;
+                        };
+                        if !prompt::might_be_transcript_record(&raw) {
+                            continue;
+                        }
+                        let Ok(record) = serde_json::from_slice::<prompt::HistoryRecord>(&raw)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        current.apply_fields(record.sequence, &record.kind, &record.data, &p, &r);
+                    }
+                    if ok {
+                        current.sequence = current.sequence.max(last_id);
+                    }
+                    (current, ok)
+                })
+                .await;
+                match res {
+                    Ok((updated, true)) => {
+                        current = updated;
+                        after = current.sequence;
+                    }
+                    Ok((updated, false)) => {
+                        current = updated;
+                        complete = false;
+                        break;
+                    }
+                    Err(_) => return None,
+                }
+            }
+
+            if !complete || current.exceeds_cap() {
+                if current.exceeds_cap() && loaded_sequence.is_some() {
+                    let state_dir = self.config.state_dir.clone();
+                    let id_owned = id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        prompt::remove_transcript(&state_dir, &id_owned);
+                    })
+                    .await;
+                }
+                return Some((current, prompts, receipts));
+            }
+
+            let mut saved_seq = loaded_sequence.unwrap_or(0);
+            let should_save = loaded_sequence != Some(current.sequence) && {
+                let local = self.local.lock().unwrap();
+                !local.transcripts.contains_key(id)
+                    && local
+                        .sessions
+                        .get(id)
+                        .is_some_and(|s| s.state != SessionState::Closed)
+            };
+            if should_save {
+                let state_dir = self.config.state_dir.clone();
+                let id_owned = id.to_owned();
+                let to_save = current.clone();
+                if tokio::task::spawn_blocking(move || {
+                    prompt::save_transcript(&state_dir, &id_owned, &to_save)
+                })
+                .await
+                .is_ok_and(|res| res.is_ok())
+                {
+                    saved_seq = current.sequence;
+                    loaded_sequence = Some(current.sequence);
+                }
+            }
+
+            let installed = {
+                let mut local = self.local.lock().unwrap();
+                let s = local.sessions.get(id)?;
+                if s.state == SessionState::Closed {
+                    return Some((current, prompts, receipts));
+                }
+                if s.last_sequence == current.sequence {
+                    if local
+                        .transcripts
+                        .get(id)
+                        .is_none_or(|cur| cur.transcript.sequence < current.sequence)
+                    {
+                        local.transcripts.insert(
+                            id.to_owned(),
+                            prompt::TranscriptState::from_loaded(current.clone(), saved_seq),
+                        );
+                        local.enforce_transcript_ram_cap(Some(id));
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if installed {
+                return Some((current, prompts, receipts));
+            }
+            transcript = Some(current);
+        }
+
+        let (prompts, receipts) = {
+            let local = self.local.lock().unwrap();
+            let s = local.sessions.get(id)?;
+            (Arc::new(s.prompts.clone()), Arc::new(s.receipts.clone()))
+        };
+        transcript.map(|t| (t, prompts, receipts))
+    }
+
     /// Like `history_markdown`, optionally stopping before a rewind checkpoint (`before`), returning `InvalidInput`
     /// when that turn is not in the surviving conversation.
     async fn history_markdown_before(
@@ -2149,217 +2392,45 @@ impl Manager {
         earlier: Option<&Value>,
         before_target: Option<&str>,
     ) -> io::Result<Option<(String, String)>> {
-        let (prompts, receipts) = {
+        let cached = {
             let local = self.local.lock().unwrap();
             let Some(s) = local.sessions.get(from) else {
                 return Ok(None);
             };
-            (s.prompts.clone(), s.receipts.clone())
+            local.transcripts.get(from).map(|t| {
+                (
+                    t.transcript.clone(),
+                    Arc::new(s.prompts.clone()),
+                    Arc::new(s.receipts.clone()),
+                )
+            })
         };
-        let text_of = |request: &str| {
-            let input = prompts
-                .get(request)
-                .map(|p| &p.input)
-                .or_else(|| receipts.get(request).map(|r| &r.input));
-            visible_text(input.and_then(|i| i["text"].as_str()).unwrap_or_default())
+        let Some((transcript, prompts, receipts)) = (match cached {
+            Some(hit) => Some(hit),
+            None => self.hydrate_transcript(from, false).await,
+        }) else {
+            return Ok(None);
         };
-        // (who, turn, text): a turn is the request whose turn it was, so a rewind cuts whole turns.
-        // `turn_starts` records where each started prompt begins in `entries` (even image-only turns with no text).
-        let mut entries: Vec<(&str, String, String)> = Vec::new();
-        let mut turn_starts: Vec<(String, usize)> = Vec::new();
-        let (mut after, mut active, mut item, mut cleared) =
-            (0, String::new(), String::new(), false);
-        let (mut started, mut checkpoints) = (
-            std::collections::HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        while let Ok(records) = self.records(from, after).await {
-            let Some(last) = records.last() else { break };
-            after = last.sequence;
-            for r in &records {
-                let request = r.data["request_id"].as_str().unwrap_or_default();
-                match r.kind.as_str() {
-                    "state"
-                        if !request.is_empty()
-                            && matches!(
-                                r.data["state"].as_str(),
-                                Some("starting_turn" | "running")
-                            ) =>
-                    {
-                        active = request.to_owned();
-                        if started.insert(active.clone())
-                            && prompts.contains_key(request)
-                            && receipts
-                                .get(request)
-                                .is_none_or(|r| r.input["media_recovery"] != true)
-                        {
-                            turn_starts.push((active.clone(), entries.len()));
-                            let text = text_of(request);
-                            if !text.is_empty() {
-                                entries.push(("You", active.clone(), text));
-                            }
-                        }
-                    }
-                    "receipt"
-                        if r.data["command"] == "steer"
-                            && r.data["state"] == "accepted"
-                            && started.insert(request.to_owned()) =>
-                    {
-                        let text =
-                            visible_text(r.data["input"]["text"].as_str().unwrap_or_default());
-                        if !text.is_empty() {
-                            entries.push(("You", active.clone(), text));
-                        }
-                    }
-                    "checkpoint" => {
-                        if let Some(id) = r.data["id"].as_str() {
-                            checkpoints.insert(id.to_owned(), request.to_owned());
-                        }
-                    }
-                    "rewind" => {
-                        // `before`: that turn and every later one were replaced; `last_turn_id`: the ones after it.
-                        let Some(rewind) = receipts.get(request) else {
-                            continue;
-                        };
-                        let (turn, keep) = match rewind.input["before"].as_str() {
-                            Some(turn) => (turn, false),
-                            None => (
-                                rewind.input["last_turn_id"].as_str().unwrap_or_default(),
-                                true,
-                            ),
-                        };
-                        let cut = checkpoints.get(turn).map(String::as_str).unwrap_or(turn);
-                        if keep {
-                            let pos = turn_starts.iter().rposition(|(t, _)| t == cut);
-                            let at = entries
-                                .iter()
-                                .rposition(|(_, t, _)| t == cut)
-                                .map(|i| i + 1)
-                                .or_else(|| pos.map(|p| turn_starts[p].1));
-                            if let Some(at) = at {
-                                entries.truncate(at);
-                                if let Some(p) = pos {
-                                    turn_starts.truncate(p + 1);
-                                } else {
-                                    turn_starts.retain(|(_, start)| *start < at);
-                                }
-                            }
-                        } else if let Some(pos) = turn_starts.iter().position(|(t, _)| t == cut) {
-                            entries.truncate(turn_starts[pos].1);
-                            turn_starts.truncate(pos);
-                        } else if let Some(at) = entries.iter().position(|(_, t, _)| t == cut) {
-                            entries.truncate(at);
-                            turn_starts.retain(|(_, start)| *start <= at);
-                        }
-                    }
-                    "context_cleared" => {
-                        entries.clear();
-                        turn_starts.clear();
-                        started.clear();
-                        checkpoints.clear();
-                        active.clear();
-                        item.clear();
-                        cleared = true;
-                    }
-                    "text_delta" => {
-                        let Some(delta) = r.data["delta"].as_str() else {
-                            continue;
-                        };
-                        let turn = if request.is_empty() {
-                            active.clone()
-                        } else {
-                            request.to_owned()
-                        };
-                        let id = r.data["item_id"].as_str().unwrap_or_default();
-                        match entries.last_mut() {
-                            Some(("Agent", last, text)) if *last == turn => {
-                                if id != item {
-                                    text.push_str("\n\n");
-                                }
-                                text.push_str(delta);
-                            }
-                            _ => entries.push(("Agent", turn, delta.to_owned())),
-                        }
-                        item = id.to_owned();
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(target) = before_target {
-            let cut = checkpoints
-                .get(target)
-                .map(String::as_str)
-                .unwrap_or(target);
-            let Some(pos) = turn_starts.iter().position(|(t, _)| t == cut) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ACP rewind checkpoint not found",
-                ));
-            };
-            entries.truncate(turn_starts[pos].1);
-        }
         // The earlier history's own messages, so the bounds below apply to each, not to the whole file.
         // From Core's own copy (prompt::save_history), never the file in the agent's folder.
-        let before: Vec<String> = (!cleared)
-            .then_some(earlier)
-            .flatten()
-            .and_then(|_| prompt::saved_history(&self.config.state_dir, from))
-            .map(|text| {
-                text.trim_start_matches("# Conversation so far")
-                    .trim()
-                    .split("\n\n## ")
-                    .filter(|b| !b.trim().is_empty())
-                    .map(|b| {
-                        if b.starts_with("## ") {
-                            b.to_owned()
-                        } else {
-                            format!("## {b}")
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if entries.is_empty() && before.is_empty() {
-            return Ok(None);
-        }
-        let blocks: Vec<String> = before
-            .into_iter()
-            .chain(
-                entries
-                    .iter()
-                    .filter(|(who, _, text)| {
-                        !(*who == "Agent" && runtime::antigravity::executor_error(text).is_some())
-                    })
-                    .map(|(who, _, text)| format!("## {who}\n\n{}", text.trim())),
-            )
-            .collect();
-        // Newest first until the limit; a single block longer than what's left keeps its end.
-        let fit = |limit: usize| {
-            let (mut kept, mut size) = (Vec::new(), 0);
-            for block in blocks.iter().rev() {
-                if size + block.len() <= limit {
-                    size += block.len() + 2;
-                    kept.push(block.clone());
-                    continue;
-                }
-                if kept.is_empty() {
-                    let room = limit.saturating_sub(5);
-                    let mut cut = block.len() - room.min(block.len());
-                    while !block.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    kept.push(format!("…{}", &block[cut..]));
-                }
-                break;
-            }
-            kept.reverse();
-            kept.join("\n\n")
+        let saved_earlier = if !transcript.cleared && earlier.is_some() {
+            let state_dir = self.config.state_dir.clone();
+            let from_owned = from.to_owned();
+            tokio::task::spawn_blocking(move || prompt::saved_history(&state_dir, &from_owned))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
         };
-        Ok(Some((
-            format!("# Conversation so far\n\n{}\n", fit(HISTORY_CHARS)),
-            fit(TAIL_CHARS),
-        )))
+        transcript.render_markdown(
+            &prompts,
+            &receipts,
+            saved_earlier,
+            before_target,
+            HISTORY_CHARS,
+            TAIL_CHARS,
+        )
     }
 
     async fn launch(self: Arc<Self>, id: String, request: String) {
@@ -2832,8 +2903,8 @@ impl Manager {
                     "steer target is no longer the active request",
                 ));
             }
-            // A relayed message never joins the turn past an older one from its thread still queued, such as a
-            // child's help request that couldn't: it queues behind it (#3074).
+            // A thread's tell never joins the turn past an older one from that thread still queued, such as a child's
+            // help request that couldn't: it queues behind it (#3074). `relay_from` names the sender, relayed or here.
             let queued = |from: &str| {
                 (session.queue.iter())
                     .filter(|r| session.current_request.as_ref() != Some(*r))
@@ -3078,6 +3149,7 @@ impl Manager {
                 }
                 "clear" => {
                     prompt::clear_session_note(&self.config.state_dir, id);
+                    prompt::remove_transcript(&self.config.state_dir, id);
                     prompt::set_ended_tasks(&self.config.state_dir, id, None);
                     local.append(id, "context_cleared", json!({"request_id":request}), None)?;
                     if handle.is_some() {
@@ -3113,6 +3185,7 @@ impl Manager {
                     prompt::set_ended_tasks(&self.config.state_dir, id, None);
                     // Its next prompt never comes, so its note goes (#2628).
                     prompt::clear_session_note(&self.config.state_dir, id);
+                    prompt::remove_transcript(&self.config.state_dir, id);
                     // Tools a sleeping agent's stop left running end before it closes, like a live agent's (F#2015).
                     let leftover = (local.sessions.get_mut(id)).and_then(|s| s.leftover.take());
                     match (handle, leftover) {
@@ -3838,8 +3911,10 @@ impl Manager {
         // A plan limit stopped this turn on a login the user has since replaced: a switch mid-turn, or one a
         // background job kept the agent awake through. It restarts on the new login now, ending that job, before
         // queued work fails on the old login too. Queued work then runs first, in place of "keep working".
+        // A Codex switch seen only in its login file applies at its next idle restart instead, as before (#4068).
         let replaced = session.switched_mid_turn
             || (turn_ended
+                && session.harness != runtime::Kind::Codex
                 && (session.handle.as_ref()).is_some_and(|h| h.login_changed(&self.config)));
         if replaced && (session.usage_limited || session.login_rejected) && session.can_resume() {
             let queued = session.has_work();
@@ -3911,7 +3986,11 @@ impl Manager {
                 {
                     return;
                 }
-                self.append_usage(&mut local, &id, usage);
+                if local.sessions[&id].harness != runtime::Kind::Pi
+                    || local.sessions[&id].last_usage.as_ref() != Some(&usage)
+                {
+                    self.append_usage(&mut local, &id, usage);
+                }
                 let session = &local.sessions[&id];
                 run.and_then(|run| {
                     let spent = run.spent(session.tokens)?;
@@ -4011,7 +4090,11 @@ impl Manager {
                 continue;
             }
             let batchable = !*failed
-                && matches!(&event, runtime::Event::Record { kind, .. } if *kind != "rewind_ready");
+                && matches!(
+                    &event,
+                    runtime::Event::Record { kind, .. }
+                        if !matches!(*kind, "rewind_ready" | "native_identity")
+                );
             if !batchable && flush(&mut local, &mut pending).is_err() && !*failed {
                 *failed = true;
                 fail_harness = true;
@@ -4020,7 +4103,13 @@ impl Manager {
                 }
             }
             if self
-                .record_native_locked(&mut local, id, handle, event, Some(&mut pending))
+                .record_native_locked(
+                    &mut local,
+                    id,
+                    handle,
+                    event,
+                    batchable.then_some(&mut pending),
+                )
                 .is_err()
                 && !*failed
             {
@@ -4049,6 +4138,20 @@ impl Manager {
         mut events: mpsc::Receiver<runtime::Event>,
     ) {
         const MAX_DRAIN: usize = 64;
+        let hydrate = {
+            let local = self.local.lock().unwrap();
+            !local.transcripts.contains_key(&id)
+                && local
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.state != SessionState::Closed)
+        };
+        if hydrate {
+            let (manager, id) = (self.clone(), id.clone());
+            tokio::spawn(async move {
+                let _ = manager.hydrate_transcript(&id, true).await;
+            });
+        }
         let manager = self.clone();
         tokio::spawn(async move {
             let mut failed = false;
@@ -4127,6 +4230,23 @@ impl Manager {
     pub async fn restore_all(self: &Arc<Self>) -> io::Result<()> {
         runtime::reconcile(&self.config).await?;
         let mut local = self.local.lock().unwrap();
+        // A session left in ProcessLost after a crash (e.g. killed mid-resume) can still hold a dead
+        // harness PID, which would permanently block manual /resume (`retry_lost`), even after moving servers.
+        let stale_pids: Vec<_> = local
+            .sessions
+            .values()
+            .filter(|s| {
+                s.state == SessionState::ProcessLost
+                    && s.handle.is_none()
+                    && s.harness_pid.is_some_and(|pid| {
+                        self.config.storage.is_some() || runtime::process_exited(pid)
+                    })
+            })
+            .map(|s| s.session_id.clone())
+            .collect();
+        for id in stale_pids {
+            local.append(&id, "harness", json!({"pid": null}), None)?;
+        }
         let now = now_ms();
         let ids: Vec<_> = local
             .sessions
@@ -4543,6 +4663,21 @@ impl Manager {
                     self.clone()
                         .stop_for_credits(id.to_owned(), request, handle.clone());
                 }
+                if kind == "usage" && local.sessions[id].harness == runtime::Kind::Pi {
+                    let latest = pending
+                        .as_deref()
+                        .and_then(|records| {
+                            records
+                                .iter()
+                                .rev()
+                                .find(|(k, _, _)| *k == "usage")
+                                .map(|(_, v, _)| v)
+                        })
+                        .or(local.sessions[id].last_usage.as_ref());
+                    if latest == Some(&data) {
+                        return Ok(());
+                    }
+                }
                 if let Some(pending) = pending {
                     pending.push((kind, data, native));
                     if let Some(usage) = usage {
@@ -4734,7 +4869,7 @@ impl Manager {
                         let has_prompt_text =
                             prompt::latest(&session.prompts, &session.receipts, &request)
                                 .is_some_and(|input| {
-                                    !visible_text(&prompt::text(input)).is_empty()
+                                    !prompt::visible_text(&prompt::text(input)).is_empty()
                                 });
                         let auto_recover_media = media_poisoned
                             && !already_recovered
@@ -4894,6 +5029,21 @@ impl Manager {
                     // turn stopped for extra credits keeps that reason, so its loop never counts it as a failure.
                     let stopped =
                         local.sessions[id].credits_stop.as_deref() == Some(request.as_str());
+                    // A shared child's lost turn owes its parent a notice, once Core is back if it stops now (#4500).
+                    // Marked even before Core knows it is stopping: systemd signals every agent with Core, so one may
+                    // exit first, and its notice can't go out once Core stops. Only a stopping Core names the restart:
+                    // its exit says only that its agent got a signal.
+                    let report = close.is_none() && local.sessions[id].parent_session.is_some();
+                    let restart = report && self.is_stopping();
+                    let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
+                    if let Some(turn) = session.receipts.get_mut(&request).filter(|_| report) {
+                        turn.input["restart"] = json!(true);
+                        // One Core marked `unknown` while it ran is still saved with its mark: `finish_receipt_with`
+                        // skips a state the turn already has.
+                        if turn.state == "unknown" {
+                            turn.state = "running".into();
+                        }
+                    }
                     local.finish_receipt_with(
                         id,
                         &request,
@@ -4904,6 +5054,13 @@ impl Manager {
                         },
                         if stopped {
                             Some(PLAN_ONLY_STOPPED.into())
+                        } else if restart {
+                            let why = restart_reason(None);
+                            Some(if expected {
+                                why
+                            } else {
+                                format!("{why} ({lost})")
+                            })
                         } else {
                             (!expected).then(|| lost.clone())
                         },
@@ -5028,21 +5185,6 @@ const TAIL_CHARS: usize = 8_000;
 enum RewindError {
     Failed(io::Error),
     Unknown(io::Error),
-}
-
-/// A prompt's text as the user wrote it: Cloudroom's own instructions in it are left out.
-fn visible_text(text: &str) -> String {
-    let (mut out, mut rest) = (String::new(), text);
-    while let Some(start) = rest.find("<cloudroom_custom_instructions>") {
-        out.push_str(&rest[..start]);
-        rest = rest[start..]
-            .find("</cloudroom_custom_instructions>")
-            .map_or("", |end| {
-                &rest[start + end + "</cloudroom_custom_instructions>".len()..]
-            });
-    }
-    out.push_str(rest);
-    out.trim().to_owned()
 }
 
 /// Extracts the latest user custom instructions envelope sent in this session (in chronological order, after any
@@ -5354,6 +5496,588 @@ for line in sys.stdin:
         }
 
         manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transcript_cache_matches_journal_scan_and_skips_old_records_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-transcript-cache-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let make_config = |state: std::path::PathBuf| Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: state,
+            repository: repo_dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir.clone(),
+            default_harness: runtime::Kind::Codex,
+            harnesses: std::collections::BTreeMap::new(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+
+        let sid = "s_transcript";
+        let earlier = json!({"from":"s_prev","history":"conversation-history.md"});
+        prompt::save_history(
+            &state_dir,
+            sid,
+            "# Conversation so far\n\n## You\n\nEarlier question\n\n## Agent\n\nEarlier answer\n",
+        );
+
+        let manager = Manager::open(make_config(state_dir.clone())).unwrap();
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = Receipt {
+                request_id: "start_1".into(),
+                command: "start".into(),
+                input: json!({"harness":"codex"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&start).unwrap(), None)
+                .unwrap();
+            local
+                .append(sid, "continued", earlier.clone(), None)
+                .unwrap();
+
+            // Prompt 1 with custom instructions envelope + pre-start edit + steer + multi-item Codex deltas.
+            let p1 = Receipt {
+                request_id: "p1".into(),
+                command: "prompt".into(),
+                input: json!({"text":"draft 1"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p1).unwrap(), None)
+                .unwrap();
+            let edit1 = Receipt {
+                request_id: "e1".into(),
+                command: "edit".into(),
+                input: json!({"target_request_id":"p1","text":"<cloudroom_custom_instructions>secret</cloudroom_custom_instructions>\nFirst question"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&edit1).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p1"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "checkpoint",
+                    json!({"id":"cp1","request_id":"p1"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "native_record",
+                    json!({"kind":"state","offset":0,"big":"payload"}),
+                    Some("{\"raw\":true}".into()),
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p1","item_id":"i1","delta":"Hello "}),
+                    None,
+                )
+                .unwrap();
+            // Codex-style delta without request_id, same item_id, then new item_id.
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"item_id":"i1","delta":"world"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"item_id":"i2","delta":"Second paragraph"}),
+                    None,
+                )
+                .unwrap();
+            let steer1 = Receipt {
+                request_id: "st1".into(),
+                command: "steer".into(),
+                input: json!({"target_request_id":"p1","text":"Steer note"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&steer1).unwrap(), None)
+                .unwrap();
+
+            // Prompt 2: image-only turn (empty visible text), kept in turn_starts for rewind.
+            let p2 = Receipt {
+                request_id: "p2".into(),
+                command: "prompt".into(),
+                input: json!({"text":""}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p2).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p2"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "checkpoint",
+                    json!({"id":"cp2","request_id":"p2"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p2","item_id":"i3","delta":"Saw the image."}),
+                    None,
+                )
+                .unwrap();
+
+            // Prompt 3: will be cut by a `before` rewind.
+            let p3 = Receipt {
+                request_id: "p3".into(),
+                command: "prompt".into(),
+                input: json!({"text":"Discard me"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p3).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p3"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p3","item_id":"i4","delta":"Discarded reply"}),
+                    None,
+                )
+                .unwrap();
+            let rw = Receipt {
+                request_id: "rw1".into(),
+                command: "rewind".into(),
+                input: json!({"before":"p3"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&rw).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "rewind",
+                    json!({"request_id":"rw1","cursor":null}),
+                    None,
+                )
+                .unwrap();
+
+            // Prompt 4: survives.
+            let p4 = Receipt {
+                request_id: "p4".into(),
+                command: "prompt".into(),
+                input: json!({"text":"Final question"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p4).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p4"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "checkpoint",
+                    json!({"id":"cp4","request_id":"p4"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p4","item_id":"i5","delta":"Final answer"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(sid, "state", json!({"state":"idle"}), None)
+                .unwrap();
+        }
+
+        // Mode A: hot in-RAM transcript.
+        let hot_full = manager
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let hot_before_cp2 = manager
+            .history_markdown_before(sid, Some(&earlier), Some("cp2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            manager
+                .history_markdown_before(sid, Some(&earlier), Some("missing"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(hot_full.0.contains("Earlier question"));
+        assert!(hot_full.0.contains("First question"));
+        assert!(!hot_full.0.contains("secret"));
+        assert!(hot_full.0.contains("Hello world\n\nSecond paragraph"));
+        assert!(hot_full.0.contains("Steer note"));
+        assert!(hot_full.0.contains("Saw the image."));
+        assert!(!hot_full.0.contains("Discard me"));
+        assert!(!hot_full.0.contains("Discarded reply"));
+        assert!(hot_full.0.contains("Final question"));
+        assert!(hot_full.0.contains("Final answer"));
+        assert!(!hot_before_cp2.0.contains("Saw the image."));
+        assert!(hot_before_cp2.0.contains("Steer note"));
+
+        // Persist snapshot + transcript (like sleep/shutdown).
+        manager.shutdown().await;
+        drop(manager);
+        assert!(prompt::transcript_exists(&state_dir, sid));
+
+        // Copy intact state dir to test Mode D (pre-upgrade session without transcript file).
+        let pre_upgrade_dir = dir.join("pre_upgrade");
+        let copy_dir = |src: &std::path::Path, dst: &std::path::Path| {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let target = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    std::fs::create_dir_all(&target).unwrap();
+                    for child in std::fs::read_dir(entry.path()).unwrap() {
+                        let child = child.unwrap();
+                        std::fs::copy(child.path(), target.join(child.file_name())).unwrap();
+                    }
+                } else if entry.file_name() != "lock" {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        };
+        copy_dir(&state_dir, &pre_upgrade_dir);
+        prompt::remove_transcript(&pre_upgrade_dir, sid);
+        assert!(!prompt::transcript_exists(&pre_upgrade_dir, sid));
+
+        // Mode D: pre-upgrade session scans journal off-lock, matches hot output bit-for-bit, and caches transcript.
+        let pre_mgr = Manager::open(make_config(pre_upgrade_dir.clone())).unwrap();
+        assert!(!pre_mgr.local.lock().unwrap().transcripts.contains_key(sid));
+        let scanned_full = pre_mgr
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let scanned_before_cp2 = pre_mgr
+            .history_markdown_before(sid, Some(&earlier), Some("cp2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scanned_full, hot_full);
+        assert_eq!(scanned_before_cp2, hot_before_cp2);
+        assert!(prompt::transcript_exists(&pre_upgrade_dir, sid));
+        assert!(pre_mgr.local.lock().unwrap().transcripts.contains_key(sid));
+        pre_mgr.shutdown().await;
+        drop(pre_mgr);
+
+        // Mode B & C: delete every `.record` file before the snapshot tip before restart; switch must STILL succeed
+        // with zero old-record reads, and catch up only newly appended records after wake.
+        let mut record_files: Vec<_> = std::fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.unwrap().path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("record")).then_some(path)
+            })
+            .collect();
+        record_files.sort();
+        let tip = record_files.pop().unwrap();
+        assert!(!record_files.is_empty());
+        for path in record_files {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(tip.exists());
+        let woken = Manager::open(make_config(state_dir.clone())).unwrap();
+        assert!(!woken.local.lock().unwrap().transcripts.contains_key(sid));
+        let woken_full = woken
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(woken_full, hot_full);
+
+        // Append a new turn after wake (with old records still deleted) and verify incremental catch-up.
+        woken.local.lock().unwrap().transcripts.remove(sid);
+        {
+            let mut local = woken.local.lock().unwrap();
+            let p5 = Receipt {
+                request_id: "p5".into(),
+                command: "prompt".into(),
+                input: json!({"text":"After wake"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p5).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p5"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p5","item_id":"i6","delta":"Woke reply"}),
+                    None,
+                )
+                .unwrap();
+        }
+        let after_wake = woken
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after_wake.0.contains("First question"));
+        assert!(after_wake.0.contains("After wake"));
+        assert!(after_wake.0.contains("Woke reply"));
+
+        // `context_cleared` drops earlier history and bootstraps `transcript` even when it was absent.
+        woken.local.lock().unwrap().transcripts.remove(sid);
+        {
+            let mut local = woken.local.lock().unwrap();
+            local
+                .append(sid, "context_cleared", json!({"request_id":"clr1"}), None)
+                .unwrap();
+        }
+        assert!(woken.local.lock().unwrap().transcripts.contains_key(sid));
+        assert_eq!(
+            woken
+                .history_markdown_before(sid, Some(&earlier), None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        woken.shutdown().await;
+        drop(woken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hydrate_transcript_never_drops_prompts_arriving_concurrently() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-transcript-race-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: state_dir.clone(),
+            repository: repo_dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir.clone(),
+            default_harness: runtime::Kind::Codex,
+            harnesses: std::collections::BTreeMap::new(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+
+        let sid = "s_race";
+        let manager = Manager::open(config).unwrap();
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = Receipt {
+                request_id: "start_1".into(),
+                command: "start".into(),
+                input: json!({"harness":"codex"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&start).unwrap(), None)
+                .unwrap();
+            // Seed >2,048 records so catch-up spans multiple batches while the writer appends concurrently.
+            let seed: Vec<_> = (0..2_600)
+                .map(|i| ("thinking_delta", json!({"delta": format!("t{i}")}), None))
+                .collect();
+            local.append_batch(sid, seed, &mut Vec::new()).unwrap();
+            local.transcripts.remove(sid);
+        }
+
+        let writer_mgr = manager.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..80 {
+                let req = format!("p_{i}");
+                let receipt = Receipt {
+                    request_id: req.clone(),
+                    command: "prompt".into(),
+                    input: json!({"text": format!("User prompt {i}")}),
+                    state: "accepted".into(),
+                    model: None,
+                    provider: None,
+                    workspace: None,
+                    error: None,
+                };
+                let mut local = writer_mgr.local.lock().unwrap();
+                local
+                    .append_batch(
+                        sid,
+                        vec![
+                            ("receipt", serde_json::to_value(&receipt).unwrap(), None),
+                            ("state", json!({"state":"starting_turn","request_id": req}), None),
+                            (
+                                "text_delta",
+                                json!({"request_id": format!("p_{i}"), "item_id": format!("m_{i}"), "delta": format!("Reply {i}")}),
+                                None,
+                            ),
+                        ],
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let hydrator_mgr = manager.clone();
+        let hydrator = tokio::spawn(async move {
+            for _ in 0..4 {
+                let _ = hydrator_mgr.hydrate_transcript(sid, false).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        writer.join().unwrap();
+        hydrator.await.unwrap();
+
+        let hydrated = manager
+            .history_markdown_before(sid, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        // Compare against a clean full scan after dropping both RAM and disk transcript caches.
+        manager.local.lock().unwrap().transcripts.remove(sid);
+        prompt::remove_transcript(&state_dir, sid);
+        let clean = manager
+            .history_markdown_before(sid, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated, clean);
+        for i in 0..80 {
+            assert!(
+                hydrated.0.contains(&format!("## You\n\nUser prompt {i}")),
+                "missing User prompt {i} in hydrated history"
+            );
+            assert!(
+                hydrated.0.contains(&format!("## Agent\n\nReply {i}")),
+                "missing Reply {i} in hydrated history"
+            );
+        }
+
+        manager.shutdown().await;
+        drop(manager);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

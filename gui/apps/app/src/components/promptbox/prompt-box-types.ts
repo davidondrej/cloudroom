@@ -15,6 +15,7 @@ import type { IconName } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
 import type { ComponentType, ReactNode, Ref } from "react";
+import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
 import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
@@ -137,6 +138,8 @@ export interface PromptVoiceConfig {
   isSupported: boolean;
   unsupportedReason?: VoiceUnsupportedReason | null;
   stream: MediaStream | null;
+  /** The chat its recordings belong to, so a new thread's box can show the ones that failed. */
+  draftScope?: PromptDraftScope;
   start: () => void | Promise<void>;
   stop: () => void;
   stopAndSend?: () => void;

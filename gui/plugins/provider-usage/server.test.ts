@@ -840,6 +840,143 @@ it("shows an added Antigravity account's read error and reads it again on Reload
   }
 });
 
+it("shows Claude's sign-in guidance over a stale login state, never over bars, and drops it when it goes stale (#4667)", async () => {
+  const guidance =
+    "This Claude login is a long-lived token that can't read usage. Sign in to Claude Code again (claude auth login) to see it.";
+  const measured = (usage: object) => ({
+    accountKey: null,
+    observedAt: null,
+    usage,
+  });
+  let reply: object = measured({ status: "unauthenticated" });
+  let listed = true;
+  const callRpc = vi.fn(async ({ method }) => {
+    if (method === usageListMethod)
+      return {
+        resources: listed
+          ? [
+              {
+                id: "r",
+                providerId: "claude-code",
+                label: "Claude Code",
+                scope: { kind: "host", hostId: "here", hostName: "Here" },
+              },
+            ]
+          : [],
+      };
+    return typeof reply === "function" ? reply() : reply;
+  });
+  const { bb, harness } = createFakePluginHost({
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "here" }) },
+      hosts: {
+        list: async () => [
+          makeHostResponse({ id: "here", status: "connected" }),
+        ],
+      },
+      providers: {
+        list: async () => [
+          { id: "claude-code", displayName: "Claude Code", logoUrl: null },
+        ],
+      },
+      plugins: {
+        experimental_discoverRpc: async ({ method } = {}) =>
+          method === usageListMethod
+            ? [
+                {
+                  pluginId: "provider-claude-code",
+                  method,
+                  displayName: "Claude Code",
+                },
+              ]
+            : [],
+        callRpc,
+      },
+    },
+  });
+  plugin(bb);
+  const panel = async (force = true) =>
+    (
+      (await harness.callRpc("getUsage", {
+        force,
+        providerId: null,
+        machineIds: ["here"],
+        maxAgeMs: 0,
+      })) as UsageSnapshot
+    ).machines[0]!;
+  const bars = (usedPercent: number) => ({
+    ...measured({
+      status: "ok",
+      accountEmail: null,
+      planLabel: "Max",
+      windows: [
+        {
+          id: "w",
+          label: "Weekly limit",
+          usedPercent,
+          resetsAt: null,
+          model: null,
+          cost: null,
+        },
+      ],
+    }),
+    observedAt: Date.now(),
+  });
+  const sign = { status: "error", message: guidance };
+  const weekly = (usedPercent: number) => ({
+    usage: { status: "ok", windows: [{ usedPercent }] },
+  });
+  try {
+    expect(await panel()).toMatchObject({
+      providers: [{ usage: { status: "unauthenticated" } }],
+    });
+    reply = measured({ ...sign, accountEmail: null, planLabel: null });
+    expect(await panel()).toMatchObject({
+      error: null,
+      providers: [{ usage: sign }],
+    });
+    reply = measured({
+      status: "error",
+      accountEmail: null,
+      planLabel: null,
+      message: "HTTP 500",
+    });
+    expect(await panel()).toMatchObject({
+      error: "Some usage could not be refreshed.",
+      providers: [{ usage: null }],
+    });
+    reply = bars(10);
+    await panel();
+    reply = measured({ ...sign, accountEmail: null, planLabel: null });
+    expect(await panel()).toMatchObject({
+      error: "Some usage could not be refreshed.",
+      providers: [weekly(10)],
+    });
+    // Removed while its first read runs: the late guidance is not kept, so its return reads afresh.
+    listed = false;
+    await panel();
+    listed = true;
+    let answer: (value: object) => void = () => {};
+    let asked = () => {};
+    const reading = new Promise<void>((resolve) => (asked = resolve));
+    reply = () => {
+      asked();
+      return new Promise((resolve) => (answer = resolve));
+    };
+    const first = panel();
+    await reading;
+    listed = false;
+    await panel();
+    answer(measured({ ...sign, accountEmail: null, planLabel: null }));
+    await first;
+    listed = true;
+    reply = bars(20);
+    expect(await panel(false)).toMatchObject({ providers: [weekly(20)] });
+  } finally {
+    await harness.dispose();
+  }
+});
+
 it("keeps remote machines on their own Claude/Antigravity logins while preserving token-only Claude, Codex, and Cursor accounts", async () => {
   type AccountRow = {
     id: string;

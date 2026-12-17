@@ -707,9 +707,9 @@ export class CloudRuntime implements SyncHost {
 
   /** Wakes a sleeping cloud thread and optionally its agent on click or typing (ADR 0176, 20261205-095438). */
   async wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent = trigger !== "teleport_local"): Promise<void> {
-    const saved = binding(this.host.db, threadId), thread = this.host.getThread(threadId);
-    const sandbox = saved ? sandboxThread(saved.coreUrl) : null;
-    if (!saved?.sessionId || !sandbox || !thread || thread.archivedAt || thread.deletedAt) return;
+    const saved = binding(this.host.db, threadId), sandbox = saved ? sandboxThread(saved.coreUrl) : null;
+    const stillOpen = () => { const current = this.host.getThread(threadId); return Boolean(current && !current.archivedAt && !current.deletedAt); };
+    if (!saved?.sessionId || !sandbox || !stillOpen()) return;
     const wasAwake = this.sandboxes.isAwake(sandbox);
     const wake = () => this.client(saved, true, trigger).catch((error: unknown) => {
       if (!this.stopped && trigger !== "teleport_local" && error instanceof CloudroomError && error.code === "sandbox_restoring") {
@@ -721,15 +721,13 @@ export class CloudRuntime implements SyncHost {
     });
     let client = await wake();
     if (wasAwake && !await client.health(AbortSignal.timeout(5_000)).then(() => true, (e: unknown) => !staleSandboxAddress(e))) {
+      if (!stillOpen()) return;
       this.sandboxes.forget(sandbox);
       client = await wake();
     }
-    if (!warmAgent) return;
+    if (!warmAgent || !stillOpen()) return;
     this.state(threadId).agentWaking = true;
-    if (!await client.wakeSession(saved.sessionId, AbortSignal.timeout(5_000)).catch(() => false)) {
-      const current = this.peek(threadId);
-      if (current) current.agentWaking = false;
-    }
+    if (!await client.wakeSession(saved.sessionId, AbortSignal.timeout(5_000)).catch(() => false)) { const current = this.peek(threadId); if (current) current.agentWaking = false; }
   }
 
   async preload(threadIds: string[]): Promise<void> {

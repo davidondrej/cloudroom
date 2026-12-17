@@ -948,6 +948,9 @@ importers:
       room-plugin-snippets:
         specifier: workspace:*
         version: link:../../plugins/snippets
+      room-plugin-streamer-mode:
+        specifier: workspace:*
+        version: link:../../plugins/streamer-mode
       room-plugin-tasks:
         specifier: workspace:*
         version: link:../../plugins/tasks
@@ -3321,6 +3324,31 @@ importers:
       zod:
         specifier: 4.6.7
         version: 4.6.7
+    devDependencies:
+      '@cloudroom/plugin-build':
+        specifier: workspace:*
+        version: link:../../packages/plugin-build
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.19.10
+      '@types/react':
+        specifier: ^19.0.0
+        version: 19.2.13
+      react:
+        specifier: ^19.0.0
+        version: 19.2.4
+      typescript:
+        specifier: npm:@typescript/typescript6@^6.0.2
+        version: '@typescript/typescript6@6.0.2'
+
+  plugins/streamer-mode:
+    dependencies:
+      '@cloudroom/shared-ui':
+        specifier: workspace:*
+        version: link:../../packages/shared-ui
     devDependencies:
       '@cloudroom/plugin-build':
         specifier: workspace:*

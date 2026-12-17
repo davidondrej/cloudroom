@@ -76,6 +76,7 @@ import { assertValidParentThread } from "../../services/threads/thread-parent.js
 import { handleThreadOwnershipChange } from "../../services/threads/thread-ownership.js";
 import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
 import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
+import { noteRoomCliStart } from "../../services/system/agent-starts.js";
 import { normalizeCloudProvider } from "../../services/cloudroom/events.js";
 import { binding, cloudExecutions } from "../../services/cloudroom/store.js";
 import { asleepSince } from "../../services/cloudroom/cloud-sync.js";
@@ -408,16 +409,18 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       toThreadListEntryResponses(deps, { threads }).map((entry, index) => {
         const thread = threads[index];
         const isCloud = thread?.executionTarget === "cloud";
+        const run = cloudRuns.get(entry.id);
         return {
           ...entry,
           lastActivityAt: isCloud ? null : (thread?.lastActivityAt ?? null),
           model:
+            run?.model ??
             thread?.modelOverride ??
             (isCloud ? null : (thread?.lastTurnModel ?? null)),
           reasoningLevel:
             thread?.reasoningLevelOverride ??
+            run?.reasoningLevel ??
             (isCloud ? null : (thread?.lastTurnReasoningLevel ?? null)),
-          ...cloudRuns.get(entry.id),
           // Thread cleanup archives a Cloud thread only after a day asleep (#4458).
           ...(isCloud && asleepSince.has(entry.id)
             ? { asleepSince: asleepSince.get(entry.id)! }
@@ -572,6 +575,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...payload,
       origin: payload.origin,
     });
+    if (payload.origin === "cli") noteRoomCliStart(deps.db, thread);
     // Only the spawn says where a Cloud thread runs: create already read it,
     // so reads that poll never pay for it (#3106).
     return context.json(
@@ -588,6 +592,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   post(routes.fork, async (context, payload) => {
     assertMachineThreadForkAllowed(deps, context, payload);
     const thread = await createThreadForkFromRequest(deps, payload);
+    if (payload.origin === "cli") noteRoomCliStart(deps.db, thread);
     return context.json(toThreadResponseFromThread(deps, { thread }), 201);
   });
 

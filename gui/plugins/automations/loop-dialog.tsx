@@ -47,6 +47,7 @@ import type {
 import {
   formatAutomationTrigger,
   formatIntervalSeconds,
+  formatModelName,
   formatScheduleRunTime,
   formatTimeUntil,
   isCloudWebhook,
@@ -215,6 +216,7 @@ export type LoopDialogChanges = {
   agents?: ExperimentalProviderModelPickerValue[];
   secrets?: string[];
   allowMac?: boolean;
+  fallback?: boolean;
   /** A Jev loop's questions and scripts, saved together; on an agent's loop, they turn it into a Jev loop. */
   jev?: JevLoopFields;
 };
@@ -236,6 +238,9 @@ export type LoopDialogLoop = {
   agents?: ExperimentalProviderModelPickerValue[];
   agentEditable: boolean;
   agentRouting?: ExperimentalProviderModelPickerRouting;
+  /** Whether it falls back at its agent's plan limit. Omitted when it never can: agents that take turns, Jev, a script,
+   *  or a one-time run in an existing thread. */
+  fallback?: boolean;
   runsOn: string;
   /** A fresh-thread Cloud loop's picked API keys and `.env` (null: all of them, ADR 0342), or what other loops get. */
   secrets: { picked: string[] | null } | { fixed: string };
@@ -304,6 +309,26 @@ function useDraft<T>(saved: T, same: (a: T, b: T) => boolean) {
     if (same(draft, base)) setDraft(saved);
   }
   return [draft, setDraft] as const;
+}
+
+/** The agents the account's loops fall back to, in order (Settings → Agents → Limits). None while that is off. */
+function useFallbackAgents() {
+  const rpc = useRpc<typeof automationRpcContract>();
+  const [agents, setAgents] = useState<{ provider: string; model: string }[]>([]);
+  useEffect(() => {
+    let live = true;
+    rpc.call("cloud_automations", { action: "settings" }).then(
+      (value) => {
+        const saved = value as { fallback?: boolean; agents?: typeof agents };
+        if (live && saved.fallback) setAgents(saved.agents ?? []);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [rpc]);
+  return agents;
 }
 
 function PriorityRing({ level }: { level: Priority }) {
@@ -641,6 +666,12 @@ export function LoopDialog({
     loop.macAccess && "allowed" in loop.macAccess ? loop.macAccess.allowed : false,
     Object.is,
   );
+  const [fallback, setFallback] = useDraft(loop.fallback ?? false, Object.is);
+  const fallbackAgents = useFallbackAgents();
+  const fallbackAgent =
+    loop.fallback === undefined
+      ? undefined
+      : fallbackAgents.find((each) => each.provider !== loop.agent?.providerId);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
   const [seenPrompt, setSeenPrompt] = useState(loop.prompt);
@@ -1052,6 +1083,30 @@ export function LoopDialog({
                   </div>
                 )}
               </SettingRow>
+              {fallbackAgent ? (
+                <SettingRow label="At a limit">
+                  <label className="flex h-8 min-w-0 cursor-pointer items-center gap-2.5 px-2 text-sm">
+                    <Switch
+                      checked={fallback}
+                      aria-label="Fall back to another agent at a limit"
+                      onCheckedChange={(checked) => {
+                        setFallback(checked);
+                        apply({ fallback: checked }, () => setFallback(!checked));
+                      }}
+                    />
+                    <span
+                      className={cn(
+                        "truncate",
+                        fallback ? "text-foreground" : "text-muted-foreground",
+                      )}
+                    >
+                      {fallback
+                        ? formatModelName(fallbackAgent.model)
+                        : "Waits for the reset"}
+                    </span>
+                  </label>
+                </SettingRow>
+              ) : null}
               <SettingRow label="Runs on">
                 <ReadOnlyValue>
                   <Icon
@@ -1305,6 +1360,11 @@ export function CloudLoopDialog({
         ? { agents: cloudAgentValues(automation) }
         : {}),
       agentEditable: automation.new_thread === true,
+      ...(automation.jev_action ||
+      (automation.agents?.length ?? 0) > 1 ||
+      !(automation.new_thread || automation.cron)
+        ? {}
+        : { fallback: !automation.fallback?.off }),
       // Jev fits a loop that runs on a schedule or once, in a sandbox of its own (web/lib/automations.ts, checkJev).
       ...(automation.new_thread === true && !isCloudWebhook(automation)
         ? {
@@ -1380,6 +1440,8 @@ export function CloudLoopDialog({
           cloudChanges.secrets = changes.secrets;
         if (changes.allowMac !== undefined)
           cloudChanges.allow_mac = changes.allowMac;
+        if (changes.fallback !== undefined)
+          cloudChanges.fallback = changes.fallback;
         if (changes.agents !== undefined)
           cloudChanges.agents = changes.agents.map((agent) => ({
             harness: agent.providerId,

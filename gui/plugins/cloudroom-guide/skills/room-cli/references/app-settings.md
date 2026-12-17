@@ -98,6 +98,10 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 
 - `streamerMode` defaults to false. Set it with
   `room-cli settings general streamerMode <true|false|on|off>`.
+- When enabled, the app covers API keys, emails, IP addresses, and the user's
+  own "Also hide" list on screen. The list is edited in Settings → General and
+  stays on that computer; the CLI can't read or change it. Only what is drawn
+  changes: agents, copying, and saved history are the same.
 - When enabled, every `customModels` entry from `~/.bb/config.json` is hidden
   in all model lists: the pickers, `room-cli provider models`, and
   `sdk.providers.models`. Use it during a screen share so a private or

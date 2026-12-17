@@ -203,6 +203,8 @@ const CONCURRENT_LIMIT = "cloud_concurrent_limit";
 const CAPACITY_LIMIT = "cloud_capacity_reserved";
 /** Free's shared daily budget is spent: like the limits above, the website refused before starting the sandbox. */
 export const BUDGET_LIMIT = "cloud_budget_limit";
+/** A VPS container was deleted on the user's server with no saved copy: stop retrying every 5 minutes. */
+export const VPS_MISSING = "vps_missing";
 const CLOUD_QUEUE = "cloud_queue";
 /** An outage holds the thread, and it has an older copy it can continue from instead (ADR 20261113-202742). */
 const OUTAGE_CHOICE = "sandbox_outage";
@@ -1668,10 +1670,19 @@ export class SandboxDirectory {
     return this.awake;
   }
 
-  /** One authoritative, read-only snapshot for an archive. Old addresses in views may already be asleep. */
+  /** One authoritative, read-only snapshot for an archive. Old addresses in views may already be asleep.
+   *  Retries once on a transient network error (e.g. a dead keep-alive socket or DNS blip right after sleep wake). */
   async awakeForArchive(signal: AbortSignal) {
     const only = await this.bind(AbortSignal.any([signal, this.session.signal]));
-    const listed = awakeSchema.parse(await this.call({ action: "awake" }, "sandboxes", only));
+    let raw: unknown;
+    try { raw = await this.call({ action: "awake" }, "sandboxes", only); }
+    catch (error) {
+      const transient = error instanceof CloudroomConnectionError || (error instanceof CloudroomError && error.status === null && error.code !== CLOUD_PAUSED);
+      if (!transient || only.signal.aborted) throw error;
+      await waitWithAbort(250, only.signal);
+      raw = await this.call({ action: "awake" }, "sandboxes", only);
+    }
+    const listed = awakeSchema.parse(raw);
     return {
       accountId: only.account.userId,
       signal: only.signal,
@@ -1784,12 +1795,12 @@ export class SandboxDirectory {
         // A server back from a restart takes it within a minute, not up to 5.
         const wait = error instanceof CloudroomError && WAIT_CODES.has(error.code ?? "");
         const delay = quick ? 2_000 : fastRestoring ? 2_500 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, restoring ? 15_000 : wait ? 60_000 : 300_000);
-        // Out of Cloud Credits: wait until the minute mode check sees credits again (checkMode clears it), not every 5 minutes.
-        const held = error instanceof CloudroomError && error.code === USAGE_LIMIT;
+        // Out of Cloud Credits or missing VPS container with no backup: wait indefinitely instead of retrying every 5 minutes.
+        const held = error instanceof CloudroomError && (error.code === USAGE_LIMIT || error.code === VPS_MISSING);
         // Free's monthly thread cap lifts only at its reset, an upgrade, or bought credits (liftFreeCap): wait for those,
         // not every 5 minutes for weeks (David, 2026-11-26).
         const capped = error instanceof CloudroomError && error.code === AGENT_LIMIT ? this.freeCapResetAt() : null;
-        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait) ? error : null });
+        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait || error.code === VPS_MISSING) ? error : null });
         throw error;
       }).finally(() => this.wakes.delete(thread));
       this.wakes.set(thread, { exit, done: pending });
@@ -2224,11 +2235,12 @@ export class SandboxDirectory {
     this.cancelSecretsLookup(thread);
     this.forgotten.set(thread, ++this.forgetSeq);
   }
-  /** Clears retry cooldowns on user Retry without bypassing website refusals (limits, queue, restore). */
+  /** Clears retry cooldowns (and missing-VPS holds) on user Retry without bypassing account limits, queue, or restore holds. */
   retryNow(thread: string): void {
     this.recheckedAt.delete(thread);
     if (this.awakeIssue) this.awakeNext = 0;
-    if (this.backoff.get(thread)?.refusal === null) this.backoff.delete(thread);
+    const refusal = this.backoff.get(thread)?.refusal;
+    if (refusal === null || refusal?.code === VPS_MISSING) this.backoff.delete(thread);
   }
   private drop(thread: string): void {
     this.views.delete(thread);
@@ -2337,7 +2349,7 @@ export class SandboxDirectory {
     if (!refusal || this.isAwake(thread)) return null;
     if (this.wakes.has(thread) && TRANSIENT_WAITS.has(refusal.code ?? "")) return null;
     // A refused start shows its reason, never "Reconnecting…" (F#6505); unlike WAIT_CODES it keeps its own retry.
-    return WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT ? refusal.message : null;
+    return WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT || refusal.code === VPS_MISSING ? refusal.message : null;
   }
   /** Live restore progress while `sandbox_restoring` is active (falls back to 0% for generic restore waits). */
   restoreState(thread: string): CloudRestoreProgress | null {
@@ -2355,7 +2367,7 @@ export class SandboxDirectory {
   /** Saves a thread's title, project name, harness, model, Core session ID, and the thread that started it on the
    *  website (ADR 0182, 0239, 0256). A `v: 2` label (#237) changes only the fields it sends, and its session only fills
    *  an empty one; the whole label is for websites before that. */
-  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
+  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; reasoning?: string; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "label", thread, ...label })).saved;
   }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */
@@ -2369,11 +2381,12 @@ export class SandboxDirectory {
   /** Whether the website lists the account's Cloud threads (#237): then it takes `v: 2` labels and the other new calls.
    *  Asked once, and again hourly while it doesn't. */
   /** Whether the website lists threads (#237): asked once, then again hourly while it doesn't. Callers share a question
-   *  in flight. `null`: it didn't answer (a blip), remembered for a minute; never read as an older website. */
-  async followsThreads(): Promise<boolean | null> {
+   *  in flight. `null`: it didn't answer (a blip), remembered for a minute; never read as an older website. `fresh` asks
+   *  again within that minute: the list has its own retries (cloud-sync.ts). */
+  async followsThreads(fresh = false): Promise<boolean | null> {
     const known = this.threadsSupport;
     if (known && (known.ok || Date.now() - known.at < 3_600_000)) return known.ok;
-    if (Date.now() - this.threadsFailed < 60_000) return null;
+    if (!fresh && Date.now() - this.threadsFailed < 60_000) return null;
     return this.threadsAsking ??= this.threads(`${new Date().toISOString()}~`).then(() => true, (error: unknown) => {
       // Only a website before #237 says no: it refuses the unknown `since` with a 400. Anything else is a blip asked again
       // in a minute (#1655): no answer, a timeout, a busy website, an unreadable body, a proxy's page, a sign-in that ended.
@@ -2610,7 +2623,7 @@ export class SandboxDirectory {
     const account = await this.account();
     if (!account) {
       this.agentGrant = null;
-      throw new CloudroomError("Sign in to Cloudroom to use Cloudroom Agent.", 401);
+      throw new CloudroomError("Sign in to use Cloudroom.", 401);
     }
     const key = `${account.website} ${account.userId} ${account.token}`, now = Date.now();
     const saved = this.agentGrant?.key === key ? this.agentGrant : null;

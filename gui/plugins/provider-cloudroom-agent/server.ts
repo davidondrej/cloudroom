@@ -21,7 +21,7 @@ function parseGrant(value: unknown): Grant {
 
 export default function plugin(room: RoomPluginApi): void {
   let grant: Grant | null = null;
-  let problem = "Cloudroom Agent is still starting. Try again in a moment.";
+  let problem = "Cloudroom is still starting. Try again in a moment.";
   let checking = false;
   const check = async () => {
     if (checking) return;
@@ -31,7 +31,7 @@ export default function plugin(room: RoomPluginApi): void {
     } catch (error) {
       // Signed out, or no token for this account: never keep another sign-in's.
       grant = null;
-      problem = `Cloudroom Agent isn't ready: ${error instanceof Error ? error.message : String(error)}`;
+      problem = `Cloudroom isn't ready: ${error instanceof Error ? error.message : String(error)}`;
     } finally {
       checking = false;
     }
@@ -42,11 +42,11 @@ export default function plugin(room: RoomPluginApi): void {
 
   const registered = room.providers.register({
     id: PROVIDER_ID,
-    displayName: "Cloudroom Agent",
+    displayName: "Cloudroom",
     icon: "provider-cloudroom-agent/cloudroom-agent",
     strings: {
-      signInHint: "Sign in to Cloudroom to use Cloudroom Agent.",
-      expiredHint: "Sign in to Cloudroom again to use Cloudroom Agent.",
+      signInHint: "Sign in to use Cloudroom.",
+      expiredHint: "Sign in again to use Cloudroom.",
       installUrl: "https://cloudroom.dev",
     },
     experimental_modelDiscoveryRestart: true,
@@ -57,7 +57,7 @@ export default function plugin(room: RoomPluginApi): void {
       scope: "host",
       fallback: [{
         id: "cloudroom/cloudroom-agent",
-        displayName: "Cloudroom Agent",
+        displayName: "Cloudroom",
         description: "A mix of frontier models",
         supportedReasoningEfforts: [
           { reasoningEffort: "low", description: "Fast" },

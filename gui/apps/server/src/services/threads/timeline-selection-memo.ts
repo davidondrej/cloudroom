@@ -3,7 +3,6 @@ import type { ThreadEventItemType, ThreadEventType } from "@cloudroom/domain";
 import {
   findTimelineWindowBudgetFloorSequence,
   getDatabaseDataVersion,
-  getLatestThreadSequence,
   getThreadEventRewriteGeneration,
   listStoredEventRowsInSequenceRange,
   type DbConnection,
@@ -230,8 +229,7 @@ function listAppendableRows(
 ): StoredEventRow[] | null {
   if (
     args.maxSeq < entry.maxSeq ||
-    args.maxSeq - entry.maxSeq > TIMELINE_SELECTION_MEMO_MAX_APPENDED_ROWS ||
-    getLatestThreadSequence(db, { threadId: args.threadId }) !== args.maxSeq
+    args.maxSeq - entry.maxSeq > TIMELINE_SELECTION_MEMO_MAX_APPENDED_ROWS
   ) {
     return null;
   }

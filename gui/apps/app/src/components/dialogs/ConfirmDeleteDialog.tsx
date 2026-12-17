@@ -17,7 +17,6 @@ interface ConfirmDeleteDialogContentProps {
   pending: boolean;
   onConfirm: () => void;
   onCancel?: () => void;
-  secondaryAction?: { label: string; onClick: () => void };
   /** Narrow pill layout with a big title. Pair with `compact` on ConfirmDeleteDialog. */
   compact?: boolean;
   /** Small note left of the buttons, like a keyboard hint. Compact only. */
@@ -39,7 +38,6 @@ export function ConfirmDeleteDialogContent({
   pending,
   onConfirm,
   onCancel,
-  secondaryAction,
   compact = false,
   hint,
 }: ConfirmDeleteDialogContentProps) {
@@ -66,23 +64,11 @@ export function ConfirmDeleteDialogContent({
       <DialogFooter
         className={compact ? "gap-2 sm:items-center sm:space-x-0" : undefined}
       >
-        {compact && hint && !secondaryAction ? (
+        {compact && hint ? (
           <span className="mr-auto hidden items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground sm:flex">
             {hint}
           </span>
         ) : null}
-        {secondaryAction && (
-          <Button
-            type="button"
-            variant={cancelVariant}
-            size={compact ? "sm" : undefined}
-            className={buttonClass}
-            disabled={pending}
-            onClick={secondaryAction.onClick}
-          >
-            {secondaryAction.label}
-          </Button>
-        )}
         {onCancel ? (
           <Button
             type="button"

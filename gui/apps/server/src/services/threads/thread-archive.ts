@@ -442,6 +442,6 @@ function isLiveThread(
       listQueuedThreadMessages(deps.db, thread.id).some((message) => message.failureReason === null)) ||
     (!binding(deps.db, thread.id)?.queuePaused &&
       queuedPrompts(deps.db, thread.id).length > 0) ||
-    commands(deps.db, thread.id, "sending").some((command) => command.command !== "unarchive_session")
+    commands(deps.db, thread.id, "sending").some((command) => !["unarchive_session", "model"].includes(command.command))
   );
 }

@@ -403,7 +403,7 @@ export function ThreadActionsProvider({
     archive: archiveThreadAndChildrenAction,
     confirmation,
     closeConfirmation,
-    confirmArchive, retry,
+    confirmArchive,
   } = useThreadArchive({
     closePanes: closeArchivedPanes,
     openThread,
@@ -519,12 +519,10 @@ export function ThreadActionsProvider({
         <ConfirmDeleteDialogContent
           compact
           hint={archiveHint}
-          title={confirmation?.runningCount === null ? "Archive without checking?" : "Archive running thread?"}
-          secondaryAction={confirmation?.runningCount === null ? { label: "Retry", onClick: retry } : undefined}
+          title="Archive running thread?"
           description={
             confirmation && <>
-              {confirmation.runningCount === null && "Cloud couldn’t check whether this thread is running. "}
-              {confirmation.runningCount !== null && confirmation.runningCount > 1 && `At least ${confirmation.runningCount} threads are running. `}
+              {confirmation.runningCount > 1 && `At least ${confirmation.runningCount} threads are running. `}
               Stops active work in{" "}
               <span className="font-medium text-foreground/90">{getThreadDisplayTitle(confirmation.thread)}</span>{" "}
               and its children.

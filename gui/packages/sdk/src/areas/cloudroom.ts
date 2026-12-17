@@ -372,6 +372,8 @@ export interface CloudAutomation {
   if_changed?: string | true | null;
   /** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
   backoff?: { max_ms: number; streak: number } | null;
+  /** `off`: this loop waits at its agent's plan limit instead of falling back (docs/scopes/loop-fallback.md). */
+  fallback?: { off?: boolean } | null;
 }
 /** A Cloud loop's agent: the app's provider ID; a null model is the agent's default. */
 export type CloudLoopAgent = { provider: string; model: string | null; reasoning: string | null };
@@ -387,7 +389,7 @@ export interface CloudLoopRun {
   actions: string[] | null;
 }
 /** `harness` is Core's harness name or the app's provider ID; only fresh-thread loops pick an agent. */
-export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null };
+export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null; fallback?: boolean };
 /** Webhook events the website holds for one Local webhook loop on this Mac (ADR 0262). Ack the batch once its run starts. */
 export interface CloudHookBatch {
   local: string;
@@ -415,8 +417,8 @@ export type CloudAutomationRequest =
   | { action: "hook" | "unhook"; local: string }
   | { action: "events"; local: string[] }
   | { action: "ack"; batches: string[] }
-  // Stop loops at plan limits (ADR 0292): read the account's switch, or set it with `stop_at_limit`.
-  | { action: "settings"; stop_at_limit?: boolean; fallback?: boolean }
+  // Loops at plan limits: read or set stop-at-limit (ADR 0292), fallback, and the agents loops fall back to, in order.
+  | { action: "settings"; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudAutomationFields["agents"] }
   // A Cloud loop run's `room-cli loop report` from its thread that Teleport to Local moved here (#3566); `next` is --next in ms.
   | {
       action: "report";
@@ -429,7 +431,7 @@ export type CloudAutomationRequest =
     }
   // Loop run records (ADR 0298): a Local loop run's `room-cli loop report`, saved with Cloud runs.
   | { action: "report"; local: string; run: string; thread: string; name: string; started_at: string; outcome: string; confidence: string; reason: string; actions: string[] };
-export type CloudAutomationResponse = { connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
+export type CloudAutomationResponse = { connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudLoopAgent[]; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
 /** Weighted tokens the listed threads used since `threadsSince`, and all of the provider's threads since `totalSince`. */
 export type TokenUsageRequest = { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number };
 export type TokenUsageResponse = { total: number; threads: Record<string, number> };
@@ -660,6 +662,8 @@ export interface CloudroomArea {
   importBb(hostId: string): Promise<RoomImportResult>;
   /** Claude Code and Codex chats on this Mac that are not in Cloudroom yet, newest first. `claudeConfigDir` reads Claude Code chats from another config folder. */
   nativeSessions(signal?: AbortSignal, claudeConfigDir?: string): Promise<NativeSessionList>;
+  /** One batch per app, followed by a completion marker. */
+  scanNativeSessions(signal?: AbortSignal): AsyncIterable<NativeSessionBatch>;
   /** Copies chosen chats into idle Local threads by forking their native sessions. Sends no prompts. */
   importSessions(hostId: string, sessions: { harness: NativeSession["harness"]; id: string }[], claudeConfigDir?: string, allOrNothing?: boolean): Promise<SessionImportResult>;
   /** Lists the chats in a Conductor Cloud export (its unzipped folder, or the .zip). */
@@ -756,6 +760,10 @@ export interface NativeSession {
   cwd: string;
   updatedAt: number;
 }
+
+export type NativeSessionBatch =
+  | { harness: NativeSession["harness"]; sessions: Pick<NativeSession, "id" | "updatedAt">[]; error?: string }
+  | { conductorApp: boolean };
 
 export interface SessionImportResult {
   imported: { harness: NativeSession["harness"]; id: string; threadId: string; title: string }[];
@@ -875,6 +883,39 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     copyToMac: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "copy" }) })) as Promise<{ branch: string }>,
     openCloudFile: (threadId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/open-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<{ path: string }>,
     importBb: (hostId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/bb`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId }) })) as Promise<RoomImportResult>,
+    async *scanNativeSessions(signal) {
+      const response = await transport.resolve(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/sessions`, {
+        headers: { Accept: "application/x-ndjson" }, signal,
+      }));
+      if (!response.headers.get("content-type")?.includes("application/x-ndjson")) {
+        // An older server still returns one JSON list.
+        const list: NativeSessionList = await response.json();
+        for (const harness of new Set(list.sessions.map(s => s.harness))) {
+          yield { harness, sessions: list.sessions.filter(s => s.harness === harness) };
+        }
+        if (list.t3Error) yield { harness: "t3code", sessions: [], error: list.t3Error };
+        yield { conductorApp: !!list.conductorApp };
+        return;
+      }
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("Chat search stopped early. Try again.");
+          const lines = (pending + value).split("\n");
+          pending = lines.pop()!;
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const batch: NativeSessionBatch = JSON.parse(line);
+            yield batch;
+            if ("conductorApp" in batch) return;
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    },
     nativeSessions: (signal, claudeConfigDir) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/sessions${claudeConfigDir ? `?claudeConfigDir=${encodeURIComponent(claudeConfigDir)}` : ""}`, { signal })) as Promise<NativeSessionList>,
     importSessions: (hostId, sessions, claudeConfigDir, allOrNothing) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/sessions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId, sessions, claudeConfigDir, allOrNothing }) })) as Promise<SessionImportResult>,
     conductorExport: (path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/conductor-export`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<{ sessions: NativeSession[] }>,

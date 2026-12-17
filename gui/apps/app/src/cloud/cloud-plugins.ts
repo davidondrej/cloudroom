@@ -11,8 +11,8 @@ interface EdgePluginManifestEntry {
   hash: string;
 }
 
-const EDGE_PLUGIN_IDS = new Set(["automations", "director", "secrets", "gpu", "push-notifications"]);
-const ALWAYS_ENABLED_EDGE_PLUGIN_IDS = new Set(["automations", "secrets", "gpu", "push-notifications"]);
+const EDGE_PLUGIN_IDS = new Set(["automations", "director", "secrets", "gpu", "push-notifications", "streamer-mode"]);
+const ALWAYS_ENABLED_EDGE_PLUGIN_IDS = new Set(["automations", "secrets", "gpu", "push-notifications", "streamer-mode"]);
 const EDGE_SDK_MAJOR = 0;
 const EDGE_SDK_VERSION = "0.6.56";
 

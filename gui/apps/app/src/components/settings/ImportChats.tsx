@@ -1,6 +1,6 @@
 import { COMPUTER } from "@cloudroom/domain";
-import { useState, type CSSProperties, type ReactNode } from "react";
-import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
 import { SettingsSection } from "@/components/ui/settings-section.js";
@@ -40,11 +40,11 @@ function AppLogo({ id }: { id: Harness }) {
   return <span className="flex shrink-0" style={provider && getProviderIconTintStyle(provider)}><Logo className="size-5" /></span>;
 }
 
-export function Chip({ children, menu }: { children: ReactNode; menu: ReactNode }) {
+export function Chip({ children, menu, className = CHIP, disabled }: { children: ReactNode; menu: ReactNode; className?: string; disabled?: boolean }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button type="button" className={CHIP}>
+        <button type="button" className={className} disabled={disabled}>
           {children}
           <Icon name="ChevronDown" className="size-3.5" aria-hidden />
         </button>
@@ -54,8 +54,10 @@ export function Chip({ children, menu }: { children: ReactNode; menu: ReactNode 
   );
 }
 
+const chatCount = (n: number) => `${n} chat${n === 1 ? "" : "s"}`;
+
 function reportImport({ imported, skipped }: { imported: unknown[]; skipped: { reason: string }[] }) {
-  appToast.success(`Imported ${imported.length} chat${imported.length === 1 ? "" : "s"}`);
+  appToast.success(`Imported ${chatCount(imported.length)}`);
   if (skipped.length) appToast.error(`${skipped.length} skipped. First reason: ${skipped[0]!.reason}`);
 }
 
@@ -75,49 +77,48 @@ function ConductorExport({ onStart }: { onStart?: () => void }) {
 }
 
 export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: () => void; empty?: ReactNode; alwaysOfferExport?: boolean }) {
-  const sessions = useNativeSessions();
+  const scan = useNativeSessions();
   const importSessions = useImportSessions();
   const { localHostId } = useHostDaemon();
   const [days, setDays] = useState<number | null>(30);
   const [off, setOff] = useState<Set<Harness>>(new Set());
   const [progress, setProgress] = useState({ done: 0, total: 0 });
+  const [showSearch, setShowSearch] = useState(false);
+  useEffect(() => {
+    if (scan.end) return;
+    const timer = setTimeout(() => setShowSearch(true), 150);
+    return () => clearTimeout(timer);
+  }, [scan.end]);
 
-  if (sessions.isPending) return <p className="text-sm text-(--ic-muted)" style={PALETTE}>Looking for chats on this {COMPUTER}…</p>;
-  if (sessions.error) return <p role="alert" className="text-sm text-destructive">{sessions.error.message}</p>;
-  const list = sessions.data.sessions;
-  const warning = sessions.data.t3Error && (
-    <p role="alert" className="mb-3 max-w-[640px] text-sm text-destructive">
-      {sessions.data.t3Error}{" "}
-      <button type="button" className="font-medium underline" disabled={sessions.isFetching} onClick={() => void sessions.refetch()}>
-        {sessions.isFetching ? "Checking…" : "Try again"}
-      </button>
-    </p>
-  );
-  const exportLink = (alwaysOfferExport || sessions.data.conductorApp) && <ConductorExport onStart={onStart} />;
-  const apps = APPS.filter(([id]) => list.some((session) => session.harness === id));
+  const retry = <button type="button" className="font-medium underline" disabled={scan.isFetching} onClick={() => void scan.refetch()}>
+    {scan.isFetching ? "Checking…" : "Retry"}
+  </button>;
+  if (scan.error && (!scan.end || scan.empty)) return <p role="alert" className="text-sm text-destructive">{scan.error.message} {retry}</p>;
+  const exportLink = (alwaysOfferExport || scan.end?.conductorApp) && <ConductorExport onStart={onStart} />;
   // The list refetches after an import and drops what came over, so keep the outcome instead of "Import 0 chats" or "No new agent chats".
   const last = importSessions.isPending ? undefined : importSessions.data;
-  const outcome = last && <p role="status" className="text-sm text-(--ic-muted) not-first:mt-3">Last import: imported {last.imported.length} chat{last.imported.length === 1 ? "" : "s"}{last.skipped.length > 0 && `, ${last.skipped.length} skipped. First reason: ${last.skipped[0]!.reason}`}</p>;
-  if (!apps.length) {
-    const noChats = !warning && <p className="text-sm text-(--ic-muted)" style={PALETTE}>No new agent chats on this {COMPUTER}.</p>;
-    return <>{warning}{outcome ? <div style={PALETTE} className={CARD}>{outcome}</div> : empty ?? noChats}{exportLink}</>;
+  const outcome = last && <p role="status" className="text-sm text-(--ic-muted) not-first:mt-3">Last import: imported {chatCount(last.imported.length)}{last.skipped.length > 0 && `, ${last.skipped.length} skipped. First reason: ${last.skipped[0]!.reason}`}</p>;
+  if (scan.empty) {
+    return <>{outcome ?? empty ?? <p className="text-sm text-(--ic-muted)" style={PALETTE}>No new agent chats on this {COMPUTER}.</p>}{exportLink}</>;
   }
 
-  const recent = list.filter((session) => days === null || Date.now() - session.updatedAt < days * DAY_MS);
-  const picked = apps.filter(([id]) => !off.has(id));
-  const chosen = recent.filter((session) => !off.has(session.harness));
-  const count = (id: Harness) => recent.filter((session) => session.harness === id).length;
-  const toggle = (id: Harness, on: boolean) => setOff((current) => {
+  const cutoff = days === null ? -Infinity : Date.now() - days * DAY_MS;
+  const rows = APPS.flatMap(([id, name]) => {
+    const source = scan.sources.find(s => s.harness === id);
+    if (!source && (scan.end || !showSearch)) return [];
+    if (source && !source.sessions.length && !source.error) return [];
+    return [{ id, name, error: source?.error, chats: source?.sessions.filter(s => s.updatedAt > cutoff) }];
+  });
+  const selected = rows.filter(row => !off.has(row.id));
+  const count = selected.reduce((sum, row) => sum + (row.chats?.length ?? 0), 0);
+  const toggle = (id: Harness) => setOff(current => {
     const next = new Set(current);
-    if (on) next.delete(id);
+    if (next.has(id)) next.delete(id);
     else next.add(id);
     return next;
   });
-  const appMenu = apps.map(([id, name]) => (
-    <DropdownMenuCheckboxItem key={id} checked={!off.has(id)} disabled={!off.has(id) && picked.length === 1} onCheckedChange={(on) => toggle(id, on === true)}>
-      {name} · {count(id)} chats{id === "acp-hermes-agent" && " · text only"}
-    </DropdownMenuCheckboxItem>
-  ));
+  const searching = !scan.end;
+  const importing = importSessions.isPending;
   const rangeMenu = RANGES.map(([label, value]) => (
     <DropdownMenuItem key={label} onSelect={() => setDays(value)}>
       <Icon name="Check" className={value === days ? "size-3.5" : "size-3.5 opacity-0"} aria-hidden />
@@ -126,6 +127,7 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
   ));
   const start = () => {
     if (!localHostId) return appToast.error(`This ${COMPUTER} is not connected yet. Try again in a moment.`);
+    const chosen = selected.flatMap(row => (row.chats ?? []).map(chat => ({ ...chat, harness: row.id }))).sort((a, b) => b.updatedAt - a.updatedAt);
     setProgress({ done: 0, total: chosen.length });
     // mutateAsync, not mutate callbacks: the toasts still show after this screen closes.
     importSessions.mutateAsync({ hostId: localHostId, sessions: chosen.map(({ harness, id }) => ({ harness, id })), onProgress: (done) => setProgress((current) => ({ ...current, done })) }).then(
@@ -137,34 +139,43 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
   };
 
   return (
-    <div style={PALETTE} className={CARD}>
-      {warning}
-      <p className="text-[21px] leading-[1.85] font-medium">
-        Import my{" "}
-        {picked.map(([id, name], index) => (
-          <span key={id}>
-            {index > 0 && (index === picked.length - 1 ? " and " : ", ")}
-            <Chip menu={appMenu}><AppLogo id={id} />{name}</Chip>
-          </span>
-        ))}{" "}
-        chats
-        <br />
-        from the <Chip menu={rangeMenu}>{RANGES.find(([, value]) => value === days)![0]}</Chip>
-      </p>
-      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
-        <button
-          type="button"
-          disabled={!chosen.length || importSessions.isPending}
-          onClick={start}
-          className={BUTTON}
-        >
-          {importSessions.isPending && <Icon name="Loading" className="size-4 animate-spin" aria-hidden />}
-          {importSessions.isPending ? `Importing ${progress.done} of ${progress.total} chats…` : `Import ${chosen.length} chat${chosen.length === 1 ? "" : "s"}`}
-        </button>
-        <span className="text-sm whitespace-nowrap text-(--ic-muted)">
-          {importSessions.isPending ? "This keeps going if you leave this screen." : picked.map(([id, name]) => `${count(id)} ${name}`).join(" · ")}
+    <div style={PALETTE} className="@container/import text-sm text-(--ic-ink)">
+      <div className="mb-2 flex flex-wrap items-center gap-2 py-1">
+        <span role="status" className="mr-auto flex items-center gap-2 text-[17px] font-semibold tracking-tight tabular-nums @max-[33rem]/import:w-full">
+          {searching ? showSearch && <span aria-hidden className="size-[22px] rounded-full border-2 border-foreground/25 border-t-primary motion-safe:animate-spin" />
+            : <Icon name="CircleCheck" className="size-6 text-primary" aria-hidden />}
+          {searching && !count ? `Searching this ${COMPUTER}` : `${chatCount(count)} ${off.size ? "selected" : "found"}`}
         </span>
+        <Chip menu={rangeMenu} disabled={importing} className="flex h-8 items-center gap-2 rounded-md border border-foreground/10 bg-accent px-2.5 font-medium">
+          <Icon name="Calendar" className="size-4 text-subtle-foreground" aria-hidden />
+          <span className="first-letter:uppercase">{RANGES.find(([, value]) => value === days)![0]}</span>
+        </Chip>
+        <button type="button" disabled={searching || !count || importing || scan.isFetching || !!scan.error} onClick={start}
+          className="h-8 min-w-[132px] rounded-md @max-[33rem]/import:flex-1 bg-primary px-3 font-semibold text-primary-foreground tabular-nums hover:opacity-90 disabled:bg-muted disabled:text-subtle-foreground">
+          {importing ? `Importing ${progress.done} of ${progress.total}…` : searching || !count ? "Import chats" : `Import ${chatCount(count)}`}
+        </button>
       </div>
+      {rows.map(({ id, name, chats, error }, i) => (
+        <div key={id} className="flex min-h-[49px] items-center gap-3 border-t border-foreground/10">
+          <button type="button" aria-pressed={!off.has(id)} disabled={!chats || !!error || importing} onClick={() => toggle(id)}
+            className="flex min-h-12 flex-1 items-center gap-3 text-left text-sm font-medium enabled:hover:text-primary aria-[pressed=false]:opacity-60">
+            <AppLogo id={id} />
+            <span className="mr-auto">{name}{id === "acp-hermes-agent" && <span className="text-xs text-subtle-foreground"> · text only</span>}</span>
+            {!chats ? <>
+              <span aria-hidden className="import-chat-scan" style={{ animationDelay: `-${i * 0.42}s` }} />
+              <span className="text-subtle-foreground @min-[30rem]/import:ml-4">Searching</span>
+            </> : !error && <>
+              <span className="tabular-nums">{chatCount(chats.length)}</span>
+              <span className="grid size-5 place-items-center rounded-full bg-primary/10 text-primary empty:border empty:border-foreground/70 empty:bg-transparent">
+                {!off.has(id) && <Icon name="Check" className="size-3.5" aria-hidden />}
+              </span>
+            </>}
+          </button>
+          {error && <span role="alert" className="max-w-[65%] text-destructive-text">{error} {retry}</span>}
+        </div>
+      ))}
+      {scan.error && <p role="alert" className="text-destructive-text">{scan.error.message} {retry}</p>}
+      {importing && <p className="text-(--ic-muted)">This keeps going if you leave this screen.</p>}
       {outcome}
       {exportLink}
     </div>

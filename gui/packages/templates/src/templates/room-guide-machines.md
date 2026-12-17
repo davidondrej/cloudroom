@@ -49,8 +49,11 @@ Machine commands
 A host is an identity and daemon connection. A machine is a host with a
 provider-owned lifecycle. The local host has no machine provider. Every other
 host is a machine, including existing machines enrolled with the built-in
-`manual` provider (Manual machine setup). Add machines under Settings → Machines
-or from the composer machine picker.
+`manual` provider (Manual machine setup). Add machines under Settings → Machines →
+Advanced → Remote hosts → Add a machine, or with `room-cli machine create --provider manual`.
+Signed out, first pick **Manual** under Connection method and save an HTTPS address the target can reach.
+Run `room-cli machine create --provider manual` on the computer running the Cloudroom server; an enrolled host can't create machines (it gets HTTP 401 or 403).
+The target needs Node.js 22.19 or newer and npm on `PATH`.
 
 The server listens on loopback by default. Remote execution machines need
 a server access provider: paired Cloudroom Connect, or a configured direct URL reachable

@@ -414,7 +414,7 @@ export function EmptyLoopsOverview({
           {error && <p role="status" className="mt-2 text-xs text-muted-foreground">{error}</p>}
           {templates.freePlan && target === "cloud" && selectedProject ? (
             <p className="mt-2.5 text-[11.5px] text-subtle-foreground">
-              Cloud runs count toward your 10 free Cloud threads/month.
+              Cloud runs count toward your 10 free Cloud threads.
             </p>
           ) : null}
         </div>

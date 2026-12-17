@@ -22,7 +22,7 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** `cards`: when each budgeted card above the chat input showed (the star card and the Cloud cards).
  *  `corner`: the account's last 12 showings of the cards at the top right, oldest first. */
 /** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
-export type Strike = { at: number; label: string; detail: string };
+export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
 export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null };
 const DAY = 86_400_000;
@@ -61,7 +61,7 @@ const asksSchema = z.array(z.object({ surface: z.enum(["popup", "card"]), at: z.
 const cardsSchema = z.array(z.string()).catch([]);
 const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z.string(), answer: z.string().nullable().catch(null), answered_at: z.string().nullable().catch(null) })).catch([]);
 const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
-const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300) }).nullable().catch(null);
+const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300), step: z.string().max(20).optional() }).nullable().catch(null);
 const localHandoffSchema = z.object({ at: z.string(), threadId: z.string().max(80).nullable(), kind: z.enum(["uncensored", "firewall"]), reason: z.string().max(60) }).nullable().catch(null);
 const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })

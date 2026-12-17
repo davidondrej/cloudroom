@@ -11,29 +11,7 @@ import type { CloudChildren } from "./children.js";
 import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, normalizeCloudProvider, projectInitialPrompt, unsupportedCloudProvider, type CloudProvider } from "./events.js";
 import { cloudForkOf, cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
 import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
-import {
-  assertThreadOwner,
-  cloudPromptLimit,
-  cloudStep,
-  coreModel,
-  drainCloudSession,
-  feature,
-  folderWorkspace,
-  harnessProfile,
-  loadSwitchCapabilities,
-  promptPayload,
-  publicError,
-  reasoningLevels,
-  roomIds,
-  ROOT_WORKSPACE,
-  startFailure,
-  takesNoEffort,
-  resolveSwitchTarget,
-  waitQuietSession,
-  WEBSITE_CHILD,
-  WORKING,
-  type Capabilities,
-} from "./protocol.js";
+import { assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
 import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
@@ -111,8 +89,22 @@ export class CloudLifecycle {
         if (!stillArchived()) return;
         const effects: Promise<unknown>[] = [];
         if (last && !coreInUse(this.rt.host.db, saved.coreUrl)) {
-          effects.push(this.rt.sandboxes.archive(sandbox).then(() => this.rt.sync.archivedOnWebsite(sandbox, true))
-            .catch((error) => this.rt.host.warn("The thread's sandbox could not be archived; it sleeps on its own", error, { threadId })));
+          effects.push((async () => {
+            for (let tries = 1; ; tries++) {
+              if (!stillArchived() || coreInUse(this.rt.host.db, saved.coreUrl)) return;
+              try {
+                await this.rt.sandboxes.archive(sandbox);
+                if (stillArchived()) this.rt.sync.archivedOnWebsite(sandbox, true);
+                return;
+              } catch (error) {
+                if (!(error instanceof CloudroomConnectionError) || tries >= 15 || this.rt.stopped) {
+                  this.rt.host.warn("The thread's sandbox could not be archived; it sleeps on its own", error, { threadId });
+                  return;
+                }
+              }
+              await new Promise((resolve) => setTimeout(resolve, 2_000).unref());
+            }
+          })());
         } else if (sandbox !== threadId && session) {
           effects.push(this.archiveShared(saved, true));
         }
@@ -280,8 +272,8 @@ export class CloudLifecycle {
 
   /** Which of these Cloud threads Core says are working now (#237, App 8): one cached idle here may run on another
    *  computer. One session list per awake sandbox, which holds its own session and the ones sharing it; an asleep
-   *  sandbox runs nothing and is never woken for this. */
-  async runningInCloud(threadIds: string[], signal: AbortSignal): Promise<string[] | null> {
+   *  sandbox runs nothing and is never woken for this. One that can't be read counts as not running. */
+  async runningInCloud(threadIds: string[], signal: AbortSignal): Promise<string[]> {
     const bySandbox = new Map<string, Binding[]>();
     for (const id of threadIds) {
       const saved = binding(this.rt.host.db, id);
@@ -296,29 +288,31 @@ export class CloudLifecycle {
       const awake = await this.rt.sandboxes.awakeForArchive(signal);
       for (const group of bySandbox.values()) for (const saved of group) assertThreadOwner(saved.accountId, awake.accountId);
       const running: string[] = [];
-      let complete = true;
       await Promise.all([...bySandbox].map(async ([sandbox, group]) => {
         const connection = awake.connections.get(sandbox);
         if (!connection) return;
         try {
-          const listed = await new CloudroomClient(connection).listSessions(awake.signal);
+          const client = new CloudroomClient(connection);
+          const listed = await client.listSessions(awake.signal).catch((error: unknown) =>
+            error instanceof CloudroomConnectionError && !awake.signal.aborted ? client.listSessions(awake.signal) : Promise.reject(error));
           const sessions = new Map(listed.sessions.map((session) => [session.session_id, session]));
           for (const saved of group) {
             const session = sessions.get(saved.sessionId!);
-            if (!session) { if (listed.total > listed.sessions.length) complete = false; continue; }
+            if (!session) continue;
             const waking = session.state === "resuming" && !session.current_request && !session.queued;
             if (!waking && (session.current_request || WORKING.includes(session.state))) running.push(saved.threadId);
           }
-        } catch { complete = false; }
+        } catch (error) { this.rt.host.warn("Could not check whether a Cloud thread is running before archive", error, { sandbox }); }
       }));
       if (awake.signal.aborted && !signal.aborted) throw new ApiError(409, "cloudroom_other_account", "The Cloudroom account changed. Try again.");
-      return complete || running.length > 0 ? running : null;
+      return running;
     } catch (error) {
       if (error instanceof ApiError) throw error;
       if (error instanceof CloudroomError && (error.status === 401 || error.status === 403)) {
         throw new ApiError(error.status, "cloudroom_archive_forbidden", "Sign in to the account that owns this thread.");
       }
-      return null;
+      this.rt.host.warn("Could not check running Cloud threads before archive", error, { threadIds });
+      return [];
     }
   }
 
@@ -646,6 +640,8 @@ export class CloudLifecycle {
         this.rt.detach(thread.id);
         this.rt.host.db.transaction((tx) => {
           apply(tx, { sessionId: session, startRequestId, reasoning });
+          // The new session starts on its own model and effort: a pick still waiting was for the old one.
+          for (const item of commands(tx, thread.id, "sending")) if (item.command === "model") saveCommandState(tx, thread.id, item.id, "cancelled");
           record(tx);
           // The new session's copied chat leaves out agent-only text, so it has no custom instructions yet.
           this.rt.host.markInstructionsLost(tx, thread.id);

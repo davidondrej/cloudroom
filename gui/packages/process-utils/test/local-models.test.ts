@@ -16,6 +16,7 @@ import {
   isValidStarterLocalModel,
   listOllamaManifestModels,
   localEngineForModel,
+  managedLlamaContextWindow,
   parseLmStudioRuntimes,
   startLocalEngine,
   stopManagedLlamaServer,
@@ -801,6 +802,36 @@ describe("local-models", () => {
     expect(marked.sort()).toEqual(["new.gguf", "old.gguf", "vllm-model"]);
   });
 
+  const managedCtx = managedLlamaContextWindow();
+  it.each([
+    [65536, 0, 65536, true],
+    [undefined, 131072, 131072, true],
+    [undefined, 0, managedCtx, undefined],
+    [65536.5, 0, managedCtx, undefined],
+  ])(
+    "discovers llama.cpp on 9931 with meta.n_ctx %s and /props n_ctx %s",
+    async (n_ctx, props, expected, runtime) => {
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const { port, pathname } = new URL(String(input));
+        if (port === "9931" && pathname === "/v1/models") {
+          return Response.json({
+            data: [{ id: "test.gguf", meta: { n_ctx, n_ctx_train: 1048576 } }],
+          });
+        }
+        if (port === "9931" && pathname === "/props")
+          return Response.json({
+            default_generation_settings: { n_ctx: props },
+          });
+        return new Response(null, { status: 404 });
+      });
+      const { models } = await detectLocalInference();
+      const model = models.find((m) => m.id === "test.gguf");
+      expect(model?.contextWindow).toBe(expected);
+      expect(model?.runtimeContext).toBe(runtime);
+    },
+  );
+
   it("gives Hermes the llama.cpp window it runs with, but no guess and none it refuses on ours (#4279)", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -827,11 +858,11 @@ describe("local-models", () => {
     );
 
     // The user restarts theirs with -c 32768 (Hermes then says how to fix it) and ours gets 64K+.
-    state.models = state.models.map((m) =>
-      m.id === "user.gguf"
-        ? { ...m, contextWindow: 32768, runtimeContext: true }
-        : { ...m, contextWindow: 65536 },
-    );
+    state.models = state.models.map((m) => ({
+      ...m,
+      contextWindow: m.id === "user.gguf" ? 32768 : 65536,
+      runtimeContext: true,
+    }));
     await syncHermesLocalProvidersConfig(state, file);
     expect(readFileSync(file, "utf8")).toContain(
       "      - id: managed.gguf\n        context_length: 65536\n      - id: user.gguf\n        context_length: 32768\n",

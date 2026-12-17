@@ -1,22 +1,24 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   type MouseEvent,
-  type PointerEvent,
   type RefObject,
 } from "react";
+import { useAtomValue, useStore } from "jotai";
 import { SIDEBAR_CONTENT_SELECTOR } from "@/components/ui/sidebar";
+import {
+  archiveConfirmationIdsAtom,
+  pendingArchiveIdsAtom,
+} from "@/hooks/cache-owners/thread-archive-cache";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { isDocumentVisible, subscribeToDocumentVisibility, useDocumentVisibilityRevision } from "@/lib/document-visibility";
 
-export type CloudWakeReason = "view" | "typing" | "hover" | "retry";
+export type CloudWakeReason = "view" | "typing" | "retry";
 
 const WAKE_INTERVAL_MS = 60_000;
 const VIEW_WAKE_INTERVAL_MS = 5_000;
 const RETRY_INTERVAL_MS = 2_500;
-const HOVER_WAKE_DELAY_MS = 200;
 const PRELOAD_SETTLE_MS = 2_000;
 const PRELOAD_MAX_WAIT_MS = 3_000;
 const PRELOAD_MAX_THREADS = 50;
@@ -27,11 +29,10 @@ export function requestCloudThreadWake(
   reason: CloudWakeReason,
   minInterval = reason === "retry" ? 0 : reason === "view" ? VIEW_WAKE_INTERVAL_MS : WAKE_INTERVAL_MS,
 ): Promise<void> {
-  const key = reason === "hover" ? `hover:${threadId}` : threadId;
-  if (reason !== "retry" && (!isDocumentVisible() || Date.now() - (lastWakeAt.get(key) ?? 0) < minInterval)) {
+  if (reason !== "retry" && (!isDocumentVisible() || Date.now() - (lastWakeAt.get(threadId) ?? 0) < minInterval)) {
     return Promise.resolve();
   }
-  if (reason !== "retry") lastWakeAt.set(key, Date.now());
+  if (reason !== "retry") lastWakeAt.set(threadId, Date.now());
   return fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/wake`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }),
   }).then(() => {}, () => {});
@@ -40,52 +41,43 @@ export function requestCloudThreadWake(
 /** `retry`: the website holds this thread's wake while its server restarts or restores, so the open thread asks the
  *  local backend every 2.5 s (the backend's per-thread backoff still gates website calls) and continues once ready. */
 export function useCloudThreadWake(threadId: string, isCloud: boolean, retry = false): (reason: CloudWakeReason) => void {
+  const pendingArchiveIds = useAtomValue(pendingArchiveIdsAtom);
+  const archiveConfirmationIds = useAtomValue(archiveConfirmationIdsAtom);
+  const active = isCloud && !pendingArchiveIds.has(threadId) && !archiveConfirmationIds.has(threadId);
   const wake = useCallback((reason: CloudWakeReason, minInterval?: number) => {
-    if (!isCloud) return;
+    if (!active) return;
     requestCloudThreadWake(threadId, reason, minInterval);
-  }, [isCloud, threadId]);
+  }, [active, threadId]);
   const visibility = useDocumentVisibilityRevision();
   useEffect(() => {
-    if (!isCloud || !isDocumentVisible()) return;
+    if (!active || !isDocumentVisible()) return;
     wake("view");
-  }, [isCloud, visibility, wake]);
+  }, [active, visibility, wake]);
   useEffect(() => {
-    if (!isCloud || !retry) return;
+    if (!active || !retry) return;
     if (isDocumentVisible()) wake("view", RETRY_INTERVAL_MS);
     const timer = setInterval(() => { if (isDocumentVisible()) wake("view", RETRY_INTERVAL_MS); }, RETRY_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [isCloud, retry, visibility, wake]);
+  }, [active, retry, visibility, wake]);
   return useCallback((reason: CloudWakeReason) => wake(reason), [wake]);
 }
 
-/** Pre-wakes a single sidebar Cloud thread on hover dwell or left mousedown so waking starts before navigation finishes. */
-export function useCloudThreadRowWake(threadId: string, enabled: boolean, skipHover = false) {
-  const timerRef = useRef<number | null>(null);
-  const cancel = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-  useEffect(() => cancel, [cancel, enabled, skipHover, threadId]);
-  return useMemo(
-    () => ({
-      onPointerEnter: (event: PointerEvent<HTMLElement>) => {
-        cancel();
-        if (!enabled || skipHover || event.pointerType === "touch") return;
-        timerRef.current = window.setTimeout(() => {
-          timerRef.current = null;
-          requestCloudThreadWake(threadId, "hover");
-        }, HOVER_WAKE_DELAY_MS);
-      },
-      onPointerLeave: cancel,
-      onMouseDown: (event: MouseEvent<HTMLElement>) => {
-        cancel();
-        if (!enabled || event.button !== 0) return;
-        requestCloudThreadWake(threadId, "view");
-      },
-    }),
-    [cancel, enabled, skipHover, threadId],
+/** Pre-wakes a single sidebar Cloud thread on left mousedown so waking starts before navigation finishes. */
+export function useCloudThreadRowWake(threadId: string, enabled: boolean) {
+  const store = useStore();
+  return useCallback(
+    (event: MouseEvent<HTMLElement>) => {
+      if (
+        !enabled ||
+        event.button !== 0 ||
+        store.get(pendingArchiveIdsAtom).has(threadId) ||
+        store.get(archiveConfirmationIdsAtom).has(threadId)
+      ) {
+        return;
+      }
+      requestCloudThreadWake(threadId, "view");
+    },
+    [enabled, store, threadId],
   );
 }
 

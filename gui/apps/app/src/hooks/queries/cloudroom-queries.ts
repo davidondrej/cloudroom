@@ -1,8 +1,8 @@
 import { useCallback, useRef, useState } from "react";
-import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { experimental_streamedQuery, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE, deriveProjectNameFromPath, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
-import type { CloudroomStatus, MacAccessLevel, NativeSession, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
+import type { CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
 import type { ProjectSelectorSuggestions } from "@/components/pickers/ProjectSelector";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
@@ -461,7 +461,7 @@ export function useTeleportLocal(
     // The handoff dialog unmounts immediately, so its notifications must outlive the button.
     onSuccess: ({ conflicts }) => {
       appToast.success(handoff ? `${handoff.threadName} moved to ${handoff.computer}.` : "Moved to this computer.", {
-        className: handoff ? "room-handoff-toast" : undefined,
+        className: handoff ? "room-toast-above-composer" : undefined,
         description: conflicts ? `${conflicts} ${conflicts === 1 ? "file" : "files"} could not be merged safely. See .cloudroom/teleport/ for the cloud copies.` : undefined,
         action: handoff ? { label: "Open thread", onClick: handoff.openThread } : undefined,
       });
@@ -469,7 +469,7 @@ export function useTeleportLocal(
     onError: (error) => {
       if (!handoff || !shouldShowMutationErrorToast(error)) return;
       appToast.error(`Could not move ${handoff.threadName} to ${handoff.computer}.`, {
-        className: "room-handoff-toast",
+        className: "room-toast-above-composer",
         description: getMutationErrorMessage({ error, fallbackMessage: "Could not teleport to Local." }),
         action: { label: "Retry", onClick: () => mutation.mutate() },
       });
@@ -566,7 +566,17 @@ export function useImportRoom() {
 }
 
 export function useNativeSessions() {
-  return useQuery({ queryKey: ["cloudroom-native-sessions"], queryFn: ({ signal }) => sdk.cloudroom.nativeSessions(signal), retry: false, staleTime: 30_000 });
+  const query = useQuery<NativeSessionBatch[]>({
+    queryKey: ["cloudroom-native-sessions"], retry: false,
+    // Leaving mid-scan can cache partial batches. Only completed scans are fresh.
+    staleTime: query => query.state.data?.some(batch => "conductorApp" in batch) ? 30_000 : 0,
+    queryFn: experimental_streamedQuery({ streamFn: ({ signal }) => sdk.cloudroom.scanNativeSessions(signal), refetchMode: "replace" }),
+  });
+  const batches = query.data ?? [];
+  const sources = batches.filter(batch => "harness" in batch);
+  const end = batches.find(batch => "conductorApp" in batch);
+  const empty = !!end && !sources.some(source => source.sessions.length || source.error);
+  return { sources, end, empty, error: query.error, isFetching: query.isFetching, refetch: query.refetch };
 }
 
 const suggestionKey = (repo: RepoSuggestion) => repo.source === "mac" ? repo.path : repo.repo;

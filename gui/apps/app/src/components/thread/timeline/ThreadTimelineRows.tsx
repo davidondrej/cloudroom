@@ -95,6 +95,12 @@ import {
   PlanLimitSwitchedRow,
 } from "./PlanLimitRow.js";
 import { OutageRow } from "./OutageRow.js";
+import {
+  findLatestLocalModelErrorRowId,
+  isLocalModelLoadErrorRow,
+  LatestLocalModelErrorRowIdContext,
+  LocalModelErrorRow,
+} from "./LocalModelErrorRow.js";
 import { isBackgroundCommandTaskType } from "@cloudroom/domain";
 import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
@@ -1678,6 +1684,9 @@ function TimelineRowView({
   );
   const staticLeadingIconUrl = useLeadingIconUrlForRow(row);
   const latestPlanLimitRowId = useContext(LatestPlanLimitRowIdContext);
+  const latestLocalModelErrorRowId = useContext(
+    LatestLocalModelErrorRowIdContext,
+  );
   const latestCloudLoginRowId = useContext(LatestCloudLoginRowIdContext);
   const latestAuthFailureRowId = useContext(LatestAuthFailureRowIdContext);
   // An older failed start stays out of sight while the thread runs or starts again; it comes back as history after.
@@ -1716,6 +1725,17 @@ function TimelineRowView({
         threadId={row.threadId}
         title={errorRow.title}
         detail={errorRow.detail}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  if (errorRow && isLocalModelLoadErrorRow(errorRow)) {
+    return (
+      <LocalModelErrorRow
+        threadId={row.threadId}
+        title={errorRow.title}
+        detail={errorRow.detail}
+        latest={row.id === latestLocalModelErrorRowId}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -2574,6 +2594,10 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLatestPlanLimitRowId(rows, scopeActive),
     [rows, scopeActive],
   );
+  const latestLocalModelErrorRowId = useMemo(
+    () => findLatestLocalModelErrorRowId(rows, scopeActive),
+    [rows, scopeActive],
+  );
   const latestCloudLoginRowId = useMemo(
     () => findLatestCloudLoginRowId(rows) ?? null,
     [rows],
@@ -2859,6 +2883,9 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         <LatestPlanLimitRowIdContext.Provider
                           value={latestPlanLimitRowId}
                         >
+                        <LatestLocalModelErrorRowIdContext.Provider
+                          value={latestLocalModelErrorRowId}
+                        >
                           <TimelineRowsList
                             hasOlderTimelineRows={props.hasOlderTimelineRows}
                             isLoadingOlderTimelineRows={
@@ -2880,6 +2907,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                               props.unreadDividerPlacement ?? null
                             }
                           />
+                        </LatestLocalModelErrorRowIdContext.Provider>
                         </LatestPlanLimitRowIdContext.Provider>
                         </LatestAuthFailureRowIdContext.Provider>
                         </LatestCloudLoginRowIdContext.Provider>

@@ -345,6 +345,7 @@ describe("builtin plugin reconciliation", () => {
       ["shared-projects", "UserRoundPlus"],
       ["time-in-cloudroom", "Clock"],
       ["wallpaper", "Image"],
+      ["streamer-mode", "EyeOff"],
       ["workflows", "Workflow"],
       ["environment-git-worktree", "FolderGit"],
     ]);

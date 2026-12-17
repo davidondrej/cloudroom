@@ -1,10 +1,11 @@
-import { useCallback, useState } from "react";
-import { useStore } from "jotai";
+import { useCallback, useEffect } from "react";
+import { useAtomValue, useStore } from "jotai";
 import { useQueryClient } from "@tanstack/react-query";
 import { isThreadRunning } from "@cloudroom/client-core";
 import type { Thread } from "@cloudroom/domain";
 import { appToast } from "@/components/ui/app-toast";
 import {
+  archiveConfirmationsAtom,
   getCachedArchiveTree,
   newestThread,
   pendingArchiveFamiliesAtom,
@@ -17,15 +18,16 @@ import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { ArchivedThreadToastDescription } from "./ArchivedThreadToastDescription";
 
+/** The Cloud threads in this family that are working. A failed check names none: Archive never asks because of one. */
 async function cloudRunning(
   threadId: string,
   signal: AbortSignal,
-): Promise<string[] | null> {
+): Promise<string[]> {
   const response = await fetchWithAppSurface(
     `/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/running`,
-    { signal: AbortSignal.any([signal, AbortSignal.timeout(7_000)]) },
+    { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) },
   ).catch(() => null);
-  if (!response) return null;
+  if (!response) return [];
   const body = await response.json().catch(() => null);
   if (
     [401, 403].includes(response.status) ||
@@ -35,17 +37,7 @@ async function cloudRunning(
       body?.message ?? "Sign in to the account that owns this thread.",
     );
   }
-  const running = body?.running;
-  return response.ok &&
-    Array.isArray(running) &&
-    running.every((id) => typeof id === "string")
-    ? running
-    : null;
-}
-
-interface ArchiveConfirmation {
-  thread: Thread;
-  runningCount: number | null;
+  return Array.isArray(body?.running) ? body.running : [];
 }
 
 interface ArchiveActions {
@@ -64,7 +56,13 @@ export function useThreadArchive({
   const { mutateAsync: commit } = useArchiveThreadAndChildren({
     sidebarAlreadyHidden: true,
   });
-  const [confirmations, setConfirmations] = useState<ArchiveConfirmation[]>([]);
+  const confirmations = useAtomValue(archiveConfirmationsAtom);
+  useEffect(
+    () => () => {
+      store.set(archiveConfirmationsAtom, []);
+    },
+    [store],
+  );
 
   const archive = useCallback(
     async (thread: Thread, confirmed = false): Promise<void> => {
@@ -82,11 +80,12 @@ export function useThreadArchive({
         );
       };
       const members = family();
-      const ask = (runningCount: number | null) =>
-        setConfirmations((queue) =>
+      const ids = new Set(members.map((item) => item.id));
+      const ask = (runningCount: number) =>
+        store.set(archiveConfirmationsAtom, (queue) =>
           queue.some((item) => item.thread.id === thread.id)
             ? queue
-            : [...queue, { thread, runningCount }],
+            : [...queue, { thread, runningCount, familyIds: ids }],
         );
       const knownRunning = members.filter(isThreadRunning);
       if (!confirmed && knownRunning.length) {
@@ -94,7 +93,6 @@ export function useThreadArchive({
         return;
       }
 
-      const ids = new Set(members.map((item) => item.id));
       const controller = new AbortController();
       let committing = false;
       let idsToRestore: string[] | undefined;
@@ -136,15 +134,16 @@ export function useThreadArchive({
           const running = await cloudRunning(thread.id, controller.signal);
           if (controller.signal.aborted) return;
           const runningIds = new Set([
-            ...(running ?? []),
+            ...running,
             ...family()
               .filter(isThreadRunning)
               .map((item) => item.id),
           ]);
-          if (running === null || runningIds.size) {
+          if (runningIds.size) {
             appToast.dismiss(toastId);
+            // Record confirmation before rollback so re-opened panes don't auto-wake the thread behind the dialog.
+            ask(runningIds.size);
             rollback();
-            ask(runningIds.size || null);
             return;
           }
         }
@@ -194,16 +193,12 @@ export function useThreadArchive({
 
   const confirmation = confirmations[0];
   const closeConfirmation = () =>
-    setConfirmations((queue) => queue.filter((item) => item !== confirmation));
-  const actOnConfirmation = (confirmed: boolean) => {
+    store.set(archiveConfirmationsAtom, (queue) =>
+      queue.filter((item) => item !== confirmation),
+    );
+  const confirmArchive = () => {
     closeConfirmation();
-    if (confirmation) void archive(confirmation.thread, confirmed);
+    if (confirmation) void archive(confirmation.thread, true);
   };
-  return {
-    archive,
-    confirmation,
-    closeConfirmation,
-    confirmArchive: () => actOnConfirmation(true),
-    retry: () => actOnConfirmation(false),
-  };
+  return { archive, confirmation, closeConfirmation, confirmArchive };
 }

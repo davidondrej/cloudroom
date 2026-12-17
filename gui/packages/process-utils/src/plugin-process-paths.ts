@@ -283,9 +283,10 @@ const PRIVATE_DATA_FILES = [
 // release channel, with the built-in browser's plain-text cookies, sessions on
 // the user's other Macs, and a copy of the relay key (a Dev build's is
 // `<data folder>/desktop` or ROOM_DESKTOP_USER_DATA_DIR, run-electron-dev.mjs);
-// and every other machine install here, each with its own machine key. Not this
-// data folder's own. Only ones that exist: one made later is covered from the
-// next session.
+// every other machine install here, each with its own machine key; and the
+// `cloudroom` CLI's config folder with its Compute API key (cli_folder there,
+// configPath in cli/src/cloudroom.ts). Not this data folder's own. Only ones
+// that exist: one made later is covered from the next session.
 const DESKTOP_APPS = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
 const MACHINE_ROOTS = [".cloudroom-machines", ".bb-machines"];
 
@@ -314,6 +315,11 @@ function appDataPaths(root: string): string[] {
       join(home, ".gui-cloudroom", PI_BRIDGE_SESSIONS_DIR_NAME),
       join(home, ".bb", PI_BRIDGE_SESSIONS_DIR_NAME),
       piSessions ? resolve(piSessions) : "",
+      join(
+        (process.platform === "win32" && process.env.APPDATA) ||
+          join(process.env.HOME || home, ".config"),
+        "cloudroom",
+      ),
     ].filter((path) => path !== "" && existsSync(path)),
     ...MACHINE_ROOTS.flatMap((dir) => childPaths(join(home, dir), (name) => name)),
   ]

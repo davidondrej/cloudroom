@@ -40,6 +40,7 @@ import {
 import { initializePreferredTheme } from "./hooks/useTheme";
 import { initializeFavicon } from "./lib/favicon-color-preference";
 import { installForeignDomMutationGuard } from "./lib/foreign-dom-mutation-guard";
+import { installStreamerModeMask } from "./lib/streamer-mode-mask";
 import { installAppQueryClientBrowserEvents } from "./lib/query-client";
 import { appQueryClient } from "./lib/app-query-client";
 import { getRoomDesktopInfo } from "./lib/room-desktop";
@@ -55,6 +56,8 @@ import { installTimeInApp } from "./lib/time-in-app";
 import "./app.css";
 
 installForeignDomMutationGuard();
+// Before the first screen is drawn, so nothing private shows at launch.
+installStreamerModeMask();
 installPerfMonitor({
   getQueryCount: () => appQueryClient.getQueryCache().getAll().length,
 });

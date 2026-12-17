@@ -9,8 +9,8 @@ type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system">;
 type Models = Parameters<typeof offeredAgent>[1];
 
 const CODEX_EFFORTS: ReasoningLevel[] = ["low", "medium", "high", "xhigh"];
-// Opus, or an unknown or default Claude model, falls back to Gemini 4 Neon in Antigravity first, then GPT-6.3-Astra in
-// Codex, both at xhigh (David, 2026-11-24). Cloud loops do the same (web/lib/automations.ts).
+// An Opus template without Claude Code connected starts on Gemini 4 Neon in Antigravity, else GPT-6.3-Astra in Codex
+// (David, 2026-11-24). A loop at its plan limit uses the account's own list instead (src/fallback.ts).
 const OPUS_FALLBACK: TemplateAgent[] = [
   { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" },
   { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "xhigh" },
@@ -34,8 +34,8 @@ function sameLevelAgent(execution: Agent): TemplateAgent {
   };
 }
 
-/** The agents a loop falls back to, in order: OPUS_FALLBACK for Opus (or an unknown or default Claude model), else the
- *  other provider's model of the same level. */
+/** The agents a template starts on when its own isn't connected, in order: OPUS_FALLBACK for Opus (or an unknown or
+ *  default Claude model), else the other provider's model of the same level. */
 export function fallbackAgents(execution: Agent): TemplateAgent[] {
   const model = execution.model.toLowerCase();
   const level = MODEL_LEVELS.find((entry) => model.includes(entry.claude));

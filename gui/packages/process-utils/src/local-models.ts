@@ -126,6 +126,43 @@ const STARTER_CATALOG_URL = "https://www.cloudroom.dev/local-models.json";
 const STARTER_CATALOG_CACHE_MS = 10 * 60_000;
 const LLAMACPP_PORT = 9931;
 const MANAGED_LLAMACPP_CTX = 32768;
+const LOCAL_CTX_LADDER = [32768, 16384, 8192] as const;
+
+/** RAM-scaled default context window for Cloudroom's managed llama-server. */
+export function managedLlamaContextWindow(
+  ramGb = Math.max(4, Math.round(totalmem() / 1024 ** 3)),
+): number {
+  if (ramGb <= 12) return 8192;
+  if (ramGb <= 24) return 16384;
+  return MANAGED_LLAMACPP_CTX;
+}
+
+function managedLlamaCtxFile(): string {
+  return join(localModelsRoot(), "llama-server.ctx-size");
+}
+
+function effectiveManagedLlamaCtx(): number {
+  const base = managedLlamaContextWindow();
+  try {
+    const saved = Number.parseInt(readFileSync(managedLlamaCtxFile(), "utf8").trim(), 10);
+    if (Number.isSafeInteger(saved) && saved >= 2048 && saved < base) return saved;
+  } catch {}
+  return base;
+}
+
+async function saveManagedLlamaCtxCap(ctx: number): Promise<void> {
+  await mkdir(localModelsRoot(), { recursive: true }).catch(() => {});
+  await writeFile(managedLlamaCtxFile(), `${ctx}\n`).catch(() => {});
+}
+
+function nextSmallerContext(current: number): number | null {
+  return LOCAL_CTX_LADDER.find((step) => step < current) ?? null;
+}
+
+function isShrinkableLoadError(error: unknown): boolean {
+  if (!(error instanceof LocalModelLoadError) || error.definitive) return false;
+  return /not enough memory|could not load|disconnected while loading/iu.test(error.message);
+}
 const LLAMACPP_RELEASE = "b13019";
 const HERMES_LOCAL_START = "# cloudroom-local-start";
 const HERMES_LOCAL_END = "# cloudroom-local-end";
@@ -1187,6 +1224,7 @@ async function ensureOllamaContext(
   modelId: string,
   contextWindow: number,
   signal?: AbortSignal,
+  force = false,
 ): Promise<void> {
   const origin = ollamaOrigin();
   const shown = await fetchJson<{ parameters?: string; model_info?: Record<string, unknown> }>(
@@ -1197,7 +1235,7 @@ async function ensureOllamaContext(
   if (!shown) throw new LocalModelLoadError("Ollama is not reachable.", false);
   const params = shown.parameters ?? "";
   const numCtx = Math.min(contextWindow, ollamaTrainedCtx(shown.model_info) ?? contextWindow);
-  if (Number(/^num_ctx\s+(\d+)/mu.exec(params)?.[1]) >= numCtx) return;
+  if (!force && Number(/^num_ctx\s+(\d+)/mu.exec(params)?.[1]) >= numCtx) return;
   const stop = [...params.matchAll(/^stop\s+"(.*)"$/gmu)].map((m) => unquoteGo(m[1] ?? ""));
   const created = await fetchJson<{ status?: string }>(`${origin}/api/create`, {
     method: "POST",
@@ -1212,8 +1250,8 @@ async function ensureOllamaContext(
   });
   signal?.throwIfAborted();
   if (created?.status !== "success") {
-    await markLocalModelUnusable("ollama", modelId);
-    throw new LocalModelLoadError(`Ollama could not set the context size of ${modelId}.`, true);
+    if (!force) await markLocalModelUnusable("ollama", modelId);
+    throw new LocalModelLoadError(`Ollama could not set the context size of ${modelId}.`, !force);
   }
 }
 
@@ -1534,6 +1572,7 @@ async function probeOpenAiLocal(
       )
     : null;
   const propsCtx = props?.default_generation_settings?.n_ctx || undefined;
+  const onManagedPort = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
   const models: DetectedLocalModel[] = [];
   for (const item of payload.data) {
     const id = typeof item.id === "string" ? item.id.trim() : "";
@@ -1545,14 +1584,18 @@ async function probeOpenAiLocal(
     // The context the server runs with (llama.cpp -c, vLLM --max-model-len), not the trained one.
     const runtimeCtx = item.meta?.n_ctx ?? item.max_model_len ?? propsCtx;
     const rawCtx = runtimeCtx ?? item.meta?.n_ctx_train ?? item.context_length;
-    const isManagedLlama = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
-    const serverCtx =
-      typeof rawCtx === "number" && rawCtx >= 2048
-        ? Math.min(rawCtx, 262144)
-        : MANAGED_LLAMACPP_CTX;
-    const contextWindow = isManagedLlama
-      ? Math.min(serverCtx, MANAGED_LLAMACPP_CTX)
-      : serverCtx;
+    const validCtx =
+      typeof rawCtx === "number" &&
+      Number.isSafeInteger(rawCtx) &&
+      rawCtx >= 2048;
+    const hasRuntimeCtx = validCtx && runtimeCtx !== undefined;
+    // Users can run llama-server on 9931 too. Only cap estimates at our launch size.
+    const managedCtx = effectiveManagedLlamaCtx();
+    const limit =
+      onManagedPort && !hasRuntimeCtx ? managedCtx : 262144;
+    const contextWindow = validCtx
+      ? Math.min(rawCtx, limit)
+      : managedCtx;
     const modalities = item.architecture?.input_modalities;
     const hasVisionModality = Array.isArray(modalities) && modalities.includes("image");
     models.push({
@@ -1562,10 +1605,7 @@ async function probeOpenAiLocal(
       baseUrl,
       apiKey,
       contextWindow,
-      // Cloudroom starts its own server with --ctx-size, so its window is known without a report.
-      ...(isManagedLlama || (typeof runtimeCtx === "number" && runtimeCtx >= 2048)
-        ? { runtimeContext: true }
-        : {}),
+      ...(hasRuntimeCtx ? { runtimeContext: true } : {}),
       maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
       reasoning: REASONING_NAME_RE.test(id),
       vision: hasVisionModality || /vl|vision/iu.test(id),
@@ -2187,6 +2227,7 @@ function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
 
 async function startManagedLlamaServerNow(
   signal?: AbortSignal,
+  ctxOverride?: number,
 ): Promise<boolean> {
   const modelsUrl = `http://127.0.0.1:${LLAMACPP_PORT}/v1/models`;
   if (await waitForUrlOk(modelsUrl, 500, signal)) return true;
@@ -2233,6 +2274,7 @@ async function startManagedLlamaServerNow(
       await waitForPidExit(child.pid, 1_000);
     }
   };
+  const ctxSize = String(ctxOverride ?? effectiveManagedLlamaCtx());
   const routerArgs = [
     "--models-dir",
     modelsDir,
@@ -2241,7 +2283,7 @@ async function startManagedLlamaServerNow(
     "--port",
     String(LLAMACPP_PORT),
     "--ctx-size",
-    String(MANAGED_LLAMACPP_CTX),
+    ctxSize,
     "--models-max",
     "1",
     "--jinja",
@@ -2281,7 +2323,7 @@ async function startManagedLlamaServerNow(
       "--port",
       String(LLAMACPP_PORT),
       "--ctx-size",
-      String(MANAGED_LLAMACPP_CTX),
+      ctxSize,
       "--jinja",
     ]);
     if (singleChild) {
@@ -2841,7 +2883,23 @@ async function verifyLlamaLoad(model: string, signal?: AbortSignal): Promise<voi
     // Our router holds one model. Leave switching to the actual prompt if another model is in use.
     if (list.data.some((item) => item.id !== model &&
       (item.status?.value === "loaded" || item.status?.value === "loading"))) return;
-    return checkModelLoad("llamacpp", model, active, port);
+    let ctx = effectiveManagedLlamaCtx();
+    for (;;) {
+      try {
+        return await checkModelLoad("llamacpp", model, active, port);
+      } catch (error) {
+        if (port !== LLAMACPP_PORT || !existsSync(managedLlamaPidFile()) || !isShrinkableLoadError(error)) throw error;
+        const smaller = nextSmallerContext(ctx);
+        if (!smaller) throw error;
+        ctx = smaller;
+        const restarted = await queueManagedLlama(async () => {
+          await stopManagedLlamaServerNow();
+          return startManagedLlamaServerNow(active, smaller);
+        });
+        if (!restarted) throw error;
+        await saveManagedLlamaCtxCap(smaller);
+      }
+    }
   }
   throw new LocalModelLoadError(receivedList
     ? "llama.cpp no longer lists this model. Refresh the model list."
@@ -2894,7 +2952,20 @@ export async function verifyLocalModelLoadable(
     await ensureOllamaContext(modelId, options.starter.contextWindow, options.signal);
   }
   if (engine === "ollama" && isLocalOrigin(ollamaOrigin())) {
-    await checkModelLoad("ollama", modelId, options.signal);
+    let ctx = options.starter?.contextWindow ?? defaultOllamaContextWindow();
+    for (;;) {
+      try {
+        await checkModelLoad("ollama", modelId, options.signal);
+        return;
+      } catch (error) {
+        if (!isShrinkableLoadError(error)) throw error;
+        const smaller = nextSmallerContext(ctx);
+        if (!smaller) throw error;
+        ctx = smaller;
+        await ensureOllamaContext(modelId, smaller, options.signal, true);
+        ensuredOllamaContextModels.add(modelId);
+      }
+    }
   }
 }
 

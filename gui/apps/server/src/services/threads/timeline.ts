@@ -1324,7 +1324,7 @@ function buildThreadTimelineInternal(
   thread: Thread,
   options: BuildThreadTimelineOptions,
 ): BuildThreadTimelineInternalResult {
-  const snapshot = resolveTimelineSnapshot(
+  const resolved = resolveTimelineSnapshot(
     db,
     thread,
     options.page,
@@ -1337,8 +1337,16 @@ function buildThreadTimelineInternal(
       resolveThreadWorkspaceRoot(db, thread),
       options.completedTurnDisplay,
     ]),
-    options.maxSeq === 0 ? undefined : options.maxSeq,
   );
+  // The route may have read an earlier head before this transaction. Honor
+  // that limit without reusing or replacing the selection for the live head.
+  const behindHead =
+    options.page.kind === "latest" &&
+    options.maxSeq !== 0 &&
+    options.maxSeq < resolved.maxSeq;
+  const snapshot = behindHead
+    ? { ...resolved, maxSeq: options.maxSeq }
+    : resolved;
   const contentCursor = readTimelineContentCursor(options.page);
   const profile = createThreadTimelineBuildProfileAccumulator();
   const includeNestedRows = options.includeNestedRows ?? false;
@@ -1367,6 +1375,7 @@ function buildThreadTimelineInternal(
   }
   const memoArgs: LatestTimelineSelectionMemoArgs | null =
     options.page.kind === "latest" &&
+    !behindHead &&
     contentCursor === undefined &&
     maxInlineOutputChars !== null &&
     thread.status === "active"

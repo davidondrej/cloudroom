@@ -81,8 +81,8 @@ it("opens the settings account menu and confirms before signing out", async () =
   await waitFor(() => expect(sdk.cloudroom.logout).toHaveBeenCalledOnce());
   await screen.findByText("Sign in to Cloudroom");
 });
-it("hides the email in the settings account menu and on the Account page while Privacy mode is on", async () => {
-  window.localStorage.setItem("cloudroom.privacy-mode", "1");
+it("hides the email in the settings account menu and on the Account page while Streamer mode is on", async () => {
+  window.localStorage.setItem("cloudroom.streamer-mode", "1");
   try {
     vi.mocked(sdk.projects.list).mockResolvedValue([]);
     vi.mocked(sdk.cloudroom.status).mockResolvedValue({ ...signedOut, ready: true, error: null, account: { id: "account", email: "member@example.invalid" } });
@@ -94,6 +94,6 @@ it("hides the email in the settings account menu and on the Account page while P
     await screen.findByTestId("account-partner-cheque");
     expect(document.body.textContent).not.toContain("member@example.invalid");
   } finally {
-    window.localStorage.removeItem("cloudroom.privacy-mode");
+    window.localStorage.removeItem("cloudroom.streamer-mode");
   }
 });

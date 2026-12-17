@@ -130,6 +130,12 @@ function optionalFlag(args: ParsedArgs, name: string): string | undefined {
   return args.flags.has(name) ? requireFlag(args, name) : undefined;
 }
 
+function onOffFlag(args: ParsedArgs, name: string): boolean | undefined {
+  const value = optionalFlag(args, name);
+  if (value !== undefined && value !== "on" && value !== "off") throw new Error(`Use --${name} on or off.`);
+  return value && value === "on";
+}
+
 function optionalJson(args: ParsedArgs, value: unknown): string | null {
   return boolFlag(args, "json") ? `${JSON.stringify(value, null, 2)}\n` : null;
 }
@@ -199,7 +205,10 @@ function parseLoopControls(args: ParsedArgs): {
   ifChanged?: { branch?: string } | null;
   backoff?: { maxMs: number } | null;
   pinModel?: boolean;
+  /** --fallback on|off: whether this loop falls back at its agent's plan limit (docs/scopes/loop-fallback.md). */
+  fallback?: boolean;
 } {
+  const fallback = onOffFlag(args, "fallback");
   // --pin-model keeps the exact model; --no-pin-model follows its family's newest again (ADR 20261214-222358).
   if (boolFlag(args, "pin-model") && boolFlag(args, "no-pin-model")) throw new Error("Use --pin-model or --no-pin-model, not both.");
   const pinModel = boolFlag(args, "pin-model") ? true : boolFlag(args, "no-pin-model") ? false : undefined;
@@ -247,6 +256,7 @@ function parseLoopControls(args: ParsedArgs): {
     ...(ifChanged !== undefined ? { ifChanged } : {}),
     ...(backoff !== undefined ? { backoff } : {}),
     ...(pinModel !== undefined ? { pinModel } : {}),
+    ...(fallback !== undefined ? { fallback } : {}),
   };
 }
 
@@ -255,10 +265,12 @@ function cloudControls(args: ParsedArgs): {
   backoff?: boolean | null;
   max_interval?: string;
   pin_model?: boolean;
+  fallback?: boolean;
 } {
-  const { ifChanged, backoff, pinModel } = parseLoopControls(args);
+  const { ifChanged, backoff, pinModel, fallback } = parseLoopControls(args);
   const rawMax = optionalFlag(args, "max-interval");
   return {
+    ...(fallback !== undefined ? { fallback } : {}),
     ...(pinModel !== undefined ? { pin_model: pinModel } : {}),
     ...(ifChanged !== undefined
       ? { if_changed: ifChanged === null ? null : (ifChanged.branch ?? true) }
@@ -991,6 +1003,7 @@ async function buildExecution(
         environment,
         ...(targetThreadId ? { targetThreadId } : {}),
         ...(controls.pinModel ? { pinModel: true as const } : {}),
+        ...(controls.fallback === false ? { fallback: false as const } : {}),
         ...(controls.ifChanged ? { ifChanged: controls.ifChanged } : {}),
         ...(controls.backoff ? { backoff: controls.backoff } : {}),
       },
@@ -1012,7 +1025,8 @@ async function buildExecution(
     args.flags.has("backoff") ||
     args.flags.has("max-interval") ||
     args.flags.has("no-backoff") ||
-    args.flags.has("pin-model")
+    args.flags.has("pin-model") ||
+    args.flags.has("fallback")
   ) {
     throw new Error("Script loops do not accept agent execution flags.");
   }
@@ -1089,6 +1103,7 @@ async function buildAgentExecutionUpdate(
     "no-backoff",
     "pin-model",
     "no-pin-model",
+    "fallback",
   ] as const;
   if (!agentOptionNames.some((name) => args.flags.has(name))) return undefined;
 
@@ -1098,6 +1113,7 @@ async function buildAgentExecutionUpdate(
   if (controls.ifChanged !== undefined) update.ifChanged = controls.ifChanged;
   if (controls.backoff !== undefined) update.backoff = controls.backoff;
   if (controls.pinModel !== undefined) update.pinModel = controls.pinModel;
+  if (controls.fallback !== undefined) update.fallback = controls.fallback;
   const agents = parseAgents(args);
   if (agents) update.agents = agents;
   if (args.flags.has("prompt")) update.prompt = requireFlag(args, "prompt");
@@ -1295,6 +1311,7 @@ function printAutomation(
       `  Permission: ${automation.execution.permissionMode}`,
       `  Target:    ${automation.execution.targetThreadId ?? "new thread each run"}`,
     );
+    if (automation.execution.fallback === false) lines.push("  At a limit: waits (--fallback off)");
     if (automation.execution.ifChanged) {
       lines.push(
         `  If changed: ${automation.execution.ifChanged.branch ?? "default branch"}`,
@@ -1449,7 +1466,7 @@ room-cli wake <when> "<prompt>"            A timer or reminder: wakes this threa
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Uses a connected agent. Scheduled templates run immediately, then on schedule.
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
+room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--fallback on|off] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
 room-cli loop pause <loopId> --project <id>
 room-cli loop resume <loopId> --project <id>
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
@@ -1460,7 +1477,7 @@ room-cli loop review [--all]                List what loops did in the last 7 da
 room-cli loop review mark <itemId...> [--undo]
 room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]   Inside a loop run: record what it did and why (optional --next overrides only the next run on scheduled loops)
 room-cli loop scan-progress --data JSON   Inside a Workflow or Cyber scan: save its progress for the progress card
-room-cli loop settings [--stop-at-limit on|off] [--fallback on|off]   Cloud loops wait while their agent is at its plan limit; loops at a Claude or Codex limit switch to the other (both on by default)
+room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...]   At its agent's plan limit, a loop runs on the first connected, free one of these agents until the reset, or waits with --fallback off (both on by default)
 
 --prompt-file <path> reads --prompt from a UTF-8 file on create and update. Use it for multiline prompts on Windows.
 A path --environment or --new-environment worktree runs on the calling thread's machine; --host <name-or-id> picks another.
@@ -1493,7 +1510,7 @@ Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts on
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--fallback on|off] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1545,13 +1562,14 @@ function printCloudRuns(runs: CloudLoopRun[]): string {
   );
 }
 
+const cloudAgentText = (agent: NonNullable<CloudAutomation["agent"]>) => `${agent.provider} · ${agent.model ?? "default model"}${agent.reasoning ? ` · ${agent.reasoning}` : ""}`;
+
 function printCloudAutomation(a: CloudAutomation): string {
   const webhook = !a.cron && !a.run_at;
   const schedule = a.cron ? `${a.cron} (${a.timezone})` : webhook ? "on webhook" : `once at ${a.run_at}`;
   const state = !a.enabled ? "paused" : webhook ? (a.next_run_at ? "running its webhooks" : "waiting for a webhook") : `next run ${a.next_run_at ?? "within a minute"}`;
   const mode = a.jev_action ? "Jev decides, no agent · script + action script" : `${a.new_thread ? "new thread per run" : "re-prompts"}${a.script ? " · script" : ""}`;
-  const one = (agent: NonNullable<CloudAutomation["agent"]>) => `${agent.provider} · ${agent.model ?? "default model"}${agent.reasoning ? ` · ${agent.reasoning}` : ""}`;
-  const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(one).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${one(a.agent)}` : "";
+  const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(cloudAgentText).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${cloudAgentText(a.agent)}` : "";
   const secrets = a.new_thread && a.secrets !== undefined ? `\n  Secrets: ${a.secrets === null ? "all API keys and .env files" : a.secrets.join(", ") || "none"}` : "";
   const mac = a.new_thread && typeof a.allow_mac === "boolean" ? `\n  Mac access: ${a.environment_id ? "off (named environment)" : a.allow_mac ? "allowed" : "off"}` : "";
   const env = a.environment_id ? `\n  Environment: ${a.environment_id}` : "";
@@ -1559,6 +1577,7 @@ function printCloudAutomation(a: CloudAutomation): string {
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
     ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
     ...(a.pin_model ? ["pinned model"] : []),
+    ...(a.fallback?.off ? ["fallback off"] : []),
   ];
   const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";
   return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${mac}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
@@ -1831,20 +1850,19 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
   throw new Error(`Unknown loop command: ${args.command}`);
 }
 
-/** Stop at plan limit (ADR 0292) and Switch provider at a limit (ADR 0345): account settings for loops. */
+/** The account's settings for loops at plan limits: stop there (ADR 0292), and fall back to the first free of `--agent`,
+ *  in order (docs/scopes/loop-fallback.md). */
 async function runSettingsCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs): Promise<PluginCliResult> {
-  const value = optionalFlag(args, "stop-at-limit");
-  if (value !== undefined && value !== "on" && value !== "off") throw new Error("Use --stop-at-limit on or off.");
-  const fallbackValue = optionalFlag(args, "fallback");
-  if (fallbackValue !== undefined && fallbackValue !== "on" && fallbackValue !== "off") throw new Error("Use --fallback on or off.");
-  const { stop_at_limit: stop, fallback } = await room.sdk.cloudroom.automations({
+  const stop = onOffFlag(args, "stop-at-limit"), on = onOffFlag(args, "fallback"), list = cloudAgent(args).agents;
+  const { stop_at_limit, fallback, agents = [] } = await room.sdk.cloudroom.automations({
     action: "settings",
-    ...(value ? { stop_at_limit: value === "on" } : {}),
-    ...(fallbackValue ? { fallback: fallbackValue === "on" } : {}),
+    ...(stop === undefined ? {} : { stop_at_limit: stop }),
+    ...(on === undefined ? {} : { fallback: on }),
+    ...(list ? { agents: list } : {}),
   });
   return {
     exitCode: 0,
-    stdout: optionalJson(args, { stop_at_limit: stop, fallback }) ?? `Stop at plan limit: ${stop === false ? "off" : "on"}\n  On: Cloud loops wait while their agent is at its plan limit or would spend extra credits.\nSwitch provider at a limit: ${fallback === false ? "off" : "on"}\n  On: a loop that hits a Claude or Codex limit runs on the other one, with the model of the same level.\n`,
+    stdout: optionalJson(args, { stop_at_limit, fallback, agents }) ?? `Stop at plan limit: ${stop_at_limit === false ? "off" : "on"}\n  On: Cloud loops wait while their agent is at its plan limit or would spend extra credits.\nFallback at a limit: ${fallback === false ? "off" : "on"}\n  On: the first of these that is connected and free runs a loop until its own agent's limit resets.\n${agents.map((agent, index) => `  ${index + 1}. ${cloudAgentText(agent)}\n`).join("")}`,
   };
 }
 
@@ -2106,8 +2124,8 @@ export function registerAutomationCli(args: {
       },
       {
         name: "settings",
-        summary: "Read or set whether loops stop or switch provider at plan limits",
-        usage: "room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--json]",
+        summary: "Read or set whether loops stop at plan limits, and the agents they fall back to",
+        usage: "room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...] [--json]",
       },
     ],
     async run(given: string[], ctx: PluginCliContext): Promise<PluginCliResult> {

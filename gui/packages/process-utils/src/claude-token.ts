@@ -9,9 +9,9 @@ const MAX_CURSOR_COORDINATE = 1_000;
 export const NO_TERMINAL = "Claude sign-in needs the `script` command, which this computer doesn't have. Install it (on Fedora: `sudo dnf install util-linux-script`) and try again, or use an API key.";
 
 /**
- * Starts `command` in a terminal, which Claude's sign-in needs; `stdout` carries the screen. Null when this computer can't make one.
- * macOS and Linux `script` take the command differently, and `script` needs a real pipe as input. `kill 0` ends the `sleep` if Claude exits early.
- * Fedora ships `script` in a separate package (util-linux-script), so Linux without it uses Python's pty module, with its errors on the screen.
+ * Starts `command` in a terminal, which Claude's sign-in needs; `stdout` carries the screen, and `stdin` stays open as
+ * a pipe so `script` never sees EOF early and callers can feed a pasted sign-in code if needed.
+ * Fedora ships `script` in a separate package (util-linux-script), so Linux without it uses Python's pty module.
  */
 export function spawnInTerminal(command: string, env: NodeJS.ProcessEnv) {
   const tty = process.platform !== "linux" ? `/usr/bin/script -q /dev/null /bin/sh -c '${command}'`
@@ -19,7 +19,9 @@ export function spawnInTerminal(command: string, env: NodeJS.ProcessEnv) {
     : existsSync("/usr/bin/python3") ? `/usr/bin/python3 -c 'import pty,sys; pty.spawn(sys.argv[1:])' /bin/sh -c '${command}' 2>&1`
     : null;
   if (tty === null) return null;
-  return spawn("/bin/sh", ["-c", `sleep 600 | { ${tty}; kill 0; }`], { env: { ...env, SHELL: "/bin/sh" }, stdio: ["ignore", "pipe", "ignore"], detached: true });
+  const child = spawn("/bin/sh", ["-c", `exec ${tty}`], { env: { ...env, SHELL: "/bin/sh" }, stdio: ["pipe", "pipe", "ignore"], detached: true });
+  child.stdin?.on("error", () => {});
+  return child;
 }
 
 /** Rebuilds the terminal screen from raw `script` output, applying cursor moves and line clears. `conpty`: Windows'

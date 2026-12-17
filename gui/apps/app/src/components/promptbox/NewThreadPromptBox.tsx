@@ -51,6 +51,7 @@ import { usePromptModePermissionDisplay } from "@/components/promptbox/usePrompt
 import { PROMPT_PLACEHOLDER_HINT } from "@/components/promptbox/follow-up-placeholder";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
+import { HOME_VOICE_TARGET, useUnsentVoice } from "@/hooks/useUnsentVoice";
 import {
   ProjectNudgeHint,
   useProjectNudge,
@@ -395,14 +396,18 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
     },
     [promptBoxRef],
   );
-  // An upload error keeps it open, so the error shows.
+  const unsentVoice = useUnsentVoice(
+    voice.draftScope ?? HOME_VOICE_TARGET.draftScope,
+  );
+  // An upload error, or why a voice message didn't send, keeps it open, so it shows.
   const isSlim =
     slimWhenIdle &&
     !isOpen &&
     value.trim() === "" &&
     (attachments.items?.length ?? 0) === 0 &&
     !attachments.error &&
-    (attachments.failures?.length ?? 0) === 0;
+    (attachments.failures?.length ?? 0) === 0 &&
+    !unsentVoice.some(({ reason }) => reason);
   // A tap opens it. iOS raises the keyboard only for focus inside the tap itself, so the editor (always mounted) is
   // focused right here, and the layout changes on click, after the touch ends: a box that grows under the finger
   // (pointerdown) takes the tap away from the editor. Its buttons (+, mic) act without opening.

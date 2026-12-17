@@ -93,7 +93,7 @@ room-cli loop runs <loopId> --project <id> [--limit <count>] [--output <runId>]
 room-cli loop delete <loopId> --project <id> --yes
 room-cli loop templates
 room-cli loop create --template <id> --project <id> [--local]
-room-cli loop settings [--stop-at-limit on|off] [--fallback on|off]
+room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...]   # at a plan limit, loops run on the first connected, free one of these agents
 ```
 
 Priority is P1 (essential) to P4 (niche); `--priority` works on `create` and `update`, Local and Cloud, and loops start at P3. A fresh-thread Cloud loop gets only the API keys picked with `--secrets KEY,.env|none|all` (`.env` is the project's .env files): pick only what its prompt and script need. Any picked list, even `.env` or `none`, blocks `room-cli mac` in its runs, so a job that needs the Mac keeps all keys: make or widen it from a Cloud thread with all keys or the desktop CLI, since a thread with picked keys passes them on and can't widen a loop. A template makes a Cloud loop on paid plans and a Local loop by default on Free (override with `--cloud` or `--local`), and fills in its name, prompt, schedule, agent (the project's default when its own isn't set up), and priority; any flag you pass wins. A Cloud one runs from the project's newest Cloud thread, else a new one. `runs <cloudLoopId>` lists what each Cloud run reported. `settings` reads or sets whether Cloud loops wait at their agent's plan limit, and whether a fresh-thread loop at a Claude or Codex limit runs on the other one with the model of the same level (both on by default).

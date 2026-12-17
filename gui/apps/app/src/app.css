@@ -659,9 +659,26 @@
   }
 }
 
-/* Keep the handoff actions clear of the composer and its Send button. */
-[data-sonner-toaster][data-y-position="bottom"]:has(.room-handoff-toast[data-visible="true"]) {
+/* Keep these toasts clear of the composer and its Send button. */
+[data-sonner-toaster][data-y-position="bottom"]:has(.room-toast-above-composer[data-visible="true"]) {
   bottom: min(10rem, 30vh);
+}
+
+/* The card is wider than other toasts: flush with their right edge, or centered.
+   Behind another toast, it is clipped to their width. */
+@media (min-width: 601px) {
+  .room-app-toast:has(> .room-toast-card) {
+    margin-left: calc(var(--width) - 24rem);
+
+    &[data-x-position="center"] {
+      margin-left: calc((var(--width) - 24rem) / 2);
+    }
+
+    &[data-expanded="false"][data-front="false"] {
+      margin-left: 0;
+      max-width: var(--width);
+    }
+  }
 }
 
 /* Keep the pill anchored as it opens, without widening the other toasts. */
@@ -1453,4 +1470,33 @@
   .room-sidebar-hairline-end {
     background: linear-gradient(90deg, var(--room-hairline) 40%, transparent);
   }
+}
+
+/* Move a single highlight behind a striped mask, independent of the file count. */
+.import-chat-scan {
+  width: min(40%, 264px);
+  height: 16px;
+  overflow: hidden;
+  color: var(--primary);
+  background: linear-gradient(color-mix(in srgb, var(--foreground) 30%, transparent) 0 0) center / 100% 5px no-repeat;
+  mask: repeating-linear-gradient(90deg, black 0 2px, transparent 2px 5px),
+    linear-gradient(90deg, transparent, black 22% 86%, transparent);
+  mask-composite: intersect;
+}
+.import-chat-scan::after {
+  content: "";
+  display: block;
+  width: 55%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, currentColor 82%, transparent);
+  clip-path: polygon(0 35%, 46% 25%, 75% 0, 88% 0, 100% 35%, 100% 65%, 88% 100%, 75% 100%, 46% 75%, 0 65%);
+  animation: import-scan 1.65s linear infinite;
+  animation-delay: inherit;
+}
+@keyframes import-scan {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(182%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .import-chat-scan { display: none; }
 }

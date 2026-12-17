@@ -144,9 +144,11 @@ export class CloudroomError extends Error {
     this.name = "CloudroomError";
     this.status = status;
     this.code = code;
-    this.retryable = code && Object.hasOwn(rejectionMessages, code)
-      ? transientRejections.has(code)
-      : status === null || status >= 500 || [408, 409, 429].includes(status);
+    this.retryable = code === "vps_missing"
+      ? false
+      : code && Object.hasOwn(rejectionMessages, code)
+        ? transientRejections.has(code)
+        : status === null || status >= 500 || [408, 409, 429].includes(status);
   }
 }
 
@@ -798,12 +800,12 @@ export class CloudroomClient {
     );
   }
 
-  /** The user's model pick (`set_model`): the session runs it, with this effort, from its next turn. */
-  setModel(sessionId: string, id: string, model: string, reasoning?: string, idleOnly = false) {
+  /** The user's model pick (`set_model`), or an effort alone (`set_effort`): the session runs it from its next turn. */
+  setModel(sessionId: string, id: string, model: string | undefined, reasoning?: string, idleOnly = false) {
     return this.#command(
       `${sessionPath(sessionId)}/model`,
       "model",
-      { request_id: id, model, ...(reasoning ? { reasoning } : {}), ...(idleOnly ? { idle_only: true } : {}) },
+      { request_id: id, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}), ...(idleOnly ? { idle_only: true } : {}) },
       sessionId,
     );
   }

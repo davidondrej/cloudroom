@@ -20,6 +20,7 @@ import { TimelineStatusIndicator } from "./TimelineStatusIndicator.js";
 import type { TimelineTitleActionResolver } from "./TimelineTitleView.js";
 import { TimelineReasoningExpansionProvider } from "./TimelineReasoningExpansion.js";
 import { TimelineWorkingIndicator } from "./TimelineWorkingIndicator.js";
+import { UnsentVoiceMessages } from "./UnsentVoiceMessages.js";
 import type {
   ThreadTimelineForkMessageHandler,
   ThreadTimelineEditMessageHandler,
@@ -269,6 +270,9 @@ export function ThreadTimelineSurface({
           </MessageEditBlockedContext.Provider>
         ) : null}
         {isThreadTimelinePending || timelineError ? null : trailingContent}
+        {isThreadTimelinePending ? null : (
+          <UnsentVoiceMessages threadId={threadId} />
+        )}
         {/* Plugins draw one quiet line under the last message here (the Director's "can handle this"). */}
         <div className="contents" data-thread-timeline-end-slot={threadId} />
         {hostConnectionNotice ? (

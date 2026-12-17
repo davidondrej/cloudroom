@@ -265,8 +265,14 @@ export function resolvePreferredWorkspaceOpenFileTarget(
   args: ResolvePreferredWorkspaceOpenFileTargetArgs,
 ): WorkspaceOpenTarget | null {
   const contextKind = args.contextKind ?? "local";
+  // Default App lets the OS pick what handles a file, and for some files the OS runs them. A file
+  // opened without a pick in Open in (Open in editor, plugins, Skills) only goes there when its name
+  // is a document, like a picture or a PDF.
+  const targets = isNativeViewablePath(args.path)
+    ? args.targets
+    : args.targets.filter((target) => target.kind !== "default-app");
   if (args.preferredTargetId !== null) {
-    const preferredTarget = args.targets.find(
+    const preferredTarget = targets.find(
       (target) => target.id === args.preferredTargetId,
     );
     if (
@@ -283,7 +289,7 @@ export function resolvePreferredWorkspaceOpenFileTarget(
       const defaultAppTarget = resolveDefaultAppWorkspaceOpenTarget(
         "openFile",
         contextKind,
-        args.targets,
+        targets,
       );
       if (defaultAppTarget) {
         return defaultAppTarget;
@@ -295,7 +301,7 @@ export function resolvePreferredWorkspaceOpenFileTarget(
     contextKind,
     lineNumber: args.lineNumber ?? null,
     path: args.path,
-    targets: args.targets,
+    targets,
   });
 }
 

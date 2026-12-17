@@ -47,7 +47,7 @@ import {
 } from "./protocol.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
-import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
+import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, VPS_MISSING, sandboxThread, startRefused } from "./sandboxes.js";
 import { forgetSentMessage, resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, bindings, command, commands, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
@@ -679,33 +679,37 @@ export class CloudDelivery {
     }
     if (error instanceof SandboxAsleep) { this.stream.asleep(threadId); return; }
     // A Cloud start paused by a plan limit, credits, queue, or region block is not a silent failure.
-    if (startRefused(error) || (error instanceof CloudroomError && error.code === BUDGET_LIMIT)) forgetSentMessage(threadId);
+    if (startRefused(error) || (error instanceof CloudroomError && (error.code === BUDGET_LIMIT || error.code === VPS_MISSING))) forgetSentMessage(threadId);
     if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") this.stream.measureDisk(threadId, ctx.client);
     // Core's own 404 (a codeless "session not found") keeps its words; only a stale address gets the plain ones.
     const message = stale && !(error as Error).message.endsWith("session not found") ? unreachableSandbox : publicError(error);
     const permanent = error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && error.status === 400;
-    if (!binding(this.rt.host.db, threadId)?.sessionId && permanent) this.messaging.failStart(threadId, message, error, ctx.step);
-    else if (((connectionFailure(error) || sandboxTransition(error)) && !ctx.rejectedCommand) || !ctx.deliveringCommand) this.rt.setConnectionIssue(threadId, "delivery", error);
-    else { saveBinding(this.rt.host.db, threadId, { error: message }); this.rt.setConnectionIssue(threadId, "delivery"); this.rt.notify(threadId); }
     // A start Core refuses "for now" (a failing login or model check) retries forever. After 2 minutes of that, its
     // Cloud parent hears why, once, so it doesn't wait blind or spawn a twin (#865).
     const unstarted = !binding(this.rt.host.db, threadId)?.sessionId, live = this.rt.host.getThread(threadId);
+    // A refusal that lands after an archive or removal starts no clock: it would outlive an unarchive.
+    const startingAntigravity = ctx.step === "start" && live?.providerId === "acp-antigravity";
+    const refusing = unstarted && Boolean(live && !live.archivedAt && !live.deletedAt) && error instanceof CloudroomError && error.retryable && (error.status === 409 || startingAntigravity);
+    entry.refusedSince = refusing ? entry.refusedSince ?? Date.now() : undefined;
+    const stuck = refusing && Date.now() - entry.refusedSince! >= 120_000;
+    // A cold sandbox still listing its agent's models (#3783) waits on the start step, not as a failed thread, until stuck.
+    // Only a first start: a thread that had a session, recovers one, or whose saved sessions aren't read yet keeps its error.
+    const listingModels = refusing && !stuck && error.code === "model_catalog_unavailable" && command(this.rt.host.db, `first_${threadId}`)?.state === "sending" && this.rt.threadStates.loaded && !this.rt.threadStates.get(threadId)?.before?.length;
+    if (unstarted && permanent) this.messaging.failStart(threadId, message, error, ctx.step);
+    // The wait replaces an earlier "for now" refusal's error, such as a login check's, never its own cutoff's.
+    else if (listingModels) { this.rt.setConnectionIssue(threadId, "delivery"); if ((binding(this.rt.host.db, threadId)?.error ?? message) !== message) { saveBinding(this.rt.host.db, threadId, { error: null }); this.rt.notify(threadId); } }
+    else if (((connectionFailure(error) || sandboxTransition(error)) && !ctx.rejectedCommand) || !ctx.deliveringCommand) this.rt.setConnectionIssue(threadId, "delivery", error);
+    else { saveBinding(this.rt.host.db, threadId, { error: message }); this.rt.setConnectionIssue(threadId, "delivery"); this.rt.notify(threadId); }
     // Ten minutes after its first failed try, a parent on this computer hears why a start still waits, once. The start
     // keeps going, and a Cloud parent hears from Core (ADR 20261128-121637).
     const parent = live?.parentThreadId ? this.rt.host.getThread(live.parentThreadId) : undefined;
     if (unstarted && !permanent && live && !live.archivedAt && !live.deletedAt && parent && !isCloudThread(parent)) {
       entry.unstartedSince ??= Date.now(); if (!entry.slowStartTold && Date.now() - entry.unstartedSince >= SLOW_START_MS) { entry.slowStartTold = true; this.rt.host.hooks.childNotStarted?.(threadId, message); }
     }
-    // A refusal that lands after an archive or removal starts no clock: it would outlive an unarchive.
-    const startingAntigravity = ctx.step === "start" && live?.providerId === "acp-antigravity";
-    const refusing = unstarted && Boolean(live && !live.archivedAt && !live.deletedAt) && error instanceof CloudroomError && error.retryable && (error.status === 409 || startingAntigravity);
-    if (!refusing) entry.refusedSince = undefined;
-    else if (entry.refusedSince === undefined) entry.refusedSince = Date.now();
-    const stuck = refusing && Date.now() - entry.refusedSince! >= 120_000;
     // A start that can't reach Core, from its first check on, says why on the step it waits on, not only "Reconnecting…".
     // The cause stays until the start succeeds or fails for good, whatever fails in between (#865).
     if (!unstarted || permanent || (stuck && startingAntigravity)) entry.startIssue = undefined;
-    else if ((ctx.step === "capabilities" || ctx.step === "start") && connectionFailure(error)) entry.startIssue = message;
+    else if ((ctx.step === "capabilities" || ctx.step === "start") && (connectionFailure(error) || listingModels)) entry.startIssue = message;
     if (entry.startIssue && isCloudProvider(live?.providerId)) {
       const cloud = cloudStep(Boolean(sandbox)), agent = startStepRunning(this.rt.host.db, threadId, "agent");
       if (agent || startStepRunning(this.rt.host.db, threadId, "cloud")) this.messaging.progress(threadId, [agent

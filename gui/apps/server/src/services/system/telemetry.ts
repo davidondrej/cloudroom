@@ -311,6 +311,7 @@ const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "o
 /** Built-in models that don't match PUBLIC_MODEL_FAMILY, raw and as `modelName` shows them in `token_usage`. */
 const BUILTIN_MODELS = new Set([
   "cloudroom/cloudroom-agent",
+  "Cloudroom",
   "Cloudroom Agent",
   "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
   "e2ee-deepseek-v4-1-flash-1017-abliterated",

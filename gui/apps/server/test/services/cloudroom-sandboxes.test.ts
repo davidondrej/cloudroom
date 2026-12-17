@@ -2058,6 +2058,12 @@ it("clears orphaned stream reconnecting after an awake poll drops a sleeping san
     sandboxes.backoff.set(thread.id, { until: Date.now() + 60_000, delay: 60_000, tries: 1, refusal: new CloudroomError("Out of credits", 402, "cloud_usage_limit") });
     service.sandboxes.retryNow(thread.id);
     expect(sandboxes.backoff.has(thread.id)).toBe(true);
+
+    // A missing VPS container is held with no timer, so only Retry re-checks it.
+    sandboxes.backoff.set(thread.id, { until: Infinity, delay: 300_000, tries: 1, refusal: new CloudroomError("Container missing", null, "vps_missing") });
+    expect(service.sandboxes.waitNotice(thread.id)).toBe("Container missing");
+    service.sandboxes.retryNow(thread.id);
+    expect(sandboxes.backoff.has(thread.id)).toBe(false);
   } finally { service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup(); }
 }, 15_000);
 

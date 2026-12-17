@@ -60,7 +60,7 @@ import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { cloudThreadStatus } from "./thread-status.js";
-import { binding, command, commands, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Command } from "./store.js";
+import { binding, command, commands, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface MessagingHooks {
   start: () => void;
@@ -233,13 +233,43 @@ export class CloudMessaging {
       saveBinding(this.rt.host.db, thread.id, { reasoning: reasoningLevel });
     } else if (reasoningLevel !== null) {
       const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
-      try { validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, known ?? await this.rt.liveCapabilities(saved)); }
+      let capabilities = known ?? await this.rt.liveCapabilities(saved);
+      try { validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, capabilities); }
       catch (error) {
         if (!known || !(error instanceof ApiError)) throw error;
-        validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, await this.rt.liveCapabilities(saved));
+        validateFollowUpReasoning(thread.providerId, saved, reasoningLevel, capabilities = await this.rt.liveCapabilities(saved));
       }
+      if (this.pickEffort(thread, saved, reasoningLevel, capabilities)) void this.hooks.deliver(thread.id).catch(() => {});
     }
     this.rt.host.setExecutionOverride({ threadId: thread.id, reasoningLevelOverride: reasoningLevel });
+  }
+
+  /** Core owns the thread's effort (`set_effort`), so turns it starts itself (wake-ups, child notices, other agents'
+   *  messages) run at the pick too. An older Core gets it with each message instead. */
+  private pickEffort(thread: Thread, saved: Binding, reasoning: string, capabilities: Capabilities): boolean {
+    // The shown effort can be another device's or the agent's, so going back to the last one told here counts too.
+    const told = reasoning === saved.reasoning && reasoning === this.queue.currentReasoning(thread.id, saved);
+    if (!saved.sessionId || told || !feature(capabilities, "set_effort")) return false;
+    this.pick(thread, reasoningLevelSchema.parse(reasoning));
+    return true;
+  }
+
+  /** Saves a model or effort pick here at once, and queues it for Core ahead of the next work. A newer pick replaces an
+   *  unsent one, and keeps its model and what the thread ran before both. */
+  private pick(thread: Thread, reasoning: ReasoningLevel, model?: string, idleSessionId?: string): string {
+    const { db } = this.rt.host, saved = binding(db, thread.id)!, id = randomUUID();
+    const waiting = commands(db, thread.id, "sending").filter((item) => item.command === "model");
+    const unsent = waiting[0] && modelPickSchema.parse(JSON.parse(waiting[0].input));
+    const before = unsent?.before ?? { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
+    db.transaction((tx) => {
+      for (const item of waiting) saveCommandState(tx, thread.id, item.id, "cancelled");
+      saveBinding(tx, thread.id, { ...(model ? { model } : {}), reasoning });
+      this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoning }, tx);
+      this.queue.insertCommand(tx, thread, id, "model", { model: model ?? unsent?.model, reasoning, before, idleSessionId });
+    });
+    this.rt.notify(thread.id);
+    this.rt.host.notifyThread(thread.id, ["execution-options-changed"], { projectId: thread.projectId });
+    return id;
   }
 
   async switchesModels(coreUrl: string, harness: string, ask: () => Promise<Capabilities>): Promise<boolean> {
@@ -301,18 +331,8 @@ export class CloudMessaging {
       const levels = reasoningLevels(thread.providerId, model, catalog) as ReasoningLevel[] | undefined;
       const reasoning = reasoningLevelSchema.parse(reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current));
       validateReasoning(thread.providerId, model, reasoning, catalog);
-      // Core records the effort with the model, so a wake resumes on a level the model takes; edits send it too. A newer
-      // pick replaces an unsent one, and keeps what the thread ran before both.
-      const waiting = commands(this.rt.host.db, thread.id).filter((item) => item.command === "model" && item.state === "sending");
-      const before = waiting[0] ? JSON.parse(waiting[0].input).before : { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
-      const id = randomUUID();
-      this.rt.host.db.transaction((tx) => {
-        for (const item of waiting) saveCommandState(tx, thread.id, item.id, "cancelled");
-        saveBinding(tx, thread.id, { model, reasoning });
-        this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoning }, tx);
-        this.queue.insertCommand(tx, thread, id, "model", { model, reasoning, before, ...(checkIdleSession ? { idleSessionId: saved.sessionId } : {}) });
-      });
-      this.rt.notify(thread.id);
+      // Core records the effort with the model, so a wake resumes on a level the model takes; edits send it too.
+      const id = this.pick(thread, reasoning, model, checkIdleSession ? saved.sessionId : undefined);
       if (checkIdleSession && !asleep) {
         step = "set_model";
         // A dropped connection leaves a durable pick ahead of its prompt. A definitive refusal restores the previous model.
@@ -331,17 +351,21 @@ export class CloudMessaging {
     }
   }
 
-  /** Core didn't take a model pick (`model` command): the thread shows the model it still runs. */
+  /** Core didn't take a pick (`model` command): the thread shows what it still runs. A running Core too old for an
+   *  effort alone (422) gets it with each message instead, so that pick stays. */
   keepModel(threadId: string, pick: Command, error?: unknown): void {
-    const { before, idleSessionId } = modelPickSchema.parse(JSON.parse(pick.input));
+    const { before, idleSessionId, model } = modelPickSchema.parse(JSON.parse(pick.input));
+    const tooOld = !model && error instanceof CloudroomError && error.status === 422;
     if (command(this.rt.host.db, pick.id)?.state !== "sending") return;
     this.rt.host.db.transaction((tx) => {
       saveCommandState(tx, threadId, pick.id, "failed");
       if (idleSessionId && binding(tx, threadId)?.sessionId !== idleSessionId) return;
-      saveBinding(tx, threadId, { model: before.model, reasoning: before.reasoning });
-      this.rt.host.setExecutionOverride({ threadId, reasoningLevelOverride: before.override }, tx);
+      saveBinding(tx, threadId, { ...(model ? { model: before.model } : {}), reasoning: before.reasoning });
+      if (!tooOld) this.rt.host.setExecutionOverride({ threadId, reasoningLevelOverride: before.override }, tx);
     });
     const thread = this.rt.host.getThread(threadId);
+    this.rt.host.notifyThread(threadId, ["execution-options-changed"], { projectId: thread?.projectId });
+    if (!model) return;
     const saved = binding(this.rt.host.db, threadId);
     const execution = sandboxThread(saved?.coreUrl ?? "") ? "cloud_sandbox" : "cloud_vm";
     const provider = thread?.providerId ?? "unknown";
@@ -349,7 +373,6 @@ export class CloudMessaging {
     const message = error instanceof Error ? error.message : error ? String(error) : "Cloud model pick not taken";
     this.rt.host.logger?.warn({ threadId, execution, provider, step: "set_model", code, err: error }, "Cloud model pick not taken; the thread keeps its model");
     captureModelSwitch(this.rt.host.deps.telemetry, { execution, provider, outcome: "failed", step: "set_model", code, ms: Math.max(0, Date.now() - pick.createdAt), message });
-    this.rt.host.notifyThread(threadId, ["execution-options-changed"], { projectId: thread?.projectId });
   }
 
   /** Check the Mac's saved command before replaying a send whose reply was lost. */
@@ -392,8 +415,6 @@ export class CloudMessaging {
     if (payload.model && payload.model !== saved.model) {
       throw new ApiError(409, "cloudroom_launch_settings", `This Cloud thread now runs ${saved.model}. Send again with that model, or to use ${payload.model}, switch first in the model picker or with \`room-cli thread update ${thread.id} --model ${payload.model}\`.`);
     }
-    const pendingModel = this.rt.host.db.select({ id: cloudroomCommands.id, input: cloudroomCommands.input }).from(cloudroomCommands)
-      .where(and(eq(cloudroomCommands.threadId, thread.id), eq(cloudroomCommands.command, "model"), eq(cloudroomCommands.state, "sending"))).get();
     const id = await this.rt.requestId(thread.id, payload.requestId);
     const steer = (payload.mode === "steer" || payload.mode === "steer-if-active") && thread.status === "active" && saved.turnId && !unstartedTurn(this.rt.host.db, thread.id);
     const previous = command(this.rt.host.db, id);
@@ -430,10 +451,13 @@ export class CloudMessaging {
       await this.hooks.deliver(thread.id);
       return { ok: true, delivery: "sent" };
     }
+    if (!previous) this.pickEffort(thread, saved, reasoning, capabilities);
+    const pendingModel = this.rt.host.db.select({ id: cloudroomCommands.id, input: cloudroomCommands.input }).from(cloudroomCommands)
+      .where(and(eq(cloudroomCommands.threadId, thread.id), eq(cloudroomCommands.command, "model"), eq(cloudroomCommands.state, "sending"))).get();
     const stored = {
       ...parsed,
       ...(pendingModel && JSON.parse(pendingModel.input).idleSessionId ? { modelPickId: pendingModel.id } : {}),
-      ...(reasoning !== saved.reasoning ? { reasoning } : {}),
+      ...(reasoning !== saved.reasoning || pendingModel ? { reasoning } : {}),
       ...(payload.serviceTier && payload.serviceTier !== "default" ? { service_tier: payload.serviceTier } : {}),
       ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}),
     };
@@ -596,6 +620,8 @@ export class CloudMessaging {
     }
     // A retry can start from the sign-in resume and a click at once; only the first one past the awaits sends.
     if (command(this.rt.host.db, `first_${threadId}`)?.state !== "failed") return;
+    // The user's Retry re-checks a missing VPS container once, as the Reconnect button does.
+    if (sandbox) this.rt.sandboxes.retryNow(sandbox);
     this.rt.resetStartClocks(threadId);
     this.rt.host.db.transaction((tx) => {
       saveCommandState(tx, threadId, `first_${threadId}`, "sending");
@@ -605,7 +631,8 @@ export class CloudMessaging {
     });
     this.rt.notify(threadId, ["system/thread-provisioning"]);
     this.hooks.start();
-    await this.hooks.deliver(threadId);
+    // A cold sandbox still listing its models (#3783) leaves the retry queued, not failed: thread status shows any cutoff.
+    await this.hooks.deliver(threadId).catch((error: unknown) => { if (!(error instanceof ApiError && error.body.code === "model_catalog_unavailable" && !binding(this.rt.host.db, threadId)?.error)) throw error; });
   }
 
   /** The Hermes login row's retry (ADR 20261109); see hermes-retry.ts. */

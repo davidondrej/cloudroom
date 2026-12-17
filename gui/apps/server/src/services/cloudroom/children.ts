@@ -145,7 +145,9 @@ export class CloudChildren {
       ...(saved.sessionId ? { session: saved.sessionId } : {}),
       harness: thread.providerId,
       model: thread.modelOverride ?? saved.model,
-      pinned_at: pinnedAt,
+      reasoning: this.hooks.currentReasoning(threadId, saved),
+      // A thread made pinned says so with its first label: no pin change follows it. Only a pin change sends an unpin.
+      ...(change === "pin" || pinnedAt ? { pinned_at: pinnedAt } : {}),
       ...(thread.visibility === "hidden" && thread.originPluginId === DIRECTOR_PLUGIN_ID ? { hidden: true } : {}),
       // The website's link is the truth for a child it started: only a move changes it (ADR 20261104-015709).
       ...(parent === undefined && saved.startRequestId?.startsWith(WEBSITE_CHILD) ? {} : { parent: this.linkParent(saved, parent === undefined ? thread.parentThreadId ?? null : parent) }),
@@ -158,12 +160,13 @@ export class CloudChildren {
     if (Object.keys(label).length === 1) return null;
     const key = JSON.stringify(label);
     const entry = this.rt.state(threadId);
-    if (entry.labelKey === key) return null;
+    // A pin is always sent: the list may have followed another device's pin since the last one sent from here.
+    if (change !== "pin" && entry.labelKey === key) return null;
     entry.labelKey = undefined;
     // A move is the only label that may take a child the website started out from under its parent (ADR 20261104-015709).
     const stored = await this.rt.sandboxes.label(threadId, parent === undefined ? label : { ...label, moved: true });
     entry.labelKey = key;
-    if (change === "pin" && stored) void this.rt.sync.notePin(threadId, pinnedAt);
+    if (stored && "pinned_at" in label) void this.rt.sync.notePin(threadId, pinnedAt);
     return stored;
   }
 

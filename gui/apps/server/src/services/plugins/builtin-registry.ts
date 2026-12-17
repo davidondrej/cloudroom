@@ -204,6 +204,13 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "wallpaper",
     defaultEnabled: true,
   },
+  // Its own switch turns it on, so the plugin is always there (docs/scopes/streamer-mode.md).
+  {
+    name: "streamer-mode",
+    pluginId: "streamer-mode",
+    defaultEnabled: true,
+    alwaysEnabled: true,
+  },
   {
     name: "provider-acp",
     pluginId: "provider-acp",

@@ -135,10 +135,15 @@ pub(super) fn token_rejected(message: &str) -> Option<String> {
 /// How Core's error for Antigravity's quota notice starts. The parent's notice keys on it, never on quoted text.
 pub(crate) const QUOTA_USED_UP: &str = "Antigravity's quota is used up (not Cloudroom's).";
 
-/// agy sends this generation failure as ordinary reply chunks followed by `end_turn`.
-pub(super) const NOT_FOUND: &str = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
-pub(super) const NOT_FOUND_ERROR: &str =
-    "Google couldn't generate a reply (404). Send your message again or switch models.";
+/// Google failures that can pass on a second try, each with the turn's error. agy sends one as ordinary reply chunks
+/// followed by `end_turn`.
+pub(super) const RETRIED: &[(&str, &str)] = &[
+    (
+        "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+        "Google couldn't generate a reply (404). Send your message again or switch models.",
+    ),
+    ("⚠ Verification Required", "Verification Required"),
+];
 
 /// Antigravity's quota notices (agy 1.5.14+), each a heading and the sentences it may add before "Resets in …".
 const QUOTA_NOTICES: &[(&str, &str)] = &[
@@ -226,9 +231,8 @@ pub(super) fn compaction_rejected(reply: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    if text == NOT_FOUND
+    if RETRIED.iter().any(|(notice, _)| text == *notice)
         || quota_error(text).is_some()
-        || verify_error(text).is_some()
         || executor_error(text).is_some()
         || media_budget_error(text)
     {
@@ -643,14 +647,20 @@ mod tests {
         let mut acp = cursor::Protocol::new(&home, None, super::AGY);
         let id = "00000000-0000-4000-8000-000000000000";
         let mut frames = vec![json!({"id":1,"result":{"sessionId":id}})];
-        let (last, chunks) = match chunks.split_last() {
+        let (mut last, chunks) = match chunks.split_last() {
             Some((error, rest)) if error.starts_with("error:") => (
                 json!({"id":2,"error":{"code":-32603,"message":&error[6..]}}),
                 rest,
             ),
             _ => (json!({"id":2,"result":{"stopReason":"end_turn"}}), chunks),
         };
+        if chunks.contains(&"retry") {
+            last["id"] = json!("retry-2");
+        }
         frames.extend(chunks.iter().map(|text| {
+            if *text == "retry" {
+                return json!({"id":2,"result":{"stopReason":"end_turn"}});
+            }
             let update = match text.strip_prefix("tool:") {
                 Some(tool) => json!({"sessionUpdate":"tool_call","toolCallId":tool,"status":"completed"}),
                 None => json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
@@ -694,11 +704,14 @@ mod tests {
         ]);
         let expected_limit = json!({"harness":"antigravity","resets_at_ms":null,"model_only":true});
         assert_eq!((status.as_str(), limit), ("failed", expected_limit.clone()));
-        let verify = turn(&["\n⚠ Verification Required\n"]);
+        // Google's account check fails the turn only when it refuses the retry too (#4829).
+        let refused = "\n⚠ Verification Required\n";
+        let verify = turn(&[refused, "retry", refused]);
         assert_eq!(
             (verify.0.as_str(), verify.1.as_str(), verify.2),
             ("failed", "Verification Required", Value::Null)
         );
+        assert_eq!(turn(&[refused, "retry", "pong"]).0, "completed");
         // Executor errors (including media budget overflow) fail even after tool calls earlier in the turn.
         let media = "\n⚠ agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n";
         let mid_turn = turn(&["I'll inspect the video.", "tool:t1", media]);

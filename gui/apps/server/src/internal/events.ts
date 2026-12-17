@@ -242,11 +242,6 @@ interface HasThreadCommandFailureSystemErrorForTurnArgs {
   turnId: string;
 }
 
-interface HasThreadStopBeforeTurnStartedArgs {
-  threadId: string;
-  turnId: string;
-}
-
 interface ActivePruneCandidate {
   latestPrunableSequence: number;
   threadId: string;
@@ -458,7 +453,7 @@ async function applyEventEffects(
           scope: event.scope,
         });
         if (
-          hasThreadStopBeforeTurnStarted(deps, {
+          interruptionBeforeTurnStarted(deps, {
             threadId: entry.threadId,
             turnId,
           })
@@ -496,19 +491,24 @@ async function applyEventEffects(
           type: event.type,
           scope: event.scope,
         });
+        const interruption =
+          event.status === "interrupted"
+            ? null
+            : interruptionBeforeTurnStarted(deps, {
+                threadId: entry.threadId,
+                turnId,
+              });
         if (
-          event.status !== "interrupted" &&
-          hasThreadStopBeforeTurnStarted(deps, {
-            threadId: entry.threadId,
-            turnId,
-          })
+          interruption &&
+          (event.status !== "completed" || !interruption.hostLossOnly)
         ) {
           continue;
         }
-        const turnCompleted = applyTurnCompletedEvent(deps, {
-          ...event,
-          threadId: entry.threadId,
-        });
+        const turnCompleted = applyTurnCompletedEvent(
+          deps,
+          { ...event, threadId: entry.threadId },
+          interruption?.requestSequence,
+        );
         if (turnCompleted.isRootTurnCompletion) {
           clearTurnEndDeadline(entry.threadId);
         }
@@ -822,10 +822,10 @@ function hasThreadCommandFailureSystemErrorForTurn(
   );
 }
 
-function hasThreadStopBeforeTurnStarted(
+function interruptionBeforeTurnStarted(
   deps: Pick<AppDeps, "db">,
-  args: HasThreadStopBeforeTurnStartedArgs,
-): boolean {
+  args: TurnKeyArgs,
+): { hostLossOnly: boolean; requestSequence: number } | null {
   const turnStarted = deps.db
     .select({ sequence: storedEvents.sequence })
     .from(storedEvents)
@@ -839,7 +839,7 @@ function hasThreadStopBeforeTurnStarted(
     .limit(1)
     .get();
   if (!turnStarted) {
-    return false;
+    return null;
   }
 
   const latestTurnRequest = deps.db
@@ -857,21 +857,31 @@ function hasThreadStopBeforeTurnStarted(
     .get();
   const lowerSequence = latestTurnRequest?.sequence ?? 0;
 
-  return (
-    deps.db
-      .select({ id: storedEvents.id })
-      .from(storedEvents)
-      .where(
-        and(
-          eq(storedEvents.threadId, args.threadId),
-          eq(storedEvents.type, "system/thread/interrupted"),
-          gt(storedEvents.sequence, lowerSequence),
-          lt(storedEvents.sequence, turnStarted.sequence),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
+  // A real Stop anywhere since the request wins, even if the host also dropped (#3460).
+  const interruption = deps.db
+    .select({
+      first: sql<number | null>`min(${storedEvents.sequence})`,
+      hostLossOnly: sql<number>`min(json_extract(${storedEvents.data}, '$.reason') IS 'host-daemon-restarted')`,
+    })
+    .from(storedEvents)
+    .where(
+      and(
+        eq(storedEvents.threadId, args.threadId),
+        eq(storedEvents.type, "system/thread/interrupted"),
+        gt(storedEvents.sequence, lowerSequence),
+      ),
+    )
+    .get();
+  if (
+    interruption?.first == null ||
+    interruption.first >= turnStarted.sequence
+  ) {
+    return null;
+  }
+  return {
+    hostLossOnly: interruption.hostLossOnly === 1,
+    requestSequence: lowerSequence,
+  };
 }
 
 function hasThreadAlreadyStartedRun(

@@ -135,12 +135,14 @@ export function bindings(db: DbQueryConnection): Binding[] {
 }
 
 export type OpenBinding = ReturnType<typeof openBindings>[number];
+// A waiting model or effort pick isn't work: it goes out once its sandbox is awake.
+const hasWork = sql<number>`exists (select 1 from ${cloudroomCommands} where ${cloudroomCommands.threadId} = ${cloudroomThreads.threadId} and ${cloudroomCommands.state} = 'sending' and ${cloudroomCommands.command} <> 'model')`;
 
 export function openBindings(db: DbQueryConnection) {
   return db.select({
     threadId: cloudroomThreads.threadId, sessionId: cloudroomThreads.sessionId, coreUrl: cloudroomThreads.coreUrl,
     status: threads.status, parentThreadId: threads.parentThreadId,
-    sending: sql<number>`exists (select 1 from ${cloudroomCommands} where ${cloudroomCommands.threadId} = ${cloudroomThreads.threadId} and ${cloudroomCommands.state} = 'sending')`,
+    sending: hasWork,
   }).from(cloudroomThreads).innerJoin(threads, eq(threads.id, cloudroomThreads.threadId))
     .where(and(isNull(threads.archivedAt), isNull(threads.deletedAt))).all();
 }
@@ -165,7 +167,7 @@ export function openBinding(db: DbQueryConnection, threadId: string): OpenBindin
   return db.select({
     threadId: cloudroomThreads.threadId, sessionId: cloudroomThreads.sessionId, coreUrl: cloudroomThreads.coreUrl,
     status: threads.status, parentThreadId: threads.parentThreadId,
-    sending: sql<number>`exists (select 1 from ${cloudroomCommands} where ${cloudroomCommands.threadId} = ${cloudroomThreads.threadId} and ${cloudroomCommands.state} = 'sending')`,
+    sending: hasWork,
   }).from(cloudroomThreads).innerJoin(threads, eq(threads.id, cloudroomThreads.threadId))
     .where(and(eq(cloudroomThreads.threadId, threadId), isNull(threads.archivedAt), isNull(threads.deletedAt))).get() ?? null;
 }

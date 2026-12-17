@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ROOM_PI_EXTENSION_SOURCE } from "./room-pi-extension.js";
 import {
   closeAllPiCatalogs,
+  currentPiModel,
   getPiCatalog,
   getSupportedThinkingLevels,
 } from "./catalog.js";
@@ -101,4 +102,9 @@ describe("getSupportedThinkingLevels", () => {
       }),
     ).toEqual(["off", "minimal", "low", "medium", "high"]);
   });
+});
+
+it("runs retired Uncensored DeepSeek IDs on 1214", () => {
+  expect(currentPiModel("uncensored/deepseek-v4-1-flash-1017-uncensored")).toBe("uncensored/deepseek-v4-1-flash-1214-uncensored");
+  expect(currentPiModel("fake-provider/fake-model")).toBe("fake-provider/fake-model");
 });

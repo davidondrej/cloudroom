@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Thread } from "@cloudroom/domain";
-import { cloudroomThreads, createRemoteProject, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, updateThread } from "@cloudroom/db";
+import { cloudroomThreads, createRemoteProject, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, unpinThread, updateThread } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID, reasoningLevelSchema } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
@@ -73,8 +73,6 @@ const syncSchema = z.object({
   pins: z.record(z.string(), z.string()).default({}),
   /** Upgraded installs already advanced `cursor` past pins older apps ignored; backfilled once when false. */
   pinsSynced: z.boolean().default(false),
-  /** Existing locally pinned Cloud threads pushed once to the website so rolling disk expiry protects them. */
-  localPinsPushed: z.boolean().default(false),
   /** Children the user restored here under their archived parent (`--keep-parent`, Undo), by child: the parent they
    *  keep while it stays archived. Dropped once that's no longer so (`keeps`). */
   keptParents: z.record(z.string(), z.string()).default({}),
@@ -113,7 +111,7 @@ export class CloudSync {
   private flushingDeletes: Promise<void> | null = null;
   private tag = "";
   private pinBackfillUnsupported = false;
-  private localPinPushUnsupported = false;
+  private pinsPushed = false;
   constructor(private readonly deps: Pick<AppDeps, "db" | "hub" | "config"> & Partial<Pick<AppDeps, "logger">>, private readonly host: SyncHost) {}
 
   private loadedFor: string | null = null;
@@ -163,7 +161,7 @@ export class CloudSync {
   }
 
   start(): void {
-    this.stopped = false;
+    this.stopped = this.pinsPushed = false;
     this.schedule();
     void this.run();
   }
@@ -176,9 +174,20 @@ export class CloudSync {
   /** The relay's signal, a reconnect (`tunnel` says which way), or a change Core reported: at most one list every 5 s. */
   changed(tunnel?: boolean): void {
     if (tunnel !== undefined && tunnel !== this.tunnel) { this.tunnel = tunnel; this.schedule(); }
-    if (this.soon) return;
-    this.soon = setTimeout(() => { this.soon = null; void this.run(); }, Math.max(0, this.lastRun + PAUSE_MS - Date.now()));
-    this.soon.unref?.();
+    // A signal or a reconnect lists now, whatever a failed try left waiting.
+    if (tunnel) this.failures = 0;
+    if (this.soon) clearTimeout(this.soon);
+    this.soon = null;
+    this.later(Math.max(0, this.lastRun + PAUSE_MS - Date.now()));
+  }
+  /** One list waits at a time. */
+  private later(ms: number): void {
+    if (!this.stopped) (this.soon ??= setTimeout(() => { this.soon = null; void this.run(); }, ms)).unref?.();
+  }
+  private failures = 0;
+  /** A list that failed is tried again by itself: after 5 s, then twice as long each time, 5 times at most. */
+  private retry(): void {
+    if (!this.soon && this.failures < 5) this.later(PAUSE_MS * 2 ** this.failures++);
   }
   /** Every `recheck_ms` with the tunnel up, `recheck_offline_ms` without: signals may have been missed. */
   private schedule(): void {
@@ -192,7 +201,7 @@ export class CloudSync {
     this.running = (async () => {
       try {
         do { this.queued = false; this.lastRun = Date.now(); await this.once(); } while (this.queued);
-      } catch (error) { this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Cloud threads could not be listed"); }
+      } catch (error) { this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Cloud threads could not be listed"); this.retry(); }
       finally { this.running = null; }
     })();
     return this.running;
@@ -203,12 +212,14 @@ export class CloudSync {
     if (!account) return;
     const preState = await this.state();
     if (preState && this.pendingDeletesFor(preState, account).length) this.kickPendingDeletes(account, preState);
-    const follows = await this.host.sandboxes.followsThreads();
+    const follows = await this.host.sandboxes.followsThreads(true);
     if (follows === null) {
       this.deps.logger?.warn("Cloud threads not listed: the website didn't answer whether it lists them");
-      // Asked again once its 1-minute pause ends, not only at the next signal or the hourly recheck (#1655).
-      if (!this.stopped) this.soon ??= setTimeout(() => { this.soon = null; void this.run(); }, BLIP_MS);
-      this.soon?.unref?.();
+      // Asked again soon, then every minute, not only at the next signal or the hourly recheck (#1655). A list queued
+      // behind this one waits for that too, rather than asking a website that just didn't answer.
+      this.queued = false;
+      this.retry();
+      this.later(BLIP_MS);
     }
     if (follows !== true) return;
     this.tag = await this.host.me();
@@ -267,6 +278,7 @@ export class CloudSync {
       }
       await this.save();
     }
+    this.failures = 0;
     // Kept parents not saved yet, and ones whose child or parent changed with no row since (a restore, a Teleport, a
     // delete): saved, or ended, here.
     const unsaved = this.keeping.size > 0, kept = Object.keys({ ...state.keptParents, ...Object.fromEntries(this.keeping) });
@@ -277,7 +289,7 @@ export class CloudSync {
       try { this.deps.logger?.warn("A Cloud thread uses an agent this version of Cloudroom doesn't know, so it isn't shown here. Update Cloudroom."); } catch { /* the log only */ }
     }
     if (!state.first && !state.pinsSynced) await this.backfillPins(account, state);
-    if (!state.first && !state.localPinsPushed) await this.pushLocalPins(account, state);
+    if (!state.first && !this.pinsPushed) await this.pushLocalPins(account, state);
     await this.cascadeMissed();
     void this.repair();
   }
@@ -322,15 +334,18 @@ export class CloudSync {
 
   /** Records a desktop-initiated pin/unpin so `applyPin` doesn't bounce it back on the next thread-changes page. */
   async notePin(threadId: string, pinnedAt: string | null): Promise<void> {
+    // After a list in flight: its page may be older than this change, and must not undo it.
+    await this.running;
     const state = await this.state();
     if (!state) return;
     if (pinnedAt) state.pins[threadId] = pinnedAt; else delete state.pins[threadId];
     await this.save();
   }
 
-  /** Pushes locally pinned open Cloud threads to the website once so rolling disk expiry protects existing Mac pins. */
+  /** Once per app run, after the list: sends each pin made here that the website doesn't have, so every device and
+   *  rolling disk expiry see it. One whose label was lost (offline for over an hour, or made before 2026-12-16 with a
+   *  new thread) gets there this way. */
   private async pushLocalPins(account: string, state: SyncState): Promise<void> {
-    if (this.localPinPushUnsupported) return;
     const pinned = this.deps.db.select({ id: threads.id, pinnedAt: threads.pinnedAt, coreUrl: cloudroomThreads.coreUrl })
       .from(threads).innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
       .where(and(isNotNull(threads.pinnedAt), isNull(threads.archivedAt), isNull(threads.deletedAt))).all()
@@ -338,23 +353,31 @@ export class CloudSync {
     try {
       for (const row of pinned) {
         if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
+        // One the website has, whatever its timestamp, is left alone: two computers would send theirs in turns.
+        if (state.pins[row.id]) continue;
         const iso = new Date(row.pinnedAt!).toISOString();
-        if (state.pins[row.id] && Date.parse(state.pins[row.id]!) === Date.parse(iso)) continue;
-        await this.host.sandboxes.label(row.id, { v: 2, pinned_at: iso });
-        state.pins[row.id] = iso;
+        if (await this.host.sandboxes.label(row.id, { v: 2, pinned_at: iso })) state.pins[row.id] = iso;
       }
-      state.localPinsPushed = true;
+      this.pinsPushed = true;
       await this.save();
     } catch (error) {
       const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : 0;
-      if (status === 400) { this.localPinPushUnsupported = true; return; }
+      if (status === 400) { this.pinsPushed = true; return; }
       this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Local Cloud thread pins could not be pushed");
     }
   }
 
-  /** Applies an agent pin once per timestamp. Marks seen only after SQLite commits, so a failed write retries. */
+  /** The pin belongs to the thread (ADR 20261216-204144): a pin applies once per timestamp, and one unpinned elsewhere
+   *  since this computer saw it pinned is unpinned here, unless a pin made here still waits to be sent. Marks seen only
+   *  after SQLite commits, so a failed write retries. */
   private applyPin(row: ThreadChange, state: SyncState, buffer: NotificationBuffer, threadId: string): Thread | null {
-    if (!row.pinned_at || row.pinned_at === state.pins[threadId] || (state.pins[threadId] && Date.parse(row.pinned_at) === Date.parse(state.pins[threadId]!))) return null;
+    const seen = state.pins[threadId];
+    if (!row.pinned_at && seen && !state.labels[threadId]?.changes.includes("pin")) {
+      const unpinned = unpinThread(this.deps.db, buffer, { threadId });
+      delete state.pins[threadId];
+      return unpinned;
+    }
+    if (!row.pinned_at || row.pinned_at === seen || (seen && Date.parse(row.pinned_at) === Date.parse(seen))) return null;
     let pinned: Thread | null = null;
     if (row.state === "open" && !getThread(this.deps.db, threadId)?.archivedAt) {
       const at = Date.parse(row.pinned_at);
@@ -461,17 +484,17 @@ export class CloudSync {
       this.host.threadStates.set(thread.id, { home: null, from: null, ...known, session: row.session, actFrom: null, before: [saved.sessionId, ...known?.before ?? []].filter((id): id is string => Boolean(id)).slice(0, 5) });
     }
     if (row.harness && isCloudProvider(row.harness) && row.harness !== thread.providerId) updateThread(this.deps.db, buffer, thread.id, { providerId: row.harness });
-    // A model picked here (changeModel) wins over the row until Core and the website have it; a new session always wins.
+    // A model or effort picked here wins over the row until Core and the website have it; a new session always wins.
     const pickedHere = () => unsent.includes("model") || commands(this.deps.db, thread.id).some((item) => item.command === "model" && item.state === "sending");
     if (row.model && row.model !== saved.model && (row.session !== saved.sessionId || !pickedHere())) saveBinding(this.deps.db, thread.id, { model: row.model });
-    // The agent's effort change (Core reports it): what main's record handler did, so the next prompt uses it. Only a
+    // An effort the agent changed (Core reports it) or another device picked, so the next prompt uses it. Only a
     // change in the row since this computer last saw it: the row is as old as its last writer, and a thread already
-    // here takes nothing on first sight.
-    const seen = row.reasoning ?? "", last = state.efforts[thread.id], effort = reasoningLevelSchema.safeParse(row.reasoning);
+    // here takes nothing on first sight. Another device's pick may still wait for Core: only a new session surely runs it.
+    const seen = row.reasoning ?? "", last = state.efforts[thread.id], effort = reasoningLevelSchema.safeParse(row.reasoning), moved = row.session !== saved.sessionId;
     if (seen !== last) {
       state.efforts[thread.id] = seen;
-      if (last !== undefined && effort.success && effort.data !== saved.reasoning) {
-        saveBinding(this.deps.db, thread.id, { reasoning: effort.data });
+      if (last !== undefined && effort.success && (moved || !pickedHere())) {
+        if (moved) saveBinding(this.deps.db, thread.id, { reasoning: effort.data });
         setThreadExecutionOverride(this.deps.db, { threadId: thread.id, reasoningLevelOverride: effort.data });
       }
     }
@@ -745,10 +768,7 @@ export class CloudSync {
       if (state && this.dropPendingDelete(state, account, threadId)) await this.save();
       return;
     }
-    if (!this.stopped) {
-      this.soon ??= setTimeout(() => { this.soon = null; void this.run(); }, BLIP_MS);
-      this.soon?.unref?.();
-    }
+    this.later(BLIP_MS);
   }
 
   /** Kicks off queued sandbox removals without blocking Cloud thread listing. */

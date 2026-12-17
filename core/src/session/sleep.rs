@@ -714,7 +714,7 @@ impl Manager {
         } else if status.starts_with("failed") {
             let status = status.lines().next().unwrap_or_default().trim();
             format!(
-                "The user's setup script {status}. Read `/var/lib/cloudroom-setup/setup.log` and tell the user."
+                "The user's setup script {status}\nRead `/var/lib/cloudroom-setup/setup.log` and tell the user."
             )
         } else {
             return;

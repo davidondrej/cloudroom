@@ -35,10 +35,11 @@ import { useAppTheme } from "./hooks/useAppTheme";
 import { useFaviconColorSync } from "./lib/favicon-color-preference";
 import { useDesktopThemeSync } from "./hooks/useDesktopThemeSync";
 import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
+import { useStreamerModeSync } from "./hooks/useStreamerModeSync";
 import { markRouteContentPainted } from "./lib/route-content-paint";
 import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import { useWebSocket } from "./hooks/useWebSocket";
-import { useGlobalVoiceRecordingRecovery } from "./hooks/useVoiceInput";
+import { useUnsentVoiceRecovery } from "./hooks/useUnsentVoice";
 import {
   AUTH_CALLBACK_ROUTE_PATH,
   CLOUD_CREDITS_SETTINGS_PATH,
@@ -425,12 +426,13 @@ function PluginsRoute() {
 
 export function App() {
   useWebSocket();
-  useGlobalVoiceRecordingRecovery();
+  useUnsentVoiceRecovery();
   useDesktopThemeSync();
   useEffect(watchMacosDesktopZoom, []);
   useAppTheme();
   useFaviconColorSync();
   usePluginFrontendBoot();
+  useStreamerModeSync();
   useRememberPluginNavPanelChrome();
 
   return (

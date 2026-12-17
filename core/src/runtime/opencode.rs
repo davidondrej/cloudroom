@@ -167,15 +167,24 @@ async fn run(
     Ok((out, err))
 }
 
-/// The major version in `opencode --version` output: "1.19.6" or "opencode v2.3.0".
-fn major(version: &str) -> Option<u32> {
+/// The version number in `opencode --version` output: "1.19.6" or "opencode v2.3.0".
+fn version_number(version: &str) -> Option<&str> {
     version
         .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .find(|token| token.contains('.'))?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
+        .find(|token| token.contains('.'))
+}
+
+fn major(version: &str) -> Option<u32> {
+    version_number(version)?.split('.').next()?.parse().ok()
+}
+
+fn release(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version_number(version)?.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
 }
 
 /// Lists configured OpenCode models without creating a session in OpenCode's database.
@@ -187,20 +196,23 @@ pub(crate) async fn list_models(
         .harnesses
         .get(&super::Kind::OpenCode)
         .ok_or_else(|| io::Error::other("OpenCode is not configured"))?;
-    let mut command = base(config, profile)?;
-    command
-        .current_dir(&config.account_home)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .arg("models");
-    let (child, _workload) = storage.spawn_writer(&mut command)?;
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+    // Before 2.0.27, `models --standalone` can succeed with no output. On newer releases even
+    // an empty list must never fall back to a service with stale provider rules (#1236).
+    let probe = async {
+        let cwd = &config.account_home;
+        let (version, _) = run(config, profile, cwd, storage, vec!["--version"]).await?;
+        let args = match release(&String::from_utf8_lossy(&version)) {
+            Some(v) if v >= (2, 0, 27) => vec!["models", "--standalone"],
+            Some(_) => vec!["models"],
+            None => return Err(io::Error::other("OpenCode version unavailable")),
+        };
+        run(config, profile, cwd, storage, args).await
+    };
+    let (stdout, _) = tokio::time::timeout(std::time::Duration::from_secs(30), probe)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "OpenCode model list timed out"))??;
-    if !output.status.success() {
-        return Err(io::Error::other("OpenCode model list unavailable"));
-    }
-    let models = parse_models(&String::from_utf8_lossy(&output.stdout));
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "OpenCode model list timed out"))?
+        .map_err(|_| io::Error::other("OpenCode model list unavailable"))?;
+    let models = parse_models(&String::from_utf8_lossy(&stdout));
     if models.is_empty() {
         return Err(io::Error::other("OpenCode model list is empty"));
     }

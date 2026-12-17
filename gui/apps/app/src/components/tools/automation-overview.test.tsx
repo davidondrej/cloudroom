@@ -19,6 +19,7 @@ import type {
 } from "room-plugin-automations/rpc-types";
 
 vi.mock("@cloudroom/plugin-sdk/app", () => ({
+  useRoomNavigate: () => ({}),
   useRpc: () => ({ call: () => new Promise(() => {}) }),
   experimental_ProviderIcon: ({ provider }: { provider: { id: string } }) => (
     <span data-provider-icon={provider.id} />
@@ -112,6 +113,13 @@ describe("AutomationOverviewView", () => {
         runCount: 1,
         lastRunStatus: "succeeded",
       }),
+      entry("Aardvark expired", {
+        enabled: false,
+        trigger: { triggerType: "once", runAt: Date.now() - 1_000 },
+        nextRunAt: null,
+        runCount: 0,
+        lastRunStatus: null,
+      }),
       entry("Zulu inactive", { enabled: false, nextRunAt: null }),
       entry("Aardvark pending", {
         trigger: { triggerType: "once", runAt: Date.now() + 60_000 },
@@ -150,9 +158,9 @@ describe("AutomationOverviewView", () => {
     ]);
     show(/^Off/);
     expect(rowTitles()).toEqual([
+      "Aardvark expired",
       "Alpha inactive",
       "Zulu inactive",
-      "Aardvark completed",
     ]);
 
     fireEvent.pointerDown(
@@ -160,9 +168,9 @@ describe("AutomationOverviewView", () => {
     );
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Loop name" }));
     expect(rowTitles()).toEqual([
+      "Aardvark expired",
       "Alpha inactive",
       "Zulu inactive",
-      "Aardvark completed",
     ]);
     fireEvent.keyDown(document, { key: "Escape" });
     show(/^All/);
@@ -191,6 +199,25 @@ describe("AutomationOverviewView", () => {
     expect(screen.getByRole("tab", { name: "Overview0" })).toBeTruthy();
     expect(screen.getByText("No loops yet.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "New loop" })).toBeTruthy();
+  });
+
+  it("qualifies computer checks while the Cyber scan card loads (#3758)", () => {
+    render(
+      <AutomationOverviewView
+        entries={[]}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="scans"
+        onModeChange={() => {}}
+      />,
+    );
+    expect(
+      screen.getByText(/^Checks your repos.*Computer checks are Mac only/),
+    ).toBeDefined();
   });
 
   it("opens a missing-prompt row in the standard editor", () => {

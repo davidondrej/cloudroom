@@ -554,6 +554,31 @@ class ReplayTests(unittest.TestCase):
         self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture-exact', 'reasoning': 'high'}, 202)
         self.assertEqual(calls(), 4)
 
+    def test_opencode_model_list_uses_standalone_from_2_0_27(self):
+        home = self.root / "home"
+        (home / ".local/share/opencode").mkdir(parents=True)
+        cli = home / ".local/bin/opencode"
+        cli.parent.mkdir()
+        cli.write_text("""#!/bin/sh
+case "$*" in
+  --version) echo "$VERSION" ;;
+  models) echo old/model ;;
+  "models --standalone") echo new/model ;;
+  *) exit 1 ;;
+esac
+""")
+        cli.chmod(0o700)
+        self.start()
+        for version, expected in [
+            ("1.19.6", "old/model"), ("opencode v2.0.22", "old/model"),
+            ("opencode v2.0.26", "old/model"), ("opencode v2.0.27", "new/model"),
+            ("opencode v2.5.0", "new/model"), ("unknown", None),
+        ]:
+            (self.state / "environment").write_text(f"VERSION={version}\n")
+            data = self.service.request("GET", "/v1/capabilities?harness=opencode")
+            models = next(h for h in data["harnesses"] if h["id"] == "opencode")["models"]
+            self.assertEqual(models and models[0]["model"], expected, version)
+
     def test_restart_limits_concurrent_startup_not_loaded_sessions(self):
         total = (os.cpu_count() or 1) + 2
         directory = Path(self.env['CLOUDROOM_CODEX_HOME'])/'sessions'; directory.mkdir()
@@ -1238,13 +1263,14 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(receipt.get("error"), why + " this ran; its result is unknown.")
             sleep = self.status()["receipts"][key + "_sleep"]
             self.assertEqual((sleep["state"], sleep.get("error")), ("completed", None))
-        # A child's cut-off turn keeps main's receipt (no error), so its parent's notice stays neutral.
+        # A child's cut-off turn says why too: its parent hears of it (#4500).
         self.service.request("POST", "/v1/sessions", {"request_id": "kid", "parent_session": "cr_seed", "prompt": "hold"}, 202)
         child = lambda: self.service.session("cr_child_kid")
         self.wait(lambda: child()["state"] == "running", "running child")
         self.service.stop(crash=True); self.env["CLOUDROOM_PREVIOUS_EXIT"] = "137"; self.start(); self.ready()
         self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "cut child turn")
-        self.assertNotIn("error", child()["receipts"]["task_kid"])
+        self.assertEqual(child()["receipts"]["task_kid"].get("error"), "Cloudroom restarted after signal 9 while this ran; its result is unknown.")
+        self.wait(lambda: "notice_cr_child_kid_task_kid" in self.status()["receipts"], "parent notice for the cut turn")
 
     def test_manual_stop_keeps_queue_paused_across_restart_until_resume(self):
         self.seed(); self.start(); self.ready()
@@ -1583,7 +1609,7 @@ for line in sys.stdin:
         until(lambda: child()["receipts"]["again"]["state"] == "completed", "woken child turn", 10)
         self.wait(lambda: "notice_cr_child_kid_again" in self.status()["receipts"], "second notice")
 
-    def test_parent_hears_nothing_of_a_turn_cut_by_restart_or_a_detached_child(self):
+    def test_parent_hears_once_of_a_turn_cut_by_restart_and_nothing_of_a_detached_child(self):
         self.seed(); self.start(); self.ready()
         self.service.request("POST", "/v1/sessions", {"request_id": "kid", "parent_session": "cr_seed", "prompt": "hold"}, 202)
         child = lambda: self.service.session("cr_child_kid")
@@ -1592,16 +1618,41 @@ for line in sys.stdin:
         self.service.stop(); self.start(); self.ready()
         self.wait(lambda: child()["state"] == "idle", "resumed child")
         self.assertIn(child()["receipts"]["task_kid"]["state"], ["unknown", "unknown_after_restart"])
+        # #4500: a restart stops parent and child at once, so the parent hears of the cut turn, with why, once.
+        self.wait(lambda: receipts().get("notice_cr_child_kid_task_kid", {}).get("state") == "completed", "notice for the cut turn")
+        self.assertIn("Cloudroom restarted", receipts()["notice_cr_child_kid_task_kid"]["input"]["text"])
         self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "first", "text": "hello"}, 202)
         self.wait(lambda: "notice_cr_child_kid_first" in receipts(), "notice for a turn after the restart")
-        time.sleep(.5)
-        self.assertNotIn("notice_cr_child_kid_task_kid", receipts())
         self.wait(lambda: self.status()["state"] == "idle", "parent idle again")
+        self.service.stop(); self.start(); self.ready()
+        time.sleep(.5)
+        self.assertEqual([r for r in receipts() if r.startswith("notice_cr_child_kid_task_kid")], ["notice_cr_child_kid_task_kid"])
+        self.wait(lambda: self.status()["state"] == "idle", "parent idle after another restart")
         self.service.request("POST", "/v1/sessions/cr_child_kid/detach", {}, 202)
         self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "again", "text": "hello"}, 202)
         self.wait(lambda: child()["receipts"]["again"]["state"] == "completed", "detached child turn")
         time.sleep(.5)
         self.assertNotIn("notice_cr_child_kid_again", receipts())
+
+    def test_a_childs_turn_lost_before_core_stops_stays_reportable(self):
+        # #4500: systemd signals every agent with Core, so a child's agent may exit before Core knows it is stopping,
+        # and its notice may not go out before Core stops. Its lost turn is marked, so the next Core still reports it.
+        self.seed(); self.start(); self.ready()
+        self.service.request("POST", "/v1/sessions", {"request_id": "kid", "parent_session": "cr_seed", "prompt": "hold"}, 202)
+        child = lambda: self.service.session("cr_child_kid")
+        receipts = lambda: self.status()["receipts"]
+        self.wait(lambda: child()["state"] == "running", "running child")
+        harness = next(r["data"]["pid"] for r in reversed(self.service.records("cr_child_kid")) if r["kind"] == "harness" and r["data"]["pid"])
+        os.kill(harness, signal.SIGTERM)
+        self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "lost child turn")
+        lost = child()["receipts"]["task_kid"]
+        self.assertIs(lost["input"].get("restart"), True)
+        self.assertFalse(lost.get("error", "").startswith("Cloudroom restarted"))
+        self.wait(lambda: "notice_cr_child_kid_task_kid" in receipts(), "notice for the lost turn")
+        self.wait(lambda: self.status()["state"] == "idle", "parent idle again")
+        self.service.stop(); self.start(); self.ready()
+        time.sleep(.5)
+        self.assertEqual([r for r in receipts() if r.startswith("notice_cr_child_kid_task_kid")], ["notice_cr_child_kid_task_kid"])
 
     def test_codex_goal_turns_are_tracked_paused_by_stop_and_resumed_by_the_user(self):
         self.seed(); self.start(); self.ready()
@@ -1717,7 +1768,7 @@ for line in sys.stdin:
         self.wait(lambda: self.service.session("cr_wait")["receipts"]["one"]["state"] == "completed", "prompts after setup")
         [text, *rest] = turns()
         self.assertEqual(rest, ["two", "one"])
-        self.assertIn("setup script failed: exit code 1 (try 1 of 3; runs again on next wake). Read", text)
+        self.assertIn("setup script failed: exit code 1 (try 1 of 3; runs again on next wake)\nRead", text)
         # A later agent in this sandbox never waits.
         status.write_text("running (try 2 of 3)\n"); sent, turns = self.setup_agent("later")
         self.wait(lambda: sent() == "completed", "a later agent at once"); self.assertEqual(turns(), ["hello"])
@@ -1831,6 +1882,18 @@ for line in sys.stdin:
         turns = [json.loads(line) for line in Path(self.status()["native_path"]).read_text().splitlines() if json.loads(line).get("fixture") == "turn"]
         self.assertEqual([(turn["text"],turn["reasoning"]) for turn in turns], [("new","low")])
         self.service.request("POST", "/v1/sessions/cr_seed/edit", {**edit,"request_id":"too-late","expected_revision":2}, 409)
+
+    def test_an_effort_alone_runs_every_later_turn_and_keeps_the_model(self):
+        self.seed([("receipt", {"request_id":"pick", "command":"model", "input":{"model":"fixture", "reasoning":"low"}, "state":"accepted"})])
+        self.start(); self.ready()
+        self.service.request("POST", "/v1/sessions/cr_seed/model", {"request_id":"effort", "reasoning":"max"}, 202)
+        for turn in ("auto_wake", "notice_child"):
+            self.prompt(turn, turn)
+            self.wait(lambda:self.status()["receipts"][turn]["state"] == "completed", turn)
+            self.service.stop(); self.start(); self.ready()
+        turns = [json.loads(line) for line in Path(self.status()["native_path"]).read_text().splitlines()]
+        self.assertEqual([turn["reasoning"] for turn in turns if turn.get("fixture") == "turn"], ["max", "max"])
+        self.assertEqual(self.status()["receipts"]["effort"]["input"], {"model":"fixture", "reasoning":"max"})
 
     def test_rewind_blocks_dispatch_and_replays_replacement_once(self):
         self.seed(); self.start(); self.ready()

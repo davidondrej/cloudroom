@@ -844,7 +844,9 @@ describe("provider retry plugin", () => {
 
   it("handles loopFallback RPC reads and updates and swallows retry SDK errors", async () => {
     const automationsCalls: unknown[] = [];
-    let fallbackState = true;
+    const saved: { fallback: boolean; agents: { provider: string; model: string; reasoning?: string }[] } = {
+      fallback: true, agents: [{ provider: "acp-antigravity", model: "gemini-4-neon", reasoning: "high" }],
+    };
     const host = createFakePluginHost({
       pluginId: PLUGIN_ID,
       sdk: {
@@ -854,27 +856,26 @@ describe("provider retry plugin", () => {
           },
         },
         cloudroom: {
-          automations: async (args: { action: string; fallback?: boolean }) => {
+          automations: async (args: { action: string; fallback?: boolean; agents?: { harness: string; model: string; reasoning?: string }[] }) => {
             automationsCalls.push(args);
-            if (args.fallback !== undefined) {
-              fallbackState = args.fallback;
-            }
-            return { fallback: fallbackState };
+            if (args.fallback !== undefined) saved.fallback = args.fallback;
+            if (args.agents) saved.agents = args.agents.map(({ harness, ...agent }) => ({ provider: harness, ...agent }));
+            return saved;
           },
         },
       },
     });
     await plugin(host.bb);
 
-    expect(await host.harness.callRpc("loopFallback", {})).toEqual({
-      fallback: true,
-    });
-    expect(
-      await host.harness.callRpc("loopFallback", { fallback: false }),
-    ).toEqual({ fallback: false });
+    const neon = { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high" };
+    const astra = { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high" };
+    expect(await host.harness.callRpc("loopFallback", {})).toEqual({ fallback: true, agents: [neon] });
+    expect(await host.harness.callRpc("loopFallback", { fallback: false })).toEqual({ fallback: false, agents: [neon] });
+    expect(await host.harness.callRpc("loopFallback", { agents: [{ ...astra, serviceTier: "fast" }, neon] })).toEqual({ fallback: false, agents: [astra, neon] });
     expect(automationsCalls).toEqual([
       { action: "settings" },
       { action: "settings", fallback: false },
+      { action: "settings", agents: [{ harness: "codex", model: "gpt-6.3-astra", reasoning: "high" }, { harness: "acp-antigravity", model: "gemini-4-neon", reasoning: "high" }] },
     ]);
 
     const { errors } = await host.harness.behavior.emitThreadEvent(

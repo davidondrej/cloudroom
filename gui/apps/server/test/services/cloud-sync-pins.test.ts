@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getThread, unpinThread } from "@cloudroom/db";
-import { describe, expect, it } from "vitest";
+import { getThread, pinThread, unpinThread } from "@cloudroom/db";
+import { describe, expect, it, vi } from "vitest";
 import {
   CloudSync,
   type SyncHost,
@@ -35,6 +35,70 @@ const makeRow = (
   woke_at: "2026-11-21T18:00:00.000Z",
   updated_at: "2026-11-21T18:00:00.000Z",
   ...overrides,
+});
+
+/** A sync whose website answers each list with `threads`. */
+const syncOf = (deps: ConstructorParameters<typeof CloudSync>[0], threads: () => Promise<ThreadChange[]>) => new CloudSync(deps, {
+  sandboxes: { account: async () => ({ userId: "user_1" }), followsThreads: async () => true,
+    threads: async (): Promise<ThreadPage> => ({ threads: await threads(), next: "2026-11-21T19:00:00.000Z~", more: false, recheck_ms: 3_600_000, recheck_offline_ms: 600_000 }) } as unknown as SandboxDirectory,
+  threadStates: new CloudThreadStates(join(deps.config.dataDir, "cloudroom-thread-state.json")),
+  me: async () => "tag_1234567890ab", quietly: (_id, apply) => apply(), isHome: () => true, restoredSince: () => false, detach: () => {}, adopted: () => {}, resendLabel: () => {},
+});
+
+describe("CloudSync pins belong to the thread (ADR 20261216-204144)", () => {
+  it("follows an unpin made on another device, but never from a page older than a pin made here", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-sync-unpin" });
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: "/tmp/sync-unpin" });
+      const row = (hour: number, pinned_at: string | null) => makeRow({ thread: "thr_unpin", session: "cr_unpin", project: project.id, pinned_at, updated_at: `2026-11-21T${hour}:00:00.000Z` });
+      let rows = [row(18, "2026-11-21T18:00:00.000Z")], gate = Promise.resolve();
+      const sync = syncOf(harness.deps, async () => { const listed = rows; await gate; return listed; });
+      const pinned = () => getThread(harness.db, "thr_unpin")?.pinnedAt != null;
+
+      await sync.run();
+      expect(pinned()).toBe(true);
+      rows = [row(19, null)]; // The phone unpins it.
+      await sync.run();
+      expect(pinned()).toBe(false);
+
+      // Pinned here while a page from before that is in flight: the page must not undo the pin.
+      let open = () => {};
+      gate = new Promise((resolve) => { open = resolve; });
+      const running = sync.run();
+      pinThread(harness.db, harness.deps.hub, { threadId: "thr_unpin" });
+      const noted = sync.notePin("thr_unpin", "2026-11-21T20:00:00.000Z");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      open();
+      await Promise.all([running, noted]);
+      expect(pinned()).toBe(true);
+
+      gate = Promise.resolve();
+      rows = [row(21, null)]; // The phone unpins it again.
+      await sync.run();
+      expect(pinned()).toBe(false);
+    });
+  });
+
+  it("asks again by itself after a failed list, and at once when the relay reconnects", async () => {
+    await withTestHarness(async (harness) => {
+      let asked = 0;
+      const sync = syncOf(harness.deps, async () => { asked += 1; throw new Error("offline"); });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        await sync.run();
+        await vi.advanceTimersByTimeAsync(5_000); // The first retry comes after 5 s.
+        expect(asked).toBe(2);
+        await vi.advanceTimersByTimeAsync(5_000); // The second waits 10 s...
+        expect(asked).toBe(2);
+        sync.changed(true); // ...unless the relay reconnects: 5 s after the last list is now.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(asked).toBe(3);
+      } finally {
+        sync.stop();
+        vi.useRealTimers();
+      }
+    });
+  });
 });
 
 describe("CloudSync agent pins", () => {

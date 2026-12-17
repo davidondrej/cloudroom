@@ -8,10 +8,10 @@ import { resolveOpenCodeNativeRoots } from "./native-roots/opencode.js";
 
 const PLUGIN_ID = "provider-acp";
 
-// Hermes v0.23.5, the same pin as web/sandbox-image.sh. To bump: take a release
+// Hermes v0.23.6, the same pin as web/sandbox-image.sh. To bump: take a release
 // at least 48 hours old, then update this commit and both installer SHA-256s
 // (`curl -fsSL <url> | sha256sum`).
-const HERMES_COMMIT = "a428f5344f777ccafe389c79d5b09384abef1437";
+const HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
 const HERMES_SCRIPTS_URL = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts`;
 
 function declaredIcon(name: string): string {
@@ -291,13 +291,14 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     icon: declaredIcon("hermes-agent"),
     signInCommand: "hermes model",
     installUrl: "https://hermes-agent.nousresearch.com",
+    minimumVersion: "0.23.6",
     installer: {
       scriptUrl: `${HERMES_SCRIPTS_URL}/install.sh`,
       scriptSha256:
-        "c73dad4dcf7c9ecadb98578e28cc763d23d7be3fa1b513545319038795493214",
+        "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a",
       powershellUrl: `${HERMES_SCRIPTS_URL}/install.ps1`,
       powershellSha256:
-        "9bd2c1402427414a2ac9a3c3f33c66d78073ba81bb2d15634c13a52e9615d2d7",
+        "956ffc4d1268ea470bfbbd610666fa3190caaeb7ccd1395a05ee33832775dca5",
       args: [
         "--non-interactive",
         "--skip-browser",

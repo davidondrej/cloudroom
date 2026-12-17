@@ -50,6 +50,9 @@ const CLAUDE_RENEWS_MESSAGE =
   "Claude renews its sign-in on its next reply. Usage shows after that.";
 const CLAUDE_THROTTLED_MESSAGE =
   "Anthropic temporarily throttled this usage check. This does not mean your Claude limit is exhausted. Try again later.";
+// Fixed words: provider-usage's server.ts matches them exactly to show this advice (#4667).
+const CLAUDE_NO_USAGE_SCOPE_MESSAGE =
+  "This Claude login is a long-lived token that can't read usage. Sign in to Claude Code again (claude auth login) to see it.";
 const USAGE_THROTTLE_MIN_MS = 15_000;
 const USAGE_THROTTLE_BASE_MS = 5 * 60_000;
 const USAGE_THROTTLE_MAX_MS = 90 * 60_000;
@@ -208,6 +211,7 @@ const claudeCredentialsSchema = z.object({
     refreshTokenExpiresAt: z.number().nullish().catch(null),
     subscriptionType: z.string().nullish(),
     rateLimitTier: z.string().nullish(),
+    scopes: z.array(z.string()).nullish().catch(null),
   }),
 });
 type ClaudeCredentials = z.infer<
@@ -964,6 +968,16 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
     usage: { status: "error", message: CLAUDE_RENEWS_MESSAGE, ...known },
   };
   if (login === "renewable") return renewing;
+  // /api/oauth/usage needs `user:profile`, which long-lived setup tokens lack. No saved scopes reads usage as before.
+  if (credentials.scopes && !credentials.scopes.includes("user:profile"))
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        message: CLAUDE_NO_USAGE_SCOPE_MESSAGE,
+        ...known,
+      },
+    };
   const throttled: ProviderUsageResult = {
     supported: true,
     usage: { status: "error", message: CLAUDE_THROTTLED_MESSAGE, ...known },

@@ -268,7 +268,8 @@ async function targetThreadHolds(
   const rows = queuedRowsSchema.safeParse(
     await room.sdk.threads.queue?.list({ threadId }).catch(() => null),
   );
-  // A limit's retry too: a same-thread loop has no other agent to hand its run to. A row Stop paused waits for the user.
+  // A limit's retry too: it holds the run's own work, which the thread's next agent would redo. A row Stop paused waits
+  // for the user.
   return (rows.data ?? []).some(
     (row) =>
       row.threadId === threadId &&

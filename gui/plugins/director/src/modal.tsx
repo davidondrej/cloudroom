@@ -10,6 +10,7 @@ import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { directorRpc } from "../server.js";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
+import { estimatedCredits } from "./uncensored.js";
 import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, ModePill, Tile, USAGE_GUARDS, timeLeft, usageGuardHint, useSettings, useTrack, type Config } from "./parts.js";
 import { MAX_UNPINNED_AGE_MS } from "./pick.js";
 
@@ -454,8 +455,10 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
     if (!selected) return null;
     if (hoveredDay) {
       const isToday = hoveredIdx === series.length - 1;
-      const value =
-        usePercent && hoveredDay.limitPercent !== null
+      const missing = hoveredDay.tokens === 0 && hoveredDay.turns > 0;
+      const value = missing
+        ? "—"
+        : usePercent && hoveredDay.limitPercent !== null
           ? formatDayPercent(hoveredDay.limitPercent, hoveredDay.tokens > 0)
           : formatTokens(hoveredDay.tokens);
       return { value, sub: formatDayLabel(hoveredDay.date, isToday), turns: hoveredDay.turns };
@@ -470,7 +473,7 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
     const tokens = range === "7d" ? selected.tokens7d : selected.tokens30d;
     const turns = range === "7d" ? selected.turns7d : selected.turns30d;
     return {
-      value: formatTokens(tokens),
+      value: tokens === 0 && turns > 0 ? "—" : formatTokens(tokens),
       sub: `${range} · ${selected.label}`,
       turns,
     };
@@ -478,11 +481,15 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
 
   const footnote = (() => {
     if (!selected) return null;
+    const credits = estimatedCredits(hoveredDay ? [hoveredDay] : series);
+    if (credits) return `${credits} for Director inference at current rates`;
     if (hoveredDay) {
-      return hoveredDay.tokens > 0 ? `${formatTokens(hoveredDay.tokens)} tokens · Director turns only` : "No Director turns this day";
+      if (hoveredDay.tokens > 0) return `${formatTokens(hoveredDay.tokens)} tokens · Director turns only`;
+      return hoveredDay.turns > 0 ? "No token data recorded this day" : "No Director turns this day";
     }
     const tokens = range === "7d" ? selected.tokens7d : selected.tokens30d;
     const turns = range === "7d" ? selected.turns7d : selected.turns30d;
+    if (tokens === 0 && turns > 0) return "No token data recorded for these turns";
     if (range === "7d" && selected.weeklyPercent !== null && turns > 0) {
       const perTurn = selected.weeklyPercent / turns;
       const perTurnText = perTurn < 0.1 ? "<0.1%" : `~${perTurn.toFixed(1)}%`;
@@ -492,15 +499,8 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
     return "Director turns only";
   })();
 
-  const allHaveWeekly = range === "7d" && providers.length > 0 && providers.every((p) => p.weeklyPercent !== null);
-  const providerScale = (() => {
-    if (providers.length === 0) return 1;
-    if (allHaveWeekly) {
-      const maxPct = Math.max(...providers.map((p) => p.weeklyPercent ?? 0), 0);
-      return providers.length === 1 ? Math.max(maxPct, 25) : Math.max(maxPct, 1);
-    }
-    return Math.max(...providers.map((p) => (range === "7d" ? p.tokens7d : p.tokens30d)), 1);
-  })();
+  const maxPct = Math.max(...providers.map((p) => p.weeklyPercent ?? 0), 25);
+  const maxTokens = Math.max(...providers.map((p) => (range === "7d" ? p.tokens7d : p.tokens30d)), 1);
 
   return (
     <Popover
@@ -622,12 +622,21 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
               {providers.map((item) => {
                 const provider = knownProviders.find((p) => p.id === item.providerId);
                 const isSelected = item.providerId === selected.providerId;
-                const valueText =
-                  range === "7d" && item.weeklyPercent !== null
-                    ? formatPercent(item.weeklyPercent, item.tokens7d > 0)
-                    : formatTokens(range === "7d" ? item.tokens7d : item.tokens30d);
-                const rawMetric = allHaveWeekly ? (item.weeklyPercent ?? 0) : range === "7d" ? item.tokens7d : item.tokens30d;
-                const fillPct = rawMetric > 0 ? Math.max(4, Math.min(100, Math.round((rawMetric / providerScale) * 100))) : 0;
+                const tokens = range === "7d" ? item.tokens7d : item.tokens30d;
+                const turns = range === "7d" ? item.turns7d : item.turns30d;
+                const showPct = range === "7d" && item.weeklyPercent !== null;
+                const valueText = showPct
+                  ? formatPercent(item.weeklyPercent!, item.tokens7d > 0)
+                  : tokens === 0 && turns > 0
+                    ? "—"
+                    : formatTokens(tokens);
+                const fillPct = showPct
+                  ? item.weeklyPercent! > 0 || item.tokens7d > 0
+                    ? Math.max(4, Math.min(100, Math.round((item.weeklyPercent! / maxPct) * 100)))
+                    : 0
+                  : tokens > 0
+                    ? Math.max(4, Math.min(100, Math.round((tokens / maxTokens) * 100)))
+                    : 0;
                 const clickable = providers.length > 1;
                 return (
                   <button

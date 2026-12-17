@@ -826,6 +826,9 @@ export const events = sqliteTable(
       table.threadId,
       table.sequence,
     ),
+    index("events_provider_thread_id_idx")
+      .on(table.providerThreadId)
+      .where(sql`${table.providerThreadId} IS NOT NULL`),
     index("events_delegating_item_lookup_idx")
       .on(table.threadId, table.itemId, table.sequence, table.itemKind)
       .where(sql`${table.itemKind} IN ('toolCall', 'delegation')`),

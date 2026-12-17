@@ -8,6 +8,7 @@ import {
   type ReasoningLevel,
 } from "@cloudroom/domain";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
+import { shortTurnCredits } from "@/components/pickers/ModelInfoHoverCard";
 import { stripModelBrandPrefix } from "@/components/pickers/model-brand-prefix";
 import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/model-catalog-selection";
 import {
@@ -328,15 +329,4 @@ function uncensoredModelDetail(
     return cost ? `Recommended · ${cost}` : "Recommended";
   }
   return cost;
-}
-
-function shortTurnCredits(
-  creditsPer1M: NonNullable<ModelInfo["creditsPer1M"]>,
-): string {
-  const raw =
-    creditsPer1M.input * 0.0018 +
-    creditsPer1M.output * 0.00075 +
-    (creditsPer1M.cachedInput ?? 0) * 0.005;
-  if (raw < 1) return "<1 cr";
-  return `~${Math.round(raw).toLocaleString("en-US")} cr`;
 }

@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { WorkingGrid } from "@/components/thread/timeline/TimelineWorkingIndicator";
 import type { ProviderInfo, ThreadListEntry } from "@cloudroom/domain";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { ThreadStatusGlyph } from "@/components/sidebar/ThreadRow";
 import { SidebarChildToggleChevron } from "@/components/sidebar/SidebarChildToggleChevron";
-import { getSidebarThreadRowPaddingLeft } from "@/components/sidebar/sidebarRowClasses";
-import { SIDEBAR_WORKING_STATUS_COLOR_CLASS } from "@/components/sidebar/sidebarRowClasses";
+import {
+  getSidebarThreadRowPaddingLeft,
+  SIDEBAR_NEEDS_YOU_CHIP_CLASS,
+  SIDEBAR_WORKING_STATUS_COLOR_CLASS,
+} from "@/components/sidebar/sidebarRowClasses";
 import { CHROME_SECTION_LABEL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import {
   COARSE_POINTER_ICON_SIZE_CLASS,
@@ -20,6 +22,7 @@ import { OverflowFade } from "@/components/ui/overflow-fade";
 import { getThreadRoutePath, isProjectlessProjectId } from "@/lib/route-paths";
 import {
   getThreadListIndicatorLabel,
+  hasThreadListWorkingActivity,
   resolveThreadListIndicator,
   threadListIndicatorStateForThread,
   buildChronologicalThreadList,
@@ -42,6 +45,7 @@ import { getProviderIconInfo } from "@/lib/provider-icon";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePromptDraftInputThreadIds } from "@/hooks/usePromptDraftStorage";
+import { useHasFailedVoice } from "@/hooks/useUnsentVoice";
 import { useThreadCollapse } from "@/components/sidebar/useThreadCollapse";
 
 export const MOBILE_RECENT_ROW_HEIGHT_PX = 60;
@@ -228,20 +232,6 @@ export function getMobileRecentThreads({
   return rows;
 }
 
-/** A running thread's pill: the lime Working grid. No elapsed time: the list knows when a turn ended, not when the
- *  running one began. Other states (waiting, plan mode, a draft) keep their glyph. */
-function RunningPill({ label }: { label: string | null }) {
-  return (
-    <span
-      role="img"
-      aria-label={label ?? undefined}
-      className="flex shrink-0 items-center rounded-full bg-primary/15 px-2 py-1.5"
-    >
-      <WorkingGrid lit />
-    </span>
-  );
-}
-
 function MobileRecentThreadRow({
   highlighted,
   onToggleCollapsed,
@@ -257,14 +247,22 @@ function MobileRecentThreadRow({
     hasChildren,
     isCollapsed,
   } = row;
-  const touchStartedBeyondLink = useRef(false);
   const { providers: environmentProviders } = useSystemEnvironmentProviders();
   const threadTitle = getThreadDisplayTitle(thread);
-  const indicatorState: ThreadListIndicatorState =
-    threadListIndicatorStateForThread(thread, hasUnsubmittedDraft);
+  const hasFailedVoice = useHasFailedVoice(thread.id);
+  const indicatorState: ThreadListIndicatorState = {
+    ...threadListIndicatorStateForThread(thread, hasUnsubmittedDraft),
+    ...(hasFailedVoice ? { queuedWork: "failed" } : {}),
+  };
   const hasHiddenChildren = hasChildren && isCollapsed;
+  // Idle itself, with a subagent at work: expanded or folded, the row shows the cube, like on desktop.
+  const isWaitingOnSubagents =
+    hasChildren &&
+    childActivity.working &&
+    !hasThreadListWorkingActivity(indicatorState);
   const trailingIndicatorState: ThreadListIndicatorState = hasHiddenChildren
     ? {
+        isWaitingOnSubagents,
         hasPendingInteraction:
           indicatorState.hasPendingInteraction || childActivity.pending,
         hasUnsubmittedDraft:
@@ -290,8 +288,12 @@ function MobileRecentThreadRow({
         isWorkflowActive:
           indicatorState.isWorkflowActive || childActivity.workflow,
       }
-    : indicatorState;
-  const indicatorKind = resolveThreadListIndicator(trailingIndicatorState);
+    : { ...indicatorState, isWaitingOnSubagents };
+  // A waiting row says "Needs you" on soft yellow, whatever else it does, like on desktop.
+  const needsYou = trailingIndicatorState.hasPendingInteraction;
+  const indicatorKind = needsYou
+    ? "waiting-for-input"
+    : resolveThreadListIndicator(trailingIndicatorState);
   const indicatorLabel = getThreadListIndicatorLabel(indicatorKind);
   const environmentProviderLookup = findEnvironmentDisplayProvider(
     environmentProviders,
@@ -313,38 +315,27 @@ function MobileRecentThreadRow({
   const ProviderMark = providerIcon?.icon;
   return (
     <li
-      onTouchStart={(event) => {
-        const touch = event.touches[0];
-        const link = event.currentTarget.querySelector("a");
-        touchStartedBeyondLink.current =
-          hasChildren &&
-          touch !== undefined &&
-          link !== null &&
-          touch.clientX >= link.getBoundingClientRect().right;
-      }}
       className={cn(
-        "flex items-center gap-1 rounded-md pr-2",
-        MOBILE_RECENT_ROW_HEIGHT_CLASS,
-        highlighted && "bg-surface-selected",
+        "relative rounded-md",
+        needsYou ? "bg-attention/10" : highlighted && "bg-surface-selected",
       )}
     >
+      {/* The link lies under the whole row, like the desktop row's, so the arrow can sit beside the title. */}
       <RouteAnchor
         href={getThreadRoutePath({
           projectId: thread.projectId,
           threadId: thread.id,
         })}
         aria-label={`Open ${threadTitle}${indicatorLabel ? ` — ${indicatorLabel}` : ""}`}
-        onClick={(event) => {
-          const ignoreTouchClick = touchStartedBeyondLink.current;
-          touchStartedBeyondLink.current = false;
-          if (event.detail > 0 && ignoreTouchClick) {
-            event.preventDefault();
-          }
-        }}
+        className={cn(
+          "absolute inset-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          LIST_PRESS_FEEDBACK,
+        )}
+      />
+      <div
         style={{ paddingLeft: getSidebarThreadRowPaddingLeft(depth) }}
         className={cn(
-          "flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-          LIST_PRESS_FEEDBACK,
+          "pointer-events-none relative flex items-center gap-2.5 pr-2 text-foreground",
           MOBILE_RECENT_ROW_HEIGHT_CLASS,
           macIsOff() && thread.executionTarget !== "cloud" && "opacity-50",
         )}
@@ -367,7 +358,7 @@ function MobileRecentThreadRow({
           )}
         </span>
         <span className="min-w-0 flex-1 space-y-0.5">
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className="flex min-w-0 items-center">
             <span
               className={cn(
                 "min-w-0 truncate font-medium",
@@ -376,13 +367,22 @@ function MobileRecentThreadRow({
             >
               {threadTitle}
             </span>
+            {hasChildren ? (
+              // 44px, so a near miss doesn't open the thread; the negative margin keeps the title's line height.
+              <SidebarChildToggleChevron
+                className="-my-3 size-11 [&_[data-icon-root]]:size-4"
+                isCollapsed={isCollapsed}
+                expandLabel={`Show threads under ${threadTitle}`}
+                collapseLabel={`Hide threads under ${threadTitle}`}
+                onToggle={() => onToggleCollapsed(thread.id)}
+              />
+            ) : null}
           </span>
           <span
             className={cn(
               "flex min-w-0 items-center gap-1.5 leading-4 text-muted-foreground",
               COARSE_POINTER_TEXT_SM_CLASS,
             )}
-            title={metadataText}
           >
             {workspaceIconName ? (
               <Icon
@@ -394,23 +394,20 @@ function MobileRecentThreadRow({
             <span className="min-w-0 truncate">{metadataText}</span>
           </span>
         </span>
-        {indicatorKind === "runtime" ? (
-          <RunningPill label={indicatorLabel} />
+        {needsYou ? (
+          <span
+            role="img"
+            aria-label={indicatorLabel ?? undefined}
+            className={cn("shrink-0", SIDEBAR_NEEDS_YOU_CHIP_CLASS)}
+          >
+            Needs you
+          </span>
         ) : indicatorKind !== "none" ? (
           <span className="flex size-6 shrink-0 items-center justify-center">
             <ThreadStatusGlyph {...trailingIndicatorState} />
           </span>
         ) : null}
-      </RouteAnchor>
-      {hasChildren ? (
-        <SidebarChildToggleChevron
-          className="size-11 [&_[data-icon-root]]:size-5"
-          isCollapsed={isCollapsed}
-          expandLabel={`Show threads under ${threadTitle}`}
-          collapseLabel={`Hide threads under ${threadTitle}`}
-          onToggle={() => onToggleCollapsed(thread.id)}
-        />
-      ) : null}
+      </div>
     </li>
   );
 }

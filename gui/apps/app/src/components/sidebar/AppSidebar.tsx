@@ -92,7 +92,6 @@ const NEW_THREAD_PANE_CONTENT = { kind: "new-thread" } as const;
 const SHORTCUT_PRELOAD_DELAY_MS = 400;
 const SHORTCUT_PRELOAD_CONCURRENCY = 2;
 const DIRECTOR_HOVER_PREFETCH_DELAY_MS = 60;
-const DIRECTOR_HOVER_WAKE_DELAY_MS = 200;
 
 const selectSidebarRevision = (threads: ThreadListEntry[]) => {
   let pinned = 0;
@@ -249,17 +248,12 @@ function useDirectorThreadWarmup(
     const root = sidebarRef.current;
     if (!root || disabled) return;
     let prefetchTimer: number | null = null;
-    let wakeTimer: number | null = null;
     let hoveredId: string | null = null;
     const cancelHover = () => {
       hoveredId = null;
       if (prefetchTimer !== null) {
         window.clearTimeout(prefetchTimer);
         prefetchTimer = null;
-      }
-      if (wakeTimer !== null) {
-        window.clearTimeout(wakeTimer);
-        wakeTimer = null;
       }
     };
     const directorIdOf = (target: EventTarget | null) =>
@@ -293,12 +287,6 @@ function useDirectorThreadWarmup(
         prefetchTimer = null;
         prefetchRowData(id, true);
       }, DIRECTOR_HOVER_PREFETCH_DELAY_MS);
-      if (directorMayBeCloud) {
-        wakeTimer = window.setTimeout(() => {
-          wakeTimer = null;
-          requestCloudThreadWake(id, "view");
-        }, DIRECTOR_HOVER_WAKE_DELAY_MS);
-      }
     };
     const onPointerOut = (event: PointerEvent) => {
       if (hoveredId && directorIdOf(event.target) !== directorIdOf(event.relatedTarget)) {

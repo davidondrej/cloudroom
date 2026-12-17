@@ -18,9 +18,9 @@ function finishedMs(row: TimelineWorkflowWorkRow): number {
   return row.completedAt === null ? 0 : row.completedAt - row.startedAt;
 }
 
-/** Quiet centered hairline divider for a background command: dashed while the agent waits on it, edge-fading solid
- *  where it ended. Claude starts a turn by itself when one ends, so this separates the reply and says why without
- *  looking like a user message. */
+/** Quiet hairline divider for a background command, lined up with the command rows: name left, time right, one gray line
+ *  between them, dashed while the agent waits on it and solid where it ended. Claude starts a turn by itself when one
+ *  ends, so this separates the reply and says why without looking like a user message. */
 export function BackgroundCommandBubble({
   row,
 }: {
@@ -32,61 +32,56 @@ export function BackgroundCommandBubble({
   const rawName = row.description.trim() || "Background command";
   const name = rawName.replace(/\s+/g, " ");
   const statusLabel = STATUS_LABEL[row.status];
-  const leftRuleClassName = cn(
-    "min-w-6 flex-1",
-    waiting
-      ? "h-0 border-t border-dashed border-border/50"
-      : "h-px bg-gradient-to-r from-transparent to-border/45",
-  );
-  const rightRuleClassName = cn(
-    "min-w-6 flex-1",
-    waiting
-      ? "h-0 border-t border-dashed border-border/50"
-      : "h-px bg-gradient-to-l from-transparent to-border/45",
-  );
 
   return (
     <div
       role="separator"
       aria-label={`${name} ${statusLabel}`}
-      className="my-1.5 flex w-full items-center gap-2.5 px-2"
+      // pr-6: command rows keep room for their arrow after the time, so the times line up.
+      className="my-1.5 flex w-full items-center gap-1.5 pr-6 pl-2 text-[11px]"
       data-message-column=""
     >
-      <span className={leftRuleClassName} aria-hidden="true" />
-      <div
+      <Icon
+        name="Terminal"
+        className={cn(
+          "size-3.5 shrink-0",
+          failed ? "text-destructive" : "text-muted-foreground/40",
+        )}
+        aria-hidden="true"
+      />
+      <span
         title={rawName}
-        className="inline-flex min-w-0 max-w-[min(80%,28rem)] items-center gap-1.5 text-[11px] text-muted-foreground/65"
+        className="min-w-0 max-w-[min(80%,28rem)] truncate text-muted-foreground/90"
       >
-        <Icon
-          name="Terminal"
-          className={cn(
-            "size-3 shrink-0 opacity-60",
-            failed && "text-destructive opacity-100",
-          )}
-          aria-hidden="true"
-        />
-        <span className="min-w-0 truncate text-muted-foreground/90">
-          {name}
+        {name}
+      </span>
+      {/* Neutral gray, not --border: the Default theme tints --border lime (olive on dark). */}
+      <span
+        className={cn(
+          "mx-1 min-w-6 flex-1",
+          waiting
+            ? "h-0 border-t border-dashed border-foreground/18"
+            : "h-px bg-foreground/12",
+        )}
+        aria-hidden="true"
+      />
+      <span
+        className={cn(
+          "shrink-0",
+          failed ? "text-destructive" : "text-muted-foreground/55",
+        )}
+      >
+        {statusLabel}
+      </span>
+      {waiting ? (
+        <span className="shrink-0 tabular-nums text-muted-foreground/45 empty:hidden before:mr-1 before:content-['·']">
+          <LiveDurationText startedAt={row.startedAt} />
         </span>
-        <span
-          className={cn(
-            "shrink-0 text-muted-foreground/55",
-            failed && "text-destructive",
-          )}
-        >
-          {statusLabel}
+      ) : ms > 0 ? (
+        <span className="shrink-0 tabular-nums text-muted-foreground/45">
+          · {durationToCompactString(ms)}
         </span>
-        {waiting ? (
-          <span className="shrink-0 tabular-nums text-muted-foreground/45 empty:hidden before:mr-1 before:content-['·']">
-            <LiveDurationText startedAt={row.startedAt} />
-          </span>
-        ) : ms > 0 ? (
-          <span className="shrink-0 tabular-nums text-muted-foreground/45">
-            · {durationToCompactString(ms)}
-          </span>
-        ) : null}
-      </div>
-      <span className={rightRuleClassName} aria-hidden="true" />
+      ) : null}
     </div>
   );
 }

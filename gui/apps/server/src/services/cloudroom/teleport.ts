@@ -1,5 +1,5 @@
 import { readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { COMPUTER, maskStoredShellEnvValues } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, maskStoredShellEnvValues } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { BlockList } from "node:net";
@@ -383,6 +383,12 @@ class Teleport {
     const environment = thread?.environmentId
       ? getEnvironment(this.deps.db, thread.environmentId)
       : null;
+    if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
+      throw new ApiError(
+        409,
+        "teleport_unavailable",
+        "The Director thread can't be teleported. Director moves to Cloud automatically when Cloud is available.",
+      );
     if (
       !thread ||
       thread.executionTarget === "cloud" ||

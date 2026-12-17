@@ -1500,6 +1500,13 @@ async function constructThreadSession(
   const serial = sessionSerialCounter;
   const translator = createCodexEventTranslator({
     additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots,
+    onDeferredCommandClose(providerTurnId, providerItemId) {
+      sendNotification(THREAD_DELTA_NOTIFICATION_METHOD, {
+        threadId: args.threadId,
+        deltas: [],
+        completedCommand: { providerTurnId, providerItemId },
+      });
+    },
   });
   translator.configureInjectedTools(
     (args.dynamicTools ?? []).map((tool) => ({

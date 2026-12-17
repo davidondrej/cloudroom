@@ -95,9 +95,9 @@ export function localTokenUse(db: DbQueryConnection, state: TokenState | null, n
         if (counts && row.retry === null) add(row.at, model, zero(), 1);
         continue;
       }
-      // Codex counts cache reads inside its input; Claude Code counts them apart, and cache writes too.
+      // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, and cache writes too.
       const cached = row.cached ?? 0, input = row.input ?? 0;
-      const total = { input: thread.provider === "codex" ? input - cached : input, cached, cache_write: row.cacheWrite ?? 0, output: row.output ?? 0 };
+      const total = { input: thread.provider === "codex" || thread.provider === "acp-antigravity" ? Math.max(0, input - cached) : input, cached, cache_write: row.cacheWrite ?? 0, output: row.output ?? 0 };
       // A thread's first total: a forked or imported Codex chat brings back its old totals, so only its last request is new.
       const first = thread.provider === "codex"
         ? { input: total.input - ((row.lastInput ?? 0) - (row.lastCached ?? 0)), cached: total.cached - (row.lastCached ?? 0), cache_write: 0, output: total.output - (row.lastOutput ?? 0) }

@@ -35,6 +35,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { usePrefetchThreadOnHover } from "@/hooks/queries/thread-queries";
 import { useCloudThreadRowWake } from "@/hooks/useCloudThreadWake";
+import { useHasFailedVoice } from "@/hooks/useUnsentVoice";
 import { threadPendingInteractionsQueryKey } from "@/hooks/queries/query-keys";
 import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "@/hooks/queries/query-policies";
 import { sdk } from "@/lib/sdk";
@@ -82,6 +83,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import {
+  SIDEBAR_NEEDS_YOU_CHIP_CLASS,
   SIDEBAR_ROW_BASE_CLASS,
   SIDEBAR_ROW_GLYPH_SLOT_CLASS,
   SIDEBAR_ROW_INTERACTIVE_STATE_CLASS,
@@ -660,6 +662,7 @@ function ThreadRowComponent({
   const startedByLoop = useStartedByLoop(thread.id);
   const showLoopMark = useAtomValue(showLoopMarkAtom) && startedByLoop;
   const hasPendingInteraction = thread.hasPendingInteraction;
+  const hasFailedVoice = useHasFailedVoice(thread.id);
   const threadRuntimeBusy = isRuntimeBusyThread(thread);
   const threadWorkflowActive = hasActiveWorkflowActivity(thread);
   const threadBackgroundAgentActive = hasActiveBackgroundAgentActivity(thread);
@@ -745,7 +748,7 @@ function ThreadRowComponent({
       threadBackgroundCommandActive ||
       (hasHiddenChildren && childActivity.backgroundCommand),
     isGoalActive: threadGoalActive || (hasHiddenChildren && childActivity.goal),
-    queuedWork: thread.queuedWork,
+    queuedWork: hasFailedVoice ? "failed" : thread.queuedWork,
     isPlanModeActive:
       threadPlanModeActive || (hasHiddenChildren && childActivity.planMode),
     isRuntimeActive:
@@ -892,7 +895,7 @@ function ThreadRowComponent({
 
   const rowLinkRef = useRef<HTMLAnchorElement>(null);
   const showCloudIcon = thread.executionTarget === "cloud" && (!thread.teleport || ["complete", "cancelled"].includes(thread.teleport.phase));
-  const wakeOnHover = useCloudThreadRowWake(thread.id, showCloudIcon && !isEditing, isActive);
+  const wakeOnMouseDown = useCloudThreadRowWake(thread.id, showCloudIcon && !isEditing);
   const teleportDirection = useTeleportDirection(thread);
   const locationIcon = teleportDirection ? (
     <span
@@ -975,15 +978,9 @@ function ThreadRowComponent({
         data-sidebar-thread-id={thread.id}
         data-sidebar-project-id={projectId}
         data-sidebar-thread-child={thread.parentThreadId ? "" : undefined}
-        onPointerEnter={(event) => {
-          prefetchOnHover.onPointerEnter();
-          wakeOnHover.onPointerEnter(event);
-        }}
-        onPointerLeave={() => {
-          prefetchOnHover.onPointerLeave();
-          wakeOnHover.onPointerLeave();
-        }}
-        onMouseDown={wakeOnHover.onMouseDown}
+        onPointerEnter={prefetchOnHover.onPointerEnter}
+        onPointerLeave={prefetchOnHover.onPointerLeave}
+        onMouseDown={wakeOnMouseDown}
         onClick={(event) => {
           if (isEditing) {
             event.preventDefault();
@@ -1120,7 +1117,7 @@ function ThreadRowComponent({
               "pointer-events-none -mr-6 max-md:pointer-coarse:mr-0",
               waiting
                 ? "inline-flex h-6 items-center rounded-[6px] bg-destructive px-2.5 text-xs font-bold text-white"
-                : "rounded-full border border-attention/55 px-2 text-[11.5px] leading-[18px] font-semibold text-attention",
+                : SIDEBAR_NEEDS_YOU_CHIP_CLASS,
             )}
           >
             {waiting ? waiting.action : "Needs you"}

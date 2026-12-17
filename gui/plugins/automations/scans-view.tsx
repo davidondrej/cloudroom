@@ -93,7 +93,7 @@ export function ScansView() {
   // because nothing showed that one was already running (David, 2026-11-26).
   const [state, setState] = useState<ScanState | null>(null);
   // Off macOS the Cyber scan checks repos only (collect.py), so its card must not promise this computer (#3758).
-  const [computer, setComputer] = useState(true);
+  const [computer, setComputer] = useState<boolean>();
   const anyRunning = Boolean(state?.workflow.running || state?.cyber.running);
   useEffect(() => {
     let cancelled = false;
@@ -106,7 +106,7 @@ export function ScansView() {
             cyber: { used: cyber.used, running: cyber.running ? cyber.thread : null },
           });
           setCheapPlan(detected ?? null);
-          setComputer(computerChecks !== false);
+          setComputer(computerChecks);
         },
         // Unknown counts as unused and not running: the server still refuses a second free scan.
         () => !cancelled && setState((old) => old ?? { workflow: { used: false, running: null }, cyber: { used: false, running: null } }),
@@ -203,7 +203,7 @@ export function ScansView() {
               ? runningBody
               : computer
                 ? "Checks this computer and your repos for known CVEs and leaked keys. Gives you 2 loops."
-                : "Checks only your repos for known CVEs and leaked keys. Computer checks are Mac only. Gives you 2 loops."
+                : `Checks ${computer === false ? "only " : ""}your repos for known CVEs and leaked keys. Computer checks are Mac only. Gives you 2 loops.`
           }
           note={cyberNote(free)}
         />

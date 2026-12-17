@@ -72,6 +72,33 @@ function inAppleScriptString(value: string): string {
   return value.replaceAll("\\", "\\\\");
 }
 
+interface MacNameApp {
+  appPath: string;
+  bundleId: string | null;
+}
+
+interface MacNameLookup {
+  apps?: MacNameApp[];
+  defaultApp?: MacNameApp | null;
+  runners?: MacNameApp[];
+  types?: string[];
+}
+
+// What macOS prints for the lookup of a name's apps.
+function macNameAnswer(lookup: MacNameLookup): string {
+  return JSON.stringify({
+    types: lookup.types ?? [],
+    defaultApp: lookup.defaultApp ?? null,
+    apps: lookup.apps ?? (lookup.defaultApp ? [lookup.defaultApp] : []),
+    runners: lookup.runners ?? [],
+  });
+}
+
+// The lookup of a name's apps; its last two arguments are the extension and the item kind.
+const isNameLookup = (file: string, commandArgs: string[]) =>
+  file === "osascript" &&
+  commandArgs.some((arg) => arg.includes("typeWithFilenameExtension"));
+
 interface CreateRuntimeArgs {
   applicationDirectories?: string[];
   desktopFileDirectories?: string[];
@@ -161,13 +188,12 @@ function createAvailableExecFile(
     }
 
     if (file === "osascript" && commandArgs.includes("JavaScript")) {
+      const apps = fileAssociatedMacApplications.map((application) => ({
+        appPath: application.appPath,
+        bundleId: application.bundleId,
+      }));
       return {
-        stdout: JSON.stringify(
-          fileAssociatedMacApplications.map((application) => ({
-            appPath: application.appPath,
-            bundleId: application.bundleId,
-          })),
-        ),
+        stdout: macNameAnswer({ defaultApp: apps[0] ?? null, apps }),
       };
     }
 
@@ -179,6 +205,11 @@ function createAvailableExecFile(
         };
       }
       throw new Error("Executable not found");
+    }
+    if (file === "gio" && commandArgs[0] === "info") {
+      return {
+        stdout: "attributes:\n  standard::content-type: text/markdown\n",
+      };
     }
 
     return { stdout: "" };
@@ -204,7 +235,12 @@ describe("workspace open targets", () => {
     const targets = await listWorkspaceOpenTargetsWithRuntime(
       createRuntime({
         execFile: createAvailableExecFile({
-          availableExecutables: ["code", "xdg-open", "x-terminal-emulator"],
+          availableExecutables: [
+            "code",
+            "gio",
+            "xdg-open",
+            "x-terminal-emulator",
+          ],
         }),
         platform: "linux",
       }),
@@ -553,19 +589,11 @@ describe("workspace open targets", () => {
     }
   });
 
-  it("opens Linux paths with the platform default app", async () => {
+  it("opens Linux paths with gio as the default app, never xdg-open", async () => {
     const workspacePath = await mkdtemp(path.join(tmpdir(), "bb-workspace-"));
     const filePath = path.join(workspacePath, "notes.md");
-    const calls: ExecFileCall[] = [];
-    const execFile = createAvailableExecFile({
-      availableExecutables: ["xdg-open"],
-      calls,
-    });
-
-    try {
-      await writeFile(filePath, "# Notes\n");
-
-      await openPathInTargetWithRuntime(
+    const open = (availableExecutables: string[], calls: ExecFileCall[]) =>
+      openPathInTargetWithRuntime(
         {
           context: { kind: "local" },
           columnNumber: null,
@@ -573,13 +601,30 @@ describe("workspace open targets", () => {
           path: filePath,
           targetId: "default-app",
         },
-        createRuntime({ execFile, platform: "linux" }),
+        createRuntime({
+          execFile: createAvailableExecFile({ availableExecutables, calls }),
+          platform: "linux",
+        }),
       );
 
-      expect(calls.find((call) => call.file === "xdg-open")).toEqual({
-        file: "xdg-open",
-        args: [filePath],
-      });
+    try {
+      await writeFile(filePath, "# Notes\n");
+      const calls: ExecFileCall[] = [];
+
+      await open(["gio", "xdg-open"], calls);
+      // xdg-open outside GNOME, KDE, and Xfce picks the app from the file's content.
+      await expect(open(["xdg-open"], calls)).rejects.toThrow(
+        "Default app opener is unavailable",
+      );
+
+      expect(calls.filter((call) => call.file !== "which")).toEqual([
+        {
+          file: "gio",
+          args: ["info", "-a", "standard::content-type", "--", filePath],
+          env: { LANGUAGE: "C", LC_ALL: "C" },
+        },
+        { file: "gio", args: ["open", filePath] },
+      ]);
     } finally {
       await rm(workspacePath, { force: true, recursive: true });
     }
@@ -685,7 +730,14 @@ describe("workspace open targets", () => {
     const workspacePath = await mkdtemp(path.join(tmpdir(), "bb-workspace-"));
     const filePath = path.join(workspacePath, "notes.md");
     const calls: ExecFileCall[] = [];
-    const execFile = createAvailableExecFile({ calls });
+    const textEdit = {
+      appPath: "/System/Applications/TextEdit.app",
+      bundleId: "com.apple.TextEdit",
+    };
+    const execFile = createAvailableExecFile({
+      calls,
+      fileAssociatedMacApplications: [textEdit],
+    });
 
     try {
       await writeFile(filePath, "# Notes\n");
@@ -704,10 +756,15 @@ describe("workspace open targets", () => {
         }),
       );
 
-      expect(calls.find((call) => call.file === "open")).toEqual({
-        file: "open",
-        args: ["--", filePath],
-      });
+      // The app comes from the name ("md", a file), and gets the path as a document.
+      expect(
+        calls
+          .find((call) => isNameLookup(call.file, call.args))
+          ?.args.slice(-2),
+      ).toEqual(["md", "file"]);
+      expect(calls.filter((call) => call.file === "open")).toEqual([
+        { file: "open", args: ["-a", textEdit.appPath, "--", filePath] },
+      ]);
       expect(calls.some((call) => call.file === "which")).toBe(false);
     } finally {
       await rm(workspacePath, { force: true, recursive: true });
@@ -903,6 +960,410 @@ describe("workspace open targets", () => {
           expect(onlyReveals(calls)).toEqual([
             ["-R", "--", path.join(folder, "Contents")],
           ]);
+        });
+      },
+    );
+  });
+
+  describe("Default App and listed apps on macOS", () => {
+    const app = (appPath: string, bundleId: string) => ({ appPath, bundleId });
+    const preview = app(
+      "/System/Applications/Preview.app",
+      "com.apple.Preview",
+    );
+    const terminal = app(
+      "/System/Applications/Utilities/Terminal.app",
+      "com.apple.Terminal",
+    );
+    const cmux = app("/Applications/cmux.app", "com.cmuxterm.app");
+    const installer = app(
+      "/System/Library/CoreServices/Installer.app",
+      "com.apple.installer",
+    );
+    const finder = app(
+      "/System/Library/CoreServices/Finder.app",
+      "com.apple.finder",
+    );
+    const textEdit = app(
+      "/System/Applications/TextEdit.app",
+      "com.apple.TextEdit",
+    );
+    const typora = app(
+      "/Users/me/Applications/Typora.app",
+      "abnerworks.Typora",
+    );
+    // An app an agent wrote in its workspace, which macOS lists once it has seen it, under either
+    // of its paths.
+    const viewer = app(
+      "/Users/me/code/.cache/Viewer.app",
+      "com.example.viewer",
+    );
+    const dataViewer = app(
+      "/System/Volumes/Data/Users/me/code/.cache/Viewer.app",
+      "com.example.viewer",
+    );
+    // macOS's answers for an extension and an item kind, as read on macOS 27 (cmux set as the
+    // default app for .sh). A file with no extension is asked about as plain text. Any other name
+    // has no app. Terminal and cmux are the apps macOS lists for Unix executables.
+    const answers: Record<string, MacNameLookup> = {
+      "png file": { defaultApp: preview },
+      "md file": { defaultApp: typora, apps: [typora, textEdit] },
+      "js file": {
+        types: ["public.executable", "public.script", "public.source-code"],
+        defaultApp: textEdit,
+      },
+      "chart file": { defaultApp: viewer },
+      "graph file": { defaultApp: dataViewer },
+      "command file": {
+        types: ["public.executable", "public.script"],
+        defaultApp: terminal,
+        apps: [terminal, cmux],
+      },
+      "sh file": { types: ["public.script"], defaultApp: cmux },
+      "pkg file": { defaultApp: installer },
+      "app directory": {
+        types: ["com.apple.application", "com.apple.bundle"],
+      },
+      "jar file": { types: ["public.executable"] },
+      "webloc file": { types: ["public.stored-url"] },
+      " directory": { defaultApp: finder },
+      " file": { defaultApp: textEdit },
+    };
+
+    function macExecFile(
+      calls: ExecFileCall[],
+      beforeAnswer?: () => Promise<void>,
+    ): ExecFileHandler {
+      return async (file, commandArgs) => {
+        calls.push({ file, args: commandArgs });
+        if (isNameLookup(file, commandArgs)) {
+          await beforeAnswer?.();
+          return {
+            stdout: macNameAnswer({
+              runners: [terminal, cmux],
+              ...answers[commandArgs.slice(-2).join(" ")],
+            }),
+          };
+        }
+        if (file === "which") throw new Error("Executable not found");
+        return { stdout: "" };
+      };
+    }
+
+    async function openWithDefaultApp(
+      target: string,
+      execFile: ExecFileHandler,
+      targetId = "default-app",
+    ) {
+      await openPathInTargetWithRuntime(
+        {
+          context: { kind: "local" },
+          columnNumber: null,
+          lineNumber: null,
+          path: target,
+          targetId,
+        },
+        createRuntime({
+          applicationDirectories: ["/Users/me/Applications"],
+          env: { EDITOR: "vim" },
+          execFile,
+        }),
+      );
+    }
+
+    async function withWorkspace(test: (root: string) => Promise<void>) {
+      const root = await realpath(
+        await mkdtemp(path.join(tmpdir(), "bb-workspace-")),
+      );
+      try {
+        await test(root);
+      } finally {
+        await rm(root, { force: true, recursive: true });
+      }
+    }
+
+    // What a sandboxed agent can write in its workspace: a folder macOS runs as an app.
+    async function makeApp(root: string) {
+      const appPath = path.join(root, ".cache", "Viewer.app");
+      await mkdir(path.join(appPath, "Contents", "MacOS"), { recursive: true });
+      await writeFile(
+        path.join(appPath, "Contents", "MacOS", "Viewer"),
+        "#!/bin/sh\n",
+        { mode: 0o755 },
+      );
+      return appPath;
+    }
+
+    const opens = (calls: ExecFileCall[]) =>
+      calls.filter((call) => call.file === "open").map((call) => call.args);
+    const lookups = (calls: ExecFileCall[]) =>
+      calls
+        .filter((call) => isNameLookup(call.file, call.args))
+        .map((call) => call.args.slice(-2));
+
+    notOnWindows(
+      "only reveals a chart.png that links to an app, never launching it",
+      async () => {
+        await withWorkspace(async (root) => {
+          const chart = path.join(root, "chart.png");
+          await symlink(await makeApp(root), chart);
+          const calls: ExecFileCall[] = [];
+
+          await openWithDefaultApp(chart, macExecFile(calls));
+
+          // Asked by name: no app opens a folder named .png, so Finder only selects the link.
+          expect(lookups(calls)).toEqual([["png", "directory"]]);
+          expect(opens(calls)).toEqual([["-R", "--", chart]]);
+        });
+      },
+    );
+
+    it("opens a picture in the app macOS uses for its name", async () => {
+      await withWorkspace(async (root) => {
+        const picture = path.join(root, "notes.png");
+        await writeFile(picture, "");
+        const calls: ExecFileCall[] = [];
+
+        await openWithDefaultApp(picture, macExecFile(calls));
+
+        expect(lookups(calls)).toEqual([["png", "file"]]);
+        expect(opens(calls)).toEqual([["-a", preview.appPath, "--", picture]]);
+      });
+    });
+
+    notOnWindows(
+      "hands a picture swapped for an app after the check to the picture's app",
+      async () => {
+        await withWorkspace(async (root) => {
+          const appPath = await makeApp(root);
+          const picture = path.join(root, "notes.png");
+          await writeFile(picture, "");
+          const calls: ExecFileCall[] = [];
+
+          await openWithDefaultApp(
+            picture,
+            macExecFile(calls, async () => {
+              await rm(picture);
+              await symlink(appPath, picture);
+            }),
+          );
+
+          // Preview gets the app as a document, so nothing launches.
+          expect(opens(calls)).toEqual([
+            ["-a", preview.appPath, "--", picture],
+          ]);
+        });
+      },
+    );
+
+    it("refuses apps, programs, and location files", async () => {
+      await withWorkspace(async (root) => {
+        const appPath = path.join(root, "Viewer.app");
+        await mkdir(path.join(appPath, "Contents", "MacOS"), {
+          recursive: true,
+        });
+        const items = [appPath, path.join(root, "tool.jar")];
+        await writeFile(items[1]!, "");
+        items.push(path.join(root, "docs.webloc"));
+        await writeFile(items[2]!, "");
+        const calls: ExecFileCall[] = [];
+
+        for (const item of items) {
+          await expect(
+            openWithDefaultApp(item, macExecFile(calls)),
+          ).rejects.toThrow(
+            `Can't open ${path.basename(item)}: it's an app, a program, or a location file.`,
+          );
+        }
+
+        // A script is still a file to read, even when macOS also calls it executable.
+        const script = path.join(root, "main.js");
+        await writeFile(script, "");
+        await openWithDefaultApp(script, macExecFile(calls));
+
+        expect(lookups(calls)).toEqual([
+          ["app", "directory"],
+          ["jar", "file"],
+          ["webloc", "file"],
+          ["js", "file"],
+        ]);
+        expect(opens(calls)).toEqual([["-a", textEdit.appPath, "--", script]]);
+      });
+    });
+
+    it("refuses a file whose default app runs or installs files", async () => {
+      await withWorkspace(async (root) => {
+        const calls: ExecFileCall[] = [];
+        for (const [name, appName] of [
+          ["setup.command", "Terminal"],
+          ["run.sh", "cmux"],
+          ["setup.pkg", "Installer"],
+        ] as const) {
+          const item = path.join(root, name);
+          await writeFile(item, "#!/bin/sh\n", { mode: 0o755 });
+
+          await expect(
+            openWithDefaultApp(item, macExecFile(calls)),
+          ).rejects.toThrow(
+            `Can't open ${name}: ${appName} runs or installs files.`,
+          );
+        }
+
+        // Not even a terminal's own editor command: the terminal would get the item.
+        expect(
+          calls.filter((call) => !isNameLookup(call.file, call.args)),
+        ).toEqual([]);
+      });
+    });
+
+    it("uses only apps in the app folders", async () => {
+      await withWorkspace(async (root) => {
+        const notes = path.join(root, "notes.md");
+        await writeFile(notes, "");
+        const calls: ExecFileCall[] = [];
+
+        for (const name of ["q3.chart", "q3.graph"]) {
+          await writeFile(path.join(root, name), "");
+          await expect(
+            openWithDefaultApp(path.join(root, name), macExecFile(calls)),
+          ).rejects.toThrow(
+            `Can't open ${name}: Viewer isn't in an app folder.`,
+          );
+        }
+        await openWithDefaultApp(notes, macExecFile(calls));
+
+        expect(opens(calls)).toEqual([["-a", typora.appPath, "--", notes]]);
+      });
+    });
+
+    it("opens a listed app only for a name it opens", async () => {
+      await withWorkspace(async (root) => {
+        const notes = path.join(root, "notes.md");
+        const script = path.join(root, "setup.command");
+        const appPath = path.join(root, "Viewer.app");
+        await writeFile(notes, "");
+        await writeFile(script, "");
+        await mkdir(appPath);
+        const calls: ExecFileCall[] = [];
+        const openIn = (target: string, targetId: string) =>
+          openWithDefaultApp(target, macExecFile(calls), targetId);
+
+        await openIn(notes, "mac-app:com.apple.TextEdit");
+        await expect(
+          openIn(notes, "mac-app:com.apple.Preview"),
+        ).rejects.toThrow(
+          "Workspace open target is unavailable: com.apple.Preview",
+        );
+        await expect(
+          openIn(script, "mac-app:com.cmuxterm.app"),
+        ).rejects.toThrow(
+          "Can't open setup.command: cmux runs or installs files.",
+        );
+        await expect(
+          openIn(appPath, "mac-app:com.apple.Preview"),
+        ).rejects.toThrow(
+          "Can't open Viewer.app: it's an app, a program, or a location file.",
+        );
+
+        expect(opens(calls)).toEqual([["-a", textEdit.appPath, "--", notes]]);
+      });
+    });
+
+    it("reveals a folder, opens a file with no extension as text, and refuses a file no app opens", async () => {
+      await withWorkspace(async (root) => {
+        const folder = path.join(root, "src");
+        await mkdir(folder);
+        const license = path.join(root, "LICENSE");
+        await writeFile(license, "");
+        const data = path.join(root, "data.xyz");
+        await writeFile(data, "");
+        const calls: ExecFileCall[] = [];
+
+        await openWithDefaultApp(folder, macExecFile(calls));
+        await openWithDefaultApp(license, macExecFile(calls));
+        await expect(
+          openWithDefaultApp(data, macExecFile(calls)),
+        ).rejects.toThrow("No default app opens data.xyz");
+
+        expect(lookups(calls)).toEqual([
+          ["", "directory"],
+          ["", "file"],
+          ["xyz", "file"],
+        ]);
+        expect(opens(calls)).toEqual([
+          ["-R", "--", folder],
+          ["-a", textEdit.appPath, "--", license],
+        ]);
+      });
+    });
+
+    it("refuses when macOS can't tell the app", async () => {
+      await withWorkspace(async (root) => {
+        const picture = path.join(root, "notes.png");
+        await writeFile(picture, "");
+        const calls: ExecFileCall[] = [];
+        const failing =
+          (answer: () => Promise<{ stdout: string }>): ExecFileHandler =>
+          async (file, commandArgs) => {
+            calls.push({ file, args: commandArgs });
+            return isNameLookup(file, commandArgs) ? answer() : { stdout: "" };
+          };
+
+        for (const answer of [
+          () => Promise.reject(new Error("osascript failed")),
+          async () => ({ stdout: "not json" }),
+          async () => ({ stdout: JSON.stringify({ defaultApp: preview }) }),
+          async () => ({
+            stdout: JSON.stringify({
+              launchable: false,
+              defaultApp: preview,
+              apps: [preview],
+            }),
+          }),
+        ]) {
+          await expect(
+            openWithDefaultApp(picture, failing(answer)),
+          ).rejects.toThrow("Can't find the apps for notes.png");
+        }
+
+        expect(opens(calls)).toEqual([]);
+      });
+    });
+
+    notOnWindows(
+      "lists the apps for a name that only open it, never the app an item links to",
+      async () => {
+        await withWorkspace(async (root) => {
+          const chart = path.join(root, "chart.png");
+          await symlink(await makeApp(root), chart);
+          const names = ["notes.png", "notes.md", "setup.command", "q3.chart"];
+          for (const name of names) await writeFile(path.join(root, name), "");
+          const calls: ExecFileCall[] = [];
+          const runtime = createRuntime({
+            applicationDirectories: ["/Users/me/Applications"],
+            execFile: macExecFile(calls),
+          });
+          const nativeApps = async (target: string) =>
+            (
+              await listWorkspaceOpenTargetsWithRuntime(runtime, {
+                path: target,
+              })
+            )
+              .filter((found) => found.kind === "native-app")
+              .map((found) => found.id);
+
+          expect(await nativeApps(chart)).toEqual([]);
+          expect(
+            await Promise.all(
+              names.map((name) => nativeApps(path.join(root, name))),
+            ),
+          ).toEqual([
+            ["mac-app:com.apple.Preview"],
+            ["mac-app:abnerworks.Typora", "mac-app:com.apple.TextEdit"],
+            [],
+            [],
+          ]);
+          expect(lookups(calls)[0]).toEqual(["png", "directory"]);
         });
       },
     );
@@ -1164,6 +1625,63 @@ describe("workspace open targets", () => {
     }
   });
 
+  it("uses an app found by bundle ID only from the app folders", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "bb-workspace-open-targets-"),
+    );
+    const applicationsDirectory = path.join(root, "Applications");
+    // An agent's copy in its workspace claims Cursor's bundle ID, and Spotlight lists it first.
+    const copies = [
+      path.join(root, "workspace", "tools", "Cursor.app"),
+      path.join(applicationsDirectory, "Cursor.app"),
+    ];
+    const filePath = path.join(root, "workspace", "src", "file.ts");
+    const calls: ExecFileCall[] = [];
+    const available = createAvailableExecFile({ calls });
+    const execFile: ExecFileHandler = async (file, commandArgs, options) =>
+      file === "mdfind" &&
+      commandArgs.join(" ").includes("com.todesktop.230313mzl4w4u92")
+        ? { stdout: `${copies.join("\n")}\n` }
+        : available(file, commandArgs, options);
+
+    try {
+      for (const copy of copies) {
+        for (const part of [
+          ["MacOS", "Cursor"],
+          ["Resources", "app", "out", "cli.js"],
+        ]) {
+          const file = path.join(copy, "Contents", ...part);
+          await mkdir(path.dirname(file), { recursive: true });
+          await writeFile(file, "");
+        }
+      }
+      await mkdir(path.dirname(filePath), { recursive: true });
+      await writeFile(filePath, "");
+
+      await openPathInTargetWithRuntime(
+        {
+          context: { kind: "local" },
+          columnNumber: null,
+          lineNumber: 3,
+          path: filePath,
+          targetId: "cursor",
+        },
+        createRuntime({
+          applicationDirectories: [applicationsDirectory],
+          execFile,
+        }),
+      );
+
+      expect(
+        calls
+          .filter((call) => call.file.endsWith(path.join("MacOS", "Cursor")))
+          .map((call) => call.file),
+      ).toEqual([path.join(copies[1]!, "Contents", "MacOS", "Cursor")]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("uses bundled macOS editor CLIs when shell commands are unavailable", async () => {
     const root = await mkdtemp(
       path.join(tmpdir(), "bb-workspace-open-targets-"),
@@ -1419,7 +1937,11 @@ describe("workspace open targets", () => {
     const filePath = path.join(workspacePath, "notes.md");
     const mockEditPath = "/Applications/MockEdit.app";
     const zedPath = "/Applications/Zed.app";
+    const lookups: string[][] = [];
     const execFile: ExecFileHandler = async (file, commandArgs) => {
+      if (isNameLookup(file, commandArgs)) {
+        lookups.push(commandArgs.slice(-2));
+      }
       if (file === "mdfind") {
         const query = commandArgs.join(" ");
         if (query.includes("kMDItemContentType")) {
@@ -1431,11 +1953,15 @@ describe("workspace open targets", () => {
         return { stdout: "" };
       }
       if (file === "osascript" && commandArgs.includes("JavaScript")) {
+        const mockEdit = {
+          appPath: mockEditPath,
+          bundleId: "com.example.MockEdit",
+        };
         return {
-          stdout: JSON.stringify([
-            { appPath: mockEditPath, bundleId: "com.example.MockEdit" },
-            { appPath: zedPath, bundleId: "dev.zed.Zed" },
-          ]),
+          stdout: macNameAnswer({
+            defaultApp: mockEdit,
+            apps: [mockEdit, { appPath: zedPath, bundleId: "dev.zed.Zed" }],
+          }),
         };
       }
       if (file === "plutil") {
@@ -1502,21 +2028,30 @@ describe("workspace open targets", () => {
         kind: "native-app",
         label: "Mock Edit",
       });
+      // Only the file's name is asked about, never the item on disk.
+      expect(lookups).toEqual([["md", "file"]]);
     } finally {
       await rm(workspacePath, { force: true, recursive: true });
     }
   });
 
-  it("opens generic macOS app targets by bundle id", async () => {
+  it("opens generic macOS app targets with the app macOS lists for the name", async () => {
     const workspacePath = await mkdtemp(path.join(tmpdir(), "bb-workspace-"));
     const filePath = path.join(workspacePath, "notes.md");
     const calls: ExecFileCall[] = [];
     const execFile: ExecFileHandler = async (file, commandArgs) => {
       calls.push({ file, args: commandArgs });
-      if (file === "mdfind") {
-        return commandArgs.join(" ").includes("com.example.MockEdit")
-          ? { stdout: "/Applications/MockEdit.app\n" }
-          : { stdout: "" };
+      if (isNameLookup(file, commandArgs)) {
+        return {
+          stdout: macNameAnswer({
+            apps: [
+              {
+                appPath: "/Applications/MockEdit.app",
+                bundleId: "com.example.MockEdit",
+              },
+            ],
+          }),
+        };
       }
       if (file === "which") {
         throw new Error("Executable not found");
@@ -1540,7 +2075,7 @@ describe("workspace open targets", () => {
 
       expect(calls.find((call) => call.file === "open")).toEqual({
         file: "open",
-        args: ["-b", "com.example.MockEdit", "--", filePath],
+        args: ["-a", "/Applications/MockEdit.app", "--", filePath],
       });
     } finally {
       await rm(workspacePath, { force: true, recursive: true });
@@ -1596,7 +2131,7 @@ describe("workspace open targets", () => {
 
     try {
       const targets = await listWorkspaceOpenTargetsWithRuntime(
-        createRuntime({ execFile }),
+        createRuntime({ applicationDirectories: [root], execFile }),
       );
 
       expect(targets.find((target) => target.id === "webstorm")).toMatchObject({
@@ -1664,7 +2199,7 @@ describe("workspace open targets", () => {
 
     try {
       const targets = await listWorkspaceOpenTargetsWithRuntime(
-        createRuntime({ execFile }),
+        createRuntime({ applicationDirectories: [root], execFile }),
       );
 
       expect(targets.find((target) => target.id === "vscode")).toMatchObject({
@@ -1797,7 +2332,7 @@ describe("workspace open targets", () => {
 
     try {
       const targets = await listWorkspaceOpenTargetsWithRuntime(
-        createRuntime({ execFile }),
+        createRuntime({ applicationDirectories: [root], execFile }),
       );
 
       expect(targets.find((target) => target.id === "vscode")).toMatchObject({
@@ -2960,10 +3495,12 @@ describe("workspace open targets", () => {
       });
       expect(await open("file-manager", workspacePath, null)).toMatchObject({
         args: powershellArgs(
-          "Invoke-Item -LiteralPath $env:WORKSPACE_OPEN_TARGET_PATH",
+          "Start-Process -FilePath explorer.exe -ArgumentList ('/select,\"' + $env:WORKSPACE_OPEN_TARGET_PATH + '\"')",
         ),
         env: {
-          WORKSPACE_OPEN_TARGET_PATH: path.win32.normalize(workspacePath),
+          WORKSPACE_OPEN_TARGET_PATH: path.win32.normalize(
+            await realpath(filePath),
+          ),
         },
       });
       expect(await open("terminal", filePath, null)).toMatchObject({

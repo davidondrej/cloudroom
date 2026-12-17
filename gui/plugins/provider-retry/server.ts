@@ -23,10 +23,14 @@ type QueuedRetry = {
   failureReason: string | null;
 };
 
+const agentsSchema = z.array(
+  z.object({ providerId: z.string(), model: z.string(), reasoningLevel: z.string() }),
+);
 export const loopFallbackRpcContract = defineRpcContract({
+  /** Loops at a plan limit: the switch, and the agents that take over, in order. The website keeps and checks both. */
   loopFallback: {
-    input: z.object({ fallback: z.boolean().optional() }).strict(),
-    output: z.object({ fallback: z.boolean() }).strict(),
+    input: z.object({ fallback: z.boolean().optional(), agents: agentsSchema.optional() }).strict(),
+    output: z.object({ fallback: z.boolean(), agents: agentsSchema }).strict(),
   },
 });
 
@@ -254,12 +258,22 @@ export default async function plugin(room: RoomPluginApi) {
   });
 
   room.rpc.register(loopFallbackRpcContract, {
-    async loopFallback({ fallback }) {
+    async loopFallback({ fallback, agents }) {
       const saved = await room.sdk.cloudroom.automations({
         action: "settings",
         ...(fallback === undefined ? {} : { fallback }),
+        ...(agents && {
+          agents: agents.map(({ providerId: harness, model, reasoningLevel: reasoning }) => ({ harness, model, reasoning })),
+        }),
       });
-      return { fallback: saved.fallback !== false };
+      return {
+        fallback: saved.fallback !== false,
+        agents: (saved.agents ?? []).map(({ provider, model, reasoning }) => ({
+          providerId: provider,
+          model: model!,
+          reasoningLevel: reasoning ?? "high",
+        })),
+      };
     },
   });
 

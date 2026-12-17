@@ -1886,6 +1886,24 @@ describe("browser control detection and setup", () => {
     const cancelled = await pendingCall;
     expect(JSON.parse(cancelled.stdout ?? "").error).toBe("setup_cancelled");
   });
+
+  it("setup --browser says why when this computer doesn't have the Cloud thread (#4056)", async () => {
+    const fake = createFakePluginHost({
+      sdk: {
+        threads: {
+          get: async () => {
+            throw Object.assign(new Error("HTTP 404: Thread not found"), { status: 404 });
+          },
+        },
+      },
+      experimental_callHostRpc: () => null,
+    });
+    await computerUsePlugin(fake.bb);
+    const result = await fake.harness.runCli(["setup", "--browser"], { threadId: "thr_cloud" });
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout ?? "").error).toBe("thread_not_here");
+    expect(fake.harness.pendingInteractions).toEqual([]);
+  });
 });
 
 describe("approval gate fail-closed and session isolation", () => {

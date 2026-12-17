@@ -906,6 +906,13 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
     ...(agent
       ? { agentRouting: providerModelRouting(execution.environment) }
       : {}),
+    ...(agent &&
+    !execution.agents &&
+    (execution.targetThreadId === undefined ||
+      trigger.triggerType === "schedule" ||
+      trigger.triggerType === "interval")
+      ? { fallback: execution.fallback !== false }
+      : {}),
     runsOn: agent
       ? `${
           execution.targetThreadId !== undefined
@@ -1015,6 +1022,7 @@ function LocalLoopDialog({
     if (readable === null) return false;
     const agent: AgentExecutionUpdate = {};
     if (changes.prompt !== undefined) agent.prompt = changes.prompt;
+    if (changes.fallback !== undefined) agent.fallback = changes.fallback;
     if (changes.agent !== undefined) {
       agent.providerId = changes.agent.providerId;
       agent.model = changes.agent.model;

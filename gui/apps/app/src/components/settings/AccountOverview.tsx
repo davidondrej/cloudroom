@@ -5,7 +5,7 @@ import { useNavigate } from "react-router";
 import type { CloudroomStatus } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useClaudeConnection } from "@/components/ClaudeConnection";
 import { useCloudLogin } from "@/components/CodexConnectionPanel";
@@ -41,7 +41,7 @@ export function StatusPill({ ok, title, children }: { ok: boolean; title?: strin
 }
 
 export function AccountOverview({ email: real, onSignOut }: { email: string; onSignOut: () => void }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const email = hideEmail(real, privacy);
   const status = useCloudroomAccount().data;
   const accountId = status?.account?.id;
@@ -107,7 +107,7 @@ function MembershipCard({ email, plan, login, usage }: { email: string; plan: st
       <p className="mt-1.5 flex items-center justify-between gap-3 text-2xs tabular-nums">
         {extra > 0
           ? <><span className="font-semibold">{count(extra)} extra · used last</span><span className="ml-auto font-semibold opacity-65">{count(left)} of {count(usage.creditsLimit)} plan</span></>
-          : <span className="opacity-65">{refillText(usage.resetsAt)}</span>}
+          : <span className="opacity-65">{plan === "free" && usage.creditsLimit === 0 ? "Add credits or upgrade for Cloud." : refillText(usage.resetsAt, undefined, plan)}</span>}
         <SeeUsage />
       </p>
     </div>}

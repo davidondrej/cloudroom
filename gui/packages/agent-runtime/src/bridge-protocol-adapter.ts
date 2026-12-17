@@ -25,6 +25,7 @@ import {
 import {
   ASSEMBLER_GRAMMAR_VERSIONS,
   createDeltaAssembler,
+  type DeltaAssembler,
 } from "@cloudroom/provider-bridge-protocol/assembler";
 import { z } from "zod";
 import type {
@@ -52,6 +53,8 @@ export type ProviderRecoveryHint = Omit<
 
 export interface BridgeProtocolAdapter {
   id: string;
+  getBbItemId: DeltaAssembler["getBbItemId"];
+  getBbTurnId: DeltaAssembler["getBbTurnId"];
   capabilities: BridgeEnforcedCapabilities;
   readonly approvalEnforcedBy: "runtime" | "provider";
   readonly stopsUnopenedTurns: boolean;
@@ -198,6 +201,8 @@ export function createBridgeProtocolAdapter(
 
   const adapter: BridgeProtocolAdapter = {
     id: options.id,
+    getBbItemId: deltaAssembler.getBbItemId,
+    getBbTurnId: deltaAssembler.getBbTurnId,
     capabilities,
     get approvalEnforcedBy() {
       return handshake.approvalEnforcedBy;

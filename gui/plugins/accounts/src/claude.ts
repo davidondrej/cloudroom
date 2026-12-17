@@ -624,19 +624,23 @@ const loginSchema = z.object({
     expiresAt: z.number().nullish(),
     refreshToken: z.string().nullish().catch(null),
     refreshTokenExpiresAt: z.number().nullish().catch(null),
+    scopes: z.array(z.string()).nullish().catch(null),
   }),
 });
 
-// A profile's full login, as Claude Code saved it (`readLogin`). Null when it can't be read, or its access token has
-// expired and Claude Code renews it on the account's next turn (#1206). False when Claude Code can't use or renew it:
-// its tokens saved as "", or both expired. Claude Code 2.1.318's own rule, as in provider-claude-code's loginState.
+// A profile's full login, as Claude Code saved it (`readLogin`). Null when it can't be read, lacks the `user:profile`
+// scope these reads need (a long-lived setup token, #4667), or its access token has expired and Claude Code renews it
+// on the account's next turn (#1206). False when Claude Code can't use or renew it: its tokens saved as "", or both
+// expired. Claude Code 2.1.318's own rule, as in provider-claude-code's loginState.
 async function profileToken(profile?: string): Promise<string | null | false> {
   const login = loginSchema.safeParse(await readLogin(profile)).data?.claudeAiOauth;
   if (!login) return null;
   if (!login.accessToken || login.refreshToken === "") return false;
   const now = Date.now();
   if (login.expiresAt == null || now < login.expiresAt)
-    return login.accessToken;
+    return login.scopes && !login.scopes.includes("user:profile")
+      ? null
+      : login.accessToken;
   return login.refreshToken &&
     (login.refreshTokenExpiresAt == null || now < login.refreshTokenExpiresAt)
     ? null

@@ -635,7 +635,6 @@ class CloudServer {
   private readonly readState: ReadState = loadReadState();
   private readonly summaryById = new Map<string, CloudThreadSummary>();
   private readonly projectNameById = new Map<string, string>();
-  private readonly unpinnedIds = new Set<string>();
   private readonly tabs = new Map<string, Json>();
   private readonly plugins: CloudPlugins;
   private readonly attachments = new CloudAttachments();
@@ -1060,8 +1059,6 @@ class CloudServer {
     ) {
       const pinned = thread[2] === "/pin";
       await cloudApi.pin(thread[1], pinned);
-      if (pinned) this.unpinnedIds.delete(thread[1]);
-      else this.unpinnedIds.add(thread[1]);
       const summary = this.summaryById.get(thread[1]);
       if (summary) summary.pinned_at = pinned ? new Date().toISOString() : null;
       this.list = null;
@@ -1268,6 +1265,7 @@ class CloudServer {
       base_branch: optional(body.baseBranch),
       ...(hasAttachments ? { defer_prompt: true } : {}),
       environment_id: optional(body.cloudEnvironmentId),
+      ...(body.pinned === true ? { pinned: true } : {}),
       surface,
     }).catch((failure: unknown) => {
       if (!(failure instanceof CloudError)) throw failure;
@@ -1503,11 +1501,10 @@ class CloudServer {
     const summary = this.summaryFor(entry.id);
     const status = this.status(entry.id);
     const readAt = this.readAtFor(entry.id);
-    const cachedPin = typeof entry.pinnedAt === "number" ? entry.pinnedAt : null;
-    // Preserve Mac pins when website pinned_at is null, unless explicitly unpinned in this Mac-off session.
-    const pinnedAt = this.unpinnedIds.has(entry.id)
-      ? null
-      : parseMs(summary?.pinned_at) || cachedPin;
+    // The website's pin is the thread's (ADR 20261216-204144); a saved row it hasn't listed keeps the Mac's.
+    const pinnedAt = summary
+      ? parseMs(summary.pinned_at) || null
+      : typeof entry.pinnedAt === "number" ? entry.pinnedAt : null;
     const summaryLastTurn = parseMs(summary?.last_turn_at);
     const summaryWoke = parseMs(summary?.woke_at);
     // Avoid marking threads unread on simple wakes when last_turn_at is available.

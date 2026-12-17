@@ -330,6 +330,10 @@ function extractRecoveredCommandOutput(
 
 interface CreateCodexEventTranslatorOptions {
   additionalWorkspaceWriteRoots: readonly string[];
+  onDeferredCommandClose?: (
+    providerTurnId: string,
+    providerItemId: string,
+  ) => void;
 }
 
 interface CodexSessionConstructionInput {
@@ -1495,6 +1499,10 @@ export function createCodexEventTranslator(
       if (!rawCommandOutputState?.capturedCommandOutputByCallId.has(callId)) {
         if (rawCommandOutputState?.shellToolCallIds.has(callId)) {
           rawCommandOutputState.pendingCloseDeltaByCallId.set(callId, delta);
+          // Wait for the full output, but the command itself has ended (#3718).
+          if (delta.providerTurnId && delta.status !== "pending") {
+            options.onDeferredCommandClose?.(delta.providerTurnId, callId);
+          }
           continue;
         }
         repairedDeltas.push(delta);

@@ -4407,9 +4407,10 @@ describe("legacy import", () => {
 describe("loop fallback", () => {
   // fallback.ts caches usage per provider for the whole process: a fresh copy keeps other tests' mocks out.
   let loopAgent: typeof import("./fallback.js").loopAgent;
+  let passOver: typeof import("./fallback.js").passOver;
   beforeEach(async () => {
     vi.resetModules();
-    ({ loopAgent } = await import("./fallback.js"));
+    ({ loopAgent, passOver } = await import("./fallback.js"));
   });
   // Codex usage shows on a Mac with only a Cloud login and no CLI, so usage alone can't pick it.
   it("switches to the other agent only when it is ready on the loop's machine", async () => {
@@ -4433,6 +4434,7 @@ describe("loop fallback", () => {
         }),
         providerStates,
       },
+      cloudroom: { automations: async () => ({ fallback: true, agents: [{ provider: "codex", model: "gpt-6-astra", reasoning: "high" }] }) },
       threads: {},
     } as unknown as FallbackSdk;
     const automation = {
@@ -4530,50 +4532,103 @@ describe("loop fallback", () => {
     expect(await loopAgent(sdk, db, succeeded, execution)).toMatchObject({
       providerId: "codex",
     });
-    // Turning the Switch off applies to a loop that already switched too.
+    // Turning fallback off applies within 10 minutes, to a loop that already switched too.
     sdk.cloudroom = { automations: async () => ({ fallback: false }) } as never;
+    vi.setSystemTime(Date.now() + 600_000);
     expect(await loopAgent(sdk, db, succeeded, execution)).toMatchObject({
       providerId: "claude-code",
     });
     vi.useRealTimers();
   });
 
-  it("sends Opus to Gemini 4 Neon in Antigravity, else GPT-6.3-Astra in Codex, both at xhigh (David, 2026-11-24)", async () => {
-    let antigravity = "ready";
+  it("runs a loop at its limit on the account's first free agent: Neon, Opus, Astra at high unless changed (David, 2026-12-16)", async () => {
+    let settings: unknown = null;
+    let claudeFull = true;
+    let antigravity: unknown = { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 40, resetsAt: null }, { label: "Weekly · 3P", usedPercent: 100, resetsAt: null }] };
     const sdk = {
+      // Signed out, the app falls back to the same preset.
+      cloudroom: { automations: async () => settings ?? Promise.reject(new Error("signed out")), snippets: async () => null },
       system: {
-        // Antigravity's usage can't be read on a Mac: unknown counts as free.
+        // Usage that can't be read counts as free.
         usageLimits: async ({ providerId }: { providerId: string }) => ({
           [providerId]: providerId === "acp-antigravity"
-            ? { status: "unsupported" }
-            : { status: "ok", windows: [{ label: "Weekly limit", usedPercent: providerId === "claude-code" ? 100 : 40, resetsAt: null }] },
+            ? antigravity
+            : { status: "ok", windows: [{ label: "Weekly limit", usedPercent: providerId === "claude-code" && claudeFull ? 100 : 40, resetsAt: null }] },
         }),
-        providerStates: async ({ providerId }: { providerId: string }) => ({
-          providers: [{ providerId, status: providerId === "acp-antigravity" ? antigravity : "ready" }],
-        }),
+        providerStates: async ({ providerId }: { providerId: string }) => ({ providers: [{ providerId, status: "ready" }] }),
       },
       threads: {},
     } as unknown as FallbackSdk;
-    const automation = { lastRunStatus: "failed", lastRunThreadId: null } as unknown as Parameters<typeof loopAgent>[2];
+    const db = createTestDb();
+    const automation = { id: "auto_new", lastRunStatus: "failed", lastRunThreadId: null } as unknown as Parameters<typeof loopAgent>[2];
     const execution = {
       mode: "agent",
+      prompt: "check",
       providerId: "claude-code",
       model: "claude-opus-5-5[1m]",
       reasoningLevel: "max",
+      permissionMode: "full",
       environment: { type: "host", hostId: "host-mac", workspace: { type: "personal" } },
     } as unknown as Parameters<typeof loopAgent>[3];
-    const db = createTestDb();
-    expect(await loopAgent(sdk, db, automation, execution)).toEqual({
-      providerId: "acp-antigravity",
-      model: "gemini-4-neon",
-      reasoningLevel: "xhigh",
-    });
-    antigravity = "not_installed";
-    expect(await loopAgent(sdk, db, automation, execution)).toEqual({
-      providerId: "codex",
-      model: "gpt-6.3-astra",
-      reasoningLevel: "xhigh",
-    });
+    // Its full window for other makers' models doesn't stop a Gemini.
+    expect(await loopAgent(sdk, db, automation, execution)).toEqual({ providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high" });
+    // One whose run there failed gives way to the next (#3977). The loop's own provider is never its fallback.
+    passOver("auto_new", "acp-antigravity", "failed");
+    expect(await loopAgent(sdk, db, automation, execution)).toEqual({ providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high" });
+    // A limit this Mac can't read is known from the run it stopped.
+    antigravity = { status: "ok", windows: [] };
+    const neon = { ...execution, providerId: "acp-antigravity", model: "gemini-4-neon" } as typeof execution;
+    expect(await loopAgent(sdk, db, automation, neon)).toMatchObject({ providerId: "acp-antigravity" });
+    passOver("auto_new", "acp-antigravity", "limit");
+    expect(await loopAgent(sdk, db, automation, neon)).toMatchObject({ providerId: "codex" });
+    expect(await loopAgent(sdk, db, automation, { ...execution, fallback: false })).toMatchObject({ providerId: "claude-code" });
+    settings = { fallback: true, agents: [{ provider: "acp-antigravity", model: "gemini-4-neon", reasoning: "low" }, { provider: "codex", model: "gpt-6-luna", reasoning: "medium" }] };
+    expect(await loopAgent(sdk, db, automation, execution)).toEqual({ providerId: "codex", model: "gpt-6-luna", reasoningLevel: "medium" });
+
+    // A repeating same-thread loop moves its thread instead, past an agent that can't start, and back once its own is free.
+    const thread = { id: "thr_home", status: "idle", archivedAt: null, deletedAt: null, providerId: "claude-code", model: "claude-opus-5-5[1m]", reasoningLevel: "max" };
+    const moves: string[] = [];
+    const texts: string[] = [];
+    sdk.threads = {
+      get: async () => ({ ...thread }),
+      defaultExecutionOptions: async () => ({ ...thread }),
+      update: async ({ threadId: _threadId, ...agent }: { threadId: string; providerId: string }) => {
+        moves.push(agent.providerId);
+        if (agent.providerId === "acp-antigravity") throw new Error("Antigravity is signed out.");
+        return Object.assign(thread, agent);
+      },
+      send: async ({ input }: { input: { text: string }[] }) => void texts.push(input[0]!.text),
+    } as never;
+    const { executeAgentRun } = await import("./run.js");
+    const room = { ...createAutomationServiceRoom(), sdk } as never;
+    createAutomation(db, {
+      id: "auto_home", projectId: "proj_test", name: "Inbox", enabled: true, origin: "human", createdByThreadId: null, nextRunAt: 1,
+      trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" }, runMode: "agent", execution: { ...execution, targetThreadId: thread.id },
+    } as never);
+    let now = Date.now();
+    const run = async (skipReason?: string) => {
+      const { run } = createManualRun(db, { automationId: "auto_home", runMode: "agent", now: ++now });
+      const loop = getAutomation(db, "auto_home")!;
+      await executeAgentRun(room, db, { automation: loop, run, execution: JSON.parse(loop.execution), onFailure: () => undefined });
+      closeAutomationRun(db, { runId: run.id, status: skipReason ? "skipped" : "succeeded", ...(skipReason ? { skipReason } : {}), now: ++now });
+      return thread.providerId;
+    };
+    expect([await run(), await run(), moves]).toEqual(["codex", "codex", ["acp-antigravity", "codex"]]);
+    expect(texts[1]).toContain("this run is on Codex · gpt-6-luna instead of this loop's own Claude Code · claude-opus-5-5[1m], because Claude Code is at its plan limit");
+    // Usage is read again after its one-minute cache.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => void vi.useRealTimers());
+    vi.setSystemTime(Date.now() + 120_000);
+    claudeFull = false;
+    expect([await run(), thread.model, thread.reasoningLevel, texts.at(-1)!.includes("Note from Cloudroom")]).toEqual(["claude-code", "claude-opus-5-5[1m]", "max", false]);
+    // Moved again, then switched by hand: the thread is the user's, so it never goes back.
+    await run("plan limit: weekly");
+    claudeFull = true;
+    expect(await run()).toBe("codex");
+    thread.providerId = "acp-cursor";
+    claudeFull = false;
+    vi.setSystemTime(Date.now() + 120_000);
+    expect(await run()).toBe("acp-cursor");
   });
 
   it("gives each run the next of a loop's agents, past one at its plan limit or not ready", async () => {

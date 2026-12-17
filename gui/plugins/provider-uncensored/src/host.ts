@@ -8,6 +8,7 @@ import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/b
 // only the curated Venice Private ZDR models through Cloudroom's OpenAI-compatible proxy.
 
 const PI_PROVIDER = "uncensored";
+const DEFAULT_MODEL_ID = "deepseek-v4-1-flash-1214-uncensored";
 const CATALOG_REFRESH_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 3_000;
 let home: string | null = null;
@@ -124,7 +125,6 @@ const FIRST: Omit<Grant, "token"> = {
     "kimi-k3-1-pro-abliterated": "2.8T",
     "amazon-ergo-abliterated": "1.1T",
     "glm-5-3-abliterated": "744B",
-    "deepseek-v4-1-flash-1017-uncensored": "552B",
     "deepseek-v4-1-flash-1214-uncensored": "552B",
     "glm-5-3-flash-uncensored": "320B",
     "qwen4-35b-a3b-abliterated": "35B",
@@ -154,21 +154,13 @@ const FIRST: Omit<Grant, "token"> = {
       zeroDataRetention: true,
       creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
     },
-    "deepseek-v4-1-flash-1017-uncensored": {
-      creator: "DeepSeek",
-      parameters: "552B",
-      contextWindow: 256_000,
-      vision: true,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
-    },
     "deepseek-v4-1-flash-1214-uncensored": {
       creator: "DeepSeek",
       parameters: "552B",
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 468, output: 1_754, cachedInput: 74 },
+      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
     },
     "glm-5-3-flash-uncensored": {
       creator: "Z.ai (Zhipu)",
@@ -215,17 +207,6 @@ const FIRST: Omit<Grant, "token"> = {
       name: "GLM 5.3 Abliterated",
       reasoning: true,
       input: ["text"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
-      id: "deepseek-v4-1-flash-1017-uncensored",
-      name: "DeepSeek V4.1 Flash 1017 Abliterated",
-      reasoning: true,
-      input: ["text", "image"],
       contextWindow: 256_000,
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -317,7 +298,7 @@ function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: 
   writePrivate(join(dir, "models.json"), payload);
   writePrivate(join(dir, "settings.json"), JSON.stringify({
     defaultProvider: PI_PROVIDER,
-    defaultModel: models[0]!.id,
+    defaultModel: models.find((m) => m.id === DEFAULT_MODEL_ID)?.id ?? models[0]!.id,
     enabledModels: models.map((m) => `${PI_PROVIDER}/${m.id}`),
     quietStartup: true,
   }, null, 2));

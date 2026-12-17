@@ -9,6 +9,7 @@ import {
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
 import { AntigravityLogin, readAgyLogin } from "./src/antigravity.js";
+import { profilePlan, profileUsage } from "./src/claude.js";
 import { limitMark } from "./src/limit-mark.js";
 
 const dirs: string[] = [];
@@ -1617,6 +1618,31 @@ it("Claude Reload reads idle full logins for free and never spends a reply on th
   }
 });
 
+// A long-lived setup token lacks `user:profile`, so Claude's profile reads are never asked (#4667).
+it("skips Claude's usage and plan reads for a login without user:profile", async () => {
+  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(profile);
+  await fs.writeFile(
+    path.join(profile, ".credentials.json"),
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "setup",
+        expiresAt: null,
+        scopes: ["user:inference"],
+      },
+    }),
+  );
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    expect(await profileUsage(profile)).toBeNull();
+    expect(await profilePlan(profile)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 // A slow idle read can't hold Reload past 20 s: the usage card gives up at 40 s (#4447). It still lands afterwards.
 it("Claude Reload stops waiting for a slow idle read after 20 seconds", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
@@ -1807,9 +1833,7 @@ exit 0
   }
 });
 
-// A token in the shared settings.json leaves `claude auth status` with no org: Add stops after Step 1 and says why,
-// and only a real org mismatch says "same Claude account" (#4668).
-it("Claude Add says why it can't confirm the account instead of calling it a mismatch", async () => {
+async function fakeClaudeSignIn() {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
   dirs.push(dataDir);
   const bin = path.join(dataDir, "bin");
@@ -1840,7 +1864,7 @@ exit 0
   vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
   vi.stubEnv("HOME", dataDir);
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(dataDir, "native"));
-  let tokenOrg: string | null = null;
+  let tokenOrg: string | undefined;
   vi.stubGlobal(
     "fetch",
     async () =>
@@ -1852,8 +1876,12 @@ exit 0
     pluginId: "accounts",
     dataDir,
   });
-  const add = async () => {
-    const { sessionId } = (await harness.callRpc("claude.start", null)) as {
+  const signIn = async (org?: string, id?: string) => {
+    tokenOrg = org;
+    const { sessionId } = (await harness.callRpc(
+      "claude.start",
+      id ? { id } : null,
+    )) as {
       sessionId: string;
     };
     let polled = { status: "pending", message: null as string | null };
@@ -1862,10 +1890,157 @@ exit 0
         polled = (await harness.callRpc("claude.poll", {
           sessionId,
         })) as typeof polled;
-        expect(polled.status).toBe("error");
+        expect(polled.status).not.toBe("pending");
       },
       { timeout: 5_000 },
     );
+    return polled;
+  };
+  const list = (refresh = false) =>
+    harness.callRpc("accounts.list", { provider: "claude-code", refresh });
+  const addAccount = async () => {
+    await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
+    await fs.writeFile(
+      status,
+      '{"loggedIn":true,"email":"a@example.com","orgId":"org"}',
+    );
+    await plugin(bb);
+    expect((await signIn("org")).status).toBe("complete");
+    const [{ id }] = (await list()) as { id: string }[];
+    return async () => {
+      expect((await signIn("org", id)).status).toBe("complete");
+    };
+  };
+  return { bb, harness, argsLog, status, signIn, list, addAccount };
+}
+
+it("Sign in again discards a late usage result from the old Claude login", async () => {
+  const { harness, addAccount, list } = await fakeClaudeSignIn();
+  const claude = await import("./src/claude.js");
+  let release = () => {};
+  const waiting = new Promise<void>((resolve) => (release = resolve));
+  const windows = [{ label: "Weekly limit", usedPercent: 17, resetsAt: null }];
+  vi.spyOn(claude, "claudeUsage")
+    .mockImplementationOnce(async () => {
+      await waiting;
+      return { windows: [], credits: null, loginEnded: true };
+    })
+    .mockResolvedValue({ windows, credits: null });
+  try {
+    const signInAgain = await addAccount();
+    const reload = list(true);
+    await signInAgain();
+    release();
+    expect(await reload).toMatchObject([{ localSignedOut: false }]);
+    await vi.waitFor(async () =>
+      expect(await list()).toMatchObject([{ windows, signedOut: false }]),
+    );
+  } finally {
+    release();
+    await harness.dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("Reload queued behind a limit check never rechecks a replacement login", async () => {
+  const { harness, addAccount, list } = await fakeClaudeSignIn();
+  const claude = await import("./src/claude.js");
+  let release = () => {};
+  const baseline = new Promise<null>(
+    (resolve) => (release = () => resolve(null)),
+  );
+  const providerId = "claude-code";
+  harness.sdk.stub("threads.get", async () =>
+    makeThreadResponse({ id: "t", providerId, executionTarget: "local" }),
+  );
+  try {
+    const signInAgain = await addAccount();
+    await list(true);
+    await harness.resolveProviderEnv(providerId, {
+      threadId: "t",
+      hostId: "h",
+    });
+    vi.spyOn(claude, "profileUsage").mockReturnValueOnce(baseline);
+    const windows = [
+      { label: "Weekly limit", usedPercent: 17, resetsAt: null },
+    ];
+    const reads = vi
+      .spyOn(claude, "claudeUsage")
+      .mockResolvedValue({ windows, credits: null });
+    const { errors } = await harness.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "t",
+        errorInfo: {
+          category: "rate-limit",
+          providerCode: null,
+          httpStatusCode: 429,
+        },
+      }),
+    );
+    expect(errors).toEqual([]);
+    const reload = list(true);
+    await signInAgain();
+    await vi.waitFor(async () =>
+      expect(await list()).toMatchObject([{ windows }]),
+    );
+    release();
+    await reload;
+    expect(reads).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    await harness.dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each(["h", "paired"])("Claude ignores old logins on %s", async (hostId) => {
+  const { harness, addAccount, list } = await fakeClaudeSignIn();
+  const providerId = "claude-code";
+  harness.sdk.stub("threads.get", async () =>
+    makeThreadResponse({ id: "t", providerId, executionTarget: "local" }),
+  );
+  const start = () =>
+    harness.resolveProviderEnv(providerId, { threadId: "t", hostId });
+  const expired = makeTurnFailedEvent({
+    threadId: "t",
+    errorInfo: {
+      category: "unauthorized",
+      providerCode: "authentication_failed",
+      httpStatusCode: 401,
+    },
+  });
+  const fail = async () => {
+    const { errors } = await harness.emitThreadEvent("turn.failed", expired);
+    expect(errors).toEqual([]);
+  };
+  try {
+    const signInAgain = await addAccount();
+    await start();
+    await signInAgain();
+    await fail();
+    expect(await list()).toMatchObject([{ localSignedOut: false }]);
+    await start();
+    await fail();
+    expect(await list()).toMatchObject([{ localSignedOut: true }]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+// A token in the shared settings.json leaves `claude auth status` with no org: Add stops after Step 1 and says why,
+// and only a real org mismatch says "same Claude account" (#4668).
+it("Claude Add says why it can't confirm the account instead of calling it a mismatch", async () => {
+  const { bb, harness, status, argsLog, signIn } = await fakeClaudeSignIn();
+  const add = async (org?: string) => {
+    const polled = await signIn(org);
+    expect(polled.status).toBe("error");
     return polled.message;
   };
   try {
@@ -1885,8 +2060,7 @@ exit 0
     expect(await add()).toBe(
       "Couldn't confirm which Claude account you approved. Try again.",
     );
-    tokenOrg = "org_other";
-    expect(await add()).toBe(
+    expect(await add("org_other")).toBe(
       "Both sign-ins must use the same Claude account. Start again.",
     );
     expect((await bb.storage.kv.get("accounts:v1")) ?? []).toEqual([]);

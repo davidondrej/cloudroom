@@ -82,7 +82,7 @@ import {
   checkUncensoredGate,
   type UncensoredGateState,
 } from "./UncensoredGateDialog";
-import { ModelInfoHoverTrigger } from "./ModelInfoHoverCard";
+import { ModelInfoHoverTrigger, shortTurnCredits } from "./ModelInfoHoverCard";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
   availableModelCount,
@@ -195,9 +195,28 @@ type ModelNavRow =
   | { kind: "more-toggle" };
 
 const FLASH_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
-const FLASH_1017 = "uncensored/deepseek-v4-1-flash-1017-uncensored";
 const QWEN4 = "uncensored/qwen4-35b-a3b-abliterated";
 const FLASH_1214_NEW_UNTIL = Date.parse("2026-12-21T22:00:00Z");
+
+const UNCENSORED_ROLE_TAGS: Record<string, string> = {
+  [FLASH_1214]: "Daily",
+  "uncensored/kimi-k3-1-pro-abliterated": "Deep cyber",
+  "uncensored/amazon-ergo-abliterated": "Cyber",
+  [QWEN4]: "Cheap",
+};
+
+function uncensoredMetaTag(
+  modelId: string,
+  modelInfo: ModelInfo | undefined,
+  fallback?: string,
+): string | undefined {
+  const role = UNCENSORED_ROLE_TAGS[modelId];
+  const cost = modelInfo?.creditsPer1M
+    ? shortTurnCredits(modelInfo.creditsPer1M)
+    : null;
+  if (role && cost) return `${role} · ${cost}`;
+  return role ?? cost ?? fallback;
+}
 
 export function buildModelNavRows({
   modelOptions,
@@ -758,13 +777,13 @@ export function ModelReasoningPicker({
       mostUsed,
     });
     if (!uncensored || isSearching) return rows;
-    // Apply after personal favorites, without changing the catalog default or selection.
+    // Pin DeepSeek 1214 (default) first and keep Qwen4 last.
     const rank = (row: ModelNavRow) => {
       if (row.kind === "more-toggle") return 0;
       if (!row.option.value) return -2;
-      if (row.option.value === newModelId) return -1;
+      if (row.option.value === FLASH_1214) return -1;
       if (row.option.value === QWEN4) return 2;
-      return row.option.value === FLASH_1017 ? 1 : 0;
+      return 0;
     };
     return rows.sort((a, b) => rank(a) - rank(b));
   }, [
@@ -774,7 +793,6 @@ export function ModelReasoningPicker({
     isSearching,
     showMoreModels,
     uncensored,
-    newModelId,
   ]);
 
   const highlightedIndex =
@@ -1662,7 +1680,15 @@ export function ModelReasoningPicker({
                                   activeBrandPrefix,
                                 )}
                                 qualifier={option.routeProviderId}
-                                parameterCount={option.parameterCount}
+                                parameterCount={
+                                  uncensored
+                                    ? uncensoredMetaTag(
+                                        option.value,
+                                        option.modelInfo,
+                                        option.parameterCount,
+                                      )
+                                    : option.parameterCount
+                                }
                                 isNew={option.value === newModelId}
                                 modelInfo={option.modelInfo}
                                 local={option.localOnly === true}
@@ -1762,6 +1788,16 @@ export function ModelReasoningPicker({
                     <Icon name="Download" className="size-3.5 shrink-0" aria-hidden />
                     <span>Download local model…</span>
                   </button>
+                ) : null}
+
+                {uncensored &&
+                !lockModelSelection &&
+                !activeModelIsLoading &&
+                hasActiveModelOptions ? (
+                  <div className="shrink-0 border-t border-foreground/[0.07] px-3 py-2 text-[11px] leading-snug text-subtle-foreground">
+                    Billed in Cloud Credits · Use Claude or Codex for everyday
+                    work on your own plan.
+                  </div>
                 ) : null}
 
                 {lockModelSelection || activeModelIsLoading ? null : (

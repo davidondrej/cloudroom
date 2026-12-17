@@ -934,7 +934,14 @@ export function parseOperationEvent(
     }
 
     case "system/operation": {
-      if (HIDDEN_OPERATIONS.has(event.operation)) return null;
+      // A failed Teleport to Local is the user's only sign the move didn't happen (#3565); its handoff seed stays hidden.
+      // A crash notice appends the raw error (paths, stderr), so it shows fixed text; declined, expired, and other
+      // notices are fixed server text and show as written. Raw details stay in the server log.
+      const failedTeleportLocal =
+        event.operation === THREAD_TELEPORT_LOCAL_OPERATION &&
+        event.status === "failed";
+      if (HIDDEN_OPERATIONS.has(event.operation) && !failedTeleportLocal)
+        return null;
       const status = operationRowStatus(event.status);
       const isOwnership = event.operation === "ownership_change";
       const parsedOwner =
@@ -954,7 +961,11 @@ export function parseOperationEvent(
         typeof event.metadata?.branch === "string"
           ? event.metadata.branch
           : undefined;
-      const msg = event.message.trim();
+      const msg =
+        failedTeleportLocal &&
+        event.message.startsWith("Cloudroom couldn't move this thread to Local.")
+          ? "Teleport to Local failed. Try again, or check the app logs."
+          : event.message.trim();
       const parts = [
         msg.length > 0 && msg !== title ? msg : undefined,
         branch ? `Branch: ${branch}` : undefined,

@@ -4058,19 +4058,24 @@ describe("acp bridge", () => {
     expect(secondDone).toMatchObject({ status: "completed" });
   });
 
-  it("fails an Antigravity turn whose reply is Google's account check, as a plain error", async () => {
+  it.each([
+    { again: "", status: "failed", reply: "" },
+    { again: "again:pong", status: "completed", reply: "pong" },
+  ])("resends a message Google's account check refused once, then fails as a plain error: %o", async ({ again, status, reply }) => {
     const { providerThreadId } = await startThread({ dialectId: "antigravity" });
     await waitForResponse(
       sendTurnRequest("turn/start", providerThreadId, {
-        input: [{ type: "text", text: "reply:\n⚠ Verification Required\n", mentions: [] }],
+        input: [{ type: "text", text: `reply:\n⚠ Verification Required\n${again}`, mentions: [] }],
       }),
     );
 
-    expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
-    expect(agentMessageTexts().join("")).not.toContain("Verification");
-    const error = threadEventsOfType("provider/error").at(-1);
-    expect(error).toMatchObject({ detail: "Verification Required" });
-    expect(error).not.toHaveProperty("errorInfo");
+    expect(await waitForTurnCompleted()).toMatchObject({ status });
+    expect(agentMessageTexts().join("")).toBe(reply);
+    expect(threadEventsOfType("turn/input/accepted")).toHaveLength(1);
+    const errors = threadEventsOfType("provider/error");
+    expect(errors).toHaveLength(status === "failed" ? 1 : 0);
+    if (errors[0]) expect(errors[0]).toMatchObject({ detail: "Verification Required" });
+    if (errors[0]) expect(errors[0]).not.toHaveProperty("errorInfo");
   });
 
   it.each([{ providerId: "acp-omp" }, { providerId: undefined }])(
@@ -5276,6 +5281,32 @@ describe("acp bridge", () => {
     expect(contextWindowDeltasFor(forkThreadId)).toEqual([
       { used: 12_345, size: 200_000 },
     ]);
+  });
+
+  it("emits cumulative Antigravity token usage from session/prompt results", async () => {
+    const usage = { inputTokens: 1000, outputTokens: 35, cachedReadTokens: 200, cachedWriteTokens: 0, thoughtTokens: 5, totalTokens: 1235 };
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      envVars: { FAKE_ACP_PROMPT_USAGE: JSON.stringify(usage) },
+    });
+    for (const [idx, text] of (["first", "second"] as const).entries()) {
+      await waitForResponse(sendTurnRequest("turn/start", providerThreadId, { input: [{ type: "text", text, mentions: [] }] }));
+      await waitFor(() => (threadEventsOfType("turn/completed").length >= idx + 1 ? true : undefined), "turn/completed");
+    }
+    const events = threadEventsOfType("thread/tokenUsage/updated");
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      tokenUsage: {
+        last: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 35, totalTokens: 1235 },
+        total: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 35, totalTokens: 1235 },
+      },
+    });
+    expect(events[1]).toMatchObject({
+      tokenUsage: {
+        last: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 35, totalTokens: 1235 },
+        total: { inputTokens: 2400, cachedInputTokens: 400, outputTokens: 70, totalTokens: 2470 },
+      },
+    });
   });
 
   it("forwards context usage reported during session/load", async () => {

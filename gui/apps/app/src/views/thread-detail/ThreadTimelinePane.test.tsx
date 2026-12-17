@@ -13,7 +13,7 @@ const scanState = vi.hoisted(() => ({
     status: "starting" | "active" | "idle";
   } | null,
   workflowScan: null as Record<string, unknown> | null,
-  primaryHostPlatform: null as HostPlatform | null,
+  primaryHostPlatform: null as HostPlatform | null | undefined,
 }));
 
 vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => {
@@ -39,7 +39,7 @@ vi.mock("@/hooks/queries/system-queries", async (importOriginal) => {
       scanState.thread !== null
         ? {
             data:
-              options?.enabled === false
+              scanState.primaryHostPlatform === undefined
                 ? undefined
                 : { primaryHostPlatform: scanState.primaryHostPlatform },
           }
@@ -142,7 +142,7 @@ it("forwards pane callbacks to the timeline and conversation outline", () => {
 async function show(
   status: "active" | "idle",
   workflowScan: Record<string, unknown>,
-  primaryHostPlatform: HostPlatform | null,
+  primaryHostPlatform?: HostPlatform | null,
 ) {
   cleanup();
   scanState.thread = {
@@ -187,23 +187,34 @@ it("shows repos-only Cyber scan progress copy off macOS and keeps macOS copy on 
   ).toBeDefined();
   expect(screen.queryByText(/plus this computer/)).toBeNull();
 
-  // Older metadata without `computerChecks`: falls back to the host's platform, defaulting to macOS when unknown.
+  // Older metadata without `computerChecks` falls back to the host's platform.
   await show("idle", { stage: "patterns", kind: "cyber", chats: 0 }, "win32");
   expect(
     screen.getByText("checked · computer checks are Mac only"),
   ).toBeDefined();
 
-  await show("idle", { stage: "patterns", kind: "cyber", chats: 2 }, null);
+  await show("idle", { stage: "patterns", kind: "cyber", chats: 2 }, "darwin");
   expect(screen.getByText("checked, plus this computer")).toBeDefined();
 
-  // macOS keeps the computer + repos copy.
+  // A saved Mac scan keeps the computer + repos copy.
   await show(
     "active",
     { stage: "finding", kind: "cyber", computerChecks: true },
-    "darwin",
+    "win32",
   );
   expect(screen.getByText(/checking your computer and repos/)).toBeDefined();
   expect(screen.getByText("Checking your computer")).toBeDefined();
+});
+
+it("avoids claiming computer checks for legacy Cyber scans with an unknown host (#3758)", async () => {
+  await show("active", { stage: "finding", kind: "cyber" });
+  expect(screen.getByText(/checking your repos/)).toBeDefined();
+  expect(screen.getByText("Checking your repos")).toBeDefined();
+
+  await show("idle", { stage: "done", kind: "cyber", chats: 2 }, "unknown");
+  expect(
+    screen.getByText("checked · computer checks are Mac only"),
+  ).toBeDefined();
 });
 
 it("keeps a finished scan's card Done during follow-up turns, live while the scan runs (#4220)", async () => {

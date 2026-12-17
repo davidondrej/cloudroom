@@ -55,6 +55,20 @@ case "${XDG_CONFIG_HOME-}" in /Users/*|/Volumes/*) [ -e "$XDG_CONFIG_HOME" ] || 
 case "${GH_CONFIG_DIR-}" in /Users/*|/Volumes/*) [ -e "$GH_CONFIG_DIR" ] || unset GH_CONFIG_DIR ;; esac
 unset _cloudroom_parent _cloudroom_dir _cloudroom_x _cloudroom_login
 "#;
+/// Deno runs NODE_OPTIONS preloads too, and a denied permission makes these calls throw before the user's code runs.
+/// Unless Deno grants each one the preload uses (the memory info, CLAUDECODE, with it both aliases, and each key whose
+/// alias is set), the whole preload is skipped: no caps and no keys, never half of them (#3628). Node never sets
+/// `process.versions.deno`.
+macro_rules! node_deno {
+    () => {
+        r#"if (process.versions.deno) {
+  const granted = (descriptor) => globalThis.Deno?.permissions?.querySync?.(descriptor)?.state === 'granted';
+  if (!granted({ name: 'sys', kind: 'systemMemoryInfo' }) || !granted({ name: 'env', variable: 'CLAUDECODE' })) return;
+  if (process.env.CLAUDECODE && !['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].every((name) => granted({ name: 'env', variable: 'CLOUDROOM_APP_' + name }) && (!('CLOUDROOM_APP_' + name in process.env) || granted({ name: 'env', variable: name })))) return;
+}
+"#
+    };
+}
 /// Like BASH_ENV, gives the Anthropic keys back once to Node that Claude starts without a shell, such as an MCP server,
 /// unless its own settings set one (#1340).
 macro_rules! node_keys {
@@ -80,13 +94,14 @@ macro_rules! node_memory {
 "#
     };
 }
-const NODE_KEYS: &str = concat!(node_memory!(), node_keys!());
+const NODE_KEYS: &str = concat!(node_deno!(), node_memory!(), node_keys!());
 /// A container's `os.cpus()` lists every host CPU, and tools such as Next.js start a worker per CPU. Older Node (20.19,
 /// 22.4) ignores the quota in `os.availableParallelism()` too, so with a readable quota both return min(current count,
 /// quota) on each call (#2583). Without one (`node --permission` can't read it), `os.cpus()` keeps the count from
 /// startup as before. It restores the keys itself, without requiring keys.cjs: `node --permission` may read only the
 /// preload it was given (#2225).
 const NODE_CPUS: &str = concat!(
+    node_deno!(),
     r#"const os = require('node:os'), cpus = os.cpus, parallelism = os.availableParallelism, usable = parallelism?.();
 let quota;
 try { const [max, period] = require('node:fs').readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').split(' ').map(Number); quota = Math.max(1, Math.ceil(max / period)); } catch {}
@@ -1071,6 +1086,56 @@ BASH_ENV=$HOME/hook.sh exec bash -c 'printf %s "${FOO-unset}"'"#;
                     .output()
                     .unwrap();
                 assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{file}");
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deno_runs_the_preload_only_with_each_access_it_uses() {
+        // A stub plays Deno: it grants only the listed permissions ('*' for all), and the memory info throws when
+        // denied, as without --allow-sys. Missing any access the preload uses skips all of it, so no keys come back;
+        // scoped grants run it as before. Node ignores a user's `Deno` global (#3628).
+        let dir = std::env::temp_dir().join(format!("node-deno-test-{}", std::process::id()));
+        write_helpers(&dir).unwrap();
+        let stub = dir.join("deno.cjs");
+        let deno = "process.versions.deno = '2';";
+        let script = "process.stdout.write(`${process.env.ANTHROPIC_API_KEY}|${process.env.CLOUDROOM_APP_ANTHROPIC_API_KEY}`)";
+        for (setup, granted, expected) in [
+            (deno, "", "undefined|app"),
+            (deno, "env:*", "undefined|app"),
+            (
+                deno,
+                "sys:systemMemoryInfo env:CLAUDECODE env:ANTHROPIC_API_KEY env:CLOUDROOM_APP_ANTHROPIC_API_KEY",
+                "undefined|app",
+            ),
+            (deno, "sys:systemMemoryInfo env:*", "app|undefined"),
+            (
+                deno,
+                "sys:systemMemoryInfo env:CLAUDECODE env:ANTHROPIC_API_KEY env:CLOUDROOM_APP_ANTHROPIC_API_KEY env:CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN",
+                "app|undefined",
+            ),
+            ("globalThis.Deno = {};", "", "app|undefined"),
+            ("globalThis.Deno = null;", "", "app|undefined"),
+        ] {
+            fs::write(&stub, format!("{setup}\nconst os = require('node:os'), ok = ({{ name, kind, variable }}) => [`${{name}}:*`, `${{name}}:${{kind ?? variable}}`].some((key) => ' {granted} '.includes(` ${{key}} `));\nif (process.versions.deno) globalThis.Deno = {{ permissions: {{ querySync: (descriptor) => ({{ state: ok(descriptor) ? 'granted' : 'prompt' }}) }} }};\nif (process.versions.deno && !ok({{ name: 'sys', kind: 'systemMemoryInfo' }})) process.constrainedMemory = os.totalmem = () => {{ throw new Error('NotCapable'); }};")).unwrap();
+            for file in ["cpus.cjs", "keys.cjs"] {
+                let output = std::process::Command::new("node")
+                    .args(["-r", &stub.display().to_string()])
+                    .args(["-r", &dir.join(file).display().to_string()])
+                    .args(["-e", script])
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    .env("CLAUDECODE", "1")
+                    .env("CLOUDROOM_APP_ANTHROPIC_API_KEY", "app")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    expected,
+                    "{file} {setup} {granted}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
         }
         let _ = fs::remove_dir_all(dir);
