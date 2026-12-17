@@ -9,8 +9,9 @@ import { resolveOpenCodeNativeRoots } from "./native-roots/opencode.js";
 const PLUGIN_ID = "provider-acp";
 
 // Hermes v0.23.6, the same pin as web/sandbox-image.sh. To bump: take a release
-// at least 48 hours old, then update this commit and both installer SHA-256s
-// (`curl -fsSL <url> | sha256sum`).
+// at least 48 hours old, then update HERMES_VERSION, HERMES_COMMIT, and both
+// installer SHA-256s (`curl -fsSL <url> | sha256sum`).
+const HERMES_VERSION = "0.23.6";
 const HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
 const HERMES_SCRIPTS_URL = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts`;
 
@@ -292,6 +293,7 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     signInCommand: "hermes model",
     installUrl: "https://hermes-agent.nousresearch.com",
     minimumVersion: "0.23.6",
+    pinnedVersion: HERMES_VERSION,
     installer: {
       scriptUrl: `${HERMES_SCRIPTS_URL}/install.sh`,
       scriptSha256:

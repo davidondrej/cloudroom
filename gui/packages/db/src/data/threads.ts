@@ -508,8 +508,8 @@ export interface ListThreadsOptions {
   providerId?: string;
   executionTarget?: "local" | "cloud";
   pinned?: boolean;
-  /** Newest first, by last update or by creation. Omitted keeps the app's order. */
-  sort?: "updated" | "created";
+  /** Newest first, by last update or by creation, or ID descending. Omitted keeps the app's order. */
+  sort?: "updated" | "created" | "id";
   projectId?: string;
   environmentId?: string;
   archived?: boolean;
@@ -522,6 +522,8 @@ export interface ListThreadsOptions {
   originPluginId?: string;
   limit?: number;
   offset?: number;
+  /** Only threads whose ID sorts before this one: with `sort: "id"`, each page seeks on the primary key (#4656). */
+  beforeId?: string;
   includeHidden?: boolean;
   includeMentionableHidden?: boolean;
   hostId?: string;
@@ -918,6 +920,9 @@ function buildListThreadsOrderBy(options: ListThreadsOptions) {
   }
   if (options.sort === "created") {
     return [desc(threads.createdAt), desc(threads.id)];
+  }
+  if (options.sort === "id") {
+    return [desc(threads.id)];
   }
   if (options.archived === true) {
     return [desc(threads.archivedAt), desc(threads.id)];
@@ -1711,8 +1716,20 @@ export function listThreadsWithPendingInteractionState(
   db: DbConnection,
   options: ListThreadsOptions,
 ): ThreadWithPendingInteractionState[] {
+  const filters = and(...buildListThreadsFilters(options));
   let query = threadWithPendingInteractionBaseQuery(db)
-    .where(and(...buildListThreadsFilters(options)))
+    .where(
+      options.sort === "id"
+        ? // Unary + keeps a filter's own index (archived, status) from serving the page, which would sort every match
+          // on every page: only the ID seek does (#4656).
+          and(
+            options.beforeId !== undefined
+              ? lt(threads.id, options.beforeId)
+              : undefined,
+            sql`+(${filters})`,
+          )
+        : filters,
+    )
     .orderBy(...buildListThreadsOrderBy(options))
     .$dynamic();
   if (options.limit !== undefined) {

@@ -1,7 +1,8 @@
-import type { RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { EditorContent, type Editor } from "@tiptap/react";
 import { COARSE_POINTER_TEXT_BASE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import type { LiveText } from "@/lib/live-voice";
 import {
   PromptMentionLinkContext,
   type PromptMentionLinkResolver,
@@ -22,8 +23,36 @@ export function blurPromptEditor(editor: Editor | null | undefined): void {
   window.getSelection()?.removeAllRanges();
 }
 
+/** What live voice heard so far, below the draft. Gray words may still change. */
+function LiveVoiceText({
+  text: { settled, changing },
+  isAlone,
+}: {
+  text: LiveText;
+  isAlone: boolean;
+}) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    const box = ref.current?.parentElement;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [settled, changing]);
+  return (
+    <p
+      ref={ref}
+      className={cn(
+        "col-start-1 whitespace-pre-wrap break-words leading-[1.7]",
+        isAlone && "row-start-1",
+      )}
+    >
+      {settled && `${settled} `}
+      <span className="text-subtle-foreground">{changing}</span>
+    </p>
+  );
+}
+
 export function ComposerEditorSlot({
   editor,
+  liveText,
   scrollContainerRef,
   inputLocked,
   isCompactLayout,
@@ -35,6 +64,7 @@ export function ComposerEditorSlot({
   resolveMentionLink,
 }: {
   editor: Editor | null;
+  liveText: LiveText | null | undefined;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   inputLocked: boolean;
   isCompactLayout: boolean;
@@ -81,7 +111,7 @@ export function ComposerEditorSlot({
               // Keep editor focus/selection stable; the click handler focuses it.
               onMouseDown={(event) => event.preventDefault()}
               onClick={onPlaceholderHintClick}
-              className="pointer-events-auto relative ml-3 rounded-full border border-border px-2 py-0.5 text-sm text-muted-foreground before:absolute before:-inset-x-2 before:-inset-y-3 before:content-['']"
+              className="pointer-events-auto relative block rounded-lg bg-foreground/5 px-2 py-0.5 text-xs font-medium text-subtle-foreground before:absolute before:-inset-x-2 before:-inset-y-3 before:content-['']"
             >
               {placeholderHint}
             </button>
@@ -106,6 +136,9 @@ export function ComposerEditorSlot({
           className={cn(
             "col-start-1 row-start-1 h-full min-h-full",
             isCompactLayout && "flex items-center",
+            // Phones, for Safari: shrink back after a suggestion is used, and keep the caret before the grey text.
+            !isCompactLayout && "pointer-coarse:grid pointer-coarse:h-auto pointer-coarse:min-h-0 pointer-coarse:grid-cols-[minmax(0,1fr)] pointer-coarse:[&_.ProseMirror]:min-h-0",
+            "pointer-coarse:[&_.ProseMirror_p.is-editor-empty:first-child::before]:absolute",
             "[&_.ProseMirror]:min-h-full [&_.ProseMirror]:leading-[1.7] [&_.ProseMirror]:outline-none",
             "[&_.ProseMirror_p]:m-0",
             "[&_.ProseMirror_blockquote]:my-1 [&_.ProseMirror_blockquote]:border-l-2 [&_.ProseMirror_blockquote]:border-surface-selected-border [&_.ProseMirror_blockquote]:pl-3 [&_.ProseMirror_blockquote]:text-muted-foreground",
@@ -127,6 +160,9 @@ export function ComposerEditorSlot({
           )}
         />
       </PromptMentionLinkContext.Provider>
+      {liveText ? (
+        <LiveVoiceText text={liveText} isAlone={editor?.isEmpty !== false} />
+      ) : null}
     </div>
   );
 }

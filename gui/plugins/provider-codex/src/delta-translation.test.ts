@@ -16,6 +16,7 @@ import {
 import {
   applyCodexRateLimitUpdate,
   codexMcpStartupReason,
+  codexPluginMcpWarning,
   createCodexEventTranslationState,
 } from "./delta-translation.js";
 import {
@@ -2312,6 +2313,27 @@ describe("codex error and warning translation", () => {
       /SECRET|pw@/,
     );
     expect(readyEvents).toEqual([]);
+  });
+
+  it("names OpenAI plugins with plain ids in one shared MCP warning", () => {
+    expect(
+      codexPluginMcpWarning([
+        "codex-security@openai-curated",
+        "data@openai-curated",
+        "https://user:pw@evil@openai-x",
+      ]),
+    ).toEqual(
+      expect.objectContaining({
+        kind: "provider.warning",
+        summary:
+          "Some OpenAI plugins in Codex (codex-security, data) could not start their tools.",
+      }),
+    );
+    expect(codexPluginMcpWarning(["bad name@openai-x"])).toEqual(
+      expect.objectContaining({
+        summary: "Some OpenAI plugins in Codex could not start their tools.",
+      }),
+    );
   });
 
   it("tells a missing MCP error from an access-denied or unrecognized one", () => {

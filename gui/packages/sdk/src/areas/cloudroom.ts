@@ -340,6 +340,8 @@ export interface CloudAutomation {
   runs: number;
   origin: "app" | "agent";
   created_at: string;
+  /** Its last change, edits and runs alike. */
+  updated_at?: string;
   /** The loop's project: its home for a project loop, else its thread's project. Null when the thread is gone. */
   project_id?: string | null;
   /** Each run starts a fresh Cloud thread in its own sandbox (ADR 0239). Missing until the website's 0069 update. */
@@ -754,7 +756,7 @@ export interface RoomImportResult {
 }
 
 export interface NativeSession {
-  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "t3code" | "conductor";
+  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "t3code" | "conductor";
   id: string;
   title: string;
   cwd: string;

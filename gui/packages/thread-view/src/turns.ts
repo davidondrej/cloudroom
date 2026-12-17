@@ -4,6 +4,7 @@ import {
   isBackgroundAgentTaskType,
   isLegacyDelegationToolCall,
   requireThreadEventScopeTurnId,
+  type AgentSwitch,
   type CompletedTurnDisplay,
 } from "@cloudroom/domain";
 import type {
@@ -18,6 +19,7 @@ import type { EventMeta, ThreadEventWithMeta } from "./events.js";
 import {
   ANTIGRAVITY_QUOTA_USED_UP,
   PROVIDER_AUTH_FAILED_TITLE,
+  agentSwitchTitle,
   googleVerifyLink,
   isPlanLimitReply,
   OUTAGE_TITLE,
@@ -29,6 +31,7 @@ export interface AssembleTimelineArgs {
   rows: TimelineSourceRow[];
   events: readonly ThreadEventWithMeta[];
   parentByRow: ReadonlyMap<TimelineSourceRow, string>;
+  referencedParents: ReadonlySet<string>;
   legacyAssistantIds: ReadonlySet<string>;
   completedTurnDisplay: CompletedTurnDisplay;
   includeNestedRows: boolean;
@@ -57,6 +60,14 @@ function isRetryRow(row: TimelineRow): boolean {
 
 function isErrorRow(row: TimelineRow): boolean {
   return row.kind === "system" && row.systemKind === "error";
+}
+
+function agentSwitchOf(row: TimelineRow | undefined): AgentSwitch | undefined {
+  return row?.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change"
+    ? row.agentSwitch
+    : undefined;
 }
 
 function isTerminalRow(row: TimelineSourceRow): boolean {
@@ -139,6 +150,32 @@ function appendRow(target: TimelineRow[], row: TimelineRow): void {
     target[target.length - 1] = row;
     return;
   }
+  // Picks with no turn in between are one change, and picking the old model again is none.
+  const earlier = agentSwitchOf(prev);
+  const later = agentSwitchOf(row);
+  if (earlier && later) {
+    target.pop();
+    const agentSwitch = { from: earlier.from, to: later.to };
+    const { from, to } = agentSwitch;
+    if (from.providerId !== to.providerId || from.model !== to.model) {
+      target.push({
+        ...row,
+        title: agentSwitchTitle(agentSwitch),
+        agentSwitch,
+      } as TimelineRow);
+    }
+    return;
+  }
+  // The old model sums the chat up before the new one starts. Cloud reports that only once it is done.
+  if (
+    earlier &&
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind === "compaction"
+  ) {
+    target.splice(-1, 0, row);
+    return;
+  }
   if (
     prev &&
     isErrorOrQuotaReply(prev) &&
@@ -161,11 +198,11 @@ function appendAll(target: TimelineRow[], rows: readonly TimelineRow[]): void {
 
 // ── Step 1: Delegation Promotion & Nesting ───────────────────────────────────
 
-function nestDelegations(
-  rows: TimelineSourceRow[],
-  parentByRow: ReadonlyMap<TimelineSourceRow, string>,
-): TimelineSourceRow[] {
-  const referencedParents = new Set(parentByRow.values());
+function nestDelegations({
+  rows,
+  parentByRow,
+  referencedParents,
+}: AssembleTimelineArgs): TimelineSourceRow[] {
   const promoted: TimelineSourceRow[] = rows.map((row) => {
     if (
       row.kind === "work" &&
@@ -807,6 +844,8 @@ function markPlanLimitSwitches(
     string,
     NonNullable<TimelineNonOperationSystemRow["planLimitAccountSwitch"]>
   >();
+  /** Switches the limit's own row already shows. */
+  const markedSeqs = new Set<number>();
 
   for (const { event, meta } of switches) {
     if (event.type !== "system/operation") continue;
@@ -842,6 +881,7 @@ function markPlanLimitSwitches(
       // The first switch after a limit identifies its agent. Only the last stopped turn gets the takeover note.
       if (isPlanLimitRow(r) && !limitProviders.has(r.id)) limitProviders.set(r.id, from);
       if (r.kind === "system" && r.systemKind === "operation" && r.operationKind === "warning") continue;
+      if (agentSwitchOf(r)) continue;
       if (
         r.kind === "turn" &&
         flat.some(
@@ -862,6 +902,7 @@ function markPlanLimitSwitches(
       }
     }
     if (!before || !isPlanLimitRow(before)) continue;
+    markedSeqs.add(meta.seq);
     const first = marks.get(before.id)?.from ?? from;
     if (first === to) {
       marks.delete(before.id);
@@ -894,7 +935,9 @@ function markPlanLimitSwitches(
       };
     });
 
-  return applyMarks(rows);
+  return applyMarks(rows).filter(
+    (r) => !agentSwitchOf(r) || !markedSeqs.has(r.sourceSeqEnd),
+  );
 }
 
 // ── Main Assembly Pipeline ───────────────────────────────────────────────────
@@ -902,7 +945,7 @@ function markPlanLimitSwitches(
 export function assembleTimelineRows(
   args: AssembleTimelineArgs,
 ): TimelineRow[] {
-  const rootRows = nestDelegations(args.rows, args.parentByRow);
+  const rootRows = nestDelegations(args);
 
   const clientReqMeta = new Map<string, EventMeta>();
   const turnsById = new Map<string, TurnBucket>();
@@ -1044,6 +1087,20 @@ export function assembleTimelineRows(
         ) {
           earliestExternalBoundary = first;
         }
+      }
+    }
+  }
+
+  // A turn asked for before a model switch runs on the old model, even when it starts after it.
+  for (const draft of drafts) {
+    if (draft.kind === "turn" || !agentSwitchOf(draft.row)) continue;
+    for (const turn of drafts) {
+      if (
+        turn.kind === "turn" &&
+        turn.sourceSeqStart > draft.sourceSeqStart &&
+        turnsById.get(turn.turnId)!.sourceSeqStart < draft.row.sourceSeqStart
+      ) {
+        draft.sourceSeqStart = turn.sourceSeqStart + 0.5;
       }
     }
   }

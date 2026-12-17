@@ -39,7 +39,6 @@ import {
 } from "../queries/query-keys";
 import { allThreadDefaultExecutionOptionsQueryKeyPrefix } from "../queries/thread-default-execution-options-query";
 import type { QueryClientArg } from "../cache-effect-types";
-import { clearCachedModelCatalogs } from "@/lib/model-catalog-cache";
 import { bumpAllDiffPatchEvictionGenerations } from "./environment-diff-patch-cache-owner";
 import { invalidateSystemVersion } from "./system-version-cache-owner";
 import {
@@ -158,15 +157,6 @@ export function invalidateGeneralSettingsDependencies({
       allThreadTimelineQueryKeyPrefix(),
       allThreadTimelineTurnSummaryDetailsQueryKeyPrefix(),
     ],
-  });
-}
-
-export function resetModelCatalogsAfterStreamerModeChange({
-  queryClient,
-}: QueryClientArg): Promise<void> {
-  clearCachedModelCatalogs();
-  return queryClient.resetQueries({
-    queryKey: allSystemExecutionOptionsQueryKeyPrefix(),
   });
 }
 

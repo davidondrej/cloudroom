@@ -171,6 +171,9 @@ describe("useVoiceInput", () => {
     expect(unsentIn("t1")).toMatchObject([{ status: "failed" }]);
     expect(appToast.error).not.toHaveBeenCalled();
 
+    // The thread was still loading when the recording stopped, so its send did nothing yet. It has loaded since.
+    const loadedSend = vi.fn(async () => true);
+    voice.rerender({ threadId: "t1", send: loadedSend });
     vi.mocked(transcribeVoiceInput).mockResolvedValue({
       text: "ship it",
       source: "primary",
@@ -180,33 +183,42 @@ describe("useVoiceInput", () => {
       await vi.runAllTimersAsync();
     });
     expect(originDraftText()).toBe("ship it");
-    expect(voice.send).toHaveBeenCalledOnce();
+    expect(loadedSend).toHaveBeenCalledOnce();
+    expect(voice.send).not.toHaveBeenCalled();
     expect(unsentIn("t1")).toEqual([]);
     expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
   });
 
-  it("a late retry adds its text after what the user typed since, and never sends it half-written", async () => {
-    const voice = renderThreadVoice();
+  it.each([
+    ["message box", false, { status: 502, body: { retryable: true } }],
+    // The server restarted and lost the job.
+    ["inline edit", true, { status: 404, code: "voice_job_not_found" }],
+  ])("a late retry in the %s adds its text after what the user typed since, and never sends it half-written", async (_where, inline, error) => {
+    const voice = renderThreadVoice({ inline });
     vi.mocked(transcribeVoiceInput)
       .mockRejectedValueOnce(
-        Object.assign(new Error("Unavailable"), {
-          status: 502,
-          retryable: false,
-          body: { retryable: true },
-        }),
+        Object.assign(new Error("Unavailable"), { ...error, retryable: false }),
       )
       .mockResolvedValueOnce({ text: "ship it", source: "primary" });
     await recordAndSend(voice);
     expect(unsentIn("t1")).toMatchObject([{ status: "retrying" }]);
-    getPromptDraftAccessor(ORIGIN).setDraft({
-      ...emptyPromptDraftState(),
-      text: "half a thou",
-    });
+    // What the user types in an inline edit never reaches the thread's stored draft.
+    if (!inline) {
+      getPromptDraftAccessor(ORIGIN).setDraft({
+        ...emptyPromptDraftState(),
+        text: "half a thou",
+      });
+    }
     await act(() => vi.advanceTimersByTimeAsync(5_000));
-    expect(originDraftText()).toBe("half a thou ship it");
+    expect(unsentIn("t1")).toEqual([]);
     expect(voice.send).not.toHaveBeenCalled();
     expect(voice.promptBox.submit).not.toHaveBeenCalled();
-    expect(voice.promptBox.insertTextAtCursor).not.toHaveBeenCalled();
+    if (inline) {
+      expect(voice.promptBox.insertTextAtCursor).toHaveBeenCalledWith("ship it", { atEnd: true });
+    } else {
+      expect(originDraftText()).toBe("half a thou ship it");
+      expect(voice.promptBox.insertTextAtCursor).not.toHaveBeenCalled();
+    }
   });
 
   it.each(["closes", "moves to another thread"])(
@@ -594,20 +606,29 @@ describe("useVoiceInput", () => {
     expect(deleteVoiceRecording).toHaveBeenCalledWith(9_001);
   });
 
-  it("a failure a retry can't fix says why at once and isn't retried, and Try again still works", async () => {
+  it.each([
+    [
+      "a plan limit",
+      { status: 429, body: { retryable: false } },
+      "You've used all 10 free voice clips",
+    ],
+    [
+      "a rejected OpenAI key",
+      { status: 502, code: "ai_service_auth_required", body: {} },
+      "Incorrect API key provided",
+    ],
+  ])("%s says why at once and isn't retried, and Try again still works", async (_case, error, reason) => {
     const voice = renderThreadVoice();
     vi.mocked(transcribeVoiceInput).mockRejectedValueOnce(
-      Object.assign(new Error("HTTP 429: You've used all 10 free voice clips"), {
-        status: 429,
-        body: { retryable: false },
+      Object.assign(new Error(`HTTP ${error.status}: ${reason}`), {
+        ...error,
+        retryable: false,
       }),
     );
     await recordAndSend(voice);
     await act(() => vi.advanceTimersByTimeAsync(100_000));
     expect(transcribeVoiceInput).toHaveBeenCalledOnce();
-    expect(unsentIn("t1")).toMatchObject([
-      { status: "failed", reason: "You've used all 10 free voice clips" },
-    ]);
+    expect(unsentIn("t1")).toMatchObject([{ status: "failed", reason }]);
     await act(async () => {
       retryVoice(1_763_731_200_000);
       await Promise.resolve();
@@ -662,16 +683,22 @@ function renderThreadVoice({ inline = false } = {}) {
     current: promptBox,
   };
   const hook = renderHook(
-    ({ threadId }) =>
+    ({ threadId, send: threadSend = send }) =>
       usePromptVoice(
         promptBoxRef,
         {
           draftScope: { ...ORIGIN, threadId },
           inline,
-          send: threadId === ORIGIN.threadId ? send : vi.fn(async () => true),
+          send:
+            threadId === ORIGIN.threadId ? threadSend : vi.fn(async () => true),
         },
       ),
-    { initialProps: { threadId: ORIGIN.threadId as string } },
+    {
+      initialProps: { threadId: ORIGIN.threadId } as {
+        threadId: string;
+        send?: typeof send;
+      },
+    },
   );
   return {
     ...hook,

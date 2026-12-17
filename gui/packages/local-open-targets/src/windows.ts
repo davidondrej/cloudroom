@@ -287,17 +287,44 @@ export const buildWindowsDefaultOpenInvocation = (args: WindowsOpenArgs) => {
 // Asked to open a directory with Invoke-Item, PowerShell invokes ShellExecute: an agent that swaps
 // a checked folder for an executable, script, or shortcut while PowerShell starts can run it.
 // Explorer's `/select` only selects items and never executes them.
+function explorerSelect(targetPath: string) {
+  const openPath = normalizeWindowsExplorerPath(targetPath);
+  const closingQuote = openPath.endsWith("\\") ? '\\"' : '"';
+  return {
+    openPath,
+    script: `Start-Process -FilePath explorer.exe -ArgumentList ('/select,"' + ${OPEN_PATH} + '${closingQuote}')`,
+  };
+}
+
 export const buildWindowsFileManagerOpenInvocation = (
   args: WindowsOpenArgs,
 ) => {
-  const openPath = normalizeWindowsExplorerPath(args.existingPath.path);
-  const closingQuote = openPath.endsWith("\\") ? '\\"' : '"';
-  return powerShell(
-    args.env,
-    openPath,
-    `Start-Process -FilePath explorer.exe -ArgumentList ('/select,"' + ${OPEN_PATH} + '${closingQuote}')`,
-  );
+  const { openPath, script } = explorerSelect(args.existingPath.path);
+  return powerShell(args.env, openPath, script);
 };
+
+// From WSL: powershell.exe comes from WSL's PATH, WSLENV passes it the path variable, and
+// -EncodedCommand keeps the script out of WSL's argument quoting.
+export function buildWslFileManagerOpenInvocation(
+  windowsPath: string,
+  env: NodeJS.ProcessEnv | undefined,
+): Invocation {
+  const { openPath, script } = explorerSelect(windowsPath);
+  return {
+    file: "powershell.exe",
+    args: [
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64"),
+    ],
+    env: {
+      ...env,
+      [PATH_VARIABLE]: openPath,
+      WSLENV: [env?.WSLENV, PATH_VARIABLE].filter(Boolean).join(":"),
+    },
+  };
+}
 
 export const buildWindowsTerminalOpenInvocation = (
   args: WindowsOpenArgs & { terminal: "windows-terminal" | "powershell" },
@@ -312,27 +339,31 @@ export const buildWindowsTerminalOpenInvocation = (
       : `Start-Process -FilePath powershell.exe -ArgumentList '-NoExit','-NoLogo' -WorkingDirectory ${LITERAL_OPEN_PATH}`,
   );
 
+// The item a file manager selects to show `existing`: a plain folder's first visible item, so the
+// folder's contents show, else the item itself (a file, a symlink, an empty or CLSID folder).
+export async function itemToSelect(existing: ExistingPath): Promise<string> {
+  if (existing.type !== "directory") return existing.path;
+  const info = await fs.lstat(existing.path).catch(() => null);
+  const plainFolder =
+    info !== null &&
+    info.isDirectory() &&
+    !info.isSymbolicLink() &&
+    !isWindowsClsidFolderName(windowsBaseName(existing.path));
+  const folder = plainFolder
+    ? await fs.realpath(existing.path).catch(() => null)
+    : null;
+  return (
+    (folder !== null ? await firstVisibleItem(folder) : null) ?? existing.path
+  );
+}
+
 async function windowsFileManagerInvocation(
   existing: ExistingPath,
   runtime: WorkspaceOpenTargetRuntime,
 ): Promise<Invocation> {
-  let target = existing.path;
-  if (existing.type === "directory") {
-    const info = await fs.lstat(existing.path).catch(() => null);
-    const plainFolder =
-      info !== null &&
-      info.isDirectory() &&
-      !info.isSymbolicLink() &&
-      !isWindowsClsidFolderName(windowsBaseName(existing.path));
-    const folder = plainFolder
-      ? await fs.realpath(existing.path).catch(() => null)
-      : null;
-    const item = folder !== null ? await firstVisibleItem(folder) : null;
-    if (item !== null) target = item;
-  }
   return buildWindowsFileManagerOpenInvocation({
     env: runtime.env,
-    existingPath: { path: target, type: "file" },
+    existingPath: { path: await itemToSelect(existing), type: "file" },
   });
 }
 

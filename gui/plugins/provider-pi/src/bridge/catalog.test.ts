@@ -56,6 +56,26 @@ describe("pi catalog child generations", () => {
     expect(second.models[0]?.isDefault).toBe(true);
     expect(readFileSync(spawnCounterPath, "utf8")).toBe("2");
   }, 60_000);
+
+  it("applies the readiness timeout and PI_TIMING=1 hint to catalog get_state (#183)", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "bb-pi-catalog-timeout-"));
+    tempDirs.push(workspace);
+    const extensionPath = join(workspace, "bb-extension.mjs");
+    writeFileSync(extensionPath, ROOM_PI_EXTENSION_SOURCE);
+
+    const script = `
+      process.stderr.write("warming slow-catalog-ext...\\n");
+      process.stdin.resume();
+      process.stdin.on("end", () => process.exit(0));
+    `;
+    process.env[PI_BRIDGE_COMMAND_ENV] = process.execPath;
+    process.env[PI_BRIDGE_ARGS_ENV] = JSON.stringify(["-e", script, "--"]);
+    process.env.ROOM_PI_BRIDGE_READINESS_TIMEOUT_MS = "1500";
+
+    await expect(getPiCatalog(workspace, extensionPath)).rejects.toThrow(
+      /Pi took more than 2 s to start\..*PI_TIMING=1.*warming slow-catalog-ext\.\.\./su,
+    );
+  }, 15_000);
 });
 
 describe("getSupportedThinkingLevels", () => {

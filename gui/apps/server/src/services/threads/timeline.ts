@@ -101,10 +101,10 @@ import {
   forgetLatestTimelineSelections,
   lookupLatestTimelineSelection,
   rememberLatestTimelineSelection,
+  type LatestTimelineSelectionLookup,
   type LatestTimelineSelectionMemoArgs,
   type StandardTimelineEventRowSelection,
   type ThreadTimelineEventSelectionStrategy,
-  type TimelineBudgetFloor,
 } from "./timeline-selection-memo.js";
 import {
   paginateTimelineRows,
@@ -962,7 +962,7 @@ function selectStandardTimelineEventRows(
   excludeDiagnosticEvents: boolean,
   maxSeq: number,
   contentCursor: TimelineContentCursor | undefined,
-  knownBudgetFloor: TimelineBudgetFloor | null,
+  lookup: LatestTimelineSelectionLookup | null,
   profile: ThreadTimelineBuildProfileAccumulator,
 ): StandardTimelineEventRowSelection {
   const decode: StoredEventDecoder = (row) =>
@@ -989,6 +989,7 @@ function selectStandardTimelineEventRows(
       "Timeline pagination cursor is no longer available",
     );
   }
+  const knownBudgetFloor = lookup?.budgetFloor ?? null;
   const budgetFloor =
     knownBudgetFloor === null
       ? findTimelineWindowBudgetFloorSequence(db, {
@@ -1033,6 +1034,7 @@ function selectStandardTimelineEventRows(
     "ordering-context-query",
     () =>
       getTimelineGroupingContext(db, {
+        dataVersion: lookup?.dataVersion,
         threadId: thread.id,
         sequenceStart: epochSequenceStart,
         maxSeq,
@@ -1355,7 +1357,7 @@ function buildThreadTimelineInternal(
     atOrBeforeSequence: snapshot.maxSeq,
     threadId: thread.id,
   });
-  const selectRows = (knownBudgetFloor: TimelineBudgetFloor | null) =>
+  const selectRows = (lookup: LatestTimelineSelectionLookup | null) =>
     selectStandardTimelineEventRows(
       db,
       thread,
@@ -1366,7 +1368,7 @@ function buildThreadTimelineInternal(
       !includeDiagnosticOperations,
       snapshot.maxSeq,
       contentCursor,
-      knownBudgetFloor,
+      lookup,
       profile,
     );
   const maxInlineOutputChars = options.maxInlineOutputChars;
@@ -1375,11 +1377,11 @@ function buildThreadTimelineInternal(
   }
   const memoArgs: LatestTimelineSelectionMemoArgs | null =
     options.page.kind === "latest" &&
-    !behindHead &&
     contentCursor === undefined &&
     maxInlineOutputChars !== null &&
     thread.status === "active"
       ? {
+          behindHead,
           epochSequenceStart: contextBoundarySeq ?? 0,
           eventBudget: options.eventBudget,
           excludeDiagnosticEvents: !includeDiagnosticOperations,
@@ -1404,7 +1406,7 @@ function buildThreadTimelineInternal(
       if (lookup.selection !== null) {
         return lookup.selection;
       }
-      const result = selectRows(lookup.budgetFloor);
+      const result = selectRows(lookup);
       rememberLatestTimelineSelection(db, memoArgs, lookup, result);
       return result.selection;
     },

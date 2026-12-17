@@ -908,10 +908,12 @@ function LoopRepoTag({
   projectId,
   label,
   github,
+  hidden,
 }: {
   projectId: string | null | undefined;
   label: string;
   github: string | null;
+  hidden: boolean;
 }) {
   return (
     <>
@@ -930,6 +932,9 @@ function LoopRepoTag({
         title={github ?? label}
       >
         {label}
+        {hidden ? (
+          <span className="text-subtle-foreground"> (hidden)</span>
+        ) : null}
       </AutomationMetadataItem>
     </>
   );
@@ -1817,7 +1822,9 @@ export function AutomationOverviewView({
   );
 
   const repoOf = (projectId: string | null | undefined, fallback?: string) => {
-    const project = templates?.projects?.find((item) => item.id === projectId);
+    const visible = templates?.projects?.find((item) => item.id === projectId);
+    const hidden = visible ? undefined : templates?.hiddenProjects?.find((item) => item.id === projectId);
+    const project = visible ?? hidden;
     const github = project?.github ?? null;
     return {
       label:
@@ -1826,6 +1833,7 @@ export function AutomationOverviewView({
         fallback ??
         (projectId === PERSONAL_PROJECT_ID ? "Personal" : "Other"),
       github,
+      hidden: hidden !== undefined,
     };
   };
   const dialogContext = (
@@ -1900,7 +1908,7 @@ export function AutomationOverviewView({
     const repo = repoOf(projectId, fallback);
     repos.set(id, {
       id,
-      label: repo.label,
+      label: repo.hidden ? `${repo.label} (hidden)` : repo.label,
       icon: repo.github ? "GithubLogo" : "Laptop",
       count: 1,
       title: repo.github ?? repo.label,
@@ -2469,11 +2477,16 @@ export function AutomationOverviewView({
         </ResourceCollectionViewport>
       ) : activeMode === "templates" && templates ? (
         <ResourceCollectionViewport scrollId="automations-templates">
-          <LoopTemplatesView
+          {/* Until the projects load, a card can't tell which repos run it, so it would wrongly offer Add. */}
+          {templates.projects === null ? (
+            <DelayedLoading>
+              <ResourceListState state="loading" message="Loading templates" />
+            </DelayedLoading>
+          ) : <LoopTemplatesView
             entries={entries}
             cloudRows={cloudRows}
             templates={templates}
-          />
+          />}
         </ResourceCollectionViewport>
       ) : emptyOverview && templates ? (
         <ResourceCollectionViewport scrollId="automations-empty-overview">

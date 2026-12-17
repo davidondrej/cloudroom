@@ -1458,6 +1458,8 @@ pub(super) async fn send_tell(
     let request = format!("tell_{key}");
     if under {
         revive(m, &id, &request, Some(&sender), true);
+    } else {
+        revive_failed_start(m, &id, &request, Some(&sender));
     }
     let told = if to_parent {
         "your parent thread"
@@ -1647,9 +1649,27 @@ pub(super) fn revive(
     sender: Option<&str>,
     unpause: bool,
 ) {
+    revive_if(m, id, request, sender, true, unpause);
+}
+
+/// A non-parent tell can still start again an agent whose start failed before any turn ran:
+/// repeating startup runs nothing twice, while `ProcessLost` revival stays restricted to senders above (#1629).
+pub(super) fn revive_failed_start(m: &Arc<Manager>, id: &str, request: &str, sender: Option<&str>) {
+    revive_if(m, id, request, sender, false, false);
+}
+
+fn revive_if(
+    m: &Arc<Manager>,
+    id: &str,
+    request: &str,
+    sender: Option<&str>,
+    process_lost: bool,
+    unpause: bool,
+) {
     let local = m.local.lock().unwrap();
     let lost = (local.sessions.get(id)).is_some_and(|s| {
-        let lost = s.state == SessionState::ProcessLost || s.failed_start().is_some();
+        let lost =
+            (process_lost && s.state == SessionState::ProcessLost) || s.failed_start().is_some();
         let parent_stop = unpause && s.queue_paused && s.agent_paused;
         !s.archived && ((lost && !s.queue_paused) || parent_stop)
     });

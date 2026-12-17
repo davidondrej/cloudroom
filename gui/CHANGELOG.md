@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 207
+
+A first agent for everyone (2026-12-17)
+
+### Changes
+
+- Every new install starts with a welcome agent, even without Claude or Codex, and you click one of its ideas to begin.
+- Import your chats from Cursor, OpenCode, and Antigravity CLI.
+- Sending a voice message works again.
+- When you switch the Director to another model, the old one sums up the chat first, so the new one knows where you left off.
+- Long threads with many file edits update faster and use less memory.
+- Streamer mode covers the names of custom models and keeps them in the picker.
+- Local models with a small context window leave room for your prompt.
+- Security fixes.
+
 ## 206
 
 Streamer mode hides your secrets (2026-12-17)

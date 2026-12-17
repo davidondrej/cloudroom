@@ -123,6 +123,31 @@ describe("createThreadTimelineCache", () => {
     expect(build).toHaveBeenCalledTimes(3);
     expect(cache.size).toBe(2);
   });
+
+  it("does not cache an in-flight build invalidated before it finishes", () => {
+    const cache = createThreadTimelineCache();
+    const sibling = vi.fn(() => makeResponse(1));
+    cache.getOrBuild("thr_y", "y", sibling);
+
+    const stale = makeResponse(2);
+    const fresh = makeResponse(1);
+    let calls = 0;
+    const build = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        cache.invalidateThread("thr_x");
+        return stale;
+      }
+      return fresh;
+    });
+
+    expect(cache.getOrBuild("thr_x", "x", build)).toBe(stale);
+    expect(cache.getOrBuild("thr_x", "x", build)).toBe(fresh);
+    expect(cache.getOrBuild("thr_x", "x", build)).toBe(fresh);
+    expect(cache.getOrBuild("thr_y", "y", sibling)).toBeDefined();
+    expect(build).toHaveBeenCalledTimes(2);
+    expect(sibling).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("buildThreadTimelineCacheKey", () => {

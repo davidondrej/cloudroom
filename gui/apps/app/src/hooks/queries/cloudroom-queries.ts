@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { experimental_streamedQuery, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
-import { COMPUTER_TITLE, deriveProjectNameFromPath, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { COMPUTER_TITLE, deriveProjectNameFromPath, isKnownModel, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import type { CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
 import type { ProjectSelectorSuggestions } from "@/components/pickers/ProjectSelector";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
@@ -9,6 +9,7 @@ import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
 import { relayConnectionError, OtherMacUnavailableError, viewingOtherMac } from "@/cloud/mac-connection";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { sdk } from "@/lib/sdk";
+import { noteModelNames } from "@/lib/model-catalog-cache";
 import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queries/query-keys";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { appToast } from "@/components/ui/app-toast";
@@ -389,6 +390,8 @@ export function useCloudroomThread(threadId: string, enabled: boolean) {
       throw new Error(typeof body?.message === "string" ? body.message : `Could not load the Cloud thread (HTTP ${response.status}).`);
     }
     const status = threadStatusSchema.parse(await response.json());
+    // The thread's model may no longer be listed, as when its early access ended.
+    if (status?.model && !isKnownModel(status.model)) noteModelNames([{ model: status.model, displayName: status.model }]);
     if (status?.error?.startsWith("Paused")) {
       const key = `${threadId}:${status.error}`;
       if (!checkedPauseErrors.has(key)) {

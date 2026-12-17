@@ -11,7 +11,18 @@ import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
 
 export const DAY_MS = 86_400_000;
-const APPS = [["claude-code", "Claude Code"], ["codex", "Codex"], ["pi", "Pi"], ["acp-hermes-agent", "Hermes"], ["t3code", "T3 Code"], ["conductor", "Conductor"]] as const;
+const APPS = [
+  ["claude-code", "Claude Code"],
+  ["codex", "Codex"],
+  ["pi", "Pi"],
+  ["acp-antigravity", "Antigravity"],
+  ["acp-opencode", "OpenCode"],
+  ["acp-cursor", "Cursor"],
+  ["acp-hermes-agent", "Hermes"],
+  ["t3code", "T3 Code"],
+  ["conductor", "Conductor"],
+] as const;
+const TEXT_ONLY_APPS = new Set<Harness>(["acp-hermes-agent", "acp-antigravity", "acp-cursor"]);
 export const RANGES = [["last 7 days", 7], ["last 30 days", 30], ["all time", null]] as const;
 export const PALETTE = {
   "--ic-ink": "var(--ob-ink, var(--foreground))",
@@ -160,7 +171,7 @@ export function ImportChats({ onStart, empty, alwaysOfferExport }: { onStart?: (
           <button type="button" aria-pressed={!off.has(id)} disabled={!chats || !!error || importing} onClick={() => toggle(id)}
             className="flex min-h-12 flex-1 items-center gap-3 text-left text-sm font-medium enabled:hover:text-primary aria-[pressed=false]:opacity-60">
             <AppLogo id={id} />
-            <span className="mr-auto">{name}{id === "acp-hermes-agent" && <span className="text-xs text-subtle-foreground"> · text only</span>}</span>
+            <span className="mr-auto">{name}{TEXT_ONLY_APPS.has(id) && <span className="text-xs text-subtle-foreground"> · text only</span>}</span>
             {!chats ? <>
               <span aria-hidden className="import-chat-scan" style={{ animationDelay: `-${i * 0.42}s` }} />
               <span className="text-subtle-foreground @min-[30rem]/import:ml-4">Searching</span>
@@ -186,7 +197,7 @@ export function ImportChatsSettingsSection() {
   return (
     <SettingsSection
       title="Import chats"
-      description="Bring your Claude Code, Codex, Pi, Hermes, T3 Code, and Conductor chats over as Local threads. The agent keeps its full memory. Hermes chats, and T3 Code or Conductor chats from agents other than Claude Code and Codex, come over as text. Your originals stay untouched."
+      description="Bring your Claude Code, Codex, Pi, Antigravity, OpenCode, Cursor, Hermes, T3 Code, and Conductor chats over as Local threads. Claude Code, Codex, Pi, and OpenCode keep their full memory. Antigravity, Cursor, Hermes, and other agents come over as text. Your originals stay untouched."
     >
       <ImportChats alwaysOfferExport />
     </SettingsSection>

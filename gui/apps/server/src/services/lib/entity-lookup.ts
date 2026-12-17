@@ -6,138 +6,93 @@ import {
   getSessionById,
   getThread,
   listPublicHosts,
+  type DbConnection,
+  type EnvironmentRow,
   type HostDaemonSessionRow,
 } from "@cloudroom/db";
-import type { EnvironmentRow } from "@cloudroom/db";
 import type { Host } from "@cloudroom/domain";
-import type { DbConnection } from "@cloudroom/db";
-import type { NotificationHub } from "../../ws/hub.js";
 import { ApiError } from "../../errors.js";
+import type { NotificationHub } from "../../ws/hub.js";
 import {
   destroyedHostUnavailableDetails,
-  destroyedThreadEnvironmentDetails,
+  goneThreadEnvironmentDetails,
   hostNotConnectedError,
   inactiveHostUnavailableDetails,
-  type HostNotConnectedStep,
+  threadEnvironmentUnavailableDetails,
   throwEnvironmentNotReady,
   throwHostUnavailable,
   throwProjectUnavailable,
   throwThreadEnvironmentUnavailable,
-  threadEnvironmentUnavailableDetails,
+  type HostNotConnectedStep,
 } from "./lifecycle-api-errors.js";
 
 type HostRow = NonNullable<ReturnType<typeof getHost>>;
 type ProjectRow = NonNullable<ReturnType<typeof getProject>>;
 type ThreadRow = NonNullable<ReturnType<typeof getThread>>;
-type StandardProject = ProjectRow & { kind: "standard" };
-type HostLookupHub = Pick<
-  NotificationHub,
-  "getDaemonDisconnectedAt" | "getDaemonSessionIdForHost" | "hasDaemonForHost"
->;
+type StandardProjectRow = ProjectRow & { kind: "standard" };
 
 interface HostLookupDeps {
   db: DbConnection;
-  hub: HostLookupHub;
+  hub: Pick<
+    NotificationHub,
+    "getDaemonDisconnectedAt" | "getDaemonSessionIdForHost" | "hasDaemonForHost"
+  >;
 }
 
-interface ThreadEnvironmentLookupResult {
+interface ThreadEnvironmentLookup {
   environment: EnvironmentRow;
   thread: ThreadRow;
 }
 
-export function findHostDataDir(
-  deps: HostLookupDeps,
-  hostId: string,
-): string | null {
-  return getOpenDaemonSessionForHost(deps, hostId)?.dataDir ?? null;
+function notFound(code: string, subject: string): never {
+  throw new ApiError(404, code, `${subject} not found`);
 }
 
-function getOpenDaemonSessionForHost(
+function activeDaemonSession(
   deps: HostLookupDeps,
   hostId: string,
 ): HostDaemonSessionRow | null {
   const sessionId = deps.hub.getDaemonSessionIdForHost(hostId);
-  if (!sessionId) {
-    return null;
-  }
-
+  if (!sessionId) return null;
   const session = getSessionById(deps.db, { sessionId });
-  if (!session || session.hostId !== hostId || session.status !== "active") {
-    return null;
-  }
-  return session;
+  return session && session.hostId === hostId && session.status === "active"
+    ? session
+    : null;
 }
 
-function toHostStatus(deps: HostLookupDeps, hostId: string): Host["status"] {
-  const host = getNonDestroyedHost(deps.db, hostId);
-  if (!host) {
-    return "disconnected";
-  }
-
-  return getOpenDaemonSessionForHost(deps, hostId)
+function hostRecord(deps: HostLookupDeps, row: HostRow): Host {
+  const status: Host["status"] = activeDaemonSession(deps, row.id)
     ? "connected"
     : "disconnected";
-}
-
-function toHostRecord(row: HostRow, status: Host["status"]): Host {
+  const teardown =
+    row.teardownStatus === null
+      ? null
+      : { attempt: row.teardownAttempt, status: row.teardownStatus };
   return {
+    createdAt: row.createdAt,
     id: row.id,
-    name: row.name,
-    type: row.type,
-    status,
-    machineProviderId: row.machineProviderId,
+    lastRejectedProtocolVersion: row.lastRejectedProtocolVersion,
+    lastSeenAt: row.lastSeenAt,
     lifecycle: {
-      phase: row.phase,
-      suspendedAt: row.suspendedAt,
       message: row.statusMessage,
       pendingLog: row.pendingLog,
-      teardown:
-        row.teardownStatus === null
-          ? null
-          : {
-              status: row.teardownStatus,
-              attempt: row.teardownAttempt,
-            },
+      phase: row.phase,
+      suspendedAt: row.suspendedAt,
+      teardown,
     },
+    machineProviderId: row.machineProviderId,
     maxPermissionMode: row.maxPermissionMode,
+    name: row.name,
     platform: row.platform,
-    lastSeenAt: row.lastSeenAt,
-    lastRejectedProtocolVersion: row.lastRejectedProtocolVersion,
-    createdAt: row.createdAt,
+    status,
+    type: row.type,
     updatedAt: row.updatedAt,
   };
 }
 
-function throwHostNotFound(): never {
-  throw new ApiError(404, "host_not_found", "Host not found");
-}
-
-function isStandardProject(project: ProjectRow): project is StandardProject {
-  return project.kind === "standard";
-}
-
-export function listPublicHostsWithStatus(
-  deps: HostLookupDeps,
-  options?: { includeCreating?: boolean },
-): Host[] {
-  const rows = listPublicHosts(deps.db, options);
-
-  return rows.map((row) =>
-    toHostRecord(
-      row,
-      getOpenDaemonSessionForHost(deps, row.id) ? "connected" : "disconnected",
-    ),
-  );
-}
-
-export function requireNonDestroyedHostWithStatus(
-  deps: HostLookupDeps,
-  hostId: string,
-): Host {
-  const host = getHost(deps.db, hostId);
-  if (!host) {
-    throwHostNotFound();
-  }
+function loadActiveHost(db: DbConnection, hostId: string): HostRow {
+  const host = getHost(db, hostId);
+  if (!host) notFound("host_not_found", "Host");
   if (host.destroyedAt !== null) {
     throwHostUnavailable(
       404,
@@ -145,7 +100,28 @@ export function requireNonDestroyedHostWithStatus(
       destroyedHostUnavailableDetails(host.destroyedAt),
     );
   }
-  return toHostRecord(host, toHostStatus(deps, host.id));
+  return host;
+}
+
+export function findHostDataDir(
+  deps: HostLookupDeps,
+  hostId: string,
+): string | null {
+  return activeDaemonSession(deps, hostId)?.dataDir ?? null;
+}
+
+export function listPublicHostsWithStatus(
+  deps: HostLookupDeps,
+  options?: { includeCreating?: boolean },
+): Host[] {
+  return listPublicHosts(deps.db, options).map((row) => hostRecord(deps, row));
+}
+
+export function requireNonDestroyedHostWithStatus(
+  deps: HostLookupDeps,
+  hostId: string,
+): Host {
+  return hostRecord(deps, loadActiveHost(deps.db, hostId));
 }
 
 export function getNonDestroyedHostWithStatus(
@@ -153,29 +129,16 @@ export function getNonDestroyedHostWithStatus(
   hostId: string,
 ): Host | null {
   const host = getNonDestroyedHost(deps.db, hostId);
-  if (!host) {
-    return null;
-  }
-  return toHostRecord(host, toHostStatus(deps, host.id));
+  return host ? hostRecord(deps, host) : null;
 }
 
 export function requireConnectedHostSession(
   deps: HostLookupDeps,
   hostId: string,
   refusal?: HostNotConnectedStep,
-) {
-  const host = getHost(deps.db, hostId);
-  if (!host) {
-    throwHostNotFound();
-  }
-  if (host.destroyedAt !== null) {
-    throwHostUnavailable(
-      404,
-      "Host is unavailable",
-      destroyedHostUnavailableDetails(host.destroyedAt),
-    );
-  }
-  const session = getOpenDaemonSessionForHost(deps, hostId);
+): HostDaemonSessionRow {
+  const host = loadActiveHost(deps.db, hostId);
+  const session = activeDaemonSession(deps, hostId);
   const details = inactiveHostUnavailableDetails(
     session ? "connected" : "disconnected",
     host,
@@ -195,9 +158,7 @@ export function requireProject(
   projectId: string,
 ): ProjectRow {
   const project = getProject(db, projectId);
-  if (!project) {
-    throw new ApiError(404, "project_not_found", "Project not found");
-  }
+  if (!project) notFound("project_not_found", "Project");
   return project;
 }
 
@@ -218,19 +179,15 @@ export function requirePublicProject(
 export function requirePublicStandardProject(
   db: DbConnection,
   projectId: string,
-): StandardProject {
+): StandardProjectRow {
   const project = requirePublicProject(db, projectId);
-  if (!isStandardProject(project)) {
-    throw new ApiError(404, "project_not_found", "Project not found");
-  }
-  return project;
+  if (project.kind !== "standard") notFound("project_not_found", "Project");
+  return project as StandardProjectRow;
 }
 
-function requireThread(db: DbConnection, threadId: string): ThreadRow {
+function loadThread(db: DbConnection, threadId: string): ThreadRow {
   const thread = getThread(db, threadId);
-  if (!thread) {
-    throw new ApiError(404, "thread_not_found", "Thread not found");
-  }
+  if (!thread) notFound("thread_not_found", "Thread");
   return thread;
 }
 
@@ -238,10 +195,10 @@ export function requirePublicThread(
   db: DbConnection,
   threadId: string,
 ): ThreadRow {
-  const thread = requireThread(db, threadId);
+  const thread = loadThread(db, threadId);
   const project = getProject(db, thread.projectId);
-  if (thread.deletedAt !== null || project?.deletedAt !== null) {
-    throw new ApiError(404, "thread_not_found", "Thread not found");
+  if (thread.deletedAt !== null || !project || project.deletedAt !== null) {
+    notFound("thread_not_found", "Thread");
   }
   return thread;
 }
@@ -251,9 +208,7 @@ export function requireEnvironment(
   environmentId: string,
 ): EnvironmentRow {
   const environment = getEnvironment(db, environmentId);
-  if (!environment) {
-    throw new ApiError(404, "environment_not_found", "Environment not found");
-  }
+  if (!environment) notFound("environment_not_found", "Environment");
   return environment;
 }
 
@@ -265,68 +220,34 @@ export function requireReadyEnvironment(
   if (environment.status !== "ready" || !environment.path) {
     throwEnvironmentNotReady(environment);
   }
-  return {
-    ...environment,
-    path: environment.path,
-    status: "ready",
-  };
+  return { ...environment, path: environment.path, status: "ready" };
 }
 
-function requireEnvironmentForThread(
+function resolveThreadEnvironment(
   db: DbConnection,
   thread: ThreadRow,
-): EnvironmentRow {
+): ThreadEnvironmentLookup {
   if (!thread.environmentId) {
     throwThreadEnvironmentUnavailable(
       threadEnvironmentUnavailableDetails("never_attached", null),
     );
   }
-  return requireEnvironment(db, thread.environmentId);
-}
-
-function ensureThreadEnvironmentAvailable(environment: EnvironmentRow): void {
-  const unavailableDetails = destroyedThreadEnvironmentDetails(environment);
-  if (unavailableDetails) {
-    throwThreadEnvironmentUnavailable(unavailableDetails);
-  }
-}
-
-function requireThreadEnvironmentAllowingDestroyed(
-  db: DbConnection,
-  threadId: string,
-): ThreadEnvironmentLookupResult {
-  const thread = requireThread(db, threadId);
-  return {
-    thread,
-    environment: requireEnvironmentForThread(db, thread),
-  };
+  const environment = requireEnvironment(db, thread.environmentId);
+  const gone = goneThreadEnvironmentDetails(environment);
+  if (gone) throwThreadEnvironmentUnavailable(gone);
+  return { environment, thread };
 }
 
 export function requireThreadEnvironment(
   db: DbConnection,
   threadId: string,
-): ThreadEnvironmentLookupResult {
-  const result = requireThreadEnvironmentAllowingDestroyed(db, threadId);
-  ensureThreadEnvironmentAvailable(result.environment);
-  return result;
-}
-
-function requirePublicThreadEnvironmentAllowingDestroyed(
-  db: DbConnection,
-  threadId: string,
-): ThreadEnvironmentLookupResult {
-  const thread = requirePublicThread(db, threadId);
-  return {
-    thread,
-    environment: requireEnvironmentForThread(db, thread),
-  };
+): ThreadEnvironmentLookup {
+  return resolveThreadEnvironment(db, loadThread(db, threadId));
 }
 
 export function requirePublicThreadEnvironment(
   db: DbConnection,
   threadId: string,
-): ThreadEnvironmentLookupResult {
-  const result = requirePublicThreadEnvironmentAllowingDestroyed(db, threadId);
-  ensureThreadEnvironmentAvailable(result.environment);
-  return result;
+): ThreadEnvironmentLookup {
+  return resolveThreadEnvironment(db, requirePublicThread(db, threadId));
 }

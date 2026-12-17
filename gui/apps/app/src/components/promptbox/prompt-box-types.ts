@@ -19,6 +19,7 @@ import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
 import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { LiveText } from "@/lib/live-voice";
 import type { ComposerEditorLayout } from "./ComposerEditorSlot";
 import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
 import type { ExecutionControlsProps } from "./ExecutionControls";
@@ -83,7 +84,7 @@ export interface LiveTypeaheadConfig {
   projectId: string | undefined;
   mentionsProjectId: string | undefined;
   providerId: string | undefined;
-  commandScope: "new-thread" | "thread";
+  commandScope: "new-thread" | "thread" | "director";
   environmentId: string | null;
   hostId?: string | null;
   currentThreadId?: string;
@@ -138,6 +139,7 @@ export interface PromptVoiceConfig {
   isSupported: boolean;
   unsupportedReason?: VoiceUnsupportedReason | null;
   stream: MediaStream | null;
+  liveText?: LiveText | null;
   /** The chat its recordings belong to, so a new thread's box can show the ones that failed. */
   draftScope?: PromptDraftScope;
   start: () => void | Promise<void>;

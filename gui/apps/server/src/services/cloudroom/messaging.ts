@@ -60,7 +60,7 @@ import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { cloudThreadStatus } from "./thread-status.js";
-import { binding, command, commands, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, commands, initialPromptCommand, isFailedStart, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface MessagingHooks {
   start: () => void;
@@ -144,7 +144,7 @@ export class CloudMessaging {
     const previous = existingThread(this.rt.host.db);
     if (previous) {
       this.holdRejectedStart(previous.id);
-      if (command(this.rt.host.db, `first_${previous.id}`)?.state === "failed" && !binding(this.rt.host.db, previous.id)?.sessionId) await this.retryStart(previous.id);
+      if (isFailedStart(this.rt.host.db, previous.id)) await this.retryStart(previous.id);
       else await this.hooks.deliver(previous.id);
       return this.rt.host.getThread(previous.id)!;
     }
@@ -405,7 +405,7 @@ export class CloudMessaging {
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud thread has no core binding; native execution is blocked");
     await this.rt.requireOwnThread(saved);
-    if (!saved.sessionId && command(this.rt.host.db, `first_${thread.id}`)?.state === "failed") {
+    if (isFailedStart(this.rt.host.db, thread.id, saved)) {
       throw new ApiError(409, "cloudroom_start_failed", "Retry the rejected cloud start before sending more messages. Your original prompt is saved.");
     }
     if (thread.archivedAt || thread.deletedAt) throw new ApiError(409, "thread_not_writable", "Thread is archived or deleted");
@@ -603,9 +603,9 @@ export class CloudMessaging {
     this.holdRejectedStart(threadId);
     const saved = binding(this.rt.host.db, threadId);
     const thread = this.rt.host.getThread(threadId);
-    const first = command(this.rt.host.db, `first_${threadId}`)?.state;
-    if (saved && !saved.sessionId && (first === "sending" || first === "accepted")) return;
-    if (!saved || !thread || thread.archivedAt || thread.deletedAt || saved.sessionId || first !== "failed") {
+    const latest = initialPromptCommand(this.rt.host.db, threadId);
+    if (saved && !saved.nativeId && (latest?.state === "sending" || latest?.state === "accepted")) return;
+    if (!saved || !thread || thread.archivedAt || thread.deletedAt || !isFailedStart(this.rt.host.db, threadId, saved)) {
       throw new ApiError(409, "cloudroom_retry", "Only a rejected cloud start can be retried here.");
     }
     const harness = thread.providerId;
@@ -619,15 +619,27 @@ export class CloudMessaging {
       await this.rt.sandboxes.refreshCodex(threadId).catch((error) => this.rt.host.warn("Cloud Codex login could not be refreshed before the retry", error, { threadId }));
     }
     // A retry can start from the sign-in resume and a click at once; only the first one past the awaits sends.
-    if (command(this.rt.host.db, `first_${threadId}`)?.state !== "failed") return;
+    const current = binding(this.rt.host.db, threadId);
+    const currentInitial = initialPromptCommand(this.rt.host.db, threadId);
+    if (!current || !currentInitial || !isFailedStart(this.rt.host.db, threadId, current)) return;
     // The user's Retry re-checks a missing VPS container once, as the Reconnect button does.
     if (sandbox) this.rt.sandboxes.retryNow(sandbox);
     this.rt.resetStartClocks(threadId);
     this.rt.host.db.transaction((tx) => {
-      saveCommandState(tx, threadId, `first_${threadId}`, "sending");
-      saveBinding(tx, threadId, { error: null });
+      if (!current.sessionId) {
+        saveCommandState(tx, threadId, `first_${threadId}`, "sending");
+        saveBinding(tx, threadId, { error: null });
+      } else {
+        const { workspaceContext: _stale, ...rest } = JSON.parse(currentInitial.input) as Record<string, unknown>;
+        const now = Date.now();
+        saveCommandState(tx, threadId, currentInitial.id, "cancelled");
+        tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "resume", input: "{}", createdAt: now }).run();
+        tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "prompt", input: JSON.stringify({ ...rest, retry_of_first: true }), createdAt: now + 1 }).run();
+        saveBinding(tx, threadId, { error: null, turnId: null, queuePaused: false });
+      }
       saveStatus(tx, threadId, "pending");
-      appendStartProgress(tx, threadId, [cloudStep(Boolean(sandboxThread(saved.coreUrl)))], "active", true);
+      // Only a start with no session yet gets a provisioning block: ensureSession() is what closes it.
+      if (!current.sessionId) appendStartProgress(tx, threadId, [cloudStep(Boolean(sandboxThread(saved.coreUrl)))], "active", true);
     });
     this.rt.notify(threadId, ["system/thread-provisioning"]);
     this.hooks.start();

@@ -34,13 +34,13 @@ room-cli computer-use status
 
 ## 3D and WebGL in a browser
 
-This sandbox has no GPU, so Chrome draws 3D on the CPU. Its default renderer is slow: a heavy Three.js scene takes over 3 seconds per frame. Mesa's renderer is about 4x faster, but needs the virtual screen and two flags.
+This sandbox has no GPU, so Chrome draws 3D on the CPU. Its default renderer is slow: a heavy Three.js scene takes over 3 seconds per frame. Mesa's renderer is about 4x faster, but needs the virtual screen and these flags.
 
 1. `room-cli computer-use start` for the screen.
-2. Launch Chrome headed with `DISPLAY=:99` and `--use-angle=gl --ignore-gpu-blocklist`. In Playwright: `chromium.launch({ headless: false, args: ['--use-angle=gl', '--ignore-gpu-blocklist'] })`.
+2. Launch Chrome headed with `DISPLAY=:99` and `--use-angle=gl --ignore-gpu-blocklist --disable-gpu-watchdog`. In Playwright: `chromium.launch({ headless: false, args: ['--use-angle=gl', '--ignore-gpu-blocklist', '--disable-gpu-watchdog'] })`.
 3. For WebGPU, also add `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader`.
 
-- Don't drop a flag: `--use-angle=gl` alone, or without the screen, silently turns WebGL off.
+- Don't drop a flag: `--use-angle=gl` alone, or without the screen, silently turns WebGL off. Without `--disable-gpu-watchdog`, a frame over about 30 s kills the GPU, and after 3 kills WebGL stays off until Chrome restarts.
 - Verify: `WEBGL_debug_renderer_info` must report `llvmpipe`, and the screenshot must show the scene. A successful screenshot call proves nothing.
 - Apps on this screen get 2 of Mesa's render threads, so an idle page can't fill the box. For one heavy render, start Chrome with `LP_NUM_THREADS=8` and close it when done.
 - Games, long videos, and big scenes stay slow. Ask the user to run those on their computer with `room-cli mac run`.

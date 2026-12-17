@@ -113,6 +113,7 @@ export interface BackgroundTaskEntry {
 export interface ToolsState {
   rows: TimelineSourceRow[];
   parentByRow: Map<TimelineSourceRow, string>;
+  referencedParents: Set<string>;
   workspaceRoot: string | null;
   runningExecByCallId: Map<string, RunningExecEntry>;
   latestExecByCallId: Map<string, ExecWorkRow>;
@@ -133,6 +134,7 @@ export function createToolsState(
   return {
     rows,
     parentByRow,
+    referencedParents: new Set(),
     workspaceRoot,
     runningExecByCallId: new Map(),
     latestExecByCallId: new Map(),
@@ -764,6 +766,14 @@ function buildFileEditRow(
   return null;
 }
 
+function releaseFileEditRow(state: ToolsState, row: TimelineSourceRow): void {
+  const parent = state.parentByRow.get(row);
+  if (parent === undefined) return;
+  // A tool stays a delegation even if its last child disappears (#2898).
+  state.referencedParents.add(parent);
+  state.parentByRow.delete(row);
+}
+
 function syncFileEditRecord(
   record: FileEditRecord,
   threadId: string,
@@ -778,6 +788,7 @@ function syncFileEditRecord(
   if (record.row) {
     const idx = state.rows.indexOf(record.row);
     if (idx !== -1) {
+      releaseFileEditRow(state, record.row);
       if (nextRow) state.rows[idx] = nextRow;
       else state.rows.splice(idx, 1);
     }
@@ -937,20 +948,32 @@ function upsertFileEditEvent(
       }
     }
 
-    // Replace this call's rows at the first one's position. Each row object is in state.rows
-    // once, and a call's rows are usually one block: walking it newest first finds each row
-    // just before the last one removed, so only a miss scans (#2898).
+    // Replace the edit at its first row. Remove each consecutive run in one
+    // splice so later work doesn't shift once per file (#2898).
     let firstIdx = -1;
     let hint = state.rows.length - 1;
     for (let i = allExisting.length - 1; i >= 0; i -= 1) {
       const row = allExisting[i]!.row;
       if (row === null) continue;
       const idx =
-        hint >= 0 && state.rows[hint] === row ? hint : state.rows.indexOf(row);
+        hint >= 0 && state.rows[hint] === row
+          ? hint
+          : state.rows.lastIndexOf(row);
       if (idx === -1) continue;
-      state.rows.splice(idx, 1);
-      hint = idx - 1;
-      if (firstIdx === -1 || idx < firstIdx) firstIdx = idx;
+      let start = idx;
+      while (
+        i > 0 &&
+        start > 0 &&
+        state.rows[start - 1] === allExisting[i - 1]!.row
+      ) {
+        start -= 1;
+        i -= 1;
+      }
+      for (const removed of state.rows.splice(start, idx - start + 1)) {
+        releaseFileEditRow(state, removed);
+      }
+      hint = start - 1;
+      if (firstIdx === -1 || start < firstIdx) firstIdx = start;
     }
     const nextAll = [...foreign, ...nextCompatible];
     const nextRows: (TimelineFileChangeWorkRow | FileEditApprovalRow)[] = [];

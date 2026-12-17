@@ -522,7 +522,17 @@ async fn receive(
                     holds_archive(s, &child, &request, now) || took(s)
                 });
             }
-            notice(&child, input.title, state, input.error, input.reply)
+            let background = headers
+                .get("x-cloudroom-background")
+                .is_some_and(|v| v == "1");
+            notice(
+                &child,
+                input.title,
+                state,
+                input.error,
+                input.reply,
+                background,
+            )
         }
         // Then its agent exits with everything it started, like `thread stop` in one sandbox (#607), Codex aside.
         "stop" => {
@@ -630,8 +640,11 @@ async fn receive(
         return Err(session_failure(refused));
     }
     // Its own child's report restarts a lost agent too, as its parent's tell does: it waits for that child.
+    // A non-parent tell only revives a failed start (never a ProcessLost session, #1629).
     if report || from.is_none() {
         revive(&m, &id, &request, None, !report);
+    } else if input.action == "tell" {
+        super::thread::revive_failed_start(&m, &id, &request, None);
     }
     let answer = deliver(&m, &id, &request, prompt.clone(), true, None, queue).await?;
     let steering = m.receipt(&id, &format!("{request}_steer"));
@@ -711,7 +724,11 @@ fn next_report(local: &Local, now: u64) -> Option<(String, String, Value, Option
                 .map(|(_, text)| text.chars().take(NOTICE_REPLY_CHARS + 1).collect::<String>());
             let (_, queued) = notice_ids(&s.session_id, &r.request_id);
             let error = r.error.as_ref().map(|e| e.chars().take(2000).collect::<String>());
-            let body = json!({"action":"report","request_id":queued,"state":r.state,"error":error,"reply":reply});
+            let mut body = json!({"action":"report","request_id":queued,"state":r.state,"error":error,"reply":reply});
+            // The website passes it on as a header, since older Cores refuse unknown body fields (`receive`).
+            if r.input["background"] == true {
+                body["background"] = json!(true);
+            }
             let key = super::children::report_key(s, r);
             Some((s.session_id.clone(), r.request_id.clone(), body, key))
         })
@@ -2169,6 +2186,39 @@ mod tests {
             .append("t", "archive", json!({"archived":true,"self":true}), None)
             .unwrap();
         assert!(next_push(&local, u64::MAX - 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn that ended with background tasks still running says so in its report, from its receipt: a retry after
+    /// they finished still does (F#8425). Others send no such field, as on main.
+    #[test]
+    fn a_report_says_its_turn_ended_with_background_tasks_running() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_thread":"thr_p"}});
+        local.append("kid", "receipt", start, None).unwrap();
+        for (id, input) in [
+            ("p1", json!({"ended":1,"background":true})),
+            ("p2", json!({"ended":2})),
+        ] {
+            let receipt =
+                json!({"request_id":id,"command":"prompt","state":"completed","input":input});
+            local.append("kid", "receipt", receipt, None).unwrap();
+        }
+        let mut sent = vec![];
+        while let Some((_, turn, body, _)) = next_report(&local, 10) {
+            sent.push((turn.clone(), body.get("background").cloned()));
+            let done = json!({"request_id":turn});
+            local.append("kid", "parent_report", done, None).unwrap();
+        }
+        assert_eq!(
+            sent,
+            [
+                ("p1".to_owned(), Some(json!(true))),
+                ("p2".to_owned(), None)
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -244,6 +244,17 @@ export const THREAD_EDIT_MESSAGE_OPERATION = "edit_message";
 export const THREAD_MODEL_SELECTION_OPERATION = "model_selection";
 /** The thread moved to another harness or model (ADR 0211): the next turn starts a fresh native session. Hidden in the timeline. */
 export const THREAD_HARNESS_SWITCH_OPERATION = "harness_switch";
+const switchedAgentSchema = z.object({
+  providerId: z.string(),
+  model: z.string(),
+});
+/** `metadata.agentSwitch` of a model pick or harness switch: its chat shows the change as one line. Only the Director's
+ *  thread records it (ADR 20261216-234100); every other thread switches silently (ADR 0211). */
+export const agentSwitchSchema = z.object({
+  from: switchedAgentSchema,
+  to: switchedAgentSchema,
+});
+export type AgentSwitch = z.infer<typeof agentSwitchSchema>;
 /** The hidden message a switch with resend sends the new agent. Loops read its turn as continuing the one before (#3682). */
 export const HARNESS_SWITCH_CONTINUE_TEXT =
   "[Cloudroom] Continue the conversation: answer the user's last message if it has no reply yet, or finish the task that was in progress.";

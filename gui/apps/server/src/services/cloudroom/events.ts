@@ -13,7 +13,7 @@ import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
-import { binding, command, coreFailure, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, coreFailure, isRetryOfFirst, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
 
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
@@ -530,8 +530,9 @@ export function projectRecords(
       if (state === "starting_turn" && typeof data.request_id === "string") {
         saveBinding(tx, threadId, { turnId: data.request_id });
         const request = command(tx, data.request_id);
+        const retryOfFirst = Boolean(request && isRetryOfFirst(request.input));
         saveCommandState(tx, threadId, data.request_id, "running");
-        if (request?.command === "prompt" && !JSON.parse(request.input).teleport_handoff && !requestedTurns(tx, threadId).has(roomRequestId(data.request_id))) {
+        if (request?.command === "prompt" && !JSON.parse(request.input).teleport_handoff && !retryOfFirst && !requestedTurns(tx, threadId).has(roomRequestId(data.request_id))) {
           const switched = switchContinuation(tx, threadId, harness, request);
           if (switched) emit({ type: "system/operation", scope: threadScope(), threadId, operation: THREAD_ACCOUNT_SWITCH_OPERATION, operationId: `account-switch:${data.request_id}`,
             status: "completed", message: `Continued on ${switched.to}.`, metadata: switched });
@@ -541,7 +542,7 @@ export function projectRecords(
         if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && saved.nativeId) {
           const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(data.request_id) };
           emit({ ...base, type: "turn/started" });
-          if (request) emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(data.request_id) });
+          if (request) emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(retryOfFirst ? `first_${threadId}` : data.request_id) });
         }
       }
       const status = statusOf(state);
@@ -678,7 +679,7 @@ export function projectRecords(
             emit({ ...base, type: method });
             const request = command(tx, saved.turnId);
             if (request?.command === "prompt") {
-              emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(request.id) });
+              emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(isRetryOfFirst(request.input) ? `first_${threadId}` : request.id) });
             }
           } else if (method === "turn/completed") {
             const turn = object.parse(params.turn);

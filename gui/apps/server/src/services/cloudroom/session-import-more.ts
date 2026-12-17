@@ -17,10 +17,14 @@ import { localRepos } from "./local-repos.js";
 import { remoteKey } from "./project-copy.js";
 import { missingDir, scanFiles, type FileScan } from "./session-files.js";
 import { claudeHome, compact, headLines, historyRows, parseLine, readLines, shorten, tailLines, type Found, type Line, type Turn } from "./session-import.js";
+import { agentTurns, isAgentHarness, type AgentHarness } from "./session-import-agents.js";
 
-export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor";
+export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor" | AgentHarness;
 
-const APPS: Record<MoreHarness, string> = { pi: "Pi", "acp-hermes-agent": "Hermes Agent", t3code: "T3 Code", conductor: "Conductor" };
+const APPS: Record<MoreHarness, string> = {
+  pi: "Pi", "acp-hermes-agent": "Hermes Agent", t3code: "T3 Code", conductor: "Conductor",
+  "acp-antigravity": "Antigravity", "acp-opencode": "OpenCode", "acp-cursor": "Cursor",
+};
 const piAgentDir = () => process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 const piBridgeDir = () =>
   process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
@@ -41,6 +45,7 @@ export const isMoreHarness = (harness: string): harness is MoreHarness => harnes
 export const conductorAppFound = () => existsSync(dirname(conductorDb()));
 
 export async function moreTurns(session: Found): Promise<Turn[]> {
+  if (isAgentHarness(session.harness)) return agentTurns(session);
   if (session.harness === "pi") return piTurns(session.path);
   if (session.harness === "conductor") return conductorTurns(await conductorEvents(session));
   if (session.harness !== "t3code") return hermesTurns(session.path, session.id);
@@ -54,11 +59,15 @@ export async function moreTurns(session: Found): Promise<Turn[]> {
 export async function createMoreThread(deps: AppDeps, args: { hostId: string; projectId: string; session: Found; turns: Turn[]; history: StoredEventRow[] }) {
   const { session } = args;
   const app = APPS[session.harness as MoreHarness];
-  const agent = session.harness === "conductor" ? await conductorAgent(deps, args.hostId, session) : null;
+  const usesFallback = session.harness === "conductor" || isAgentHarness(session.harness);
+  const agent = usesFallback ? await resolveTargetAgent(deps, args.hostId, session) : null;
   const providerId = agent?.providerId ?? (session.harness === "t3code" ? nativeHarness(deps, session) : session.harness);
-  const sourceProviderThreadId = session.harness === "pi" ? await stagePiSession(session) : nativeFork(session, providerId) ?? (session.harness === "conductor" && session.native?.harness === providerId && providerId === "claude-code" ? await rebuildClaudeSession(deps, session) : undefined);
+  const canForkNative = (id: string | undefined) => (id && deps.providerRegistry.supportsFork(providerId) ? id : undefined);
+  const sourceProviderThreadId = session.harness === "pi"
+    ? await stagePiSession(session)
+    : canForkNative(nativeFork(session, providerId)) ?? (session.harness === "conductor" && session.native?.harness === providerId && providerId === "claude-code" ? await rebuildClaudeSession(deps, session) : undefined);
   const textOnly = sourceProviderThreadId === undefined;
-  const turns = agent ? await conductorModels(deps, args.hostId, session, providerId, args.turns) : args.turns;
+  const turns = agent ? await resolveTargetModels(deps, args.hostId, session, providerId, args.turns) : args.turns;
   const history = { kind: "rows" as const, rows: turns === args.turns ? args.history : historyRows(session, turns) };
   const messages = turns.flatMap((turn) => [{ role: "user" as const, text: turn.text }, ...turn.replies.map((reply) => ({ role: "agent" as const, text: reply.text }))]);
   const seed = textOnly ? await messagesSeed(deps.config.dataDir, args.projectId, messages, `[Cloudroom] This chat was imported from ${app} as text only. You are continuing it in a fresh session.`) : [];
@@ -167,6 +176,7 @@ function nativeHarness(deps: AppDeps, session: Found): string {
 }
 
 function agentInstalled(deps: AppDeps, hostId: string, providerId: string): Promise<boolean> {
+  if (!deps.providerRegistry.get(providerId)) return Promise.resolve(false);
   const key = `${hostId}:${providerId}`;
   const cached = agentChecks.get(key);
   if (cached && Date.now() - cached.at < 60_000) return cached.installed;
@@ -175,16 +185,19 @@ function agentInstalled(deps: AppDeps, hostId: string, providerId: string): Prom
   return installed;
 }
 
-async function conductorAgent(deps: AppDeps, hostId: string, session: Found): Promise<{ providerId: string; installed: boolean }> {
-  const own = nativeHarness(deps, session);
+async function resolveTargetAgent(deps: AppDeps, hostId: string, session: Found): Promise<{ providerId: string; installed: boolean }> {
+  const own = isAgentHarness(session.harness)
+    ? (deps.providerRegistry.get(session.harness) ? session.harness : "claude-code")
+    : nativeHarness(deps, session);
   for (const providerId of new Set([own, ...CONDUCTOR_FALLBACKS])) {
     if (await agentInstalled(deps, hostId, providerId)) return { providerId, installed: true };
   }
   return { providerId: CONDUCTOR_FALLBACKS.includes(own) ? own : "claude-code", installed: false };
 }
 
-async function conductorModels(deps: AppDeps, hostId: string, session: Found, providerId: string, turns: Turn[]): Promise<Turn[]> {
-  const moved = session.native?.harness !== providerId;
+async function resolveTargetModels(deps: AppDeps, hostId: string, session: Found, providerId: string, turns: Turn[]): Promise<Turn[]> {
+  const own = session.native?.harness ?? session.harness;
+  const moved = own !== providerId;
   if (!moved && turns.every((turn) => turn.model !== "unknown")) return turns;
   const models = (await resolveSystemProviderModels(deps, { hostId, providerId }).catch(() => null))?.models ?? [];
   const model = (models.find((entry) => entry.isDefault) ?? models[0] ?? deps.providerRegistry.get(providerId)?.fallbackModels[0])?.model ?? "unknown";

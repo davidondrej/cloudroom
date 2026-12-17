@@ -1018,7 +1018,7 @@ const FALLBACK_AGENT_NAMES: Record<string, string> = {
   "acp-antigravity": "Antigravity",
 };
 
-function useAgentOf(): (providerId: string) => Agent {
+export function useAgentOf(): (providerId: string) => Agent {
   const providers = useSystemProviders().data;
   return (providerId) => {
     const provider = providers?.find((entry) => entry.id === providerId);
@@ -1043,7 +1043,7 @@ function useNow(ticking: boolean): number {
   return now;
 }
 
-function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
+export function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
   const Glyph = logo.icon;
   return (
     <span className="inline-flex shrink-0" style={logo.tint}>

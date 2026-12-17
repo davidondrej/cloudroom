@@ -34,17 +34,18 @@ import { rootComposeProjectIdAtom } from "@/lib/root-compose-selection";
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
 
-// The first agent (ADR 20261203-150007, docs/scopes/onboarding.md#the-first-agent): when first-run setup ends, 80% of
-// new installs get a short count-off (a ring around the send button) and auto-sent first prompt on the newest top model for their connected harness.
+// The first agent (docs/scopes/onboarding.md#the-first-agent): when first-run setup ends, new desktop installs get a
+// short count-off (a ring around the send button) and an auto-sent first prompt on their connected harness, or on
+// built-in Cloudroom when no external harness is connected.
 export const FIRST_AGENT_PROMPT =
   "This is my first day in Cloudroom! First off, very briefly explain how Cloudroom works, and what it can do (loops, subagents, isolated cloud threads, skills, director...)\n\n" +
   "Then, do a quick read-only analysis of my projects and work on this device, to see what I'm working on now, so that you can help me get my first real win ASAP.\n\n" +
-  "Give me 4 unique options for what we can work on today, while helping me learn Cloudroom.\n\n" +
+  "Give me 4 unique options for what we can work on today, while helping me learn Cloudroom. Put the 4 options in a ```choices code block, one per line as `Title — short detail`, so I can click one to start.\n\n" +
   "Keep it warm, very short, and in plain English.";
 
 export const FIRST_AGENT_COUNTDOWN_SECONDS = 3;
 const PREFERRED_REASONING: ReasoningLevel = "medium";
-const HOLDOUT = 0.2;
+const CLOUDROOM_AGENT_ID = "cloudroom-agent";
 
 /** Preferred top model families per harness, resolved dynamically via newestModel() — never hardcode version numbers. */
 const PREFERRED_MODEL_FAMILIES: Partial<Record<string, readonly string[]>> = {
@@ -76,7 +77,7 @@ export interface FirstAgentLaunch {
   localHostId: string | null;
 }
 
-/** Decided once per install: `auto` starts it, `manual` is the 20% holdout, `none` had no connected agent. */
+/** Decided once per install: `auto` starts it, `none` had no ready agent; `manual` is kept for prior holdout installs. */
 const groupAtom = atomWithStorage<"auto" | "manual" | "none" | null>(
   "cloudroom.setup.firstAgentV2",
   null,
@@ -248,22 +249,35 @@ export function useStartFirstAgent() {
   const defaultProviderId = useSystemConfig().data?.generalSettings.defaultProviderId ?? null;
   const store = useStore();
   const navigate = useNavigate();
+  const startingRef = useRef(false);
 
   return useCallback(
     (agents: SetupConnectedAgents) => {
-      if (group !== null) return;
-      const providerId = pickFirstAgentProvider(agents, defaultProviderId);
-      if (providerId === null) {
-        setGroup("none");
-        return reportFirstAgentStep("skipped", "none");
-      }
-      if (Math.random() < HOLDOUT) {
-        setGroup("manual");
-        return reportFirstAgentStep("skipped", "manual");
-      }
-      setGroup("auto");
-      reportFirstAgentStep("started", "auto");
+      if (group !== null || startingRef.current) return;
+      startingRef.current = true;
       void (async () => {
+        const localProviders =
+          localHostId !== null
+            ? await sdk.system
+                .providerStates({ hostId: localHostId })
+                .then((states) => states.providers)
+                .catch(() => [])
+            : [];
+        const providerId =
+          pickFirstAgentProvider(agents, defaultProviderId) ??
+          (localProviders.some(
+            (provider) =>
+              provider.providerId === CLOUDROOM_AGENT_ID &&
+              provider.status === "ready",
+          )
+            ? CLOUDROOM_AGENT_ID
+            : null);
+        if (providerId === null) {
+          setGroup("none");
+          return reportFirstAgentStep("skipped", "none");
+        }
+        setGroup("auto");
+        reportFirstAgentStep("started", "auto");
         const cloud = await fetchCloudroomConnection(queryClient).catch(
           () => undefined,
         );
@@ -283,18 +297,10 @@ export function useStartFirstAgent() {
                 : true;
         // Local first: the prompt asks about "my projects and work on this device", and only an agent on this
         // computer can always read it (a Cloud agent can't on Windows). Cloud is for when it isn't ready here.
-        const localIsReady =
-          localHostId !== null &&
-          (await sdk.system
-            .providerStates({ hostId: localHostId })
-            .then((states) =>
-              states.providers.some(
-                (provider) =>
-                  provider.providerId === providerId &&
-                  provider.status === "ready",
-              ),
-            )
-            .catch(() => false));
+        const localIsReady = localProviders.some(
+          (provider) =>
+            provider.providerId === providerId && provider.status === "ready",
+        );
         let inCloud =
           !localIsReady &&
           cloud?.ready === true &&

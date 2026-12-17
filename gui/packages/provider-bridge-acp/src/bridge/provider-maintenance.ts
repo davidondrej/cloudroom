@@ -342,6 +342,8 @@ export interface AcpMaintenanceTarget {
   command: string | null;
   /** Older CLIs lack the ACP launch (legacy Kilo 0.x has no `kilo acp`, #1156). */
   minimumVersion?: string;
+  /** Version installed by a pinned installer, exposed as latestVersion for auto-update. */
+  pinnedVersion?: string;
 }
 
 /** Only a version Cloudroom could read can be too old. */
@@ -545,10 +547,19 @@ export async function getAcpProviderInstallationStatus(
   const resolvedExecutable = missing ? null : found;
   const installed = resolvedExecutable !== null;
   const unsupported = versionUnsupported(currentVersion, args.minimumVersion);
+  const pinnedVersion =
+    args.installer !== undefined && args.pinnedVersion !== undefined
+      ? versionFrom(args.pinnedVersion)
+      : null;
   const latestVersion =
     currentVersion === null
       ? null
-      : ((await args.maintenance?.latestVersion?.()) ?? null);
+      : ((await args.maintenance?.latestVersion?.()) ??
+        (pinnedVersion === null
+          ? null
+          : compareVersions(pinnedVersion, currentVersion) > 0
+            ? pinnedVersion
+            : currentVersion));
   const needsUpdate =
     currentVersion !== null &&
     latestVersion !== null &&

@@ -5,6 +5,7 @@ import {
   countClaimedQueuedThreadMessages,
   countNonDeletedAssignedChildThreads,
   countThreads,
+  createEventId,
   environments as environmentsTable,
   getEnvironment,
   getThread,
@@ -21,6 +22,10 @@ import {
 } from "@cloudroom/db";
 import {
   DIRECTOR_PLUGIN_ID,
+  isMentionableHiddenThread,
+  THREAD_MODEL_SELECTION_OPERATION,
+  threadScope,
+  type AgentSwitch,
   type Environment,
   type Thread,
   type ThreadListEntry,
@@ -74,7 +79,9 @@ import {
 } from "../../services/threads/thread-runtime-display.js";
 import { assertValidParentThread } from "../../services/threads/thread-parent.js";
 import { handleThreadOwnershipChange } from "../../services/threads/thread-ownership.js";
+import { appendThreadEvent } from "../../services/threads/thread-events.js";
 import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
+import { tryResolveExistingThreadExecutionPlan } from "../../services/threads/thread-execution-plan.js";
 import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
 import { noteRoomCliStart } from "../../services/system/agent-starts.js";
 import { normalizeCloudProvider } from "../../services/cloudroom/events.js";
@@ -365,6 +372,9 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     if (query.sectionId) {
       requireThreadSection(deps, query.sectionId);
     }
+    if (query.beforeId && query.sort !== "id") {
+      throw new ApiError(400, "invalid_request", "beforeId needs sort=id");
+    }
     const machineHostId = getCallerMachineHostId(deps, context);
     const threads = listThreadsWithPendingInteractionState(deps.db, {
       ...(query.status ? { status: query.status } : {}),
@@ -397,6 +407,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
         query.hasParent === undefined ? undefined : query.hasParent === "true",
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
+      ...(query.beforeId ? { beforeId: query.beforeId } : {}),
     });
     // Cloud threads carry model/effort on their session and omit lastActivityAt (#3294).
     const cloudRuns = cloudExecutions(
@@ -667,6 +678,26 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     checkIdleSession?.();
     let resend: HarnessSwitchResend | null = null;
     const model = typeof payload.model === "string" ? payload.model : null;
+    // The Director's chat shows its model changes (ADR 20261216-234100). Every other thread switches silently.
+    const before =
+      model !== null && isMentionableHiddenThread(thread)
+        ? (
+            await tryResolveExistingThreadExecutionPlan(deps, {
+              executionSource: "client/turn/requested",
+              input: {},
+              threadId: thread.id,
+            }).catch(() => null)
+          )?.resolvedExecution.model
+        : undefined;
+    const agentSwitch: AgentSwitch | undefined =
+      model !== null &&
+      before !== undefined &&
+      (before !== model || switchTo !== thread.providerId)
+        ? {
+            from: { providerId: thread.providerId, model: before },
+            to: { providerId: switchTo, model },
+          }
+        : undefined;
     const cloudModel =
       model !== null &&
       switchTo === thread.providerId &&
@@ -686,6 +717,21 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       throw new ApiError(409, "cloudroom_unsupported", "This Cloud session cannot switch to that model in place.");
     }
     if (inSession) {
+      if (agentSwitch) {
+        appendThreadEvent(deps, {
+          threadId: thread.id,
+          environmentId: thread.environmentId,
+          type: "system/operation",
+          scope: threadScope(),
+          data: {
+            operation: THREAD_MODEL_SELECTION_OPERATION,
+            operationId: createEventId(),
+            status: "completed",
+            message: `Selected ${agentSwitch.to.model} for the next turn.`,
+            metadata: { agentSwitch },
+          },
+        });
+      }
       deps.hub.notifyThread(thread.id, ["execution-options-changed"], {
         projectId: thread.projectId,
       });
@@ -703,7 +749,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
             ? { reasoningLevel: payload.reasoningLevel }
             : {}),
         },
-        { resend: payload.resend === true },
+        { resend: payload.resend === true, agentSwitch },
       );
     } else if ("model" in payload || "reasoningLevel" in payload) {
       if (isCloudThread(thread)) {
@@ -718,6 +764,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
           thread,
           beforeSave: checkIdleSession,
           recordModelSelection: typeof payload.model === "string",
+          agentSwitch,
           patch: {
             ...("model" in payload ? { model: payload.model } : {}),
             ...("reasoningLevel" in payload

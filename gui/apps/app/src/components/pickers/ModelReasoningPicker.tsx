@@ -1565,7 +1565,7 @@ export function ModelReasoningPicker({
                     <span className="min-w-0 truncate font-medium">
                       {triggerModelBase}
                       {triggerModelTag ? (
-                        <span className="ml-1.5 font-normal text-subtle-foreground">
+                        <span className="ml-1.5 inline-block font-normal text-subtle-foreground">
                           {triggerModelTag}
                         </span>
                       ) : null}
@@ -2005,12 +2005,13 @@ function MenuRowButton({
           ) : null}
           {base}
           {tag && !(isNew && isCompactViewport) ? (
-            <span className="ml-1.5 text-subtle-foreground">{tag}</span>
+            // A box of its own, so Streamer mode doesn't read the name and the tag as one word.
+            <span className="ml-1.5 inline-block text-subtle-foreground">{tag}</span>
           ) : null}
           {local ? (
-            <span className="ml-1.5 text-diff-added">Local</span>
+            <span className="ml-1.5 inline-block text-diff-added">Local</span>
           ) : qualifier ? (
-            <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
+            <span className="ml-1.5 inline-block text-subtle-foreground">{qualifier}</span>
           ) : null}
         </span>
         {isNew ? (

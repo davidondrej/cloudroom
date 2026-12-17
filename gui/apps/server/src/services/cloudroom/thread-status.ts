@@ -3,7 +3,7 @@ import { authRequiredMessages } from "./client.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
-import { binding, commands, effectivePrompt, type Command } from "./store.js";
+import { binding, commands, effectivePrompt, initialPromptCommand, isFailedStart, type Command } from "./store.js";
 
 /** A Cloud thread's live status for the app: start, sleep, wake, move, restore, limits, and delivery. */
 export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId: string) {
@@ -28,17 +28,16 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   const reasoning = queue.currentReasoning(threadId, saved, prompts);
   const input = latestPrompt ? effectivePrompt(rt.host.db, threadId, latestPrompt.id, false, allCommands) : transfer ? JSON.parse(transfer.input).manifest ?? {} : {};
   const serviceTier = serviceTierSchema.catch("default").parse(input.service_tier);
-  const initial = prompts.find((item) => item.id === `first_${threadId}`);
-  const firstCommand = initial ?? allCommands.find((item) => item.id === `first_${threadId}`);
+  const initial = initialPromptCommand(rt.host.db, threadId, allCommands);
   const entry = rt.peek(threadId);
   const issues = Object.values(entry?.connectionIssues ?? {});
   const sandbox = sandboxThread(saved.coreUrl);
   return {
     authRequired: !saved.sessionId && authRequiredMessages.has(saved.error ?? ""),
-    starting: !saved.queuePaused && Boolean(initial && ["sending", "accepted"].includes(initial.state)),
+    starting: !saved.queuePaused && Boolean(initial?.command === "prompt" && ["sending", "accepted"].includes(initial.state)),
     sessionId: saved.sessionId,
     paused: saved.queuePaused,
-    failedStart: !saved.sessionId && firstCommand?.state === "failed",
+    failedStart: isFailedStart(rt.host.db, threadId, saved, allCommands),
     model: saved.model,
     reasoning,
     serviceTier,

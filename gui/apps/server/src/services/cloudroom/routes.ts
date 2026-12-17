@@ -23,7 +23,7 @@ import { secondsSinceFirstLaunch } from "./setup-telemetry.js";
 import { teleports } from "./teleport.js";
 import {
   binding,
-  command,
+  isFailedStart,
   sessionThreads,
   teleportBlocked,
   teleportProgress,
@@ -239,7 +239,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/import/sessions", async context => {
     const input = z.object({
       hostId: z.string().min(1),
-      sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
+      sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "acp-antigravity", "acp-opencode", "acp-cursor", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
       claudeConfigDir: z.string().min(1).max(4096).optional(),
       allOrNothing: z.boolean().optional(),
     }).strict().parse(await context.req.json());
@@ -1267,7 +1267,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       // A rejected start, prompt or side chat alike, is the one retryStart() accepts.
       const recovery = thread.deletedAt ? "This Cloud thread has been deleted and cannot be retried."
         : thread.archivedAt ? `Restore it first with \`room-cli thread unarchive ${thread.id}\`.`
-        : !binding(deps.db, thread.id)?.sessionId && command(deps.db, `first_${thread.id}`)?.state === "failed"
+        : isFailedStart(deps.db, thread.id)
           ? `This Cloud start was rejected; retry it with \`room-cli cloud retry-start ${thread.id}\`.`
           : `Check \`room-cli thread show ${thread.id}\` and \`room-cli thread output ${thread.id}\` first, and send a follow-up only if work is really unfinished.`;
       return context.json({ message: `thread retry is for Local threads. ${recovery}`, code: "cloudroom_unsupported" }, 409);

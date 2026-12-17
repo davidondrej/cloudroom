@@ -1,4 +1,5 @@
-import { availableModelSchema } from "@cloudroom/domain";
+import { availableModelSchema, isKnownModel, type AvailableModel } from "@cloudroom/domain";
+import { noteStreamerModeModels } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { z } from "zod";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 
@@ -33,4 +34,7 @@ export function modelCatalogCacheKey({
 
 export const readCachedModelCatalog = modelCatalogCache.read;
 export const writeCachedModelCatalog = modelCatalogCache.write;
-export const clearCachedModelCatalogs = modelCatalogCache.clear;
+
+/** Tells Streamer mode which names to cover: early-access models, and the user's own from config.json. */
+export const noteModelNames = (models: readonly Pick<AvailableModel, "model" | "displayName" | "private">[]): void =>
+  noteStreamerModeModels(models, (model) => model.private || !isKnownModel(model.model));

@@ -1279,9 +1279,9 @@ impl Manager {
     }
 
     /// A request's content, as retries compare it. `plan_only` is guard metadata Core may add itself (an inherited
-    /// resume), and `ended` when its turn ended (#217) and `restart` that a restart cut it (#4500), not the request's
-    /// content. The thread and project IDs aren't
-    /// either: a retry may add or drop them as the sender learns what Core knows (#199).
+    /// resume), `ended` and `background` when its turn ended (#217, F#8425), and `restart` that a restart cut it
+    /// (#4500), not the request's content. The thread and project IDs aren't either: a retry may add or drop them as the
+    /// sender learns what Core knows (#199).
     fn content(input: &Value) -> Value {
         let mut input = input.clone();
         if let Some(fields) = input.as_object_mut() {
@@ -1296,6 +1296,7 @@ impl Manager {
                 "push",
                 "quiet",
                 "restart",
+                "background",
             ] {
                 fields.remove(key);
             }
@@ -2437,33 +2438,67 @@ impl Manager {
         // Before taking a startup slot: other agents and model lists start meanwhile.
         self.wait_for_setup(&id).await;
         let started = Instant::now();
-        let Ok(_startup) = self.startups.acquire().await else {
-            return;
-        };
-        let workspace = loop {
-            let workspace = {
-                let local = self.local.lock().unwrap();
-                let session = &local.sessions[&id];
-                if self.is_stopping() || session.close_request.is_some() {
-                    return;
-                }
-                session.workspace.clone()
+        let retry_deadline = started + Duration::from_secs(60);
+        let mut backoff = Duration::from_secs(1);
+        let mut failure_reason;
+        let prepared = loop {
+            let Ok(startup) = self.startups.acquire().await else {
+                return;
             };
-            if !self.storage.blocks() {
-                break workspace;
+            let (workspace, kind) = loop {
+                let state = {
+                    let local = self.local.lock().unwrap();
+                    let session = &local.sessions[&id];
+                    if self.is_stopping() || session.close_request.is_some() {
+                        return;
+                    }
+                    (session.workspace.clone(), session.harness)
+                };
+                if !self.storage.blocks() {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            };
+            if self.is_stopping() {
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            failure_reason = "Cloud folder could not be opened or created; check its permissions, symlinks, and available disk space";
+            let step = async {
+                let workspace =
+                    workspace.ok_or_else(|| io::Error::other("session workspace missing"))?;
+                self.workspaces.ensure_directory(&workspace).await?;
+                failure_reason = "The harness could not prepare its shared service";
+                runtime::prepare(&self.config, kind, &self.storage).await?;
+                Ok::<_, io::Error>(())
+            }
+            .await;
+            match step {
+                Ok(()) => break Ok(startup),
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && Instant::now() < retry_deadline =>
+                {
+                    drop(startup);
+                    if self.is_stopping()
+                        || self.local.lock().unwrap().sessions[&id]
+                            .close_request
+                            .is_some()
+                    {
+                        return;
+                    }
+                    let wait =
+                        backoff.min(retry_deadline.saturating_duration_since(Instant::now()));
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                }
+                Err(error) => break Err(error),
+            }
         };
-        if self.is_stopping() {
-            return;
-        }
-        let mut failure_reason = "Cloud folder could not be opened or created; check its permissions, symlinks, and available disk space";
-        let result = async {
-            let workspace = workspace.ok_or_else(|| io::Error::other("session workspace missing"))?;
-            self.workspaces.ensure_directory(&workspace).await?;
-            failure_reason = "The harness could not prepare its shared service";
-            let kind = self.local.lock().unwrap().sessions[&id].harness;
-            runtime::prepare(&self.config, kind, &self.storage).await?;
+        let result = match prepared {
+            Err(error) => Err(error),
+            Ok(_startup) => async {
             failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
             let fork;
             let (handle, events) = {
@@ -2531,8 +2566,9 @@ impl Manager {
             }
             self.advance(&mut local, &id, true);
             Ok::<_, io::Error>(())
-        }
-        .await;
+            }
+            .await,
+        };
         self.observability.record(Signal::AgentStart {
             session_id: id.clone(),
             success: result.is_ok(),
@@ -2697,9 +2733,12 @@ impl Manager {
             if let Some(receipt) = Self::retry(session, &request, command, &input)? {
                 return Ok(receipt);
             }
-            // A tell's resume needs its sender above the target (#1629), checked as it is accepted.
+            // A tell's resume needs its sender above the target (#1629), unless the agent never started.
             let reach = sender.map(|sender| children::may_tell(&local, sender, id));
-            if reach.is_some_and(|r| r.is_none() || (command == "resume" && r == Some(false))) {
+            if reach.is_some_and(|r| {
+                r.is_none()
+                    || (command == "resume" && r == Some(false) && session.failed_start().is_none())
+            }) {
                 return Err(Error::Conflict(children::NOT_IN_TREE));
             }
             if !local.journal.writable() {

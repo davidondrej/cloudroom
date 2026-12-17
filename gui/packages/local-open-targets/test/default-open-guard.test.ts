@@ -1,14 +1,15 @@
-import {
+import fs, {
   mkdir,
   mkdtemp,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   openPathInTargetWithRuntime,
   type WorkspaceOpenTargetRuntime,
@@ -49,9 +50,62 @@ function createExecFile(
         stdout: `uri: file://${args.at(-1)}\nattributes:\n  standard::content-type: ${contentType}\n`,
       };
     }
+    if (file === "gdbus" || file === "dbus-send") return busAnswer(file, args);
+    if (file === "wslpath") {
+      return {
+        stdout: `\\\\wsl.localhost\\Ubuntu${args.at(-1)?.replaceAll("/", "\\")}\n`,
+      };
+    }
     return { stdout: "" };
   };
 }
+
+// What gdbus and dbus-send print for the bus calls that find the file manager. dbus-send's header
+// names the caller's own connection, which must not be taken for the file manager's.
+function busAnswer(file: string, args: string[]) {
+  const method =
+    file === "gdbus" ? args[args.indexOf("--method") + 1] : args[4];
+  const value =
+    method === "org.freedesktop.DBus.GetNameOwner"
+      ? ["string", ":1.42"]
+      : method === "org.freedesktop.DBus.GetConnectionUnixProcessID"
+        ? ["uint32", "4242"]
+        : null;
+  if (file === "gdbus") {
+    return {
+      stdout:
+        value === null
+          ? "()\n"
+          : `(${value[0] === "string" ? `'${value[1]}'` : `uint32 ${value[1]}`},)\n`,
+    };
+  }
+  const header =
+    "method return time=1 sender=org.freedesktop.DBus -> destination=:1.7 serial=3 reply_serial=2\n";
+  return {
+    stdout:
+      value === null
+        ? header
+        : `${header}   ${value[0]} ${value[0] === "string" ? `"${value[1]}"` : value[1]}\n`,
+  };
+}
+
+// The program that owns the file manager's bus name.
+function withFileManager(exe: string) {
+  return vi
+    .spyOn(fs, "readlink")
+    .mockImplementation(async (link) =>
+      link === "/proc/4242/exe" ? exe : Promise.reject(new Error("no link")),
+    );
+}
+
+const showItems = (calls: ExecCall[]) =>
+  calls.filter((call) => call.args.some((arg) => arg.endsWith(".ShowItems")));
+const opens = (calls: ExecCall[]) =>
+  calls.filter(
+    (call) =>
+      ["wslview", "xdg-open"].includes(call.file) ||
+      (call.file === "gio" && call.args[0] === "open"),
+  );
 
 function createRuntime(
   platform: NodeJS.Platform,
@@ -430,6 +484,8 @@ describe("Linux and WSL Default App guards", () => {
     ["app.foo", "application/vnd.flatpak.ref"],
     ["a.out", "application/x-executable"],
     ["link.foo", "application/x-mswinurl"],
+    // The path was a file when it was checked, then a folder when gio looked.
+    ["dist", "inode/directory"],
   ])("refuses %s when gio sniffs it as %s", async (fileName, contentType) => {
     await withWorkspace(async (root) => {
       const filePath = path.join(root, fileName);
@@ -525,15 +581,271 @@ describe("Linux and WSL Default App guards", () => {
     });
   });
 
-  it("opens folders whose names look like programs in Default App on WSL and Linux", async () => {
-    await withWorkspace(async (root) => {
-      for (const name of ["next.js", "bun.sh", "tool.run"]) {
-        const folder = path.join(root, name);
+  notOnWindows(
+    "shows folders whose names look like programs in the file manager instead of opening them",
+    async () => {
+      await withWorkspace(async (root) => {
+        const readlink = withFileManager("/usr/bin/nautilus");
+        try {
+          for (const name of ["next.js", "bun.sh", "tool.run"]) {
+            const folder = path.join(root, name);
+            await mkdir(folder);
+            await writeFile(path.join(folder, "ß 'x',%.txt"), "");
+            await writeFile(path.join(folder, ".hidden"), "");
+            for (const targetId of ["default-app", "file-manager"]) {
+              const calls: ExecCall[] = [];
+              await openPathInTargetWithRuntime(
+                {
+                  context: { kind: "local" },
+                  columnNumber: null,
+                  lineNumber: null,
+                  path: folder,
+                  targetId,
+                },
+                createRuntime("linux", ["gio", "gdbus", "xdg-open"], calls),
+              );
+              expect(opens(calls)).toEqual([]);
+              // Its first item is selected, so the folder's contents show.
+              expect(calls.at(-1)).toEqual({
+                file: "gdbus",
+                args: [
+                  "call",
+                  "--session",
+                  "--dest",
+                  ":1.42",
+                  "--object-path",
+                  "/org/freedesktop/FileManager1",
+                  "--method",
+                  "org.freedesktop.FileManager1.ShowItems",
+                  `['file://${folder}/%C3%9F%20%27x%27%2C%25.txt']`,
+                  "''",
+                ],
+              });
+            }
+          }
+          expect(readlink).toHaveBeenCalledWith("/proc/4242/exe");
+        } finally {
+          readlink.mockRestore();
+        }
+      });
+    },
+  );
+
+  notOnWindows(
+    "selects a nested item only in a file manager that never opens what it shows",
+    async () => {
+      await withWorkspace(async (root) => {
+        const folder = path.join(root, "a", "b", "c");
+        await mkdir(folder, { recursive: true });
+        const open = (calls: ExecCall[]) => {
+          const runtime = createRuntime("linux", ["gio", "gdbus"], calls);
+          const execFile = runtime.execFile;
+          // The agent swaps the item's parent for a program while the file manager is looked up.
+          runtime.execFile = async (file, args, options) => {
+            if (args.includes("org.freedesktop.DBus.GetNameOwner")) {
+              await rename(
+                path.join(root, "a", "b"),
+                path.join(root, "a", "x"),
+              );
+              await writeFile(path.join(root, "a", "b"), "MZ");
+            }
+            return execFile(file, args, options);
+          };
+          return openPathInTargetWithRuntime(
+            {
+              context: { kind: "local" },
+              columnNumber: null,
+              lineNumber: null,
+              path: folder,
+              targetId: "file-manager",
+            },
+            runtime,
+          );
+        };
+        const reset = async () => {
+          await rm(path.join(root, "a", "b"), { force: true, recursive: true });
+          await rename(path.join(root, "a", "x"), path.join(root, "a", "b"));
+        };
+
+        for (const exe of [
+          "/usr/bin/dolphin",
+          "/usr/bin/pcmanfm-qt",
+          "/tmp/nautilus/fake",
+        ]) {
+          const readlink = withFileManager(exe);
+          const calls: ExecCall[] = [];
+          try {
+            await expect(open(calls)).rejects.toMatchObject({
+              code: "target_unavailable",
+            });
+          } finally {
+            readlink.mockRestore();
+            await reset();
+          }
+          expect(showItems(calls)).toEqual([]);
+          expect(opens(calls)).toEqual([]);
+        }
+
+        const readlink = withFileManager("/usr/bin/Thunar (deleted)");
+        const calls: ExecCall[] = [];
+        try {
+          await open(calls);
+        } finally {
+          readlink.mockRestore();
+          await reset();
+        }
+        expect(opens(calls)).toEqual([]);
+        expect(showItems(calls)).toEqual([
+          expect.objectContaining({
+            args: expect.arrayContaining([":1.42", `['file://${folder}']`]),
+          }),
+        ]);
+      });
+    },
+  );
+
+  notOnWindows(
+    "refuses to show items when the file manager can't be checked",
+    async () => {
+      await withWorkspace(async (root) => {
+        const calls: ExecCall[] = [];
+        const runtime = createRuntime("linux", ["gio", "gdbus"], calls);
+        const execFile = runtime.execFile;
+        // No file manager runs, and none can be started.
+        runtime.execFile = async (file, args, options) => {
+          if (
+            args.includes("org.freedesktop.DBus.GetNameOwner") ||
+            args.includes("org.freedesktop.DBus.StartServiceByName")
+          ) {
+            throw new Error("org.freedesktop.DBus.Error.ServiceUnknown");
+          }
+          return execFile(file, args, options);
+        };
+
+        await expect(
+          openPathInTargetWithRuntime(
+            {
+              context: { kind: "local" },
+              columnNumber: null,
+              lineNumber: null,
+              path: root,
+              targetId: "default-app",
+            },
+            runtime,
+          ),
+        ).rejects.toMatchObject({ code: "target_unavailable" });
+        expect(showItems(calls)).toEqual([]);
+        expect(opens(calls)).toEqual([]);
+      });
+    },
+  );
+
+  notOnWindows(
+    "uses a running file manager first and starts one only when none runs",
+    async () => {
+      await withWorkspace(async (root) => {
+        const readlink = withFileManager("/usr/bin/nautilus");
+        try {
+          for (const running of [true, false]) {
+            const calls: ExecCall[] = [];
+            const runtime = createRuntime("linux", ["gdbus"], calls);
+            const execFile = runtime.execFile;
+            let started = running;
+            runtime.execFile = async (file, args, options) => {
+              const result = await execFile(file, args, options);
+              if (args.includes("org.freedesktop.DBus.StartServiceByName")) {
+                // A file manager started by hand has no activation file.
+                if (running) throw new Error("ServiceUnknown");
+                started = true;
+              }
+              if (
+                args.includes("org.freedesktop.DBus.GetNameOwner") &&
+                !started
+              ) {
+                throw new Error("NameHasNoOwner");
+              }
+              return result;
+            };
+            await openPathInTargetWithRuntime(
+              {
+                context: { kind: "local" },
+                columnNumber: null,
+                lineNumber: null,
+                path: root,
+                targetId: "file-manager",
+              },
+              runtime,
+            );
+            expect(
+              calls
+                .filter((call) => call.file === "gdbus")
+                .map((call) => call.args[call.args.indexOf("--method") + 1]),
+            ).toEqual([
+              "org.freedesktop.DBus.GetNameOwner",
+              ...(running
+                ? []
+                : [
+                    "org.freedesktop.DBus.StartServiceByName",
+                    "org.freedesktop.DBus.GetNameOwner",
+                  ]),
+              "org.freedesktop.DBus.GetConnectionUnixProcessID",
+              "org.freedesktop.FileManager1.ShowItems",
+            ]);
+          }
+        } finally {
+          readlink.mockRestore();
+        }
+      });
+    },
+  );
+
+  notOnWindows(
+    "selects a file itself with dbus-send when gdbus is missing",
+    async () => {
+      await withWorkspace(async (root) => {
+        const file = path.join(root, "notes.md");
+        await writeFile(file, "# Notes\n");
+        const readlink = withFileManager("/usr/bin/nemo");
+        const calls: ExecCall[] = [];
+        try {
+          await openPathInTargetWithRuntime(
+            {
+              context: { kind: "local" },
+              columnNumber: null,
+              lineNumber: null,
+              path: file,
+              targetId: "file-manager",
+            },
+            createRuntime("linux", ["dbus-send"], calls),
+          );
+        } finally {
+          readlink.mockRestore();
+        }
+        expect(calls.at(-1)).toEqual({
+          file: "dbus-send",
+          args: [
+            "--session",
+            "--print-reply",
+            "--dest=:1.42",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            `array:string:file://${file}`,
+            "string:",
+          ],
+        });
+      });
+    },
+  );
+
+  notOnWindows(
+    "selects WSL folders in Explorer instead of opening them with wslview",
+    async () => {
+      await withWorkspace(async (root) => {
+        const folder = path.join(root, "bun.sh");
         await mkdir(folder);
-        for (const [opener, env] of [
-          ["wslview", { WSL_DISTRO_NAME: "Ubuntu" }],
-          ["gio", undefined],
-        ] as const) {
+        await writeFile(path.join(folder, "a.txt"), "");
+        const windowsPath = `\\\\wsl.localhost\\Ubuntu${path.join(folder, "a.txt").replaceAll("/", "\\")}`;
+        for (const targetId of ["default-app", "file-manager"]) {
           const calls: ExecCall[] = [];
           await openPathInTargetWithRuntime(
             {
@@ -541,16 +853,39 @@ describe("Linux and WSL Default App guards", () => {
               columnNumber: null,
               lineNumber: null,
               path: folder,
-              targetId: "default-app",
+              targetId,
             },
-            createRuntime("linux", [opener], calls, env),
+            createRuntime("linux", ["wslview", "powershell.exe"], calls, {
+              WSL_DISTRO_NAME: "Ubuntu",
+              WSLENV: "USERPROFILE/p",
+            }),
           );
-          expect(calls.at(-1)?.file).toBe(opener);
-          expect(calls.at(-1)?.args.at(-1)).toBe(folder);
+          expect(opens(calls)).toEqual([]);
+          expect(calls.find((call) => call.file === "wslpath")?.args).toEqual([
+            "-w",
+            path.join(folder, "a.txt"),
+          ]);
+          const explorer = calls.at(-1);
+          expect(explorer?.file).toBe("powershell.exe");
+          expect(explorer?.args.slice(0, 3)).toEqual([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+          ]);
+          expect(
+            Buffer.from(explorer?.args[3] ?? "", "base64").toString("utf16le"),
+          ).toBe(
+            "Start-Process -FilePath explorer.exe -ArgumentList ('/select,\"' + $env:WORKSPACE_OPEN_TARGET_PATH + '\"')",
+          );
+          expect(explorer?.env).toEqual({
+            WSL_DISTRO_NAME: "Ubuntu",
+            WSLENV: "USERPROFILE/p:WORKSPACE_OPEN_TARGET_PATH",
+            WORKSPACE_OPEN_TARGET_PATH: windowsPath,
+          });
         }
-      }
-    });
-  });
+      });
+    },
+  );
 
   it("still opens normal documents in Default App on Windows, WSL, and Linux", async () => {
     await withWorkspace(async (root) => {

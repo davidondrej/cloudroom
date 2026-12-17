@@ -202,7 +202,10 @@ export class CloudThreadEvents {
     if (record.kind === "receipt") {
       const command = text(data.command);
       const requestId = text(data.request_id);
-      this.model = text(data.model) || this.model;
+      // Core records Pi's provider separately. The picker and thread list use provider/model.
+      const model = text(data.model);
+      const provider = object(data.input).harness === "pi" && text(data.provider);
+      if (model) this.model = provider ? `${provider}/${model}` : model;
       if (command === "prompt" && data.input && requestId) {
         if (!this.prompts.has(requestId))
           this.promptLog.push({

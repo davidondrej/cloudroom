@@ -56,13 +56,6 @@ export function rollbackKeyboardSettingsCacheTransaction({
   queryClient.setQueryData(systemConfigQueryKey(), transaction.previous);
 }
 
-export function readCachedStreamerMode(
-  queryClient: QueryClient,
-): boolean | undefined {
-  return queryClient.getQueryData<SystemConfigResponse>(systemConfigQueryKey())
-    ?.generalSettings.streamerMode;
-}
-
 export function readCachedDefaultProviderId(
   queryClient: QueryClient,
 ): string | null | undefined {

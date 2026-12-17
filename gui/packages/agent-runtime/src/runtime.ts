@@ -2329,10 +2329,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 
           let resolved: string;
           try {
-            // Codex's bridge waits 60 s for thread/resume alone, so the 30 s
-            // default cut it off first, with no reason given (#4370).
+            // Codex's bridge waits 60 s for thread/resume alone (#4370) and Pi's
+            // spawns a new process whose startup readiness budget is 100 s (#183),
+            // so the 30 s default cut them off first with no reason given.
             const resumeTimeoutMs =
-              providerId === "codex"
+              providerId === "codex" || providerId === "pi"
                 ? threadCreationRequestTimeoutMs
                 : providerRpcTimeoutMs(providerId);
             const result = await sendCommand({

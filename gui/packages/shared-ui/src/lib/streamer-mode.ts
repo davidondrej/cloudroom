@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 // window event instead of shared state.
 const ON = "cloudroom.streamer-mode";
 const HIDDEN = "cloudroom.streamer-mode.hidden";
+const MODELS = "cloudroom.streamer-mode.models";
 const UNSAVED = "cloudroom.streamer-mode.unsaved";
 const CHANGED = "cloudroom:streamer-mode";
 /** Privacy mode's old switch, which hid only emails. It counts until this switch is first set. */
@@ -56,20 +57,24 @@ export function useStreamerMode(): [boolean, (on: boolean) => void] {
   return [useSyncExternalStore(subscribeStreamerMode, isStreamerModeOn, () => false), setStreamerMode];
 }
 
-let parsed: { raw: string | null; items: readonly string[] } = { raw: null, items: [] };
+const NONE: readonly string[] = [];
+const parsed: Record<string, { raw: string | null; items: readonly string[] }> = {};
 
-/** The user's own things to hide. The same array comes back until the list changes. */
-export function streamerModeHidden(): readonly string[] {
-  const raw = stored(HIDDEN);
-  if (raw !== parsed.raw) {
+/** A saved list. The same array comes back until the list changes. */
+function storedList(key: string): readonly string[] {
+  const raw = stored(key);
+  if (raw !== parsed[key]?.raw) {
     let items: unknown = [];
     try {
       items = JSON.parse(raw ?? "[]");
     } catch {}
-    parsed = { raw, items: Array.isArray(items) ? items.filter((item): item is string => typeof item === "string") : [] };
+    parsed[key] = { raw, items: Array.isArray(items) ? items.filter((item): item is string => typeof item === "string") : NONE };
   }
-  return parsed.items;
+  return parsed[key]!.items;
 }
+
+/** The user's own things to hide. */
+export const streamerModeHidden = (): readonly string[] => storedList(HIDDEN);
 
 /** Saves the list: trimmed, without repeats, at most 500 entries of 200 characters. */
 export function setStreamerModeHidden(items: readonly string[]): void {
@@ -81,10 +86,24 @@ export function setStreamerModeHidden(items: readonly string[]): void {
 }
 
 export function useStreamerModeHidden(): [readonly string[], (items: readonly string[]) => void] {
-  return [useSyncExternalStore(subscribeStreamerMode, streamerModeHidden, () => parsed.items), setStreamerModeHidden];
+  return [useSyncExternalStore(subscribeStreamerMode, streamerModeHidden, () => NONE), setStreamerModeHidden];
 }
 
-export type PrivateKind = "key" | "password" | "email" | "ip" | "hidden";
+/** Remembers the model names to cover, also while the mode is off, so they are covered from the first screen. A name that
+ *  became public is let go. */
+export function noteStreamerModeModels<M extends { model: string; displayName: string }>(models: readonly M[], isPrivate: (model: M) => boolean): void {
+  const names = new Set(storedList(MODELS));
+  for (const model of models) {
+    // The picker leaves the brand out and shows the tag apart: "Claude Nova (1M)" is "Nova", then "1M".
+    for (const name of [model.model, model.displayName, model.displayName.replace(/^claude /i, "")]) {
+      names[isPrivate(model) ? "add" : "delete"](name.replace(/\s*[[(][^\])]*[\])]$/, "").toLowerCase());
+    }
+  }
+  const next = JSON.stringify([...names].slice(-200));
+  if (next !== (stored(MODELS) ?? "[]")) save(MODELS, next);
+}
+
+export type PrivateKind = "key" | "password" | "email" | "ip" | "model" | "hidden";
 export interface PrivateMatch {
   start: number;
   end: number;
@@ -153,25 +172,35 @@ function hiddenSource(item: string): string {
 }
 
 const BUILT_IN = new RegExp([`(?<key0>${TOKENS})`, PASSWORD, NAMED, BLOB, BEARER, URL_LOGIN, `(?<email0>${EMAIL})`, `(?<ip0>${IP})`].join("|"), "dg");
-let own: { hidden: readonly string[]; pattern: RegExp | null } | null = null;
+/** A model's name, whole, however it is written: "nova-7", "Nova 7" and "Nova7". */
+const modelSource = (name: string): string =>
+  raw`(?<![A-Za-z0-9])${name.split(/[\s_-]+/).filter(Boolean).map(hiddenSource).join(raw`[\s_-]*`)}(?![A-Za-z0-9])`;
 
-/** The user's own list as one pattern, longest entry first, so "Acme Corp" wins over "Acme". */
-function ownPattern(hidden: readonly string[]): RegExp | null {
-  if (own?.hidden !== hidden) {
-    const source = [...hidden].filter(Boolean).sort((a, b) => b.length - a.length).map(hiddenSource).join("|");
-    own = { hidden, pattern: source ? new RegExp(`(?<hidden0>${source})`, "dg") : null };
+let own: { hidden: readonly string[]; models: readonly string[]; pattern: RegExp | null } | null = null;
+
+/** The user's own list and the remembered model names as one pattern, longest entry first, so "Acme Corp" wins over
+ *  "Acme". The same pattern comes back until either changes. */
+export function streamerModePattern(): RegExp | null {
+  const [hidden, models] = [streamerModeHidden(), storedList(MODELS)];
+  if (own?.hidden !== hidden || own.models !== models) {
+    const group = (kind: PrivateKind, items: readonly string[], source: (item: string) => string) =>
+      items.some(Boolean) ? [`(?<${kind}0>${items.filter(Boolean).sort((a, b) => b.length - a.length).map(source).join("|")})`] : [];
+    const sources = [...group("hidden", hidden, hiddenSource), ...group("model", models.filter((name) => /\p{L}/u.test(name)), modelSource)];
+    own = { hidden, models, pattern: sources.length ? new RegExp(sources.join("|"), "dg") : null };
   }
   return own.pattern;
 }
 
-/** Every private thing in a text, in order: keys and other secrets, emails, IP addresses, and the user's own list. */
-export function findPrivate(text: string, hidden: readonly string[] = []): PrivateMatch[] {
+/** Every private thing in a text, in order: keys and other secrets, emails, IP addresses, and what `mine` finds
+ *  (streamerModePattern). A model's name keeps its first letter, so its user still knows which one it is. */
+export function findPrivate(text: string, mine: RegExp | null = null): PrivateMatch[] {
   const found: PrivateMatch[] = [];
-  const mine = ownPattern(hidden);
   for (const pattern of mine ? [BUILT_IN, mine] : [BUILT_IN]) {
     for (const match of text.matchAll(pattern)) {
       for (const [name, span] of Object.entries(match.indices?.groups ?? {})) {
-        if (span) found.push({ start: span[0], end: span[1], kind: name.replace(/\d$/, "") as PrivateKind });
+        const kind = name.replace(/\d$/, "") as PrivateKind;
+        const start = span ? span[0] + (kind === "model" ? 1 : 0) : 0;
+        if (span && start < span[1]) found.push({ start, end: span[1], kind });
       }
     }
   }
@@ -187,10 +216,10 @@ export function findPrivate(text: string, hidden: readonly string[] = []): Priva
 }
 
 /** The text with every private thing replaced, for places the mask can't draw on, like a window title. */
-export function hidePrivate(text: string, hidden: readonly string[] = []): string {
+export function hidePrivate(text: string, mine: RegExp | null = null): string {
   let out = "";
   let from = 0;
-  for (const { start, end } of findPrivate(text, hidden)) {
+  for (const { start, end } of findPrivate(text, mine)) {
     out += `${text.slice(from, start)}•••`;
     from = end;
   }

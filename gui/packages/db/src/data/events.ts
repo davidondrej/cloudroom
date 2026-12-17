@@ -3194,123 +3194,140 @@ function storedConversationOutlineStructuralWhere(
   )!;
 }
 
-function storedConversationOutlineStructuralEventRowFields() {
-  return {
-    ...storedEventRowFields,
-    data: sql<string>`CASE ${events.itemKind}
-      WHEN 'toolCall' THEN json_remove(
-        ${events.data},
-        '$.item.arguments',
-        '$.item.result',
-        '$.item.error',
-        '$.item.durationMs',
-        '$.item.truncation'
-      )
-      WHEN 'backgroundTask' THEN json_remove(
-        ${events.data},
-        '$.item.workflow',
-        '$.item.usage',
-        '$.item.summary',
-        '$.item.error',
-        '$.item.outputFile'
-      )
-      ELSE ${events.data}
-    END`,
-  };
+const storedConversationOutlineStructuralDataColumn = sql<string>`CASE ${events.itemKind}
+  WHEN 'toolCall' THEN json_remove(
+    ${events.data},
+    '$.item.arguments',
+    '$.item.result',
+    '$.item.error',
+    '$.item.durationMs',
+    '$.item.truncation'
+  )
+  WHEN 'backgroundTask' THEN json_remove(
+    ${events.data},
+    '$.item.workflow',
+    '$.item.usage',
+    '$.item.summary',
+    '$.item.error',
+    '$.item.outputFile'
+  )
+  ELSE ${events.data}
+END`;
+
+function storedEventRowSqlSelect(dataColumn: SQL | typeof events.data): SQL {
+  return sql`
+    ${events.createdAt} as createdAt,
+    ${dataColumn} as data,
+    ${events.id} as id,
+    ${events.itemId} as itemId,
+    ${events.itemKind} as itemKind,
+    ${events.parentToolCallId} as parentToolCallId,
+    ${events.providerThreadId} as providerThreadId,
+    ${events.scopeKind} as scopeKind,
+    ${events.sequence} as sequence,
+    ${events.threadId} as threadId,
+    ${events.turnId} as turnId,
+    ${events.type} as type
+  `;
 }
 
 export function getLatestStoredConversationOutlineSequence(
   db: DbConnection,
   args: GetLatestStoredConversationOutlineSequenceArgs,
 ): number {
-  const lifecycle = db
-    .select({ sequence: max(events.sequence) })
-    .from(events)
-    .where(storedConversationOutlineLifecycleWhere(args.threadId, 0));
-  const completedConversation = db
-    .select({ sequence: max(events.sequence) })
-    .from(events)
-    .where(storedConversationOutlineCompletedWhere(args.threadId, 0));
-  const structural = db
-    .select({ sequence: max(events.sequence) })
-    .from(events)
-    .where(storedConversationOutlineStructuralWhere(args.threadId, 0));
-  const contextClear = db
-    .select({ sequence: max(events.sequence) })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, args.threadId),
-        eq(events.type, "system/operation"),
-        sql`json_extract(${events.data}, '$.operation') = ${THREAD_CONTEXT_CLEAR_OPERATION}`,
-        sql`json_extract(${events.data}, '$.status') = 'completed'`,
+  // Compute the max sequence across the index-only outline ranges first, then
+  // only inspect completed context_clear operations strictly after it so
+  // threads with thousands of system/operation checkpoints skip walking them.
+  const row = db.get<{ sequence: number | null }>(sql`
+    with indexed_max as materialized (
+      select max(sequence) as sequence
+      from (
+        select max(${events.sequence}) as sequence
+        from ${events}
+        where ${storedConversationOutlineLifecycleWhere(args.threadId, 0)}
+        union all
+        select max(${events.sequence}) as sequence
+        from ${events}
+        where ${storedConversationOutlineCompletedWhere(args.threadId, 0)}
+        union all
+        select max(${events.sequence}) as sequence
+        from ${events}
+        where ${storedConversationOutlineStructuralWhere(args.threadId, 0)}
+      )
+    )
+    select coalesce(
+      (
+        select ${events.sequence}
+        from ${events}
+        where ${and(
+          eq(events.threadId, args.threadId),
+          eq(events.type, "system/operation"),
+          sql`${events.sequence} > coalesce(indexed_max.sequence, 0)`,
+          sql`json_extract(${events.data}, '$.operation') = ${THREAD_CONTEXT_CLEAR_OPERATION}`,
+          sql`json_extract(${events.data}, '$.status') = 'completed'`,
+        )}
+        order by ${events.sequence} desc
+        limit 1
       ),
-    );
-
-  return unionAll(lifecycle, completedConversation, structural, contextClear)
-    .all()
-    .reduce((latest, row) => Math.max(latest, row.sequence ?? 0), 0);
+      indexed_max.sequence,
+      0
+    ) as sequence
+    from indexed_max
+  `);
+  return Math.max(row?.sequence ?? 0, 0);
 }
 
 export function listStoredConversationOutlineEventRows(
   db: DbConnection,
   args: ListStoredConversationOutlineEventRowsArgs,
 ): StoredEventRow[] {
-  const lifecycleRows = db
-    .select(storedEventRowFields)
-    .from(events)
-    .where(
-      storedConversationOutlineLifecycleWhere(
+  // Check superseded backgroundTask progress before reading/parsing `data` so
+  // superseded snapshots skip overflow reads and json_extract, and hydrate rows
+  // directly through db.all() to avoid per-row JS mapping overhead on long threads.
+  const rows = db.all<StoredEventRow>(sql`
+    select ${storedEventRowSqlSelect(events.data)}
+    from ${events}
+    where ${storedConversationOutlineLifecycleWhere(
+      args.threadId,
+      args.sequenceStart,
+    )}
+    union all
+    select ${storedEventRowSqlSelect(events.data)}
+    from ${events}
+    where ${storedConversationOutlineCompletedWhere(
+      args.threadId,
+      args.sequenceStart,
+    )}
+    union all
+    select ${storedEventRowSqlSelect(storedConversationOutlineStructuralDataColumn)}
+    from ${events}
+    where ${and(
+      storedConversationOutlineStructuralWhere(
         args.threadId,
         args.sequenceStart,
       ),
-    );
-  const completedConversationRows = db
-    .select(storedEventRowFields)
-    .from(events)
-    .where(
-      storedConversationOutlineCompletedWhere(
-        args.threadId,
-        args.sequenceStart,
+      isNotSupersededBackgroundTaskProgress,
+      or(
+        eq(events.type, "item/started"),
+        sql`json_extract(${events.data}, '$.item.status') <> 'completed'`,
+        sql`NOT EXISTS (
+          SELECT 1
+          FROM events AS earlier_structural_start
+            INDEXED BY events_item_lifecycle_thread_item_sequence_idx
+          WHERE earlier_structural_start.thread_id = ${events.threadId}
+            AND earlier_structural_start.item_id = ${events.itemId}
+            AND earlier_structural_start.type IN (
+              'item/started',
+              'item/completed',
+              'item/backgroundTask/completed'
+            )
+            AND earlier_structural_start.type = 'item/started'
+            AND earlier_structural_start.item_kind = ${events.itemKind}
+            AND earlier_structural_start.sequence < ${events.sequence}
+        )`,
       ),
-    );
-  const structuralRows = db
-    .select(storedConversationOutlineStructuralEventRowFields())
-    .from(events)
-    .where(
-      and(
-        storedConversationOutlineStructuralWhere(
-          args.threadId,
-          args.sequenceStart,
-        ),
-        or(
-          eq(events.type, "item/started"),
-          sql`json_extract(${events.data}, '$.item.status') <> 'completed'`,
-          sql`NOT EXISTS (
-            SELECT 1
-            FROM events AS earlier_structural_start
-              INDEXED BY events_item_lifecycle_thread_item_sequence_idx
-            WHERE earlier_structural_start.thread_id = ${events.threadId}
-              AND earlier_structural_start.item_id = ${events.itemId}
-              AND earlier_structural_start.type IN (
-                'item/started',
-                'item/completed',
-                'item/backgroundTask/completed'
-              )
-              AND earlier_structural_start.type = 'item/started'
-              AND earlier_structural_start.item_kind = ${events.itemKind}
-              AND earlier_structural_start.sequence < ${events.sequence}
-          )`,
-        ),
-        isNotSupersededBackgroundTaskProgress,
-      ),
-    );
-
-  const rows = unionAll(
-    lifecycleRows,
-    completedConversationRows,
-    structuralRows,
-  ).all();
+    )}
+  `);
   return rows.sort((left, right) => left.sequence - right.sequence);
 }
 

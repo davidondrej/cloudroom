@@ -291,3 +291,44 @@ fn a_pull_never_unpacks_an_archive_another_sandbox_swapped_in() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+// #3848: a `files wait` stopped mid-copy said nothing, so the agent read files that hadn't landed as missing. A caller
+// that closed stdout still gets 143, never a broken-pipe panic.
+#[test]
+fn a_stopped_files_wait_says_files_may_still_be_missing() {
+    for (signal, closed) in [("TERM", false), ("TERM", true), ("HUP", true)] {
+        let dir = std::env::temp_dir().join(format!("cloudroom-test-3848-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::write(dir.join("app.cloudroom-files"), "copying").unwrap();
+        let mut wait = Command::new(env!("CARGO_BIN_EXE_cloudroom"))
+            .args(["files", "wait"])
+            .current_dir(dir.join("app"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = wait.stdout.take();
+        let mut said = vec![0; 4096];
+        let n = out.as_mut().unwrap().read(&mut said).unwrap();
+        assert!(String::from_utf8_lossy(&said[..n]).contains("files may be missing"));
+        let mut rest = String::new();
+        if closed {
+            out = None;
+        }
+        // Its signal handlers are set in the same poll that printed that line.
+        std::thread::sleep(Duration::from_millis(300));
+        let pid = wait.id().to_string();
+        Command::new("kill")
+            .args(["-s", signal, &pid])
+            .status()
+            .unwrap();
+        if let Some(mut out) = out {
+            out.read_to_string(&mut rest).unwrap();
+        }
+        assert_eq!(wait.wait().unwrap().code(), Some(143), "{signal} {closed}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            closed || rest.contains("files may still be missing"),
+            "{rest}"
+        );
+    }
+}

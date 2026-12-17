@@ -26,7 +26,7 @@ const RETRY_DELAYS_MS = [5_000, 20_000, 60_000];
 const LANDING_WAIT_MS = 10_000;
 // The server leaves these unmarked, but trying again changes nothing.
 const PERMANENT_ERROR_CODES = new Set([
-  "auth_required",
+  "ai_service_auth_required",
   "empty_transcript",
   "not_configured",
 ]);
@@ -73,6 +73,8 @@ export interface VoiceRecording {
   id: number;
   file: File;
   seconds?: number;
+  /** Its text from live voice, or null if any of it may be missing. */
+  live?: Promise<string | null>;
   scope: PromptDraftScope;
   promptContext?: string;
   submit: boolean;
@@ -266,17 +268,20 @@ async function attempt(id: number): Promise<void> {
         ? String(id)
         : `${id}-${Date.now()}`;
   try {
-    const result = await retryTransient(
-      () =>
-        transcribeVoiceInput(
-          current.file,
-          current.promptContext,
-          signal,
-          clientId,
-        ),
-      // The composer waits for the first try, so that one rides out a network blip by itself.
-      isFirst ? 3 : 1,
-    );
+    const liveText = isFirst ? await current.live : null;
+    const result = liveText
+      ? { text: liveText, source: "primary" as const }
+      : await retryTransient(
+          () =>
+            transcribeVoiceInput(
+              current.file,
+              current.promptContext,
+              signal,
+              clientId,
+            ),
+          // The composer waits for the first try, so that one rides out a network blip by itself.
+          isFirst ? 3 : 1,
+        );
     const turn = landing.then(() => land(current, result, !isFirst, signal));
     landing = Promise.race([
       turn,
@@ -388,6 +393,8 @@ function isRecoverable(error: unknown): boolean {
     status?: number;
   };
   if (typeof body?.retryable === "boolean") return body.retryable;
+  // The server restarted and lost the job: a new upload starts another.
+  if (code === "voice_job_not_found") return true;
   return (
     status !== undefined &&
     status >= 500 &&

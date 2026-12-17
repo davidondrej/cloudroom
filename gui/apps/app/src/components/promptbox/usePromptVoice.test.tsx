@@ -19,6 +19,7 @@ const voiceInput = {
   isSupported: true,
   unsupportedReason: null,
   stream: null,
+  liveText: null,
   start: vi.fn(),
   stop: vi.fn(),
   cancel: vi.fn(),
@@ -31,7 +32,7 @@ afterEach(() => {
 });
 
 describe("usePromptVoice", () => {
-  it("waits for the completion transition before the text goes in", async () => {
+  it("waits for the completion transition, then closes the voice bar before it submits", async () => {
     vi.mocked(useVoiceInput).mockReturnValue({
       ...voiceInput,
       isRecording: false,
@@ -46,7 +47,8 @@ describe("usePromptVoice", () => {
           finishTransition = resolve;
         }),
     );
-    const insertTextAtCursor = vi.fn();
+    const order: string[] = [];
+    const insertTextAtCursor = vi.fn(() => void order.push("insert"));
     const promptBoxRef = {
       current: {
         attachFiles: vi.fn(),
@@ -55,7 +57,7 @@ describe("usePromptVoice", () => {
         focusEnd: vi.fn(),
         getTextBeforeCursor: vi.fn(),
         insertTextAtCursor,
-        submit: vi.fn(),
+        submit: vi.fn(() => void order.push("submit")),
         playVoiceCompletionTransition,
       } satisfies PromptBoxHandle,
     };
@@ -63,20 +65,23 @@ describe("usePromptVoice", () => {
     renderHook(() => usePromptVoice(promptBoxRef));
     const options = vi.mocked(useVoiceInput).mock.calls[0]?.[0];
     const delivery = options?.onTranscript("Transcript", {
-      submit: false,
+      submit: true,
       retry: false,
       signal: new AbortController().signal,
       isShown: () => true,
+      finish: () => void order.push("close bar"),
     });
 
     await act(async () => {
       await Promise.resolve();
     });
     expect(playVoiceCompletionTransition).toHaveBeenCalledOnce();
-    expect(insertTextAtCursor).not.toHaveBeenCalled();
+    expect(order).toEqual([]);
 
     finishTransition?.();
     await delivery;
+    // The box ignores a submit while its voice bar is up, so the bar closes first.
+    expect(order).toEqual(["close bar", "insert", "submit"]);
     expect(insertTextAtCursor).toHaveBeenCalledWith("Transcript", {
       atEnd: false,
     });

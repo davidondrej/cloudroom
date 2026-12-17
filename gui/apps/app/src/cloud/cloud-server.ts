@@ -98,9 +98,7 @@ const AUTO_RETRIES = 3;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const NEEDS_MAC = `This needs your ${COMPUTER} for now. Open Cloudroom on your ${COMPUTER} and try again.`;
 
-const FALLBACK_CLOUD_PROVIDERS = [
-  ["claude-code", "Claude Code"], ["codex", "Codex"], ["acp-antigravity", "Antigravity"],
-].map(([id, displayName]) => ({
+const cloudProvider = (id: string, displayName: string) => ({
   id, pluginId: id, displayName, logoUrl: null,
   maintenance: { health: false, usage: false, installation: false },
   capabilities: {
@@ -109,7 +107,17 @@ const FALLBACK_CLOUD_PROVIDERS = [
     permissionModes: ["full"], modelCatalogScope: "host",
   },
   composerActions: [], completedTurnDisplay: "collapse", available: true,
-}));
+});
+const FALLBACK_CLOUD_PROVIDERS = [
+  cloudProvider("claude-code", "Claude Code"), cloudProvider("codex", "Codex"), cloudProvider("acp-antigravity", "Antigravity"),
+];
+
+function cloudProviders(saved: unknown[] | null, catalog: CloudModels) {
+  const list = saved ?? FALLBACK_CLOUD_PROVIDERS;
+  return catalog.pi?.length && !list.some(p => object(p).id === "pi")
+    ? [...list, cloudProvider("pi", "Pi")]
+    : list;
+}
 
 // Last resort for a phone without a saved Mac catalog or a running sandbox.
 const FALLBACK_CLOUD_MODELS: Record<string, Json[]> = {
@@ -883,8 +891,21 @@ class CloudServer {
         return json(await this.systemProviders(url));
       if (path === "/api/v1/system/execution-options")
         return json(await this.systemExecutionOptions(url));
+      if (path === "/api/v1/system/providers/state") {
+        const catalog = await this.cloudCatalog();
+        const { connected } = catalog;
+        if (!connected) return json(await this.saved(url.pathname + url.search) ?? { providers: [] });
+        // Keep picker order. The shared composer chooses the first ready agent when no preference is set.
+        const providers = cloudProviders(await this.savedArray("/api/v1/system/providers"), catalog);
+        return json({ providers: providers.map(object)
+          .filter(({ id }) => typeof id === "string" && connected.includes(id))
+          .map(({ id, displayName }) => ({
+            providerId: id, displayName, status: "ready", statusMessage: null,
+            accountEmail: null, planLabel: null, installedVersion: null, minimumSupportedVersion: null,
+            canInstall: false, canUpdate: false, loginCommand: null,
+          })) });
+      }
       if (
-        path === "/api/v1/system/providers/state" ||
         path === "/api/v1/system/environment-providers" ||
         path === "/api/v1/system/machine-providers"
       )
@@ -1357,12 +1378,10 @@ class CloudServer {
 
   private async systemProviders(url: URL): Promise<unknown[]> {
     const exact = await this.savedArray(url.pathname + url.search);
-    if (exact) return exact;
-    if (url.searchParams.get("capability") === "usage") return [];
+    if (url.searchParams.get("capability") === "usage") return exact ?? [];
     const providerId = url.searchParams.get("providerId");
-    const list =
-      (url.search ? await this.savedArray(url.pathname) : null) ??
-      FALLBACK_CLOUD_PROVIDERS;
+    const saved = exact ?? (url.search ? await this.savedArray(url.pathname) : null);
+    const list = cloudProviders(saved, await this.cloudCatalog());
     return providerId
       ? list.filter((p) => object(p).id === providerId)
       : list;
@@ -1370,23 +1389,28 @@ class CloudServer {
 
   private catalog?: { at: number; value: Promise<CloudModels> };
 
+  private cloudCatalog(): Promise<CloudModels> {
+    if (!this.catalog || Date.now() - this.catalog.at >= 60_000) {
+      this.catalog = { at: Date.now(), value: cloudApi.models().catch(() => ({})) };
+    }
+    return this.catalog.value;
+  }
+
   private async systemExecutionOptions(url: URL): Promise<Json> {
     const providerId = url.searchParams.get("providerId");
     const saved = await this.saved(url.pathname + url.search) ??
       (providerId && url.searchParams.has("projectId")
         ? await this.saved(`${url.pathname}?providerId=${encodeURIComponent(providerId)}`)
         : null);
-    const providers = Array.isArray(saved?.providers) ? saved.providers :
-      (await this.savedArray("/api/v1/system/providers")) ?? FALLBACK_CLOUD_PROVIDERS;
+    const catalog = await this.cloudCatalog();
+    const providers = cloudProviders(Array.isArray(saved?.providers) ? saved.providers :
+      await this.savedArray("/api/v1/system/providers"), catalog);
     const defaultProvider = object(providers.find(p => object(p).id !== "uncensored")).id;
     const provider = providerId || (typeof defaultProvider === "string" ? defaultProvider : "claude-code");
     const harness = provider === "acp-antigravity" ? "antigravity" : provider;
-    const options = saved ?? { providers, permissionCeiling: "full", selectedOnlyModels: [], modelLoadError: null };
-    if (!["codex", "claude-code", "antigravity"].includes(harness)) return { models: [], ...options };
-    if (!this.catalog || Date.now() - this.catalog.at >= 60_000) {
-      this.catalog = { at: Date.now(), value: cloudApi.models().catch(() => ({})) };
-    }
-    const live = (await this.catalog.value)[harness] ?? [];
+    const options = { permissionCeiling: "full", selectedOnlyModels: [], modelLoadError: null, ...saved, providers };
+    if (harness !== "codex" && harness !== "claude-code" && harness !== "antigravity" && harness !== "pi") return { models: [], ...options };
+    const live = catalog[harness] ?? [];
     const known = Array.isArray(saved?.models) ? saved.models : [];
     if (!live.length && known.length) return options;
     const models = live.length ? cloudModelOptions(live, "high", known) : FALLBACK_CLOUD_MODELS[harness] ?? [];

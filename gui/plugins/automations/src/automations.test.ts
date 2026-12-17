@@ -2181,14 +2181,12 @@ describe("automation service", () => {
   it("refuses a new loop model its provider doesn't list, but keeps a stored one (#3815)", async () => {
     const db = createTestDb();
     const queries: unknown[] = [];
-    let streamerMode = false;
     let duringCheck = () => {};
     const room = {
       ...createAutomationServiceRoom(),
       sdk: {
         ...createAutomationServiceRoom().sdk,
         system: {
-          config: async () => ({ generalSettings: { streamerMode } }),
           executionOptions: async (query: unknown) => {
             queries.push(query);
             duringCheck();
@@ -2235,10 +2233,7 @@ describe("automation service", () => {
     await expect(create("openai/gpt-5")).rejects.toThrow(
       'Did you mean "gpt-5"?',
     );
-    // Streamer mode hides config.json's custom models from this listing, and it can't list an unmanaged folder.
-    streamerMode = true;
-    await expect(create("my-custom")).resolves.toBeDefined();
-    streamerMode = false;
+    // This listing can't read an unmanaged folder.
     const host = (workspace: object) => ({
       type: "host",
       hostId: "host_a",
@@ -3025,6 +3020,75 @@ it("a Cloud loop update refuses --target-thread instead of claiming it moved (#2
   expect(automations).not.toHaveBeenCalled();
 });
 
+it("Cloud loop CLI keeps IDs after boolean flags and resolves unique 8+ char short IDs (#392)", async () => {
+  const fullA = "abcd1234-0000-4000-8000-000000000001";
+  const fullB = "abcd1234-0000-4000-8000-000000000002";
+  const makeLoop = (id: string, name: string) => ({
+    id,
+    name,
+    thread_id: "proj_test",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    run_at: null,
+    enabled: true,
+    new_thread: true,
+    runs: 0,
+    next_run_at: null,
+  });
+  let listed = [makeLoop(fullA, "Daily check")];
+  const calls: Record<string, unknown>[] = [];
+  const automations = vi.fn(async (req: Record<string, unknown>) => {
+    calls.push(req);
+    if (req.action === "list") return { automations: listed };
+    if (req.action === "delete") return { ok: true };
+    const found = listed.find((a) => a.id === req.id);
+    return { automation: found };
+  });
+  let cli: PluginCliRegistration | undefined;
+  registerAutomationCli({
+    bb: {
+      sdk: { cloudroom: { automations } } as never,
+      cli: { register: (r) => void (cli = r) },
+    },
+    service: {} as never,
+  });
+
+  // Boolean flags before the ID never swallow the ID.
+  expect(await cli!.run(["run", "--cloud", fullA], {})).toMatchObject({ exitCode: 0 });
+  expect(calls.at(-1)).toEqual({ action: "run", id: fullA });
+
+  const shown = await cli!.run(["show", "--json", fullA], {});
+  expect(shown.exitCode).toBe(0);
+  expect(JSON.parse(shown.stdout ?? "{}")).toMatchObject({ id: fullA, name: "Daily check" });
+
+  const deleted = await cli!.run(["delete", "--yes", "--cloud", fullA], {});
+  expect(deleted.exitCode).toBe(0);
+  expect(calls.at(-1)).toEqual({ action: "delete", id: fullA });
+
+  // Unique 8-char prefix resolves with or without --project.
+  expect(await cli!.run(["run", "abcd1234"], {})).toMatchObject({ exitCode: 0 });
+  expect(calls.at(-1)).toEqual({ action: "run", id: fullA });
+  expect(await cli!.run(["run", "abcd1234", "--project", "proj_test"], {})).toMatchObject({ exitCode: 0 });
+  expect(calls.at(-1)).toEqual({ action: "run", id: fullA });
+
+  // Ambiguous prefix fails with the list hint.
+  listed = [makeLoop(fullA, "Daily check"), makeLoop(fullB, "Weekly check")];
+  expect(await cli!.run(["run", "abcd1234"], {})).toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringContaining("Multiple Cloud loops match abcd1234"),
+  });
+
+  // Unmatched prefix and missing ID give clear errors.
+  expect(await cli!.run(["run", "--cloud", "99999999"], {})).toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringContaining("No Cloud loop matches 99999999. Run room-cli loop list --cloud."),
+  });
+  expect(await cli!.run(["run", "--cloud"], {})).toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringContaining("Missing cloud loop ID."),
+  });
+});
+
 it("room-cli wake says it made a loop, shows it in loop list, and how to cancel it (#2485)", async () => {
   const room = createAutomationServiceRoom();
   const threads = { ...room.sdk.threads, get: async () => ({ projectId: "proj_test", providerId: "codex" }), defaultExecutionOptions: async () => ({ model: "gpt-5", permissionMode: "full" }) };
@@ -3134,6 +3198,66 @@ it("create --template falls back where the Local loop runs, once, and only for t
   // One read per loop: the fallback's, which the model check reuses. Then one per run, to follow its model's family.
   const read = { projectId: "proj_test", providerId: "codex" }, other = { ...read, environmentId: "env_2" };
   await vi.waitFor(() => expect(reads).toEqual([read, read, other, other, read, read]));
+});
+
+it("create --template gives a repo added later the schedule and priority of the template's other copies (Loops bug 1)", async () => {
+  const room = createAutomationServiceRoom();
+  let cloudLoops: unknown = {
+    automations: [{
+      name: "Side effects review", cron: "0 9 * * *", timezone: "America/New_York", priority: 4,
+      updated_at: "2026-11-01T00:00:00.000Z",
+    }],
+  };
+  const sdk = {
+    ...room.sdk,
+    projects: { ...room.sdk.projects, defaultExecutionOptions: async () => null },
+    providers: {
+      list: async () => [{ id: "codex", available: true, capabilities: { permissionModes: ["full"] } }],
+      models: async () => [],
+    },
+    system: {
+      providerStates: async () => ({ providers: [{ providerId: "codex", status: "ready" }] }),
+      config: async () => ({ generalSettings: { streamerMode: false } }),
+      executionOptions: async () => ({
+        models: [{ model: "gpt-6.2-sol", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "high" }], defaultReasoningEffort: "high" }],
+        selectedOnlyModels: [],
+        modelLoadError: null,
+      }),
+    },
+    cloudroom: {
+      status: async () => ({ plan: "pro" }),
+      automations: async () => {
+        if (cloudLoops instanceof Error) throw cloudLoops;
+        return cloudLoops;
+      },
+    },
+  } as never;
+  let cli: PluginCliRegistration | undefined;
+  const service = createAutomationService({ bb: { ...room, sdk }, db: createTestDb(), pluginDataDir: "/tmp", serverUrl: "" });
+  registerAutomationCli({ bb: { sdk, cli: { register: (r) => void (cli = r) } }, service });
+  const create = async (...flags: string[]) => {
+    const created = await cli!.run(
+      ["create", "--template", "side-effects-review", "--project", "proj_test", "--local", "--json", ...flags],
+      {},
+    );
+    expect(created.stderr ?? "").toBe("");
+    const loop = JSON.parse(created.stdout!);
+    return { trigger: loop.trigger, priority: loop.priority };
+  };
+  // A Cloud copy edited to 9am New York at P4: the new Local copy runs with it, not on the template's 4-hourly P2.
+  expect(await create()).toEqual({
+    trigger: { triggerType: "schedule", cron: "0 9 * * *", timezone: "America/New_York" },
+    priority: 4,
+  });
+  // Flags still win.
+  expect(await create("--cron", "0 7 * * *", "--timezone", "UTC", "--priority", "1")).toEqual({
+    trigger: { triggerType: "schedule", cron: "0 7 * * *", timezone: "UTC" },
+    priority: 1,
+  });
+  // With the Cloud list unreadable, the add still works, and the Local copies made above still count.
+  cloudLoops = new Error("Sign in");
+  const { trigger } = await create("--priority", "3");
+  expect(["0 9 * * *", "0 7 * * *"]).toContain(trigger.cron);
 });
 
 it("loop list shows the Local loops when the Cloud lookup stalls, before Connect's 30 s 504 (#3506)", async () => {
@@ -5161,6 +5285,7 @@ assert readers.refusals(readers.load(d), 0).get("01")`,
     // Retry refused by 429 cloud_start_refused: persisted and surfaced in stdout and lines.txt without leaking the prompt.
     const refused = run("stderr");
     expect(refused.status, refused.stderr).toBe(0);
+    expect(refused.stdout).toContain("never started: 01");
     expect(refused.stdout).toContain(`Readers 01 could not run: ${concurrent}`);
     expect(refused.stdout).not.toContain(secret);
     expect(refused.stderr).not.toContain(secret);
@@ -5210,6 +5335,8 @@ readers.wait(d, 60)`,
       { encoding: "utf8" },
     );
     expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).not.toContain("never started:");
+    expect(out.stdout).toContain(`1 of 1 readers answered only: ${cloneErr}`);
     expect(out.stdout).toContain(`Readers 01 could not run: ${concurrent}`);
     expect(out.stdout).not.toContain(secret);
     const lines = await readFile(join(dir, "lines.txt"), "utf8");
@@ -5217,6 +5344,79 @@ readers.wait(d, 60)`,
       `not checked: ${cloneErr}; retry failed: ${concurrent}`,
     );
     expect(lines).not.toContain(secret);
+  });
+
+  it("reports both reasons when half the readers fail and clears them on success (#3982)", () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import contextlib, io, json, subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1]); import readers
+readers.PENDING = 0
+def run(first, retry, reason, cyber=False):
+    status = retry if retry in ("pending", "error") else "idle"
+    second = {"success": "good | line", "limit": "You've hit your limit · resets 3pm (UTC) PRIVATE", "indented": "Notice:\\n\\tYou've hit your limit - resets at 2:00 PM PRIVATE", "utc24": "Claude's plan limit (not Cloudroom's). Resumes at 07:00 UTC, or as soon as you switch accounts. Claude said: PRIVATE", "utc12": "You've hit your limit - resets at 2:00 PM UTC PRIVATE", "unrelated": "PRIVATE: nightly job resets at 14:30 UTC"}.get(retry, "")
+    def cli(_, cmd, *args, **kwargs):
+        if cmd == "list": result = [{"id": "t1", "status": "idle"}, {"id": "t2", "status": status}]
+        elif cmd == "output": result = {"output": first if args[0] == "t1" else second}
+        elif cmd == "spawn" and retry == "refused": raise subprocess.CalledProcessError(1, args, stderr="Error: Cloud full")
+        elif cmd == "spawn": result = {"id": "t2"}
+        elif cmd == "show":
+            assert args[0] == "t2" and retry in ("pending", "error", "empty")
+            result = {"thread": {"status": status}, "cloud": {"waiting": "Cloud full"}}
+        else: result = {}
+        return subprocess.CompletedProcess(args, 0, json.dumps(result))
+    readers.cli = cli
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+        (Path(d) / "slices").mkdir()
+        (Path(d) / "slices/slice-01.txt").write_text("Repo: example/x\\nPRIVATE")
+        readers.save(d, {"provider": "p", "model": "m", "all": ["t1"], "title": "Cyber scan" if cyber else None,
+                         "readers": {"01": {"id": "t1", "tries": 1}, "02": {"id": "ok", "tries": 1, "output": "good | line"}}})
+        readers.wait(d, 5)
+        if retry != "refused": readers.wait(d, 5)
+        text, lines = out.getvalue(), (Path(d) / "lines.txt").read_text()
+        assert "PRIVATE" not in text + lines and "answered only:" not in text and ", never started:" not in text, text
+        if reason:
+            assert "Readers 01 could not run: " + reason in text, text
+            assert not cyber or "not checked: " + reason in lines, lines
+        else:
+            assert text.endswith("\\ndone\\n") and "first" not in readers.load(d)["readers"]["01"], text
+assert readers.answer_reason("You’ve hit your session limit · resets 1:50pm (America/Los_Angeles) PRIVATE") == "reader reported a usage limit (resets 1:50pm America/Los_Angeles)"
+assert readers.answer_reason("  You’ve hit your session limit · resets 1:50pm (America/Los_Angeles) PRIVATE") == "reader reported a usage limit (resets 1:50pm America/Los_Angeles)"
+assert readers.answer_reason("You've hit your limit - resets at 2:00 PM") == "reader reported a usage limit (resets 2:00 PM)"
+assert readers.answer_reason("You've hit your session limit · resets 14:30 (America/Los_Angeles) PRIVATE") == "reader reported a usage limit (resets 14:30 America/Los_Angeles)"
+assert readers.answer_reason("You've hit your limit - resets at 14:30 America PRIVATE") == "reader reported a usage limit (resets 14:30)"
+run("You’ve hit your session limit · PRIVATE", "refused", "reader reported a usage limit; retry failed: Cloud full")
+run("Notice:\\n  You’ve hit your session limit · resets 3pm (UTC) PRIVATE", "refused", "reader reported a usage limit (resets 3pm UTC); retry failed: Cloud full")
+clone = "error | - | could not clone the repo | -"
+assert readers.answer_reason("  " + clone + " ") == clone
+run(clone, "pending", clone + "; retry never started: Cloud full", cyber=True)
+run("/private/PRIVATE", "error", "answer contained no scan lines; retry failed: Cloud full")
+run("error | PRIVATE", "empty", "reader reported an error; retry failed: no output")
+run("", "limit", "reader reported a usage limit (resets 3pm UTC)")
+run("", "indented", "reader reported a usage limit (resets 2:00 PM)")
+run("", "utc24", "reader reported a usage limit (resets 07:00 UTC)", cyber=True)
+run("", "utc12", "reader reported a usage limit (resets 2:00 PM UTC)")
+run("", "unrelated", "answer contained no scan lines")
+run("You've hit your usage limit.", "success", None)
+with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+    readers.cli = lambda _, cmd, *a, **k: subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t2", "status": "idle"}] if cmd == "list" else {"output": "Notice:\\n  You've hit your limit · resets 3pm (UTC) PRIVATE"}))
+    readers.save(d, {"provider": "p", "model": "m", "all": [], "readers": {
+        "01": {"id": "t1", "tries": 2, "output": "", "last": "  You've hit your limit · resets 3pm (UTC) PRIVATE"},
+        "02": {"id": "t2", "tries": 2},
+        "03": {"id": "ok", "tries": 1, "output": "good | line"}}})
+    readers.wait(d, 5)
+    text = out.getvalue()
+    assert "2 of 3 readers answered only: reader reported a usage limit (resets 3pm UTC)" in text and "could not run:" not in text and "PRIVATE" not in text and readers.load(d)["readers"]["02"]["output"] == "", text`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
   });
 
   it("wait restarts a reader with its skill's reader.md after an app restart moved the skills folder (#3494)", async () => {

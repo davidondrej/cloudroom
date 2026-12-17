@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  agentSwitchSchema,
   backgroundTaskStatusSchema,
   backgroundTaskUsageSchema,
   extensionKindSchema,
@@ -229,6 +230,8 @@ export const timelineGenericOperationSystemRowSchema =
     systemKind: z.literal("operation"),
     operationKind: timelineGenericSystemOperationKindSchema,
     reasoningId: z.string().optional(),
+    /** The Director's model changed here. */
+    agentSwitch: agentSwitchSchema.optional(),
     completedAt: z.number().nullable(),
   });
 

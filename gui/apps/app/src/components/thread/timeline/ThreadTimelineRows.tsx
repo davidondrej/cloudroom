@@ -94,6 +94,12 @@ import {
   PlanLimitRow,
   PlanLimitSwitchedRow,
 } from "./PlanLimitRow.js";
+import {
+  AgentSwitchRow,
+  agentSwitchOf,
+  findWaitingAgentSwitchRowId,
+  WaitingAgentSwitchRowIdContext,
+} from "./AgentSwitchRow.js";
 import { OutageRow } from "./OutageRow.js";
 import {
   findLatestLocalModelErrorRowId,
@@ -403,6 +409,7 @@ interface ConversationRowProps {
 }
 
 interface ConversationRowContentProps extends ConversationRowProps {
+  isLatestMessage: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
 }
@@ -415,6 +422,7 @@ const LatestActionableAssistantMessageIdContext = createContext<string | null>(
   null,
 );
 const LatestActionableUserMessageIdContext = createContext<string | null>(null);
+const LatestConversationRowIdContext = createContext<string | null>(null);
 const StreamingAssistantMessageIdContext = createContext<string | null>(null);
 const EMPTY_ROW_ID_SET: ReadonlySet<string> = new Set<string>();
 const TimelineSearchExpansionContext =
@@ -830,6 +838,25 @@ function isForkSeedAnchorRow(row: TimelineConversationViewRow): boolean {
   );
 }
 
+function findLastConversationRowId(
+  rows: readonly ThreadTimelineViewRow[],
+): string | null {
+  let lastRowId: string | null = null;
+  const visitRows = (candidateRows: readonly ThreadTimelineViewRow[]): void => {
+    for (const row of candidateRows) {
+      if (row.kind === "conversation") {
+        lastRowId = row.id;
+        continue;
+      }
+      if (row.kind === "turn" && row.children !== null) {
+        visitRows(row.children);
+      }
+    }
+  };
+  visitRows(rows);
+  return lastRowId;
+}
+
 function findLastActionableAssistantMessageId(
   rows: readonly ThreadTimelineViewRow[],
 ): string | null {
@@ -1005,6 +1032,7 @@ function ConversationRow({
   const latestActionableUserMessageId = useContext(
     LatestActionableUserMessageIdContext,
   );
+  const latestConversationRowId = useContext(LatestConversationRowIdContext);
   const streamingAssistantMessageId = useContext(
     StreamingAssistantMessageIdContext,
   );
@@ -1015,6 +1043,7 @@ function ConversationRow({
   return (
     <ConversationRowContent
       isFinalAssistantMessage={isFinalAssistantMessage}
+      isLatestMessage={row.id === latestConversationRowId}
       row={row}
       showAssistantMessageActions={showAssistantMessageActions}
       mobileActionDisplay={
@@ -1050,6 +1079,7 @@ function InlineMessageEditorHost({
 
 const ConversationRowContent = memo(function ConversationRowContent({
   isFinalAssistantMessage,
+  isLatestMessage,
   row,
   showAssistantMessageActions,
   mobileActionDisplay,
@@ -1226,6 +1256,7 @@ const ConversationRowContent = memo(function ConversationRowContent({
       role="assistant"
       showActions={showAssistantMessageActions}
       isFinalMessage={isFinalAssistantMessage}
+      isLatestMessage={isLatestMessage}
       mobileActionDisplay={mobileActionDisplay}
       streaming={streaming}
       text={row.text}
@@ -1689,11 +1720,24 @@ function TimelineRowView({
   );
   const latestCloudLoginRowId = useContext(LatestCloudLoginRowIdContext);
   const latestAuthFailureRowId = useContext(LatestAuthFailureRowIdContext);
+  const waitingAgentSwitchRowId = useContext(WaitingAgentSwitchRowIdContext);
   // An older failed start stays out of sight while the thread runs or starts again; it comes back as history after.
   const threadRunning = useContext(ThreadRunningContext);
   const newerStart = useContext(NewerStartContext);
   const runningAgain = threadRunning || newerStart;
   if (runningAgain && failedStart(row)) return null;
+
+  const agentSwitch = agentSwitchOf(row);
+  if (agentSwitch) {
+    return (
+      <AgentSwitchRow
+        threadId={row.threadId}
+        agentSwitch={agentSwitch}
+        waiting={row.id === waitingAgentSwitchRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
 
   const errorRow =
     row.kind === "system" && row.systemKind === "error" ? row : null;
@@ -2574,6 +2618,10 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLastActionableAssistantMessageId(rows),
     [rows],
   );
+  const latestConversationRowId = useMemo(
+    () => findLastConversationRowId(rows),
+    [rows],
+  );
   const latestActionableUserMessageId = useMemo(
     () =>
       findLastActionableUserMessageId(
@@ -2586,9 +2634,21 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
   const scopeActive = isRunningThreadRuntimeDisplayStatus(
     props.threadRuntimeDisplayStatus,
   );
+  const waitingAgentSwitchRowId = useMemo(
+    () => findWaitingAgentSwitchRowId(rows),
+    [rows],
+  );
+  // A model picked mid-turn waits below the turn that still runs.
+  const workRows = useMemo(
+    () =>
+      waitingAgentSwitchRowId === null
+        ? rows
+        : rows.filter((row) => row.id !== waitingAgentSwitchRowId),
+    [rows, waitingAgentSwitchRowId],
+  );
   const streamingAssistantMessageId = useMemo(
-    () => (scopeActive ? findStreamingAssistantMessageId(rows) : null),
-    [rows, scopeActive],
+    () => (scopeActive ? findStreamingAssistantMessageId(workRows) : null),
+    [workRows, scopeActive],
   );
   const latestPlanLimitRowId = useMemo(
     () => findLatestPlanLimitRowId(rows, scopeActive),
@@ -2608,8 +2668,8 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     [rows, scopeActive],
   );
   const computedAutoExpansionRowIds = useMemo(
-    () => collectTimelineAutoExpansionRowIds({ rows, scopeActive }),
-    [rows, scopeActive],
+    () => collectTimelineAutoExpansionRowIds({ rows: workRows, scopeActive }),
+    [workRows, scopeActive],
   );
   const liveAutoExpandedRowIds = useStableReadonlySet(
     computedAutoExpansionRowIds.liveExpandedRowIds,
@@ -2859,6 +2919,9 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
             <LatestActionableUserMessageIdContext.Provider
               value={latestActionableUserMessageId}
             >
+              <LatestConversationRowIdContext.Provider
+                value={latestConversationRowId}
+              >
               <StreamingAssistantMessageIdContext.Provider
                 value={streamingAssistantMessageId}
               >
@@ -2886,6 +2949,9 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         <LatestLocalModelErrorRowIdContext.Provider
                           value={latestLocalModelErrorRowId}
                         >
+                        <WaitingAgentSwitchRowIdContext.Provider
+                          value={waitingAgentSwitchRowId}
+                        >
                           <TimelineRowsList
                             hasOlderTimelineRows={props.hasOlderTimelineRows}
                             isLoadingOlderTimelineRows={
@@ -2907,6 +2973,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                               props.unreadDividerPlacement ?? null
                             }
                           />
+                        </WaitingAgentSwitchRowIdContext.Provider>
                         </LatestLocalModelErrorRowIdContext.Provider>
                         </LatestPlanLimitRowIdContext.Provider>
                         </LatestAuthFailureRowIdContext.Provider>
@@ -2935,6 +3002,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                   ) : null}
                 </TimelineTurnStateContext.Provider>
               </StreamingAssistantMessageIdContext.Provider>
+              </LatestConversationRowIdContext.Provider>
             </LatestActionableUserMessageIdContext.Provider>
           </LatestActionableAssistantMessageIdContext.Provider>
       </TimelineRendererStaticContext.Provider>

@@ -36,7 +36,6 @@ const STEPS: { id: Step; title: string; route?: () => string; prompt?: string }[
 ];
 const FREE_LOOP_PROMPT = "Create a Local loop for this repo that runs every weekday at 9am: check for new security issues and only tell me if you find one.";
 const SCANS_WINDOW_THREADS = 10;
-const isChecklistCompleted = (data: Activation) => STEPS.every((step) => data.steps[step.id]);
 // Free plans: each Hide lasts longer, by the account's hides so far (8 hours, 3 days, then 7 days).
 const HIDES = [{ ms: 8 * 3_600_000, label: "8 hours" }, { ms: 3 * 86_400_000, label: "3 days" }, { ms: 7 * 86_400_000, label: "7 days" }];
 const hideFor = (hides: number | null) => HIDES[Math.min(hides ?? 0, HIDES.length - 1)];
@@ -82,7 +81,7 @@ export const ONE_CLICK_SCANS_SETTING_LABEL = "Always show one-click scans";
 export function OneClickScansSetting() {
   const [always, setAlways] = useAtom(alwaysShowScansAtom);
   return (
-    <SettingsWithControl label={ONE_CLICK_SCANS_SETTING_LABEL} description="Keep them under the new-thread box, even before the checklist is done or after 10 threads. Off: for 10 threads after the checklist is done.">
+    <SettingsWithControl label={ONE_CLICK_SCANS_SETTING_LABEL} description="Keep them under the new-thread box after your first 10 threads. Off: shown for your first 10 threads.">
       <Switch checked={always} onCheckedChange={setAlways} aria-label={ONE_CLICK_SCANS_SETTING_LABEL} />
     </SettingsWithControl>
   );
@@ -102,17 +101,21 @@ function useScanState(enabled: boolean) {
 }
 
 /** `plan` is null until the website answers, up to 10 s after launch: no doors before it, so no one sees the
- *  wrong buttons. `onScreen`: the scan call runs only where the doors can show. Hidden until the onboarding
- *  checklist is fully completed (David, 2026-11-26), then shown for the next 10 started threads. */
+ *  wrong buttons. `onScreen`: the scan call runs only where the doors can show. Shown from day 0 for the first
+ *  10 started threads (and for 10 threads after checklist completion on installs that finished it later). */
 function useScansShown(data: Activation | undefined, onScreen = true) {
   const always = useAtomValue(alwaysShowScansAtom);
   const plan = useCloudroomAccount().data?.plan;
-  const checklistDone = data !== undefined && isChecklistCompleted(data);
-  const inScansWindow = data !== undefined && (data.completedStarted != null ? data.started < data.completedStarted + SCANS_WINDOW_THREADS : data.started <= SCANS_WINDOW_THREADS);
-  const wanted = data !== undefined && plan != null && (always || (checklistDone && inScansWindow));
+  const inScansWindow =
+    data !== undefined &&
+    (data.started < SCANS_WINDOW_THREADS ||
+      (data.completedStarted != null &&
+        data.started < data.completedStarted + SCANS_WINDOW_THREADS));
+  const eligible = data !== undefined && (always || inScansWindow);
+  const wanted = eligible && plan != null;
   const agents = useScanAgents(wanted && onScreen);
   const state = useScanState(wanted && onScreen);
-  return { wanted, plan, agents: wanted ? agents.data : undefined, state: wanted ? state.data : undefined, failed: wanted && (agents.isError || state.isError) };
+  return { wanted, pending: eligible && plan == null, plan, agents: wanted ? agents.data : undefined, state: wanted ? state.data : undefined, failed: wanted && (agents.isError || state.isError) };
 }
 
 // What leaves the computer, shown before the click (user report, 2026-11-28): the readers are Cloud threads.
@@ -155,7 +158,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   const kinds: ScanKind[] = top ? ["workflow", "cyber"] : ["cyber"];
   const upgrade = (kind: ScanKind) => free && state !== undefined && state[kind].used && !state[kind].thread;
   useUpgradePromptViewed(shown && kinds.some(upgrade) ? "one_click_scan" : null);
-  if (!shown) return data === undefined || (wanted && !failed) || data.started <= SCANS_WINDOW_THREADS ? null : fallback;
+  if (!shown) return data === undefined || (wanted && !failed) || data.started < SCANS_WINDOW_THREADS ? null : fallback;
   const open = (threadId: string) => void navigate(getThreadRoutePath({ projectId: PERSONAL_PROJECT_ID, threadId }));
   const start = (kind: ScanKind, confirmed = false) => {
     if (!confirmed && state.cheapPlan) {
@@ -219,12 +222,16 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
 
 const onResize = (notify: () => void) => { window.addEventListener("resize", notify); return () => window.removeEventListener("resize", notify); };
 
+function useIsComposing(): boolean {
+  const { pathname } = useLocation();
+  return pathname === getRootComposeRoutePath() || matchPath(LEGACY_PROJECT_COMPOSE_ROUTE_PATH, pathname) !== null;
+}
+
 /** Where a card in the top right corner starts, in pixels: under the header, or below the new-thread composer so it
  *  never covers it. Below the one-click scans too, unless the window is too short for the tallest card (the
  *  checklist, about 265px) to fit under them: then it moves up over the doors' right edge and stays whole. */
 export function useCornerTop(): number {
-  const { pathname } = useLocation();
-  const composing = pathname === getRootComposeRoutePath() || matchPath(LEGACY_PROJECT_COMPOSE_ROUTE_PATH, pathname) !== null;
+  const composing = useIsComposing();
   const { wanted, failed } = useScansShown(useActivation(), composing);
   const height = useSyncExternalStore(onResize, () => window.innerHeight);
   return !composing ? 52 : wanted && !failed ? Math.max(260, Math.min(475, height - 285)) : 260;
@@ -234,11 +241,15 @@ export function ActivationChecklist() {
   const navigate = useNavigate();
   const hidden = useHiddenUntil(HIDDEN_KEY);
   const data = useActivation();
+  const composing = useIsComposing();
+  const scans = useScansShown(data, composing);
   const plan = useCloudroomAccount().data?.plan;
   const paid = Boolean(plan && plan !== "free");
   const [hides, saveHides] = useChecklistHides();
   const next = data && STEPS.find((step) => !data.steps[step.id]);
-  const wanted = data !== undefined && next !== undefined && !hidden.hidden && data.started < RETIRED_AT && !(paid && (hides === null || hides >= 2));
+  // Keep the new-thread screen uncluttered while one-click scans are shown (or waiting for the plan to show them).
+  const scansOnCompose = composing && ((scans.wanted && !scans.failed) || scans.pending);
+  const wanted = data !== undefined && next !== undefined && !hidden.hidden && data.started < RETIRED_AT && !(paid && (hides === null || hides >= 2)) && !scansOnCompose;
   // The corner module (docs/scopes/corner-cards.md) decides whether it shows: it comes before the promo cards.
   const corner = useCorner("checklist", wanted ? "" : null);
   if (!data || !next || !corner) return null;

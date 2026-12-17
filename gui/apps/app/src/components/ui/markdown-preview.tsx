@@ -61,6 +61,11 @@ import {
   DraftEditor,
   useDraftMessage,
 } from "@/components/thread/timeline/DraftEditor";
+import {
+  ChoiceList,
+  parseChoices,
+  useChoiceMessage,
+} from "@/components/thread/timeline/MessageChoices";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
 import { useThreadFileExists } from "@/hooks/queries/host-path-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
@@ -1004,8 +1009,14 @@ function MarkdownCode({
   const language = getMarkdownCodeLanguage({ className: codeClassName });
   const isBlock = isMarkdownCodeBlock({ codeText, language });
   const draftMessage = useDraftMessage();
+  const choiceMessage = useChoiceMessage();
   const isDraft = isBlock && language === "draft" && draftMessage !== null;
-  const shouldHighlight = isBlock && !isDraft && language !== "mermaid";
+  const choices =
+    isBlock && language === "choices" && choiceMessage !== null
+      ? parseChoices(codeText, choiceMessage.streaming)
+      : null;
+  const shouldHighlight =
+    isBlock && !isDraft && choices === null && language !== "mermaid";
 
   const syncHighlightedHtml = useMemo(() => {
     if (!shouldHighlight) return null;
@@ -1059,6 +1070,10 @@ function MarkdownCode({
         message={draftMessage}
       />
     );
+  }
+
+  if (choices !== null && choiceMessage !== null) {
+    return <ChoiceList choices={choices} message={choiceMessage} />;
   }
 
   if (isBlock) {

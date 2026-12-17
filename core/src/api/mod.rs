@@ -1105,8 +1105,8 @@ async fn start(
     }
     if body
         .model
-        .as_ref()
-        .is_some_and(|m| m.is_empty() || m.len() > 256 || m.chars().any(char::is_control))
+        .as_deref()
+        .is_some_and(|m| !crate::runtime::valid_model_id(m))
     {
         return Err(session::Error::Conflict("invalid model"));
     }

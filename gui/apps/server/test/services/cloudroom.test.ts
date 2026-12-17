@@ -16,7 +16,7 @@ import {
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { pickerId } from "../../src/services/cloudroom/previews.js";
 import { appRequestId, CloudThreadStates, installTag, readInstallTag } from "../../src/services/cloudroom/cloud-threads.js";
-import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
+import { binding, command, coreStates, isFailedStart, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
 import {
   appendStartProgress,
   normalizeCloudProvider,
@@ -707,7 +707,8 @@ it.each([true, false, null])("starts without copying local files or waiting for 
   if (targetExists) await writeFile(target, "synthetic-secret");
   await symlink(target, join(root, "runtime/workspace"));
   const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: targetExists === null ? join(root, "missing") : root });
-  setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, targetExists ? "git@github.com:example/project.git" : "https://SECRET-URL-CANARY@github.com/example/project.git");
+  // A GitHub remote's credentials never reach Core. With no folder and no GitHub remote (null), there is nothing to copy.
+  setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, targetExists ? "git@github.com:example/project.git" : `https://SECRET-URL-CANARY@${targetExists === null ? "gitlab.com" : "github.com"}/example/project.git`);
   const workspace = { id: `bb_${project.id}`, path: "/code/project" };
   let available = true;
   let direct = false;
@@ -3307,6 +3308,35 @@ it("allows continue_from switches and project moves with active Cloud loops whil
     vi.restoreAllMocks();
     core.closeAllConnections();
     await new Promise<void>((resolve) => core.close(() => resolve()));
+    await harness.cleanup();
+  }
+});
+
+it("calls a Cloud start failed only while its agent never ran, even after Core gave it a session", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "error" });
+    const db = harness.deps.db;
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://127.0.0.1:1", startRequestId: "s", model: "m", reasoning: "max" }).run();
+    db.insert(cloudroomCommands).values({ id: `first_${thread.id}`, threadId: thread.id, command: "prompt", state: "failed", input: JSON.stringify({ text: "hi" }), createdAt: 1 }).run();
+    expect(isFailedStart(db, thread.id)).toBe(true);
+    saveBinding(db, thread.id, { sessionId: "cr_1" });
+    // Core's launch failed before its agent recorded a native ID.
+    expect(isFailedStart(db, thread.id)).toBe(true);
+    saveBinding(db, thread.id, { nativeId: "n1" });
+    expect(isFailedStart(db, thread.id)).toBe(false);
+    // A remote /clear, harness switch or move drops the native ID too: a thread no longer in error didn't fail to start.
+    saveBinding(db, thread.id, { nativeId: null });
+    saveStatus(db, thread.id, "idle");
+    expect(isFailedStart(db, thread.id)).toBe(false);
+    saveStatus(db, thread.id, "error");
+    expect(isFailedStart(db, thread.id)).toBe(true);
+    // Nor did one whose agent already started a turn.
+    seedTurnStarted(harness.deps, { threadId: thread.id, turnId: `first_${thread.id}`, sequence: 1 });
+    expect(isFailedStart(db, thread.id)).toBe(false);
+  } finally {
     await harness.cleanup();
   }
 });

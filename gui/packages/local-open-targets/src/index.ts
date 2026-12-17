@@ -1,4 +1,3 @@
-import path from "node:path";
 import type { WorkspaceOpenTarget } from "@cloudroom/host-daemon-contract";
 import { findApp } from "./apps.js";
 import {
@@ -11,8 +10,8 @@ import {
   DESKTOP_PREFIX,
   defaultAppInvocation,
   desktopAppInvocation,
-  fileManagerOpener,
   listLinuxTargets,
+  revealInvocation,
   terminalInvocation,
   terminalSshInvocation,
 } from "./linux.js";
@@ -108,12 +107,7 @@ async function linuxOrWindowsInvocation(
     return defaultAppInvocation(existing, runtime);
   }
   if (args.targetId === "file-manager") {
-    const exe =
-      (await fileManagerOpener(runtime)) ??
-      fail("target_unavailable", "File manager opener is unavailable");
-    const target =
-      existing.type === "file" ? path.dirname(existing.path) : existing.path;
-    return { file: exe, args: [target], env: runtime.env };
+    return revealInvocation(existing, runtime);
   }
   if (args.targetId === "terminal")
     return terminalInvocation(existing, args, runtime);

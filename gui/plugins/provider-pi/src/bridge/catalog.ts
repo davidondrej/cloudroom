@@ -14,7 +14,10 @@ import { buildPiAvailableModels, type PiCatalogModel } from "../model-list.js";
 import {
   PiRpcChild,
   PiRpcChildExitedError,
+  PiRpcRequestTimeoutError,
   buildPiChildEnv,
+  formatPiStartupTimeoutError,
+  piReadinessTimeoutMs,
 } from "./rpc-child.js";
 import { buildPiLocalProvidersEnv } from "./local-providers.js";
 
@@ -314,7 +317,18 @@ async function spawnCatalog(
       recordThreadId: null,
     });
     const ready = (async (): Promise<Record<string, unknown>> => {
-      const data = await child.requestOk({ type: "get_state" });
+      const readinessBudgetMs = piReadinessTimeoutMs();
+      const data = await child
+        .requestOk({ type: "get_state" }, readinessBudgetMs)
+        .catch((error: unknown) => {
+          if (error instanceof PiRpcRequestTimeoutError) {
+            throw formatPiStartupTimeoutError(
+              readinessBudgetMs,
+              child.recentStderr,
+            );
+          }
+          throw error;
+        });
       if (!child.exited) {
         await new Promise<void>((resolveScope) => {
           const timeout = setTimeout(resolveScope, 2_000);

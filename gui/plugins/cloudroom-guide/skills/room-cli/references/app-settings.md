@@ -102,16 +102,9 @@ This blocks common catastrophic shell commands; it is not a sandbox.
   own "Also hide" list on screen. The list is edited in Settings → General and
   stays on that computer; the CLI can't read or change it. Only what is drawn
   changes: agents, copying, and saved history are the same.
-- When enabled, every `customModels` entry from `~/.bb/config.json` is hidden
-  in all model lists: the pickers, `room-cli provider models`, and
-  `sdk.providers.models`. Use it during a screen share so a private or
-  early-access model id does not appear.
-- The entries stay in `config.json`. A thread request that names a hidden model
-  explicitly still runs with it, and default model resolution for a new thread
-  keeps the full list.
-- A composer whose stored selection is a hidden model falls back to the
-  provider default, and the next send records that default. Select the custom
-  model again after you turn streamer mode off.
+- Early-access models and `customModels` entries stay in every model list and
+  can be picked. On screen, only the first letter of their names shows. Lists
+  from `room-cli provider models` and `sdk.providers.models` keep the full names.
 
 ## New branch prefix
 

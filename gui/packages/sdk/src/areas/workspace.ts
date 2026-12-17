@@ -353,8 +353,8 @@ export function createProjectsArea({ transport }: CreateSdkAreaArgs): ProjectsAr
       ),
     sidebarBootstrap: async ({ signal } = {}) =>
       transport.readJson(transport.api.v1["sidebar-bootstrap"].$get({}, ...withSignal(signal))),
-    update: async ({ projectId, name, hidden }) =>
-      transport.readJson(proj()[":id"].$patch({ param: { id: projectId }, json: { name, hidden } })),
+    update: async ({ projectId, name, hidden, gitRemoteUrl }) =>
+      transport.readJson(proj()[":id"].$patch({ param: { id: projectId }, json: { name, hidden, gitRemoteUrl } })),
   };
 }
 

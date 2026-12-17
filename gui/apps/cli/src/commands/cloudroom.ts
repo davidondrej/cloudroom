@@ -214,8 +214,19 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
       for (const thread of result.skipped) console.log(`Skipped   ${thread.title}: ${thread.reason}`);
       if (!result.imported.length && !result.skipped.length) console.log("No open BB threads found.");
     }));
-  for (const [command, harness, app] of [["claude-code", "claude-code", "Claude Code"], ["codex", "codex", "Codex"], ["pi", "pi", "Pi"], ["hermes", "acp-hermes-agent", "Hermes Agent"], ["t3code", "t3code", "T3 Code"], ["conductor", "conductor", "Conductor"]] as const) {
-    const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${harness === "acp-hermes-agent" ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
+  for (const [command, harness, app] of [
+    ["claude-code", "claude-code", "Claude Code"],
+    ["codex", "codex", "Codex"],
+    ["pi", "pi", "Pi"],
+    ["hermes", "acp-hermes-agent", "Hermes Agent"],
+    ["antigravity", "acp-antigravity", "Antigravity"],
+    ["opencode", "acp-opencode", "OpenCode"],
+    ["cursor", "acp-cursor", "Cursor"],
+    ["t3code", "t3code", "T3 Code"],
+    ["conductor", "conductor", "Conductor"],
+  ] as const) {
+    const textOnly = harness === "acp-hermes-agent" || harness === "acp-antigravity" || harness === "acp-cursor";
+    const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${textOnly ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
       .option("--days <days>", "Only chats active in the last N days", "30")
       .option("--id <id>", "Only this chat, by the ID --dry-run prints. Repeat for more. Ignores --days", (id: string, ids: string[]) => [...ids, id], [] as string[])
       .option("--dry-run", "List the chats without importing them")

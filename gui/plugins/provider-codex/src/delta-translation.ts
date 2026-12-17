@@ -1426,6 +1426,21 @@ function fromName(
   return false;
 }
 
+/** One warning for every OpenAI plugin whose MCP server failed. */
+export function codexPluginMcpWarning(pluginIds: string[]): ThreadDelta {
+  const names = pluginIds
+    .map((id) => id.split("@")[0] ?? "")
+    .filter((name) => SAFE_MCP_SERVER_NAME.test(name));
+  const plugins = names.length ? ` (${names.join(", ")})` : "";
+  return {
+    kind: "provider.warning",
+    category: "general",
+    summary: `Some OpenAI plugins in Codex${plugins} could not start their tools.`,
+    details:
+      "These plugins come with your ChatGPT account, not from Cloudroom, and this thread won't retry them. Run `codex` in a terminal to see why. To stop this note, uninstall those plugins in Codex.",
+  };
+}
+
 export function translateCodexEventToDeltas(
   event: ProviderRuntimeEvent,
   state: CodexEventTranslationState,

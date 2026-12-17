@@ -7,7 +7,7 @@
 //! minutes, its computer is offline or asleep, or the app closed, so `wait` stops (#2168).
 use crate::helper::jobs::quote;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -46,6 +46,9 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 // A harness's timeout that stops the wait lets the agent go ahead too.
                 () = stopped() => {
                     go_ahead(&target);
+                    // The copy hadn't finished, so the agent must not read a missing file as gone (#3848).
+                    // Never println!: a caller that closed stdout would panic it, and the stop must still exit 143.
+                    let _ = writeln!(io::stdout(), "Stopped before Cloudroom finished copying the project, so files may still be missing or out of date. Run `room-cli files wait` again before you decide a file is missing.");
                     Ok(143)
                 }
             }
@@ -203,7 +206,7 @@ async fn wait(cwd: &Path) -> io::Result<i32> {
         if !announced {
             // Some harnesses hand a long command back to the agent while it runs (#588).
             println!(
-                "Waiting for Cloudroom to finish copying the project... Keep waiting until this command returns: files you write in this folder before then can be replaced."
+                "Waiting for Cloudroom to finish copying the project... Keep waiting until this command returns: until then, files may be missing or out of date, and files you write in this folder can be replaced."
             );
             announced = true;
         }

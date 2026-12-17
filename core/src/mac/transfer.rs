@@ -396,6 +396,11 @@ async fn run(
         body["copy"] = copy;
     }
     let value = request(socket, "POST", "/jobs", Some(body)).await?;
+    // A copy's piece can be the first command after the Mac changed, so it says where it ran as `mac run` does (#4425).
+    if let Some(mac) = value["mac"].as_str() {
+        // Never fails the copy: a closed stderr must not stop a pull before it saves its archive.
+        let _ = writeln!(io::stderr(), "Ran on the Mac \"{mac}\".");
+    }
     if let Some(id) = value["job"].as_str().filter(|_| value["state"] == "done") {
         let _ = request(socket, "DELETE", &format!("/jobs/{id}"), None).await;
     }

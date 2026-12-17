@@ -2,6 +2,8 @@ import { chatFileCopyName } from "@cloudroom/config/chat-file-copies";
 import { and, eq } from "drizzle-orm";
 import {
   claimQueuedThreadMessage,
+  cloudroomCommands,
+  cloudroomThreads,
   createQueuedThreadMessageId,
   createThreadSection,
   deleteQueuedThreadMessage,
@@ -11,6 +13,7 @@ import {
   getEnvironment,
   getPreparingEnvironment,
   getQueuedThreadMessage,
+  getThreadEventRewriteGeneration,
   hosts,
   insertEvents,
   listQueuedThreadMessages,
@@ -45,6 +48,16 @@ import { renderTemplate } from "@cloudroom/templates";
 import { z } from "zod";
 import { describe, expect, it, vi } from "vitest";
 import { asleepSince } from "../../src/services/cloudroom/cloud-sync.js";
+import {
+  projectFollowUp,
+  retractStillQueuedPrompts,
+} from "../../src/services/cloudroom/events.js";
+import {
+  queuedPrompts,
+  saveBinding,
+  saveCommandState,
+} from "../../src/services/cloudroom/store.js";
+import { countTimelineSelectionMemoEntries } from "../../src/services/threads/timeline-selection-memo.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import {
   reportNextEnvironmentAttachSuccess,
@@ -5444,6 +5457,155 @@ describe("public thread data routes", () => {
       expect(
         reordered.find((m) => m.id === queuedA.id)?.senderThreadTitle,
       ).toBe("Director");
+    });
+  });
+
+  it("drops only the rewritten thread's cached timeline selection on history-rewritten without keeping rewrite keys", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread } = seedThreadFixture(harness);
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        status: "active",
+      });
+      const queuedId = "cmd_http_retract";
+      harness.db
+        .insert(cloudroomThreads)
+        .values({
+          threadId: thread.id,
+          coreUrl: `sandbox:${thread.id}`,
+          startRequestId: `start_${thread.id}`,
+          sessionId: `sess_${thread.id}`,
+          nativeId: "native_http_retract",
+          model: "gpt-5",
+          reasoning: "medium",
+          cursor: 1,
+          queuePaused: false,
+          turnId: null,
+          error: null,
+        })
+        .run();
+      harness.db
+        .insert(cloudroomCommands)
+        .values({
+          id: queuedId,
+          threadId: thread.id,
+          command: "prompt",
+          input: JSON.stringify({ text: "Retracted HTTP prompt" }),
+          state: "sending",
+          createdAt: 1_800_000_000_000,
+        })
+        .run();
+      expect(
+        harness.db.transaction((tx) =>
+          projectFollowUp(tx, thread.id, queuedId),
+        ),
+      ).toBe(true);
+      harness.db.transaction((tx) => {
+        saveBinding(tx, thread.id, { turnId: "turn-live" });
+        saveCommandState(tx, thread.id, queuedId, "accepted");
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "native_http_retract",
+        sequence: 2,
+        type: "turn/started",
+        scope: turnScope("turn-live"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "native_http_retract",
+        sequence: 3,
+        type: "item/started",
+        scope: turnScope("turn-live"),
+        data: { item: { id: "msg-live", text: "", type: "agentMessage" } },
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "native_sibling",
+        sequence: 1,
+        type: "turn/started",
+        scope: turnScope("sib-turn"),
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "native_sibling",
+        sequence: 2,
+        type: "item/started",
+        scope: turnScope("sib-turn"),
+        data: { item: { id: "sib-msg", text: "", type: "agentMessage" } },
+      });
+
+      const readTimeline = async (id: string, query = "") =>
+        threadTimelineResponseSchema.parse(
+          await readJson(
+            await harness.app.request(`/api/v1/threads/${id}/timeline${query}`),
+          ),
+        );
+
+      const before = await readTimeline(thread.id);
+      expect(JSON.stringify(before.rows)).toContain("Retracted HTTP prompt");
+      await readTimeline(sibling.id);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // No-op retraction leaves warm caches untouched and adds no rewrite key.
+      expect(
+        retractStillQueuedPrompts(harness.db, thread.id, ["cmd_unmatched"]),
+      ).toBe(false);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(2);
+
+      // Production retraction path (CloudMessaging.retractQueuedHistory).
+      const queued = queuedPrompts(harness.db, thread.id).map((c) => c.id);
+      if (retractStillQueuedPrompts(harness.db, thread.id, queued)) {
+        harness.deps.hub.notifyThread(thread.id, ["history-rewritten"]);
+      }
+      expect(getThreadEventRewriteGeneration(thread.id)).toBe(0);
+      expect(countTimelineSelectionMemoEntries(harness.db)).toBe(1);
+
+      // Unchanged-sequence refresh (even with afterSequence) returns clean rows.
+      const after = await readTimeline(
+        thread.id,
+        `?afterSequence=${before.maxSeq}`,
+      );
+      expect(after.maxSeq).toBe(before.maxSeq);
+      expect(after.delta).toBeUndefined();
+      expect(JSON.stringify(after.rows)).not.toContain("Retracted HTTP prompt");
+
+      // Subsequent appendable delta reuses the rebuilt clean selection.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        providerThreadId: "native_http_retract",
+        sequence: 4,
+        type: "item/agentMessage/delta",
+        scope: turnScope("turn-live"),
+        data: { itemId: "msg-live", delta: "clean delta\n" },
+      });
+      const appended = await readTimeline(thread.id);
+      expect(JSON.stringify(appended.rows)).toContain("clean delta");
+      expect(JSON.stringify(appended.rows)).not.toContain(
+        "Retracted HTTP prompt",
+      );
+
+      // Sibling thread stays warm and reuses its selection on append.
+      seedEvent(harness.deps, {
+        threadId: sibling.id,
+        providerThreadId: "native_sibling",
+        sequence: 3,
+        type: "item/agentMessage/delta",
+        scope: turnScope("sib-turn"),
+        data: { itemId: "sib-msg", delta: "sibling delta\n" },
+      });
+      const prepare = vi.spyOn(harness.db.$client, "prepare");
+      try {
+        const siblingAfter = await readTimeline(sibling.id);
+        expect(JSON.stringify(siblingAfter.rows)).toContain("sibling delta");
+        expect(prepare).not.toHaveBeenCalledWith(
+          expect.stringContaining('"turn_id" is not null'),
+        );
+      } finally {
+        prepare.mockRestore();
+      }
     });
   });
 });

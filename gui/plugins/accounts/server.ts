@@ -483,7 +483,8 @@ export default async function plugin(room: RoomPluginApi) {
   let codexListed = false;
 
   // `connect` marks the user adding, picking, or moving an account, which connects Claude again (ADR 0327).
-  const changed = async (connect = false) => {
+  // `picked`: the provider whose account the user just picked.
+  const changed = async (connect = false, picked?: Provider) => {
     await Promise.all([
       kv.set("accounts:v1", [...accounts, ...unreadable]),
       kv.set("order:v1", order),
@@ -493,7 +494,7 @@ export default async function plugin(room: RoomPluginApi) {
     return {
       cloud: followInCloud(connect),
       cursor: followCursorInCloud(connect),
-      antigravity: followAntigravityInCloud(),
+      antigravity: followAntigravityInCloud(picked === "acp-antigravity"),
       resumed: Promise.all([
         noteInUse("claude-code", current("claude-code")),
         noteInUse("acp-cursor", current("acp-cursor")),
@@ -728,14 +729,31 @@ export default async function plugin(room: RoomPluginApi) {
     );
   const agyMacNeedsCloud = () =>
     !agyMacCloudReady() && (agyCloudPending ?? agyInCloud) !== null && (agyCloudPending ?? agyInCloud) !== LOCAL;
-  const followAntigravityInCloud = (): Promise<string | null> => {
-    const run = agyCloudQueue.then(() => followAntigravityOnce());
+  // Cloud's login can change without this computer (Cloud's own Google sign-in, another computer), so agyInCloud can be
+  // stale. True only when Cloud reports another email than the account's; unsure (unreachable, API key) is false.
+  const agyCloudMoved = async (id: string): Promise<boolean> => {
+    const email = id === LOCAL ? agyMacCloud?.email : accounts.find((entry) => entry.id === id)?.email;
+    if (!email || typeof room.sdk.cloudroom?.antigravityStatus !== "function") return false;
+    const status = await room.sdk.cloudroom
+      .antigravityStatus(AbortSignal.timeout(10_000))
+      .catch(() => null);
+    const cloud = status?.connected ? status.email : null;
+    return !!cloud && cloud.toLowerCase() !== email.toLowerCase();
+  };
+  // `pick`: the user picked this account, so a stale agyInCloud must not skip the upload.
+  const followAntigravityInCloud = (pick = false): Promise<string | null> => {
+    const run = agyCloudQueue.then(() => followAntigravityOnce(pick));
     agyCloudQueue = run.catch(() => null);
     return run;
   };
-  const followAntigravityOnce = async (): Promise<string | null> => {
+  const followAntigravityOnce = async (pick: boolean): Promise<string | null> => {
     const id = current("acp-antigravity");
-    if (id === agyInCloud) return null;
+    if (id === agyInCloud) {
+      if (!(pick && (await agyCloudMoved(id)))) return null;
+      // Cloud is not on it any more: a failed upload below must stay retried at start and on the timer.
+      agyInCloud = null;
+      await kv.set("antigravity-cloud:v1", null);
+    }
     const account = accounts.find((entry) => entry.id === id);
     if (!account && !(id === LOCAL && agyMacCloudReady())) return null;
     if (typeof room.sdk.cloudroom?.antigravityAccount !== "function") return null;
@@ -1939,7 +1957,7 @@ export default async function plugin(room: RoomPluginApi) {
         order[provider] = before;
         throw error;
       });
-    const follow = await changed(true);
+    const follow = await changed(true, provider);
     const following =
       provider === "acp-cursor"
         ? follow.cursor

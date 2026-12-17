@@ -10,11 +10,6 @@ import {
   type AppKeybindings,
 } from "@cloudroom/domain";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  modelCatalogCacheKey,
-  readCachedModelCatalog,
-  writeCachedModelCatalog,
-} from "@/lib/model-catalog-cache";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
@@ -186,40 +181,6 @@ describe("general settings mutation", () => {
       expect(result.current.providers.isError).toBe(outcome === "failure");
     },
   );
-
-  it("drops cached model catalogs when streamer mode flips", async () => {
-    const { queryClient, wrapper } = createQueryClientTestHarness();
-    const executionOptionsKey = systemExecutionOptionsQueryKey({
-      environmentId: null,
-      hostId: "host-1",
-      providerId: "claude-code",
-    });
-    const catalogCacheKey = modelCatalogCacheKey({
-      environmentId: null,
-      hostId: "host-1",
-      providerId: "claude-code",
-    });
-    queryClient.setQueryData(systemConfigQueryKey(), systemConfig());
-    queryClient.setQueryData(executionOptionsKey, { models: ["secret"] });
-    writeCachedModelCatalog(catalogCacheKey, {
-      models: [],
-      selectedOnlyModels: [],
-    });
-    expect(readCachedModelCatalog(catalogCacheKey)).not.toBeNull();
-    const nextSettings = { ...defaultAppSettings, streamerMode: true };
-    vi.mocked(sdk.system.updateGeneralSettings).mockResolvedValue(nextSettings);
-    const { result } = renderHook(() => useUpdateGeneralSettings(), {
-      wrapper,
-    });
-
-    act(() => result.current.mutate(nextSettings));
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-
-    await waitFor(() =>
-      expect(queryClient.getQueryData(executionOptionsKey)).toBeUndefined(),
-    );
-    expect(readCachedModelCatalog(catalogCacheKey)).toBeNull();
-  });
 });
 
 describe("keyboard settings mutation", () => {

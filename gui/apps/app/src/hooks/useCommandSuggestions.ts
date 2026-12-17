@@ -16,12 +16,13 @@ import {
   commandCatalogCacheKey,
   readCachedCommandCatalog,
 } from "@/lib/command-catalog-cache";
+import type { LiveTypeaheadConfig } from "@/components/promptbox/prompt-box-types";
 import { COPY_COMMAND_NAME } from "./useCopyCommand";
 
 interface UseCommandSuggestionsArgs {
   projectId: string | undefined;
   providerId: string | undefined;
-  commandScope: "new-thread" | "thread";
+  commandScope: LiveTypeaheadConfig["commandScope"];
   skillsTrigger: PromptMentionCommandTrigger | null;
   promptActions?: readonly CommandSuggestionPromptAction[];
   environmentId: string | null;
@@ -211,10 +212,10 @@ export function useCommandSuggestions(
     for (const rawCommand of commandsQuery.data?.commands ?? []) {
       let suggestion = toProviderCommandSuggestion(rawCommand);
       if (
-        args.commandScope !== "thread" &&
         suggestion.source === "command" &&
         suggestion.origin === "builtin" &&
-        (suggestion.name === "compact" || suggestion.name === "teleport")
+        ((suggestion.name === "compact" && args.commandScope === "new-thread") ||
+          (suggestion.name === "teleport" && args.commandScope !== "thread"))
       ) {
         continue;
       }
@@ -230,7 +231,7 @@ export function useCommandSuggestions(
     }
 
     const appCommands =
-      args.commandScope === "thread" ? [COPY_COMMAND_SUGGESTION] : [];
+      args.commandScope !== "new-thread" ? [COPY_COMMAND_SUGGESTION] : [];
     // The user's own command wins its name; the action stays in the + menu.
     const preferred = [
       ...appCommands,

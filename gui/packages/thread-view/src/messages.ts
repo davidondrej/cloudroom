@@ -6,6 +6,7 @@ import {
   THREAD_MODEL_SELECTION_OPERATION,
   THREAD_PLAN_EXIT_OPERATION,
   THREAD_TELEPORT_LOCAL_OPERATION,
+  agentSwitchSchema,
   diagnosticShellEnvValue,
   formatGb,
   isApprovalInteractionLifecycle,
@@ -13,6 +14,7 @@ import {
   ownershipChangeOperationMetadataSchema,
   readTerminalOutputLines,
   resolveSystemErrorReconnectProgress,
+  type AgentSwitch,
   type ApprovalInteractionLifecycle,
   type OwnershipChangeOperationMetadata,
   type PromptInput,
@@ -757,6 +759,9 @@ export type ParsedOperationResult =
     }
   | { kind: "question"; row: TimelineQuestionWorkRow };
 
+export const agentSwitchTitle = ({ from, to }: AgentSwitch): string =>
+  `Switched from ${from.model} to ${to.model}`;
+
 export interface ParseOperationOptions {
   includeDiagnosticOperations?: boolean;
   providerDisplayName?: string;
@@ -934,6 +939,24 @@ export function parseOperationEvent(
     }
 
     case "system/operation": {
+      const agentSwitch = agentSwitchSchema.safeParse(
+        event.metadata?.agentSwitch,
+      ).data;
+      if (agentSwitch) {
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("agent-switch"),
+            operationKind: "generic",
+            title: agentSwitchTitle(agentSwitch),
+            detail: null,
+            status: "completed",
+            completedAt: meta.createdAt,
+            agentSwitch,
+          },
+        };
+      }
       // A failed Teleport to Local is the user's only sign the move didn't happen (#3565); its handoff seed stays hidden.
       // A crash notice appends the raw error (paths, stderr), so it shows fixed text; declined, expired, and other
       // notices are fixed server text and show as written. Raw details stay in the server log.

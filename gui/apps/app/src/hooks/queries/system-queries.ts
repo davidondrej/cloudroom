@@ -41,6 +41,7 @@ import { isAbortLikeError } from "@/lib/mutation-errors";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 import {
   modelCatalogCacheKey,
+  noteModelNames,
   readCachedModelCatalog,
   writeCachedModelCatalog,
 } from "@/lib/model-catalog-cache";
@@ -323,6 +324,7 @@ export function systemExecutionOptionsQueryOptions({
         signal,
       });
       if (providersCacheKey) writeCachedProviderList(providersCacheKey, response.providers);
+      noteModelNames([...response.models, ...response.selectedOnlyModels]);
       return response;
     },
     staleTime: 60_000,

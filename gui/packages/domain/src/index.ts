@@ -3,6 +3,7 @@ export * from "./active-thinking.js";
 export * from "./agent-protected-paths.js";
 export * from "./acp-cli.js";
 export * from "./model-levels.js";
+export * from "./public-model.js";
 export * from "./native-roots.js";
 export * from "./app-settings.js";
 export * from "./ui-preferences.js";

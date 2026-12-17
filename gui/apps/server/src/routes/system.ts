@@ -698,6 +698,7 @@ export function registerSystemRoutes(
       await resolveSystemExecutionOptions(
         deps,
         scopeMachineSystemLookupQuery(deps, context, query),
+        { omitProviderLoginEnv: getGateAuthKind(context) === "machine" },
       ),
     ),
   );

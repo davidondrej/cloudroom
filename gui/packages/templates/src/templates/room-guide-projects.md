@@ -28,6 +28,7 @@ A project maps to a code repository. All threads belong to a project.
     Accepts proj_personal to inspect Personal.
   room-cli project update <id>                  Update a project
     --name <name>                         New name
+    --git-remote-url <url>                Git remote for a project with none
 
   room-cli project hide <id>                    Hide from sidebar; threads and
                                                 loops keep running

@@ -5,6 +5,7 @@ import type { ProviderInfo } from "@cloudroom/domain";
 import type { ProviderCliKey } from "@cloudroom/host-daemon-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { isLastInputKeyboard } from "@cloudroom/shared-ui/overlay-trigger";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -60,6 +61,11 @@ function formatCloudroomVersion(version: string): string {
 // A CLI found on disk that can't run (e.g. Codex without its native binary) is broken, not missing (#3403).
 function isBroken(issue: ProviderCliIssue): boolean {
   return !issue.status.installed && issue.status.executablePath !== null;
+}
+
+// Like the shared dropdown: a mouse click must not leave a focus ring on the chip.
+function returnFocusForKeyboardOnly(event: Event): void {
+  if (!isLastInputKeyboard()) event.preventDefault();
 }
 
 interface ProviderUpdateEntry {
@@ -121,7 +127,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
   );
   const desktopApi = getRoomDesktopInfo();
   const isDesktop = desktopApi !== null;
-  const hostUpdate = useHostDesktopUpdate(!isDesktop && roomOpen);
+  const hostUpdate = useHostDesktopUpdate(!isDesktop);
 
   const stuckDaemons = inventory.machines.filter(
     (machine) => machine.canRetryDaemonUpdate,
@@ -196,7 +202,10 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
     !desktopInfo.installNeedsMove &&
     !desktopInfo.installFailed;
   const roomUpdateRunning =
-    restarting || isDownloading || retryingHostIds.size > 0;
+    restarting ||
+    isDownloading ||
+    isCheckingAppUpdate ||
+    retryingHostIds.size > 0;
   const currentVersion =
     desktopInfo?.version ??
     inventory.systemVersion?.desktopVersion ??
@@ -229,7 +238,9 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
     .filter(Boolean)
     .join("; ");
 
+  // Every update button closes its popup at once: the chip shows progress, toasts show errors.
   function handleRelaunch(): void {
+    setRoomOpen(false);
     if (hostUpdate !== null) {
       hostUpdate.restart();
       return;
@@ -247,16 +258,19 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
   }
 
   function handleRetryDownload(): void {
+    setRoomOpen(false);
     runAppUpdateCheck({ desktopApi, queryClient, notifyResult: true });
   }
 
   function handleOpenDownload(): void {
+    setRoomOpen(false);
     openUrlInExternalBrowser(DESKTOP_DOWNLOAD_URL);
   }
 
   function handleCopyUpgradeCommand(): void {
     const command = inventory.systemVersion?.upgradeCommand;
     if (!command) return;
+    setRoomOpen(false);
     void copyToClipboardWithToast(command, {
       successMessage: "Upgrade command copied",
       errorMessage: "Couldn't copy upgrade command",
@@ -264,6 +278,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
   }
 
   function handleRetryDaemon(hostId: string): void {
+    setRoomOpen(false);
     setRetryingHostIds((current) => new Set(current).add(hostId));
     // mutateAsync, not mutate: a second Retry must not drop the first one's cleanup. The query client already toasts errors.
     void retryHostUpdate
@@ -294,6 +309,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
   }
 
   function updateEntry(entry: ProviderUpdateEntry): void {
+    setOpen(false);
     if (hasProviderCliAction(entry.issue)) {
       startInstall({ hostId: entry.hostId, issue: entry.issue });
     }
@@ -382,6 +398,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
             mobileTitle={roomTitle}
             aria-label={roomTitle}
             className="w-72 p-0"
+            onCloseAutoFocus={returnFocusForKeyboardOnly}
           >
             <p className="px-3 pt-3 pb-1 text-sm font-medium">{roomTitle}</p>
             <ul className="px-1 pb-1">
@@ -583,6 +600,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
             mobileTitle="Provider updates"
             aria-label="Provider updates"
             className="w-72 p-0"
+            onCloseAutoFocus={returnFocusForKeyboardOnly}
           >
             <p className="px-3 pt-3 pb-1 text-sm font-medium">
               Provider updates

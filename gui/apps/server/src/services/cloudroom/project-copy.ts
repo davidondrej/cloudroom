@@ -1,4 +1,5 @@
 import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
@@ -57,9 +58,11 @@ const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export const workspaceId = (projectId: string) => `bb_${projectId}`;
 export const workspaceName = (name: string) => name.replace(/[^a-zA-Z0-9_.-]/g, "-").replace(/^\.+/, "").slice(0, 80) || "project";
 
+/** The project's GitHub repo as `https://github.com/owner/name`, with no credentials or `.git`, which Cloud clones use and
+ *  the website accepts. */
 export function githubRepository(remote: string | null): string | null {
-  const repository = remote?.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)\/?$/)?.[1];
-  return repository ? `https://github.com/${repository}` : null;
+  const repo = parseGithubRemote(remote);
+  return repo ? `https://github.com/${repo}` : null;
 }
 
 export function cloudRepository(remote: string | null): string | null {

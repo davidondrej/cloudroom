@@ -44,6 +44,11 @@
       "types": "./src/computer-name.ts",
       "default": "./src/computer-name.ts"
     },
+    "./github-remote": {
+      "source": "./src/github-remote.ts",
+      "types": "./src/github-remote.ts",
+      "default": "./src/github-remote.ts"
+    },
     "./install-progress": {
       "source": "./src/install-progress.ts",
       "types": "./src/install-progress.ts",

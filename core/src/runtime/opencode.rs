@@ -219,12 +219,20 @@ pub(crate) async fn list_models(
     Ok(models)
 }
 
+/// Splits an OpenCode `provider/model` ID into non-empty provider and model names.
+fn split_model(id: &str) -> Option<(&str, &str)> {
+    let (provider, model) = id.split_once('/')?;
+    (!provider.trim().is_empty() && !model.trim().is_empty()).then_some((provider, model))
+}
+
 fn parse_models(stdout: &str) -> Vec<Model> {
     stdout
         .lines()
         .map(str::trim)
         .filter(|line| {
-            !line.is_empty() && line.contains('/') && !line.contains(char::is_whitespace)
+            super::valid_model_id(line)
+                && !line.contains(char::is_whitespace)
+                && split_model(line).is_some()
         })
         .map(|model| Model {
             model: model.to_owned(),
@@ -238,44 +246,88 @@ fn parse_models(stdout: &str) -> Vec<Model> {
         .collect()
 }
 
+/// This session starts in the project, so its config can hide a model the account-wide Cloud list shows (#1236).
+const PROJECT_HINT: &str = "Project opencode.json may hide providers.";
+
 fn unavailable_model_message(requested: &str, offered: &[&str]) -> String {
-    if let Some((_, suffix)) = requested.split_once('/') {
-        let mut alternatives: Vec<&str> = offered
-            .iter()
-            .copied()
-            .filter(|candidate| {
-                candidate
-                    .split_once('/')
-                    .is_some_and(|(_, model)| model == suffix)
-            })
-            .collect();
-        alternatives.truncate(4);
-        if !alternatives.is_empty() {
-            return format!(
-                "OpenCode model {requested} is unavailable in Cloud. Available under another provider: {}. Or sign in to its provider on your computer with `opencode auth login`, add it to ~/.config/opencode/opencode.json (or opencode.jsonc), or add its API key in Settings → Cloud environment.",
-                alternatives.join(", ")
-            );
+    // A Cloud switch adds 189 characters before the cause. The desktop client reads only the first 500 (#1236).
+    const LIMIT: usize = 500 - 189;
+    let guidance = |setup: &str| {
+        let context = if offered.is_empty() {
+            " No models offered."
+        } else {
+            ""
+        };
+        format!(" here.{context} {PROJECT_HINT} {setup}")
+    };
+    fn describe<'a>(
+        requested: &str,
+        guidance: String,
+        mut separator: &str,
+        choices: impl Iterator<Item = &'a str>,
+        max: usize,
+    ) -> (String, bool) {
+        let width = |s: &str| s.encode_utf16().count();
+        let mut message = format!("OpenCode can't use {requested}");
+        let budget = LIMIT - width(&guidance) - 1;
+        if width(&message) > budget {
+            let mut used = 0;
+            message.retain(|c| {
+                used += c.len_utf16();
+                used < budget
+            });
+            message.push('…');
         }
-    }
-    let mut providers: Vec<&str> = Vec::new();
-    for candidate in offered {
-        if let Some((provider, _)) = candidate.split_once('/')
-            && !providers.contains(&provider)
-        {
-            providers.push(provider);
-            if providers.len() == 6 {
-                break;
+        let mut remaining = budget - width(&message);
+        message.push_str(&guidance);
+        let mut shown = Vec::new();
+        for choice in choices {
+            let needed = width(separator) + width(choice);
+            if needed <= remaining && !shown.contains(&choice) {
+                message.push_str(separator);
+                message.push_str(choice);
+                separator = ", ";
+                remaining -= needed;
+                shown.push(choice);
+                if shown.len() == max {
+                    break;
+                }
             }
         }
+        message.push('.');
+        (message, !shown.is_empty())
     }
-    let context = if providers.is_empty() {
-        " (no OpenCode models are available in Cloud)".to_owned()
-    } else {
-        format!(" (Cloud has providers: {})", providers.join(", "))
-    };
-    format!(
-        "OpenCode model {requested} is unavailable in Cloud{context}. On your computer, sign in to its provider with `opencode auth login`, or add the provider to ~/.config/opencode/opencode.json (or opencode.jsonc); Cloudroom copies both to Cloud. A provider on your computer's localhost can't be reached from Cloud. Provider keys set only as shell variables are not copied; add them in Settings → Cloud environment."
-    )
+
+    // Check the whole ID before suggesting either the model or its provider.
+    let usable = offered.iter().copied().filter_map(|id| {
+        let (provider, model) = split_model(id)?;
+        super::valid_model_id(id).then_some((id, provider, model))
+    });
+    if let Some((_, suffix)) = split_model(requested) {
+        let alternatives = usable
+            .clone()
+            .filter_map(|(id, _, model)| (model == suffix).then_some(id));
+        let (message, shown) = describe(
+            requested,
+            guidance(
+                "Run `opencode auth login` locally or add the API key in Settings → Cloud environment",
+            ),
+            ". Same model via ",
+            alternatives,
+            4,
+        );
+        if shown {
+            return message;
+        }
+    }
+    let providers = usable.map(|(_, provider, _)| provider);
+    describe(
+        requested,
+        guidance("Run `opencode auth login` locally or edit ~/.config/opencode/opencode.json(c). Cloud can't use your localhost. Add shell API keys in Settings → Cloud environment"),
+        ". Try models on ",
+        providers,
+        6,
+    ).0
 }
 
 pub(super) async fn start(handle: &Handle) -> io::Result<String> {
@@ -368,4 +420,127 @@ fn reads_the_major_version_opencode_prints() {
     assert_eq!(major("opencode v2.3.0\n"), Some(2));
     assert_eq!(major("1.19.6\n"), Some(1));
     assert_eq!(major(""), None);
+}
+
+#[test]
+fn unavailable_model_help_fits_the_desktop_switch_error() {
+    let model = "opencode-go/deepseek-v4-pro";
+    let long = format!("{}/deepseek-v4-pro", "🚀".repeat(59));
+    let other = "deepseek/deepseek-v4-pro";
+    let check = |requested: &str, offered: &[&str], expected: &str| {
+        let message = unavailable_model_message(requested, offered);
+        assert!(189 + message.encode_utf16().count() <= 500, "{message}");
+        assert!(message.contains(expected) && message.contains("Project opencode.json"));
+        assert!(message.contains("opencode auth login"));
+        assert!(message.contains("Settings → Cloud environment"));
+    };
+    check(model, &[&long, other], other);
+    check(
+        model,
+        &[&long.replace("pro", "flash"), "google/gemini"],
+        "google",
+    );
+    check(&long, &[], "…");
+}
+
+#[test]
+fn unavailable_model_counts_only_alternatives_that_fit() {
+    let long = (0..6)
+        .map(|i| format!("{}{i}/m", "🚀x".repeat(50)))
+        .collect::<Vec<_>>();
+    let mut offered = long.iter().map(String::as_str).collect::<Vec<_>>();
+    offered.extend([
+        "a/m", "a/m", "a/n", "b/m", "c/m", "d/m", "e/m", "f/m", "g/m",
+    ]);
+    assert!(
+        unavailable_model_message("gone/m", &offered)
+            .ends_with(". Same model via a/m, b/m, c/m, d/m.")
+    );
+    assert!(
+        unavailable_model_message("gone/x", &offered)
+            .ends_with(". Try models on a, b, c, d, e, f.")
+    );
+    assert!(
+        unavailable_model_message("gone/m", &[&long[0], "a/n"]).ends_with(". Try models on a.")
+    );
+}
+
+#[test]
+fn unavailable_model_suggests_only_ids_a_start_accepts() {
+    let too_long = format!("{}/m", "界".repeat(85)); // 257 bytes, 87 UTF-16 units
+    let limit = format!("{}ab/m", "界".repeat(84));
+    assert!(
+        unavailable_model_message("gone/m", &[&too_long, "bad\x7f/m", "/m", "   /m", &limit])
+            .ends_with(&format!(". Same model via {limit}."))
+    );
+    let bad_model = format!("bad/{}", "界".repeat(85));
+    assert!(
+        unavailable_model_message(
+            "gone/m",
+            &[
+                &too_long,
+                &bad_model,
+                "/m",
+                "   /m",
+                "empty/",
+                "empty/   ",
+                "/",
+                "p/n"
+            ]
+        )
+        .ends_with(". Try models on p.")
+    );
+    assert!(unavailable_model_message("gone/", &["empty/", "p/n"]).ends_with(". Try models on p."));
+    assert!(
+        unavailable_model_message("gone/x", &["/m", "   /m", "empty/", "/"])
+            .ends_with("Settings → Cloud environment.")
+    );
+    assert!(
+        unavailable_model_message(
+            "gone/deepseek/deepseek-v4-pro",
+            &[
+                "/deepseek/deepseek-v4-pro",
+                "openrouter/deepseek/deepseek-v4-pro"
+            ]
+        )
+        .ends_with(". Same model via openrouter/deepseek/deepseek-v4-pro.")
+    );
+}
+
+#[test]
+fn parse_models_keeps_only_ids_a_start_accepts() {
+    let too_long = format!("{}/m", "界".repeat(85)); // 257 UTF-8 bytes
+    let limit = format!("{}ab/m", "界".repeat(84)); // 256 UTF-8 bytes
+    let stdout = [
+        "  first/model  ",
+        &too_long,
+        "\x1b[32mansi/model\x1b[0m",
+        "bad\x7f/m",
+        "bad\x00/m",
+        &limit,
+        "has space/m",
+        "bare",
+        "/",
+        "/m",
+        "//m",
+        "provider/",
+        "   /bm",
+        "prov/   ",
+        "openrouter/deepseek/deepseek-v4-pro",
+        "vllm//models/qwen3-32b",
+        "last/model",
+    ]
+    .join("\n");
+    let ids: Vec<String> = parse_models(&stdout).into_iter().map(|m| m.model).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "first/model",
+            &limit,
+            "openrouter/deepseek/deepseek-v4-pro",
+            "vllm//models/qwen3-32b",
+            "last/model",
+        ]
+    );
+    assert!(parse_models(&format!("{too_long}\nbad\x7f/m\n/m\nprovider/\n/\n")).is_empty());
 }

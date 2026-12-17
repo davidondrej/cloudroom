@@ -1116,6 +1116,12 @@ function defaultOllamaContextWindow(): number {
     : ramScaledOllamaContextWindow();
 }
 
+function localModelMaxTokens(contextWindow: number): number {
+  // Pi can restore this cap verbatim. Leave at least half the window for input.
+  const replyFloor = Math.min(4096, Math.floor(contextWindow / 2));
+  return Math.min(16384, Math.max(replyFloor, Math.floor(contextWindow / 4)));
+}
+
 function safeReaddir(dir: string) {
   try {
     return readdirSync(dir, { withFileTypes: true }).filter((entry) => !entry.name.startsWith("."));
@@ -1132,7 +1138,7 @@ export function listOllamaManifestModels(
 ): DetectedLocalModel[] {
   if (!existsSync(manifestsDir)) return [];
   const contextWindow = defaultOllamaContextWindow();
-  const maxTokens = Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4)));
+  const maxTokens = localModelMaxTokens(contextWindow);
   const names: string[] = [];
   for (const registry of safeReaddir(manifestsDir)) {
     if (!registry.isDirectory()) continue;
@@ -1415,7 +1421,7 @@ async function listOllamaModels(
         baseUrl,
         apiKey: "ollama",
         contextWindow,
-        maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+        maxTokens: localModelMaxTokens(contextWindow),
         reasoning: caps.includes("thinking") || REASONING_NAME_RE.test(name),
         vision: caps.includes("vision"),
         tools: caps.length === 0 || caps.includes("tools"),
@@ -1506,7 +1512,7 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
           baseUrl,
           apiKey: "lm-studio",
           contextWindow,
-          maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+          maxTokens: localModelMaxTokens(contextWindow),
           reasoning: REASONING_NAME_RE.test(id),
           vision: Boolean(caps?.vision),
           tools: caps?.trained_for_tool_use ?? true,
@@ -1542,6 +1548,10 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
   return { running: true, baseUrl, entries: probed };
 }
 
+function isValidContextWindow(ctx: unknown): ctx is number {
+  return typeof ctx === "number" && Number.isSafeInteger(ctx) && ctx >= 2048;
+}
+
 async function probeOpenAiLocal(
   origin: string,
   engine: LocalEngineId,
@@ -1555,47 +1565,61 @@ async function probeOpenAiLocal(
       owned_by?: string;
       context_length?: number;
       max_model_len?: number;
-      meta?: { n_ctx?: number; n_ctx_train?: number };
+      meta?: { n_ctx?: number; n_ctx_train?: number } | null;
       architecture?: { input_modalities?: string[] };
     }>;
   }>(`${baseUrl}/models`, { timeoutMs });
   if (!payload || !Array.isArray(payload.data)) {
     return { running: false, baseUrl, models: [] };
   }
-  // An older llama-server reports its -c size only in /props. A router says 0 there.
-  const props = payload.data.some(
-    (item) => item.meta && typeof item.meta.n_ctx !== "number",
+  const entries = payload.data.flatMap((item) => {
+    const id = typeof item?.id === "string" ? item.id.trim() : "";
+    if (!id || isEmbeddingModelName(id)) return [];
+    const listedCtx = [item.meta?.n_ctx, item.max_model_len].find(
+      isValidContextWindow,
+    );
+    // Unloaded llama.cpp models can omit meta. MLX and vLLM can share the
+    // same port, but llama.cpp's /props says nothing about their windows.
+    const owner = typeof item.owned_by === "string" ? item.owned_by : "";
+    const isMlx = /mlx/iu.test(owner);
+    const canUseProps = !isMlx && !/vllm/iu.test(owner);
+    return [{ item, id, listedCtx, isMlx, canUseProps }];
+  });
+  const props = entries.some(
+    ({ item, listedCtx, canUseProps }) =>
+      canUseProps && !listedCtx && (engine === "llamacpp" || item.meta),
   )
     ? await fetchJson<{ default_generation_settings?: { n_ctx?: number } }>(
         `${origin}/props`,
         { timeoutMs },
       )
     : null;
-  const propsCtx = props?.default_generation_settings?.n_ctx || undefined;
-  const onManagedPort = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
+  const propsCtx = props?.default_generation_settings?.n_ctx;
   const models: DetectedLocalModel[] = [];
-  for (const item of payload.data) {
-    const id = typeof item.id === "string" ? item.id.trim() : "";
-    if (!id || isEmbeddingModelName(id)) continue;
+  for (const { item, id, listedCtx, isMlx, canUseProps } of entries) {
     const detectedEngine: LocalEngineId =
-      engine === "vllm" && typeof item.owned_by === "string" && /mlx/iu.test(item.owned_by)
-        ? "mlx"
-        : engine;
-    // The context the server runs with (llama.cpp -c, vLLM --max-model-len), not the trained one.
-    const runtimeCtx = item.meta?.n_ctx ?? item.max_model_len ?? propsCtx;
-    const rawCtx = runtimeCtx ?? item.meta?.n_ctx_train ?? item.context_length;
-    const validCtx =
-      typeof rawCtx === "number" &&
-      Number.isSafeInteger(rawCtx) &&
-      rawCtx >= 2048;
-    const hasRuntimeCtx = validCtx && runtimeCtx !== undefined;
-    // Users can run llama-server on 9931 too. Only cap estimates at our launch size.
-    const managedCtx = effectiveManagedLlamaCtx();
-    const limit =
-      onManagedPort && !hasRuntimeCtx ? managedCtx : 262144;
-    const contextWindow = validCtx
-      ? Math.min(rawCtx, limit)
-      : managedCtx;
+      engine === "vllm" && isMlx ? "mlx" : engine;
+    const runtimeCtx = listedCtx ?? (canUseProps ? propsCtx : undefined);
+    const hasRuntimeCtx = isValidContextWindow(runtimeCtx);
+    let contextWindow: number;
+    if (hasRuntimeCtx) {
+      contextWindow = Math.min(runtimeCtx, 262144);
+    } else {
+      // llama.cpp reports training capacity even when no context is allocated.
+      const trainedCtx = [item.meta?.n_ctx_train, item.context_length].find(
+        isValidContextWindow,
+      );
+      const managedCtx = effectiveManagedLlamaCtx();
+      // MLX and vLLM can report only context_length on port 8080 too.
+      const bareContextLength =
+        (!canUseProps || engine === "vllm") &&
+        !item.meta &&
+        item.max_model_len == null;
+      contextWindow = Math.min(
+        trainedCtx ?? managedCtx,
+        bareContextLength ? 262144 : managedCtx,
+      );
+    }
     const modalities = item.architecture?.input_modalities;
     const hasVisionModality = Array.isArray(modalities) && modalities.includes("image");
     models.push({
@@ -1606,7 +1630,7 @@ async function probeOpenAiLocal(
       apiKey,
       contextWindow,
       ...(hasRuntimeCtx ? { runtimeContext: true } : {}),
-      maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+      maxTokens: localModelMaxTokens(contextWindow),
       reasoning: REASONING_NAME_RE.test(id),
       vision: hasVisionModality || /vl|vision/iu.test(id),
       tools: true,

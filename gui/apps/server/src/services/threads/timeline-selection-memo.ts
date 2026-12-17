@@ -36,11 +36,12 @@ export interface StandardTimelineEventRowSelection {
   selection: TimelineEventRowSelection;
 }
 
-export interface TimelineBudgetFloor {
+interface TimelineBudgetFloor {
   sequence: number | undefined;
 }
 
 export interface LatestTimelineSelectionMemoArgs {
+  behindHead: boolean;
   epochSequenceStart: number;
   eventBudget: number;
   excludeDiagnosticEvents: boolean;
@@ -54,6 +55,7 @@ export interface LatestTimelineSelectionLookup {
   budgetFloor: TimelineBudgetFloor | null;
   dataVersion: number;
   generation: number;
+  invalidationEpoch: number;
   selection: TimelineEventRowSelection | null;
 }
 
@@ -74,6 +76,7 @@ interface TimelineSelectionMemoEntry {
 interface TimelineSelectionMemo {
   dataChars: number;
   entries: Map<string, TimelineSelectionMemoEntry>;
+  invalidationEpoch: number;
 }
 
 export const TIMELINE_SELECTION_MEMO_MAX_ENTRIES = 16;
@@ -114,6 +117,7 @@ const IGNORABLE_EVENT_TYPES: ReadonlySet<ThreadEventType> = new Set(
 );
 
 const selectionMemos = new WeakMap<DbConnection, TimelineSelectionMemo>();
+let nextSelectionMemoEpoch = 1;
 
 export function clearTimelineSelectionMemo(db: DbConnection): void {
   selectionMemos.delete(db);
@@ -139,7 +143,11 @@ export function countAffordableAnchors(
 function getSelectionMemo(db: DbConnection): TimelineSelectionMemo {
   let memo = selectionMemos.get(db);
   if (memo === undefined) {
-    memo = { dataChars: 0, entries: new Map() };
+    memo = {
+      dataChars: 0,
+      entries: new Map(),
+      invalidationEpoch: nextSelectionMemoEpoch++,
+    };
     selectionMemos.set(db, memo);
   }
   return memo;
@@ -227,6 +235,7 @@ function listAppendableRows(
   args: LatestTimelineSelectionMemoArgs,
   entry: TimelineSelectionMemoEntry,
 ): StoredEventRow[] | null {
+  if (args.maxSeq === entry.maxSeq) return [];
   if (
     args.maxSeq < entry.maxSeq ||
     args.maxSeq - entry.maxSeq > TIMELINE_SELECTION_MEMO_MAX_APPENDED_ROWS
@@ -275,6 +284,7 @@ export function forgetLatestTimelineSelections(
 ): void {
   const memo = selectionMemos.get(db);
   if (memo === undefined) return;
+  memo.invalidationEpoch = nextSelectionMemoEpoch++;
   deleteThreadMemoEntries(memo, threadId, () => false);
 }
 
@@ -284,17 +294,19 @@ export function lookupLatestTimelineSelection(
 ): LatestTimelineSelectionLookup {
   const generation = getThreadEventRewriteGeneration(args.threadId);
   const dataVersion = getDatabaseDataVersion(db);
+  const memo = getSelectionMemo(db);
+  const invalidationEpoch = memo.invalidationEpoch;
   const miss: LatestTimelineSelectionLookup = {
     budgetFloor: null,
     dataVersion,
     generation,
+    invalidationEpoch,
     selection: null,
   };
-  const memo = selectionMemos.get(db);
   const key = selectionMemoKey(args);
-  const entry = memo?.entries.get(key);
+  const entry = memo.entries.get(key);
   if (
-    memo === undefined ||
+    args.behindHead ||
     entry === undefined ||
     entry.generation !== generation ||
     entry.dataVersion !== dataVersion
@@ -318,6 +330,12 @@ export function lookupLatestTimelineSelection(
   if (!budgetFloorKeepsWindow(args, entry, budgetFloor)) {
     return { ...miss, budgetFloor };
   }
+  if (
+    selectionMemos.get(db) !== memo ||
+    memo.invalidationEpoch !== invalidationEpoch
+  ) {
+    return miss;
+  }
   const selection: TimelineEventRowSelection = {
     ...entry.selection,
     ownedSequenceEnd: args.maxSeq + 1,
@@ -339,7 +357,26 @@ export function rememberLatestTimelineSelection(
   lookup: LatestTimelineSelectionLookup,
   result: StandardTimelineEventRowSelection,
 ): void {
-  const memo = getSelectionMemo(db);
+  const memo = selectionMemos.get(db);
+  if (
+    memo === undefined ||
+    memo.invalidationEpoch !== lookup.invalidationEpoch
+  ) {
+    return;
+  }
+  // After an external write, the next refresh can check appends against
+  // this freshly read prefix. Leave the thread's current selections alone.
+  if (args.behindHead) {
+    for (const entry of memo.entries.values()) {
+      if (
+        entry.threadId === args.threadId &&
+        entry.dataVersion === lookup.dataVersion &&
+        entry.generation === lookup.generation
+      ) {
+        return;
+      }
+    }
+  }
   deleteThreadMemoEntries(
     memo,
     args.threadId,

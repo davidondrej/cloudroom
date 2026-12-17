@@ -1,6 +1,6 @@
 import { followModel } from "@cloudroom/domain/model-levels";
 import { unofferedModelMessage } from "@cloudroom/domain/provider-model-catalog";
-import type { ReasoningLevel, ServiceTier } from "./src/rpc-types.js";
+import type { AutomationReadResult, ReasoningLevel, ServiceTier } from "./src/rpc-types.js";
 
 // Ready-made loops (docs/scopes/loops.md, Templates). Live list is served from www.cloudroom.dev/loops/templates.json;
 // this file provides the shared types, pure parser/helpers (zero zod, safe for frontend bundles), and bundled fallback.
@@ -70,6 +70,50 @@ export interface LoopTemplate {
   maxInterval?: string;
   /** Minimum desktop release (e.g. "v150"); older apps hide this template cleanly. */
   minAppVersion?: string;
+}
+
+/** A Cloud loop as the website lists it, with only what a new copy reads. Its `updated_at` also moves on each run. */
+export interface CloudLoopRow {
+  name: string;
+  cron: string | null;
+  timezone: string;
+  priority?: number;
+  updated_at?: string;
+}
+
+/** What a repo added to a template later gets, so it runs like the template's other repos (docs/scopes/loops.md,
+ *  Templates, Loops bug 1). A copy is a Local or Cloud loop, on or off, named like the template (or a previous name);
+ *  unreadable Local loops are skipped.
+ *  - Schedule: the cron and timezone of the copy updated last whose schedule is unlike the template's cron in
+ *    `timezone` (the one a new loop gets here); else exactly that. Interval, one-time and webhook copies give none.
+ *  - Priority: that of the copy updated last whose priority is unlike the template's; else the template's.
+ *  Copies save no edit time and every run moves their update time, so "updated last" only picks between copies that
+ *  differ from the template in different ways. Ties go to Local copies, then list order.
+ *  The prompt and agent stay the template's: template updates change them, and agents fall back to each project's
+ *  default, so a copy's own is rarely an edit. */
+export function newCopySettings(
+  template: Pick<LoopTemplate, "name" | "previousNames" | "cron" | "priority">,
+  loops: { local: readonly AutomationReadResult[]; cloud: readonly CloudLoopRow[]; timezone: string },
+): { cron: string; timezone: string; priority: TemplatePriority } {
+  const names = new Set(templateNames(template));
+  const copies = [
+    ...loops.local.flatMap(loop => "problem" in loop ? [] : [{
+      name: loop.name,
+      schedule: loop.trigger.triggerType === "schedule" ? { cron: loop.trigger.cron, timezone: loop.trigger.timezone } : null,
+      priority: loop.priority as number | undefined,
+      at: loop.updatedAt,
+    }]),
+    ...loops.cloud.map(loop => ({
+      name: loop.name,
+      schedule: loop.cron ? { cron: loop.cron, timezone: loop.timezone } : null,
+      priority: loop.priority,
+      at: Date.parse(loop.updated_at ?? "") || 0,
+    })),
+  ].filter(copy => names.has(copy.name)).sort((a, b) => b.at - a.at);
+  const schedule = copies.find(({ schedule }) =>
+    schedule !== null && (schedule.cron !== template.cron || schedule.timezone !== loops.timezone))?.schedule;
+  const priority = copies.find(copy => copy.priority !== undefined && copy.priority !== template.priority)?.priority;
+  return { ...(schedule ?? { cron: template.cron, timezone: loops.timezone }), priority: (priority ?? template.priority) as TemplatePriority };
 }
 
 export interface LoopTemplateCollections {

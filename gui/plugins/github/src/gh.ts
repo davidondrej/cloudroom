@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { CachedItem, IssueDetail, PullDetail } from "./contract.js";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 
@@ -36,13 +37,7 @@ export const defaultCommandRunner: CommandRunner = (cmd, args, opts) =>
     );
   });
 
-export function parseGithubRemote(url: string): string | null {
-  const cleaned = url.trim().replace(/\.git$/, "");
-  const ssh = /^git@github\.com:([\w.-]+\/[\w.-]+)$/i.exec(cleaned);
-  if (ssh) return ssh[1]!;
-  const https = /^(?:https?|ssh):\/\/(?:[^@]+@)?github\.com\/([\w.-]+\/[\w.-]+)$/i.exec(cleaned);
-  return https ? https[1]! : null;
-}
+export { parseGithubRemote };
 
 export function parsePullUrl(url: string): { repo: string; number: number } | null {
   const m = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(url.trim());

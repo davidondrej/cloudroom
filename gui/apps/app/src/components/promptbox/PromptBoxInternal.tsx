@@ -353,6 +353,7 @@ export function PromptBoxInternal({
               }
             : undefined,
         }),
+      onEmptySpace: isPointerCoarse && shownGhostText ? acceptGhostText : undefined,
     });
   useAppCommandHandler(
     "composer.hardQueue",
@@ -634,6 +635,7 @@ export function PromptBoxInternal({
               ) : null}
               <ComposerEditorSlot
                 editor={editor}
+                liveText={isVoiceActive ? voice?.liveText : null}
                 scrollContainerRef={doc.scrollContainerRef}
                 inputLocked={inputLocked}
                 isCompactLayout={isCompact}
@@ -643,7 +645,7 @@ export function PromptBoxInternal({
                     ? undefined
                     : shownGhostText
                       ? isPointerCoarse
-                        ? "Tap to use"
+                        ? "Space to accept"
                         : "Tab to accept"
                       : placeholderHint
                 }

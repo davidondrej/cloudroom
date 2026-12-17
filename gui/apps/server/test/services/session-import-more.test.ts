@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listProjectSourcesByProjectIds } from "@cloudroom/db";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
@@ -19,6 +19,12 @@ import { textInput } from "../helpers/prompt-input.js";
 import { seedHostSession, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
+beforeEach(() => {
+  const none = join(tmpdir(), "import-none-unused");
+  for (const name of ["ANTIGRAVITY_CLI_DIR", "OPENCODE_DATA_DIR", "OPENCODE_DB", "CURSOR_USER_DIR", "CURSOR_CONFIG_DIR", "CONDUCTOR_APP_DIR"]) {
+    vi.stubEnv(name, join(none, name));
+  }
+});
 afterEach(() => vi.unstubAllEnvs());
 
 async function fixtures() {
@@ -977,6 +983,211 @@ describe("Claude Code and Codex chat import", () => {
       } finally {
         rpc.unregister();
       }
+    });
+  }, 60_000);
+});
+
+describe("Antigravity, OpenCode, and Cursor chat import", () => {
+  const varint = (value: number) => {
+    const out: number[] = [];
+    let n = BigInt(value);
+    do {
+      let byte = Number(n & 127n);
+      n >>= 7n;
+      if (n > 0n) byte |= 128;
+      out.push(byte);
+    } while (n > 0n);
+    return Buffer.from(out);
+  };
+  const protoField = (num: number, val: Buffer | number) => Buffer.isBuffer(val)
+    ? Buffer.concat([varint((num << 3) | 2), varint(val.length), val])
+    : Buffer.concat([varint(num << 3), varint(val)]);
+
+  it("discovers, filters, and imports Antigravity CLI, OpenCode (native fork + legacy), and Cursor (IDE + CLI)", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "import-agents-")));
+    const project = join(root, "proj");
+    const agyDir = join(root, "agy");
+    const ocDir = join(root, "opencode");
+    const curUser = join(root, "cursor-user");
+    const curCfg = join(root, "cursor-cfg");
+    for (const dir of [
+      project,
+      join(agyDir, "brain", "agy-1", ".system_generated", "logs"),
+      join(agyDir, "brain", "agy-own", ".system_generated", "logs"),
+      join(agyDir, "brain", "agy-sub", ".system_generated", "logs"),
+      join(ocDir, "storage", "session", "global"),
+      join(ocDir, "storage", "message", "oc-legacy"),
+      join(ocDir, "storage", "part", "m1"),
+      join(curUser, "globalStorage"),
+      join(curUser, "workspaceStorage", "ws1"),
+      join(curCfg, "projects", "proj", "agent-transcripts", "cur-jsonl"),
+      join(curCfg, "chats", "hash1", "cur-cli"),
+      join(curCfg, "acp-sessions", "cur-acp"),
+    ]) await mkdir(dir, { recursive: true });
+    for (const [name, value] of [
+      ["CLAUDE_CONFIG_DIR", join(root, "claude")],
+      ["CODEX_HOME", join(root, "codex")],
+      ["PI_CODING_AGENT_DIR", join(root, "pi")],
+      ["HERMES_HOME", join(root, "hermes")],
+      ["T3CODE_HOME", join(root, "t3")],
+      ["CONDUCTOR_APP_DIR", join(root, "conductor")],
+      ["ANTIGRAVITY_CLI_DIR", agyDir],
+      ["OPENCODE_DATA_DIR", ocDir],
+      ["OPENCODE_DB", join(ocDir, "opencode.db")],
+      ["CURSOR_USER_DIR", curUser],
+      ["CURSOR_CONFIG_DIR", curCfg],
+    ]) vi.stubEnv(name!, value!);
+
+    // 1. Antigravity CLI fixtures (prefers transcript_full.jsonl, skips subagents and Cloudroom prompts)
+    const agyDb = new Database(join(agyDir, "conversation_summaries.db"));
+    agyDb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);");
+    const agyInsert = agyDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    agyInsert.run("agy-1", "Antigravity task", "", 4, "2026-12-15 10:00:00+00:00", JSON.stringify([`file://${project}`]), "", 0);
+    agyInsert.run("agy-own", "Own thread", "", 2, "2026-12-15 10:01:00+00:00", JSON.stringify([`file://${project}`]), "", 0);
+    agyInsert.run("agy-sub", "Subagent", "", 2, "2026-12-15 10:02:00+00:00", JSON.stringify([`file://${project}`]), "agy-1", 1);
+    agyDb.close();
+    await writeFile(join(agyDir, "brain", "agy-1", ".system_generated", "logs", "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nTruncated\n</USER_REQUEST>" }));
+    await writeFile(join(agyDir, "brain", "agy-1", ".system_generated", "logs", "transcript_full.jsonl"), [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-15T09:59:00Z", content: "<USER_REQUEST>\nShip Antigravity import\n</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", source: "MODEL", created_at: "2026-12-15T10:00:00Z", model: "gemini-4-neon", thinking: "THINKING_HIDDEN", content: "Full Antigravity answer." },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await writeFile(join(agyDir, "brain", "agy-own", ".system_generated", "logs", "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\n<system_instructions>\nYou are working inside Cloudroom, an IDE" }));
+
+    // 2. OpenCode fixtures (v2 session_v2 + session_message, v1 session + message + part, legacy JSON, subagent + probe skipped)
+    const ocDb = new Database(join(ocDir, "opencode.db"));
+    ocDb.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);`);
+    ocDb.prepare("INSERT INTO session_v2 VALUES ('oc-v2', NULL, ?, 'New session - 2026-12-15', 1765792000000, 1765792100000)").run(project);
+    ocDb.prepare("INSERT INTO session_v2 VALUES ('oc-sub', 'oc-v2', ?, 'Subagent', 1765792000000, 1765792100000)").run(project);
+    ocDb.prepare("INSERT INTO session_v2 VALUES ('oc-probe', NULL, ?, 'Probe', 1765792000000, 1765792100000)").run(join(root, ".gui-cloudroom", "provider-maintenance-workspace"));
+    ocDb.prepare("INSERT INTO session_message VALUES ('sm1', 'oc-v2', 'user', 0, 1765792000000, ?)").run(JSON.stringify({ text: "Build OpenCode import" }));
+    ocDb.prepare("INSERT INTO session_message VALUES ('sm2', 'oc-v2', 'assistant', 1, 1765792100000, ?)").run(JSON.stringify({ model: { providerID: "opencode", id: "glm-5" }, content: [{ type: "reasoning", text: "HIDDEN_REASONING" }, { type: "text", text: "OpenCode v2 reply." }] }));
+    ocDb.prepare("INSERT INTO session VALUES ('oc-v1', NULL, ?, 'Old OpenCode chat', 1765791000000, 1765791100000)").run(project);
+    ocDb.prepare("INSERT INTO message VALUES ('m1', 'oc-v1', 1765791000000, ?)").run(JSON.stringify({ role: "user" }));
+    ocDb.prepare("INSERT INTO part VALUES ('p1', 'm1', 'oc-v1', 1765791000000, ?)").run(JSON.stringify({ type: "text", text: "Check v1 table" }));
+    ocDb.prepare("INSERT INTO message VALUES ('m2', 'oc-v1', 1765791100000, ?)").run(JSON.stringify({ role: "assistant", providerID: "openrouter", modelID: "opus" }));
+    ocDb.prepare("INSERT INTO part VALUES ('p2', 'm2', 'oc-v1', 1765791100000, ?)").run(JSON.stringify({ type: "text", text: "V1 works too." }));
+    ocDb.close();
+    await writeFile(join(ocDir, "storage", "session", "global", "oc-legacy.json"), JSON.stringify({ id: "oc-legacy", directory: project, title: "Legacy JSON chat", time: { created: 1765790000000, updated: 1765790100000 } }));
+    await writeFile(join(ocDir, "storage", "message", "oc-legacy", "m1.json"), JSON.stringify({ id: "m1", role: "user", time: { created: 1765790000000 } }));
+    await writeFile(join(ocDir, "storage", "part", "m1", "p1.json"), JSON.stringify({ type: "text", text: "Legacy question" }));
+    await writeFile(join(ocDir, "storage", "message", "oc-legacy", "m2.json"), JSON.stringify({ id: "m2", role: "assistant", content: "Legacy answer.", time: { created: 1765790100000 } }));
+
+    // 3. Cursor IDE + CLI fixtures (global cursorDiskKV + workspace folder map + CLI JSONL + CLI protobuf store.db + acp-sessions ignored)
+    await writeFile(join(curUser, "workspaceStorage", "ws1", "workspace.json"), JSON.stringify({ folder: `file://${project}` }));
+    const wsDb = new Database(join(curUser, "workspaceStorage", "ws1", "state.vscdb"));
+    wsDb.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);");
+    wsDb.prepare("INSERT INTO ItemTable VALUES ('composer.composerData', ?)").run(JSON.stringify({ allComposers: [{ composerId: "cur-ide" }] }));
+    wsDb.close();
+    const globalDb = new Database(join(curUser, "globalStorage", "state.vscdb"));
+    globalDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('composerData:empty-state-draft', ?)").run(JSON.stringify({ composerId: "empty-state-draft", fullConversationHeadersOnly: [] }));
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('composerData:cur-ide', ?)").run(JSON.stringify({ composerId: "cur-ide", name: "Cursor IDE refactor", createdAt: 1765793000000, lastUpdatedAt: 1765793100000, fullConversationHeadersOnly: [{ bubbleId: "b1", type: 1 }, { bubbleId: "b2", type: 2 }] }));
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('bubbleId:cur-ide:b1', ?)").run(JSON.stringify({ type: 1, text: "Refactor Cursor sidebar", createdAt: 1765793000000 }));
+    globalDb.prepare("INSERT INTO cursorDiskKV VALUES ('bubbleId:cur-ide:b2', ?)").run(JSON.stringify({ type: 2, text: "Sidebar refactored.", createdAt: 1765793100000 }));
+    globalDb.close();
+    await writeFile(join(curCfg, "projects", "proj", "agent-transcripts", "cur-jsonl", "cur-jsonl.jsonl"), [
+      { role: "user", timestamp: 1765794000000, message: { content: [{ type: "text", text: `<user_info>\nWorkspace Path: ${project}\n</user_info>\n<timestamp>Tue</timestamp>\n<user_query>\nInspect Cursor JSONL\n</user_query>` }] } },
+      { role: "assistant", timestamp: 1765794100000, message: { content: [{ type: "text", text: "JSONL read cleanly." }] } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    const writeStoreDb = (dir: string, id: string, name: string, userText: string, replyText: string) => {
+      const db = new Database(join(dir, "store.db"));
+      db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);");
+      const userId = Buffer.from("11".repeat(16), "hex");
+      const replyId = Buffer.from("22".repeat(16), "hex");
+      const turnId = Buffer.from("33".repeat(16), "hex");
+      const rootId = "44".repeat(16);
+      const userBlob = protoField(1, Buffer.from(`<user_info>\nWorkspace Path: ${project}\n</user_info>\n<user_query>\n${userText}\n</user_query>`));
+      const replyBlob = protoField(1, protoField(1, Buffer.from(replyText)));
+      const turnBlob = protoField(1, Buffer.concat([protoField(1, userId), protoField(2, replyId)]));
+      const rootBlob = Buffer.concat([protoField(8, turnId), protoField(26, 1765795000000)]);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(userId.toString("hex"), userBlob);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(replyId.toString("hex"), replyBlob);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(turnId.toString("hex"), turnBlob);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(rootId, rootBlob);
+      db.prepare("INSERT INTO meta VALUES ('0', ?)").run(Buffer.from(JSON.stringify({ agentId: id, latestRootBlobId: rootId, name, createdAt: 1765794900000 })).toString("hex"));
+      db.close();
+    };
+    writeStoreDb(join(curCfg, "chats", "hash1", "cur-cli"), "cur-cli", "Cursor CLI store", "Decode store.db", "Decoded protobuf.");
+    writeStoreDb(join(curCfg, "acp-sessions", "cur-acp"), "cur-acp", "ACP internal", "Should stay hidden", "Hidden.");
+
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-agents" });
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      const sessions = await listNativeSessions(harness.deps, undefined, left);
+      expect(sessions.map(({ harness: app, id, title, cwd }) => [app, id, title, cwd]).sort((a, b) => a[1]!.localeCompare(b[1]!))).toEqual([
+        ["acp-antigravity", "agy-1", "Antigravity task", project],
+        ["acp-cursor", "cur-cli", "Cursor CLI store", project],
+        ["acp-cursor", "cur-ide", "Cursor IDE refactor", project],
+        ["acp-cursor", "cur-jsonl", "Inspect Cursor JSONL", project],
+        ["acp-opencode", "oc-legacy", "Legacy JSON chat", project],
+        ["acp-opencode", "oc-v1", "Old OpenCode chat", project],
+        ["acp-opencode", "oc-v2", "Build OpenCode import", project],
+      ]);
+      expect(left.leftOut).toEqual(expect.arrayContaining([
+        { harness: "acp-antigravity", reason: "from subagents", count: 1 },
+        { harness: "acp-antigravity", reason: "run by a script or another app, Cloudroom included", count: 1 },
+        { harness: "acp-opencode", reason: "from subagents", count: 1 },
+        { harness: "acp-opencode", reason: "run by a script or another app, Cloudroom included", count: 1 },
+      ]));
+
+      // Import when acp-opencode & acp-antigravity are installed, while acp-cursor CLI is NOT installed (falls back to claude-code).
+      const result = await importAll(
+        harness,
+        host.id,
+        sessions.map(({ harness: app, id }) => ({ harness: app, id })),
+        (agent) => agent !== "acp-cursor",
+      );
+      expect(result.skipped).toEqual([]);
+      const byId = new Map(result.imported.map((item) => [item.id, item.threadId]));
+
+      // Antigravity: text-only into acp-antigravity with full untruncated reply (no thinking leaked).
+      const agyThread = getThread(harness.deps.db, byId.get("agy-1")!)!;
+      expect(agyThread.providerId).toBe("acp-antigravity");
+      expect(pendingImportFork(harness.deps.db, agyThread.id)).toBeNull();
+      expect(threadMessages(harness.deps.db, agyThread.id)).toEqual([
+        { role: "user", text: "Ship Antigravity import" },
+        { role: "agent", text: "Full Antigravity answer." },
+      ]);
+
+      // OpenCode: v2 & v1 DB sessions fork natively when acp-opencode is installed; legacy JSON comes over as text.
+      expect(getThread(harness.deps.db, byId.get("oc-v2")!)!.providerId).toBe("acp-opencode");
+      expect(pendingImportFork(harness.deps.db, byId.get("oc-v2")!)).toEqual({ sourceProviderThreadId: "oc-v2" });
+      expect(threadMessages(harness.deps.db, byId.get("oc-v2")!)).toEqual([
+        { role: "user", text: "Build OpenCode import" },
+        { role: "agent", text: "OpenCode v2 reply." },
+      ]);
+      expect(pendingImportFork(harness.deps.db, byId.get("oc-v1")!)).toEqual({ sourceProviderThreadId: "oc-v1" });
+      expect(threadMessages(harness.deps.db, byId.get("oc-v1")!)).toEqual([
+        { role: "user", text: "Check v1 table" },
+        { role: "agent", text: "V1 works too." },
+      ]);
+      expect(pendingImportFork(harness.deps.db, byId.get("oc-legacy")!)).toBeNull();
+      expect(threadMessages(harness.deps.db, byId.get("oc-legacy")!)).toEqual([
+        { role: "user", text: "Legacy question" },
+        { role: "agent", text: "Legacy answer." },
+      ]);
+
+      // Cursor (IDE + CLI JSONL + CLI protobuf): acp-cursor not installed -> falls back to claude-code as text-only.
+      for (const [id, userText, replyText] of [
+        ["cur-ide", "Refactor Cursor sidebar", "Sidebar refactored."],
+        ["cur-jsonl", "Inspect Cursor JSONL", "JSONL read cleanly."],
+        ["cur-cli", "Decode store.db", "Decoded protobuf."],
+      ] as const) {
+        const tid = byId.get(id)!;
+        expect(getThread(harness.deps.db, tid)!.providerId).toBe("claude-code");
+        expect(pendingImportFork(harness.deps.db, tid)).toBeNull();
+        expect(threadMessages(harness.deps.db, tid)).toEqual([
+          { role: "user", text: userText },
+          { role: "agent", text: replyText },
+        ]);
+      }
+
+      // Already-imported sessions do not reappear on rescan.
+      expect(await listNativeSessions(harness.deps)).toEqual([]);
     });
   }, 60_000);
 });

@@ -2916,6 +2916,76 @@ describe("events", () => {
     expect(listEvents(db, { threadId: thread.id })).toHaveLength(3);
   });
 
+  it("tracks the latest conversation-outline sequence across clears, checkpoints, and newer events", () => {
+    const { db, thread } = setup();
+
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(0);
+
+    const earlyClearSeq = appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: "clear_1",
+        status: "completed",
+        message: "Context cleared",
+      },
+    });
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(earlyClearSeq);
+
+    const messageSeq = appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/manager/user_message",
+      data: { text: "After first clear" },
+    });
+    appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: "checkpoint",
+        operationId: "cp_1",
+        status: "completed",
+        message: "Checkpoint",
+      },
+    });
+    appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: "clear_failed",
+        status: "failed",
+        message: "Clear failed",
+      },
+    });
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(messageSeq);
+
+    const lateClearSeq = appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: "clear_2",
+        status: "completed",
+        message: "Context cleared again",
+      },
+    });
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(lateClearSeq);
+  });
+
   it("ignores delegated child turn starts when reconstructing the active stored turn", () => {
     const { db, thread } = setup();
 

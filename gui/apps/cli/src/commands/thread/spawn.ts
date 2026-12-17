@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { Command } from "commander";
 import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
-  followModel,
   jsonValueSchema,
   looksLikePath,
   PERSONAL_PROJECT_ID,
@@ -830,20 +829,26 @@ export function registerSpawnCommand(
               projectId,
               forkSourceThreadId,
             }));
-          // A family name ("astra") on Codex or Antigravity runs as the newest of it listed here (ADR 20261214-222358);
-          // Claude Code and Cursor take their own names. A Cloud thread keeps an exact model, so --cloud needs one.
+          // A family name ("astra") on Codex or Antigravity resolves on the server against the thread's selected
+          // account (ADR 20261214-222358); Claude Code and Cursor take their own names. A Cloud thread keeps an exact
+          // model, so --cloud needs one.
           const bare = asked && /^[a-z]+$/.test(asked) ? asked : null;
-          const provider = bare && (await spawnProvider(sdk, { providerId, projectId, forkSourceThreadId }).catch(() => undefined));
-          const family = provider === "codex" || provider === "acp-antigravity";
-          if (family && isCloud)
-            throw new Error(`Use a full model ID with --cloud, like gpt-6.3-astra (room-cli provider models ${provider}).`);
-          const model =
-            bare && family
-              ? await sdk.system.executionOptions({ providerId: provider, projectId }).then(
-                  (options) => (options.modelLoadError ? bare : followModel(bare, options.models.map((entry) => entry.model))),
-                  () => bare,
-                )
-              : asked;
+          const provider =
+            bare && isCloud
+              ? await spawnProvider(sdk, {
+                  providerId,
+                  projectId,
+                  forkSourceThreadId,
+                }).catch(() => undefined)
+              : undefined;
+          if (
+            isCloud &&
+            (provider === "codex" || provider === "acp-antigravity")
+          )
+            throw new Error(
+              `Use a full model ID with --cloud, like gpt-6.3-astra (room-cli provider models ${provider}).`,
+            );
+          const model = asked;
           const input = await uploadClientAttachmentInputs({
             input: buildPromptInputs({
               message: opts.prompt,

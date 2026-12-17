@@ -50,7 +50,7 @@ import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, VPS_MISSING, sandboxThread, startRefused } from "./sandboxes.js";
 import { forgetSentMessage, resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { baseBranch, binding, bindings, command, commands, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
+import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
 import { promptContext } from "./delivery-notes.js";
 import type { CloudStream } from "./stream.js";
@@ -548,10 +548,10 @@ export class CloudDelivery {
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.text, content: cloudTextContent(parsed.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       // A fork's first message is a native fork of the copied conversation (fork.ts).
       const fork = pending.id === `first_${threadId}` ? cloudForkOf(pending.input) : null;
-      const child = pending.id === `first_${threadId}` && Boolean(JSON.parse(pending.input).code_from);
+      const isInitial = pending.id === `first_${threadId}` || isRetryOfFirst(pending.input), child = isInitial && Boolean(JSON.parse(pending.input).code_from);
       let context = parsed.workspaceContext;
       if (context === undefined || (recovered && !context)) {
-        const copying = (pending.id === `first_${threadId}` || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
+        const copying = (isInitial || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
         const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
         context = promptContext(this.rt, threadId, saved.coreUrl, capabilities, parsed.text, enriched.text, hint);
         this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(pending.input), workspaceContext: context }) }).where(eq(cloudroomCommands.id, pending.id)).run();

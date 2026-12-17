@@ -17,6 +17,7 @@ import {
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
+  type AgentSwitch,
   type PermissionMode,
   type PromptInput,
   type ReasoningLevel,
@@ -70,6 +71,12 @@ export interface HarnessSwitch {
   reasoningLevel?: ReasoningLevel | null;
 }
 
+interface SwitchOptions {
+  resend?: boolean;
+  /** Set when the thread's chat shows the change. */
+  agentSwitch?: AgentSwitch | undefined;
+}
+
 /** What `resend` did. `starting`: sent, but the host hasn't confirmed the turn yet. */
 export type HarnessSwitchResend =
   | { delivery: "started" | "starting" | "queued" }
@@ -93,7 +100,7 @@ export async function switchThreadHarness(
   deps: LoggedPendingInteractionWorkSessionDeps,
   threadId: string,
   target: HarnessSwitch,
-  options: { resend?: boolean } = {},
+  options: SwitchOptions = {},
 ): Promise<HarnessSwitchResend | null> {
   const startedAt = Date.now();
   const initial = getThread(deps.db, threadId);
@@ -188,7 +195,7 @@ async function switchThenResend(
   deps: LoggedPendingInteractionWorkSessionDeps,
   threadId: string,
   target: HarnessSwitch,
-  options: { resend?: boolean },
+  options: SwitchOptions,
   replyBy: number,
   run: SwitchRun,
 ): Promise<HarnessSwitchResend | null> {
@@ -260,6 +267,7 @@ async function switchThenResend(
               seed,
               // A plan-limit card shows the new agent picking up only after a switch that continues right away.
               resend: options.resend === true,
+              ...(options.agentSwitch ? { agentSwitch: options.agentSwitch } : {}),
             },
           },
         });

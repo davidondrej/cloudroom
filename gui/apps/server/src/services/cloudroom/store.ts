@@ -1,5 +1,5 @@
 import { and, desc, eq, getTableColumns, gt, inArray, isNull, like, or, sql } from "drizzle-orm";
-import { cloudroomCommands, cloudroomThreads, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, events, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
 import type { ProjectCopyProgress, TeleportLocalStep } from "@cloudroom/domain";
 import { cloudTurnsElsewhere, emitPluginThreadStatusEntered } from "../plugins/plugin-thread-events.js";
 import { noteTurnFailed, type CloudFailure } from "../system/auth-failure-telemetry.js";
@@ -203,7 +203,7 @@ export function queuedPrompts(db: DbQueryConnection, threadId: string): Command[
   const active = status === "active" || status === "pending" || status === "starting";
   const turnId = binding(db, threadId)?.turnId;
   const cancelling = new Set(all.filter(item => item.command === "cancel" && ["sending", "accepted", "completed"].includes(item.state)).map(item => JSON.parse(item.input).target_request_id));
-  const queued = all.filter(item => item.command === "prompt" && item.id !== `first_${threadId}` && item.id !== turnId && (item.state === "accepted" || (active && item.state === "sending")) && !cancelling.has(item.id) && !JSON.parse(item.input).teleport_handoff);
+  const queued = all.filter(item => item.command === "prompt" && item.id !== `first_${threadId}` && item.id !== turnId && (item.state === "accepted" || (active && item.state === "sending")) && !cancelling.has(item.id) && !JSON.parse(item.input).teleport_handoff && !isRetryOfFirst(item.input));
   // Mirror the core: the latest reorder puts its listed prompts first; newer prompts follow in send order.
   const reorder = [...all].reverse().find(item => item.command === "reorder" && ["sending", "accepted", "completed"].includes(item.state));
   if (!reorder) return queued;
@@ -227,8 +227,39 @@ export function command(db: DbQueryConnection, id: string): Command | null {
   return db.select().from(cloudroomCommands).where(eq(cloudroomCommands.id, id)).get() ?? null;
 }
 
+export function isRetryOfFirst(input: string): boolean {
+  try { return JSON.parse(input).retry_of_first === true; } catch { return false; }
+}
+
+/** The active initial prompt command: `first_<id>` or its latest retry after a failed Core launch. */
+export function initialPromptCommand(db: DbQueryConnection, threadId: string, preloaded?: Command[]): Command | null {
+  const all = preloaded ?? commands(db, threadId);
+  let found: Command | null = null;
+  for (const item of all) {
+    if (item.id === `first_${threadId}` || (item.command === "prompt" && isRetryOfFirst(item.input))) found = item;
+  }
+  return found;
+}
+
+/** Whether a Cloud start failed before any agent ever ran — either before Core returned a session ID, or inside
+ *  Core's async launch before `native_identity` was recorded (excluding native forks, which start via rewind). */
+export function isFailedStart(db: DbQueryConnection, threadId: string, saved = binding(db, threadId), preloaded?: Command[]): boolean {
+  if (!saved) return false;
+  const all = preloaded ?? commands(db, threadId);
+  const first = all.find((item) => item.id === `first_${threadId}`);
+  if (!saved.sessionId) return first?.state === "failed";
+  if (saved.nativeId) return false;
+  const latest = initialPromptCommand(db, threadId, all);
+  if (!latest || latest.command !== "prompt" || latest.state !== "failed") return false;
+  // A /clear, harness switch, move or reset also drops the native ID: only a thread still in error whose agent never
+  // started a turn failed to start.
+  if (db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get()?.status !== "error") return false;
+  if (db.select({ sequence: events.sequence }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "turn/started"))).limit(1).get()) return false;
+  try { return !JSON.parse(first?.input ?? "{}").fork; } catch { return true; }
+}
+
 export function unstartedTurn(db: DbQueryConnection, threadId: string): Command | null {
-  const turn = command(db, binding(db, threadId)?.turnId ?? `first_${threadId}`);
+  const turn = command(db, binding(db, threadId)?.turnId ?? initialPromptCommand(db, threadId)?.id ?? `first_${threadId}`);
   return turn?.command === "prompt" && (turn.state === "sending" || turn.state === "accepted") ? turn : null;
 }
 

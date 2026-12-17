@@ -438,6 +438,66 @@ it("Antigravity Reload reads the added account in use again, and every account s
   }
 }, 20_000);
 
+// Cloud's Antigravity login moved without this computer (Cloud's own Google sign-in, another computer). Picking the
+// account this computer last placed there moves Cloud back instead of being skipped.
+it("Antigravity: picking the account Cloud last had syncs again once Cloud moved", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  try {
+    const synced: string[] = [];
+    let cloudEmail = "b@example.com";
+    let failCloud = false;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: { usageLimits: async () => ({}) },
+        cloudroom: {
+          antigravityAccount: async (input: { oauth: Record<string, unknown> }) => {
+            if (failCloud) throw Object.assign(new Error("cloud down"), { status: 503 });
+            cloudEmail = String(input.oauth.id_token_email);
+            synced.push(cloudEmail);
+            return { connected: true, email: cloudEmail };
+          },
+          antigravityStatus: async () => ({ connected: true, email: cloudEmail }),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    const target = path.join(dataDir, "plugins", "accounts", "antigravity", "b", ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(
+      target,
+      JSON.stringify({ token: { access_token: "a", refresh_token: "grant-b" }, id_token_email: "b@example.com" }),
+    );
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("b"), provider: "acp-antigravity", email: "b@example.com" },
+    ]);
+    await bb.storage.kv.set("order:v1", { "claude-code": ["local"], "acp-antigravity": ["b", "local"] });
+    await bb.storage.kv.set("antigravity-cloud:v1", "b");
+    await plugin(bb);
+
+    // Cloud still on b: nothing to upload.
+    await harness.callRpc("accounts.use", { provider: "acp-antigravity", id: "b", cloud: true });
+    expect(synced).toEqual([]);
+    // Cloud moved to an account this computer doesn't have: picking b again uploads it.
+    cloudEmail = "x@example.com";
+    await harness.callRpc("accounts.use", { provider: "acp-antigravity", id: "b", cloud: true });
+    expect(synced).toEqual(["b@example.com"]);
+    expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBe("b");
+    // A failed re-upload no longer marks b as in Cloud, so the usual retries pick it up.
+    cloudEmail = "x@example.com";
+    failCloud = true;
+    await expect(
+      harness.callRpc("accounts.use", { provider: "acp-antigravity", id: "b", cloud: true }),
+    ).rejects.toThrow("Cloud didn't switch accounts");
+    expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBeNull();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 // Picking an added Antigravity account syncs its OAuth login to Cloud and reports failures when cloud: true.
 it("Antigravity accounts.use syncs the selected account to Cloud", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));

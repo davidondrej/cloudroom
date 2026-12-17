@@ -75,7 +75,10 @@ import {
   extractCodexMacOsPermissionRequest,
   type CodexMacOsPermissionRequest,
 } from "../interactive-requests.js";
-import { codexMcpStartupReason } from "../delta-translation.js";
+import {
+  codexMcpStartupReason,
+  codexPluginMcpWarning,
+} from "../delta-translation.js";
 import { parseModelsResponse } from "../models.js";
 import {
   BACKGROUND_COMMAND_LABEL,
@@ -346,6 +349,15 @@ const MANAGED_REQUIREMENTS_TIMEOUT_MS = 3_000;
 const OPTIONAL_POST_INITIALIZE_WAIT_MS = 5_000;
 // A broken MCP server slows each retry, so retry it at most once a minute.
 const MCP_RELOAD_INTERVAL_MS = 60_000;
+// Codex starts every MCP server at once, so one wait gathers their failures.
+const PLUGIN_MCP_WARNING_DELAY_MS = 2_000;
+const mcpServerPluginResultSchema = z.object({
+  data: z.array(
+    z
+      .object({ name: z.string(), pluginId: z.string().nullish() })
+      .passthrough(),
+  ),
+});
 // Before 0.146.0, config/mcpServer/reload sent Op::RefreshMcpServers, which
 // reconnects every MCP server. From 0.146.0 it keeps healthy connections and
 // restarts only failed or changed ones (openai/codex #35204, #35213). On
@@ -355,6 +367,10 @@ const CODEX_MCP_RELOAD_MINIMUM_VERSION = "0.147.0";
 // collaborationMode and fills a null developer_instructions with Codex's own
 // Plan or Default prompt (#3077).
 const CODEX_PLAN_MODE_MINIMUM_VERSION = "0.136.0";
+// Before 0.160.0, mcpServerStatus/list restarts the server it looks up.
+const CODEX_MCP_PLUGIN_LOOKUP_MINIMUM_VERSION = "0.160.0";
+// OpenAI's own plugins, which come with the user's ChatGPT account.
+const OPENAI_PLUGIN_ID = /@openai-[a-z-]+$/;
 const INTERRUPT_SETTLEMENT_TIMEOUT_MS = 5_000;
 const NON_STEERABLE_SETTLEMENT_TIMEOUT_MS = 115_000;
 const CODEX_ARCHIVED_SESSION_ERROR_PATTERN =
@@ -466,9 +482,7 @@ function missingCodexCliGuidance(): string {
   return `Cloudroom could not find the Codex CLI on this machine.${cause} Install Codex (https://developers.openai.com/codex/cli) or put \`codex\` on PATH, then retry. Cloudroom never runs the copy inside Codex.app or ChatGPT.app.`;
 }
 
-export function resolveAppServerLaunch(
-  env: NodeJS.ProcessEnv = process.env,
-): {
+export function resolveAppServerLaunch(env: NodeJS.ProcessEnv = process.env): {
   command: string;
   args: string[];
 } {
@@ -559,6 +573,13 @@ interface CodexBridgeSession {
   mcpRetryPending: boolean;
   /** Infinity when this Codex's reload would reset healthy MCP servers. */
   nextMcpReloadAt: number;
+  /** Codex can say which plugin owns an MCP server without restarting it. */
+  mcpPluginLookup: boolean;
+  /** The last startup status per MCP server, so a late lookup is dropped. */
+  mcpLatestStatus: Map<string, unknown>;
+  /** OpenAI plugins waiting for the shared warning, and those already in one. */
+  pluginMcpPending: Set<string> | null;
+  pluginMcpShown: Set<string>;
   closing: boolean;
   previousChildExit: Promise<void> | null;
   releasePromise: Promise<void> | null;
@@ -1028,13 +1049,11 @@ function handleChildNotification(
     isRecord(params) &&
     typeof params.name === "string"
   ) {
-    // Show each MCP failure once per session, again only if its reason changes.
+    session.mcpLatestStatus.set(params.name, params);
     if (params.status === "ready") session.mcpFailures.delete(params.name);
     if (params.status === "failed") {
-      session.mcpRetryPending = true;
-      const reason = codexMcpStartupReason(params);
-      if (session.mcpFailures.get(params.name) === reason) return;
-      session.mcpFailures.set(params.name, reason);
+      void reportMcpFailure(session, params.name, params);
+      return;
     }
   }
   const deltas = session.translator.translateEvent(
@@ -1047,6 +1066,73 @@ function handleChildNotification(
       emitTerminalAccountErrorHint(session, delta);
     }
   }
+}
+
+// An OpenAI plugin's MCP server (Codex Security, Data, ...) comes with the
+// user's ChatGPT account, not their Cloudroom setup, so a retry rarely helps.
+// Those share one quiet warning per plugin and session, and never ask for a retry.
+// A reload for another server still restarts them, then they fail quietly.
+// Other servers keep their own warning, again only if the reason changes.
+async function reportMcpFailure(
+  session: CodexBridgeSession,
+  name: string,
+  params: Record<string, unknown>,
+): Promise<void> {
+  const reason = codexMcpStartupReason(params);
+  const plugin =
+    reason === "It needs a sign-in." ||
+    !session.mcpPluginLookup ||
+    session.connection === null
+      ? null
+      : await session.connection
+          .request({
+            method: "mcpServerStatus/list",
+            params: {
+              threadId: params.threadId,
+              serverName: name,
+              detail: "toolsAndAuthOnly",
+            },
+            resultSchema: mcpServerPluginResultSchema,
+            timeoutMs: MANAGED_REQUIREMENTS_TIMEOUT_MS,
+          })
+          .then(
+            ({ data }) =>
+              data.find((server) => server.name === name)?.pluginId ?? null,
+          )
+          .catch(() => null);
+  if (
+    currentSession(session.bbThreadId, session.serial) !== session ||
+    session.mcpLatestStatus.get(name) !== params
+  ) {
+    return;
+  }
+  if (plugin && OPENAI_PLUGIN_ID.test(plugin)) {
+    session.mcpFailures.set(name, "plugin");
+    if (session.pluginMcpShown.has(plugin)) return;
+    if (session.pluginMcpPending === null) {
+      session.pluginMcpPending = new Set();
+      setTimeout(() => {
+        const plugins = [...(session.pluginMcpPending ?? [])];
+        session.pluginMcpPending = null;
+        if (currentSession(session.bbThreadId, session.serial) !== session) {
+          return;
+        }
+        for (const id of plugins) session.pluginMcpShown.add(id);
+        sendThreadDeltas(session, [codexPluginMcpWarning(plugins)]);
+      }, PLUGIN_MCP_WARNING_DELAY_MS);
+    }
+    session.pluginMcpPending.add(plugin);
+    return;
+  }
+  session.mcpRetryPending = true;
+  if (session.mcpFailures.get(name) === reason) return;
+  session.mcpFailures.set(name, reason);
+  sendThreadDeltas(
+    session,
+    session.translator.translateEvent(
+      toProviderRuntimeEvent("mcpServer/startupStatus/updated", params),
+    ),
+  );
 }
 
 function emitTerminalAccountErrorHint(
@@ -1454,7 +1540,6 @@ const codexConfigRequirementsReadResultSchema = z
   })
   .catch({ requirements: null });
 
-
 type CodexSessionConstructionRequest =
   | { kind: "start"; replacesProviderThreadId?: string }
   | { kind: "resume"; providerThreadId: string }
@@ -1543,6 +1628,10 @@ async function constructThreadSession(
     mcpFailures: new Map(),
     mcpRetryPending: false,
     nextMcpReloadAt: 0,
+    mcpPluginLookup: false,
+    mcpLatestStatus: new Map(),
+    pluginMcpPending: null,
+    pluginMcpShown: new Set(),
     closing: false,
     previousChildExit: null,
     releasePromise: null,
@@ -1602,6 +1691,10 @@ async function constructThreadSession(
     ) {
       session.nextMcpReloadAt = Number.POSITIVE_INFINITY;
     }
+    session.mcpPluginLookup =
+      codexVersion !== null &&
+      compareVersions(codexVersion, CODEX_MCP_PLUGIN_LOOKUP_MINIMUM_VERSION) >=
+        0;
     await signInCloudroomAccount(connection, decoded.sessionOptions.envVars);
     const commandGuardEnabled =
       args.options.providerOptions?.commandGuardEnabled !== false;
@@ -1692,7 +1785,10 @@ async function constructThreadSession(
     };
 
     let method: string;
-    let params: RoomThreadStartParams | RoomThreadResumeParams | RoomThreadForkParams;
+    let params:
+      | RoomThreadStartParams
+      | RoomThreadResumeParams
+      | RoomThreadForkParams;
     switch (args.request.kind) {
       case "start": {
         method = "thread/start";
@@ -1866,6 +1962,10 @@ function registerResumableSession(session: CodexBridgeSession): void {
     mcpFailures: new Map(),
     mcpRetryPending: false,
     nextMcpReloadAt: 0,
+    mcpPluginLookup: false,
+    mcpLatestStatus: new Map(),
+    pluginMcpPending: null,
+    pluginMcpShown: new Set(),
     closing: false,
     previousChildExit: null,
     releasePromise: null,
@@ -2537,7 +2637,9 @@ async function handleThreadGoal(
               params: {
                 threadId: providerThreadId,
                 origin: "user",
-                ...(request.params.status ? { status: request.params.status } : {}),
+                ...(request.params.status
+                  ? { status: request.params.status }
+                  : {}),
                 ...(request.params.objective
                   ? { objective: request.params.objective }
                   : {}),
@@ -2547,7 +2649,10 @@ async function handleThreadGoal(
             })
             .then(() => ({})),
     );
-    sendResult(request.id, "cleared" in result ? { cleared: result.cleared } : {});
+    sendResult(
+      request.id,
+      "cleared" in result ? { cleared: result.cleared } : {},
+    );
   } catch (error) {
     rejectWithCodexError(request.id, error);
   }
@@ -2573,7 +2678,9 @@ async function pauseActiveGoal(
       timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
     });
   } catch (error) {
-    process.stderr.write(`could not pause the Goal before Stop: ${String(error)}\n`);
+    process.stderr.write(
+      `could not pause the Goal before Stop: ${String(error)}\n`,
+    );
   }
 }
 

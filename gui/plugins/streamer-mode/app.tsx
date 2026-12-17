@@ -27,7 +27,7 @@ function Settings() {
           <p className={LABEL}>Streamer mode</p>
           <p className={HINT}>
             Hide private things on screen while you record or share your screen: API keys, emails, IP addresses, and
-            models that aren't public yet. Click a hidden value to copy it.
+            the names of models that aren't public yet. Click a hidden value to copy it.
           </p>
         </div>
         <Switch checked={on} onCheckedChange={setOn} aria-label="Streamer mode" />

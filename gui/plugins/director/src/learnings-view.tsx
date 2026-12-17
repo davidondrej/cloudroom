@@ -244,7 +244,10 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
           <DialogTitle className="truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">What Director learned</DialogTitle>
           <DialogDescription className="sr-only">View, pause, edit, add, or delete the rules the Director follows.</DialogDescription>
           {canManage && lessons.length > 0 ? (
-            <span className="shrink-0 text-xs tabular-nums text-subtle-foreground max-sm:hidden" title={lessons.length >= 100 ? "At 100-rule limit — adding a new rule drops the oldest" : undefined}>
+            <span
+              className="shrink-0 text-xs tabular-nums text-subtle-foreground max-sm:hidden"
+              title={lessons.length < 100 ? undefined : counts.auto ? "New rules replace the oldest Auto rule. Edit an Auto rule to keep it." : "All 100 rules are protected. Delete one to make room."}
+            >
               {counts.active} active · {lessons.length >= 90 ? `${lessons.length}/100` : `${lessons.length} total`}
             </span>
           ) : null}

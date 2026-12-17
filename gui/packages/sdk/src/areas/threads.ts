@@ -146,6 +146,8 @@ const SERVER_RESTART_RETRY_MS = 1_000;
 
 export interface ThreadListArgs {
   archived?: boolean;
+  /** With `sort: "id"`: only threads whose ID sorts before this one. */
+  beforeId?: string;
   environmentId?: string;
   executionTarget?: ThreadListQuery["executionTarget"];
   sectionId?: string;
@@ -861,6 +863,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         ...(includeMentionableHidden !== undefined ? { includeMentionableHidden } : {}),
         ...(input?.limit !== undefined ? { limit: String(input.limit) } : {}),
         ...(input?.offset !== undefined ? { offset: String(input.offset) } : {}),
+        ...(input?.beforeId ? { beforeId: input.beforeId } : {}),
         ...(hasParent !== undefined ? { hasParent } : {}),
       };
       return transport.readJson(th().$get({ query }, ...withSignal(input?.signal)));

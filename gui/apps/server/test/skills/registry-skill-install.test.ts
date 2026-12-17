@@ -219,6 +219,73 @@ describe("installServerRegistrySkill", () => {
     }
   });
 
+  const failedBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("connection reset"));
+      },
+    });
+  const fetchCases: Array<[string, () => Response]> = [
+    [
+      "the archive grows past the cap mid-stream",
+      () => {
+        const chunk = new Uint8Array(1024 * 1024);
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(chunk);
+          },
+        });
+        return new Response(body, { status: 200 });
+      },
+    ],
+    [
+      "a redirect has an already-failed body",
+      () =>
+        new Response(failedBody(), {
+          status: 302,
+          headers: { location: "https://example.com/elsewhere" },
+        }),
+    ],
+    [
+      "an oversized Content-Length response has an already-failed body",
+      () =>
+        new Response(failedBody(), {
+          status: 200,
+          headers: { "content-length": String(26 * 1024 * 1024) },
+        }),
+    ],
+  ];
+  it.each(fetchCases)(
+    "falls back to npx without an unhandled rejection when %s (#4636)",
+    async (_case, makeResponse) => {
+      const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-oversize-test-"));
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        vi.stubGlobal("fetch", vi.fn(async () => makeResponse()));
+        stubDownloadedSkill("find-skills");
+
+        await installServerRegistrySkill({
+          dataDir,
+          userSkillsRootPath: join(dataDir, "skills"),
+          packageRef: "vercel-labs/skills",
+          registrySkillId: "github.com/vercel-labs/skills/find-skills",
+          skillId: "find-skills",
+        });
+        // Node emits unhandledRejection once the microtask queue drains, so one
+        // macrotask turn is enough to surface a stray rejected cancel().
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("atomically persists the exact registry entry provenance", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-install-test-"));
     try {

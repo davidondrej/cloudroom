@@ -1,5 +1,5 @@
 import { readlinkSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   FNM_SHELL_LINK,
@@ -211,6 +211,7 @@ export interface RuntimeManagerOptions {
   provisionWorkspace?: (
     options: ProvisionWorkspaceArgs,
   ) => Promise<HostWorkspace>;
+  workspacePathExists?: (workspacePath: string) => Promise<boolean>;
   providerInstallationGateTtlMs?: number;
   providerMaintenanceIdleTimeoutMs?: number;
   shellEnv?: AgentRuntimeOptions["shellEnv"];
@@ -320,10 +321,26 @@ function provisionCancelledError(): WorkspaceError {
   );
 }
 
+async function workspaceDirectoryExists(
+  workspacePath: string,
+): Promise<boolean> {
+  try {
+    return (await stat(workspacePath)).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
+function missingWorkspaceFolderMessage(workspacePath: string): string {
+  return `This thread's folder no longer exists: ${workspacePath}. Recreate the folder, or continue in another folder with \`room-cli thread fork\`.`;
+}
+
 export class RuntimeManager {
   private readonly createRuntime;
   private readonly hostWatcher;
   private readonly provisionWorkspace;
+  private readonly workspacePathExists;
   private baseShellEnv;
   private providerUserEnv: Record<string, string>;
   private readonly entries = new Map<string, RuntimeEntry>();
@@ -360,6 +377,11 @@ export class RuntimeManager {
     this.createRuntime = options.createRuntime ?? createAgentRuntime;
     this.hostWatcher = options.hostWatcher;
     this.provisionWorkspace = options.provisionWorkspace ?? provisionWorkspace;
+    this.workspacePathExists =
+      options.workspacePathExists ??
+      (options.provisionWorkspace
+        ? async () => true
+        : workspaceDirectoryExists);
     this.baseShellEnv = { ...(options.shellEnv ?? {}) };
     this.providerUserEnv = options.providerUserEnv?.() ?? {};
     this.providerInstallationGate = createProviderInstallationGate({
@@ -1006,10 +1028,28 @@ export class RuntimeManager {
     }
   }
 
+  private async assertExistingWorkspacePath(
+    entry: RuntimeEntry,
+    targetThreadId?: string,
+  ): Promise<void> {
+    if (await this.workspacePathExists(entry.path)) {
+      return;
+    }
+    // Keep a busy runtime alive so a read-only workspace check doesn't kill a live turn (#912).
+    if (this.entries.get(entry.environmentId) === entry) {
+      await this.forgetIdleEnvironment(entry.environmentId, targetThreadId);
+    }
+    throw new WorkspaceError(
+      "path_not_found",
+      missingWorkspaceFolderMessage(entry.path),
+    );
+  }
+
   async ensureEnvironment(args: EnsureEnvironmentArgs): Promise<RuntimeEntry> {
     const skillConfig = await this.resolveRuntimeSkillConfig(args);
     const existing = this.entries.get(args.environmentId);
     if (existing) {
+      await this.assertExistingWorkspacePath(existing, args.targetThreadId);
       const compatible = await this.ensureCompatibleEntry({
         entry: existing,
         skillConfig,
@@ -1028,6 +1068,7 @@ export class RuntimeManager {
     const pending = this.pendingEntries.get(args.environmentId);
     if (pending) {
       const entry = await pending;
+      await this.assertExistingWorkspacePath(entry, args.targetThreadId);
       const compatible = await this.ensureCompatibleEntry({
         entry,
         skillConfig,

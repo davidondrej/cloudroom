@@ -212,7 +212,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Projects", "repos folders rename delete"],
     ["Hidden projects", "hide unhide restore sidebar removed"],
   ]),
-  ...entries("import", undefined, [["Import chats", "history migrate conductor export"]]),
+  ...entries("import", undefined, [["Import chats", "history migrate antigravity opencode cursor grok build conductor export"]]),
   ...entries("export", undefined, [["Export chats", "history backup download markdown json"]]),
   ...entries("archived", undefined, [["Archived threads", "restore unarchive"]]),
   ...entries("account", undefined, [

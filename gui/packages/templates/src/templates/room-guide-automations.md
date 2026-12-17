@@ -23,7 +23,8 @@ run a prompt in a thread; script loops run stored code without model usage.
   room-cli loop settings [--stop-at-limit on|off]
 
 Every loop has a priority, P1 (essential) to P4 (niche): `--priority 1-4` on
-create and update. Loops start at P3, or at their template's.
+create and update. Loops start at P3, or at their template's. A template added
+to another repo later takes the schedule and priority of its other copies.
 
 A fresh-thread Cloud loop gets only the API keys picked with
 `--secrets KEY,.env|none|all` on create and update (`.env` is the project's .env

@@ -3,7 +3,7 @@ import {
   hidePrivate,
   isStreamerModeOn,
   STREAMER_MASK_FLAG,
-  streamerModeHidden,
+  streamerModePattern,
   subscribeStreamerMode,
 } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
@@ -66,19 +66,19 @@ export function installStreamerModeMask(): void {
   };
   (window as unknown as Record<string, unknown>)[STREAMER_MASK_FLAG] = true;
   let stop: (() => void) | null = null;
-  let hidden: readonly string[] | null = null;
+  let mine: RegExp | null = null;
   const follow = () => {
-    const list = streamerModeHidden();
-    if (isStreamerModeOn() === (stop !== null) && list === hidden) return;
+    const next = streamerModePattern();
+    if (isStreamerModeOn() === (stop !== null) && next === mine) return;
     stop?.();
-    hidden = list;
-    stop = isStreamerModeOn() ? startMask(list) : null;
+    mine = next;
+    stop = isStreamerModeOn() ? startMask(next) : null;
   };
   subscribeStreamerMode(follow);
   follow();
 }
 
-function startMask(hidden: readonly string[]): () => void {
+function startMask(mine: RegExp | null): () => void {
   const highlight = new Highlight();
   CSS.highlights.set(NAME, highlight);
   const sheet = new CSSStyleSheet();
@@ -175,11 +175,11 @@ function startMask(hidden: readonly string[]): () => void {
         while (index + 1 < texts.length && (end ? starts[index + 1]! < offset : starts[index + 1]! <= offset)) index++;
         return [texts[index]!, Math.min(offset - starts[index]!, texts[index]!.length)];
       };
-      for (const match of findPrivate(text, hidden)) {
+      for (const match of findPrivate(text, mine)) {
         const range = new Range();
         range.setStart(...at(match.start, false));
         range.setEnd(...at(match.end, true));
-        found.push({ range, labels: LABELS[match.kind] ?? [], text: text.slice(match.start, match.end) });
+        found.push({ range, labels: LABELS[match.kind] ?? [], text: text.slice(match.kind === "model" ? match.start - 1 : match.start, match.end) });
       }
     }
     if (found.length === 0) return;
@@ -208,7 +208,7 @@ function startMask(hidden: readonly string[]): () => void {
    *  the mode is on. */
   const hideAttr = (el: Element, name: string) => {
     const real = el.getAttribute(name);
-    const safe = real ? hidePrivate(real, hidden) : real;
+    const safe = real ? hidePrivate(real, mine) : real;
     if (!real || !safe || safe === real) return;
     swapped.add([el, name, real]);
     el.setAttribute(name, safe);
@@ -216,7 +216,7 @@ function startMask(hidden: readonly string[]): () => void {
 
   /** A text field with something private in it shows dots, like a password field. */
   const checkField = (field: HTMLInputElement | HTMLTextAreaElement) => {
-    const secret = field.type !== "password" && field.value !== "" && findPrivate(field.value, hidden).length > 0;
+    const secret = field.type !== "password" && field.value !== "" && findPrivate(field.value, mine).length > 0;
     if (secret === fields.has(field)) return;
     if (secret) fields.add(field);
     else fields.delete(field);
@@ -231,7 +231,7 @@ function startMask(hidden: readonly string[]): () => void {
   const titleEl = document.querySelector("title");
   let realTitle: string | null = null;
   const hideWindowTitle = () => {
-    const safe = hidePrivate(document.title, hidden);
+    const safe = hidePrivate(document.title, mine);
     if (safe === document.title) return;
     realTitle = document.title;
     document.title = safe;
@@ -609,10 +609,10 @@ function startMask(hidden: readonly string[]): () => void {
     for (const host of [...hostBlocks.keys()]) draw(host);
     for (const field of fields) field.style.removeProperty("-webkit-text-security");
     // Only where the dots are still there: the app may have set a new text since.
-    for (const [el, name, real] of swapped) if (el.getAttribute(name) === hidePrivate(real, hidden)) el.setAttribute(name, real);
+    for (const [el, name, real] of swapped) if (el.getAttribute(name) === hidePrivate(real, mine)) el.setAttribute(name, real);
     for (let index = 0; index < labelImages.size; index++) document.documentElement.style.removeProperty(`--streamer-mode-label-${index}`);
     pointed?.removeAttribute(HOVER);
     hint.remove();
-    if (realTitle !== null && document.title === hidePrivate(realTitle, hidden)) document.title = realTitle;
+    if (realTitle !== null && document.title === hidePrivate(realTitle, mine)) document.title = realTitle;
   };
 }

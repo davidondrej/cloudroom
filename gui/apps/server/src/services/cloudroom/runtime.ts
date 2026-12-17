@@ -55,6 +55,7 @@ import {
   SANDBOX_PREFIX,
   SandboxAsleep,
   SandboxDirectory,
+  SandboxWakeBackoff,
   sandboxThread,
   type AutomationRun,
   type SandboxProject,
@@ -591,7 +592,7 @@ export class CloudRuntime implements SyncHost {
   /** Runs `CLEAR_DISK` through Core's emergency access, which still works while a full disk pauses the agent.
    *  Once space is back, Core resumes work and the waiting message sends by itself. */
   async clearDisk(threadId: string): Promise<{ freedBytes: number }> {
-    const result = await this.runOnVm({ command: CLEAR_DISK }, threadId, AbortSignal.timeout(10 * 60_000));
+    const result = await this.runOnVm({ command: CLEAR_DISK }, threadId, AbortSignal.timeout(10 * 60_000), "clearDisk");
     const output = Buffer.from(result.stdout, "hex").toString().trim();
     const freed = Number(output.split("\n").at(-1));
     if (result.code !== 0 || result.truncated || !output || !Number.isFinite(freed)) {
@@ -604,7 +605,7 @@ export class CloudRuntime implements SyncHost {
 
   /** Mac → cloud access (ADR 0113). Local agents reach this through `room-cli vm`.
    *  `threadId` picks a Cloud thread's sandbox and wakes it; without one, only the account's VM can run it. */
-  async runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal): Promise<VmRunResult> {
+  async runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal, caller: "vm" | "clearDisk" = "vm"): Promise<VmRunResult> {
     const saved = threadId ? binding(this.host.db, threadId) ?? undefined : undefined;
     if (threadId && !saved) throw new ApiError(404, "cloudroom_vm_run", "This is not a Cloud thread. Pass the ID of a Cloud thread.");
     const sandbox = saved ? sandboxThread(saved.coreUrl) : null, file = `.cache/cloudroom/stdin-${randomUUID()}`;
@@ -629,9 +630,8 @@ export class CloudRuntime implements SyncHost {
     try {
       return await attempt(true);
     } catch (error) {
-      if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") {
-        throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
-      }
+      if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
+      if (caller === "vm" && error instanceof SandboxWakeBackoff && error.lastFailure) throw new ApiError(503, "cloudroom_vm_run", `${error.message} Last wake error: ${error.lastFailure}`);
       throw new ApiError(error instanceof CloudroomError && (error.status === 409 || error.status === 429) ? error.status : 503, "cloudroom_vm_run", publicError(error));
     }
   }

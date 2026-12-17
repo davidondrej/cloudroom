@@ -31,6 +31,7 @@ import {
   type ThreadEventWithMeta,
 } from "../src/index.js";
 import { EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT } from "../src/events.js";
+import { foldEvents } from "../src/fold.js";
 import {
   ANTIGRAVITY_QUOTA_USED_UP,
   parseOperationEvent,
@@ -3232,6 +3233,72 @@ describe("buildThreadTimelineFromEvents", () => {
     expect(finalRows.map((row) => [row.id, row.change.diff])).toEqual(
       initialRows.map((row) => [row.id, `+${row.change.path}`]),
     );
+  });
+
+  it.each(["patch", "approval"])(
+    "releases replaced nested %s rows while keeping the delegation",
+    (kind) => {
+      const f = createTimelineEventFactory({ threadId: "thread-1" });
+      const edit = { itemId: "patch", turnId: "child" };
+      const a = { path: "a.ts", kind: "update" } as const;
+      const b = { path: "b.ts", kind: "update" } as const;
+      const changes = kind === "patch" ? [b] : [];
+      const events = fromRows([
+        f.turnStarted(),
+        f.toolCallStarted({ itemId: "helper", tool: "spawn_helper" }),
+        f.turnStarted({ turnId: "child", parentToolCallId: "helper" }),
+        f.fileChangeStarted({
+          ...edit,
+          changes: kind === "patch" ? [a, b] : [],
+          approvalStatus: "waiting_for_approval",
+        }),
+        f.fileChangeCompleted({ ...edit, changes }),
+      ]);
+      const { parentByRow } = foldEvents(events, {
+        acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+        includeActiveThinking: false,
+        includeDiagnosticOperations: false,
+        threadName: "",
+        threadStatus: "active",
+        workspaceRoot: null,
+      });
+
+      expect(parentByRow.size).toBe(changes.length);
+      expect(buildTimelineRows(events, "active")).toMatchObject([
+        {
+          workKind: "delegation",
+          childRows: changes.map((change) => ({ change })),
+        },
+      ]);
+    },
+  );
+
+  it("keeps intervening work when a later approval reuses a multi-file edit's id", () => {
+    const f = createTimelineEventFactory({ threadId: "thread-1" });
+    const itemId = "patch";
+    const a = { path: "a.ts", kind: "update" } as const;
+    const b = { path: "b.ts", kind: "update" } as const;
+    const c = { path: "c.ts", kind: "update" } as const;
+    const events = fromRows([
+      f.turnStarted(),
+      f.fileChangeStarted({ itemId, changes: [a, b, c] }),
+      f.fileReadCompleted({ path: "other.ts" }),
+      f.turnStarted({ turnId: "turn-2" }),
+      f.fileChangeStarted({
+        itemId,
+        turnId: "turn-2",
+        changes: [],
+        approvalStatus: "waiting_for_approval",
+      }),
+      f.fileChangeCompleted({ itemId, changes: [b, a] }),
+    ]);
+
+    expect(buildTimelineRows(events, "active")).toMatchObject([
+      { change: b },
+      { change: a },
+      { workKind: "file-read", path: "other.ts" },
+      { workKind: "approval", turnId: "turn-2" },
+    ]);
   });
 
   it("drops stale file-change rows that are missing from later provider changes", () => {

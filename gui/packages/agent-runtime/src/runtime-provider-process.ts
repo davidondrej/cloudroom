@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { isAbsolute, join, resolve, win32 } from "node:path";
 import {
@@ -548,6 +548,9 @@ export class RuntimeProviderProcessManager {
   }
 
   private spawnProvider(args: SpawnProviderArgs): RuntimeProviderProcess {
+    if (workspaceDirectoryMissingSync(this.args.workspacePath)) {
+      throw missingWorkspaceFolderError(this.args.workspacePath);
+    }
     const processConfig = args.adapter.process;
     // After the login shell's env (this.args.env), which carries the app's CURL_SSL_BACKEND too.
     const env: NodeJS.ProcessEnv = withoutSecureTransportCurl({
@@ -761,10 +764,15 @@ export class RuntimeProviderProcessManager {
       args.providerProcess,
     );
     this.processes.delete(args.providerProcess.processKey);
+    const isMissingWorkspace =
+      (args.err as NodeJS.ErrnoException).code === "ENOENT" &&
+      workspaceDirectoryMissingSync(this.args.workspacePath);
     const message = args.err.message;
     for (const [, pending] of args.providerProcess.pending) {
       pending.reject(
-        new Error(`Provider "${args.providerId}" failed to start: ${message}`),
+        isMissingWorkspace
+          ? missingWorkspaceFolderError(this.args.workspacePath)
+          : new Error(`Provider "${args.providerId}" failed to start: ${message}`),
       );
     }
     args.providerProcess.pending.clear();
@@ -923,6 +931,25 @@ function consumeProviderStderrChunk(args: {
       args.chunk.subarray(offset),
     );
   }
+}
+
+function workspaceDirectoryMissingSync(workspacePath: string): boolean {
+  try {
+    return !statSync(workspacePath).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
+function missingWorkspaceFolderError(
+  workspacePath: string,
+): Error & { code: "path_not_found" } {
+  const error = new Error(
+    `This thread's folder no longer exists: ${workspacePath}. Recreate the folder, or continue in another folder with \`room-cli thread fork\`.`,
+  ) as Error & { code: "path_not_found" };
+  error.code = "path_not_found";
+  return error;
 }
 
 function consumeExpectedProviderProcessShutdown(

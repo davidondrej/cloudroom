@@ -211,6 +211,11 @@ function createAvailableExecFile(
         stdout: "attributes:\n  standard::content-type: text/markdown\n",
       };
     }
+    if (file === "wslpath") {
+      return {
+        stdout: `\\\\wsl.localhost\\Ubuntu${commandArgs.at(-1)?.replaceAll("/", "\\")}\n`,
+      };
+    }
 
     return { stdout: "" };
   };
@@ -235,12 +240,7 @@ describe("workspace open targets", () => {
     const targets = await listWorkspaceOpenTargetsWithRuntime(
       createRuntime({
         execFile: createAvailableExecFile({
-          availableExecutables: [
-            "code",
-            "gio",
-            "xdg-open",
-            "x-terminal-emulator",
-          ],
+          availableExecutables: ["code", "gdbus", "gio", "x-terminal-emulator"],
         }),
         platform: "linux",
       }),
@@ -305,9 +305,11 @@ describe("workspace open targets", () => {
     );
     await Promise.all(
       [
-        ["files", "Files", "FileManager"],
-        ["terminal", "Terminal", "TerminalEmulator"],
-      ].map(async ([id, name, category]) =>
+        ["files", "Files", "FileManager", "files %f"],
+        ["terminal", "Terminal", "TerminalEmulator", "terminal %f"],
+        // kitty runs a path added to its command line as a program.
+        ["kitty", "Kitty", "TerminalEmulator", "kitty"],
+      ].map(async ([id, name, category, exec]) =>
         writeFile(
           path.join(desktopDirectory, `${id}.desktop`),
           [
@@ -315,7 +317,7 @@ describe("workspace open targets", () => {
             "Type=Application",
             `Name=${name}`,
             `Categories=System;${category};`,
-            `Exec=${id} %f`,
+            `Exec=${exec}`,
             "",
           ].join("\n"),
         ),
@@ -344,7 +346,6 @@ describe("workspace open targets", () => {
 
       expect(targets).toEqual(
         [
-          ["desktop-app:files", "Files"],
           ["desktop-app:mockedit", "Mock Edit"],
           ["desktop-app:terminal", "Terminal"],
         ].map(([id, label]) => ({
@@ -370,7 +371,7 @@ describe("workspace open targets", () => {
       createRuntime({
         env: { WSL_DISTRO_NAME: "Ubuntu" },
         execFile: createAvailableExecFile({
-          availableExecutables: ["explorer.exe", "wslview"],
+          availableExecutables: ["powershell.exe", "wslview"],
         }),
         platform: "linux",
       }),
@@ -450,7 +451,7 @@ describe("workspace open targets", () => {
     const filePath = path.join(workspacePath, "notes.md");
     const calls: ExecFileCall[] = [];
     const execFile = createAvailableExecFile({
-      availableExecutables: ["explorer.exe"],
+      availableExecutables: ["powershell.exe"],
       calls,
     });
 
@@ -472,10 +473,17 @@ describe("workspace open targets", () => {
         }),
       );
 
-      expect(calls.find((call) => call.file === "explorer.exe")).toEqual({
-        file: "explorer.exe",
-        args: [path.dirname(filePath)],
-        env: { WSL_DISTRO_NAME: "Ubuntu" },
+      expect(calls.find((call) => call.file === "wslpath")?.args).toEqual([
+        "-w",
+        filePath,
+      ]);
+      expect(calls.at(-1)).toMatchObject({
+        file: "powershell.exe",
+        env: {
+          WORKSPACE_OPEN_TARGET_PATH: `\\\\wsl.localhost\\Ubuntu${filePath.replaceAll("/", "\\")}`,
+          WSLENV: "WORKSPACE_OPEN_TARGET_PATH",
+          WSL_DISTRO_NAME: "Ubuntu",
+        },
       });
     } finally {
       await rm(workspacePath, { force: true, recursive: true });

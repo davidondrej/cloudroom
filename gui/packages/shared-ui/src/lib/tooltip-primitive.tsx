@@ -63,13 +63,20 @@
 
 import * as React from "react";
 import * as ReactDOM from "react-dom";
+import {
+  composeRefs,
+  createContextScope,
+  useCallbackRef,
+  useComposedRefs,
+  useControllableState,
+  type PossibleRef,
+} from "./primitive-helpers";
 
 // -----------------------------------------------------------------------------
 // Core Radix utilities
 // -----------------------------------------------------------------------------
 
 type AnyProps = Record<string, unknown>;
-type PossibleRef<T> = React.Ref<T> | undefined;
 type Scope<C = any> = { [scopeName: string]: React.Context<C>[] } | undefined;
 type ScopeHook = (scope: Scope) => { [__scopeProp: string]: Scope };
 interface CreateScope {
@@ -80,42 +87,6 @@ type ScopedProps<P, K extends string> = P & { [key in K]?: Scope };
 
 const canUseDOM = typeof document !== "undefined";
 const useIsomorphicLayoutEffect = canUseDOM ? React.useLayoutEffect : () => {};
-
-function setRef<T>(ref: PossibleRef<T>, value: T | null) {
-  if (typeof ref === "function") return ref(value);
-  if (ref != null) ref.current = value;
-}
-
-function composeRefs<T>(...refs: PossibleRef<T>[]): React.RefCallback<T> {
-  return (node) => {
-    let hasCleanup = false;
-    const cleanups = refs.map((ref) => {
-      const cleanup = setRef(ref, node);
-      if (!hasCleanup && typeof cleanup === "function") hasCleanup = true;
-      return cleanup;
-    });
-    if (hasCleanup) {
-      return () => {
-        for (let i = 0; i < cleanups.length; i++) {
-          const c = cleanups[i];
-          if (typeof c === "function") c();
-          else setRef(refs[i], null);
-        }
-      };
-    }
-  };
-}
-
-function useComposedRefs<T>(
-  a?: PossibleRef<T>,
-  b?: PossibleRef<T>,
-  c?: PossibleRef<T>,
-): React.RefCallback<T> {
-  return React.useCallback(
-    (node: T | null) => composeRefs(a, b, c)(node),
-    [a, b, c],
-  );
-}
 
 function useStableComposedRefs<T>(
   a?: PossibleRef<T>,
@@ -130,16 +101,6 @@ function useStableComposedRefs<T>(
       composeRefs(refsRef.current[0], refsRef.current[1])(node),
     [],
   );
-}
-
-function useCallbackRef<T extends (...args: any[]) => any>(
-  fn: T | undefined,
-): T {
-  const ref = React.useRef(fn);
-  React.useEffect(() => {
-    ref.current = fn;
-  });
-  return React.useMemo(() => ((...a: any[]) => ref.current?.(...a)) as T, []);
 }
 
 function useId(deterministicId?: string): string {
@@ -335,133 +296,6 @@ const Primitive = {
   span: createPrimitive("span"),
   svg: createPrimitive("svg"),
 };
-
-// Scoped context (matching @radix-ui/react-context 1.2.0)
-function composeTwoScopes(base: CreateScope, dep: CreateScope): CreateScope {
-  const createScope: CreateScope = () => {
-    const useBase = base();
-    const useDep = dep();
-    const baseName = base.scopeName;
-    const depName = dep.scopeName;
-    return function useComposedScopes(override) {
-      const baseMap = useBase(override)[`__scope${baseName}`];
-      const depMap = useDep(override)[`__scope${depName}`];
-      return React.useMemo(
-        () => ({ [`__scope${baseName}`]: { ...baseMap, ...depMap } }),
-        [baseMap, depMap],
-      );
-    };
-  };
-  createScope.scopeName = base.scopeName;
-  return createScope;
-}
-
-function createContextScope(scopeName: string, dep?: CreateScope) {
-  let defaultContexts: any[] = [];
-  function createContext<V extends object | null>(
-    rootName: string,
-    defaultCtx?: V,
-  ) {
-    const Base = React.createContext<V | undefined>(defaultCtx);
-    Base.displayName = `${rootName}Context`;
-    const idx = defaultContexts.length;
-    defaultContexts = [...defaultContexts, defaultCtx];
-
-    const Provider: React.FC<{
-      scope: Scope<V>;
-      value: V;
-      children: React.ReactNode;
-    }> = ({ scope, value, children }) => {
-      const Ctx = scope?.[scopeName]?.[idx] || Base;
-      return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
-    };
-    Provider.displayName = `${rootName}Provider`;
-
-    function useCtx(consumerName: string, scope: Scope<V | undefined>): V {
-      const Ctx = scope?.[scopeName]?.[idx] || Base;
-      const val = React.useContext(Ctx);
-      if (val) return val;
-      if (defaultCtx !== undefined) return defaultCtx;
-      throw new Error(
-        `\`${consumerName}\` must be used within \`${rootName}\``,
-      );
-    }
-    return [Provider, useCtx] as const;
-  }
-
-  const createScope: CreateScope = () => {
-    const scopeContexts = defaultContexts.map((d) => React.createContext(d));
-    return function useScope(scope) {
-      const contexts = scope?.[scopeName] || scopeContexts;
-      return React.useMemo(
-        () => ({
-          [`__scope${scopeName}`]: { ...scope, [scopeName]: contexts },
-        }),
-        [scope, contexts],
-      );
-    };
-  };
-  createScope.scopeName = scopeName;
-  return [
-    createContext,
-    dep ? composeTwoScopes(createScope, dep) : createScope,
-  ] as const;
-}
-
-// Controllable state (matching @radix-ui/react-use-controllable-state 1.2.3)
-function useControllableState<T>({
-  prop,
-  defaultProp,
-  onChange = () => {},
-  caller,
-}: {
-  prop?: T | undefined;
-  defaultProp: T;
-  onChange?: (state: T) => void;
-  caller?: string;
-}): [T, React.Dispatch<React.SetStateAction<T>>] {
-  const [uncontrolled, setUncontrolled] = React.useState(defaultProp);
-  const prevRef = React.useRef(uncontrolled);
-  const onChangeRef = React.useRef(onChange);
-  React.useInsertionEffect(() => {
-    onChangeRef.current = onChange;
-  }, [onChange]);
-  React.useEffect(() => {
-    if (prevRef.current !== uncontrolled) {
-      onChangeRef.current?.(uncontrolled);
-      prevRef.current = uncontrolled;
-    }
-  }, [uncontrolled]);
-
-  const isControlled = prop !== undefined;
-  const isControlledRef = React.useRef(isControlled);
-  React.useEffect(() => {
-    if (isControlledRef.current !== isControlled) {
-      const from = isControlledRef.current ? "controlled" : "uncontrolled";
-      const to = isControlled ? "controlled" : "uncontrolled";
-      console.warn(
-        `${caller} is changing from ${from} to ${to}. Components should not switch from controlled to uncontrolled (or vice versa). Decide between using a controlled or uncontrolled value for the lifetime of the component.`,
-      );
-    }
-    isControlledRef.current = isControlled;
-  }, [isControlled, caller]);
-
-  const setValue = React.useCallback<React.Dispatch<React.SetStateAction<T>>>(
-    (nextValue) => {
-      if (isControlled) {
-        const next =
-          typeof nextValue === "function"
-            ? (nextValue as (p: T) => T)(prop)
-            : nextValue;
-        if (next !== prop) onChangeRef.current?.(next);
-      } else {
-        setUncontrolled(nextValue);
-      }
-    },
-    [isControlled, prop],
-  );
-  return [isControlled ? prop : uncontrolled, setValue];
-}
 
 // Element border-box size observer (matching @radix-ui/react-use-size 1.1.2)
 function useSize(el: HTMLElement | null) {
@@ -2573,10 +2407,11 @@ PopperArrow.displayName = "PopperArrow";
 // Tooltip (matching @radix-ui/react-tooltip 1.2.12)
 // -----------------------------------------------------------------------------
 
-const [createTooltipContext, createTooltipScope] = createContextScope(
+const [createTooltipContext, createTooltipScopeImpl] = createContextScope(
   "Tooltip",
   createPopperScope,
 );
+const createTooltipScope: CreateScope = createTooltipScopeImpl;
 const usePopperScope = createPopperScope();
 const TOOLTIP_OPEN = "tooltip.open";
 

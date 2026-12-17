@@ -393,6 +393,9 @@ fn prompt_text(input: &Value) -> String {
     text
 }
 
+/// How long Pi may take to compact a full context, alone or before it accepts a prompt.
+const COMPACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::Result<()> {
     let mut params = json!({"message":prompt_text(input)});
     let reader = handle.clone();
@@ -426,7 +429,12 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
         }
         params["images"] = json!(images);
     }
-    handle.process.call("prompt", params, Some(request)).await?;
+    // Pi answers a prompt only after its pre-prompt auto-compaction, which takes minutes on a full context.
+    // At 30s, every message on a full thread failed with "harness response timed out; outcome uncertain".
+    handle
+        .process
+        .call_timeout("prompt", params, Some(request), COMPACTION_TIMEOUT)
+        .await?;
     Ok(())
 }
 
@@ -445,12 +453,7 @@ pub(super) async fn steer(handle: &Handle, request: &str, text: &str) -> io::Res
 pub(super) async fn compact(handle: &Handle) -> io::Result<()> {
     handle
         .process
-        .call_timeout(
-            "compact",
-            json!({}),
-            None,
-            std::time::Duration::from_secs(600),
-        )
+        .call_timeout("compact", json!({}), None, COMPACTION_TIMEOUT)
         .await?;
     Ok(())
 }

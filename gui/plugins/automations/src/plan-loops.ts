@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { gitlabRepository } from "@cloudroom/domain";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { formatModelName, PERSONAL_PROJECT_ID } from "../lib/format-schedule.js";
 import {
@@ -31,7 +32,6 @@ const MAX_EXISTING_LOOPS = 2;
 // Free 1-click Loops run once daily at 9am local time so they don't burn a $20 Claude/Codex plan (ADR 20261215-173300).
 const FREE_DAILY_CRON = "0 9 * * *";
 const cronFor = (template: LoopTemplate, mode?: PlanLoopsMode) => (mode === "free" ? FREE_DAILY_CRON : template.cron);
-const GITHUB = /^(?:https:\/\/github\.com\/|git@github\.com:)[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/?$/u;
 
 function popupTemplates(catalog: LoopTemplatesCatalog): LoopTemplate[] {
   return catalog.collections.planPopup.flatMap((id) => {
@@ -149,7 +149,7 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
   const models = batchModels(providerId => deps.sdk.providers.models({ providerId }));
   const projects = await Promise.all(
     sorted.map(async (project) => {
-      const gitHost: "github" | "gitlab" | null = GITHUB.test(project.gitRemoteUrl ?? "")
+      const gitHost: "github" | "gitlab" | null = parseGithubRemote(project.gitRemoteUrl)
         ? "github"
         : gitlabRepository(project.gitRemoteUrl ?? null)
           ? "gitlab"

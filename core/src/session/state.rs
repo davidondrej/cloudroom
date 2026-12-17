@@ -522,6 +522,10 @@ impl Local {
                 .filter_map(|r| r.input["ended"].as_u64())
                 .max();
             receipt.input["ended"] = json!(now_ms().max(last.map_or(0, |at| at + 1)));
+            // Its parent's report says so even if it is sent once the tasks have ended (F#8425).
+            if state == "completed" && self.sessions[id].has_awaited_background_jobs() {
+                receipt.input["background"] = json!(true);
+            }
         }
         self.append(
             id,
@@ -894,6 +898,9 @@ impl Local {
                 {
                     session.guarded_turn = receipt.input["plan_only"] == true;
                 }
+                if session.state == SessionState::StartingTurn {
+                    session.last_prompt_error = None;
+                }
                 session.failure = matches!(
                     session.state,
                     SessionState::Failed | SessionState::ProcessLost
@@ -1036,6 +1043,7 @@ impl Local {
                     session.current_turn = None;
                 }
                 session.failure = None;
+                session.last_prompt_error = None;
                 session.startup_error = None;
                 session.startup_reason = None;
                 session.recovery_attempted = false;
@@ -1999,6 +2007,43 @@ mod tests {
         assert!(local.append("s", "receipt", json!({}), None).is_err());
         assert!(!local.journal.writable());
         assert!(local.append("s", "tick", json!({}), None).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn last_prompt_error_clears_when_a_new_turn_starts() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-err-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"s1","command":"start","state":"accepted","input":{"harness":"codex"}}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "s",
+                "receipt",
+                json!({"request_id":"p1","command":"prompt","state":"failed","input":{"text":"hi"},"error":"usage limit"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            local.sessions["s"].last_prompt_error.as_deref(),
+            Some("usage limit")
+        );
+        local
+            .append(
+                "s",
+                "state",
+                json!({"state":"starting_turn","request_id":"p2"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(local.sessions["s"].last_prompt_error, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

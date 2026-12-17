@@ -152,7 +152,7 @@ export function offeredModelsRead(
 
 /** A loop's model must be one its provider offers where its threads start, as a thread's is (#3815): in the project's
  *  checkout or a worktree of it, a reused folder, or no folder for a personal workspace. A folder this listing can't
- *  read (an unmanaged path), or Streamer mode hiding config.json's custom models from it, refuses nothing. */
+ *  read (an unmanaged path) refuses nothing. */
 export async function requireOfferedModel(
   room: ModelsRoom,
   agent: { providerId: string; model: string },
@@ -172,12 +172,7 @@ export async function requireOfferedModel(
     },
   );
   // A family name ("astra") or an older version runs as the newest the provider lists (followModel).
-  if (unoffered === null || followModel(agent.model, listed) !== agent.model) return;
-  const settings = await Promise.resolve()
-    .then(() => room.sdk.system?.config())
-    .then((config) => config?.generalSettings)
-    .catch(() => null);
-  if (settings?.streamerMode === false) throw new Error(unoffered);
+  if (unoffered !== null && followModel(agent.model, listed) === agent.model) throw new Error(unoffered);
 }
 
 /** A loop whose model changes keeps its reasoning level (#4498). One the new model doesn't offer, like Fable's max on

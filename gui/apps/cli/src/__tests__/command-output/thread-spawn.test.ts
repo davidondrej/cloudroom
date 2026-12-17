@@ -1988,6 +1988,75 @@ describe("room-cli thread spawn command output", () => {
     },
   );
 
+  it("room-cli thread spawn forwards bare family names to the server on Local starts without querying execution-options (#4859)", async () => {
+    const post = vi.fn(async () =>
+      fixtures.makeThread({
+        id: "thread-family-1",
+        projectId: "proj-1",
+        providerId: "codex",
+      }),
+    );
+    const executionOptions = vi.fn(async () => ({
+      models: [{ model: "gpt-6.1-sol" }],
+      modelLoadError: null,
+    }));
+    stubServerApi({
+      "v1.threads.$post": post,
+      "v1.system.execution-options.$get": executionOptions,
+    });
+
+    await runCommand(
+      [
+        "thread",
+        "spawn",
+        "--project",
+        "proj-1",
+        "--provider",
+        "codex",
+        "--model",
+        "sol",
+        "--prompt",
+        "hi",
+      ],
+      register,
+    );
+
+    expect(executionOptions).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledWith({
+      json: expect.objectContaining({ providerId: "codex", model: "sol" }),
+    });
+  });
+
+  it("room-cli thread spawn --machine cloud still refuses bare family names for codex (#4859)", async () => {
+    const post = vi.fn();
+    stubServerApi({ "v1.threads.$post": post });
+
+    await expect(
+      runCommand(
+        [
+          "thread",
+          "spawn",
+          "--machine",
+          "cloud",
+          "--project",
+          "proj-1",
+          "--provider",
+          "codex",
+          "--model",
+          "sol",
+          "--prompt",
+          "hi",
+        ],
+        register,
+      ),
+    ).rejects.toThrow();
+
+    expect(post).not.toHaveBeenCalled();
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      "Use a full model ID with --cloud",
+    );
+  });
+
   describe("--environment-provider", () => {
     const providers = [
       {

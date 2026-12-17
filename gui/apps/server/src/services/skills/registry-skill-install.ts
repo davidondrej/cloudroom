@@ -177,7 +177,8 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
     }).catch(() => null);
     if (!res) return null;
     if (res.status >= 300 && res.status < 400) {
-      void res.body?.cancel();
+      // We discard this body; a failed cancel (e.g. already-errored body) is harmless.
+      void res.body?.cancel().catch(() => {});
       const location = res.headers.get("location");
       if (!location) return null;
       const next = new URL(location, url);
@@ -193,7 +194,8 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
   if (!response?.ok || !response.body) return null;
   const contentLength = Number(response.headers.get("content-length") ?? 0);
   if (contentLength > MAX_GITHUB_ARCHIVE_BYTES) {
-    void response.body.cancel();
+    // We discard this body; a failed cancel (e.g. already-errored body) is harmless.
+    void response.body.cancel().catch(() => {});
     return null;
   }
   try {
@@ -201,10 +203,10 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
     let total = 0;
     for await (const chunk of response.body) {
       total += chunk.byteLength;
-      if (total > MAX_GITHUB_ARCHIVE_BYTES) {
-        void response.body.cancel();
-        return null;
-      }
+      // Returning ends the for-await, which cancels the locked stream itself.
+      // Calling body.cancel() here rejects ("ReadableStream is locked") and
+      // crashed the server as an unhandled rejection (#4636).
+      if (total > MAX_GITHUB_ARCHIVE_BYTES) return null;
       chunks.push(chunk);
     }
     return await gunzipAsync(Buffer.concat(chunks, total), {

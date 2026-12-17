@@ -11,6 +11,7 @@ import {
 } from "@cloudroom/db";
 import {
   availableModelSchema,
+  followModel,
   providerModelCatalogDependsOnWorkspace,
   type AvailableModel,
   type ProviderInfo,
@@ -56,7 +57,7 @@ type ProviderModelCatalogFailureCode = Exclude<
 type HostUnavailable = NonNullable<ReturnType<typeof hostUnavailableReason>>;
 
 export type ProviderModelCatalogAccess =
-  | { kind: "picker" }
+  | { kind: "picker"; omitProviderLoginEnv?: boolean }
   | { kind: "restart" }
   | {
       kind: "validation";
@@ -165,6 +166,8 @@ interface CatalogEntry {
   refresh: CatalogRefresh | null;
   /** `CatalogLogin.id` it was last read with. */
   login?: string;
+  /** Machine-originated lookup with `env: {}`: stays in memory only, never writes SQLite or notifies the owner picker. */
+  readonly machineOnly?: true;
   /**
    * Refused models a listing still offered, as when the thread's account isn't the login Codex lists with (#2009).
    * They stay offered, but never as the default (#4366).
@@ -252,6 +255,20 @@ interface CatalogLogin {
   id: string;
 }
 
+function catalogLoginId(
+  codexAuthMtimeMs: number | null,
+  env: Record<string, string>,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify([codexAuthMtimeMs, env]))
+    .digest("hex");
+}
+
+const EMPTY_CATALOG_LOGIN: CatalogLogin = {
+  env: {},
+  id: catalogLoginId(null, {}),
+};
+
 /** The login this provider's threads run on, so its list offers what they can use. */
 async function catalogLogin(
   deps: WorkSessionDeps,
@@ -262,11 +279,7 @@ async function catalogLogin(
   const env = await providerLoginEnv(deps, { hostId, providerId }).catch(
     () => ({}),
   );
-  const id = createHash("sha256")
-    .update(
-      JSON.stringify([localCodexAuthMtimeMs(deps, hostId, providerId), env]),
-    )
-    .digest("hex");
+  const id = catalogLoginId(localCodexAuthMtimeMs(deps, hostId, providerId), env);
   return { env, id };
 }
 
@@ -367,6 +380,32 @@ function lacksRequiredModel(
   );
 }
 
+function needsValidationRefresh(
+  providerId: string,
+  servable: CatalogGood,
+  requiredModel: string | null,
+  now: number,
+): boolean {
+  if (
+    requiredModel !== null &&
+    (providerId === "codex" || providerId === "acp-antigravity") &&
+    /^[a-z]+$/u.test(requiredModel)
+  ) {
+    if (servable.fetchedAt === 0) return true;
+    return (
+      now - servable.fetchedAt >= VALIDATION_MIN_AGE_MS &&
+      followModel(
+        requiredModel,
+        servable.models.map((entry) => entry.model),
+      ) === requiredModel
+    );
+  }
+  return (
+    now - servable.fetchedAt >= VALIDATION_MIN_AGE_MS &&
+    lacksRequiredModel(servable, requiredModel)
+  );
+}
+
 /** A model an account refused isn't the default: the first one no account refused is (#4366). */
 function withoutRefusedDefault(
   models: AvailableModel[],
@@ -407,8 +446,12 @@ function evaluate(
     }
     if (
       access.kind === "validation" &&
-      age >= VALIDATION_MIN_AGE_MS &&
-      lacksRequiredModel(servable, access.requiredModel)
+      needsValidationRefresh(
+        entry.key.providerId,
+        servable,
+        access.requiredModel,
+        now,
+      )
     ) {
       if (!refreshed && !active) {
         return { kind: "wait" };
@@ -482,6 +525,7 @@ export function createProviderModelCatalogStore(options: {
   memoryEntryLimit: number;
 }): ProviderModelCatalogStore {
   const entries = new Map<string, CatalogEntry>();
+  const machineEntries = new Map<string, CatalogEntry>();
   const pendingPushByHost = new Map<string, ReturnType<typeof setTimeout>>();
   const startedAt = options.now();
 
@@ -537,31 +581,63 @@ export function createProviderModelCatalogStore(options: {
   function loadEntry(
     deps: Pick<WorkSessionDeps, "db">,
     key: ProviderModelCatalogRowKey,
+    { machineOnly = false } = {},
   ): CatalogEntry {
+    const store = machineOnly ? machineEntries : entries;
     const mapKey = JSON.stringify([key.hostId, key.providerId, key.scopeKey]);
-    const existing = entries.get(mapKey);
+    const existing = store.get(mapKey);
     if (existing !== undefined) {
-      entries.delete(mapKey);
-      entries.set(mapKey, existing);
+      store.delete(mapKey);
+      store.set(mapKey, existing);
       return existing;
     }
     const entry: CatalogEntry = {
       key,
-      good: loadStoredGood(deps, key),
+      good: machineOnly ? null : loadStoredGood(deps, key),
       failure: null,
       refresh: null,
+      ...(machineOnly ? { machineOnly: true as const } : {}),
       refused: new Set(),
     };
-    entries.set(mapKey, entry);
-    for (const [victimKey, victim] of entries) {
-      if (entries.size <= options.memoryEntryLimit) {
+    store.set(mapKey, entry);
+    for (const [victimKey, victim] of store) {
+      if (store.size <= options.memoryEntryLimit) {
         break;
       }
       if (victim !== entry && victim.refresh === null) {
-        entries.delete(victimKey);
+        store.delete(victimKey);
       }
     }
     return entry;
+  }
+
+  /** Reuses a fresh owner catalog only when it is known to have been listed with `env: {}` (no owner login override). */
+  function reuseFreshOwnerCatalogWithoutLogin(
+    key: ProviderModelCatalogRowKey,
+    fingerprint: string,
+    now: number,
+  ): ProviderModelCatalogReadResult | null {
+    const mapKey = JSON.stringify([key.hostId, key.providerId, key.scopeKey]);
+    const ownerEntry = entries.get(mapKey);
+    if (ownerEntry === undefined || ownerEntry.login !== EMPTY_CATALOG_LOGIN.id) {
+      return null;
+    }
+    const { failure, servable } = currentState(ownerEntry, fingerprint);
+    if (servable === null) return null;
+    if (failure !== null && now - failure.failedAt < FAILURE_TTL_MS) {
+      return null;
+    }
+    const freshMs =
+      servable.models.length === 0 ||
+      isPlaceholderOnlyCatalog(servable.models, servable.selectedOnlyModels)
+        ? EMPTY_FRESH_MS
+        : FRESH_MS;
+    if (now - servable.fetchedAt >= freshMs) return null;
+    return {
+      kind: "catalog",
+      models: withoutRefusedDefault(servable.models, ownerEntry.refused),
+      selectedOnlyModels: servable.selectedOnlyModels,
+    };
   }
 
   function schedulePush(deps: WorkSessionDeps, hostId: string): void {
@@ -590,6 +666,15 @@ export function createProviderModelCatalogStore(options: {
       ) {
         markStale(entry);
         marked = true;
+      }
+    }
+    for (const entry of machineEntries.values()) {
+      if (
+        entry !== except &&
+        entry.key.hostId === hostId &&
+        entry.key.providerId === providerId
+      ) {
+        markStale(entry);
       }
     }
     return marked;
@@ -722,7 +807,9 @@ export function createProviderModelCatalogStore(options: {
       for (const model of entry.refused) {
         if (lacksRequiredModel(entry.good, model)) entry.refused.delete(model);
       }
-      persistGood(deps, entry.key, entry.good);
+      if (!entry.machineOnly) {
+        persistGood(deps, entry.key, entry.good);
+      }
       fields = {
         outcome: settlement.signedOut ? "signed_out" : "success",
         modelCount: models.length + selectedOnlyModels.length,
@@ -773,7 +860,7 @@ export function createProviderModelCatalogStore(options: {
       fields = { outcome: code ?? "failed", ...errorFields };
     }
     const changed = before !== pickerView(entry, refresh.fingerprint);
-    if (changed) {
+    if (changed && !entry.machineOnly) {
       schedulePush(deps, hostId);
     }
     log(level, { ...fields, changed });
@@ -847,8 +934,26 @@ export function createProviderModelCatalogStore(options: {
         args.provider.id,
       );
       const fingerprint = catalogFingerprint(args.provider.id, bridgeLaunch);
-      const login = await catalogLogin(deps, args.hostId, args.provider.id);
-      const entry = loadEntryForLogin(deps, catalogKey(args), login);
+      const omitLogin =
+        args.access.kind === "picker" &&
+        args.access.omitProviderLoginEnv === true;
+      const key = catalogKey(args);
+      if (omitLogin) {
+        const reused = reuseFreshOwnerCatalogWithoutLogin(
+          key,
+          fingerprint,
+          options.now(),
+        );
+        if (reused !== null) {
+          return reused;
+        }
+      }
+      const login = omitLogin
+        ? EMPTY_CATALOG_LOGIN
+        : await catalogLogin(deps, args.hostId, args.provider.id);
+      const entry = omitLogin
+        ? loadEntry(deps, key, { machineOnly: true })
+        : loadEntryForLogin(deps, key, login);
       if (args.access.kind === "restart") {
         const previousGood = entry.good;
         const hostUnavailable = await (entry.refresh?.restart &&
@@ -883,6 +988,7 @@ export function createProviderModelCatalogStore(options: {
       // A model list read (picker, `provider models`) of Pi here lists again, so a local model switch shows (#3978).
       // Thread starts, other hosts and other providers keep the cached list.
       const listsLocalServers =
+        !omitLogin &&
         args.access.kind === "picker" &&
         args.provider.id === "pi" &&
         readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ===
@@ -1042,13 +1148,18 @@ export function createProviderModelCatalogStore(options: {
       for (const entry of entries.values()) {
         markStale(entry);
       }
+      for (const entry of machineEntries.values()) {
+        markStale(entry);
+      }
     },
 
     forgetHost(deps, hostId) {
-      for (const [mapKey, entry] of entries) {
-        if (entry.key.hostId === hostId) {
-          entry.refresh = null;
-          entries.delete(mapKey);
+      for (const store of [entries, machineEntries]) {
+        for (const [mapKey, entry] of store) {
+          if (entry.key.hostId === hostId) {
+            entry.refresh = null;
+            store.delete(mapKey);
+          }
         }
       }
       const timer = pendingPushByHost.get(hostId);

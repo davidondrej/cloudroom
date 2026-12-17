@@ -126,6 +126,9 @@ export function acpProviderDeclaration(
       ...(agent.minimumVersion === undefined
         ? {}
         : { acpMinimumVersion: agent.minimumVersion }),
+      ...(agent.pinnedVersion === undefined
+        ? {}
+        : { acpPinnedVersion: agent.pinnedVersion }),
       ...(agent.custom === true ? { customAgent: true } : {}),
       acpLaunchSpec: { ...agent.launch },
     },

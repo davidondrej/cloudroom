@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer } from "react";
-import { COMPUTER_TITLE, type TeleportLocalStep, type Thread } from "@cloudroom/domain";
+import { COMPUTER_TITLE, isMentionableHiddenThread, type TeleportLocalStep, type Thread } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -225,7 +225,7 @@ export function TeleportNotice({
               Open parent
             </RouteAnchor>
           )}
-          {owner && failed && !ended && (
+          {owner && failed && !ended && !isMentionableHiddenThread(thread) && (
             <PromptBannerActionButton
               disabled={action.isPending}
               onClick={() => action.mutate("start")}

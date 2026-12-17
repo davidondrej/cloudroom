@@ -171,10 +171,9 @@
     box-shadow: var(--pill-shadow);
   }
 
-  /* Leading mention identity: a plain near-black outline glyph or section
-   * marker (near-white in dark), with no fill. */
-  .prompt-mention-pill svg,
-  .prompt-mention-pill [data-section-mention-marker] {
+  /* Leading mention identity: a plain near-black outline glyph (near-white in
+   * dark), with no fill. */
+  .prompt-mention-pill svg {
     color: var(--pill-icon);
   }
 
@@ -444,26 +443,6 @@
  * The mobile path still owns its React state so software-keyboard expansion
  * remains synchronized with visualViewport changes.
  */
-[data-plugin-shelf] {
-  container: plugin-shelf / inline-size;
-}
-
-[data-plugin-shelf-grid] {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-@container plugin-shelf (min-width: 32.5rem) {
-  [data-plugin-shelf-grid] {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container plugin-shelf (min-width: 49rem) {
-  [data-plugin-shelf-grid] {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
 @container promptbox-shell (max-width: 30rem) {
   [data-follow-up-composer] {
     --follow-up-composer-container-compact: true;
@@ -911,31 +890,6 @@
   .persistent-scrollbar::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in oklab, var(--foreground) 40%, transparent);
   }
-
-  /*
-   * Soft right-edge fade for single-line text that is clipped horizontally
-   * (e.g. a queued-message preview). Fades the text out instead of a hard
-   * `…` ellipsis. Self-gating: short text doesn't reach the fade zone, so the
-   * fade only shows when content is actually truncated. Pair with
-   * `overflow-hidden whitespace-nowrap` (no scroll).
-   */
-  .fade-clip-right {
-    -webkit-mask-image: linear-gradient(
-      to right,
-      #000 calc(100% - 1.5rem),
-      transparent
-    );
-    mask-image: linear-gradient(
-      to right,
-      #000 calc(100% - 1.5rem),
-      transparent
-    );
-  }
-
-  .fade-clip-bottom {
-    -webkit-mask-image: linear-gradient(#000 calc(100% - 2rem), transparent);
-    mask-image: linear-gradient(#000 calc(100% - 2rem), transparent);
-  }
 }
 
 /* Sweep the purple gradient across the `ultracode` glyphs. */
@@ -979,14 +933,13 @@
     .animate-indeterminate-progress,
     .room-teleport-up,
     .room-teleport-down,
-    .room-hero-chip,
     .prompt-ultracode-highlight,
     [data-scan-wave],
     .loop-orbit-comet,
     .loop-orbit-tick
   ),
-[data-window-blurred] :is(.prompt-ultracode-highlight, .room-beam)::before,
-[data-window-blurred] :is(.prompt-ultracode-highlight, .room-beam)::after {
+[data-window-blurred] .prompt-ultracode-highlight::before,
+[data-window-blurred] .prompt-ultracode-highlight::after {
   animation-play-state: paused !important;
   will-change: auto;
 }
@@ -1156,27 +1109,6 @@
   }
 }
 
-/* Browse hero (Plugins → Browse plugins): the archetype chips orbiting the mini bb
- * window drift slowly so the hero reads as alive without competing with the
- * composer sitting in the middle of it. Duration and delay are per-chip custom
- * properties so each chip drifts out of phase with its neighbours from one
- * shared rule. */
-@keyframes room-hero-drift {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-  50% {
-    transform: translate3d(0, -6px, 0);
-  }
-}
-
-.room-hero-chip {
-  animation: room-hero-drift var(--room-hero-drift-duration, 6s) ease-in-out
-    infinite;
-  animation-delay: var(--room-hero-drift-delay, 0s);
-}
-
 /* Autoplay progress for the active slide segment. The element is keyed by slide
  * in React, so a slide change remounts it and restarts the animation from zero
  * rather than needing an imperative reset. */
@@ -1192,10 +1124,6 @@
 .room-hero-progress-fill {
   transform-origin: left center;
   animation: room-hero-progress var(--room-hero-slide-duration, 5s) linear forwards;
-}
-
-.room-hero-progress-fill[data-paused="true"] {
-  animation-play-state: paused;
 }
 
 /* The first agent's count-off (useFirstAgent.ts): a thin ring draws once around the send button, then the prompt
@@ -1245,10 +1173,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .room-hero-chip {
-    animation: none;
-  }
-
   /* No autoplay under reduced motion, so the segment shows a resting full
    * state instead of an animation frozen at zero width. */
   .room-hero-progress-fill {
@@ -1340,73 +1264,6 @@
   .ob-draw,
   .ob-sweep em {
     animation: none;
-  }
-}
-
-/* First-run call to action: a soft light runs once around the border, then
- * rests for a few seconds. The ring sits just outside the button, so it reads
- * on filled buttons too. */
-@property --room-beam-angle {
-  syntax: "<angle>";
-  initial-value: 0deg;
-  inherits: false;
-}
-
-@keyframes room-beam {
-  0% {
-    --room-beam-angle: 0deg;
-    opacity: 0;
-  }
-  6%,
-  40% {
-    opacity: 1;
-  }
-  48%,
-  100% {
-    --room-beam-angle: 360deg;
-    opacity: 0;
-  }
-}
-
-.room-beam {
-  position: relative;
-  isolation: isolate;
-}
-
-.room-beam::before,
-.room-beam::after {
-  content: "";
-  position: absolute;
-  inset: -4px;
-  border-radius: 9999px;
-  padding: 1.5px;
-  pointer-events: none;
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-}
-
-.room-beam::before {
-  background: color-mix(in oklch, var(--primary) 18%, transparent);
-}
-
-.room-beam::after {
-  background: conic-gradient(
-    from var(--room-beam-angle),
-    transparent 0deg 250deg,
-    color-mix(in oklch, var(--primary) 70%, transparent) 320deg,
-    #fff 352deg,
-    transparent 360deg
-  );
-  animation: room-beam 5s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .room-beam::after {
-    animation: none;
-    opacity: 0;
   }
 }
 

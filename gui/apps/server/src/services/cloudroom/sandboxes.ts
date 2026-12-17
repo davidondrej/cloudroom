@@ -26,6 +26,13 @@ export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
 export class SandboxAsleep extends Error {}
 
+/** VM commands can explain the last wake failure without turning it into a cached refusal. */
+export class SandboxWakeBackoff extends CloudroomConnectionError {
+  constructor(retry: string, readonly lastFailure?: string) {
+    super(`The cloud sandbox could not start. ${retry}`);
+  }
+}
+
 const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean() });
 class TransferCreditRefusal extends CloudroomError {
   constructor(accountMessage: string, status: number, readonly transferMessage: string) {
@@ -1260,7 +1267,7 @@ export class SandboxDirectory {
   private readonly wakeHarnesses = new Map<string, Awaited<ReturnType<typeof macHarnessVersions>>>();
   // After a failed wake, wait before asking again. Network and server errors retry every 2 s three times first;
   // then 5 s, doubling to 5 minutes. Delivery retries every tick otherwise.
-  private readonly backoff = new Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null }>();
+  private readonly backoff = new Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null; lastFailure?: string }>();
   private readonly restoreProgress = new Map<string, CloudRestoreProgress>();
   private readonly restoreRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; until: number }>();
   private timerEpoch = 0;
@@ -1748,7 +1755,8 @@ export class SandboxDirectory {
       // Pending work must notice restored credits even when no UI is polling its status.
       if (waiting.refusal?.code === USAGE_LIMIT) this.usageLimited();
       const { refusal } = waiting, retry = `Retrying in ${Math.ceil((waiting.until - Date.now()) / 1000)} seconds.`;
-      throw !refusal ? new CloudroomConnectionError(`The cloud sandbox could not start. ${retry}`) : !refusal.code && refusal.retryable ? new CloudroomError(`${refusal.message} ${retry}`, refusal.status) : refusal;
+      if (!refusal) throw new SandboxWakeBackoff(retry, waiting.lastFailure);
+      throw !refusal.code && refusal.retryable ? new CloudroomError(`${refusal.message} ${retry}`, refusal.status) : refusal;
     }
     const active = this.wakes.get(thread);
     let pending = active?.done;
@@ -1800,7 +1808,9 @@ export class SandboxDirectory {
         // Free's monthly thread cap lifts only at its reset, an upgrade, or bought credits (liftFreeCap): wait for those,
         // not every 5 minutes for weeks (David, 2026-11-26).
         const capped = error instanceof CloudroomError && error.code === AGENT_LIMIT ? this.freeCapResetAt() : null;
-        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait || error.code === VPS_MISSING) ? error : null });
+        const refusal = error instanceof CloudroomError && (error.status !== null || wait || error.code === VPS_MISSING) ? error : null;
+        const lastFailure = !refusal && error instanceof CloudroomError ? error.message.slice(0, 500) : undefined;
+        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal, lastFailure });
         throw error;
       }).finally(() => this.wakes.delete(thread));
       this.wakes.set(thread, { exit, done: pending });

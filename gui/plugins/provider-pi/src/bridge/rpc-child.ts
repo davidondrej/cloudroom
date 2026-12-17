@@ -20,7 +20,40 @@ export const PI_BUNDLED_CLI_ENV = "ROOM_BUNDLED_PI_CLI";
 export const PI_CHANNEL_RECORDING_KEY = "bbChannel";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** Must stay below agent-runtime's 120 s thread creation/resume timeout so this actionable error reaches the user (#183). */
+const DEFAULT_READINESS_TIMEOUT_MS = 100_000;
 export const NO_REQUEST_TIMEOUT = 0;
+
+/** Startup budget shared across initial `get_state` and extension readiness (#183). */
+export function piReadinessTimeoutMs(): number {
+  const configured = Number(process.env.ROOM_PI_BRIDGE_READINESS_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_READINESS_TIMEOUT_MS;
+}
+
+export function formatPiStartupTimeoutError(
+  timeoutMs: number,
+  stderrTail: string,
+): Error {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+  const base = `Pi took more than ${seconds} s to start. A slow Pi extension or package is the likely cause; run with PI_TIMING=1 to see which.`;
+  const detail = stderrTail
+    .replace(/\u001b\[[\d;]*m/gu, "")
+    .trim()
+    .slice(-500);
+  return new Error(detail ? `${base}\n${detail}` : base);
+}
+
+export class PiRpcRequestTimeoutError extends Error {
+  constructor(
+    readonly commandType: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`pi did not answer ${commandType} in time`);
+    this.name = "PiRpcRequestTimeoutError";
+  }
+}
 const STDERR_TAIL_BYTES = 4_096;
 const SIGTERM_GRACE_MS = 4_000;
 export const SIGKILL_ESCALATION_MS = 4_000;
@@ -341,6 +374,10 @@ export class PiRpcChild {
     return this.exitInfo !== null;
   }
 
+  get recentStderr(): string {
+    return this.stderrTail.trim();
+  }
+
   waitForExit(): Promise<PiRpcChildExitInfo> {
     return this.settledExit;
   }
@@ -361,7 +398,7 @@ export class PiRpcChild {
           : setTimeout(() => {
               this.pending.delete(id);
               reject(
-                new Error(`pi did not answer ${String(command.type)} in time`),
+                new PiRpcRequestTimeoutError(String(command.type), timeoutMs),
               );
             }, timeoutMs);
       timer?.unref?.();

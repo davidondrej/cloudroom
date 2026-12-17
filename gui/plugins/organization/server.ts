@@ -1,4 +1,5 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { z } from "zod";
 import { handoffSchema, messageSchema, orgRpcContract, settingsSchema, sharedThreadSchema, STATE_CHANNEL, stateSchema, type OrgMessage, type OrgState } from "./contract.js";
 
@@ -7,9 +8,7 @@ import { handoffSchema, messageSchema, orgRpcContract, settingsSchema, sharedThr
 const RETRY_MS = 5 * 60_000, MIN_POLL_MS = 30_000, SAVED = "state", ARCHIVE_TRIES = 10;
 const EFFORT = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-// GitHub must be the remote's host. Mirrors and local paths can contain the same owner/repo.
-const GITHUB_REMOTE = /^(?:(?:https?|git|ssh|git\+ssh|ssh\+git):\/\/(?:[^/?#\\@\s]+@)?(?:www\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
-const repoKey = (url: string | null | undefined) => url?.trim().match(GITHUB_REMOTE)?.[1]?.toLowerCase() ?? null;
+const repoKey = (url: string | null | undefined) => parseGithubRemote(url)?.toLowerCase() ?? null;
 
 /** The first message of a taken-over Cloud thread. */
 export function takeoverInput(handoff: z.infer<typeof handoffSchema>) {

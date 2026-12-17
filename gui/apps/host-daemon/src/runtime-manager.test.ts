@@ -10,6 +10,7 @@ import type { HostDaemonInjectedSkillSource } from "@cloudroom/host-daemon-contr
 import type { HostWatcher } from "@cloudroom/host-watcher";
 import {
   provisionWorkspace,
+  WorkspaceError,
   type HostWorkspace,
   type ProvisionWorkspaceArgs,
 } from "@cloudroom/host-workspace";
@@ -2168,5 +2169,107 @@ describe("RuntimeManager", () => {
 
     expect(runtimeA.shutdown).toHaveBeenCalledTimes(1);
     expect(runtimeB.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts a cached environment and throws path_not_found when its folder is deleted (#391)", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bb-deleted-env-"),
+    );
+    const runtime = createFakeRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: vi.fn().mockReturnValue(runtime),
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-deleted",
+      workspacePath: workspaceDir,
+    });
+    expect(manager.get("env-deleted")).toBeDefined();
+
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+
+    await expect(
+      manager.ensureEnvironment({
+        environmentId: "env-deleted",
+        workspacePath: workspaceDir,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkspaceError &&
+        error.code === "path_not_found" &&
+        error.message.includes(workspaceDir) &&
+        !error.message.includes("ENOENT"),
+    );
+    expect(manager.get("env-deleted")).toBeUndefined();
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts a pending environment and throws path_not_found if its folder disappears before reuse (#391)", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bb-pending-deleted-env-"),
+    );
+    const runtime = createFakeRuntime();
+    let releaseProvision!: (workspace: HostWorkspace) => void;
+    const provisionPromise = new Promise<HostWorkspace>((resolve) => {
+      releaseProvision = resolve;
+    });
+    let exists = true;
+    const manager = new RuntimeManager({
+      provisionWorkspace: vi.fn(() => provisionPromise),
+      workspacePathExists: async () => exists,
+      createRuntime: vi.fn().mockReturnValue(runtime),
+    });
+
+    const first = manager.ensureEnvironment({
+      environmentId: "env-pending-deleted",
+      workspacePath: workspaceDir,
+    });
+    const second = manager.ensureEnvironment({
+      environmentId: "env-pending-deleted",
+      workspacePath: workspaceDir,
+    });
+
+    exists = false;
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+    releaseProvision(createFakeWorkspace(workspaceDir));
+
+    await first;
+    await expect(second).rejects.toMatchObject({
+      code: "path_not_found",
+      message: expect.stringContaining(workspaceDir),
+    });
+    expect(manager.get("env-pending-deleted")).toBeUndefined();
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws path_not_found without shutting down a busy runtime when its folder disappears (#391, #912)", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bb-busy-deleted-env-"),
+    );
+    const runtime = createFakeRuntime();
+    runtime.setActiveTurn("thr_live", "turn-1");
+    const manager = new RuntimeManager({
+      createRuntime: vi.fn().mockReturnValue(runtime),
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-busy-deleted",
+      workspacePath: workspaceDir,
+    });
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+
+    await expect(
+      manager.ensureEnvironment({
+        environmentId: "env-busy-deleted",
+        workspacePath: workspaceDir,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkspaceError &&
+        error.code === "path_not_found" &&
+        error.message.includes(workspaceDir),
+    );
+    expect(manager.get("env-busy-deleted")).toBeDefined();
+    expect(runtime.shutdown).not.toHaveBeenCalled();
   });
 });

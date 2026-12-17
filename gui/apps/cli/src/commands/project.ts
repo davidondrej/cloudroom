@@ -395,15 +395,17 @@ export function registerProjectCommands(
     .command("update <id>")
     .description("Update a project")
     .option("--name <name>", "Set the project name")
+    .option("--git-remote-url <url>", "Set the Git remote of a project that has none")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: { json?: boolean; name?: string }) => {
-        if (!opts.name) {
-          throw new Error("No changes requested. Provide --name.");
+      action(async (id: string, opts: { gitRemoteUrl?: string; json?: boolean; name?: string }) => {
+        if (!opts.name && !opts.gitRemoteUrl) {
+          throw new Error("No changes requested. Provide --name and/or --git-remote-url.");
         }
         const updated = await createCliRoomSdk(getUrl()).projects.update({
           projectId: id,
-          name: opts.name,
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(opts.gitRemoteUrl ? { gitRemoteUrl: opts.gitRemoteUrl } : {}),
         });
         if (outputJson(opts, updated)) return;
         console.log(`Project ${updated.id} updated`);

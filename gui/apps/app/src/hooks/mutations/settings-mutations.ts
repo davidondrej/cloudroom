@@ -11,12 +11,10 @@ import {
   invalidateGeneralSettingsDependencies,
   invalidateSystemConfig,
   invalidateSystemProviders,
-  resetModelCatalogsAfterStreamerModeChange,
 } from "../cache-owners/system-cache-effects";
 import {
   beginKeyboardSettingsCacheTransaction,
   readCachedDefaultProviderId,
-  readCachedStreamerMode,
   rollbackKeyboardSettingsCacheTransaction,
 } from "../cache-owners/system-config-cache-owner";
 
@@ -46,12 +44,8 @@ export function useUpdateGeneralSettings({ showErrorToast = true } = {}) {
     mutationFn: (settings: AppSettings) =>
       sdk.system.updateGeneralSettings(settings),
     onSuccess: (_settings, written) => {
-      const previousStreamerMode = readCachedStreamerMode(queryClient);
       const previousDefaultProviderId = readCachedDefaultProviderId(queryClient);
       invalidateGeneralSettingsDependencies({ queryClient });
-      if (previousStreamerMode !== written.streamerMode) {
-        void resetModelCatalogsAfterStreamerModeChange({ queryClient });
-      }
       // The default harness leads the harness list, so a new default reorders it.
       if (previousDefaultProviderId !== written.defaultProviderId) {
         return invalidateSystemProviders({ queryClient });

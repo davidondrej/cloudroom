@@ -60,6 +60,7 @@ import {
   type MarkdownMessageDirectives,
 } from "@/components/ui/markdown-message-directives.js";
 import { DraftMessageProvider } from "./DraftEditor";
+import { ChoiceMessageProvider } from "./MessageChoices";
 import {
   boundedMarkdownPreview,
   boundedMarkdownTail,
@@ -170,6 +171,7 @@ interface ConversationMessageContentAssistantProps
   onSelectProse?: (selection: MessageProseSelection | null) => void;
   showActions: boolean;
   isFinalMessage?: boolean;
+  isLatestMessage?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
   workspaceRootPath?: string;
@@ -226,6 +228,7 @@ interface AssistantConversationMessageProps extends AssistantMessageRowIdentity 
   projectId?: string;
   showActions: boolean;
   isFinalMessage?: boolean;
+  isLatestMessage?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
   text: string;
@@ -712,6 +715,7 @@ function AssistantConversationMessage({
   projectId,
   showActions,
   isFinalMessage,
+  isLatestMessage = false,
   mobileActionDisplay,
   streaming,
   text,
@@ -732,6 +736,12 @@ function AssistantConversationMessage({
     () =>
       hasDraft ? { messageId: id, threadId, streaming, onAddToChat } : null,
     [hasDraft, id, onAddToChat, streaming, threadId],
+  );
+  const hasChoices = text.includes("```choices");
+  const choiceMessage = useMemo(
+    () =>
+      hasChoices ? { threadId, streaming, isLatestMessage } : null,
+    [hasChoices, isLatestMessage, streaming, threadId],
   );
   const liveMarkdown = useMemo(() => {
     const tail = streamingSplit?.tail ?? text;
@@ -819,31 +829,33 @@ function AssistantConversationMessage({
       ) : (
         <SelectableMessageProse onSelect={onSelectProse}>
           <DraftMessageProvider value={draftMessage}>
-            <MarkdownPreview
-              className={
-                streamingSplit === null
-                  ? undefined
-                  : STREAMING_SETTLED_MARKDOWN_CLASS_NAME
-              }
-              content={
-                streamingSplit === null ? liveMarkdown : streamingSplit.settled
-              }
-              incrementalBlocks
-              linkRouting={linkRouting}
-              messageDirectives={messageDirectives}
-              threadMentions={ASSISTANT_THREAD_MENTIONS}
-            />
-            {streamingSplit === null ? null : (
+            <ChoiceMessageProvider value={choiceMessage}>
               <MarkdownPreview
-                className={STREAMING_TAIL_MARKDOWN_CLASS_NAME}
-                content={liveMarkdown}
-                sourcePrefix={streamingSplit.settled}
+                className={
+                  streamingSplit === null
+                    ? undefined
+                    : STREAMING_SETTLED_MARKDOWN_CLASS_NAME
+                }
+                content={
+                  streamingSplit === null ? liveMarkdown : streamingSplit.settled
+                }
                 incrementalBlocks
                 linkRouting={linkRouting}
                 messageDirectives={messageDirectives}
                 threadMentions={ASSISTANT_THREAD_MENTIONS}
               />
-            )}
+              {streamingSplit === null ? null : (
+                <MarkdownPreview
+                  className={STREAMING_TAIL_MARKDOWN_CLASS_NAME}
+                  content={liveMarkdown}
+                  sourcePrefix={streamingSplit.settled}
+                  incrementalBlocks
+                  linkRouting={linkRouting}
+                  messageDirectives={messageDirectives}
+                  threadMentions={ASSISTANT_THREAD_MENTIONS}
+                />
+              )}
+            </ChoiceMessageProvider>
           </DraftMessageProvider>
         </SelectableMessageProse>
       )}
@@ -949,6 +961,7 @@ export function ConversationMessageContent(
       projectId={projectId}
       showActions={props.showActions}
       isFinalMessage={props.isFinalMessage}
+      isLatestMessage={props.isLatestMessage}
       mobileActionDisplay={props.mobileActionDisplay}
       streaming={props.streaming}
       text={text}

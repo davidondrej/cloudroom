@@ -46,7 +46,7 @@ async fn import_file(config: &Config, storage: &Guard, credentials: Value) -> io
     command
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .args(["-c", include_str!("../sync/files.py")])
+        .args(["-I", "-c", include_str!("../sync/files.py")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

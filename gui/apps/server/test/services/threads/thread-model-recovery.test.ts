@@ -236,7 +236,7 @@ describe("stale model recovery", () => {
       await expect(
         check(opencode, "opencode-go/flash"),
       ).resolves.toBeUndefined();
-      // Streamer mode hides config.json's custom models from the picker, not from the check.
+      // Streamer mode changes nothing about which models are accepted.
       setAppSettings(harness.db, {
         ...getAppSettings(harness.db),
         streamerMode: true,

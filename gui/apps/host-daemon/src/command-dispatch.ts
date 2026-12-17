@@ -180,8 +180,12 @@ type OnlineRpcHandlerMap = {
 };
 
 function throwExpectedWorkspacePathNotFoundOrRethrow(error: unknown): never {
-  if (error instanceof WorkspaceError && error.code === "path_not_found") {
-    throw new ExpectedCommandDispatchError(error.code, error.message);
+  if (
+    (error instanceof WorkspaceError && error.code === "path_not_found") ||
+    (error instanceof Error &&
+      (error as { code?: unknown }).code === "path_not_found")
+  ) {
+    throw new ExpectedCommandDispatchError("path_not_found", error.message);
   }
   throw error;
 }

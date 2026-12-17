@@ -77,6 +77,31 @@ afterEach(() => {
 });
 
 describe("thread teleport coordination", () => {
+  it("rejects every manual Teleport of the Director in both directions", async () => {
+    await withTestHarness(async (harness) => {
+      const director = { originPluginId: "director", visibility: "hidden" as const };
+      const { thread: local } = seedLocalParent(harness, "active");
+      const { thread: cloud } = seedCloudParent(harness, "idle");
+      harness.db.update(threads).set(director).where(eq(threads.id, local.id)).run();
+      harness.db.update(threads).set(director).where(eq(threads.id, cloud.id)).run();
+      const requests: Array<[string, Record<string, unknown>]> = [
+        [local.id, { action: "start" }],
+        [local.id, { action: "start", defer: true }],
+        [cloud.id, { action: "local" }],
+        [cloud.id, { action: "local", defer: true }],
+      ];
+      for (const [id, body] of requests) {
+        const res = await harness.app.request(`/api/v1/cloudroom/threads/${id}/teleport`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        expect(res.status, JSON.stringify(body)).toBe(409);
+        expect(await res.json()).toMatchObject({ code: "teleport_unavailable" });
+      }
+    });
+  });
+
   it.each([
     ["a scoped Cloud loop", "keys", "This sandbox has only the API keys picked for its Cloud loop"],
     ["a thread in a named Cloud environment", "environment", "This thread runs in a named Cloud environment"],

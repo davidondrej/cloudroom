@@ -1,4 +1,5 @@
 import { cliSelectsModel, gitlabRepository } from "@cloudroom/domain";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { AntigravityCloudLogin } from "@/components/AntigravityCloudLogin";
 import { antigravityCloudState, useAntigravityCloud } from "@/lib/antigravity-cloud";
 import { CONNECT_AGENT_IDS, ConnectAgentsButton } from "@/components/ConnectAgentsButton";
@@ -789,7 +790,7 @@ export function NewThreadComposer({
   // Uploaded folders have no remote branches in Cloud.
   const gitlabProject = Boolean(gitlabRepository(projectGitRemoteUrl));
   const cloudBranchPickerShown =
-    !isProjectless && (gitlabProject || /github\.com[/:]/.test(projectGitRemoteUrl ?? ""));
+    !isProjectless && (gitlabProject || parseGithubRemote(projectGitRemoteUrl) !== null);
   const cloudBaseBranch =
     cloudBranchPickerShown && cloudBranch.projectId === projectId
       ? cloudBranch.branch

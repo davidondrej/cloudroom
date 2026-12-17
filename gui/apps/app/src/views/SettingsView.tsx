@@ -91,6 +91,7 @@ import { useSettingsNavState } from "@/components/settings/settings-nav";
 import { useRevealSettingsTarget } from "@/components/settings/settings-search";
 import {
   findSettingsNavGroup,
+  GENERAL_PAGE_PLUGINS,
   getSettingsGroupLinks,
   type SettingsNavLink,
 } from "@/components/settings/settings-sections";
@@ -1206,6 +1207,10 @@ export function SettingsView() {
   const searchTargetKey = useRevealSettingsTarget(SETTINGS_CONTENT_ID);
   if (hasUnknownSection) {
     return <Navigate to={SETTINGS_ROUTE_PATH} replace />;
+  }
+  const settingsTarget = GENERAL_PAGE_PLUGINS.get(activePluginId ?? "");
+  if (settingsTarget) {
+    return <Navigate to={SETTINGS_ROUTE_PATH} state={{ settingsTarget }} replace />;
   }
   const groupTabs = (
     <SettingsGroupTabs

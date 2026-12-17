@@ -242,10 +242,11 @@ export const updateProjectRequestSchema = z
   .object({
     name: z.string().min(1),
     hidden: z.boolean(),
+    gitRemoteUrl: z.string().trim().min(1),
   })
   .partial()
   .refine(
-    (value) => value.name !== undefined || value.hidden !== undefined,
+    (value) => value.name !== undefined || value.hidden !== undefined || value.gitRemoteUrl !== undefined,
     "At least one field must be provided",
   );
 export type UpdateProjectRequest = z.infer<typeof updateProjectRequestSchema>;

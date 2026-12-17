@@ -26,6 +26,7 @@ overrides:
   mermaid@11.17.2>katex: ^0.19.1
   miniflare@4.20260701.0>sharp: '-'
   oxfmt@0.64.0>tinypool: 2.1.2
+  '@tiptap/react@3.35.0>@tiptap/extension-bubble-menu': '-'
 
 patchedDependencies:
   '@pierre/diffs@1.2.9':
@@ -2489,6 +2490,9 @@ importers:
 
   plugins/github:
     dependencies:
+      '@cloudroom/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@cloudroom/shared-ui':
         specifier: workspace:*
         version: link:../../packages/shared-ui
@@ -2735,6 +2739,9 @@ importers:
 
   plugins/organization:
     dependencies:
+      '@cloudroom/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@cloudroom/shared-ui':
         specifier: workspace:*
         version: link:../../packages/shared-ui
@@ -3386,9 +3393,6 @@ importers:
       '@tiptap/core':
         specifier: ^3.35.0
         version: 3.35.0(@tiptap/pm@3.35.0)
-      '@tiptap/extension-bubble-menu':
-        specifier: ^3.35.0
-        version: 3.35.0(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))(@tiptap/pm@3.35.0)
       '@tiptap/extension-image':
         specifier: ^3.35.0
         version: 3.35.0(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))
@@ -5981,12 +5985,6 @@ packages:
     resolution: {integrity: sha512-jRLo/b2o8x6XVNQXZLHFgpjD7ibaVgCZjvGxlbT9POeuHgVgveJUYluLukXVxFQGvcPmEKHN2ZOyN10nZlcmlw==}
     peerDependencies:
       '@tiptap/core': 3.35.0
-
-  '@tiptap/extension-bubble-menu@3.35.0':
-    resolution: {integrity: sha512-sJJQrbnXKHf/nvD8jXrIWgRjjEusb0BcCsfbE2+9drOsHnP/0doNp6kFNxfqA8rJaktozNkmh/PpLJuUECvLzA==}
-    peerDependencies:
-      '@tiptap/core': 3.35.0
-      '@tiptap/pm': 3.35.0
 
   '@tiptap/extension-bullet-list@3.35.0':
     resolution: {integrity: sha512-3oolZyXt1iF2ZHyZgtF2ESH+0BOu0K9R4aOkR9SjOv5GReLMl5goPIVYdVMLB2GG89Cy3XCOZsvvDzEKBtKcdQ==}
@@ -11474,12 +11472,6 @@ snapshots:
     dependencies:
       '@tiptap/core': 3.35.0(@tiptap/pm@3.35.0)
 
-  '@tiptap/extension-bubble-menu@3.35.0(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))(@tiptap/pm@3.35.0)':
-    dependencies:
-      '@floating-ui/dom': 1.7.6
-      '@tiptap/core': 3.35.0(@tiptap/pm@3.35.0)
-      '@tiptap/pm': 3.35.0
-
   '@tiptap/extension-bullet-list@3.35.0(@tiptap/extension-list@3.35.0(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))(@tiptap/pm@3.35.0))':
     dependencies:
       '@tiptap/extension-list': 3.35.0(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))(@tiptap/pm@3.35.0)
@@ -11620,7 +11612,6 @@ snapshots:
       react-dom: 19.2.4(react@19.2.4)
       use-sync-external-store: 1.6.0(react@19.2.4)
     optionalDependencies:
-      '@tiptap/extension-bubble-menu': 3.35.0(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))(@tiptap/pm@3.35.0)
       '@tiptap/extension-floating-menu': 3.35.0(@floating-ui/dom@1.7.6)(@tiptap/core@3.35.0(@tiptap/pm@3.35.0))(@tiptap/pm@3.35.0)
     transitivePeerDependencies:
       - '@floating-ui/dom'

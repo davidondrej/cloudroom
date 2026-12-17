@@ -6,7 +6,10 @@ import {
   NO_REQUEST_TIMEOUT,
   PiRpcChild,
   PiRpcChildExitedError,
+  PiRpcRequestTimeoutError,
   buildPiChildEnv,
+  formatPiStartupTimeoutError,
+  piReadinessTimeoutMs,
   type PiRpcChildExitInfo,
 } from "./rpc-child.js";
 import { buildPiLocalProvidersEnv } from "./local-providers.js";
@@ -81,10 +84,6 @@ interface ChannelReply {
 
 const PI_TRANSIENT_AUTH_RETRY_DELAY_MS = 250;
 const PI_TRANSIENT_AUTH_MAX_RETRIES = 8;
-function readinessTimeoutMs(): number {
-  const configured = Number(process.env.ROOM_PI_BRIDGE_READINESS_TIMEOUT_MS);
-  return Number.isFinite(configured) && configured > 0 ? configured : 60_000;
-}
 const CHANNEL_REQUEST_TIMEOUT_MS = 30_000;
 const AGENT_END_LEAF_TIMEOUT_MS = 5_000;
 /** Pi starts overflow compaction right after agent_end; past this, it won't. */
@@ -317,11 +316,19 @@ export class PiRpcSession {
     });
     this.child = child;
 
+    const readinessBudgetMs = piReadinessTimeoutMs();
+    const readinessDeadline = Date.now() + readinessBudgetMs;
     let state: PiRpcSessionState;
     try {
-      state = await this.getState(CHANNEL_REQUEST_TIMEOUT_MS);
-      await this.awaitReady(readinessTimeoutMs(), child);
+      state = await this.getState(readinessBudgetMs);
+      await this.awaitReady(Math.max(1, readinessDeadline - Date.now()), child);
     } catch (error) {
+      if (error instanceof PiRpcRequestTimeoutError) {
+        throw formatPiStartupTimeoutError(
+          readinessBudgetMs,
+          child.recentStderr,
+        );
+      }
       if (
         error instanceof PiRpcChildExitedError &&
         isPiLockContention(error.message)

@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame, type Frame } from "@cloudroom/tunnel-contract";
 import { OFFLINE_HEADER } from "./pages";
 import { GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, MACHINE_CREDENTIAL_HEADER, PHONE_SESSION_HEADER, RELAY_SIGNAL_HEADER, SESSION_COOKIE, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER } from "./protocol-headers";
-import { accountSignedOut, parseVisitorHost, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
+import { accountSignedOut, parseVisitorHost, readCookie, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
 import { DESKTOP_SESSION_TTL_MS, KEEP, MACS_PER_ACCOUNT, SESSION_TTL_MS, createMacSession, createMachine, createShareCode, serverByHandle, sha256Hex } from "./store";
 
 type ClientWebSocket = NonNullable<
@@ -962,6 +962,91 @@ describe("Cloudroom Connect relay", () => {
     // A share link keeps the flag too.
     const shared = await fetchRelay(`${app}/__share?mac=${handle}&port=3000&signin=1`, { headers: { ...HTML, cookie } });
     expect(shared.headers.get("location")).toBe("https://website.test/m?share=1&signed_out=1");
+  });
+
+  it("reads its cookies by exact name, so another cloudroom.run address can't plant a look-alike sign-in", async () => {
+    const app = `https://app.${BASE}`;
+    const signIn = async () => cookieFrom(await fetchRelay(`${app}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    }));
+    website = () => MiniflareResponse.json({ userId: "user-planter" });
+    const planter = await register("50505050505050505050505050505050");
+    const planterTunnel = (await fetchRelay(`${planter.serverUrl}/__tunnel?v=1`, {
+      headers: { upgrade: "websocket", authorization: `Bearer ${planter.credential}` },
+    })).webSocket!;
+    serveMac(planterTunnel);
+    const planterAsked: string[] = [];
+    planterTunnel.addEventListener("message", (event) => {
+      if (typeof event.data === "string") return;
+      const frame = decodeFrame(event.data as ArrayBuffer);
+      if (frame.type === "open-http" || frame.type === "open-ws") planterAsked.push(frame.path);
+    });
+    try {
+      // The other account's own sign-in, which its page on another cloudroom.run address plants with Domain=cloudroom.run.
+      const planted = (await signIn()).slice(`${SESSION_COOKIE}=`.length);
+      website = () => MiniflareResponse.json({ userId: "user-1" });
+      const cookie = await signIn();
+      const pick = await fetchRelay(`${app}/__mac`, {
+        method: "POST",
+        headers: { cookie, origin: app, "content-type": "application/json" },
+        body: JSON.stringify({ handle }),
+      });
+      expect(pick.status).toBe(200);
+      const macCookie = await signInPhone();
+      // Browsers send the Cookie header as UTF-8 bytes; workerd reads them back as these characters.
+      const bytes = (value: string) => Buffer.from(value, "utf8").toString("latin1");
+      for (const space of ["\u2000", "\u00a0", "\u3000", "\ufeff"]) {
+        const lookalike = `${space}${SESSION_COOKIE}=${planted}`;
+        for (const headers of [HTML, {}]) {
+          const page = await fetchRelay(`${app}/x/page`, { headers: { ...headers, cookie: bytes(`${lookalike}; ${cookie}; theme=dark`) } });
+          expect(page.headers.get("x-cloudroom-mac")).toBe(handle);
+          expect(await page.text()).toBe("mac:app:/x/page");
+          // The Mac gets the plain ASCII cookies, never the relay's own or a look-alike its HTTP client would refuse.
+          expect(seen.at(-1)!.headers.cookie).toBe("theme=dark");
+        }
+        const mac = await fetchRelay(`https://${handle}.${BASE}/x/page`, { headers: { ...HTML, cookie: bytes(`${lookalike}; ${macCookie}`) } });
+        expect(await mac.text()).toBe("mac:app:/x/page");
+      }
+      expect(planterAsked.filter((path) => path.startsWith("/x/"))).toEqual([]);
+      // A host holds one cookie of a __Host- name, so a second copy was planted: the relay trusts neither.
+      const twice = `${SESSION_COOKIE}=${planted}; ${cookie}`;
+      expect((await fetchRelay(`${app}/x/page`, { headers: { ...HTML, cookie: twice } })).headers.get("location")).toBe("https://website.test/m");
+      expect((await fetchRelay(`${app}/x/page`, { headers: { cookie: twice } })).status).toBe(401);
+    } finally {
+      planterTunnel.close(1000, "done");
+      website = () => MiniflareResponse.json({ userId: "user-1" });
+    }
+  });
+
+  it("parses cookies as browsers send them, and passes the Mac only plain ASCII ones that aren't the relay's", () => {
+    const [token, other] = ["b".repeat(64), "c".repeat(64)];
+    expect(readCookie(` \t${SESSION_COOKIE} = ${token} \t; theme=dark`, SESSION_COOKIE)).toBe(token);
+    expect(readCookie(`\u2000${SESSION_COOKIE}=${other}; ${SESSION_COOKIE}=${token}`, SESSION_COOKIE)).toBe(token);
+    expect(readCookie("__Host-cloudroom-next=/__share?mac=a&port=1", "__Host-cloudroom-next")).toBe("/__share?mac=a&port=1");
+    // One pass: a trailing-space regex took seconds on long runs of inner spaces, which any visitor can send.
+    const started = performance.now();
+    expect(readCookie(`a${" ".repeat(100_000)}b=1; ${SESSION_COOKIE}=${token}`, SESSION_COOKIE)).toBe(token);
+    expect(performance.now() - started).toBeLessThan(1000);
+    for (const header of [
+      `\u2000${SESSION_COOKIE}=${token}`,
+      `${SESSION_COOKIE}\u3000=${token}`,
+      // A nameless cookie, as Safari sends it, and a part with no "=".
+      `=${SESSION_COOKIE}=${token}`,
+      SESSION_COOKIE,
+      `${SESSION_COOKIE}=${token}; ${SESSION_COOKIE}=${other}`,
+      `${SESSION_COOKIE}=${other}; theme=dark; ${SESSION_COOKIE}=${token}`,
+    ]) {
+      expect(readCookie(header, SESSION_COOKIE)).toBeNull();
+    }
+    const cookie = [
+      `\u00a0${SESSION_COOKIE}=${other}`, `${SESSION_COOKIE}=${token}`, "__Host-cloudroom-signed-out=1", "__Host-cloudroom-home=abc",
+      "__Host-cloudroom-qr-claim=x", "__Host-sid=app", "theme=dark", "a=1", "a=2", "\u00a0__Host-sid=planted", "lang=caf\u00e9", "nameless",
+    ].join("; ");
+    const forwarded = requestForTunnelDo(new Request(`https://${handle}.${BASE}/`, { headers: { cookie } }), null);
+    expect(forwarded.headers.get("cookie")).toBe("__Host-sid=app; theme=dark; a=1; a=2; nameless");
+    expect(forwarded.headers.get(TUNNEL_SESSION_HEADER)).toBe(token);
   });
 
   it("asks a share visitor to sign in for the share, and says when the share is another account's (#1679)", async () => {

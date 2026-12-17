@@ -93,6 +93,7 @@ import {
   createThreadTimelineCache,
 } from "../../services/threads/timeline-cache.js";
 import { createTimelineLatestRowsCache } from "../../services/threads/timeline-latest-rows-cache.js";
+import { forgetLatestTimelineSelections } from "../../services/threads/timeline-selection-memo.js";
 import {
   DEFAULT_MAX_INLINE_OUTPUT_CHARS,
   truncateTimelineResponseOutputs,
@@ -398,12 +399,15 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   const routes = publicApiRoutes.threads;
   const timelineCache = createThreadTimelineCache();
   const timelineLatestRowsCache = createTimelineLatestRowsCache();
+  let timelineInvalidationEpoch = 0;
   deps.hub.onChangedMessage((message) => {
     if (
       message.entity === "thread" &&
       message.changes.includes("history-rewritten")
     ) {
+      timelineInvalidationEpoch += 1;
       clearTimelineOrderingContextCache(deps.db);
+      forgetLatestTimelineSelections(deps.db, message.id);
       timelineCache.invalidateThread(message.id);
       timelineLatestRowsCache.invalidateThread(message.id);
     }
@@ -480,6 +484,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   });
 
   get(routes.timeline, (context, query) => {
+    const readEpoch = timelineInvalidationEpoch;
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const page = parseThreadTimelinePage(query);
     const includeNestedRows = query.includeNestedRows === "true";
@@ -587,7 +592,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       previous === undefined
         ? undefined
         : computeTimelineRowDelta(previous.rows, full.rows);
-    if (liveVersion === 0) {
+    if (liveVersion === 0 && readEpoch === timelineInvalidationEpoch) {
       timelineLatestRowsCache.set(thread.id, paramsKey, {
         maxSeq,
         rows: full.rows,

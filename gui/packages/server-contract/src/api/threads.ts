@@ -869,8 +869,9 @@ export type ThreadArchiveAllResponse = z.infer<
   typeof threadArchiveAllResponseSchema
 >;
 
-/** Newest first, by last update or by creation. Omitted keeps the app's order: project, pinned, created. */
-export const threadListSortSchema = z.enum(["updated", "created"]);
+/** Newest first, by last update or by creation. `id` is ID descending, for paging with `beforeId`. Omitted keeps the
+ *  app's order: project, pinned, created. */
+export const threadListSortSchema = z.enum(["updated", "created", "id"]);
 export type ThreadListSort = z.infer<typeof threadListSortSchema>;
 
 export const threadListQuerySchema = z.object({
@@ -893,6 +894,8 @@ export const threadListQuerySchema = z.object({
   includeMentionableHidden: z.enum(["true", "false"]).optional(),
   limit: z.string().regex(/^\d+$/).optional(),
   offset: z.string().regex(/^\d+$/).optional(),
+  /** With `sort=id`: only threads whose ID sorts before this one, so each page starts where the last ended (#4656). */
+  beforeId: z.string().min(1).optional(),
 });
 export type ThreadListQuery = z.infer<typeof threadListQuerySchema>;
 

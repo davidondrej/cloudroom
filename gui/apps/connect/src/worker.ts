@@ -335,14 +335,34 @@ export function parseVisitorHost(host: string, baseDomain: string): Visitor | nu
   return PORT.test(target) && Number(target) <= 65535 ? { handle, target } : null;
 }
 
-export function readCookie(header: string | null, name: string): string | null {
-  for (const part of (header ?? "").split(";")) {
+/**
+ * A request's cookies, as the browser sent them. Only ASCII spaces and tabs are trimmed, as browsers trim cookie names
+ * (RFC 6265). Never `trim()`: it also strips Unicode spaces, so a page on another cloudroom.run address could set
+ * `\u2000__Host-cloudroom` for the whole domain, and the relay would read it as this host's own `__Host-` cookie.
+ * A part with no "=", or with "=" first, has no name and matches no cookie.
+ */
+function cookieParts(header: string | null): { name: string; value: string; part: string }[] {
+  // One pass from each end. A regex like /[ \t]+$/ rescans long runs of inner spaces: seconds of CPU on a 128 KB header.
+  const trimmed = (text: string) => {
+    let start = 0;
+    let end = text.length;
+    while (start < end && (text[start] === " " || text[start] === "\t")) start++;
+    while (end > start && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+    return text.slice(start, end);
+  };
+  return (header ?? "").split(";").map(trimmed).filter(Boolean).map((part) => {
     const index = part.indexOf("=");
-    if (index !== -1 && part.slice(0, index).trim() === name) {
-      return part.slice(index + 1).trim();
-    }
-  }
-  return null;
+    return index === -1
+      ? { name: "", value: part, part }
+      : { name: trimmed(part.slice(0, index)), value: trimmed(part.slice(index + 1)), part };
+  });
+}
+
+/** This host's cookie `name`. Relay cookies are `__Host-` cookies, which a browser keeps once per host: a second copy was
+ *  planted (a browser bug), so neither counts. */
+export function readCookie(header: string | null, name: string): string | null {
+  const found = cookieParts(header).filter((cookie) => cookie.name === name);
+  return found.length === 1 ? found[0]!.value : null;
 }
 
 export function requestForTunnelDo(
@@ -368,10 +388,12 @@ export function requestForTunnelDo(
   ]) {
     headers.delete(name);
   }
-  const cookie = (headers.get("cookie") ?? "")
-    .split(";")
-    .map((part) => part.trim())
-    .filter((part) => part && ![SESSION_COOKIE, HOME_COOKIE, OFFLINE_COOKIE, PREVIOUS_COOKIE, NEXT_COOKIE].some((name) => part.startsWith(`${name}=`)))
+  // The relay's own cookies (`__Host-cloudroom` and `__Host-cloudroom-*`) stay here. The Mac and its port shares get the
+  // others unchanged, but only plain ASCII ones, as RFC 6265 defines cookies: the Mac's HTTP client refuses characters
+  // past U+00FF and would fail the request, and a look-alike name must not reach an app that trims it.
+  const cookie = cookieParts(headers.get("cookie"))
+    .filter(({ name, part }) => name !== SESSION_COOKIE && !name.startsWith(`${SESSION_COOKIE}-`) && /^[\t\x20-\x7e]*$/.test(part))
+    .map(({ part }) => part)
     .join("; ");
   if (cookie) headers.set("cookie", cookie);
   else headers.delete("cookie");

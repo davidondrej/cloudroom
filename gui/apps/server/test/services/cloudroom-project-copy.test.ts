@@ -13,6 +13,13 @@ import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services
 import { seedHostSession, seedPrimaryHost, seedProjectWithSource } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 
+it("gives a GitHub repo's Cloud clone and loops one URL, whatever the remote's form, without credentials", () => {
+  // The Loops picker shows these as GitHub repos too, so their Cloud loops are not refused as "not on GitHub".
+  const remotes = ["https://github.com/acme/app", "git@github.com:acme/app.git", "ssh://git@github.com/acme/app.git", "https://x-access-token:SECRET@GitHub.com/acme/app/", "http://www.github.com/acme/app"];
+  expect(remotes.map(githubRepository)).toEqual(remotes.map(() => "https://github.com/acme/app"));
+  expect(["https://notgithub.com/acme/app", "https://github.example.com/acme/app", "/Users/me/app", null].map(githubRepository)).toEqual([null, null, null, null]);
+});
+
 it("Teleport to Cloud copies staged, unstaged, and untracked work plus ignored .env files", async () => {
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
   const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args]);
@@ -366,7 +373,7 @@ it("a project folder on this computer decides its repo: its own checkout's origi
     git(app, "remote", "add", "origin", "git@github.com:example/app.git");
     await refreshProjectRemote(deps, here!.project.id);
     expect(saved(here!.project)).toEqual(["git@github.com:example/app.git", null]);
-    expect(await repository(here!.thread)).toBe("https://github.com/example/app.git");
+    expect(await repository(here!.thread)).toBe("https://github.com/example/app");
     // A rename check that looked up the old repo before the fix can't put it back.
     setProjectGithubRepo(deps.db, deps.hub, here!.project.id, { githubRepoId: 1, gitRemoteUrl: "git@github.com:Example/Outer" }, "git@github.com:Example/Outer");
     expect(saved(here!.project)).toEqual(["git@github.com:example/app.git", null]);
@@ -378,7 +385,7 @@ it("a project folder on this computer decides its repo: its own checkout's origi
     // a warm-up sends it, whatever saved it: here a new thread's copy (#2548).
     movedRepos.clear();
     git(app, "remote", "set-url", "origin", "git@github.com:example/split.git");
-    expect(await repository(here!.thread)).toBe("https://github.com/example/split.git");
+    expect(await repository(here!.thread)).toBe("https://github.com/example/split");
     expect(saved(here!.project)).toEqual(["git@github.com:example/split.git", null]);
     await refreshProjectRemote(deps, here!.project.id);
     expect([...movedRepos]).toEqual([here!.project.id]);

@@ -33,6 +33,7 @@ export function createThreadTimelineCache(
   const maxCacheableRows =
     options.maxCacheableRows ?? DEFAULT_MAX_CACHEABLE_ROWS;
   const entries = new Map<string, ThreadTimelineCacheEntry>();
+  let invalidationEpoch = 0;
 
   return {
     getOrBuild(threadId, key, build) {
@@ -43,8 +44,12 @@ export function createThreadTimelineCache(
         return cached.response;
       }
 
+      const buildEpoch = invalidationEpoch;
       const value = build();
-      if (value.rows.length <= maxCacheableRows) {
+      if (
+        buildEpoch === invalidationEpoch &&
+        value.rows.length <= maxCacheableRows
+      ) {
         entries.set(key, { response: value, threadId });
         while (entries.size > maxEntries) {
           const oldest = entries.keys().next().value;
@@ -57,6 +62,7 @@ export function createThreadTimelineCache(
       return value;
     },
     invalidateThread(threadId) {
+      invalidationEpoch += 1;
       for (const [key, entry] of entries) {
         if (entry.threadId === threadId) {
           entries.delete(key);

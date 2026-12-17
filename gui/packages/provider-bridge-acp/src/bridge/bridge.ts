@@ -3865,6 +3865,9 @@ function maintenanceTarget(
     ...(typeof providerOptions?.["acpMinimumVersion"] === "string"
       ? { minimumVersion: providerOptions["acpMinimumVersion"] }
       : {}),
+    ...(typeof providerOptions?.["acpPinnedVersion"] === "string"
+      ? { pinnedVersion: providerOptions["acpPinnedVersion"] }
+      : {}),
   };
 }
 

@@ -10,6 +10,7 @@ import {
   threadScope,
   THREAD_MODEL_SELECTION_OPERATION,
   unofferedModelMessage,
+  type AgentSwitch,
   type AvailableModel,
   type CallerExecutionInputSource,
   type ReasoningLevel,
@@ -52,6 +53,8 @@ interface ResolveThreadExecutionOverrideUpdateArgs {
 
 interface ApplyThreadExecutionOverrideArgs {
   recordModelSelection?: boolean;
+  /** Set when the thread's chat shows the change. */
+  agentSwitch?: AgentSwitch | undefined;
   beforeSave?: (() => void) | undefined;
   thread: Thread;
   patch: ThreadExecutionOverridePatch;
@@ -202,6 +205,7 @@ export async function applyThreadExecutionOverride(
           operationId: createEventId(),
           status: "completed",
           message: `Selected ${patch.model} for the next turn.`,
+          ...(args.agentSwitch ? { metadata: { agentSwitch: args.agentSwitch } } : {}),
         },
       });
     }

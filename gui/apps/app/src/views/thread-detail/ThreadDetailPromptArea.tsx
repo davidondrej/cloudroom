@@ -50,7 +50,8 @@ import {
   usePromptSuggestion,
   type PromptSuggestionAction,
 } from "@/components/promptbox/usePromptSuggestion";
-import { PERSONAL_PROJECT_ID, cloudGitEnvironmentId, isBackgroundCommandTaskType, isMentionableHiddenThread } from "@cloudroom/domain";
+import { appToast } from "@/components/ui/app-toast";
+import { DIRECTOR_TELEPORT_MESSAGE, PERSONAL_PROJECT_ID, cloudGitEnvironmentId, isBackgroundCommandTaskType, isMentionableHiddenThread } from "@cloudroom/domain";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import type {
   ReasoningLevel,
@@ -495,6 +496,7 @@ export function ThreadDetailPromptArea({
   const onVps = isCloud && cloudState.data?.vps === true;
   const cloudPlace = onVps ? "VPS" : CLOUDROOM_CLOUD_PRIMARY;
   const teleport = useTeleportThread(thread.id);
+  const isDirectorThread = isMentionableHiddenThread(thread);
   const canTeleport = canTeleportThread(thread);
   const cloudLocked = useCloudLocked();
   const startTeleport = useCallback(() => cloudLocked ? showCloudSignIn() : teleport.mutate("start"), [cloudLocked, teleport]);
@@ -966,7 +968,7 @@ export function ThreadDetailPromptArea({
     projectId: thread.projectId,
     mentionsProjectId: projectId,
     providerId: selectedProviderId,
-    commandScope: "thread",
+    commandScope: isDirectorThread ? "director" : "thread",
     environmentId: thread.environmentId,
     currentThreadId: thread.id,
     selectedProviderComposerActions,
@@ -977,6 +979,7 @@ export function ThreadDetailPromptArea({
     promptActions: inlinePromptActions,
   } = useComposerTypeahead({
     projectId: thread.projectId,
+    commandScope: isDirectorThread ? "director" : "thread",
     mentionsProjectId: projectId,
     providerId: thread.providerId,
     environmentId: thread.environmentId,
@@ -1715,15 +1718,20 @@ export function ThreadDetailPromptArea({
   );
   const runTeleportCommand = useCallback(
     (draft: PromptDraftState): boolean => {
+      if (draft.text.trim() !== "/teleport" || draft.attachments.length > 0) return false;
+      if (isDirectorThread) {
+        appToast.error(DIRECTOR_TELEPORT_MESSAGE);
+        return true;
+      }
       const start = canTeleportLocal ? startTeleportLocal : canTeleport ? startTeleport : null;
-      if (!start || draft.text.trim() !== "/teleport" || draft.attachments.length > 0) return false;
+      if (!start) return false;
       // Same warning as the menu's "(one way)": cancelling keeps the draft and sends nothing (#4395).
       if (canTeleportLocal && toLocalOneWay && !window.confirm(`Move this thread to Local?\n\n${CURSOR_ONE_WAY}`)) return true;
       promptDraft.clearIfCurrentMatches(draft);
       start();
       return true;
     },
-    [canTeleport, canTeleportLocal, promptDraft, startTeleport, startTeleportLocal, toLocalOneWay],
+    [canTeleport, canTeleportLocal, isDirectorThread, promptDraft, startTeleport, startTeleportLocal, toLocalOneWay],
   );
   const handleBottomComposerSubmit = useCallback(() => {
     if (runCopyCommand(currentPromptDraft) || runTeleportCommand(currentPromptDraft)) return;
@@ -2437,7 +2445,6 @@ export function ThreadDetailPromptArea({
       )),
     [childPendingInteractions],
   );
-  const isDirectorThread = isMentionableHiddenThread(thread);
   // An archived thread has no composer, so its harness and repo show faintly beside the banner instead.
   const archivedContext = useMemo(
     () =>

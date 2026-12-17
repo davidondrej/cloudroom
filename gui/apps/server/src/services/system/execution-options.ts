@@ -9,8 +9,6 @@ import type {
 } from "@cloudroom/server-contract";
 import { type CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import {
-  MODEL_LEVELS,
-  newestModel,
   reasoningEffortsForLevels,
   type AvailableModel,
   type ProviderInfo,
@@ -22,7 +20,6 @@ import {
   callHostRetryableOnlineRpc,
   hostUnavailableReason,
 } from "../hosts/online-rpc.js";
-import { isPublicModel } from "./telemetry.js";
 import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
 import {
   requireConnectedHostSession,
@@ -404,18 +401,6 @@ export async function resolveSystemProviderModels(
   };
 }
 
-/** Streamer mode shows only models the public knows, so never an early-access one: its Claude family must be known,
- *  and no newer than the newest Cloudroom knows. */
-function isShownWhileStreaming({ model }: AvailableModel): boolean {
-  if (!model.startsWith("claude-")) return isPublicModel(model);
-  const id = model.replace(/\[1m\]$/u, "");
-  return MODEL_LEVELS.some(
-    ({ claude, claudeModel }) =>
-      newestModel([id], claude) !== null &&
-      newestModel([claudeModel, id], claude) === claudeModel,
-  );
-}
-
 function buildCustomModel(
   registry: ProviderRegistryService,
   customModel: CustomProviderModel,
@@ -424,6 +409,7 @@ function buildCustomModel(
     id: customModel.model,
     model: customModel.model,
     displayName: customModel.displayName ?? customModel.model,
+    private: true,
     description: "Custom model from config.json",
     supportedReasoningEfforts: reasoningEffortsForLevels(
       getSupportedReasoningLevelsForProvider(registry, customModel.providerId),
@@ -483,8 +469,12 @@ export function appendCustomModels(
 export function resolveSystemExecutionOptions(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsRequest,
+  options?: { omitProviderLoginEnv?: boolean },
 ): Promise<SystemExecutionOptionsResponse> {
-  return resolveExecutionOptions(deps, query, { kind: "picker" });
+  return resolveExecutionOptions(deps, query, {
+    kind: "picker",
+    ...(options?.omitProviderLoginEnv ? { omitProviderLoginEnv: true } : {}),
+  });
 }
 
 export async function restartSystemModelDiscovery(
@@ -520,9 +510,6 @@ async function resolveExecutionOptions(
   query: SystemExecutionOptionsRequest,
   access: ProviderModelCatalogAccess,
 ): Promise<SystemExecutionOptionsResponse> {
-  // Streamer mode hides models from lists people see. A check must still accept them.
-  const streaming =
-    access.kind !== "validation" && getAppSettings(deps.db).streamerMode;
   if (query.providerId === undefined) {
     await deps.providerRegistry.whenRegistrationsSettled();
   } else {
@@ -548,12 +535,22 @@ async function resolveExecutionOptions(
   if (access.kind === "validation" && hostLookupError !== null) {
     throw hostLookupError;
   }
-  const configuredRequestedProvider = query.providerId
-    ? includeRequestedRegisteredProvider(
-        deps,
-        listConfiguredSystemProviderInfos(deps),
-        query.providerId,
-      ).find((provider) => provider.id === query.providerId)
+  const omitProviderLoginEnv =
+    access.kind === "picker" && access.omitProviderLoginEnv === true;
+  const hiddenProviderIds =
+    access.kind === "picker" ? getAppSettings(deps.db).hiddenProviderIds : [];
+  const requestedRegistration = query.providerId
+    ? deps.providerRegistry.get(query.providerId)
+    : null;
+  const canStartEarlyModelLoad =
+    hostId !== null &&
+    requestedRegistration !== null &&
+    requestedRegistration.info.available &&
+    (access.kind !== "picker" ||
+      (requestedRegistration.visibility === "always" &&
+        !hiddenProviderIds.includes(requestedRegistration.info.id)));
+  const configuredRequestedProvider = canStartEarlyModelLoad
+    ? requestedRegistration.info
     : undefined;
   const earlyModelResultPromise =
     hostId !== null && configuredRequestedProvider
@@ -572,22 +569,27 @@ async function resolveExecutionOptions(
     throw error;
   }
   if (access.kind === "picker") {
-    const hidden = getAppSettings(deps.db).hiddenProviderIds;
-    providers = providers.filter((provider) => !hidden.includes(provider.id));
+    providers = providers.filter(
+      (provider) => !hiddenProviderIds.includes(provider.id),
+    );
   }
-  providers = includeRequestedRegisteredProvider(
-    deps,
-    providers,
-    query.providerId,
-  );
+  if (!omitProviderLoginEnv) {
+    providers = includeRequestedRegisteredProvider(
+      deps,
+      providers,
+      query.providerId,
+    );
+  }
   const requestedProvider = query.providerId
     ? providers.find((provider) => provider.id === query.providerId)
     : undefined;
   const modelsProvider =
     earlyModelResultPromise !== null
       ? configuredRequestedProvider
-      : // Match the composer's default: Uncensored is never picked without its gate.
-        (requestedProvider ?? defaultModelsProvider(providers));
+      : omitProviderLoginEnv && query.providerId !== undefined
+        ? requestedProvider
+        : // Match the composer's default: Uncensored is never picked without its gate.
+          (requestedProvider ?? defaultModelsProvider(providers));
 
   const permissionCeiling = getHostPermissionCeiling(deps, hostId);
 
@@ -613,7 +615,7 @@ async function resolveExecutionOptions(
     const { models, selectedOnlyModels } = appendCustomModels(
       deps.providerRegistry,
       {
-        customModels: streaming ? [] : deps.config.customModels,
+        customModels: deps.config.customModels,
         models: [],
         providerId: modelsProvider.id,
         selectedOnlyModels: [],
@@ -656,7 +658,7 @@ async function resolveExecutionOptions(
   const { models, selectedOnlyModels } = appendCustomModels(
     deps.providerRegistry,
     {
-      customModels: streaming ? [] : deps.config.customModels,
+      customModels: deps.config.customModels,
       models: modelResult.models,
       providerId: modelsProvider.id,
       selectedOnlyModels: modelResult.selectedOnlyModels,
@@ -666,10 +668,8 @@ async function resolveExecutionOptions(
   return {
     providers,
     permissionCeiling,
-    models: streaming ? models.filter(isShownWhileStreaming) : models,
-    selectedOnlyModels: streaming
-      ? selectedOnlyModels.filter(isShownWhileStreaming)
-      : selectedOnlyModels,
+    models,
+    selectedOnlyModels,
     modelLoadError: modelResult.modelLoadError,
   };
 }

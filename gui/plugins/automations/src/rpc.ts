@@ -565,7 +565,7 @@ export function createRpcHandlers(
         sdk.cloudroom.claudeAuth().catch(() => null),
         sdk.cloudroom.codexAuth().catch(() => null),
       ]);
-      // Prefer frontier models (Claude Code → Codex → Antigravity); fall back to Uncensored DeepSeek 1214 only if none is ready (ADR 20261215-173216).
+      // Prefer frontier models (Claude Code → Codex → Antigravity); fall back to Uncensored DeepSeek 1214 or built-in Cloudroom only if none is ready (ADR 20261215-173216).
       let preferred: { providerId: string; model: string; reasoningLevel: "high" | "xhigh" };
       if (connected(claude)) {
         preferred = { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
@@ -577,7 +577,9 @@ export function createRpcHandlers(
           ? { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" }
           : ready.has("uncensored")
             ? { providerId: UNCENSORED_DEEPSEEK_1214.providerId, model: UNCENSORED_DEEPSEEK_1214.model, reasoningLevel: "high" }
-            : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
+            : ready.has("cloudroom-agent")
+              ? { providerId: "cloudroom-agent", model: "cloudroom/cloudroom-agent", reasoningLevel: "high" }
+              : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
       }
       const lead = await offeredAgent(
         preferred,

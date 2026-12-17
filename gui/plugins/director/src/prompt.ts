@@ -335,6 +335,11 @@ export function buildPing(input: {
 export const WELCOME_ONLY = "\n\nDo nothing else: run no commands and touch no thread.";
 export const WELCOME_THEN = "\n\nThen handle this first ping:\n\n";
 
+/** Put before the first message after a switch to a new session, which is told to read the whole chat (ADR 0211). A
+ *  Director's chat runs for weeks, and its lessons and focus are sent again anyway. */
+export const NEW_SESSION =
+  "[Director] You just took over this chat from another model. The latest messages above are enough to start. Don't read the whole conversation file: search it only when you need something older.\n\n";
+
 /** Put before the next message when the user edited the role: no harness re-reads a system prompt mid-session. */
 export const roleChange = (role: string) =>
   `[Director] The user changed your role. From now on follow this one, not the earlier one:\n\n${role}\n\n---\n\n`;

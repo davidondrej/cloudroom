@@ -15,6 +15,7 @@ interface TimelineGroupingContext {
 }
 
 interface TimelineGroupingContextArgs {
+  dataVersion?: number;
   maxSeq: number;
   sequenceStart: number;
   threadId: string;
@@ -105,7 +106,7 @@ export function getTimelineGroupingContext(
   }
   const key = JSON.stringify([args.threadId, args.sequenceStart]);
   const generation = getThreadEventRewriteGeneration(args.threadId);
-  const dataVersion = getDatabaseDataVersion(db);
+  const dataVersion = args.dataVersion ?? getDatabaseDataVersion(db);
   const entries = (cache.get(key) ?? []).filter(
     (entry) =>
       entry.generation === generation && entry.dataVersion === dataVersion,

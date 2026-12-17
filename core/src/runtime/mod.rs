@@ -123,6 +123,11 @@ pub struct Model {
     pub hidden: bool,
 }
 
+/// Model IDs a session start accepts. The limit is in UTF-8 bytes.
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
 /// A model ID's family, version and 1M flag: `gpt-6.2-astra`, `gemini-4-neon`, `claude-opus-5-5[1m]`, or a bare `astra`
 /// (no version). A Claude ID's date is not part of its version.
 fn family(id: &str) -> Option<(&str, Vec<u32>, bool)> {

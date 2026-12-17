@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   encodeClientTurnRequestIdNumber,
   LOCAL_WORKFLOW_TASK_TYPE,
@@ -22,6 +22,9 @@ import {
 import type { ThreadTimelinePageRequest } from "../../../src/services/threads/timeline-pagination.js";
 import {
   countTimelineSelectionMemoEntries,
+  forgetLatestTimelineSelections,
+  lookupLatestTimelineSelection,
+  rememberLatestTimelineSelection,
   TIMELINE_SELECTION_MEMO_MAX_ENTRIES,
 } from "../../../src/services/threads/timeline-selection-memo.js";
 import { createTestProviderRegistry } from "../../helpers/provider-registry.js";
@@ -714,6 +717,32 @@ describe("latest timeline selection memo", () => {
     expect(rebuilt).toBeGreaterThan(SEEDS * 15);
   }, 120_000);
 
+  it("reads the append range only when the latest sequence advances", () => {
+    withTestThread((testThread) => {
+      const args = latestArgs("default");
+      append(testThread, [
+        ...startTurn(initialState()),
+        messageStarted("turn-1", "message-1"),
+      ]);
+      expectWarmEqualsCold(testThread, args, "initial");
+      const prepare = vi.spyOn(testThread.db.$client, "prepare");
+      const range = expect.stringContaining(
+        '"sequence" > ? and "events"."sequence" <= ?',
+      );
+      try {
+        const same = expectWarmEqualsCold(testThread, args, "unchanged");
+        expect(selectionWasReused(same.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(range);
+
+        append(testThread, [messageDelta("turn-1", "message-1", "Hello")]);
+        expectWarmEqualsCold(testThread, args, "appended");
+        expect(prepare).toHaveBeenCalledWith(range);
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+  });
+
   it("reuses the selection for root deltas and plain items, and rebuilds for tool calls", () => {
     withTestThread((testThread) => {
       const args = latestArgs("default");
@@ -876,6 +905,34 @@ describe("latest timeline selection memo", () => {
       expectWarmEqualsCold(testThread, args, "late started");
     });
   });
+
+  it.each([
+    { row: messageDelta("turn-1", "message-1", "after\n"), reuse: true },
+    { row: planStepsRow("turn-1", "plan", "Ship it"), reuse: false },
+  ])(
+    "checks a concurrent $row.type append on the next refresh",
+    ({ row, reuse }) => {
+      withTestThread((testThread) => {
+        const maxSeq = append(testThread, [
+          ...startTurn(initialState()),
+          messageStarted("turn-1", "message-1"),
+          messageDelta("turn-1", "message-1", "before\n"),
+        ]);
+        const args = latestArgs("default");
+        const initial = expectWarmEqualsCold(testThread, args, "initial");
+        append({ db: testThread.coldDb, thread: testThread.thread }, [row]);
+        const lagging = expectWarmEqualsCold(
+          testThread,
+          { ...args, maxSeq },
+          "lagging",
+        );
+        expect(lagging.response).toEqual(initial.response);
+        const head = expectWarmEqualsCold(testThread, args, "head");
+        expect(head.response.maxSeq).toBe(maxSeq + 1);
+        expect(selectionWasReused(head.profile)).toBe(reuse);
+      });
+    },
+  );
 
   it("keeps the live selection when an earlier snapshot is requested", () => {
     withTestThread((testThread) => {
@@ -1104,6 +1161,72 @@ describe("latest timeline selection memo", () => {
       append(testThread, [messageDelta("turn-1", "message-2", "three")]);
       const rewritten = expectWarmEqualsCold(testThread, args, "rewritten");
       expect(selectionWasReused(rewritten.profile)).toBe(false);
+    });
+  });
+
+  it("forgets only the invalidated thread and ignores a late in-flight remember", () => {
+    withTestThread((testThread) => {
+      const args = latestArgs("default");
+      const sibling: TestThread = {
+        ...testThread,
+        thread: createThread(testThread.db, noopNotifier, {
+          projectId: testThread.projectId,
+          providerId: "codex",
+          status: "active",
+        }),
+      };
+      const maxSeq = append(testThread, [
+        ...startTurn(initialState()),
+        messageStarted("turn-1", "message-1"),
+      ]);
+      append(sibling, [
+        ...startTurn(initialState()),
+        messageStarted("turn-1", "sibling-message"),
+      ]);
+      expectWarmEqualsCold(sibling, args, "sibling warm");
+
+      const memoArgs = {
+        behindHead: false,
+        epochSequenceStart: 0,
+        eventBudget: args.eventBudget,
+        excludeDiagnosticEvents: !args.includeDiagnosticOperations,
+        maxInlineOutputChars: 16_000,
+        maxSeq,
+        page: args.page,
+        threadId: testThread.thread.id,
+      };
+      const inFlight = lookupLatestTimelineSelection(testThread.db, memoArgs);
+      expect(inFlight.selection).toBeNull();
+
+      forgetLatestTimelineSelections(testThread.db, testThread.thread.id);
+      rememberLatestTimelineSelection(testThread.db, memoArgs, inFlight, {
+        anchors: [],
+        budgetFloorDefined: false,
+        count: 1,
+        fetchedTurnIds: new Set(["turn-1"]),
+        selection: {
+          contextOnlyInterruptionSequences: new Set(),
+          knownHasOlderSegments: null,
+          orderingBoundarySequence: null,
+          ownedSequenceEnd: maxSeq + 1,
+          ownedSequenceStart: 0,
+          paginationPage: args.page,
+          responsePageKind: "latest",
+          rows: [],
+          strategy: "full",
+        },
+      });
+      expect(countTimelineSelectionMemoEntries(testThread.db)).toBe(1);
+      expect(
+        selectionWasReused(
+          expectWarmEqualsCold(testThread, args, "rebuilt cleanly").profile,
+        ),
+      ).toBe(false);
+      expect(
+        selectionWasReused(
+          expectWarmEqualsCold(sibling, args, "sibling reused").profile,
+        ),
+      ).toBe(true);
     });
   });
 

@@ -27,6 +27,7 @@ import {
   reorderProject,
   updateProject,
   updateProjectSource,
+  setProjectGitRemoteUrlIfMissing,
   setProjectHidden,
   type ReorderProjectResult,
 } from "@cloudroom/db";
@@ -97,7 +98,7 @@ import {
   beginProjectDeletion,
   requestProjectDeletionAdvance,
 } from "../services/projects/project-deletion.js";
-import { projectRemote } from "../services/cloudroom/project-copy.js";
+import { cloudRepository, projectRemote, remoteKey } from "../services/cloudroom/project-copy.js";
 import { deleteProjectFromCloud, syncProjectToCloud } from "../services/cloudroom/project-sync.js";
 import { stopSharingDeleted } from "../services/cloudroom/shares.js";
 import { cloudroom, isCloudThread } from "../services/cloudroom/commands.js";
@@ -518,7 +519,22 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
 
   patch(routes.update, async (context, payload) => {
     const projectId = context.req.param("id");
-    requirePublicStandardProject(deps.db, projectId);
+    const project = requirePublicStandardProject(deps.db, projectId);
+    // Only fills a missing remote: a saved one follows the folder's origin (#2548, #4657).
+    if (payload.gitRemoteUrl !== undefined) {
+      // Only what Cloud can clone, in the form it clones: never a path, an option or another transport.
+      const remote = cloudRepository(stripGitUrlCredentials(payload.gitRemoteUrl));
+      // The saved form must parse too: a long GitLab SCP remote grows past the parser's limit once normalized.
+      if (!remote || !cloudRepository(remote)) {
+        throw new ApiError(400, "invalid_request", "Use a GitHub or GitLab.com repository URL, like https://github.com/owner/repo.");
+      }
+      const saved = project.gitRemoteUrl ?? setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, projectId, remote)?.gitRemoteUrl ?? null;
+      // Same repo only when the saved remote parses too; remoteKey then only folds case and `.git`.
+      const savedRepository = saved === null ? null : cloudRepository(stripGitUrlCredentials(saved));
+      if (savedRepository === null || remoteKey(savedRepository) !== remoteKey(remote)) {
+        throw new ApiError(409, "invalid_request", "This project already has a different Git remote. To change it, change the origin of its folder.");
+      }
+    }
     if (payload.hidden !== undefined) {
       setProjectHidden(deps.db, deps.hub, projectId, payload.hidden);
     }

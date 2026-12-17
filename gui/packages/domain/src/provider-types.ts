@@ -51,6 +51,8 @@ export const availableModelSchema = z.object({
   serviceTiers: z.array(serviceTierSchema).optional(),
   /** True when this model runs on a local inference server (Ollama, LM Studio, llama.cpp, vLLM, MLX). */
   localOnly: z.boolean().optional(),
+  /** True for the user's own model from config.json. */
+  private: z.boolean().optional(),
   /** Optional total parameter count label shown right-aligned in faint neutral gray (e.g. `2.8T`, `552B`). */
   parameterCount: z.string().min(1).optional(),
   /** Optional hover-card specs & Cloud Credits pricing shown in the model picker. */

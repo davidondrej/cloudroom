@@ -1029,7 +1029,7 @@ describe("PromptBoxInternal controlled value sync", () => {
         expect(getPromptEditorElement()).toBeInstanceOf(HTMLElement),
       );
       expect(screen.queryByText("Tab to accept")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Tap to use" }));
+      fireEvent.click(screen.getByRole("button", { name: "Space to accept" }));
 
       await waitFor(() =>
         expect(getPromptEditorElement().textContent).toBe("Run the tests"),
@@ -1055,7 +1055,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       expect(
         screen.queryByRole("button", { name: "Tab to accept" }),
       ).toBeNull();
-      expect(screen.queryByText("Tap to use")).toBeNull();
+      expect(screen.queryByText("Space to accept")).toBeNull();
     } finally {
       restoreMatchMedia();
     }

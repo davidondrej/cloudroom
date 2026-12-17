@@ -86,7 +86,7 @@ export interface CloudBootstrap {
 }
 
 type CloudModel = { model: string; reasoning_levels: string[] };
-export type CloudModels = Record<string, CloudModel[]>;
+export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi", CloudModel[]>> & { connected?: string[] };
 
 /** Supplement a saved picker without losing its labels, default or newer local models. */
 export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel = "high", saved: AvailableModel[] = []): AvailableModel[] {

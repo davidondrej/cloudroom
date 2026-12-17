@@ -1,4 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { buildAutomationEditThreadPrompt } from "@cloudroom/shared-ui/resource-edit-prompt";
@@ -56,7 +57,9 @@ import { ScanCard } from "./scan-card";
 import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
+  newCopySettings,
   offeredAgent,
+  type CloudLoopRow,
   type LoopTemplate,
   type LoopTemplatesCatalog,
 } from "./templates";
@@ -88,6 +91,7 @@ const lastLoaded: {
   review: ReviewResponse | null;
   plan: string | null | undefined;
   projects: TemplateProject[] | null;
+  hiddenProjects: TemplateProject[];
   usage: TemplateUsage | undefined;
   catalog: LoopTemplatesCatalog;
 } = {
@@ -95,6 +99,7 @@ const lastLoaded: {
   review: null,
   plan: undefined,
   projects: null,
+  hiddenProjects: [],
   usage: undefined,
   catalog: BUNDLED_LOOP_TEMPLATES_CATALOG,
 };
@@ -486,6 +491,7 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
   const navigate = useRoomNavigate();
   const { providers } = useProviders();
   const [projects, setProjects] = useState(lastLoaded.projects);
+  const [hiddenProjects, setHiddenProjects] = useState(lastLoaded.hiddenProjects);
   const [plan, setPlan] = useState(lastLoaded.plan);
   const [usage, setUsage] = useState(lastLoaded.usage);
   const [catalog, setCatalog] = useState(lastLoaded.catalog);
@@ -542,9 +548,11 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
   }, [rpc, planAsked]);
   useEffect(() => {
     let cancelled = false;
-    sdk.projects.list().then(
-      (list) => {
-        lastLoaded.projects = list
+    // Hidden projects' loops keep running, so the views still name them; only visible ones are offered to add to.
+    // A failed hidden list only costs those names.
+    Promise.all([sdk.projects.list(), sdk.projects.list({ hidden: true }).catch(() => [])]).then(
+      ([list, hidden]) => {
+        const toTemplateProjects = (items: typeof list) => items
           .filter((project) => project.id !== PERSONAL_PROJECT_ID)
           .map((project) => ({
             id: project.id,
@@ -554,17 +562,24 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
                 project.sources.find((source) => source.isDefault) ??
                 project.sources[0]
               )?.path ?? null,
-            github:
-              project.gitRemoteUrl
-                ?.trim()
-                .match(
-                  /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i,
-                )?.[1] ?? null,
+            github: parseGithubRemote(project.gitRemoteUrl),
           }))
           .sort((a, b) => a.name.localeCompare(b.name));
-        if (!cancelled) setProjects(lastLoaded.projects);
+        lastLoaded.projects = toTemplateProjects(list);
+        // An older server (or the phone's Mac-off one) ignores `hidden` and answers with the visible list.
+        const visibleIds = new Set(list.map((project) => project.id));
+        lastLoaded.hiddenProjects = toTemplateProjects(hidden.filter((project) => !visibleIds.has(project.id)));
+        if (cancelled) return;
+        setProjects(lastLoaded.projects);
+        setHiddenProjects(lastLoaded.hiddenProjects);
       },
-      () => !cancelled && setProjects([]),
+      () => {
+        lastLoaded.hiddenProjects = [];
+        if (!cancelled) {
+          setProjects([]);
+          setHiddenProjects([]);
+        }
+      },
     );
     return () => {
       cancelled = true;
@@ -667,11 +682,22 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
         JSON.stringify(shown(t, id)) !== JSON.stringify(choices(t, id))))) {
         throw new Error("Connected agents changed. Check the selection and try again.");
       }
-      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      // A repo added later runs on the schedule and priority of the template's other copies (newCopySettings). Both
+      // lists are read now, not taken from the panel, which may be loading or older than an edit made elsewhere.
+      // A list that can't be read counts as empty.
+      const [local, cloud] = await Promise.all([
+        rpc.call("automations_overview").then(o => o.automations.map(entry => entry.automation), () => []),
+        rpc.call("cloud_automations", { action: "list" }).then(
+          r => (r as { automations?: CloudLoopRow[] }).automations ?? [], () => []),
+      ]);
+      const settings = new Map(batch.map(template => [template.id, newCopySettings(template, {
+        local, cloud, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      })]));
       const create = async (template: LoopTemplate, projectId: string) => {
         const { agent, permissionMode } = choices(template, projectId);
+        const { cron, priority, timezone } = settings.get(template.id)!;
         if (target === "cloud" && !template.localOnly) {
-          const { name, prompt, cron, priority, ifChanged, backoff, maxInterval, secrets } = template;
+          const { name, prompt, ifChanged, backoff, maxInterval, secrets } = template;
           const created = await rpc.call("cloud_template_add", {
             projectId, name, prompt, cron, priority, timezone, ...agent, ifChanged, backoff, maxInterval,
             ...(secrets ? { secrets: [...secrets] } : {}),
@@ -680,7 +706,7 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
           saved = true;
           return firstRun(rpc.call("cloud_automations", { action: "run", id }));
         }
-        const loop = localTemplateInput(template, agent, projectId, permissionMode, timezone);
+        const loop = localTemplateInput({ ...template, cron, priority }, agent, projectId, permissionMode, timezone);
         const created = await rpc.call("automations_create", loop);
         saved = true;
         return firstRun(rpc.call("automations_run", { projectId, automationId: created.id }));
@@ -707,6 +733,7 @@ function useTemplates(onAdded: () => void, pausedCloud: boolean, pausedLocal: bo
   }, [navigate]);
   return {
     projects,
+    hiddenProjects,
     catalog,
     preview,
     loginVersion,

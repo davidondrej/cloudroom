@@ -50,7 +50,7 @@ const commandHandlers = vi.hoisted(
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
-    system: { executionOptions: vi.fn(), providerStates: vi.fn() },
+    system: { executionOptions: vi.fn(async () => ({ providers: [], models: [], selectedOnlyModels: [] })), providerStates: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
     terminals: { create: vi.fn(), close: vi.fn(async () => undefined) },
   },

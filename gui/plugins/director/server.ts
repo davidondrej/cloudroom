@@ -23,7 +23,7 @@ import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReached
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, focusThreads, mergeSeen, pruneSeen } from "./src/pick.js";
-import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
+import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, ownCount, parseScanProposal, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
@@ -59,6 +59,12 @@ const OFFER_COOLDOWN_MS = 60 * 60_000;
 const MODELS_MS = 10 * 60_000;
 /** How long learning mode waits for the user's answer before moving on. */
 const ANSWER_WAIT_MS = 24 * 60 * 60_000;
+/** Below this, a new model just gets the full chat: a summary would hardly be shorter than its own instructions. */
+const SUMMARY_MIN_TOKENS = 50_000;
+/** A summary not back by then lost its end (say, to a restart), so the settings stop showing it. */
+const SUMMARY_MAX_MS = 10 * 60_000;
+/** Cloud harnesses that change model inside their session (Core's `set_model`). The others start a new one (ADR 0211). */
+const CLOUD_SAME_SESSION = new Set(["claude-code", "acp-hermes-agent"]);
 
 /** Full Director settings. Keep fields free of `.default(...)`: `directorRpc.save` uses `.partial()`, and Zod 4 still applies inner defaults to omitted keys. */
 export const configSchema = z.object({
@@ -137,10 +143,25 @@ const compactStateSchema = z.object({
   threadId: z.string(),
   attentionAt: z.number(),
   pending: z.boolean(),
+  /** When the one in flight began, so a late idle event from the turn before is never taken for its end. */
+  startedAt: z.number().optional(),
+  /** The thread's last event then. */
+  seq: z.number().optional(),
   wasRead: z.boolean().default(false),
   failures: z.number().int().nonnegative().default(0),
   failedAttentionAt: z.number().nullable().default(null),
 });
+
+/** The user picked another model for the Director (ADR 20261216-234100). `summarize`: the old one is summing the chat up.
+ *  Then what the new one starts from: that summary, the latest messages (a new session) or the full chat. */
+const handoverSchema = z.object({
+  step: z.enum(["summarize", "summary", "recent", "full"]),
+  at: z.number(),
+  /** Context used, in percent: before the summary, and after it once known. */
+  percent: z.number(),
+  left: z.number().nullable(),
+});
+type Handover = z.infer<typeof handoverSchema>;
 
 const stateSchema = z.object({
   threadId: z.string().nullable(),
@@ -176,8 +197,10 @@ const stateSchema = z.object({
   }).nullable().default(null),
   /** Tracks auto-compaction checks, in-flight compactions, and failures so compaction never loops or wedges. */
   compact: compactStateSchema.nullable().default(null),
-  /** True when an agent switch in settings is waiting for a busy Director turn to finish. */
+  /** True while the agent in settings is not on the thread yet: a new session waits for a busy Director turn, or the switch failed. */
   pendingAgentSync: z.boolean().default(false),
+  /** The model change in progress or just done; null once the new model runs. */
+  handover: handoverSchema.nullable().catch(null).default(null),
   /** Milestones (10, 20) where the early-graduation card was already offered in chat. */
   offeredMilestones: z.array(z.number().int().positive()).max(10).default([]),
   /** Keys of early-graduation inline cards dismissed by clicking "Keep asking". */
@@ -219,8 +242,9 @@ const viewSchema = z.object({
   /** True while probing authenticated harnesses for an initial default agent. */
   resolvingAgent: z.boolean().default(false),
   creditOffer: z.object({ name: z.string(), agent: agentSpecSchema }).optional(),
-  /** True when a harness switch is queued until the Director's current turn finishes. */
+  /** True while a picked agent is not on the thread yet. */
   switchingAgent: z.boolean().default(false),
+  handover: handoverSchema.nullable().default(null),
   /** Recent scan proposals shown as inline cards in the Director's thread. */
   scans: scansMapSchema,
   /** Early-graduation cards dismissed by clicking "Keep asking". */
@@ -340,7 +364,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   }
   let config = mergeConfig(DEFAULTS, stored);
   let state: State = stateSchema
-    .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, fallbackThreadId: null, migratingFromThreadId: null, migrateRetryAt: 0, scanPending: null, compact: null, pendingAgentSync: false, offeredMilestones: [], modeDismissed: [], synced: null, activeAgent: null, limitedAgents: {} })
+    .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, fallbackThreadId: null, migratingFromThreadId: null, migrateRetryAt: 0, scanPending: null, compact: null, pendingAgentSync: false, handover: null, offeredMilestones: [], modeDismissed: [], synced: null, activeAgent: null, limitedAgents: {} })
     .parse(await kv.get<unknown>("state"));
   let scans: Record<string, ScanRecord> = scansMapSchema.catch({}).parse((await kv.get<unknown>("scans")) ?? {});
   const parsedUpskill = upskillStateSchema.safeParse(await kv.get<unknown>("upskill"));
@@ -435,6 +459,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const base: Config = { ...config };
       if (!("mode" in remote.config)) delete base.mode;
       config = mergeConfig(base, remote.config);
+      if (agentKey(base.agent) !== agentKey(config.agent)) switchingFrom = base.agent;
       needsAgent = false;
       await saveConfig(remote.configUpdatedAt);
       await kv.set("agentSet", true);
@@ -665,27 +690,72 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 
   /** Non-zero while `apply()` is pushing a settings agent change, so composer sync never overwrites it. */
   let syncingAgent = 0;
+  /** Another computer picked a new model: what the thread still runs until that computer's switch lands. */
+  let switchingFrom: AgentSpec | null = null;
+
+  type DirectorThread = NonNullable<Awaited<ReturnType<typeof director>>>;
+  /** True when `target` keeps the thread's session, and so its context. */
+  const sameSession = (live: DirectorThread, target: AgentSpec) =>
+    live.providerId === target.providerId && (live.executionTarget !== "cloud" || CLOUD_SAME_SESSION.has(live.providerId));
+
+  /** The compaction this app started on the thread and has not seen end. */
+  const compactingOn = (live: DirectorThread) => (state.compact?.threadId === live.id && state.compact.pending ? state.compact : null);
+
+  /** The model change in progress, or done with no turn since: one that ended while this app was away used it up. */
+  function handoverOf(live: DirectorThread): Handover | null {
+    const { handover } = state;
+    if (handover === null) return null;
+    const current = handover.step === "summarize"
+      ? live.status !== "error" && Date.now() - handover.at < SUMMARY_MAX_MS
+      : live.latestAttentionAt <= handover.at;
+    return current ? handover : null;
+  }
+
+  /** The summary the old `model` writes before `target` takes over, for `flushPendingAgentSync` to start. Null when it is
+   *  not worth it, that model can't, or it is written already: nothing ran since. Call inside `inTurn`. */
+  async function owedSummary(live: DirectorThread, model: string | undefined, target: AgentSpec): Promise<Handover | null> {
+    if (handoverOf(live) || !model || live.status !== "idle" || !sameSession(live, target)) return null;
+    const failures = state.compact?.threadId === live.id ? state.compact.failures : 0;
+    if (!config.autoCompact || unsupportedCompact.has(live.providerId) || failures >= MAX_COMPACT_FAILURES) return null;
+    // A mistyped model must fail now, not after the summary.
+    const models = modelList(target.providerId) ??
+      (await room.sdk.system.executionOptions({ providerId: target.providerId, signal: AbortSignal.timeout(10_000) }).catch(() => null))?.models;
+    if (!models?.some((each) => each.model === target.model || each.id === target.model)) return null;
+    const [{ usage }, status] = await Promise.all([
+      room.sdk.threads.context({ threadId: live.id }).catch(() => ({ usage: null })),
+      cloudStatus(),
+    ]);
+    if (usage === null || usage.usedTokens < SUMMARY_MIN_TOKENS) return null;
+    if (live.executionTarget === "cloud" && !cloudAvailable(status)) return null;
+    // At its limit it can't write one.
+    const now = Date.now(), { blocked } = await agentAvailability(now, "100", status);
+    if (blocked({ ...target, model })) return null;
+    return { step: "summarize", at: now, percent: contextPercent(usage) ?? 0, left: null };
+  }
 
   /** Apply `target` to the live Director thread in place (ADR 0211). Returns the state patch to commit.
-   *  Call inside `inTurn`. Defers a harness switch while the Director is mid-turn. */
+   *  Call inside `inTurn`. A new session waits for the Director's turn to end; the same one runs the new model from its
+   *  next turn. `picked`: the user chose it, so an idle old model sums the chat up first (ADR 20261216-234100). A failover
+   *  never does: the old model is at its limit. */
   async function syncThreadAgent(
     live: Awaited<ReturnType<typeof director>>,
     target: Config["agent"],
     targetRole: string,
-    resume = false,
+    { resume = false, picked = false }: { resume?: boolean; picked?: boolean } = {},
   ): Promise<{ deferred: boolean; statePatch: Partial<State>; resent?: boolean }> {
-    if (live === null) {
-      return { deferred: false, statePatch: state.pendingAgentSync ? { pendingAgentSync: false } : {} };
-    }
+    const wait = { deferred: true, statePatch: { pendingAgentSync: true } };
+    const noChange = { deferred: false, statePatch: state.pendingAgentSync ? { pendingAgentSync: false } : {} };
+    if (live === null) return noChange;
     const providerChanged = live.providerId !== target.providerId;
-    if (providerChanged && live.status !== "idle" && live.status !== "error") {
-      return { deferred: true, statePatch: { pendingAgentSync: true } };
-    }
     const current = await room.sdk.threads.defaultExecutionOptions({ threadId: live.id }).catch(() => null);
     const modelChanged = providerChanged || current?.model !== target.model;
     const effortChanged = providerChanged || current?.reasoningLevel !== target.reasoningLevel;
-    if (!providerChanged && !modelChanged && !effortChanged) {
-      return { deferred: false, statePatch: state.pendingAgentSync ? { pendingAgentSync: false } : {} };
+    if (!modelChanged && !effortChanged) return noChange;
+    const newSession = modelChanged && !sameSession(live, target);
+    if (newSession && live.status !== "idle" && live.status !== "error") return wait;
+    if (modelChanged && picked) {
+      const handover = await owedSummary(live, current?.model, target);
+      if (handover) return { deferred: true, statePatch: { pendingAgentSync: true, handover } };
     }
     // Refresh the account meter before a harness switch so the new session's instructions match.
     if (providerChanged) await learned();
@@ -700,16 +770,20 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     try {
       resent = Boolean((await room.sdk.threads.update(update))?.resend);
     } catch (error) {
-      if (providerChanged && /wait until the agent finishes|thread_busy/i.test(message(error))) {
-        return { deferred: true, statePatch: { pendingAgentSync: true } };
-      }
+      if (modelChanged && /wait until|thread_busy/i.test(message(error))) return wait;
       throw error;
     }
-    // After a harness switch, the new harness's first turn reads `room.agents.contributeInstructions` with the current role
-    // and starts a fresh native session, so reset role tracking and auto-compact's checked turn marker.
+    // Another pick before the new model's first turn starts from the same summary or messages.
+    const kept = newSession ? null : handoverOf(live);
+    const handover: State["handover"] = picked
+      ? (kept ?? { step: newSession ? "recent" : "full", at: Date.now(), percent: 0, left: null })
+      : null;
+    // A new session's first turn reads `room.agents.contributeInstructions` with the current role and knows no lessons,
+    // so reset role tracking, what was sent, and auto-compact's checked turn marker.
     const statePatch: Partial<State> = {
       pendingAgentSync: false,
-      ...(providerChanged
+      ...(modelChanged ? { handover } : {}),
+      ...(newSession
         ? {
             role: targetRole,
             spawnRole: targetRole,
@@ -734,6 +808,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (live.executionTarget === "cloud" && state.fallbackThreadId && Date.now() < cloudFailedUntil) return;
     const opts = await room.sdk.threads.defaultExecutionOptions({ threadId: live.id }).catch(() => null);
     if (!opts?.model) return;
+    if (switchingFrom && agentKey(switchingFrom) === agentKey({ providerId: live.providerId, model: opts.model })) return;
+    switchingFrom = null;
     const active = effectiveAgent();
     const parsedLevel = reasoningLevelSchema.safeParse(opts.reasoningLevel);
     const reasoningLevel = parsedLevel.success ? parsedLevel.data : active.reasoningLevel;
@@ -751,12 +827,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       reasoningLevel,
       ...(providerChanged || config.agent.serviceTier === undefined ? {} : { serviceTier: config.agent.serviceTier }),
     };
+    const newSession = providerChanged || (opts.model !== config.agent.model && !sameSession(live, nextAgent));
     needsAgent = false;
     config = { ...config, agent: nextAgent };
     await saveConfig();
     await kv.set("agentSet", true);
-    const clearActive = state.activeAgent !== null ? { activeAgent: null } : {};
-    if (providerChanged) {
+    const clearActive = { ...(state.activeAgent !== null ? { activeAgent: null } : {}), ...(state.handover !== null ? { handover: null } : {}) };
+    if (newSession) {
       await setState({
         ...clearActive,
         role: config.role,
@@ -771,18 +848,16 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           failedAttentionAt: null,
         },
       });
-    } else if (state.activeAgent !== null) {
-      await setState(clearActive);
     } else {
-      room.realtime.publish(CHANGED, { at: Date.now() });
+      await setState(clearActive);
     }
     void pushToCloud({
       config: cloudConfig(),
       configUpdatedAt,
       pingEnabled: config.ping,
       nextPingAt: state.nextAt,
-      ...(providerChanged || state.activeAgent !== null
-        ? { state: { ...(providerChanged ? { synced: null } : {}), activeAgent: null } }
+      ...(newSession || state.activeAgent !== null
+        ? { state: { ...(newSession ? { synced: null } : {}), activeAgent: null } }
         : {}),
     });
   }
@@ -791,9 +866,21 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   async function flushPendingAgentSync<T extends Awaited<ReturnType<typeof director>>>(live: T): Promise<{ live: T; deferred: boolean }> {
     const target = effectiveAgent();
     if (live === null || (!state.pendingAgentSync && live.providerId === target.providerId)) return { live, deferred: false };
-    const { deferred, statePatch } = await syncThreadAgent(live, target, config.role);
+    if (state.handover?.step === "summarize" && !compactingOn(live)) {
+      // The old model starts on its summary, and the new one is set right behind it, so whatever the user sends
+      // meanwhile waits for the new one. When it can't start, the new model gets the full chat.
+      const { handover } = state;
+      const started = live.status === "idle" && sameSession(live, target) && (await startCompact(live));
+      if (!started) await setState({ handover: { ...handover, step: "full", at: Date.now() } });
+    }
+    const { deferred, statePatch } = await syncThreadAgent(live, target, config.role, { picked: true }).catch(async (error) => {
+      // Already saved in the settings, so it stays queued for the next turn or ping, and the settings say why.
+      await setState({ handover: null, last: { at: Date.now(), text: `Couldn't switch to ${target.model}: ${message(error)}` } });
+      throw error;
+    });
     if (Object.keys(statePatch).length > 0) await setState(statePatch);
     if (statePatch.synced === null) void pushToCloud({ state: { synced: null } });
+    if (statePatch.handover?.step === "summarize" && deferred) return flushPendingAgentSync(live);
     return { live: (deferred ? live : ((await director().catch(() => null)) ?? live)) as T, deferred };
   }
 
@@ -891,6 +978,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       subject: null,
       synced: null,
       pendingAgentSync: false,
+      handover: null,
       compact: { threadId: spawned.id, attentionAt: spawned.latestAttentionAt, pending: false, wasRead: false, failures: 0, failedAttentionAt: null },
     });
     if (target === "cloud") {
@@ -977,7 +1065,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       const { model, reasoningLevel, serviceTier } = active;
       const text = resolvePayload(payload, live.id, live.status === "error");
-      const input = state.role === role ? text : roleChange(role) + text;
+      const input = (state.handover?.step === "recent" ? NEW_SESSION : "") + (state.role === role ? text : roleChange(role) + text);
       try {
         const at = Date.now();
         await room.sdk.threads.send({ threadId: live.id, mode: "auto", model, reasoningLevel, serviceTier, input: [{ type: "text", text: input, mentions: [] }] });
@@ -1019,6 +1107,68 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const unsupportedCompact = new Set<string>();
   const MAX_COMPACT_FAILURES = 2;
 
+  /** Compact the idle thread. Its end comes back as an idle or failed event. False when it couldn't start. */
+  async function startCompact(live: DirectorThread, { failures = 0, failedAttentionAt = null }: { failures?: number; failedAttentionAt?: number | null } = {}): Promise<boolean> {
+    const compact = { threadId: live.id, attentionAt: live.latestAttentionAt, failures, failedAttentionAt };
+    const wasRead = (live.lastReadAt ?? 0) >= live.latestAttentionAt;
+    const [last] = await room.sdk.threads.events.list({ threadId: live.id, order: "desc", limit: "1" }).catch(() => []);
+    await setState({ compact: { ...compact, pending: true, wasRead, startedAt: Date.now(), seq: last?.seq } });
+    try {
+      await room.sdk.threads.compact({ threadId: live.id });
+      track.count("compact");
+      return true;
+    } catch (error) {
+      const reason = message(error);
+      if (/does not support manual context compaction/i.test(reason)) unsupportedCompact.add(live.providerId);
+      room.log.warn(`Director compact skipped: ${reason}`);
+      await setState({ compact: { ...compact, pending: false, wasRead: false } });
+      return false;
+    }
+  }
+  /** The event that shows the chat was summed up after `seq`. A refused compaction can end like a finished one, without it. */
+  async function compactedSince(threadId: string, seq = 0) {
+    const after = { threadId, afterSeq: String(seq), limit: "1" };
+    const found = await Promise.all([
+      room.sdk.threads.events.list({ ...after, types: ["thread/compacted"] }),
+      // Codex may report only the finished item.
+      room.sdk.threads.events.list({ ...after, types: ["item/completed"], experimental_itemKinds: ["contextCompaction"] }),
+    ]).catch(() => []);
+    return found.flat()[0];
+  }
+  /** Our own compaction just finished (or did not advance the turn): record its turn and never loop. */
+  async function settleCompact(live: DirectorThread, prev: NonNullable<State["compact"]>): Promise<void> {
+    const summary = await compactedSince(live.id, prev.seq);
+    // A message sent meanwhile starts right behind it. Without a summary, a busy thread is still compacting.
+    if (live.status !== "idle" && !summary) return;
+    const compacted = summary !== undefined || live.latestAttentionAt > prev.attentionAt;
+    const editedRole = state.spawnRole !== null && config.role !== state.spawnRole;
+    const ran = summary !== undefined &&
+      (await room.sdk.threads.events.list({ threadId: live.id, types: ["client/turn/requested"], afterSeq: String(summary.seq), limit: "1" }).catch(() => [])).length > 0;
+    if (compacted && prev.wasRead && !ran) {
+      await room.sdk.threads.markRead({ threadId: live.id }).catch(() => {});
+    }
+    let handover = handoverOf(live);
+    if (ran) handover = null;
+    else if (handover?.step === "summarize") {
+      const { usage } = summary ? await room.sdk.threads.context({ threadId: live.id }).catch(() => ({ usage: null })) : { usage: null };
+      handover = { ...handover, step: summary ? "summary" : "full", at: Date.now(), left: contextPercent(usage) };
+    }
+    await setState({
+      handover,
+      ...(compacted && editedRole ? { role: null } : {}),
+      ...(compacted ? { synced: null } : {}),
+      compact: {
+        threadId: live.id,
+        attentionAt: live.latestAttentionAt,
+        pending: false,
+        wasRead: false,
+        failures: compacted ? 0 : prev.failures,
+        failedAttentionAt: compacted ? null : prev.failedAttentionAt,
+      },
+    });
+    if (compacted) void pushToCloud({ state: { synced: null } });
+  }
+
   /** Automatically compact the Director's thread when idle and at or above `config.autoCompactPercent`.
    *  Call inside `inTurn`. Returns the usage percent that triggered compaction, or null when skipped. */
   async function maybeAutoCompact(
@@ -1027,26 +1177,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   ): Promise<number | null> {
     if (live === null || live.status !== "idle") return null;
     const prev = state.compact?.threadId === live.id ? state.compact : null;
-    // Our own compaction just finished (or did not advance the turn): record its turn and never loop.
     if (prev?.pending) {
-      const compacted = live.latestAttentionAt > prev.attentionAt;
-      const editedRole = state.spawnRole !== null && config.role !== state.spawnRole;
-      if (compacted && prev.wasRead) {
-        await room.sdk.threads.markRead({ threadId: live.id }).catch(() => {});
-      }
-      await setState({
-        ...(compacted && editedRole ? { role: null } : {}),
-        ...(compacted ? { synced: null } : {}),
-        compact: {
-          threadId: live.id,
-          attentionAt: live.latestAttentionAt,
-          pending: false,
-          wasRead: false,
-          failures: compacted ? 0 : prev.failures,
-          failedAttentionAt: compacted ? null : prev.failedAttentionAt,
-        },
-      });
-      if (compacted) void pushToCloud({ state: { synced: null } });
+      await settleCompact(live, prev);
       return null;
     }
     if (!config.autoCompact || unsupportedCompact.has(live.providerId)) return null;
@@ -1065,24 +1197,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       return null;
     }
-    const wasRead = (live.lastReadAt ?? 0) >= live.latestAttentionAt;
-    await setState({
-      compact: { threadId: live.id, attentionAt: live.latestAttentionAt, pending: true, wasRead, failures, failedAttentionAt },
-    });
-    try {
-      await room.sdk.threads.compact({ threadId: live.id });
-      room.log.info(`Director auto-compacted at ${percent}% (threshold ${config.autoCompactPercent}%)`);
-      track.count("compact");
-      return percent;
-    } catch (error) {
-      const reason = message(error);
-      if (/does not support manual context compaction/i.test(reason)) unsupportedCompact.add(live.providerId);
-      room.log.warn(`Director auto-compact skipped: ${reason}`);
-      await setState({
-        compact: { threadId: live.id, attentionAt: live.latestAttentionAt, pending: false, wasRead: false, failures, failedAttentionAt },
-      });
-      return null;
-    }
+    if (!(await startCompact(live, { failures, failedAttentionAt }))) return null;
+    room.log.info(`Director auto-compacted at ${percent}% (threshold ${config.autoCompactPercent}%)`);
+    return percent;
   }
 
   /** It proposed something and waits for the user's answer, for a day at most. A new Director thread never saw the
@@ -1331,31 +1448,30 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           }
         }
         const usingLocalFallback = live !== null && live.executionTarget === "cloud" && !cloudAvailable(status);
+        /** The chat is being compacted: ping again soon, on fresh context. */
+        const soon = async (text: string) => {
+          const retryAt = now + FIRST_PING_MS;
+          await setState({ nextAt: retryAt, last: { at: now, text } });
+          if (cloudMode) await pushToCloud({ nextPingAt: retryAt, clearLease: true });
+        };
         if (live !== null && !usingLocalFallback && live.status !== "idle" && live.status !== "error") {
           if (state.compact?.threadId === live.id && state.compact.pending) {
-            const retryAt = now + FIRST_PING_MS;
-            await setState({ nextAt: retryAt, last: { at: now, text: "Waiting for auto-compact to finish" } });
-            if (cloudMode) await pushToCloud({ nextPingAt: retryAt, clearLease: true });
-            return;
+            return soon(state.handover?.step === "summarize" ? "Summarizing the chat for the new model" : "Waiting for auto-compact to finish");
           }
           return done("busy", "Skipped: the Director was still working", {}, cloudMode);
         }
         if (live !== null) {
           if (state.pendingAgentSync) {
-            ({ live } = await flushPendingAgentSync(live));
+            const synced = await flushPendingAgentSync(live);
+            if (synced.deferred || state.compact?.pending) return soon("Switching the model first");
+            live = synced.live;
           } else {
             await adoptThreadAgent(live);
           }
         }
-        // Catch-up: if the Director is idle above the auto-compact threshold (e.g. after a restart), compact first
-        // and retry the ping shortly on fresh context.
+        // Catch-up: the Director is idle above the auto-compact threshold (e.g. after a restart).
         const compactedAt = await maybeAutoCompact(live);
-        if (compactedAt !== null) {
-          const retryAt = now + FIRST_PING_MS;
-          await setState({ nextAt: retryAt, last: { at: now, text: `Auto-compacting context (${compactedAt}%)` } });
-          if (cloudMode) await pushToCloud({ nextPingAt: retryAt, clearLease: true });
-          return;
-        }
+        if (compactedAt !== null) return soon(`Auto-compacting context (${compactedAt}%)`);
         // Until the user answers a proposal, it asks about nothing else.
         const known = await learned(), teaching = !isAutonomous(config, known);
         if (waiting(known, live)) {
@@ -1579,6 +1695,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       resolvingAgent: pickingAgent !== null,
       ...(needsAgent && creditOffer ? { creditOffer } : {}),
       switchingAgent: state.pendingAgentSync && live !== null,
+      handover: live !== null ? handoverOf(live) : null,
       scans,
       modeDismissed: state.modeDismissed,
       supportsAutoCompact: !unsupportedCompact.has(effectiveAgent().providerId),
@@ -1637,7 +1754,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         if (agentCoreChanged || activeDropped || (pickedAgent && fromCli)) {
           // A CLI set that keeps harness, model and effort only re-checks the thread, so a failed lookup still saves it.
           const live = agentCoreChanged || activeDropped ? await director() : await director().catch(() => undefined);
-          if (live !== undefined) agentStatePatch = (await syncThreadAgent(live, next.agent, next.role)).statePatch;
+          if (live !== undefined) agentStatePatch = (await syncThreadAgent(live, next.agent, next.role, { picked: agentCoreChanged })).statePatch;
         }
         if (resetActive) {
           agentStatePatch = { ...agentStatePatch, activeAgent: null };
@@ -1684,6 +1801,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           nextPingAt: nextAt,
           ...(Object.keys(cloudStatePatch).length > 0 ? { state: cloudStatePatch } : {}),
         });
+        // Starting the summary can take a Cloud wake, so the settings don't wait for it.
+        if (state.pendingAgentSync && state.handover?.step === "summarize") runInTurn(async () => flushPendingAgentSync(await director()));
         // Turning auto-compact on or lowering the threshold compacts right away if the Director is already over it.
         if (tighterCompact) runInTurn(async () => maybeAutoCompact(await director(), { force: true }));
       });
@@ -2088,6 +2207,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       synced: null,
       activeAgent: null,
       pendingAgentSync: false,
+      handover: null,
     });
     await pushToCloud({
       threadId: null,
@@ -2431,8 +2551,8 @@ Settings:
       const [command = "status", key = "", ...rest] = argv.filter((arg) => arg !== "--json" && arg !== "--compact");
       const status = async () => {
         await ensureAgent(true);
-        const { config: settings, threadId, nextAt, last, learned: known, activeAgent } = await view();
-        if (asJson) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known, activeAgent }, null, 2)}\n` };
+        const { config: settings, threadId, nextAt, last, learned: known, activeAgent, handover, switchingAgent } = await view();
+        if (asJson) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known, activeAgent, handover }, null, 2)}\n` };
         const currentMode = directorState(settings, known);
         const { agent, fallbacks, role, prompt, mode: _, ping: _ping, autonomous: _auto, ...plain } = settings;
         const fallbackSummary =
@@ -2441,7 +2561,7 @@ Settings:
             : fallbacks.map((fb) => `${fb.providerId}:${fb.model}:${fb.reasoningLevel}`).join(", ");
         const lines = Object.entries({ mode: currentMode, ...plain, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", fallbacks: fallbackSummary, ...(activeAgent ? { active: `${activeAgent.providerId}:${activeAgent.model}:${activeAgent.reasoningLevel}` } : {}), pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "pinnedOnly" && name !== "projectIds" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
         const actingAlone = isAutonomous(settings, known);
-        const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
+        const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, ...(handover?.step === "summarize" ? ["switching: the old model is summarizing the chat first"] : switchingAgent ? ["switching: once its current turn ends"] : []), `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
         return { exitCode: 0, stdout: `${text.join("\n")}\n` };
       };
       // A help flag anywhere (`learn approve --help`) prints usage and never runs the command (#4199).
@@ -2587,8 +2707,11 @@ Settings:
     }
     runningNotified = true;
     room.realtime.publish(CHANGED, { at: Date.now() });
+    // The new model runs: its line in the settings is done. The old one's summary runs as a turn too.
+    if (state.handover) runInTurn(async () => (state.compact?.pending ? undefined : setState({ handover: null })));
   });
   room.events.on("thread.idle", ({ thread }) => {
+    const endedAt = Date.now();
     // Any other thread that stops: the app asks about it only if the user has it open.
     if (thread.id !== state.threadId && thread.id !== state.fallbackThreadId) {
       trackHumanMessages(thread);
@@ -2633,14 +2756,15 @@ Settings:
         track.count("mini_scan_lessons", gained);
         room.log.info(`Director mini-scan done (saved ${gained})`);
       }
-      const pendingCompact = live !== null && state.compact?.threadId === live.id && state.compact.pending;
-      if (pendingCompact) await maybeAutoCompact(live);
+      const compacting = live && compactingOn(live);
+      if (live && compacting && endedAt >= (compacting.startedAt ?? 0)) await settleCompact(live, compacting);
       if (state.pendingAgentSync) {
         ({ live } = await flushPendingAgentSync(live));
       } else {
         await adoptThreadAgent(live);
       }
-      if (!pendingCompact) await maybeAutoCompact(live);
+      // Never right after a compaction, or while one that just started still reads as idle.
+      if (live && !compacting && !compactingOn(live)) await maybeAutoCompact(live);
       await maybeMiniScan();
     });
   });
@@ -2649,6 +2773,8 @@ Settings:
   room.events.on("turn.failed", (event) => {
     if (event.threadId !== state.threadId && event.threadId !== state.fallbackThreadId) return;
     if (config.fallbacks.length === 0 || effectiveAgent().providerId === "uncensored" || !isRateLimitFailure(event)) return;
+    // The old model hit it while summing the chat up. The new one takes over anyway.
+    if (state.handover?.step === "summarize") return;
     const current = effectiveAgent();
     runInTurn(async () => {
       if (event.threadId !== state.threadId && event.threadId !== state.fallbackThreadId) return;
@@ -2692,7 +2818,7 @@ Settings:
       let patch: Partial<State> = {};
       if (!local) {
         try {
-          const sync = await syncThreadAgent(live, next, config.role, true);
+          const sync = await syncThreadAgent(live, next, config.role, { resume: true });
           if (sync.deferred) return false;
           patch = sync.statePatch;
           if (!sync.resent) {
@@ -2734,6 +2860,7 @@ Settings:
       const isCompactFailure = Boolean(current?.threadId === thread.id && current.pending);
       if (isCompactFailure && current) {
         await setState({
+          ...(state.handover?.step === "summarize" ? { handover: { ...state.handover, step: "full", at: Date.now() } } : {}),
           compact: {
             ...current,
             attentionAt: thread.latestAttentionAt,

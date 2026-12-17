@@ -50,6 +50,8 @@ export interface AcpAgentDefinition {
     | { npmPackage: string };
   /** Older versions cannot run the ACP launch; thread start asks for an update. */
   minimumVersion?: string;
+  /** Version installed by a pinned installer, exposed as latestVersion so Auto-update works. */
+  pinnedVersion?: string;
   /** True for user-configured ACP agents not shipped by Cloudroom, so telemetry masks their names. */
   custom?: boolean;
   nativeRootsResolver?: AcpNativeRootsResolver;

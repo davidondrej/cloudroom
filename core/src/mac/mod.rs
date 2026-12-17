@@ -568,11 +568,21 @@ impl Mac {
         }
     }
     /// `device`'s name if it isn't the Mac that ran the last command, so the first run after a move says where it ran.
+    /// A fresh Core doesn't know the last one: a moved sandbox may now pair the user's other computer (#4425).
     fn moved_to(&self, device: &str) -> Option<String> {
         let previous = self.last_ran.lock().unwrap().replace(device.to_owned());
-        previous
-            .filter(|previous| previous != device)
-            .and_then(|_| self.name_of(device))
+        (previous.as_deref() != Some(device))
+            .then(|| self.name_of(device))
+            .flatten()
+    }
+    /// The result returned to the caller, from `device` when that device finished it. Named only on the first command
+    /// after the Mac changed (a discarded one before an access-grant retry doesn't count); `mac status` and errors
+    /// always name it.
+    fn named(&self, (mut result, device): (Value, Option<String>)) -> Json<Value> {
+        if let Some(name) = device.and_then(|d| self.moved_to(&d)) {
+            result["mac"] = json!(name);
+        }
+        Json(result)
     }
     /// `device`'s computer name, if its helper sent one.
     pub(super) fn name_of(&self, device: &str) -> Option<String> {
@@ -1136,7 +1146,7 @@ async fn dispatch_job(
     stdin: &[u8],
     started: Instant,
     picked: Duration,
-) -> Result<Value> {
+) -> Result<(Value, Option<String>)> {
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
     let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
@@ -1201,11 +1211,8 @@ async fn dispatch_job(
                 cancel.armed = false;
                 let mut result = result.clone();
                 result["job"] = json!(id);
-                // Named only on the first command after the Mac changed; `mac status` and errors always name it.
-                if let Some(name) = mac.moved_to(&job.device) {
-                    result["mac"] = json!(name);
-                }
-                return Ok(result);
+                // The device that finished it, for the one notice after the Mac changed (`Mac::named`).
+                return Ok((result, Some(job.device.clone())));
             }
             if !job.acked && (!connected || Instant::now() >= deadline) {
                 let device = job.device.clone();
@@ -1221,10 +1228,11 @@ async fn dispatch_job(
             } else if !connected {
                 // In-flight work keeps running on the Mac; its helper reports the result after reconnecting.
                 cancel.armed = false;
-                return Ok(
+                return Ok((
                     json!({"job":id,"state":"unknown","mac":mac.name_of(&job.device),
                     "message":format!("The Mac disconnected while this command was running. It may still finish; check later with: room-cli mac result {id}")}),
-                );
+                    None,
+                ));
             } else {
                 None
             }
@@ -1267,26 +1275,25 @@ async fn local_run(
     // Two or more computers could run it: the user picks one in the chat (#232).
     let picked = pick::choose(&m, peer, &run).await?.unwrap_or_default();
     let result = dispatch_job(&m, &run, &stdin, started, picked).await?;
-    if !is_loop_no_mac(&result) {
-        return Ok(Json(result));
+    if !is_loop_no_mac(&result.0) {
+        return Ok(mac.named(result));
     }
     let denied_at = Instant::now();
     let Some(asked) = pick::ask_mac_access(&m, peer, &run).await else {
-        return Ok(Json(result));
+        return Ok(mac.named(result));
     };
     asked?;
     mac.granted();
     let retry = dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?;
     // If approved from another Mac or phone within the paired helper's 2 s NO_MAC cooldown, wait it out once.
-    if is_loop_no_mac(&retry)
+    if is_loop_no_mac(&retry.0)
         && let Some(wait) = Duration::from_millis(2200).checked_sub(denied_at.elapsed())
     {
         tokio::time::sleep(wait).await;
-        return Ok(Json(
-            dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?,
-        ));
+        let last = dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?;
+        return Ok(mac.named(last));
     }
-    Ok(Json(retry))
+    Ok(mac.named(retry))
 }
 
 async fn local_result(
@@ -1596,13 +1603,28 @@ pub(crate) async fn request_within(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| io::Error::other("invalid Mac access response"))?;
+    let head = &response[..split];
     let body = &response[split + 4..];
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| unreadable(&response[..split], body))?;
-    if let Some(message) = value.get("error").and_then(Value::as_str) {
-        return Err(io::Error::other(message.to_owned()));
+    let value: Value = serde_json::from_slice(body).map_err(|_| unreadable(head, body))?;
+    // #210: only non-2xx replies fail the CLI; a 200 status object (like `thread output` for a
+    // shared-sandbox child) may carry a top-level `error` field describing the child's last turn.
+    if http_status(head).is_none_or(|code| !(200..300).contains(&code)) {
+        if let Some(message) = value.get("error").and_then(Value::as_str) {
+            return Err(io::Error::other(message.to_owned()));
+        }
+        return Err(unreadable(head, body));
     }
     Ok(value)
+}
+
+fn http_status(head: &[u8]) -> Option<u16> {
+    let line = head.split(|&b| b == b'\r' || b == b'\n').next()?;
+    std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 /// #4089: names Core's status for a reply that isn't JSON. Only a complete 4xx/5xx `text/plain`
@@ -1917,7 +1939,7 @@ async fn print_result(value: Value) -> io::Result<i32> {
     };
     // Only after the Mac changed; stderr, so piped output and `mac pull` archives stay unchanged (#608).
     if let Some(mac) = &mac {
-        eprintln!("{gap}Ran on the Mac \"{mac}\".");
+        let _ = writeln!(io::stderr(), "{gap}Ran on the Mac \"{mac}\".");
     }
     if cut && code == Some(0) {
         let gap = if mac.is_some() { "" } else { gap };
@@ -1971,6 +1993,24 @@ mod tests {
         let past = std::time::Instant::now().checked_sub(super::GRACE);
         *mac.ended.lock().unwrap() = past;
         assert_eq!(mac.waiting(), 0);
+    }
+
+    #[test]
+    fn the_first_command_since_core_started_names_its_computer() {
+        // #4425: a moved sandbox starts a fresh Core that may pair the user's other computer, so say where it ran.
+        let mac = super::Mac::default();
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        mac.record_seen(&a, None, Some("PC A"), None, false);
+        mac.record_seen(&b, None, Some("PC B"), None, false);
+        let named = |device: Option<&String>| {
+            let result = serde_json::json!({"state":"done"});
+            mac.named((result, device.cloned())).0["mac"].clone()
+        };
+        // A disconnect's `unknown` reply carries no device, so it doesn't use up the name.
+        assert!(named(None).is_null());
+        assert_eq!(named(Some(&a)), "PC A");
+        assert!(named(Some(&a)).is_null());
+        assert_eq!(named(Some(&b)), "PC B");
     }
 
     #[test]
@@ -2589,6 +2629,56 @@ mod tests {
                 "{error}"
             );
         }
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// #210: a 200 JSON reply carrying a top-level `error` field (like a child's status) succeeds,
+    /// while 4xx/5xx JSON replies fail with their `error` message.
+    #[tokio::test]
+    async fn status_code_decides_whether_json_error_field_fails_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket =
+            std::env::temp_dir().join(format!("cloudroom-status-{}.sock", std::process::id()));
+
+        let send = |response: &'static str| {
+            let socket = socket.clone();
+            async move {
+                let _ = std::fs::remove_file(&socket);
+                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
+                let result =
+                    super::request(socket.to_str().unwrap(), "GET", "/children/c1", None).await;
+                server.await.unwrap();
+                result
+            }
+        };
+
+        let ok = send(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"id\":\"c1\",\"state\":\"sleeping\",\"error\":\"usage limit reached\"}",
+        )
+        .await
+        .expect("200 reply with top-level error field should succeed");
+        assert_eq!(ok["id"], "c1");
+        assert_eq!(ok["error"], "usage limit reached");
+
+        let err = send(
+            "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\n\r\n{\"error\":\"child is busy\"}",
+        )
+        .await
+        .expect_err("409 reply with error field should fail");
+        assert_eq!(err.to_string(), "child is busy");
+
+        let redirect = send(
+            "HTTP/1.1 307 Temporary Redirect\r\ncontent-type: application/json\r\n\r\n{\"error\":\"redirected\"}",
+        )
+        .await
+        .expect_err("3xx reply should fail");
+        assert_eq!(redirect.to_string(), "redirected");
+
         let _ = std::fs::remove_file(&socket);
     }
 }

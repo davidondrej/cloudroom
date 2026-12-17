@@ -167,14 +167,21 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
   },
 ];
 
-/** The Settings group a plugin has its own tab in, like General for Notifications. */
+/** Plugins with their settings right on the General page, under this title. Their own address opens it there. */
+export const GENERAL_PAGE_PLUGINS: ReadonlyMap<string, string> = new Map([
+  ["streamer-mode", "Streamer mode"],
+]);
+
+/** The Settings group a plugin's settings open in, like General for Notifications. */
 export function pluginSettingsGroup(
   pluginId: string,
 ): SettingsNavGroup | undefined {
   return SETTINGS_NAV_GROUPS.find((group) =>
-    group.members.some(
-      (member) => member.kind === "plugin" && member.id === pluginId,
-    ),
+    GENERAL_PAGE_PLUGINS.has(pluginId)
+      ? group.id === "general"
+      : group.members.some(
+          (member) => member.kind === "plugin" && member.id === pluginId,
+        ),
   );
 }
 
