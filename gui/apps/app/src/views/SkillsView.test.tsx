@@ -1492,6 +1492,44 @@ describe("SkillsLibrary registry browse paging", () => {
     expect(await screen.findByText("Bravo")).toBeTruthy();
     expect(screen.queryByText("Alpha")).toBeNull();
   });
+
+  it("finds a skill by its plain name when the slash search has no literal match", async () => {
+    const gemini = makeRegistrySkill({
+      id: "owner/repo/gemini-review",
+      skillId: "gemini-review",
+      name: "Gemini review",
+    });
+    vi.spyOn(sdk.skills, "list").mockResolvedValue({ skills: [] });
+    const searches: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = requestPath(input);
+      if (url.startsWith("/api/v1/skills-registry?")) {
+        const query =
+          new URL(url, window.location.origin).searchParams.get("q") ?? "";
+        searches.push(query);
+        return Response.json({
+          skills: query === "gemini" ? [gemini] : [],
+          pagination: { page: 0, perPage: 24, total: 0, hasMore: false },
+          ranking: "trending",
+        });
+      }
+      if (url === "/api/v1/skills-registry/entries") {
+        return Response.json({ entries: [gemini] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderBrowse();
+
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Search skills" }),
+      { target: { value: "/gemini" } },
+    );
+
+    expect(await screen.findByText("Gemini review")).toBeTruthy();
+    expect(searches).toContain("/gemini");
+    expect(searches).toContain("gemini");
+  });
 });
 
 describe("RegistrySkillDetailView add action", () => {

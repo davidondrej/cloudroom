@@ -8,7 +8,7 @@ import {
   isSoftRefusalCandidate,
   THREAD_HARNESS_SWITCH_OPERATION,
 } from "@cloudroom/domain";
-import { followModel } from "@cloudroom/domain/model-levels";
+import { followModel, reconcileReasoningLevel } from "@cloudroom/domain";
 import type { TemplateAgent as LoopAgent } from "../templates.js";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
@@ -37,8 +37,13 @@ import {
   type Db,
 } from "./data.js";
 import {
+  canHealModel,
+  clearModelHealed,
   fallbackNote,
+  holdsResetTime,
+  isModelUnavailableError,
   loopAgent,
+  markModelHealed,
   moveThread,
   noteSoftRefusal,
   passOver,
@@ -258,9 +263,102 @@ function restoreLastSha(
   });
 }
 
+/** Picks the provider's default/first offered model when it differs from `currentModel`, else null. */
+function defaultOfferedModel(
+  options: {
+    models: readonly {
+      model: string;
+      isDefault?: boolean;
+      supportedReasoningEfforts?: readonly { reasoningEffort: string }[];
+    }[];
+    modelLoadError?: unknown;
+  } | null | undefined,
+  providerId: string,
+  currentModel: string,
+  reasoningLevel?: LoopAgent["reasoningLevel"],
+): LoopAgent | null {
+  if (!options || options.modelLoadError || options.models.length === 0) return null;
+  if (currentModel === "default" || currentModel === "acp-default") return null;
+  const fallback = options.models.find((entry) => entry.isDefault) ?? options.models[0]!;
+  if (
+    fallback.model === currentModel ||
+    fallback.model.endsWith(`/${currentModel}`) ||
+    fallback.model === `${currentModel}[1m]` ||
+    currentModel === `${fallback.model}[1m]`
+  ) {
+    return null;
+  }
+  const supported = (fallback.supportedReasoningEfforts ?? []).map((effort) => effort.reasoningEffort);
+  const nextReasoning =
+    reasoningLevel && supported.length > 0
+      ? reconcileReasoningLevel(
+          reasoningLevel,
+          supported as NonNullable<LoopAgent["reasoningLevel"]>[],
+        )
+      : reasoningLevel;
+  return {
+    providerId,
+    model: fallback.model,
+    ...(nextReasoning ? { reasoningLevel: nextReasoning } : {}),
+  };
+}
+
+/** Bounds model-unavailable skips to 2 since the last success or agent edit so an all-broken setup pauses cleanly. */
+function canSkipModelUnavailable(db: Db, automationId: string): boolean {
+  const since = holdsResetTime(automationId);
+  let skips = 0;
+  for (const run of listAutomationRuns(db, { automationId, limit: 8 })) {
+    if (run.status === "running") continue;
+    if (run.status === "succeeded" || run.startedAt < since) break;
+    if (run.status === "skipped" && run.skipReason?.startsWith("model unavailable:")) skips += 1;
+  }
+  return skips < 2;
+}
+
+/** Reactive Step A heal for a fresh-thread Local loop after a real model-unavailable failure. */
+async function healFreshLoopModel(
+  room: AgentRunApi,
+  db: Db,
+  automation: AutomationRow,
+  providerId: string,
+): Promise<boolean> {
+  const decoded = decodeAutomationRow(automation).automation;
+  if ("problem" in decoded || decoded.execution.mode !== "agent") return false;
+  const { execution } = decoded;
+  if (
+    execution.targetThreadId !== undefined ||
+    execution.pinModel ||
+    (execution.agents?.length ?? 0) > 1 ||
+    execution.providerId !== providerId ||
+    !canHealModel(automation.id, providerId)
+  ) {
+    return false;
+  }
+  const sdk = room.sdk as ModelsRoom["sdk"];
+  const read = sdk.system?.executionOptions
+    ? offeredModelsRead({ sdk }, execution.environment, automation.projectId)
+    : null;
+  const options = await Promise.resolve().then(() => read?.(providerId)).catch(() => null);
+  const healed = defaultOfferedModel(options, providerId, execution.model, execution.reasoningLevel);
+  if (!healed) return false;
+  updateAutomation(db, {
+    projectId: automation.projectId,
+    automationId: automation.id,
+    patch: {
+      execution: {
+        ...execution,
+        model: healed.model,
+        ...(healed.reasoningLevel ? { reasoningLevel: healed.reasoningLevel } : {}),
+      },
+    },
+    keepPauseAge: true,
+  });
+  markModelHealed(automation.id, providerId);
+  return true;
+}
+
 /** A run takes the newest model of its family that its provider lists here and that takes its effort, unless the loop
- *  pins its model (ADR 20261214-222358). The loop saves the new model, so it shows the one it runs. A list that can't
- *  be read changes nothing. */
+ *  pins its model (ADR 20261214-222358). The loop saves the new model, so it shows the one it runs. */
 async function followed(
   room: { sdk: object },
   db: Db,
@@ -281,7 +379,8 @@ async function followed(
   // A version moves up only to one that takes the loop's effort. A family name ("astra") always resolves.
   const keeps = !agent.reasoningLevel || efforts.length === 0 || efforts.some((effort) => effort.reasoningEffort === agent.reasoningLevel);
   if (model === agent.model || (agent.model.includes("-") && !keeps)) return agent;
-  const swap = <T extends { providerId: string; model: string }>(saved: T): T => (same(saved) ? { ...saved, model } : saved);
+  const swap = <T extends { providerId: string; model: string }>(saved: T): T =>
+    same(saved) ? { ...saved, model } : saved;
   const latest = getAutomation(db, automation.id);
   const decoded = latest && decodeAutomationRow(latest).automation;
   if (decoded && !("problem" in decoded) && decoded.execution.mode === "agent") {
@@ -556,7 +655,26 @@ export async function executeAgentRun(
       spawned = await room.sdk.threads.spawn(input);
     } catch (error) {
       if (!unanswered(error)) {
-        passOver(args.automation.id, agent.providerId, "failed");
+        const modelDead = isModelUnavailableError(
+          errorMessage(error),
+          error as { code?: string | null },
+        );
+        const healed = modelDead
+          ? await healFreshLoopModel(room, db, args.automation, agent.providerId)
+          : false;
+        if (!healed) {
+          passOver(args.automation.id, agent.providerId, modelDead ? "model" : "failed");
+        }
+        if (modelDead && canSkipModelUnavailable(db, args.automation.id)) {
+          closeAutomationRun(db, {
+            runId: args.run.id,
+            status: "skipped",
+            skipReason: `model unavailable: ${errorMessage(error)}`,
+            keepFailureStreak: true,
+            now: Date.now(),
+          });
+          return;
+        }
         throw error;
       }
       // A slow create (a first clone, a waking machine) can outlast the request and still make the thread. The run's
@@ -720,7 +838,26 @@ async function reuseTargetThreadForRun(
     return false;
   }
 
-  const note = await moveThread(room.sdk, db, args.automation, args.execution, thread as SdkThread & { providerId?: string });
+  const sdk = room.sdk as ModelsRoom["sdk"];
+  const modelsRead = sdk.system?.executionOptions
+    ? offeredModelsRead({ sdk }, args.execution.environment, args.automation.projectId)
+    : null;
+  const note = await moveThread(
+    room.sdk,
+    db,
+    args.automation,
+    args.execution,
+    thread as SdkThread & { providerId?: string },
+    modelsRead
+      ? async (providerId, model, reasoningLevel) =>
+          defaultOfferedModel(
+            await Promise.resolve().then(() => modelsRead(providerId)).catch(() => null),
+            providerId,
+            model,
+            reasoningLevel,
+          )
+      : undefined,
+  );
   setAutomationRunThread(db, {
     runId: args.run.id,
     threadId: args.targetThreadId,
@@ -895,6 +1032,8 @@ export async function closeAutomationRunForSettledThread(
     signIn?: string;
     /** The provider refused the work: the run fails, and its retry goes to a fallback agent (fallback.ts). */
     refused?: boolean;
+    /** The selected model was retired, unknown, or inaccessible: skip without pausing so fallback/heal takes over. */
+    modelUnavailable?: boolean;
     /** The agent a failed turn ran on. */
     provider?: string;
   },
@@ -946,6 +1085,17 @@ export async function closeAutomationRunForSettledThread(
             threadId: args.threadId,
             now,
           })
+        : args.status === "failed" &&
+            args.modelUnavailable &&
+            canSkipModelUnavailable(db, run.automationId)
+          ? closeAutomationRun(db, {
+              runId: run.id,
+              status: "skipped",
+              skipReason: `model unavailable: ${error}`,
+              threadId: args.threadId,
+              keepFailureStreak: true,
+              now,
+            })
         : args.status === "failed" && args.signIn
           ? closeRunForSignIn(db, {
               runId: run.id,
@@ -963,8 +1113,32 @@ export async function closeAutomationRunForSettledThread(
               now,
             });
     if (!closed) continue;
-    if (args.provider) passOver(closed.automationId, args.provider, args.refused ? "refused" : args.rateLimited ? "limit" : "failed");
     const automation = getAutomation(db, closed.automationId);
+    if (args.status === "idle" && !stopped && !softRefused) {
+      clearModelHealed(closed.automationId);
+    }
+    if (args.provider) {
+      // Same-thread loops try Step A in moveThread; fresh-thread loops try Step A reactively here before holding out.
+      const sameThreadModel =
+        args.modelUnavailable && automation?.targetThreadId !== null;
+      const freshHealed =
+        args.modelUnavailable && automation && automation.targetThreadId === null
+          ? await healFreshLoopModel(room, db, automation, args.provider)
+          : false;
+      if (!sameThreadModel && !freshHealed) {
+        passOver(
+          closed.automationId,
+          args.provider,
+          args.refused
+            ? "refused"
+            : args.rateLimited
+              ? "limit"
+              : args.modelUnavailable
+                ? "model"
+                : "failed",
+        );
+      }
+    }
     if (automation) changedProjects.add(automation.projectId);
   }
   for (const projectId of changedProjects) {

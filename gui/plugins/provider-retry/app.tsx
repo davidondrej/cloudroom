@@ -33,9 +33,6 @@ function LoopFallbackSettings() {
   const [saved, setSaved] = useState<Fallback | null>(null);
   const [error, setError] = useState<string | null>(null);
   const saves = useRef<Promise<unknown>>(Promise.resolve());
-  // The row whose picker the user opened. A picker also changes its value by itself, when its harness doesn't list the
-  // model: that is never saved.
-  const opened = useRef<number | null>(null);
   const fail = (failed: unknown) => setError(failed instanceof Error ? failed.message : String(failed));
 
   useEffect(() => {
@@ -61,7 +58,6 @@ function LoopFallbackSettings() {
       });
   }
   function saveRows(agents: Agent[]): void {
-    opened.current = null;
     save({ agents });
   }
 
@@ -101,13 +97,12 @@ function LoopFallbackSettings() {
               <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-subtle-foreground">
                 {index + 1}
               </span>
-              <div className="min-w-0" onClickCapture={() => { opened.current = index; }}>
+              <div className="min-w-0">
                 <AgentPicker
                   value={agent}
-                  onChange={(next) => {
-                    if (opened.current === index)
-                      save({ agents: agents.map((each, at) => (at === index ? next : each)) });
-                  }}
+                  onChange={(next) =>
+                    save({ agents: agents.map((each, at) => (at === index ? next : each)) })
+                  }
                   allowProviderChange
                   align="start"
                 />

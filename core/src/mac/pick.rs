@@ -44,6 +44,8 @@ const BACK: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 pub(crate) const HEADER: &str = "x-cloudroom-computer-pick";
 /// Record streams from apps that can show the thread Mac-access card send this header.
 pub(crate) const MAC_ASK_HEADER: &str = "x-cloudroom-mac-access-ask";
+/// Record streams from Desktop and Mobile PWA clients that show the full-access unlock card send this header.
+pub(crate) const UNLOCK_ASK_HEADER: &str = "x-cloudroom-access-unlock";
 
 struct Pending {
     session: String,
@@ -62,8 +64,10 @@ pub struct Picks {
     /// Open record streams per session from apps that show the card.
     streams: Mutex<HashMap<String, usize>>,
     ask_pending: Mutex<HashMap<String, AskPending>>,
-    /// Open record streams per session from apps that show the thread Mac-access card.
+    /// Open record streams per session from apps that show the legacy thread Mac-access card.
     ask_streams: Mutex<HashMap<String, usize>>,
+    /// Open record streams per session from apps/PWAs that show the unified thread full-access unlock card.
+    unlock_streams: Mutex<HashMap<String, usize>>,
     /// Serializes interactive Mac-access cards so concurrent commands share one ask.
     ask_lock: tokio::sync::Mutex<()>,
     ask_gen: AtomicU64,
@@ -113,10 +117,18 @@ impl Picks {
             let _ = sent.send(());
         }
     }
+    #[cfg(test)]
+    pub(crate) fn answer_for_test(&self, session: &str, id: &str, allowed: bool) -> bool {
+        let mut pending = self.ask_pending.lock().unwrap();
+        if !pending.get(id).is_some_and(|p| p.session == session) {
+            return false;
+        }
+        pending.remove(id).unwrap().reply.send(allowed).is_ok()
+    }
 }
 
-/// Counts one open record stream that shows the computer-pick and/or thread Mac-access cards, while it lives.
-pub(crate) struct Stream(Arc<Manager>, String, bool, bool);
+/// Counts one open record stream that shows computer-pick, legacy Mac-access, and/or full-access unlock cards.
+pub(crate) struct Stream(Arc<Manager>, String, bool, bool, bool);
 impl Stream {
     pub(crate) fn open(
         manager: Arc<Manager>,
@@ -125,7 +137,8 @@ impl Stream {
     ) -> Option<Self> {
         let pick = headers.contains_key(HEADER);
         let ask = headers.contains_key(MAC_ASK_HEADER);
-        if !pick && !ask {
+        let unlock = headers.contains_key(UNLOCK_ASK_HEADER);
+        if !pick && !ask && !unlock {
             return None;
         }
         if pick {
@@ -138,13 +151,21 @@ impl Stream {
                 .entry(session.clone())
                 .or_default() += 1;
         }
-        Some(Self(manager, session, pick, ask))
+        if unlock {
+            *(manager.mac.pick.unlock_streams.lock().unwrap())
+                .entry(session.clone())
+                .or_default() += 1;
+        }
+        Some(Self(manager, session, pick, ask, unlock))
     }
     pub(crate) fn shows_picks(&self) -> bool {
         self.2
     }
     pub(crate) fn shows_mac_ask(&self) -> bool {
         self.3
+    }
+    pub(crate) fn shows_unlock_ask(&self) -> bool {
+        self.4
     }
 }
 impl Drop for Stream {
@@ -163,6 +184,9 @@ impl Drop for Stream {
         }
         if self.3 {
             dec(&self.0.mac.pick.ask_streams);
+        }
+        if self.4 {
+            dec(&self.0.mac.pick.unlock_streams);
         }
     }
 }
@@ -185,12 +209,13 @@ struct AskOpen<'a> {
     m: &'a Manager,
     session: String,
     id: String,
+    kind: &'static str,
 }
 impl Drop for AskOpen<'_> {
     fn drop(&mut self) {
         self.m.mac.pick.ask_pending.lock().unwrap().remove(&self.id);
         let closed = json!({"id":self.id,"state":"closed"});
-        let _ = self.m.note(&self.session, "mac_access_request", closed);
+        let _ = self.m.note(&self.session, self.kind, closed);
     }
 }
 
@@ -280,7 +305,7 @@ pub(super) async fn choose(
 ) -> Result<Option<Duration>> {
     let mac = &m.mac;
     let mut online = mac.online_devices();
-    let remembered = m.previews.remembered();
+    let remembered = home(m, peer);
     if let Some(pinned) = m.previews.pinned() {
         if online.iter().any(|(d, _, _)| *d == pinned) {
             // With a remembered computer, a plain pick covers only its own task's next step, a big copy's next piece.
@@ -442,6 +467,19 @@ pub(super) async fn choose(
     Ok(pin(m, &device, answer.remember))
 }
 
+/// The computer a command belongs on: the thread's remembered one or, with several around and nobody to ask, the one the
+/// user last wrote from.
+fn home(m: &Manager, peer: Peer) -> Option<Arc<Remembered>> {
+    m.previews.remembered().or_else(|| {
+        let used = m.previews.used()?;
+        let online = m.mac.online_devices().into_iter().map(|(id, _, _)| id);
+        let others = online
+            .chain(m.previews.paired_device())
+            .any(|id| id != used.device);
+        (others && askable(m, peer).is_none()).then_some(used)
+    })
+}
+
 /// The session behind a command, if an open app can show its user the card. Never during a loop's unattended turn.
 fn askable(m: &Manager, peer: Peer) -> Option<String> {
     let session = m.harness_session(&crate::secrets::ancestors(peer.1?))?;
@@ -463,7 +501,7 @@ async fn returned(
 /// `choose` for `mac status`, which runs nothing: how long the remembered computer may take to connect, or the refusal
 /// while it is away and nobody can be asked for another one.
 pub(super) async fn kept(m: &Manager, peer: Peer) -> Result<Duration> {
-    let Some(pick) = m.previews.remembered() else {
+    let Some(pick) = home(m, peer) else {
         return Ok(Duration::ZERO);
     };
     match returned(m, &pick).await {
@@ -506,22 +544,23 @@ async fn restore(
     }
 }
 
-/// The usual refusal for an offline paired Mac, naming the remembered computer the user picked for this thread.
+/// The usual refusal for an offline paired Mac, naming this thread's own computer (`home`).
 fn unavailable(m: &Manager, device: &str) -> Failure {
-    let saved = || m.previews.remembered()?.name.clone();
+    let saved = || Some(m.previews.awaitable()?.1);
     let name = m.mac.name_of(device).or_else(saved).map_or_else(
         || " This sandbox uses the computer the user picked for this thread.".to_owned(),
         |name| format!(" This sandbox uses the Mac \"{name}\"."),
     );
     // Online but kept off the pairing by the Mac sending prompts or one with a preview open: not offline.
-    let text = if m.mac.online_devices().iter().any(|(id, _, _)| id == device) {
-        "Mac unavailable: the computer picked for this thread is online, but another computer holds this sandbox \
-         because it sends prompts here or has a preview open. Continue cloud work; the user can send a prompt from \
-         the picked computer, then try again."
-    } else {
-        super::UNAVAILABLE
-    };
-    Failure(StatusCode::CONFLICT, format!("{text}{name}"))
+    if m.mac.online(device) {
+        let text = "Mac unavailable: the computer picked for this thread is online, but another computer holds this \
+                    sandbox because it sends prompts here or has a preview open. Continue cloud work; the user can \
+                    send a prompt from the picked computer, then try again.";
+        return Failure(StatusCode::CONFLICT, format!("{text}{name}"));
+    }
+    // Its own app knows best, such as Mac access turned off.
+    let (reason, why) = m.mac.why_not_connected(Some(device), false);
+    Failure(super::away::code(reason), format!("{why}{name}"))
 }
 
 /// Pins the pairing to `device`. Some(wait) when the command should wait that long for it to connect.
@@ -553,19 +592,16 @@ fn short(device: &str) -> String {
     device.chars().take(12).collect()
 }
 
-/// After a Cloud loop's `NO_MAC` refusal on an interactive turn, asks the user in chat to allow Mac access for this
-/// thread only. Returns None when no interactive app can show the card (unattended loop runs, older apps), so the
-/// caller falls back to the helper's normal refusal.
-pub(super) async fn ask_mac_access(
-    m: &Arc<Manager>,
-    peer: Peer,
-    run: &super::Run,
+async fn ask_card(
+    m: &Manager,
+    session: &str,
+    record_kind: &'static str,
+    prefix: &str,
+    mut open: Value,
+    denied_msg: &'static str,
+    timeout_msg: &'static str,
 ) -> Option<Result<()>> {
     let pick = &m.mac.pick;
-    let session = peer
-        .1
-        .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
-        .filter(|s| !m.unattended_loop(s) && pick.ask_streams.lock().unwrap().contains_key(s))?;
     let generation = pick.ask_gen.load(Ordering::Acquire);
     let _guard = pick.ask_lock.lock().await;
     // Another command in the same burst already answered the card while we waited.
@@ -573,13 +609,11 @@ pub(super) async fn ask_mac_access(
         return Some(if pick.ask_granted.load(Ordering::Acquire) {
             Ok(())
         } else {
-            Err(conflict(
-                "The user chose not to grant Mac access to this thread. Continue without it.",
-            ))
+            Err(conflict(denied_msg))
         });
     }
     let id = format!(
-        "mac-{}-{}",
+        "{prefix}-{}-{}",
         m.mac.run,
         pick.next.fetch_add(1, Ordering::Relaxed)
     );
@@ -588,19 +622,20 @@ pub(super) async fn ask_mac_access(
     pick.ask_pending.lock().unwrap().insert(
         id.clone(),
         AskPending {
-            session: session.clone(),
+            session: session.to_owned(),
             reply,
             sent: Some(sent),
         },
     );
     let _open = AskOpen {
         m,
-        session: session.clone(),
+        session: session.to_owned(),
         id: id.clone(),
+        kind: record_kind,
     };
-    let (kind, command) = summary(run);
-    let open = json!({"id":id,"state":"open","kind":kind,"command":command,"write":run.write});
-    if m.note(&session, "mac_access_request", open).is_err()
+    open["id"] = json!(id);
+    open["state"] = json!("open");
+    if m.note(session, record_kind, open).is_err()
         || tokio::time::timeout(UNSEEN, seen).await.is_err()
     {
         return None;
@@ -614,14 +649,86 @@ pub(super) async fn ask_mac_access(
         Ok(Ok(false)) => {
             pick.ask_granted.store(false, Ordering::Release);
             pick.ask_gen.fetch_add(1, Ordering::AcqRel);
-            Some(Err(conflict(
-                "The user chose not to grant Mac access to this thread. Continue without it.",
-            )))
+            Some(Err(conflict(denied_msg)))
         }
-        _ => Some(Err(conflict(
-            "The user didn't answer the Mac access request in time. Continue without it or ask them.",
-        ))),
+        _ => Some(Err(conflict(timeout_msg))),
     }
+}
+
+/// Asks the user in chat to unlock full Cloud thread access for this restricted Default-environment loop thread.
+/// Returns None on unattended loop runs or when no connected client renders the unlock card.
+pub(crate) async fn ask_access_unlock(
+    m: &Manager,
+    session: &str,
+    action: &str,
+    detail: Option<&str>,
+) -> Option<Result<()>> {
+    if !m.interactive_human_turn(session)
+        || !m
+            .mac
+            .pick
+            .unlock_streams
+            .lock()
+            .unwrap()
+            .contains_key(session)
+    {
+        return None;
+    }
+    let detail: Option<String> = detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(160).collect());
+    ask_card(
+        m,
+        session,
+        "access_unlock_request",
+        "unlock",
+        json!({"action": action, "detail": detail}),
+        "The user chose not to unlock full access for this thread. Continue without it.",
+        "The user didn't answer the full-access unlock request in time. Continue without it or ask them.",
+    )
+    .await
+}
+
+/// After a Cloud loop's `NO_MAC` refusal on an interactive turn, asks the user in chat to unlock full access
+/// (updated Desktop/PWA clients) or grant thread-only Mac access (older Desktop clients). Returns None on
+/// unattended loop runs or when no client can show either card.
+pub(super) async fn ask_mac_access(
+    m: &Arc<Manager>,
+    peer: Peer,
+    run: &super::Run,
+) -> Option<Result<()>> {
+    let pick = &m.mac.pick;
+    let session = peer
+        .1
+        .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
+        .filter(|s| m.interactive_human_turn(s))?;
+    let (kind, command) = summary(run);
+    if pick.unlock_streams.lock().unwrap().contains_key(&session) {
+        return ask_card(
+            m,
+            &session,
+            "access_unlock_request",
+            "unlock",
+            json!({"action": "access this computer", "detail": command, "kind": kind, "write": run.write}),
+            "The user chose not to unlock full access for this thread. Continue without it.",
+            "The user didn't answer the full-access unlock request in time. Continue without it or ask them.",
+        )
+        .await;
+    }
+    if !pick.ask_streams.lock().unwrap().contains_key(&session) {
+        return None;
+    }
+    ask_card(
+        m,
+        &session,
+        "mac_access_request",
+        "mac",
+        json!({"kind": kind, "command": command, "write": run.write}),
+        "The user chose not to grant Mac access to this thread. Continue without it.",
+        "The user didn't answer the Mac access request in time. Continue without it or ask them.",
+    )
+    .await
 }
 
 pub(super) fn routes() -> Router<Arc<Manager>> {
@@ -629,6 +736,10 @@ pub(super) fn routes() -> Router<Arc<Manager>> {
         .route("/v1/sessions/{id}/computer/{request}", post(answer))
         .route(
             "/v1/sessions/{id}/mac-access/{request}",
+            post(answer_mac_access),
+        )
+        .route(
+            "/v1/sessions/{id}/access-unlock/{request}",
             post(answer_mac_access),
         )
 }

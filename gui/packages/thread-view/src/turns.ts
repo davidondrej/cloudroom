@@ -20,6 +20,8 @@ import {
   ANTIGRAVITY_QUOTA_USED_UP,
   PROVIDER_AUTH_FAILED_TITLE,
   agentSwitchTitle,
+  ERROR_CATEGORY_TITLES,
+  fableCreditsTitle,
   googleVerifyLink,
   isPlanLimitReply,
   OUTAGE_TITLE,
@@ -582,7 +584,7 @@ function buildCompletedTurnRows(
 const isPlanLimitRow = (row: TimelineRow | undefined): boolean =>
   row?.kind === "system" &&
   row.systemKind === "error" &&
-  (row.planLimit === true || row.refusal === true);
+  (row.planLimit === true || row.refusal === true || row.usageCreditsRequired === true);
 
 const isAuthFailureRow = (row: TimelineRow | undefined): boolean =>
   row?.kind === "system" &&
@@ -691,7 +693,9 @@ const isAntigravityQuotaError = (row: TimelineRow): boolean =>
 
 function matchesErrorEcho(replyText: string, error: TimelineRow): boolean {
   if (error.kind !== "system") return false;
-  const text = replyText.trim();
+  const text = error.systemKind === "error" && error.usageCreditsRequired
+    ? replyText.trim().replace(/^API Error:\s*/u, "")
+    : replyText.trim();
   if (text === "") return false;
   const title = error.title.trim();
   const detail = error.detail?.trim() ?? "";
@@ -1045,6 +1049,25 @@ export function assembleTimelineRows(
       throw new Error(
         `Timeline projection found message ${row.id} for turn ${row.turnId} without turn/started`,
       );
+    }
+    // Older Local results could be empty. The preceding assistant error still names the model.
+    if (turn.status === "error" && row.kind === "system" && row.systemKind === "error" &&
+        (row.planLimit || row.title === ERROR_CATEGORY_TITLES.billing) && !row.detail?.trim()) {
+      const previous = turn.rows.at(-1);
+      if (previous?.kind === "conversation" && previous.role === "assistant") {
+        const title = fableCreditsTitle(previous.text);
+        if (title) {
+          turn.rows.pop();
+          turn.rows.push({ ...row, title, usageCreditsRequired: true, planLimit: false });
+          continue;
+        }
+      }
+    }
+    // A late Claude echo would become the final reply and hide the billing card inside the turn.
+    if (turn.status === "error" && row.kind === "conversation" && row.role === "assistant") {
+      const prev = turn.rows.at(-1);
+      if (prev?.kind === "system" && prev.systemKind === "error" &&
+          prev.usageCreditsRequired && matchesErrorEcho(row.text, prev)) continue;
     }
     turn.rows.push(row);
   }

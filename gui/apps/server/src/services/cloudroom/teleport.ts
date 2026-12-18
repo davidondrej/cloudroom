@@ -57,6 +57,7 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-config.js";
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
+import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
 import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
@@ -161,7 +162,7 @@ for (const [address, prefix] of localNetworks)
   localAddresses.addSubnet(address, prefix, address.includes(":") ? "ipv6" : "ipv4");
 
 async function localPiEndpoint(provider: string) {
-  if (provider === "uncensored") return false; // The sandbox supplies this provider itself.
+  if (provider === "uncensored" || provider === "cloudroom") return false; // The sandbox supplies these providers itself.
   const home = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
   const file = await readRegularFile(join(home, "models.json"), 4 * 1024 * 1024);
   if (!file) return false;
@@ -1089,8 +1090,12 @@ class Teleport {
           "A queued message selects a different model. Cancel Teleport and align the queued models first; Cloud keeps one model per thread.",
         );
       state.queuedIds = rows.map((row) => row.id);
-      state.queuedDisplay = rows.map(
-        (row) => JSON.parse(row.content) as PromptInput[],
+      state.queuedDisplay = await Promise.all(
+        rows.map(async (row) => {
+          const input = JSON.parse(row.content) as PromptInput[];
+          const context = await resolvePluginMentionContextInputs(input);
+          return context.length ? [...input, ...context] : input;
+        }),
       );
       state.queued = rows.map((row, index) => {
         const prompt = promptPayload(

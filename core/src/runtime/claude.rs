@@ -809,6 +809,7 @@ pub(super) struct Protocol {
     last_result_failed: bool,
     // Claude rejected the saved login in this turn.
     login_rejected: bool,
+    credit_error: Option<String>,
     // Claude's plan limit rejected this turn: when it resets, if Claude said (ms), and whether it is the account's
     // (not one model's own window).
     limit: Option<(Option<u64>, bool)>,
@@ -855,6 +856,7 @@ impl Protocol {
             closing: false,
             last_result_failed: false,
             login_rejected: false,
+            credit_error: None,
             limit: None,
             credits: None,
             overage: None,
@@ -1454,6 +1456,12 @@ impl Adapter for Protocol {
                 .filter_map(|b| b["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
+            if value["parent_tool_use_id"].is_null() && value["isReplay"] != true {
+                self.credit_error = ((value["error"] == "rate_limit"
+                    || value["error"] == "billing_error")
+                    && requires_usage_credits(&text))
+                .then(|| text.clone());
+            }
             if !text.is_empty() {
                 state.last_text = text;
             }
@@ -1588,6 +1596,7 @@ impl Adapter for Protocol {
             self.close_open_blocks(&mut events);
             // Clear any armed limit on every result so interrupted or unmatched turns never leak into the next turn.
             let mut pending_limit = self.limit.take();
+            let credit_error = self.credit_error.take();
             let rejected = std::mem::take(&mut self.login_rejected);
             // The next turn, prompted or Claude's own, hears about credits again.
             self.recheck = true;
@@ -1667,6 +1676,11 @@ impl Adapter for Protocol {
                     } else if rejected {
                         let said = result_error(value);
                         format!("Claude's {} Claude said: {said}", super::LOGIN_REJECTED)
+                    } else if let Some(credit_error) = credit_error
+                        && value["result"].as_str().is_none_or(|s| s.trim().is_empty())
+                        && value["errors"].as_array().is_none_or(Vec::is_empty)
+                    {
+                        credit_error
                     } else {
                         result_error(value)
                     }
@@ -1675,7 +1689,17 @@ impl Adapter for Protocol {
                     pending_limit =
                         merge_limit(pending_limit, &value["api_error_params"]["rate_limit_info"]);
                 }
-                if let (Some((resets, account_wide)), Some(text)) = (pending_limit, &mut error) {
+                // A model needing credits can resume on a new login. No reset means its
+                // resume loop stays paused until a switch, and other threads keep their plan.
+                if error.as_deref().is_some_and(requires_usage_credits) {
+                    events.push(Event::Record {
+                        kind: "usage_limited",
+                        data: json!({"harness":"claude-code","model_only":true,"resets_at_ms":null}),
+                        native: None,
+                    });
+                } else if let (Some((resets, account_wide)), Some(text)) =
+                    (pending_limit, &mut error)
+                {
                     let mut limited = super::plan_limited("claude-code", resets);
                     if let Event::Record { data, .. } = &mut limited
                         && !account_wide
@@ -1796,6 +1820,18 @@ fn merge_limit(known: Option<(Option<u64>, bool)>, info: &Value) -> Option<(Opti
         resets.or(known_resets),
         if named { account_wide } else { known_wide },
     ))
+}
+
+fn requires_usage_credits(text: &str) -> bool {
+    let text = text.trim_start();
+    let text = text.strip_prefix("API Error:").unwrap_or(text).trim_start();
+    text.strip_prefix("Fable ")
+        .and_then(|s| s.split_once(" requires usage credits."))
+        .is_some_and(|(version, _)| {
+            version
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Claude's own words for a failed turn, so receipts show the real cause (ADR 0123).
@@ -2281,6 +2317,19 @@ mod tests {
             let limited = limited.expect("still a plan limit");
             assert_eq!(limited["model_only"], json!(true));
             assert_eq!(limited["resets_at_ms"], json!(2_000_000_000_000u64));
+        }
+        // A model that needs usage credits waits for a new login, with no reset, even when Claude calls it a
+        // rate limit or returns an empty result.
+        let credits = "API Error: Fable 5.2 requires usage credits. Turn them on in Settings.";
+        for result in [failed(credits), failed("")] {
+            let (limited, error) = turn(
+                &mut claude,
+                vec![assistant(limit.clone(), fable.clone(), credits), result],
+            );
+            let limited = limited.expect("waits for a new login");
+            assert_eq!(limited["model_only"], json!(true));
+            assert_eq!(limited["resets_at_ms"], Value::Null);
+            assert_eq!(error, credits);
         }
     }
 

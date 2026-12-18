@@ -11,6 +11,7 @@ import { binding } from "./store.js";
 const PLUGIN_ID = "connect";
 const RENDERER_ID = "computer-pick"; // COMPUTER_PICK_RENDERER_ID in plugins/connect/computer-pick.tsx
 const MAC_ACCESS_RENDERER_ID = "mac-access"; // MAC_ACCESS_RENDERER_ID in plugins/connect/computer-pick.tsx
+const ACCESS_UNLOCK_RENDERER_ID = "access-unlock"; // Built-in AccessUnlockCard in apps/app
 const CARD_MS = 5 * 60_000; // Core waits as long.
 
 const requestSchema = z.discriminatedUnion("state", [
@@ -25,10 +26,21 @@ const macAccessSchema = z.discriminatedUnion("state", [
   z.object({ id: z.string(), state: z.literal("open"), kind: z.string(), command: z.string(), write: z.boolean() }),
   z.object({ id: z.string(), state: z.literal("closed") }),
 ]);
+const accessUnlockSchema = z.discriminatedUnion("state", [
+  z.object({
+    id: z.string(),
+    state: z.literal("open"),
+    action: z.string(),
+    detail: z.string().nullable().optional(),
+    kind: z.string().optional(),
+    write: z.boolean().optional(),
+  }),
+  z.object({ id: z.string(), state: z.literal("closed") }),
+]);
 const macAccessAnswerSchema = z.object({ allowed: z.boolean() });
 
 type Deps = Partial<Pick<AppDeps, "pendingInteractions" | "logger" | "db">> & Pick<AppDeps, "config">;
-type MacGrant = Pick<SandboxDirectory, "sandboxReach" | "allowMac">;
+type MacGrant = Pick<SandboxDirectory, "sandboxReach" | "allowMac" | "unlockAccess"> & Partial<Pick<SandboxDirectory, "invalidateReach">>;
 
 export class ComputerPicks {
   private readonly open = new Map<string, AbortController>();
@@ -134,6 +146,80 @@ export class ComputerPicks {
       } catch (error) {
         this.deps.logger?.warn({ threadId, err: error }, "Thread Mac access request could not be shown or answered");
         if (!controller.signal.aborted) await deny();
+      } finally {
+        if (this.open.get(request.id) === controller) this.open.delete(request.id);
+      }
+    })();
+  }
+
+  /** Shows an inline card when an interactive Cloud loop thread hits a restricted action, upgrading that thread to full access on click. */
+  followAccessUnlock(client: CloudroomClient, threadId: string, record: SessionRecord): void {
+    const parsed = accessUnlockSchema.safeParse(record.data);
+    if (!parsed.success) return;
+    const request = parsed.data;
+    this.open.get(request.id)?.abort();
+    if (request.state === "closed") {
+      const closedSandbox = this.deps.db ? sandboxThread(binding(this.deps.db, threadId)?.coreUrl ?? "") : null;
+      if (closedSandbox) this.mac?.invalidateReach?.(closedSandbox);
+      return;
+    }
+    if (record.timestamp_ms && Date.now() - record.timestamp_ms > CARD_MS) return;
+    const controller = new AbortController();
+    this.open.set(request.id, controller);
+    void (async () => {
+      const deny = () => client.answerAccessUnlock(record.session_id, request.id, false).catch(() => {});
+      try {
+        const interactions = this.deps.pendingInteractions;
+        const sandbox = this.deps.db ? sandboxThread(binding(this.deps.db, threadId)?.coreUrl ?? "") : null;
+        if (!interactions || !this.mac || !sandbox) return;
+        const reach = await this.mac.sandboxReach(sandbox, true).catch(() => undefined);
+        if (controller.signal.aborted || !reach) return;
+        // Named Cloud environments and security scans never show an unlock card.
+        if (reach.environment || reach.keys?.some((key) => key.startsWith("scan:"))) {
+          await deny();
+          return;
+        }
+        // Already unlocked (e.g. from another device): let Core retry right away.
+        if (reach.keys === null && reach.allowMac) {
+          await client.answerAccessUnlock(record.session_id, request.id, true);
+          return;
+        }
+        // Read-only scans (`excludeGitlab`) and other non-unlockable sandboxes never show an unlock card.
+        if (reach.unlockable === false) {
+          await deny();
+          return;
+        }
+        const agent = this.agentName(threadId);
+        const result = await interactions.requestPluginInteraction({
+          pluginId: PLUGIN_ID, rendererId: ACCESS_UNLOCK_RENDERER_ID, threadId,
+          title: "Unlock full access for this thread?",
+          payload: {
+            agent,
+            action: request.action,
+            detail: request.detail ?? null,
+            ...(request.kind ? { kind: request.kind } : {}),
+            ...(typeof request.write === "boolean" ? { write: request.write } : {}),
+          },
+          timeoutMs: CARD_MS, signal: controller.signal,
+        });
+        if (result.outcome === "submitted") {
+          const { allowed } = macAccessAnswerSchema.parse(result.value);
+          if (allowed) {
+            try {
+              await this.mac.unlockAccess(sandbox);
+              await checkPreviewsNow(this.deps).catch(() => {});
+            } catch (error) {
+              this.deps.logger?.warn({ threadId, err: error }, "Thread full access could not be saved");
+              await deny();
+              return;
+            }
+          }
+          await client.answerAccessUnlock(record.session_id, request.id, allowed);
+        } else if (result.reason === "user") {
+          await deny();
+        }
+      } catch (error) {
+        this.deps.logger?.warn({ threadId, err: error }, "Thread access unlock request could not be shown or answered");
       } finally {
         if (this.open.get(request.id) === controller) this.open.delete(request.id);
       }

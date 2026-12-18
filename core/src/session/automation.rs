@@ -172,7 +172,14 @@ async fn automation(
     if let Some(run) = run {
         body["request"] = json!(run.strip_suffix("_p").unwrap_or(&run));
     }
-    let answer = api.post("automation", &body).await;
+    let answer = super::history::with_unlock(
+        &m,
+        Some(&session),
+        "manage loops",
+        Some(&input.action),
+        || api.post("automation", &body),
+    )
+    .await;
     // A server error or no answer is an outage, not a refusal: say how to save the report.
     let outage = matches!(
         answer,

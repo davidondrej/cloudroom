@@ -60,7 +60,7 @@ import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { cloudThreadStatus } from "./thread-status.js";
-import { binding, command, commands, initialPromptCommand, isFailedStart, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, commands, initialPromptCommand, isFailedStart, queuedPrompts, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface MessagingHooks {
   start: () => void;
@@ -123,7 +123,8 @@ export class CloudMessaging {
     }
     const profile = capabilities ? harnessProfile(capabilities, request.providerId) : null;
     if (capabilities && !cloudOffersTier(profile ?? undefined, request.serviceTier, request.model)) throw new ApiError(400, "cloudroom_unsupported", "Cloud does not offer this speed for the model");
-    const payload = promptPayload(request.input, request.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
+    const resolvedInput = await this.rt.host.resolvePluginMentions(request.input);
+    const payload = promptPayload(resolvedInput, request.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
     const model = request.model;
     const piDefault = isPi(request.providerId) && !request.reasoningLevel;
     // A model whose own row takes no effort, such as Claude's Haiku, starts without one; others keep medium (#1059).
@@ -188,7 +189,7 @@ export class CloudMessaging {
           system_prompt: this.rt.host.buildSystemPrompt(made.id, made.projectId, this.rt.sandboxes.vpsConnected, projectNote, !sandbox, tx),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
-          ...(codeFrom ? { code_from: codeFrom } : {}), ...keys,
+          ...(codeFrom ? { code_from: codeFrom } : {}), ...keys, ...personal(request),
           ...(piDefault ? { default_reasoning: true } : {}),
           ...(awaitingCore || this.children.isHeldStart(request.requestId ?? "") ? { awaiting_core: true } : {}),
         })),
@@ -392,15 +393,15 @@ export class CloudMessaging {
     return queued ? { ok: true, delivery: "queued", queuedMessage: queued } : { ok: true, delivery: "sent" };
   }
 
-  async send(thread: Thread, payload: SendMessageRequest): Promise<SendMessageResponse> {
+  async send(thread: Thread, payload: SendMessageRequest, options?: { skipPluginMentionResolution?: boolean }): Promise<SendMessageResponse> {
     const entry = this.rt.state(thread.id);
     if (entry.switching) throw new ApiError(409, "thread_busy", this.rt.host.busyMessage(thread.id) ?? "This thread is switching agents. Send again in a moment.");
     entry.activeSends += 1;
-    try { return await this.sendNow(thread, payload); }
+    try { return await this.sendNow(thread, payload, options); }
     finally { entry.activeSends = Math.max(0, entry.activeSends - 1); }
   }
 
-  private async sendNow(thread: Thread, payload: SendMessageRequest): Promise<SendMessageResponse> {
+  private async sendNow(thread: Thread, payload: SendMessageRequest, options?: { skipPluginMentionResolution?: boolean }): Promise<SendMessageResponse> {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud thread has no core binding; native execution is blocked");
@@ -423,6 +424,7 @@ export class CloudMessaging {
       ? this.rt.host.leadingAgentOnlyInput(z.array(promptInputSchema).catch([]).parse(JSON.parse(previous.input).content))
       : this.rt.host.deferredFirstTurnContext(thread)?.input ?? [];
     if (seed.length && payload.input[0]?.visibility !== "agent-only") payload = { ...payload, input: [...seed, ...payload.input] };
+    if (!options?.skipPluginMentionResolution) payload = { ...payload, input: await this.rt.host.resolvePluginMentions(payload.input) };
     const reasoning = payload.reasoningLevel ?? (previous ? commandReasoning(previous.input) ?? saved.reasoning : this.queue.currentReasoning(thread.id, saved));
     // live() runs before this send saves anything: say whether the message is saved (maybe by an overlapping attempt
     // with the same request ID while this one waited), so it isn't sent twice.
@@ -559,7 +561,8 @@ export class CloudMessaging {
     const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
     const capabilities = known && harnessProfile(known, thread.providerId) && editable(known) ? known : await this.rt.liveCapabilities(saved);
     if (!editable(capabilities)) throw new ApiError(409, "cloudroom_unsupported", "Cloud message editing is not enabled for this harness.");
-    const parsed = promptPayload(payload.input, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const tag = await this.rt.me(), rewindId = appRequestId(tag, `rewind_${payload.operationId}`), promptId = appRequestId(tag, `edit_${payload.operationId}`);
     const replacement = { request_id: promptId, ...parsed, reasoning: payload.reasoningLevel ?? saved.reasoning, service_tier: payload.serviceTier ?? "default" };
     const previous = command(this.rt.host.db, rewindId);

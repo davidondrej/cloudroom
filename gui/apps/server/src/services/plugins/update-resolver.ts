@@ -1,6 +1,7 @@
 import * as semver from "@cloudroom/domain/semver";
 import { z } from "zod";
 import { PLUGIN_SDK_VERSION } from "@cloudroom/domain";
+import { errorMessage } from "../lib/error-log-fields.js";
 import {
   DEFAULT_GIT_REF,
   gitSemverTagName,
@@ -28,7 +29,7 @@ export interface PluginResolvedUpdateVersion {
   display: string;
 }
 
-interface ResolutionFlags {
+interface ResolutionMetadata {
   devMode?: true;
   blocked?: {
     version: PluginResolvedUpdateVersion;
@@ -40,24 +41,24 @@ export type PluginUpdateResolution =
   | ({
       outcome: "current";
       current: PluginResolvedUpdateVersion;
-    } & ResolutionFlags)
+    } & ResolutionMetadata)
   | ({
       outcome: "update-available";
       current: PluginResolvedUpdateVersion;
       candidate: PluginResolvedUpdateVersion;
       candidateGitTag?: string;
-    } & ResolutionFlags)
+    } & ResolutionMetadata)
   | ({
       outcome: "pinned";
       current: PluginResolvedUpdateVersion;
-    } & ResolutionFlags)
+    } & ResolutionMetadata)
   | ({
       outcome: "incompatible";
       current?: PluginResolvedUpdateVersion;
       newest: PluginResolvedUpdateVersion;
       reasons: CompatibilityProblem[];
-    } & ResolutionFlags)
-  | ({ outcome: "unavailable"; detail: string } & ResolutionFlags);
+    } & ResolutionMetadata)
+  | ({ outcome: "unavailable"; detail: string } & ResolutionMetadata);
 
 export interface NpmSourceIntentForResolution {
   packageName: string;
@@ -74,7 +75,26 @@ export interface NpmResolvedCandidate extends PluginResolvedUpdateVersion {
   };
 }
 
-const packumentVersionSchema = z.object({
+export interface GitSemverTag {
+  tag: string;
+  version: string;
+  commit: string;
+}
+
+export type GitCandidateProbeResult =
+  | { outcome: "compatible"; devMode: boolean }
+  | {
+      outcome: "incompatible";
+      reasons: CompatibilityProblem[];
+      devMode: boolean;
+    }
+  | { outcome: "invalid"; detail: string };
+
+export type GitCandidateProbe = (
+  candidate: GitSemverTag,
+) => Promise<GitCandidateProbeResult>;
+
+const versionMetaSchema = z.object({
   version: z.string(),
   engines: z
     .object({
@@ -92,87 +112,95 @@ const packumentVersionSchema = z.object({
     .optional(),
 });
 
-const packumentSchema = z.object({
-  versions: z.record(z.string(), packumentVersionSchema),
+const registryPackumentSchema = z.object({
+  versions: z.record(z.string(), versionMetaSchema),
   "dist-tags": z.record(z.string(), z.string()).default({}),
 });
 
-type Packument = z.infer<typeof packumentSchema>;
+type RegistryPackument = z.infer<typeof registryPackumentSchema>;
 
 export interface NpmResolverRun {
-  getPackument(intent: NpmSourceIntentForResolution): Promise<Packument>;
+  getPackument(
+    intent: NpmSourceIntentForResolution,
+  ): Promise<RegistryPackument>;
+}
+
+class RegistryUnavailableError extends Error {}
+
+const FULL_OID_RE = /^[0-9a-f]{40}$/i;
+const MAX_LS_REMOTE_BYTES = 8 * 1024 * 1024;
+const MAX_PROBED_RELEASES = 10;
+const GIT_MISSING_HINT =
+  '"git" was not found on PATH — git plugin updates require git';
+
+function isDevAppVersion(appVersion: string): boolean {
+  return semver.coerce(appVersion)?.version === "0.0.0";
+}
+
+function rangeAllowsPrerelease(spec: string): boolean {
+  const parsed = new semver.Range(spec);
+  return parsed.set.some((clause) =>
+    clause.some((comp) => {
+      const sv: unknown = comp.semver;
+      return sv instanceof semver.SemVer && sv.prerelease.length > 0;
+    }),
+  );
 }
 
 export function createNpmResolverRun(options?: {
   fetch?: (input: string, init: RequestInit) => Promise<Response>;
   readJson?: (response: Response) => Promise<unknown>;
 }): NpmResolverRun {
-  const fetchImpl = options?.fetch ?? fetch;
-  const readJson =
-    options?.readJson ?? ((response: Response) => response.json());
-  const cache = new Map<string, Promise<Packument>>();
+  const doFetch = options?.fetch ?? fetch;
+  const readJson = options?.readJson ?? ((res: Response) => res.json());
+  const inflight = new Map<string, Promise<RegistryPackument>>();
+  const loadPackument = async (base: string, pkg: string) => {
+    let response: Response;
+    try {
+      response = await doFetch(`${base}/${encodeURIComponent(pkg)}`, {
+        headers: {
+          accept: "application/vnd.npm.install-v1+json, application/json",
+        },
+      });
+    } catch (err) {
+      throw new RegistryUnavailableError(
+        `${pkg} registry request failed: ${errorMessage(err)}`,
+      );
+    }
+    if (!response.ok) {
+      throw new RegistryUnavailableError(
+        `${pkg} registry request failed: ${response.status} ${response.statusText}`,
+      );
+    }
+    const parsed = registryPackumentSchema.safeParse(await readJson(response));
+    if (!parsed.success) {
+      const reason = parsed.error.issues[0]?.message ?? "invalid packument";
+      throw new Error(
+        `registry returned malformed metadata for ${pkg}: ${reason}`,
+      );
+    }
+    return parsed.data;
+  };
   return {
     getPackument(intent) {
-      const registry = intent.registry.replace(/\/+$/, "");
-      const key = `${registry}\n${intent.packageName}`;
-      const existing = cache.get(key);
+      const base = intent.registry.replace(/\/+$/, "");
+      const key = `${base}\n${intent.packageName}`;
+      const existing = inflight.get(key);
       if (existing) return existing;
-      const pending = (async () => {
-        let response: Response;
-        try {
-          response = await fetchImpl(
-            `${registry}/${encodeURIComponent(intent.packageName)}`,
-            {
-              headers: {
-                accept: "application/vnd.npm.install-v1+json, application/json",
-              },
-            },
-          );
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new NpmPackageUnavailableError(
-            `${intent.packageName} registry request failed: ${detail}`,
-          );
-        }
-        if (!response.ok) {
-          throw new NpmPackageUnavailableError(
-            `${intent.packageName} registry request failed: ${response.status} ${response.statusText}`,
-          );
-        }
-        const json = await readJson(response);
-        const parsed = packumentSchema.safeParse(json);
-        if (!parsed.success) {
-          throw new Error(
-            `registry returned malformed metadata for ${intent.packageName}: ${parsed.error.issues[0]?.message ?? "invalid packument"}`,
-          );
-        }
-        return parsed.data;
-      })();
-      cache.set(key, pending);
+      const pending = loadPackument(base, intent.packageName);
+      inflight.set(key, pending);
       return pending;
     },
   };
 }
 
-class NpmPackageUnavailableError extends Error {}
-
-function requestedRangeIncludesPrerelease(spec: string): boolean {
-  const range = new semver.Range(spec);
-  return range.set.some((comparators) =>
-    comparators.some((comparator) => {
-      const version: unknown = comparator.semver;
-      return version instanceof semver.SemVer && version.prerelease.length > 0;
-    }),
-  );
-}
-
-function allowedNpmVersions(
-  packument: Packument,
+function filterNpmCandidateVersions(
+  packument: RegistryPackument,
   intent: NpmSourceIntentForResolution,
 ): string[] | { unavailable: string } {
-  let versions: string[];
+  let pool: string[];
   if (intent.specKind === "exact") {
-    versions = [intent.requestedSpec];
+    pool = [intent.requestedSpec];
   } else if (intent.specKind === "tag") {
     const tagged = packument["dist-tags"][intent.requestedSpec];
     if (tagged === undefined) {
@@ -180,67 +208,55 @@ function allowedNpmVersions(
         unavailable: `npm dist-tag "${intent.requestedSpec}" does not exist for ${intent.packageName}`,
       };
     }
-    versions = [tagged];
+    pool = [tagged];
   } else if (intent.specKind === "range") {
-    versions = Object.keys(packument.versions).filter((version) =>
-      semver.satisfies(version, intent.requestedSpec),
+    pool = Object.keys(packument.versions).filter((v) =>
+      semver.satisfies(v, intent.requestedSpec),
     );
   } else {
-    versions = Object.keys(packument.versions).filter(
-      (version) => semver.valid(version) !== null,
-    );
+    pool = Object.keys(packument.versions);
   }
-
-  const permitsPrerelease =
+  const allowPre =
     (intent.specKind === "exact" &&
       semver.prerelease(intent.requestedSpec) !== null) ||
     (intent.specKind === "range" &&
-      requestedRangeIncludesPrerelease(intent.requestedSpec));
-  return versions
-    .filter((version) => semver.valid(version) !== null)
+      rangeAllowsPrerelease(intent.requestedSpec));
+  return pool
     .filter(
-      (version) => permitsPrerelease || semver.prerelease(version) === null,
+      (v) =>
+        semver.valid(v) !== null && (allowPre || semver.prerelease(v) === null),
     )
     .sort(semver.rcompare);
 }
 
-// engines.bb is BB's app version, which Cloudroom doesn't have, so only the
-// plugin SDK range gates compatibility.
 export function evaluateCompatibility(args: {
   sdkRange: string | undefined;
   appVersion: string;
-}): {
-  effective: CompatibilityProblem[];
-  devMode: boolean;
-} {
-  const appVersion = semver.coerce(args.appVersion);
-  if (!appVersion) {
-    throw new Error(`cannot parse running Cloudroom version "${args.appVersion}"`);
+}): { effective: CompatibilityProblem[]; devMode: boolean } {
+  const coerced = semver.coerce(args.appVersion);
+  if (!coerced) {
+    throw new Error(
+      `cannot parse running Cloudroom version "${args.appVersion}"`,
+    );
   }
-  const devMode = appVersion.version === "0.0.0";
-  const sdkProblems: CompatibilityProblem[] = [];
+  const problems: CompatibilityProblem[] = [];
   if (args.sdkRange !== undefined) {
-    if (semver.validRange(args.sdkRange) === null) {
-      sdkProblems.push({
+    const message =
+      semver.validRange(args.sdkRange) === null
+        ? `declares invalid engines.roomPluginSdk range ${JSON.stringify(args.sdkRange)}`
+        : !isPluginSdkRangeSatisfied(args.sdkRange)
+          ? pluginSdkRangeProblem(args.sdkRange)
+          : null;
+    if (message !== null) {
+      problems.push({
         engine: "roomPluginSdk",
         required: args.sdkRange,
         actual: PLUGIN_SDK_VERSION,
-        message: `declares invalid engines.roomPluginSdk range ${JSON.stringify(args.sdkRange)}`,
-      });
-    } else if (!isPluginSdkRangeSatisfied(args.sdkRange)) {
-      sdkProblems.push({
-        engine: "roomPluginSdk",
-        required: args.sdkRange,
-        actual: PLUGIN_SDK_VERSION,
-        message: pluginSdkRangeProblem(args.sdkRange),
+        message,
       });
     }
   }
-  return { effective: sdkProblems, devMode };
-}
-
-function npmDisplay(packageName: string, version: string): string {
-  return `${packageName}@${version}`;
+  return { effective: problems, devMode: coerced.version === "0.0.0" };
 }
 
 export async function selectNpmCandidate(args: {
@@ -265,25 +281,22 @@ export async function selectNpmCandidate(args: {
     }
   | { outcome: "unavailable"; detail: string; devMode: boolean }
 > {
-  let packument: Packument;
+  const devMode = isDevAppVersion(args.appVersion);
+  let packument: RegistryPackument;
   try {
     packument = await args.run.getPackument(args.intent);
-  } catch (error) {
-    if (error instanceof NpmPackageUnavailableError) {
-      return {
-        outcome: "unavailable",
-        detail: error.message,
-        devMode: semver.coerce(args.appVersion)?.version === "0.0.0",
-      };
+  } catch (err) {
+    if (err instanceof RegistryUnavailableError) {
+      return { outcome: "unavailable", detail: err.message, devMode };
     }
-    throw error;
+    throw err;
   }
-  const allowed = allowedNpmVersions(packument, args.intent);
-  const devMode = semver.coerce(args.appVersion)?.version === "0.0.0";
-  if (!Array.isArray(allowed)) {
-    return { outcome: "unavailable", detail: allowed.unavailable, devMode };
+
+  const eligible = filterNpmCandidateVersions(packument, args.intent);
+  if (!Array.isArray(eligible)) {
+    return { outcome: "unavailable", detail: eligible.unavailable, devMode };
   }
-  if (allowed.length === 0) {
+  if (eligible.length === 0) {
     return {
       outcome: "unavailable",
       detail: `no published version of ${args.intent.packageName} matches ${args.intent.requestedSpec || "stable releases"}`,
@@ -291,42 +304,45 @@ export async function selectNpmCandidate(args: {
     };
   }
 
-  let newestCandidate: NpmResolvedCandidate | undefined;
-  let newestProblems: CompatibilityProblem[] = [];
+  let newest: NpmResolvedCandidate | undefined;
+  let newestReasons: CompatibilityProblem[] = [];
   let blocked:
     | { candidate: NpmResolvedCandidate; reasons: CompatibilityProblem[] }
     | undefined;
-  for (const version of allowed) {
-    const metadata = packument.versions[version];
-    if (!metadata) continue;
+
+  for (const version of eligible) {
+    const meta = packument.versions[version];
+    if (!meta) continue;
     const candidate: NpmResolvedCandidate = {
       version,
-      display: npmDisplay(args.intent.packageName, version),
-      integrity: metadata.dist?.integrity ?? "",
+      display: `${args.intent.packageName}@${version}`,
+      integrity: meta.dist?.integrity ?? "",
       engines: {
-        room: metadata.engines?.room ?? metadata.engines?.bb,
-        roomPluginSdk:
-          metadata.engines?.roomPluginSdk ?? metadata.engines?.bbPluginSdk,
+        room: meta.engines?.room ?? meta.engines?.bb,
+        roomPluginSdk: meta.engines?.roomPluginSdk ?? meta.engines?.bbPluginSdk,
       },
     };
-    const problems = evaluateCompatibility({
+    const compat = evaluateCompatibility({
       sdkRange: candidate.engines.roomPluginSdk,
       appVersion: args.appVersion,
     });
-    newestCandidate ??= candidate;
-    if (newestCandidate === candidate) newestProblems = problems.effective;
-    if (problems.effective.length > 0) {
-      blocked ??= { candidate, reasons: problems.effective };
+    if (newest === undefined) {
+      newest = candidate;
+      newestReasons = compat.effective;
+    }
+    if (compat.effective.length > 0) {
+      blocked ??= { candidate, reasons: compat.effective };
       continue;
     }
     return {
       outcome: "selected",
       candidate,
       ...(blocked ? { blocked } : {}),
-      devMode: problems.devMode,
+      devMode: compat.devMode,
     };
   }
-  if (!newestCandidate) {
+
+  if (!newest) {
     return {
       outcome: "unavailable",
       detail: `registry metadata contains no usable versions for ${args.intent.packageName}`,
@@ -335,8 +351,8 @@ export async function selectNpmCandidate(args: {
   }
   return {
     outcome: "incompatible",
-    newest: newestCandidate,
-    reasons: newestProblems,
+    newest,
+    reasons: newestReasons,
     devMode,
   };
 }
@@ -347,70 +363,67 @@ export async function resolveNpmUpdate(args: {
   appVersion: string;
   run: NpmResolverRun;
 }): Promise<PluginUpdateResolution> {
-  const devMode = semver.coerce(args.appVersion)?.version === "0.0.0";
+  const devMode = isDevAppVersion(args.appVersion);
   if (args.intent.specKind === "exact") {
     return {
       outcome: "pinned",
       current: args.current,
-      ...(devMode ? { devMode: true } : {}),
+      ...(devMode && { devMode: true }),
     };
   }
-  const selected = await selectNpmCandidate(args);
-  const flags = {
-    ...(selected.devMode ? { devMode: true as const } : {}),
-  };
-  if (selected.outcome === "unavailable") {
-    return { outcome: "unavailable", detail: selected.detail, ...flags };
+  const pick = await selectNpmCandidate(args);
+  const devFlag = pick.devMode ? { devMode: true as const } : {};
+  if (pick.outcome === "unavailable") {
+    return { outcome: "unavailable", detail: pick.detail, ...devFlag };
   }
-  if (selected.outcome === "incompatible") {
+  if (pick.outcome === "incompatible") {
     return {
       outcome: "incompatible",
       current: args.current,
-      newest: selected.newest,
-      reasons: selected.reasons,
-      ...flags,
+      newest: pick.newest,
+      reasons: pick.reasons,
+      ...devFlag,
     };
   }
-  const extra = {
-    ...flags,
-    ...(selected.blocked
-      ? {
-          blocked: {
-            version: selected.blocked.candidate,
-            reasons: selected.blocked.reasons,
-          },
-        }
-      : {}),
+  const meta: ResolutionMetadata = {
+    ...devFlag,
+    ...(pick.blocked && {
+      blocked: {
+        version: pick.blocked.candidate,
+        reasons: pick.blocked.reasons,
+      },
+    }),
   };
-  if (selected.candidate.version === args.current.version) {
-    return { outcome: "current", current: args.current, ...extra };
-  }
-  return {
-    outcome: "update-available",
-    current: args.current,
-    candidate: selected.candidate,
-    ...extra,
-  };
+  return pick.candidate.version === args.current.version
+    ? { outcome: "current", current: args.current, ...meta }
+    : {
+        outcome: "update-available",
+        current: args.current,
+        candidate: pick.candidate,
+        ...meta,
+      };
 }
 
-function parseLsRemote(output: string): Map<string, string> {
-  const refs = new Map<string, string>();
-  for (const line of output.split("\n")) {
-    if (line.trim().length === 0) continue;
-    const [commit, ref, extra] = line.trim().split(/\s+/);
-    if (extra !== undefined || commit === undefined || ref === undefined) {
+function parseLsRemoteTable(raw: string): Map<string, string> {
+  const table = new Map<string, string>();
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    const cols = trimmed.split(/\s+/);
+    if (cols.length !== 2) {
       throw new Error(
         `malformed git ls-remote output: ${JSON.stringify(line)}`,
       );
     }
-    if (!/^[0-9a-f]{40}$/i.test(commit)) {
+    const [oid, refName] = cols as [string, string];
+    if (!FULL_OID_RE.test(oid)) {
       throw new Error(
-        `git ls-remote returned invalid object id ${JSON.stringify(commit)}`,
+        `git ls-remote returned invalid object id ${JSON.stringify(oid)}`,
       );
     }
-    refs.set(ref, commit.toLowerCase());
+    table.set(refName, oid.toLowerCase());
   }
-  return refs;
+  return table;
 }
 
 export async function resolveGitRef(args: {
@@ -428,20 +441,21 @@ export async function resolveGitRef(args: {
     };
   }
   if (args.ref === DEFAULT_GIT_REF) {
-    const output = await runInstallCommand(
+    const raw = await runInstallCommand(
       "git",
       ["ls-remote", args.url, DEFAULT_GIT_REF],
-      { notFoundHint: GIT_NOT_FOUND_HINT },
+      { notFoundHint: GIT_MISSING_HINT },
     );
-    const commit = parseLsRemote(output).get(DEFAULT_GIT_REF);
-    return commit === undefined
+    const oid = parseLsRemoteTable(raw).get(DEFAULT_GIT_REF);
+    return oid === undefined
       ? {
           outcome: "unavailable",
           detail: `git default branch was not found in ${args.url}`,
         }
-      : { outcome: "resolved", refKind: "branch", commit };
+      : { outcome: "resolved", refKind: "branch", commit: oid };
   }
-  const output = await runInstallCommand(
+
+  const raw = await runInstallCommand(
     "git",
     [
       "ls-remote",
@@ -450,17 +464,17 @@ export async function resolveGitRef(args: {
       `refs/tags/${args.ref}^{}`,
       `refs/heads/${args.ref}`,
     ],
-    { notFoundHint: GIT_NOT_FOUND_HINT },
+    { notFoundHint: GIT_MISSING_HINT },
   );
-  const refs = parseLsRemote(output);
-  const tag =
+  const refs = parseLsRemoteTable(raw);
+  const tagOid =
     refs.get(`refs/tags/${args.ref}^{}`) ?? refs.get(`refs/tags/${args.ref}`);
-  if (tag !== undefined) {
-    return { outcome: "resolved", refKind: "tag", commit: tag };
+  if (tagOid !== undefined) {
+    return { outcome: "resolved", refKind: "tag", commit: tagOid };
   }
-  const branch = refs.get(`refs/heads/${args.ref}`);
-  if (branch !== undefined) {
-    return { outcome: "resolved", refKind: "branch", commit: branch };
+  const branchOid = refs.get(`refs/heads/${args.ref}`);
+  if (branchOid !== undefined) {
+    return { outcome: "resolved", refKind: "branch", commit: branchOid };
   }
   return {
     outcome: "unavailable",
@@ -479,22 +493,11 @@ export function gitResolvedVersion(args: {
   };
 }
 
-export interface GitSemverTag {
-  tag: string;
-  version: string;
-  commit: string;
-}
-
-const MAX_LS_REMOTE_TAG_BYTES = 8 * 1024 * 1024;
-
-const GIT_NOT_FOUND_HINT =
-  '"git" was not found on PATH — git plugin updates require git';
-
 export async function listGitSemverTags(args: {
   url: string;
   tagPrefix: string;
 }): Promise<GitSemverTag[]> {
-  const output = await runInstallCommand(
+  const raw = await runInstallCommand(
     "git",
     [
       "ls-remote",
@@ -504,84 +507,66 @@ export async function listGitSemverTags(args: {
       `refs/tags/${args.tagPrefix}v*^{}`,
     ],
     {
-      notFoundHint: GIT_NOT_FOUND_HINT,
-      maxStdoutBytes: MAX_LS_REMOTE_TAG_BYTES,
+      notFoundHint: GIT_MISSING_HINT,
+      maxStdoutBytes: MAX_LS_REMOTE_BYTES,
     },
   );
-  const refs = parseLsRemote(output);
-  const tags: GitSemverTag[] = [];
-  for (const [ref, commit] of refs) {
-    if (!ref.startsWith("refs/tags/") || ref.endsWith("^{}")) continue;
-    const tag = ref.slice("refs/tags/".length);
+  const refs = parseLsRemoteTable(raw);
+  const items: GitSemverTag[] = [];
+  for (const [refName, oid] of refs) {
+    if (!refName.startsWith("refs/tags/") || refName.endsWith("^{}")) continue;
+    const tag = refName.slice("refs/tags/".length);
     const version = gitSemverTagVersion(tag, args.tagPrefix);
     if (version === null) continue;
-    tags.push({ tag, version, commit: refs.get(`${ref}^{}`) ?? commit });
+    items.push({ tag, version, commit: refs.get(`${refName}^{}`) ?? oid });
   }
-  return tags.sort((left, right) =>
-    semver.rcompare(left.version, right.version),
-  );
+  return items.sort((a, b) => semver.rcompare(a.version, b.version));
+}
+
+function matchingSemverTags(
+  tags: readonly GitSemverTag[],
+  range: string,
+): GitSemverTag[] {
+  const allowPre = rangeAllowsPrerelease(range);
+  return tags
+    .filter(
+      (item) =>
+        semver.satisfies(item.version, range) &&
+        (allowPre || semver.prerelease(item.version) === null),
+    )
+    .sort((a, b) => semver.rcompare(a.version, b.version));
 }
 
 export function selectGitSemverTag(args: {
   tags: readonly GitSemverTag[];
   range: string;
 }): GitSemverTag | null {
-  return satisfyingGitSemverTags(args)[0] ?? null;
+  return matchingSemverTags(args.tags, args.range)[0] ?? null;
 }
 
-function satisfyingGitSemverTags(args: {
-  tags: readonly GitSemverTag[];
-  range: string;
-}): GitSemverTag[] {
-  const permitsPrerelease = requestedRangeIncludesPrerelease(args.range);
-  return args.tags
-    .filter((tag) => semver.satisfies(tag.version, args.range))
-    .filter(
-      (tag) => permitsPrerelease || semver.prerelease(tag.version) === null,
-    )
-    .sort((left, right) => semver.rcompare(left.version, right.version));
-}
-
-function movedGitTagDetail(args: {
-  url: string;
-  tag: string;
-  recordedCommit: string;
-  currentCommit: string;
-}): string | null {
-  if (args.currentCommit === args.recordedCommit) return null;
+function formatMovedTagError(
+  url: string,
+  tag: string,
+  recordedCommit: string,
+  currentCommit: string,
+): string | null {
+  if (currentCommit === recordedCommit) return null;
   return (
-    `security check failed: git tag "${args.tag}" in ${args.url} moved from ` +
-    `${args.recordedCommit} to ${args.currentCommit}; Cloudroom will not re-resolve a ` +
-    `tag that changed. Remove the plugin and install it again to accept the new commit`
+    `security check failed: git tag "${tag}" in ${url} moved from ` +
+    `${recordedCommit} to ${currentCommit}; Cloudroom will not re-resolve a ` +
+    "tag that changed. Remove the plugin and install it again to accept the new commit"
   );
 }
 
 type GitUpdateIntent =
   | { kind: "ref"; ref: string; refKind: GitRefKind }
-  | {
-      kind: "range";
-      range: string;
-      tagPrefix: string;
-      resolvedTag: string;
-    };
+  | { kind: "range"; range: string; tagPrefix: string; resolvedTag: string };
 
-export type GitCandidateProbeResult =
-  | {
-      outcome: "compatible";
-      devMode: boolean;
-    }
-  | {
-      outcome: "incompatible";
-      reasons: CompatibilityProblem[];
-      devMode: boolean;
-    }
-  | { outcome: "invalid"; detail: string };
+const noMatchingTagMessage = (url: string, range: string, tagPrefix: string) =>
+  `no tag of ${url} matches ${range} (looking for tags named "${gitSemverTagName(tagPrefix, "X.Y.Z")}")`;
 
-export type GitCandidateProbe = (
-  candidate: GitSemverTag,
-) => Promise<GitCandidateProbeResult>;
-
-const MAX_GIT_CANDIDATE_PROBES = 10;
+const probeLimitMessage = (url: string, range: string) =>
+  `no release of ${url} matching ${range} runs on this Cloudroom within the newest ${MAX_PROBED_RELEASES} releases`;
 
 async function resolveGitRangeUpdate(args: {
   url: string;
@@ -594,8 +579,8 @@ async function resolveGitRangeUpdate(args: {
     url: args.url,
     tagPrefix: args.intent.tagPrefix,
   });
-  const recorded = tags.find((tag) => tag.tag === args.intent.resolvedTag);
-  if (recorded === undefined) {
+  const baseline = tags.find((t) => t.tag === args.intent.resolvedTag);
+  if (!baseline) {
     return {
       outcome: "unavailable",
       detail:
@@ -603,62 +588,63 @@ async function resolveGitRangeUpdate(args: {
         "Cloudroom will not re-resolve a missing release tag. Restore the tag, or remove and install the plugin again",
     };
   }
-  const moved = movedGitTagDetail({
-    url: args.url,
-    tag: recorded.tag,
-    recordedCommit: args.currentCommit,
-    currentCommit: recorded.commit,
-  });
-  if (moved !== null) return { outcome: "unavailable", detail: moved };
-  const candidates = satisfyingGitSemverTags({
-    tags,
-    range: args.intent.range,
-  });
-  if (candidates.length === 0) {
+  const movedMsg = formatMovedTagError(
+    args.url,
+    baseline.tag,
+    args.currentCommit,
+    baseline.commit,
+  );
+  if (movedMsg !== null) return { outcome: "unavailable", detail: movedMsg };
+  const eligible = matchingSemverTags(tags, args.intent.range);
+  if (eligible.length === 0) {
     return {
       outcome: "unavailable",
-      detail: `no tag of ${args.url} matches ${args.intent.range} (looking for tags named "${gitSemverTagName(args.intent.tagPrefix, "X.Y.Z")}")`,
+      detail: noMatchingTagMessage(
+        args.url,
+        args.intent.range,
+        args.intent.tagPrefix,
+      ),
     };
   }
-  let blocked: ResolutionFlags["blocked"] | undefined;
-  let invalidDetail: string | undefined;
-  let probes = 0;
-  for (const candidate of candidates) {
+  let blocked: ResolutionMetadata["blocked"] | undefined;
+  let firstInvalid: string | undefined;
+  let probeCount = 0;
+  for (const tag of eligible) {
     const version = gitResolvedVersion({
       url: args.url,
-      ref: candidate.tag,
-      commit: candidate.commit,
+      ref: tag.tag,
+      commit: tag.commit,
     });
-    if (candidate.commit === args.currentCommit) {
+    if (tag.commit === args.currentCommit) {
       return {
         outcome: "current",
         current: args.current,
-        ...(blocked ? { blocked } : {}),
+        ...(blocked && { blocked }),
       };
     }
-    if (probes >= MAX_GIT_CANDIDATE_PROBES) {
+    if (probeCount >= MAX_PROBED_RELEASES) {
       return {
         outcome: "unavailable",
-        detail: `no release of ${args.url} matching ${args.intent.range} runs on this Cloudroom within the newest ${MAX_GIT_CANDIDATE_PROBES} releases`,
+        detail: probeLimitMessage(args.url, args.intent.range),
       };
     }
-    probes += 1;
-    const probed = await args.probeCandidate(candidate);
-    if (probed.outcome === "invalid") {
-      invalidDetail ??= probed.detail;
+    probeCount += 1;
+    const probe = await args.probeCandidate(tag);
+    if (probe.outcome === "invalid") {
+      firstInvalid ??= probe.detail;
       continue;
     }
-    if (probed.outcome === "incompatible") {
-      blocked ??= { version, reasons: probed.reasons };
+    if (probe.outcome === "incompatible") {
+      blocked ??= { version, reasons: probe.reasons };
       continue;
     }
     return {
       outcome: "update-available",
       current: args.current,
       candidate: version,
-      candidateGitTag: candidate.tag,
-      ...(blocked ? { blocked } : {}),
-      ...(probed.devMode ? { devMode: true } : {}),
+      candidateGitTag: tag.tag,
+      ...(blocked && { blocked }),
+      ...(probe.devMode && { devMode: true }),
     };
   }
   if (blocked !== undefined) {
@@ -672,8 +658,8 @@ async function resolveGitRangeUpdate(args: {
   return {
     outcome: "unavailable",
     detail:
-      invalidDetail ??
-      `no tag of ${args.url} matches ${args.intent.range} (looking for tags named "${gitSemverTagName(args.intent.tagPrefix, "X.Y.Z")}")`,
+      firstInvalid ??
+      noMatchingTagMessage(args.url, args.intent.range, args.intent.tagPrefix),
   };
 }
 
@@ -690,37 +676,33 @@ export async function resolveGitUpdate(args: {
     commit: args.currentCommit,
   });
   if (args.intent.kind === "range") {
-    return resolveGitRangeUpdate({
-      url: args.url,
-      intent: args.intent,
-      current,
-      currentCommit: args.currentCommit,
-      probeCandidate: args.probeCandidate,
-    });
+    return resolveGitRangeUpdate({ ...args, intent: args.intent, current });
   }
   if (args.intent.refKind === "commit") return { outcome: "pinned", current };
-  const resolved = await resolveGitRef({ url: args.url, ref: args.intent.ref });
-  if (resolved.outcome === "unavailable") return resolved;
+  const remote = await resolveGitRef({ url: args.url, ref: args.intent.ref });
+  if (remote.outcome === "unavailable") return remote;
   if (args.intent.refKind === "tag") {
-    const moved = movedGitTagDetail({
-      url: args.url,
-      tag: args.intent.ref,
-      recordedCommit: args.currentCommit,
-      currentCommit: resolved.commit,
-    });
-    return moved === null
+    const movedMsg = formatMovedTagError(
+      args.url,
+      args.intent.ref,
+      args.currentCommit,
+      remote.commit,
+    );
+    return movedMsg === null
       ? { outcome: "pinned", current }
-      : { outcome: "unavailable", detail: moved };
+      : { outcome: "unavailable", detail: movedMsg };
   }
-  const candidate = gitResolvedVersion({
-    url: args.url,
-    ref: args.intent.ref,
-    commit: resolved.commit,
-  });
-  if (resolved.commit === args.currentCommit) {
+  if (remote.commit === args.currentCommit)
     return { outcome: "current", current };
-  }
-  return { outcome: "update-available", current, candidate };
+  return {
+    outcome: "update-available",
+    current,
+    candidate: gitResolvedVersion({
+      url: args.url,
+      ref: args.intent.ref,
+      commit: remote.commit,
+    }),
+  };
 }
 
 export async function resolveGitRange(args: {
@@ -736,34 +718,32 @@ export async function resolveGitRange(args: {
     url: args.url,
     tagPrefix: args.tagPrefix,
   });
-  const candidates = satisfyingGitSemverTags({ tags, range: args.range });
-  if (candidates.length === 0) {
+  const eligible = matchingSemverTags(tags, args.range);
+  if (eligible.length === 0) {
     return {
       outcome: "unavailable",
-      detail: `no tag of ${args.url} matches ${args.range} (looking for tags named "${gitSemverTagName(args.tagPrefix, "X.Y.Z")}")`,
+      detail: noMatchingTagMessage(args.url, args.range, args.tagPrefix),
     };
   }
-  let firstProblem: string | undefined;
-  let probes = 0;
-  for (const candidate of candidates) {
-    if (probes >= MAX_GIT_CANDIDATE_PROBES) {
+  let firstFailure: string | undefined;
+  let probeCount = 0;
+  for (const tag of eligible) {
+    if (probeCount >= MAX_PROBED_RELEASES) {
       return {
         outcome: "unavailable",
-        detail: `no release of ${args.url} matching ${args.range} runs on this Cloudroom within the newest ${MAX_GIT_CANDIDATE_PROBES} releases`,
+        detail: probeLimitMessage(args.url, args.range),
       };
     }
-    probes += 1;
-    const probed = await args.probeCandidate(candidate);
-    if (probed.outcome === "compatible") {
-      return { outcome: "resolved", ...candidate };
-    }
-    firstProblem ??=
-      probed.outcome === "invalid" ? probed.detail : probed.reasons[0]?.message;
+    probeCount += 1;
+    const probe = await args.probeCandidate(tag);
+    if (probe.outcome === "compatible") return { outcome: "resolved", ...tag };
+    firstFailure ??=
+      probe.outcome === "invalid" ? probe.detail : probe.reasons[0]?.message;
   }
   return {
     outcome: "unavailable",
     detail:
-      firstProblem ??
+      firstFailure ??
       `no release of ${args.url} matching ${args.range} runs on this Cloudroom version`,
   };
 }

@@ -1688,6 +1688,12 @@ async function runListCommand(
 ): Promise<PluginCliResult> {
   const projectId = requireFlag(args, "project");
   const active = boolFlag(args, "active");
+  const json = boolFlag(args, "json");
+  const offset = Number(flag(args, "offset") ?? 0);
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error("--offset must be 0 or a positive integer.");
+  }
+  const end = offset + parseLimit(args, Infinity);
   const result = service
     .list({ projectId })
     .filter(
@@ -1697,41 +1703,45 @@ async function runListCommand(
         matchesAutomationStatusFilters(loop, ["active"]),
     );
   const paged = args.flags.has("limit") || args.flags.has("offset");
-  // Connect drops an answer after 30 s, so a stalled website must not hide the Local loops behind a 504 (#3506).
-  // A late lookup ends at the server's own website limit; its answer is dropped.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new AbortController();
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const error = new Error(
-        `the Cloud loop lookup took over ${CLOUD_LIST_TIMEOUT_MS / 1000} seconds`,
-      );
-      timeout.abort(error);
-      reject(error);
-    }, CLOUD_LIST_TIMEOUT_MS);
-  });
-  const cloud = await Promise.race([
-    projectCloudAutomations(room, projectId, paged, timeout.signal, active),
-    late,
-  ])
-    .then(
-      (automations) => ({ automations, error: "" }),
-      (error: unknown) => ({
-        automations: [],
-        error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
-      }),
-    )
-    .finally(() => clearTimeout(timer));
-  const json = boolFlag(args, "json");
-  const offset = Number(flag(args, "offset") ?? 0);
-  if (!Number.isInteger(offset) || offset < 0) throw new Error("--offset must be 0 or a positive integer.");
-  const end = offset + parseLimit(args, Infinity);
+  const needsCloud = end > result.length;
+  // Local loops come first, so a page filled by them needs no Cloud list or thread lookups (#3644).
+  let cloud: { automations: CloudAutomation[]; error: string } = {
+    automations: [],
+    error: "",
+  };
+  if (needsCloud) {
+    // Connect drops an answer after 30 s, so a stalled website must not hide the Local loops behind a 504 (#3506).
+    // A late lookup ends at the server's own website limit; its answer is dropped.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new AbortController();
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(
+          `the Cloud loop lookup took over ${CLOUD_LIST_TIMEOUT_MS / 1000} seconds`,
+        );
+        timeout.abort(error);
+        reject(error);
+      }, CLOUD_LIST_TIMEOUT_MS);
+    });
+    cloud = await Promise.race([
+      projectCloudAutomations(room, projectId, paged, timeout.signal, active),
+      late,
+    ])
+      .then(
+        (automations) => ({ automations, error: "" }),
+        (error: unknown) => ({
+          automations: [],
+          error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+        }),
+      )
+      .finally(() => clearTimeout(timer));
+  }
   // Same shape as the host's own output-limit error, which picks JSON only for a literal --json.
   const fail = (error: { code: string; message: string }): PluginCliResult =>
     jsonError ? { exitCode: 1, stdout: JSON.stringify({ error }) } : { exitCode: 1, stderr: error.message };
   // An empty page would look like the end of the list, so a page that needs Cloud loops fails and can be retried.
   // Signed out, there are no Cloud loops to wait for, so the page just shows the Local ones.
-  if (cloud.error && end > result.length && paged && !(await signedOut(room.sdk))) {
+  if (cloud.error && needsCloud && paged && !(await signedOut(room.sdk))) {
     return fail({ code: "cloud_loops_unavailable", message: `${cloud.error.trim()}. Retry this page.` });
   }
   const render = (stop: number): PluginCliResult => {
@@ -1911,7 +1921,13 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     const mode = ["same-thread", "new-thread"].find((name) => args.flags.has(name));
     if (mode) throw new Error(`--${mode} works only with create: a Cloud loop's thread mode can't change after it's made. "room-cli loop create --cloud ... --${mode}" makes a new loop with that mode.`);
     const resolvedId = await resolveId();
-    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) };
+    const agentFields = cloudAgent(args);
+    const switchThread =
+      !("agents" in agentFields) &&
+      ("harness" in agentFields || "model" in agentFields || "reasoning" in agentFields)
+        ? { switch_thread: true }
+        : {};
+    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...agentFields, ...switchThread, ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) };
     return one({ action: "update", id: resolvedId, ...fields }, "updated");
   }
   if (args.command === "pause" || args.command === "resume") return one({ action: "update", id: await resolveId(), enabled: args.command === "resume" }, args.command === "pause" ? "paused" : "resumed");

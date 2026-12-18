@@ -1,27 +1,35 @@
 import type { InstalledPluginRow, PluginGitSelector } from "@cloudroom/db";
 
+function hasDefinedValue(values: ReadonlyArray<unknown>): boolean {
+  return values.some((value) => value !== null);
+}
+
 export function gitSelectorForRow(
   row: InstalledPluginRow,
 ): PluginGitSelector | null {
-  const hasAnyRef =
-    row.sourceGitRequestedRef !== null || row.sourceGitRefKind !== null;
-  const hasAnyRange =
-    row.sourceGitRange !== null ||
-    row.sourceGitTagPrefix !== null ||
-    row.sourceGitResolvedTag !== null;
+  const refPopulated = hasDefinedValue([
+    row.sourceGitRequestedRef,
+    row.sourceGitRefKind,
+  ]);
+  const rangePopulated = hasDefinedValue([
+    row.sourceGitRange,
+    row.sourceGitTagPrefix,
+    row.sourceGitResolvedTag,
+  ]);
 
   if (row.sourceKind !== "git") {
-    if (hasAnyRef || hasAnyRange) {
+    if (refPopulated || rangePopulated) {
       throw new Error(
         `plugin "${row.id}" has git selector columns on a ${row.sourceKind} row`,
       );
     }
     return null;
   }
+
   if (
+    !rangePopulated &&
     row.sourceGitRequestedRef !== null &&
-    row.sourceGitRefKind !== null &&
-    !hasAnyRange
+    row.sourceGitRefKind !== null
   ) {
     return {
       kind: "ref",
@@ -29,11 +37,12 @@ export function gitSelectorForRow(
       refKind: row.sourceGitRefKind,
     };
   }
+
   if (
+    !refPopulated &&
     row.sourceGitRange !== null &&
     row.sourceGitTagPrefix !== null &&
-    row.sourceGitResolvedTag !== null &&
-    !hasAnyRef
+    row.sourceGitResolvedTag !== null
   ) {
     return {
       kind: "range",
@@ -42,13 +51,15 @@ export function gitSelectorForRow(
       resolvedTag: row.sourceGitResolvedTag,
     };
   }
+
   if (
+    !rangePopulated &&
     row.sourceGitRequestedRef !== null &&
-    row.sourceGitRefKind === null &&
-    !hasAnyRange
+    row.sourceGitRefKind === null
   ) {
     return null;
   }
+
   throw new Error(`plugin "${row.id}" has corrupt normalized git selector`);
 }
 

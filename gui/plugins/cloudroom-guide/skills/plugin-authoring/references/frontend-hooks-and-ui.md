@@ -127,16 +127,17 @@ diff viewers, and the new-thread composer.
 - `room-cli plugin new` pre-vendors button, card, input, checkbox, dialog (plus
   their support files: `lib/utils`, `lib/portal-scope`, icon,
   responsive-overlay, drawer, hooks) into `components/ui/` etc., and writes a `components.json`
-  whose `@room` registry is pinned to the release tag matching the running
-  Cloudroom. Import via the `@/*` alias: `import { Button } from
+  whose `@cloudroom` registry is Cloudroom's website. Import via the `@/*` alias: `import { Button } from
 "@/components/ui/button"` (tsconfig maps it; `room-cli plugin build` reads it).
-- Add more with stock shadcn tooling: `npx shadcn add @bb/select
-@bb/table` — the BB registry carries the full stock set (~44 items:
-  accordion, alert-dialog, calendar, chart, command, form, sheet, table,
-  …), generated from the Cloudroom app's own component source, so vendored code is
-  version-matched to your Cloudroom by construction. Edit the copies freely; they
-  never change out from under you. Re-running `shadcn add` is the manual
-  update path.
+- Add more with stock shadcn tooling: `npx shadcn add @cloudroom/select
+@cloudroom/table`. The registry carries most of the stock set (accordion,
+  alert-dialog, calendar, command, form, sheet, table, …), generated from the
+  Cloudroom app's own component source. It always serves the newest version.
+  Edit the copies freely; they never change out from under you. Re-running
+  `shadcn add` is the manual update path.
+- The registry has no chart. For the stock one, run `yes n | npx shadcn add chart`.
+  The `n` keeps your own `card.tsx`. Set your own colors: Cloudroom has no
+  `--chart-*` variables.
 - Some items are Cloudroom's own code, not Radix wrappers: `avatar` and
   `collapsible` among them. Their parts share their own context, so import
   every part from your vendored file. A part taken straight from the

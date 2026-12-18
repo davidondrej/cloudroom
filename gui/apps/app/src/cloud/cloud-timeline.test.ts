@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { cloudApi } from "./cloud-api";
+import { CloudInteractions } from "./cloud-interactions";
 import {
   CloudThreadEvents,
   cloudPromptHistory,
@@ -155,5 +157,37 @@ describe("Cloud thread items on the phone", () => {
       [{ type: "text", text: "Second prompt", mentions: [] }],
       [{ type: "text", text: "First prompt", mentions: [] }],
     ]);
+  });
+
+  it("tracks access_unlock_request cards in Mac-off mode and answers through cloudApi", async () => {
+    const changes: string[] = [];
+    const interactions = new CloudInteractions((id) => changes.push(id));
+    const spy = vi.spyOn(cloudApi, "answerAccessUnlock").mockResolvedValue();
+    try {
+      interactions.follow("thr_loop", [{
+        sequence: 1,
+        kind: "access_unlock_request",
+        timestamp_ms: Date.now(),
+        data: { id: "unlock-1", state: "open", action: "read another thread", detail: "thr_other" },
+      }]);
+      const [card] = interactions.list("thr_loop");
+      expect(card?.origin).toEqual({ kind: "plugin", pluginId: "connect", rendererId: "access-unlock" });
+      await interactions.respond("thr_loop", card!.id, { allowed: true });
+      expect(spy).toHaveBeenCalledWith("thr_loop", { request_id: "unlock-1", allowed: true });
+      expect(interactions.list("thr_loop")).toEqual([]);
+      // Closing or sleeping dismisses open unlock cards.
+      interactions.follow("thr_loop", [{
+        sequence: 2,
+        kind: "access_unlock_request",
+        timestamp_ms: Date.now(),
+        data: { id: "unlock-2", state: "open", action: "list your projects", detail: null },
+      }]);
+      expect(interactions.list("thr_loop")).toHaveLength(1);
+      interactions.clearSecrets("thr_loop");
+      expect(interactions.list("thr_loop")).toEqual([]);
+      expect(changes.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

@@ -19,12 +19,12 @@ import {
   sameAgentSpec,
   type AgentSpec,
 } from "./src/failover.js";
-import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReachedHint, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned } from "./src/learn.js";
+import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReachedHint, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned, type Lesson } from "./src/learn.js";
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, focusThreads, mergeSeen, pruneSeen } from "./src/pick.js";
-import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, roleChange, titleOf, welcome } from "./src/prompt.js";
-import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, MINI_SCAN_THRESHOLD, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, ownCount, parseScanProposal, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
+import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, parseLearnForget, parseLearnUpdate, roleChange, titleOf, welcome } from "./src/prompt.js";
+import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, miniScanThreshold, ownCount, parseScanProposal, recordMiniScanOutcome, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
 import { createTokenUsageCache, directorTokenUsageSchema } from "./src/token-usage.js";
@@ -371,7 +371,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     .parse(await kv.get<unknown>("state"));
   let scans: Record<string, ScanRecord> = scansMapSchema.catch({}).parse((await kv.get<unknown>("scans")) ?? {});
   const parsedUpskill = upskillStateSchema.safeParse(await kv.get<unknown>("upskill"));
-  let upskill: UpskillState = parsedUpskill.success ? parsedUpskill.data : { account: null, generation: 0, startedAt: Date.now(), entries: [], seenSeq: {} };
+  let upskill: UpskillState = parsedUpskill.success ? parsedUpskill.data : { account: null, generation: 0, startedAt: Date.now(), entries: [], seenSeq: {}, emptyStreak: 0 };
   if (!parsedUpskill.success) await kv.set("upskill", upskill);
   let upskillChain: Promise<unknown> = Promise.resolve();
   function inUpskill<T>(job: () => Promise<T>): Promise<T> {
@@ -381,7 +381,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   }
   const resetUpskillWindow = () =>
     void inUpskill(async () => {
-      upskill = { ...upskill, account: signedIn ?? upskill.account, generation: upskill.generation + 1, startedAt: Date.now() };
+      upskill = { ...upskill, account: signedIn ?? upskill.account, generation: upskill.generation + 1, startedAt: Date.now(), emptyStreak: 0 };
+      await kv.set("upskill", upskill);
+    });
+  const resetEmptyStreak = () =>
+    void inUpskill(async () => {
+      if (upskill.emptyStreak === 0) return;
+      upskill = { ...upskill, emptyStreak: 0 };
       await kv.set("upskill", upskill);
     });
   let cloudMigratedAccount = z.string().nullable().catch(null).parse((await kv.get<unknown>("cloudMigratedAccount")) ?? null);
@@ -441,7 +447,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         upskill =
           upskill.account === null
             ? { ...upskill, account: owner }
-            : { account: owner, generation: upskill.generation + 1, startedAt: Date.now(), entries: [], seenSeq: {} };
+            : { account: owner, generation: upskill.generation + 1, startedAt: Date.now(), entries: [], seenSeq: {}, emptyStreak: 0 };
         await kv.set("upskill", upskill);
       });
     }
@@ -611,13 +617,18 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   async function teach(event: "approved" | "corrected" | "lesson" | "forget" | "update", lesson?: Record<string, unknown>): Promise<Learned> {
     const owner = config.learning ? await account() : null;
     if (owner === null) throw new Error(config.learning ? "Sign in to Cloudroom to teach the Director." : "Learning is off. Turn it on in the Director's settings.");
-    return keep(await room.sdk.cloudroom.director({ action: "teach", event, ...(lesson ? { lesson } : {}) }), owner);
+    const result = await keep(await room.sdk.cloudroom.director({ action: "teach", event, ...(lesson ? { lesson } : {}) }), owner);
+    const manualChange = lesson?.auto !== true && lesson?.autoOnly !== true && (event === "corrected" || event === "lesson" || (event === "update" && typeof lesson?.words === "string"));
+    if (manualChange) resetEmptyStreak();
+    return result;
   }
   /** Batch-save confirmed scan learnings (server credits each new lesson up to the meter goal). */
   async function teachSeed(lessons: readonly { scope: "general" | "project"; target: string | null; words: string; meaning: string }[]): Promise<Learned> {
     const owner = config.learning ? await account() : null;
     if (owner === null) throw new Error(config.learning ? "Sign in to Cloudroom to save learnings." : "Learning is off. Turn it on in the Director's settings.");
-    return keep(await room.sdk.cloudroom.director({ action: "teach", event: "seed", lessons }), owner);
+    const result = await keep(await room.sdk.cloudroom.director({ action: "teach", event: "seed", lessons }), owner);
+    resetEmptyStreak();
+    return result;
   }
 
   // Only the Director's own thread gets the role. Kept static so mode/focus changes never bust prompt caching (ADR 20261205-092719).
@@ -1980,11 +1991,15 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (result === null) throw new Error("Need at least 5 recent threads with your own messages to scan.");
       return result;
     });
-  /** At the storage limit, saving a lesson replaces one without changing the count. */
-  let pendingMiniScan: { account: string; ids: Set<string> } | null = null;
-  /** Run inside `inTurn`. The number of saved lessons never pauses mini-scans (ADR 20261216-221018). */
+  const activeLessonCount = (lessons: readonly Lesson[]) => lessons.filter((lesson) => !lesson.disabled).length;
+  const lessonFingerprints = (lessons: readonly Lesson[]) =>
+    new Map(lessons.map((lesson) => [lesson.id, `${lesson.scope}\0${lesson.target ?? ""}\0${lesson.words}\0${lesson.meaning}\0${lesson.disabled ? 1 : 0}`]));
+  /** Tracks one in-flight mini-scan turn so both new auto rules and in-place refinements count as progress. */
+  let pendingMiniScan: { account: string; generation: number; fingerprints: Map<string, string> } | null = null;
+  /** Run inside `inTurn`. Cadence adapts to active learning count and empty-scan streaks; never pauses permanently. */
   async function maybeMiniScan(): Promise<void> {
-    if (upskill.entries.length < MINI_SCAN_THRESHOLD || !config.ping || !config.learning) return;
+    const quickCount = saved?.account === signedIn ? activeLessonCount(saved.lessons) : 0;
+    if (!config.ping || !config.learning || upskill.entries.length < miniScanThreshold(quickCount, upskill.emptyStreak)) return;
     const known = await learned();
     if (known === null || signedIn === null) return;
     const [status, live] = await Promise.all([cloudStatus(), director()]);
@@ -1995,12 +2010,17 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const blocked = await readBlockedProviders(room, [config.agent.providerId], config.usageGuard, Date.now()).catch((): UsageGuardMap => ({}));
     if (blocked[config.agent.providerId]) return;
     const owner = signedIn;
-    const snap = await inUpskill(async () =>
-      upskill.account === owner ? { batch: upskill.entries.slice(0, MINI_SCAN_THRESHOLD), generation: upskill.generation } : null,
-    );
-    if (snap === null || snap.batch.length < MINI_SCAN_THRESHOLD) return;
-    const sent = await say(miniScanPrompt(snap.batch));
-    pendingMiniScan = { account: owner, ids: new Set(known.lessons.map((lesson) => lesson.id)) };
+    const activeCount = activeLessonCount(known.lessons);
+    const snap = await inUpskill(async () => {
+      if (upskill.account !== owner) return null;
+      const threshold = miniScanThreshold(activeCount, upskill.emptyStreak);
+      return upskill.entries.length >= threshold
+        ? { batch: upskill.entries.slice(0, threshold), generation: upskill.generation, threshold }
+        : null;
+    });
+    if (snap === null) return;
+    const sent = await say(miniScanPrompt(snap.batch, { activeLessons: activeCount }));
+    pendingMiniScan = { account: owner, generation: snap.generation, fingerprints: lessonFingerprints(known.lessons) };
     // Like a ping or Delegate: a mini-scan turn can never count an answer the user did not give.
     const spentTurn = live.id === sent ? live.latestAttentionAt : (await currentTurn().catch(() => null));
     await setState({ spentTurn });
@@ -2011,7 +2031,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       upskill = consumeUpskillBatch(upskill, snap.batch.length);
       await kv.set("upskill", upskill);
     });
-    room.log.info(`Director mini-scan sent (${snap.batch.length} recent user messages)`);
+    room.log.info(`Director mini-scan sent (${snap.batch.length} recent user messages, threshold ${snap.threshold})`);
     track.count("mini_scan");
   }
   function trackHumanMessages(thread: PluginThreadEventPayloads["thread.active"]["thread"]): void {
@@ -2044,7 +2064,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (!changed) return;
       upskill = next;
       await kv.set("upskill", upskill);
-      if (upskill.entries.length >= MINI_SCAN_THRESHOLD) runInTurn(maybeMiniScan);
+      const activeCount = saved?.account === owner ? activeLessonCount(saved.lessons) : 0;
+      if (upskill.entries.length >= miniScanThreshold(activeCount, upskill.emptyStreak)) runInTurn(maybeMiniScan);
     }).catch(() => {});
   }
   /** Auto-graduate once when crossing from < goal to >= goal; never overrides a later manual switch back to Learning. */
@@ -2251,8 +2272,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   async function answer(step: string, args: string[], fromDirector: boolean): Promise<string> {
     const subject = state.subject;
     if (step === "forget") {
-      await teach("forget", { id: args[0] ?? "" });
+      await teach("forget", parseLearnForget(args));
       return "Forgotten.";
+    }
+    if (step === "update") {
+      const patch = parseLearnUpdate(args);
+      const known = await teach("update", patch);
+      return `Updated lesson ${patch.id}. ${formatLearnings(config, known)}.`;
     }
     if (step === "skip") {
       const named = flag(args, "thread")?.replace(/^@thread:/, "");
@@ -2272,7 +2298,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       return "Skipped. Nothing was counted.";
     }
-    if (step !== "approve" && step !== "correct") throw new Error("Use approve, correct, skip or forget.");
+    if (step !== "approve" && step !== "correct") throw new Error("Use approve, correct, update, skip or forget.");
     // An answer counts whether a ping or the user's own chat message led to the proposal (ADR 20261127-221722), once
     // per Director turn, and only until the meter is full.
     const auto = step === "correct" && args.includes("--auto");
@@ -2524,7 +2550,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   room-cli director usage [--json]             Show Director token usage over the last 7 and 30 days
   room-cli director learn approve|skip [--thread <id>]   Answer its proposal (the Director runs these for you)
   room-cli director learn correct --thread <id> --scope thread|project|general --words <your words> [--meaning <its reading>]
-  room-cli director learn forget <lesson-id>   Delete one lesson
+  room-cli director learn update <lesson-id> --words <rule> [--meaning <habit>] [--scope general|project] [--project <name>] [--auto]
+  room-cli director learn forget <lesson-id> [--auto]   Delete one lesson
 Settings:
   mode off|learning|autonomous · minutes 1-1440 · provider <id> <model> · model <id> · effort <level> · tier default|fast|ultrafast
   fallbacks clear|<provider:model[:effort],...>
@@ -2548,7 +2575,7 @@ Settings:
       { name: "threads", summary: "List more stopped threads in focus", usage: "room-cli director threads [--exclude id,...] [--json]" },
       { name: "logs", summary: "Show what the Director did and why", usage: "room-cli director logs [--json] [--limit N]" },
       { name: "usage", summary: "Show Director token usage over the last 7 and 30 days", usage: "room-cli director usage [--json]" },
-      { name: "learn", summary: "Answer a proposal, save a correction, or forget a lesson", usage: "room-cli director learn approve|correct|skip|forget" },
+      { name: "learn", summary: "Answer a proposal, save, update, or forget a lesson", usage: "room-cli director learn approve|correct|update|skip|forget" },
     ],
     async run(argv, context) {
       const asJson = argv.includes("--json");
@@ -2754,12 +2781,23 @@ Settings:
       let live = await director();
       // A late idle event from the turn before must not settle a mini-scan that is still running.
       if (pendingMiniScan !== null && (live === null || live.status === "idle" || live.status === "error")) {
-        const { account, ids } = pendingMiniScan;
+        const { account, generation, fingerprints } = pendingMiniScan;
         pendingMiniScan = null;
-        const gained = saved?.account === account ? saved.lessons.filter((lesson) => lesson.auto && !ids.has(lesson.id)).length : 0;
-        track.count(gained > 0 ? "mini_scan_saved" : "mini_scan_empty");
-        track.count("mini_scan_lessons", gained);
-        room.log.info(`Director mini-scan done (saved ${gained})`);
+        const currentLessons = saved?.account === account ? saved.lessons : [];
+        const currentFp = lessonFingerprints(currentLessons);
+        const added = currentLessons.filter((lesson) => lesson.auto && !fingerprints.has(lesson.id)).length;
+        const updated = currentLessons.filter((lesson) => fingerprints.has(lesson.id) && fingerprints.get(lesson.id) !== currentFp.get(lesson.id)).length;
+        const changed = added + updated;
+        track.count(changed > 0 ? "mini_scan_saved" : "mini_scan_empty");
+        track.count("mini_scan_lessons", changed);
+        if (live !== null && live.status === "idle") {
+          await inUpskill(async () => {
+            if (upskill.account !== account || upskill.generation !== generation) return;
+            upskill = recordMiniScanOutcome(upskill, changed);
+            await kv.set("upskill", upskill);
+          });
+        }
+        room.log.info(`Director mini-scan done (added ${added}, updated ${updated}, emptyStreak ${upskill.emptyStreak})`);
       }
       const compacting = live && compactingOn(live);
       if (live && compacting && endedAt >= (compacting.startedAt ?? 0)) await settleCompact(live, compacting);
@@ -2777,10 +2815,12 @@ Settings:
   // agent in `[config.agent, ...config.fallbacks]` and continue the conversation in place (ADR 20261206-111342).
   room.events.on("turn.failed", (event) => {
     if (event.threadId !== state.threadId && event.threadId !== state.fallbackThreadId) return;
-    if (config.fallbacks.length === 0 || effectiveAgent().providerId === "uncensored" || !isRateLimitFailure(event)) return;
+    const current = effectiveAgent();
+    if (config.fallbacks.length === 0 || current.providerId === "uncensored" || !isRateLimitFailure(event)) return;
+    // Claude may report a blocked window alongside a model billing error.
+    if (current.providerId === "claude-code" && event.errorInfo?.category === "billing") return;
     // The old model hit it while summing the chat up. The new one takes over anyway.
     if (state.handover?.step === "summarize") return;
-    const current = effectiveAgent();
     runInTurn(async () => {
       if (event.threadId !== state.threadId && event.threadId !== state.fallbackThreadId) return;
       const live = await room.sdk.threads.get({ threadId: event.threadId }).catch(() => null);

@@ -20,17 +20,11 @@ import { syncLoopEnv } from "./project-loops.js";
 import { syncAllProjectsToCloud, syncProjectWithEnvToCloud } from "./project-sync.js";
 import {
   capabilitiesSchema,
-  cloudPromptLimit,
-  cloudStep,
-  cloudTextContent,
-  connectionFailure,
-  coreModel,
-  feature,
+  cloudPromptLimit, cloudStep, cloudTextContent,
+  connectionFailure, coreModel, feature,
   harnessProfile, isCloudThread,
   modelPickSchema,
-  publicError,
-  refusal,
-  refused,
+  publicError, refusal, refused,
   requireClaudeSkillSupport,
   roomIds,
   ROOT_WORKSPACE,
@@ -48,11 +42,11 @@ import {
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, VPS_MISSING, sandboxThread, startRefused } from "./sandboxes.js";
-import { forgetSentMessage, resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
+import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
+import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
-import { promptContext } from "./delivery-notes.js";
+import { autoCompactOption, promptContext } from "./delivery-notes.js";
 import type { CloudStream } from "./stream.js";
 import { importCodexLogin, setupSync } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
@@ -97,6 +91,7 @@ export class CloudDelivery {
   start(): void {
     if (this.timer) return;
     this.rt.stopped = false;
+    this.rt.sandboxes.startTimers();
     void macHarnessVersions(); // Warm, so the first Cloud wake does not wait on 5 CLIs.
     this.stopWatching = this.rt.host.onThreadWatched((threadId) => this.onThreadWatched(threadId));
     void this.rt.me().catch(() => {});
@@ -207,7 +202,11 @@ export class CloudDelivery {
       if (epoch !== this.rt.epoch) return;
       if (!cached) await this.rt.rememberCapabilities(capabilities, Boolean(sandbox));
       // Tells the sandbox which Mac uses this thread, the only one a sleeping Mac's pairing may move to (#608).
-      if (sandbox && capabilities.mac_device) client.macDevice = await helperDevice(this.rt.host.deps) ?? undefined;
+      if (sandbox && capabilities.mac_device) {
+        client.macDevice = await helperDevice(this.rt.host.deps) ?? undefined;
+        // Hex, since a header takes only plain letters.
+        client.macName = Buffer.from((await this.rt.sandboxes.computerIdentity())?.name ?? "").toString("hex") || undefined;
+      }
       let recovered = false;
       if (!saved.sessionId) {
         const started = await this.ensureSession(threadId, saved, client, capabilities, sandbox, ctx);
@@ -255,6 +254,7 @@ export class CloudDelivery {
     if (!oldSession) return null;
     const { sessions } = await client.listSessions();
     if (epoch !== this.rt.epoch || sessions.some((item) => item.session_id === oldSession)) return null;
+    this.rt.sandboxes.cancelTransferWake(threadId);
     this.rt.detach(threadId);
     this.rt.setConnectionIssue(threadId, "stream");
     const startRequestId = `${saved.startRequestId?.startsWith(WEBSITE_CHILD) ? WEBSITE_CHILD : ""}${randomUUID()}`;
@@ -535,7 +535,7 @@ export class CloudDelivery {
         text: z.string(), reasoning: z.string().optional(), content: z.unknown().optional(),
         attachments: z.array(z.object({ name: z.string(), kind: z.enum(["image", "file"]), localPath: z.string().optional(), path: z.string().optional(), id: z.string().optional() })).optional(),
         service_tier: z.string().optional(), customInstructions: z.string().default(""), workspaceContext: z.string().nullable().optional(), modelPickId: z.string().optional(),
-        sender_thread_id: z.string().optional(),
+        sender_thread_id: z.string().optional(), person: z.literal(true).optional(),
       }).parse(JSON.parse(pending.input));
       requireClaudeSkillSupport(parsed.content, capabilities, harness);
       if (parsed.modelPickId && !["accepted", "completed"].includes(command(this.rt.host.db, parsed.modelPickId)?.state ?? "")) {
@@ -559,10 +559,10 @@ export class CloudDelivery {
       const text = context ? `${enriched.text}\n\n${context}` : enriched.text;
       const content = context && Array.isArray(enriched.content) ? [...enriched.content, { type: "text", text: `\n${context}` }] : enriched.content;
       const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), ...(parsed.service_tier ? { service_tier: parsed.service_tier } : {}) };
-      const windowOption = await this.autoCompactOption(threadId, capabilities, harness, saved.model);
+      const windowOption = await autoCompactOption(this.rt, threadId, capabilities, harness, saved.model);
       return fork
-        ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true)
-        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}) }, signal));
+        ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true, parsed.person)
+        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}), person: parsed.person }, signal));
     }
     if (pending.command === "edit") {
       const parsed = z.object({
@@ -619,7 +619,7 @@ export class CloudDelivery {
       requireClaudeSkillSupport(parsed.replacement.content, capabilities, harness);
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.replacement.text, content: cloudTextContent(parsed.replacement.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       const attachments = await this.queue.uploadAttachments(client, sessionId, parsed.replacement.request_id, parsed.replacement.attachments ?? [], this.rt.host.getThread(threadId)!.projectId, capabilities.upload_parts);
-      const windowOption = await this.autoCompactOption(threadId, capabilities, harness, saved.model);
+      const windowOption = await autoCompactOption(this.rt, threadId, capabilities, harness, saved.model);
       return client.rewind(sessionId, pending.id, parsed.before, parsed.last_turn_id, { ...parsed.replacement, ...enriched, content: enriched.content as never, attachments: attachments as never, ...windowOption });
     }
     if (pending.command === "resume") {
@@ -701,10 +701,11 @@ export class CloudDelivery {
     else if (((connectionFailure(error) || sandboxTransition(error)) && !ctx.rejectedCommand) || !ctx.deliveringCommand) this.rt.setConnectionIssue(threadId, "delivery", error);
     else { saveBinding(this.rt.host.db, threadId, { error: message }); this.rt.setConnectionIssue(threadId, "delivery"); this.rt.notify(threadId); }
     // Ten minutes after its first failed try, a parent on this computer hears why a start still waits, once. The start
-    // keeps going, and a Cloud parent hears from Core (ADR 20261128-121637).
+    // keeps going, and a Cloud parent hears from Core (ADR 20261128-121637). "Told" is saved for this start attempt and
+    // parent once the notice is accepted or queued; `since` marks this clock, so a late ack can't outlive a Retry (#3574).
     const parent = live?.parentThreadId ? this.rt.host.getThread(live.parentThreadId) : undefined;
     if (unstarted && !permanent && live && !live.archivedAt && !live.deletedAt && parent && !isCloudThread(parent)) {
-      entry.unstartedSince ??= Date.now(); if (!entry.slowStartTold && Date.now() - entry.unstartedSince >= SLOW_START_MS) { entry.slowStartTold = true; this.rt.host.hooks.childNotStarted?.(threadId, message); }
+      entry.unstartedSince ??= Date.now(); if (!entry.slowStartTold && Date.now() - entry.unstartedSince >= SLOW_START_MS) { entry.slowStartTold = true; const attempt = { startRequestId: saved.startRequestId, parentThreadId: parent.id }, since = entry.unstartedSince; if (!slowStartTold(this.rt.host.db, threadId, attempt)) this.rt.host.hooks.childNotStarted?.(threadId, message, () => { const now = this.rt.peek(threadId); if (now?.slowStartTold && now.unstartedSince === since) saveSlowStartTold(this.rt.host.db, threadId, attempt); }); }
     }
     // A start that can't reach Core, from its first check on, says why on the step it waits on, not only "Reconnecting…".
     // The cause stays until the start succeeds or fails for good, whatever fails in between (#865).
@@ -724,11 +725,5 @@ export class CloudDelivery {
     }
     // The cause tells a Stop whether anything answered (#1699).
     throw Object.assign(new ApiError(permanent ? 400 : 503, error instanceof CloudroomError ? error.code ?? "cloudroom_unavailable" : "cloudroom_unavailable", message), { cause: error });
-  }
-
-  private async autoCompactOption(threadId: string, capabilities: { auto_compact_window?: boolean }, harness: string | undefined, model: string): Promise<{ auto_compact_window?: number }> {
-    if (!capabilities.auto_compact_window || harness !== "claude-code") return {};
-    const window = await resolveClaudeAutoCompactWindowForCloud(threadId, this.rt.host.getThread(threadId)?.projectId, model, (m, e, meta) => this.rt.host.warn(m, e, meta));
-    return window === undefined ? {} : { auto_compact_window: window };
   }
 }

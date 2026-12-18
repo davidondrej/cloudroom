@@ -13,6 +13,10 @@ import {
 } from "@cloudroom/domain";
 import { describe, expect, it } from "vitest";
 import {
+  reportQueuedCommandSuccess,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
+import {
   queueChildThreadNeedsAttentionNotificationBestEffort,
   queueChildThreadStuckNotice,
   queueChildThreadTurnNotificationBestEffort,
@@ -286,10 +290,20 @@ describe("Family B emit-site discriminator stamping", () => {
       const finished = child("Finished", "idle");
       const moved = child("Moved", "active");
       const unstarted = child("Unstarted", "pending");
+      // Only children the queued notice names hear back that it is queued (#3574).
+      const queued = new Set<string>();
       for (const { id } of [...silent, finished, moved]) {
         queueChildThreadStuckNotice(
           harness.deps,
-          { childThreadId: id, kind: "silent" },
+          {
+            childThreadId: id,
+            kind: "silent",
+            // A failed save skips no other child's.
+            queued: () => {
+              queued.add(id);
+              if (id === silent[0]!.id) throw new Error("write failed");
+            },
+          },
           0,
         );
       }
@@ -299,6 +313,7 @@ describe("Family B emit-site discriminator stamping", () => {
           childThreadId: unstarted.id,
           kind: "not-started",
           reason: "You used this month's 10 Cloud threads.",
+          queued: () => queued.add(unstarted.id),
         },
         0,
       );
@@ -332,6 +347,22 @@ describe("Family B emit-site discriminator stamping", () => {
         "has not started after 10 minutes: You used this month's 10 Cloud threads.",
       );
       expect(single).toContain("don't spawn a duplicate");
+      // Sent is not yet delivered: nothing runs until the host accepts each one.
+      expect([...queued]).toEqual([]);
+      for (let notice = 0; notice < 2; notice += 1) {
+        const submit = await waitForQueuedCommand(
+          harness,
+          ({ command }) =>
+            command.type === "turn.submit" &&
+            command.threadId === fixture.parentThreadId,
+        );
+        await reportQueuedCommandSuccess(harness, submit, {
+          appliedAs: notice === 0 ? "new-turn" : "steer",
+        });
+      }
+      await expect
+        .poll(() => [...queued].sort())
+        .toEqual([silent[0]!.id, silent[1]!.id, unstarted.id].sort());
     });
   });
 });

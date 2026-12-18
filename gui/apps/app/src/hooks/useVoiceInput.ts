@@ -353,7 +353,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         stopMediaStream(stream);
         if (recordingRef.current === recording) recordingRef.current = null;
         const seconds = (Date.now() - startedAtMs) / 1_000;
-        const live = stopLiveVoice?.(seconds);
+        const live = stopLiveVoice?.(
+          recording.transcribe ? seconds : undefined,
+        );
         const discardRecording = () => {
           void deleteVoiceRecording(id);
           releaseVoiceRecording(id);

@@ -76,9 +76,14 @@ export const HAPTICS = ["light", "medium", "heavy", "selection", "success", "war
 export type Haptic = (typeof HAPTICS)[number];
 export type BridgeMessage =
   | { type: "painted" }
+  | { type: "loaded" }
   | { type: "haptic"; kind: Haptic }
   | { type: "share"; title?: string; text?: string; url?: string }
-  | { type: "open"; url: string };
+  | { type: "open"; url: string }
+  | { type: "push"; on: boolean }
+  | { type: "push-saved"; token: string; account: string }
+  | { type: "push-removed"; token: string }
+  | { type: "path"; id: number; path: string };
 
 const text = (value: unknown, max: number) => value === undefined || (typeof value === "string" && value.length <= max);
 const https = (value: unknown) => typeof value === "string" && value.length <= 2048 && parse(value)?.scheme === "https";
@@ -102,6 +107,7 @@ export function bridgeMessage(raw: string, from: string, app: string, site: stri
   }
   if (body.secret !== secret) return null;
   if (body.type === "painted") return { type: "painted" };
+  if (body.type === "loaded") return { type: "loaded" };
   if (body.type === "haptic" && HAPTICS.includes(body.kind as Haptic)) return { type: "haptic", kind: body.kind as Haptic };
   if (body.type === "share" && text(body.title, 200) && text(body.text, 4000) && (body.url === undefined || https(body.url)) && (body.text || body.url)) {
     return { type: "share", title: body.title as string | undefined, text: body.text as string | undefined, url: body.url as string | undefined };
@@ -109,7 +115,109 @@ export function bridgeMessage(raw: string, from: string, app: string, site: stri
   if (body.type === "open" && https(body.url) && decide(body.url as string, true, app, site) === "external") {
     return { type: "open", url: body.url as string };
   }
+  if (body.type === "push" && typeof body.on === "boolean") return { type: "push", on: body.on };
+  if (body.type === "push-saved" && TOKEN.test(String(body.token)) && /^[a-f0-9]{16}$/.test(String(body.account))) return { type: "push-saved", token: body.token as string, account: body.account as string };
+  if (body.type === "push-removed" && TOKEN.test(String(body.token))) return { type: "push-removed", token: body.token as string };
+  if (body.type === "path" && Number.isInteger(body.id) && typeof body.path === "string" && body.path.length <= 2048) return { type: "path", id: body.id as number, path: body.path };
   return null;
+}
+
+// Push (phone roadmap 5b). An APNs device token is hex; a thread ID is what the website's push carries.
+const TOKEN = /^[a-f0-9]{64,200}$/;
+const THREAD = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The thread a push is for: iOS keeps the payload's own keys (beside `aps`) in the trigger. */
+export function pushThread(request: { trigger?: unknown; content?: { data?: unknown } }): string | null {
+  const payload = (request.trigger as { payload?: { thread?: unknown } } | null)?.payload;
+  const thread = payload?.thread ?? (request.content?.data as { thread?: unknown } | null)?.thread;
+  return typeof thread === "string" && THREAD.test(thread) ? thread : null;
+}
+
+/** Whether a push is for the signed-in account (`account`, the relay's tag): another account's push is ignored. */
+export function sameAccount(request: { trigger?: unknown }, account: string | null | undefined) {
+  const tag = (request.trigger as { payload?: { account?: unknown } } | null)?.payload?.account;
+  return typeof tag === "string" && Boolean(account) && tag === account;
+}
+
+/** Whether the page at `path` shows `thread` (the router's `/threads/:id/*` and `/projects/:p/threads/:id/*`). */
+export const showsThread = (path: string | null, thread: string) => /^(?:\/projects\/[^/]+)?\/threads\/([^/?#]+)/.exec(path ?? "")?.[1] === thread;
+
+/** Opens a tapped push's thread, only while the page is signed in to the push's account (`account`, checked right
+ *  then): the router follows `pushState` plus `popstate` in any UI version; else a full load. */
+export function openThreadScript(thread: string, account: string): string {
+  if (!THREAD.test(thread) || !/^[a-f0-9]{16}$/.test(account)) return "true;";
+  return `(function () { var path = ${JSON.stringify(`/threads/${thread}`)}; fetch("/__session", { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (session) { if (!session || session.account !== ${JSON.stringify(account)}) return; try { if (location.pathname !== path) { history.pushState(null, "", path); dispatchEvent(new PopStateEvent("popstate", { state: null })); } } catch (e) { location.assign(path); } }).catch(function () {}); })(); true;`;
+}
+
+/** The account a push is for: the relay's tag, which the website put beside `aps`. */
+export function pushAccount(request: { trigger?: unknown }): string | null {
+  const tag = (request.trigger as { payload?: { account?: unknown } } | null)?.payload?.account;
+  return typeof tag === "string" && /^[a-f0-9]{16}$/.test(tag) ? tag : null;
+}
+
+/** Asks the page which path it shows; the answer is a `path` message. Only the app's own page answers, never a file shown in
+ *  its place. */
+export const pathScript = (id: number, secret: string) =>
+  `(function () { try { if (!window.cloudroomNative || !document.getElementById("root")) return; window.ReactNativeWebView.postMessage(JSON.stringify({ secret: ${JSON.stringify(secret)}, type: "path", id: ${id}, path: location.pathname })); } catch (e) {} })(); true;`;
+
+/** Tells the page's bridge the push state ("on", "off", "denied", "unsupported") and why it changed, if it failed. */
+export const pushStateScript = (state: string, secret: string, error?: string) =>
+  `(function () { try { window.__cloudroomPush(${JSON.stringify(secret)}, ${JSON.stringify(state)}, ${JSON.stringify(error ?? null)}); } catch (e) {} })(); true;`;
+
+/**
+ * Saves or removes this install's APNs token on the website, from the page: it carries the session cookie and the right
+ * origin, so older Mac UIs get push too. `last` is the account this token was saved for (today): the script registers
+ * again only when the signed-in account differs, and only when the website has APNs keys. It answers with
+ * `push-saved` or `push-removed`, and tells the page's switch the state only after the website did (or refused).
+ */
+export function pushScript(action: "subscribe" | "unsubscribe", token: string, secret: string, appOrigin: string, last: string | null = null): string {
+  if (!TOKEN.test(token)) return "true;";
+  return `(function () {
+  if (location.origin !== ${JSON.stringify(appOrigin)} || !window.cloudroomNative) return;
+  var token = ${JSON.stringify(token)}, last = ${JSON.stringify(last)}, secret = ${JSON.stringify(secret)};
+  var post = function (message) { message.secret = secret; message.token = token; window.ReactNativeWebView.postMessage(JSON.stringify(message)); };
+  var tell = function (state, error) { try { window.__cloudroomPush(secret, state, error || null); } catch (e) {} };
+  var save = function (action) { return fetch("/__cloud/push", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: action, kind: "apns", token: token }) }).then(function (r) { if (!r.ok) throw new Error(String(r.status)); }); };
+  var json = function (path) { return fetch(path, { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; }); };
+  // One at a time, in the order the app asked: a late registration can't land after a removal (or the reverse).
+  var run = function () { return ${action === "unsubscribe"
+    ? `save("unsubscribe").then(function () { post({ type: "push-removed" }); tell("off"); }).catch(function () { tell("on", "Phone notifications could not be turned off. Try again."); })`
+    : `json("/__session").then(function (session) {
+    var account = session && session.account;
+    // On only once the website confirmed it: today's registration for this account, or a new one it saved.
+    if (last && (!account || account === last)) return tell("on");
+    if (!account) throw new Error("no session");
+    return json("/__cloud/push").then(function (setup) {
+      if (!setup || !setup.apns) throw new Error("no setup");
+      return save("subscribe").then(function () { post({ type: "push-saved", account: account }); tell("on"); });
+    });
+  }).catch(function () { tell("off", "Phone notifications could not be turned on. Try again."); })`}; };
+  var queue = window.__cloudroomPushQueue || Promise.resolve();
+  window.__cloudroomPushQueue = queue.then(run, run);
+})(); true;`;
+}
+
+/** The app's saved push settings: `{}` when none are saved, null when they can't be read (push then stays Off). */
+export async function readSaved<T extends object>(read: () => Promise<string | null>): Promise<T | null> {
+  try {
+    return JSON.parse((await read()) ?? "{}") as T;
+  } catch {
+    return null;
+  }
+}
+
+/** The token to remove from the website while push is off: at every app open, even after a confirmed removal, since a
+ *  registration sent before a reload can land later and turn push back on (a stopgap; see the PR's follow-up). */
+export const tokenToRemove = (saved: { token?: string }) => saved.token || undefined;
+
+/** Runs jobs one at a time, in order: overlapping read-and-write updates can't undo each other. */
+export function serial() {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(job: () => Promise<T>): Promise<T> => {
+    const run = last.then(job, job);
+    last = run.catch(() => undefined);
+    return run;
+  };
 }
 
 /** At most `limit` per second: a page can't buzz the phone without end. */
@@ -138,6 +246,11 @@ export function bridgeScript(platform: string, version: string, secret: string, 
     if (origin !== ${JSON.stringify(appOrigin)}) return;
     var secret = ${JSON.stringify(secret)};
     var post = function (message) { try { message.secret = secret; window.ReactNativeWebView.postMessage(JSON.stringify(message)); } catch (e) {} };
+    // Push: the app tells the page its state (pushStateScript); enable() and disable() wait for the next one.
+    // state() waits up to 3 s for the app's first answer after a page load.
+    var pushState = "unsupported", told = false, waiting = [];
+    Object.defineProperty(window, "__cloudroomPush", { value: function (key, state, error) { if (key !== secret) return; pushState = state; told = true; var done = waiting; waiting = []; done.forEach(function (f) { f(state, error); }); } });
+    var ask = function (on) { return new Promise(function (ok, no) { waiting.push(function (state, error) { if (error) no(new Error(error)); else ok(state); }); post({ type: "push", on: on }); }); };
     var bridge = {
       version: 1,
       app: ${JSON.stringify(version)},
@@ -146,7 +259,7 @@ export function bridgeScript(platform: string, version: string, secret: string, 
       // Only once the user has used the page: nothing opens a share sheet by itself on load.
       share: function (data) { var used = navigator.userActivation ? navigator.userActivation.hasBeenActive : true; if (!used) return Promise.reject(new Error("Share needs a tap first.")); data = data || {}; post({ type: "share", title: data.title, text: data.text, url: data.url }); return Promise.resolve(); },
       openExternal: function (url) { post({ type: "open", url: url }); },
-      push: { state: function () { return Promise.resolve("unsupported"); }, enable: function () { return Promise.reject(new Error("Not available yet.")); } }
+      push: { state: function () { return told ? Promise.resolve(pushState) : new Promise(function (ok) { waiting.push(function () { ok(pushState); }); setTimeout(function () { ok(pushState); }, 3000); }); }, enable: function () { var tap = navigator.userActivation ? navigator.userActivation.isActive : true; return tap ? ask(true) : Promise.reject(new Error("Turning on needs a tap.")); }, disable: function () { return ask(false); } }
     };
     Object.freeze(bridge.push);
     Object.defineProperty(window, "cloudroomNative", { value: Object.freeze(bridge), enumerable: false });
@@ -162,7 +275,9 @@ export function bridgeScript(platform: string, version: string, secret: string, 
         setTimeout(painted, 50);
       }
     };
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", painted); else painted();
+    // Push and taps wait only for the document, never for the launch screen's 10 s limit.
+    var loaded = function () { post({ type: "loaded" }); painted(); };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", loaded); else loaded();
   } catch (e) {}
 })(); true;`;
 }

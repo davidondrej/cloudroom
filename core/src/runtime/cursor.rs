@@ -1,5 +1,5 @@
 use super::{
-    Adapter, Event, Handle, Kind, Progress, Resume, antigravity, command as child_command,
+    Adapter, Event, Handle, Kind, Progress, Resume, antigravity, command as child_command, omp,
 };
 use crate::config::{Config, HarnessConfig};
 use serde_json::{Value, json};
@@ -87,7 +87,7 @@ fn cursor_plan_limit(message: &str) -> bool {
 pub(crate) fn capabilities(kind: Kind) -> Value {
     // Agent Zero can't take a prompt right after a cancel, so its follow-ups queue instead of steering.
     json!({"resume":true,"interrupt":true,"system_notice":false,"interactive_dialogs":false,
-        "steer":kind != Kind::AgentZero,"compact":kind == Kind::Antigravity,"rewind":true,"attachments":true,
+        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Omp),"rewind":true,"attachments":true,
         "service_tier":kind.fast(),"subagents":false,"usage":kind != Kind::Cursor,"command_guard":false})
 }
 
@@ -213,7 +213,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             )
             .await?;
     }
-    let inline = if matches!(handle.kind, Kind::Antigravity | Kind::Hermes) {
+    let inline = if matches!(handle.kind, Kind::Antigravity | Kind::Hermes | Kind::Omp) {
         images(handle, input).await?
     } else {
         Vec::new()
@@ -1155,6 +1155,7 @@ impl Adapter for Protocol {
             } else if stop == Some("end_turn")
                 && !(self.flavor.harness == "antigravity"
                     && antigravity::compaction_rejected(&text))
+                && !(self.flavor.harness == "omp" && omp::compaction_rejected(&text))
             {
                 "completed"
             } else {
@@ -1252,6 +1253,13 @@ impl Adapter for Protocol {
                     && stop == Some("end_turn")
                 {
                     notice = antigravity::executor_error(&state.last_text);
+                }
+                if notice.is_none()
+                    && self.flavor.harness == "omp"
+                    && stop == Some("end_turn")
+                    && self.outputs == 1
+                {
+                    notice = omp::limit_error(&state.last_text);
                 }
                 let status = match stop {
                     _ if (silent && self.flavor.empty_turn.is_some()) || notice.is_some() => {

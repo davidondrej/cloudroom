@@ -45,6 +45,7 @@ import {
   createClaudeDeltaTranslator,
   type ClaudeDeltaTranslator,
 } from "../delta-translation.js";
+import { requiresUsageCredits } from "../error-info.js";
 import {
   buildClaudeApprovalInteractionPayload,
   buildClaudeInteractiveResponse,
@@ -949,7 +950,9 @@ function getAssistantMessageRecoveryKind(
     case "oauth_org_not_allowed":
       return "authRequired";
     case "rate_limit":
-      return "rateLimited";
+      return requiresUsageCredits(getAssistantMessageErrorText(message))
+        ? null
+        : "rateLimited";
     default:
       return null;
   }

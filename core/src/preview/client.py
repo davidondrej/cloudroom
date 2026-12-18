@@ -813,7 +813,8 @@ class Core:
         return control(url, body, method, headers, timeout)
 
 
-AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'every': 60.0, 'lock': threading.Lock()}
+AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'every': 60.0, 'lock': threading.Lock(),
+         'seen': 0.0, 'told': 0.0}
 # Default poll when the server omits recheck_ms; clamped to [30s, 30m]. Idle helpers with Mac access off back off to 15m.
 # The app touches `woke` after any wake, so new sandboxes still show up immediately.
 AWAKE_SECONDS = 60
@@ -890,6 +891,23 @@ def issuer(url):
     return ISSUERS[key]
 
 
+def tell_back(config, url, headers):
+    """After a good check: tells the website once this computer has been awake and online for a minute, so Cloud threads
+    waiting for it continue (ADR 20261217-233500). A sleeping laptop wakes only for seconds. Again each hour, in case one
+    was missed."""
+    now = time.time()
+    gap = now - AWAKE['seen']
+    if 0 <= gap < 45:
+        return
+    AWAKE['seen'] = now
+    if not 0 <= gap < 2 * AWAKE_SECONDS:  # It slept, was offline or just started.
+        AWAKE['told'] = 0.0
+    elif now - AWAKE['told'] >= 3600 and not dark_wake():
+        with contextlib.suppress(OSError, ValueError):
+            control(url, {'action': 'back', 'device': config['device']}, 'POST', headers)
+            AWAKE['told'] = now
+
+
 def cores(config):
     """The paired VM's core, if any, then every awake cloud sandbox's core (docs/scopes/sandboxes.md)."""
     connection = private_json(config['connectionFile'])
@@ -915,7 +933,8 @@ def cores(config):
             try:
                 uuid.UUID(account)
                 credential = base64.b64encode((account + ':' + token).encode()).decode()
-                listed = control(website(config, connection) + '/api/desktop/sandboxes', {'action': 'awake'}, 'POST', {'Authorization': 'Basic ' + credential})
+                url, headers = website(config, connection) + '/api/desktop/', {'Authorization': 'Basic ' + credential}
+                listed = control(url + 'sandboxes', {'action': 'awake'}, 'POST', headers)
                 parsed = []
                 for entry in listed['sandboxes']:
                     origin, secret, thread = entry['origin'], entry['token'], entry.get('thread')
@@ -928,6 +947,7 @@ def cores(config):
                     every = max(every, AWAKE_IDLE_SECONDS)
                 AWAKE.update(list=parsed, every=every, blocked=0)
                 PROBLEMS.pop('sandboxes', None)
+                tell_back(config, url + 'automations', headers)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 # Keep the last list. A request that never reached our servers is retried in 10-20 s, at random so Macs
                 # never line up after an outage; that costs our servers nothing (db-load-budget). Others wait a minute.
@@ -1675,26 +1695,43 @@ def computer_name():
     return socket.gethostname()[:64]
 
 
-def clamshell_sleeping(ioreg):
-    """True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that sleeps the Mac (not docked clamshell
-    mode with an external monitor, and not a desktop Mac)."""
-    closed = sleeps = False
+def is_dark_wake(ioreg):
+    """True when `ioreg -r -d1 -c IOPMrootDomain` shows macOS is in Dark Wake / Power Nap rather than Full Wake.
+    Checks `System Capabilities` (`kIOPMSystemCapabilityGraphics`, 0x2) and `IOPMUserIsActive` instead of
+    `AppleClamshellState` + `AppleClamshellCausesSleep`, because Apple Silicon leaves `AppleClamshellCausesSleep = Yes`
+    even while docked to an external display in clamshell mode. Fails open if the field is missing or unparseable."""
+    caps = None
+    user_active = False
     for line in ioreg.splitlines():
-        line = line.strip()
-        if '"AppleClamshellState"' in line and line.endswith('= Yes'):
-            closed = True
-        elif '"AppleClamshellCausesSleep"' in line and line.endswith('= Yes'):
-            sleeps = True
-    return closed and sleeps
+        line = line.lstrip(' \t|')
+        if '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key, value = key.strip(), value.strip()
+        if key == '"System Capabilities"':
+            if value.startswith(('0x', '0X')):
+                body, base = value[2:], 16
+            else:
+                body, base = value, 10
+            if body and body[0] not in '+-':
+                try:
+                    caps = int(body, base)
+                except ValueError:
+                    caps = None
+            else:
+                caps = None
+        elif key == '"IOPMUserIsActive"' and value == 'Yes':
+            user_active = True
+    return caps is not None and (caps & 0x2) == 0 and not user_active
 
 
-def lid_asleep():
+def dark_wake():
     if sys.platform != 'darwin':
         return False
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         done = subprocess.run(['/usr/sbin/ioreg', '-r', '-d1', '-c', 'IOPMrootDomain'],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
-        return done.returncode == 0 and clamshell_sleeping(done.stdout)
+        return done.returncode == 0 and is_dark_wake(done.stdout)
     return False
 
 
@@ -2476,7 +2513,7 @@ class MacJobs:
     def follow(self, core, device, computer=None):
         delay = 2
         while core.key in self.wanted:
-            if lid_asleep():
+            if dark_wake():
                 with NUDGE:
                     NUDGE.wait(5)
                 continue
@@ -2496,17 +2533,17 @@ class MacJobs:
                         line = raw.decode().rstrip('\r\n')
                         if line.startswith('event:'):
                             event = line[6:].strip()
+                        elif line.startswith('data:') and event in ('job', 'ping', 'pair') and dark_wake():
+                            break
                         elif line.startswith('data:') and event == 'job':
                             self.take(core, device, json.loads(line[5:]))
                         elif line.startswith('data:') and event == 'cancel':
                             self.cancel(json.loads(line[5:])['id'])
                         elif line.startswith('data:') and event == 'ping':
-                            if lid_asleep():
-                                break
                             self.pong(core, device, json.loads(line[5:]).get('id') or '')
                         elif line.startswith('data:') and event == 'pair':
                             raise ControlError(403)
-                        elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted or lid_asleep()):
+                        elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted or dark_wake()):
                             break
             except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
                 delay = min(delay * 2, 30)
@@ -2857,6 +2894,11 @@ def run(folder):
         threading.Thread(target=jobs.serve, daemon=True).start()
         try:
             while True:
+                if dark_wake():
+                    with contextlib.suppress(OSError):
+                        save(folder / 'status.json', {'state': 'offline', 'checkedAt': int(time.time() * 1000)})
+                    rest(folder, 5)
+                    continue
                 try:
                     config = private_json(folder / 'config.json')
                     # Windows Task Scheduler starts without NODE_EXTRA_CA_CERTS; apply the saved extra CA if set.

@@ -21,6 +21,9 @@ export async function openMacOnPhone(handle: string): Promise<void> {
  * their connections. Never the Mac's desktop sign-out, which would sign the Mac out. Then the page goes to sign-in.
  */
 export async function signOutPhone(): Promise<void> {
+  // This phone's push subscriptions go first, while the sign-in they're bound to still holds (best effort, 3 s at most:
+  // a push to a signed-out phone deletes its row anyway).
+  await fetch("/__cloud/push", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "signout" }), signal: AbortSignal.timeout(3000) }).catch(() => undefined);
   const response = await fetch("/__signout", { method: "POST" });
   if (!response.ok) throw new Error("Couldn't sign out. Try again.");
   // The account's saved answers and plugins go now, as the service worker's 401 purge does, so none stay readable

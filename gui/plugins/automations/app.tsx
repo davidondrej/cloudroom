@@ -930,6 +930,7 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
         }
       : {}),
     agentEditable: true,
+    agentsEditable: !agent || execution.targetThreadId === undefined,
     ...(agent
       ? { agentRouting: providerModelRouting(execution.environment) }
       : {}),

@@ -394,7 +394,7 @@ export function firstAgentThreadRequest(
             type: "provider" as const,
             environmentProviderId: PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
             machine: { type: "existing" as const, hostId: launch.localHostId },
-            inputs: null,
+            inputs: {},
           };
   return {
     origin: "setup",

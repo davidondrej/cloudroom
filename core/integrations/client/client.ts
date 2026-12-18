@@ -5,7 +5,7 @@ export type Json =
   | string
   | Json[]
   | { [key: string]: Json };
-export type Harness = "codex" | "pi" | "cursor" | "claude-code" | "fx" | "opencode" | "hermes" | "devin" | "droid" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
+export type Harness = "codex" | "pi" | "cursor" | "claude-code" | "fx" | "opencode" | "hermes" | "devin" | "droid" | "kimi" | "antigravity" | "openclaw" | "agent-zero" | "omp";
 export type CodexAuthStatus = {
   state: "missing" | "waiting" | "connected" | "limited" | "unavailable" | "error" | "expired";
   email: string | null; plan: string | null; message: string | null;
@@ -344,6 +344,12 @@ function requestId(value: string): string {
   return value;
 }
 
+/** The first message of a thread the user made in the app, such as a fork, keeps its `first_` request ID: Core still
+ *  counts it as the user's own (#5005). A header, as older Cores refuse unknown body fields. */
+function person(yes: boolean | undefined): Record<string, string> {
+  return yes ? { "X-Cloudroom-Person": "1" } : {};
+}
+
 function sessionPath(id: string): string {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id))
     throw new CloudroomError("A valid Cloudroom session ID is required", 400);
@@ -369,6 +375,8 @@ export class CloudroomClient {
   /** This Mac's helper device, sent with commands to Cores with `mac_device`: a sleeping Mac's pairing moves only to
    *  the Mac using the thread (#608). */
   macDevice?: string;
+  /** This computer's name, so a thread can say which one it waits for. */
+  macName?: string;
   #base: string;
   #token: string;
   #gateToken?: string;
@@ -490,7 +498,7 @@ export class CloudroomClient {
   }
 
   /** True when an agent there couldn't reach this Mac, so the app should check its connection now (#608). */
-  async reportMac(report: { access: string; problem: string | null; unsupported?: boolean }): Promise<boolean> {
+  async reportMac(report: { access: string; problem: string | null; unsupported?: boolean; device?: string }): Promise<boolean> {
     return (await this.#json("/v1/mac/helper", report)).check === true;
   }
 
@@ -609,7 +617,7 @@ export class CloudroomClient {
     signal?: AbortSignal,
   ): Promise<Acceptance> {
     requestId(body.request_id);
-    const value = await this.#json(path, body, signal, undefined, undefined, { ...(this.macDevice ? { "X-Cloudroom-Mac-Device": this.macDevice } : {}), ...headers });
+    const value = await this.#json(path, body, signal, undefined, undefined, { ...(this.macDevice ? { "X-Cloudroom-Mac-Device": this.macDevice } : {}), ...(this.macName ? { "X-Cloudroom-Mac-Name": this.macName } : {}), ...headers });
     const accepted = {
       session_id: text(value.session_id),
       receipt: receipt(value.receipt),
@@ -714,7 +722,7 @@ export class CloudroomClient {
   }
 
   start(id: string, harness: Harness = "codex", options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; codex_context_window?: number; system_prompt?: string; parent_session?: string; parent_thread?: string; thread_id?: string; project_id?: string; prompt?: string; title?: string; fork?: { session: string; fresh?: boolean; before?: string; through?: string; last_turn_id?: string }; continue_from?: string } = {}, signal?: AbortSignal) {
-    if (harness !== "codex" && harness !== "pi" && harness !== "cursor" && harness !== "claude-code" && harness !== "fx" && harness !== "opencode" && harness !== "hermes" && harness !== "devin" && harness !== "droid" && harness !== "kimi" && harness !== "antigravity" && harness !== "openclaw" && harness !== "agent-zero")
+    if (harness !== "codex" && harness !== "pi" && harness !== "cursor" && harness !== "claude-code" && harness !== "fx" && harness !== "opencode" && harness !== "hermes" && harness !== "devin" && harness !== "droid" && harness !== "kimi" && harness !== "antigravity" && harness !== "openclaw" && harness !== "agent-zero" && harness !== "omp")
       throw new CloudroomError("Unsupported Cloudroom harness");
     return withoutIds({ request_id: id, harness, ...options }, body => this.#command("/v1/sessions", "start", body, undefined, {}, signal));
   }
@@ -735,7 +743,7 @@ export class CloudroomClient {
     id: string,
     prompt: string,
     reasoning?: string,
-    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number } = {},
+    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number; person?: boolean } = {},
     signal?: AbortSignal,
   ) {
     if ((!prompt.trim() && extra.attachments === undefined) || new TextEncoder().encode(prompt).length > 256 * 1024) {
@@ -756,7 +764,7 @@ export class CloudroomClient {
       sessionId,
       // Another thread's tell: Core notes when it took it (#2633). A header, as older Cores refuse unknown body fields.
       // Only a thread ID, so the header can never fail the send.
-      extra.sender && /^thr_[\w-]{1,60}$/.test(extra.sender) ? { "X-Cloudroom-Sender": extra.sender } : {},
+      { ...(extra.sender && /^thr_[\w-]{1,60}$/.test(extra.sender) ? { "X-Cloudroom-Sender": extra.sender } : {}), ...person(extra.person) },
       signal,
     );
   }
@@ -841,7 +849,7 @@ export class CloudroomClient {
   }
 
   /** `fork` also gives a whole-conversation copy its own native identity, with no checkpoint. */
-  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string; auto_compact_window?: number }, fork = false) {
+  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string; auto_compact_window?: number }, fork = false, isPerson = false) {
     return this.#command(
       `${sessionPath(sessionId)}/rewind`,
       "rewind",
@@ -853,6 +861,7 @@ export class CloudroomClient {
         ...(fork ? { fork: true } : {}),
       },
       sessionId,
+      person(isPerson),
     );
   }
 
@@ -998,6 +1007,11 @@ export class CloudroomClient {
     await this.#json(`${sessionPath(sessionId)}/mac-access/${encodeURIComponent(id)}`, { allowed });
   }
 
+  /** Answers the card that asks to unlock full Cloud thread access for one restricted Cloud loop thread. */
+  async answerAccessUnlock(sessionId: string, id: string, allowed: boolean): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/access-unlock/${encodeURIComponent(id)}`, { allowed });
+  }
+
   /** Answers an agent's request for a child in its own sandbox: the child thread started, or why it could not. A
    *  thread request (ADR 0286) gets its `output`. */
   async answerChild(sessionId: string, id: string, answer: { thread: string } | { error: string } | { output: unknown }): Promise<void> {
@@ -1029,7 +1043,7 @@ export class CloudroomClient {
     );
     if (
       value.session_id !== sessionId ||
-      (value.harness !== "codex" && value.harness !== "pi" && value.harness !== "cursor" && value.harness !== "claude-code" && value.harness !== "fx" && value.harness !== "opencode" && value.harness !== "hermes" && value.harness !== "devin" && value.harness !== "droid" && value.harness !== "kimi" && value.harness !== "antigravity" && value.harness !== "openclaw" && value.harness !== "agent-zero")
+      (value.harness !== "codex" && value.harness !== "pi" && value.harness !== "cursor" && value.harness !== "claude-code" && value.harness !== "fx" && value.harness !== "opencode" && value.harness !== "hermes" && value.harness !== "devin" && value.harness !== "droid" && value.harness !== "kimi" && value.harness !== "antigravity" && value.harness !== "openclaw" && value.harness !== "agent-zero" && value.harness !== "omp")
     ) {
       throw new CloudroomError(
         "Cloudroom session mismatch or unsupported harness",
@@ -1119,10 +1133,10 @@ export class CloudroomClient {
       undefined,
       options.signal,
       undefined,
-      // Apps that show forms also show the computer-pick and thread Mac-access cards (core/src/mac/pick.rs).
+      // Apps that show forms also show computer-pick, legacy Mac-access, and full-access unlock cards (core/src/mac/pick.rs).
       options.noForms
         ? { "X-Cloudroom-No-Forms": "1" }
-        : { "X-Cloudroom-Computer-Pick": "1", "X-Cloudroom-Mac-Access-Ask": "1" },
+        : { "X-Cloudroom-Computer-Pick": "1", "X-Cloudroom-Mac-Access-Ask": "1", "X-Cloudroom-Access-Unlock": "1" },
     );
     if (!response.headers.get("content-type")?.includes("text/event-stream")) {
       await response.body?.cancel();

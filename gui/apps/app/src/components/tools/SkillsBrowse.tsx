@@ -326,6 +326,7 @@ function renderRegistrySkillCard({
 
 export function RegistrySkillsBrowsePage({
   skills,
+  literalCount = skills.length,
   featuredSkills = [],
   featuredStars = null,
   pendingSkillIds,
@@ -347,6 +348,7 @@ export function RegistrySkillsBrowsePage({
   onSelect,
 }: {
   skills: readonly RegistrySkill[];
+  literalCount?: number;
   featuredSkills?: readonly {
     skill: RegistrySkill;
     icon: BuiltinIconName;
@@ -375,15 +377,22 @@ export function RegistrySkillsBrowsePage({
     useState<RegistrySkillCategory>("All");
   const [sort, setSort] = useState<RegistryBrowseSort>("trending");
   const isSearching = query.trim().length > 0;
-  const filteredSkills =
-    activeCategory === "All"
+  // Top stars must keep literal results ahead of additional command matches.
+  const sortedSkills =
+    sort === "trending"
       ? skills
-      : skills.filter(
+      : [
+          ...sortRegistrySkills(skills.slice(0, literalCount), sort),
+          ...sortRegistrySkills(skills.slice(literalCount), sort),
+        ];
+  const visibleSkills =
+    activeCategory === "All"
+      ? sortedSkills
+      : sortedSkills.filter(
           (skill) =>
             !pendingSkillIds.has(skill.id) &&
             inferRegistrySkillCategory(skill) === activeCategory,
         );
-  const visibleSkills = sortRegistrySkills(filteredSkills, sort);
   const remainingFeatured = featuredSkills
     .map((entry) => entry.skill)
     .filter((skill) => !addedSkillIds.has(skill.id));

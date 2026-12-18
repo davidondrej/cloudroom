@@ -94,7 +94,11 @@ function promptInput(input: Data) {
 
 export const promptText = (input: Data) =>
   promptInput(input)
-    .map((part) => (part.type === "text" ? text(part.text) : ""))
+    .map((part) =>
+      part.type === "text" && part.visibility !== "agent-only"
+        ? text(part.text)
+        : "",
+    )
     .join("\n")
     .trim();
 
@@ -179,7 +183,7 @@ export class CloudThreadEvents {
   }
 
   private project(record: CloudRecord): unknown[] {
-    if (record.kind === "secret_request" || record.kind === "gpu_request" || record.kind === "sandbox_resize_request") {
+    if (record.kind === "secret_request" || record.kind === "gpu_request" || record.kind === "sandbox_resize_request" || record.kind === "access_unlock_request") {
       return [];
     }
     if (record.kind === "context_cleared") {

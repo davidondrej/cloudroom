@@ -133,6 +133,14 @@ async function bootAutomationsPlugin(
             status: "idle",
           };
         },
+        async update({ threadId }) {
+          return {
+            id: threadId,
+            archivedAt: null,
+            deletedAt: null,
+            status: "idle",
+          };
+        },
       },
     },
   });

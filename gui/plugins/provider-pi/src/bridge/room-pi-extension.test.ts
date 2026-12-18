@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   formatSkillsForPrompt,
   ModelRuntime,
@@ -564,4 +567,97 @@ it("serializes fitLocalSystemPrompt into ROOM_PI_EXTENSION_SOURCE without bundle
   };
   fn(opts, { contextWindow: 2150 });
   expect(opts.skills.map((s) => s.name)).toEqual(["g0"]);
+});
+
+it("keeps consecutiveLengthContinues capped across skipped length stops and resets on clean stop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "room-pi-ext-cap-"));
+  try {
+    const extPath = join(dir, "ext.mjs");
+    const patched = ROOM_PI_EXTENSION_SOURCE.replace(
+      'import { Type } from "@sinclair/typebox";',
+      "const Type = {};",
+    )
+      .replace(
+        "new Socket({ fd: BRIDGE_TO_CHILD_FD, readable: true, writable: false })",
+        "{ on: () => undefined, unref: () => undefined }",
+      )
+      .replaceAll(
+        "writeLine(CHILD_TO_BRIDGE_FD, {",
+        "globalThis.__leafReports.push({",
+      );
+    writeFileSync(extPath, patched, "utf8");
+    const reports: Array<Record<string, unknown>> = [];
+    (globalThis as Record<string, unknown>).__leafReports = reports;
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const sent: unknown[] = [];
+    const { default: register } = await import(`${extPath}?t=${Date.now()}`);
+    register({
+      registerProvider: () => undefined,
+      registerTool: () => undefined,
+      on: (name: string, fn: (...args: unknown[]) => unknown) => {
+        handlers.set(name, fn);
+      },
+      sendMessage: async (msg: unknown) => {
+        sent.push(msg);
+      },
+    });
+    const onAgentEnd = handlers.get("agent_end")!;
+    const ctx = {
+      model: { provider: "ollama", maxTokens: 16384 },
+      hasPendingMessages: () => false,
+      sessionManager: { getLeafId: () => "leaf" },
+    };
+    const fullLength = {
+      messages: [
+        {
+          role: "assistant",
+          stopReason: "length",
+          usage: { output: 16384 },
+          content: [{ type: "text", text: "partial" }],
+        },
+      ],
+    };
+    const clampedLength = {
+      messages: [
+        {
+          role: "assistant",
+          stopReason: "length",
+          usage: { output: 200 },
+          content: [{ type: "text", text: "overflowed" }],
+        },
+      ],
+    };
+    const cleanStop = {
+      messages: [
+        {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { output: 50 },
+          content: [{ type: "text", text: "done" }],
+        },
+      ],
+    };
+
+    await onAgentEnd(fullLength, ctx);
+    await onAgentEnd(fullLength, ctx);
+    // Skipped context-clamped length stop must NOT reset the counter mid-turn.
+    await onAgentEnd(clampedLength, ctx);
+    await onAgentEnd(fullLength, ctx);
+    expect(sent).toHaveLength(2);
+    expect(reports.map((r) => r.continuing ?? false)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+
+    // A clean stop resets the cap for a subsequent turn.
+    await onAgentEnd(cleanStop, ctx);
+    await onAgentEnd(fullLength, ctx);
+    expect(sent).toHaveLength(3);
+  } finally {
+    delete (globalThis as Record<string, unknown>).__leafReports;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

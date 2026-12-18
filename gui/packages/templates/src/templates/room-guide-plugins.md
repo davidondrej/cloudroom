@@ -579,9 +579,9 @@ method/input/result inference. The server validates both schemas and rejects
 non-JSON results (including cyclic and non-finite values) with structured
 error codes. Components are vendored shadcn source the plugin owns (the
 shadcn model): `room-cli plugin new` pre-vendors a starter set into
-components/ui/ and `npx shadcn add @bb/<name>` pulls more from the Cloudroom
-component registry (the full stock shadcn set, version-matched to the
-running Cloudroom via the pinned ref in components.json). Product capabilities are
+components/ui/ and `npx shadcn add @cloudroom/<name>` pulls more from the
+Cloudroom component registry (most of the stock shadcn set, always the newest
+version). For charts, run the stock `npx shadcn add chart`. Product capabilities are
 the exception: UrlLink renders a real anchor whose ordinary
 HTTP(S) activation uses the same client preference as first-party links while
 leaving app routes, modifiers, copying, unsupported schemes, and explicit

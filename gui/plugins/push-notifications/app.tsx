@@ -108,6 +108,12 @@ function PhoneNotifications() {
       <p className="text-muted-foreground" role="status">
         {status}
       </p>
+      {state === "on" && "cloudroomNative" in window ? (
+        <p className="text-muted-foreground">
+          If Cloudroom on your Home Screen also notifies this phone, turn it
+          off there, or each notification comes twice.
+        </p>
+      ) : null}
       {state !== "home-screen" ? (
         <button
           type="button"

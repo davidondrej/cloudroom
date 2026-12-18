@@ -26,17 +26,20 @@ async fn command(
     ConnectInfo(peer): ConnectInfo<Peer>,
     Json(argv): Json<Vec<String>>,
 ) -> Result<Json<Value>, Failure> {
-    caller(&m, peer, "snippets")?;
+    let session = caller(&m, peer, "snippets")?;
     let api = m.history.api.as_ref().ok_or_else(|| {
         fail(
             StatusCode::CONFLICT,
             "Account sync requires Cloudroom hosting",
         )
     })?;
-    api.post("snippets", &json!({"action":"command","argv":argv}))
-        .await
-        .map(Json)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.to_string()))
+    let body = json!({"action":"command","argv":argv});
+    super::history::with_unlock(&m, Some(&session), "access your snippets", None, || {
+        api.post("snippets", &body)
+    })
+    .await
+    .map(Json)
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.to_string()))
 }
 pub async fn cli(args: &[String]) -> io::Result<i32> {
     let mut argv = Vec::new();

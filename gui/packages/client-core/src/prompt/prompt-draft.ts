@@ -685,12 +685,13 @@ export function promptDraftToInput(draft: PromptDraftState): PromptInput[] {
 export function promptInputToDraft(
   input: readonly PromptInput[],
 ): PromptDraftState {
+  const visibleInput = input.filter((chunk) => chunk.visibility !== "agent-only");
   const textSegments: string[] = [];
   const mentions: PromptTextMention[] = [];
   const attachments: PromptDraftState["attachments"] = [];
   const contextsByLabel = new Map<string, PromptDraftContext>();
   const reservedLabels = new Set<string>();
-  const chunkSegments = input.map((chunk) =>
+  const chunkSegments = visibleInput.map((chunk) =>
     chunk.type === "text" && chunk.text.trim().length > 0
       ? splitMessageContextSegments(chunk.text)
       : null,
@@ -706,7 +707,7 @@ export function promptInputToDraft(
   }
   let textOffset = 0;
 
-  for (const [chunkIndex, chunk] of input.entries()) {
+  for (const [chunkIndex, chunk] of visibleInput.entries()) {
     if (chunk.type === "text") {
       const segments = chunkSegments[chunkIndex];
       if (segments) {

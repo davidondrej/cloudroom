@@ -1,13 +1,16 @@
 import * as semver from "@cloudroom/domain/semver";
-import { ROOM_APP_COMPAT_VERSION, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
+import { PLUGIN_SDK_VERSION, ROOM_APP_COMPAT_VERSION } from "@cloudroom/domain";
 
 export function isPluginSdkRangeSatisfied(range: string): boolean {
   if (semver.validRange(range) === null) return false;
   if (semver.satisfies(PLUGIN_SDK_VERSION, range)) return true;
-  const floor = semver.minVersion(range);
-  if (floor === null) return false;
-  if (semver.major(floor) !== semver.major(PLUGIN_SDK_VERSION)) return false;
-  return semver.gte(PLUGIN_SDK_VERSION, floor);
+
+  const minimum = semver.minVersion(range);
+  if (minimum === null) return false;
+  return (
+    semver.major(minimum) === semver.major(PLUGIN_SDK_VERSION) &&
+    semver.gte(PLUGIN_SDK_VERSION, minimum)
+  );
 }
 
 export function pluginSdkRangeProblem(range: string): string {
@@ -15,7 +18,6 @@ export function pluginSdkRangeProblem(range: string): string {
 }
 
 export function roomCompatAppVersion(appVersion: string): string {
-  return semver.coerce(appVersion)?.version === "0.0.0"
-    ? appVersion
-    : ROOM_APP_COMPAT_VERSION;
+  const parsed = semver.coerce(appVersion);
+  return parsed?.version === "0.0.0" ? appVersion : ROOM_APP_COMPAT_VERSION;
 }

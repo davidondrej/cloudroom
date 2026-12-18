@@ -345,3 +345,35 @@ export const NEW_SESSION =
 /** Put before the next message when the user edited the role: no harness re-reads a system prompt mid-session. */
 export const roleChange = (role: string) =>
   `[Director] The user changed your role. From now on follow this one, not the earlier one:\n\n${role}\n\n---\n\n`;
+
+const cliFlag = (args: readonly string[], name: string): string | undefined => {
+  const joined = args.find((a) => a.startsWith(`--${name}=`));
+  if (joined !== undefined) return joined.slice(name.length + 3);
+  const idx = args.indexOf(`--${name}`);
+  const val = idx >= 0 ? args[idx + 1] : undefined;
+  return val?.startsWith("--") ? undefined : val;
+};
+
+/** Parse `room-cli director learn forget <id> [--auto]` (shared by Local and Cloud CLI). */
+export const parseLearnForget = (args: readonly string[]) => ({
+  id: args.filter((a) => a !== "--auto")[0] ?? "",
+  ...(args.includes("--auto") ? { autoOnly: true } : {}),
+});
+
+/** Parse `room-cli director learn update <id> --words ... [--meaning ...] [--scope general|project --project ...] [--auto]`. */
+export function parseLearnUpdate(args: readonly string[]) {
+  const id = args[0] && !args[0].startsWith("-") ? args[0] : (cliFlag(args, "id") ?? "");
+  if (!id) throw new Error('Name the lesson to update: room-cli director learn update <id> --words "<rule>".');
+  const words = cliFlag(args, "words"), meaning = cliFlag(args, "meaning"), scope = cliFlag(args, "scope");
+  if (scope !== undefined && scope !== "general" && scope !== "project") throw new Error("--scope for update is general or project.");
+  const project = cliFlag(args, "project")?.trim() || null;
+  if (scope === "project" && !project) throw new Error("Pass --project <name> with --scope project.");
+  if (words === undefined && meaning === undefined && scope === undefined) throw new Error("Pass --words, --meaning, or --scope to update a lesson.");
+  return {
+    id,
+    ...(words !== undefined ? { words } : {}),
+    ...(meaning !== undefined ? { meaning } : {}),
+    ...(scope !== undefined ? { scope, target: scope === "project" ? project : null } : {}),
+    ...(args.includes("--auto") ? { autoOnly: true } : {}),
+  };
+}

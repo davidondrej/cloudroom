@@ -503,6 +503,7 @@ export class CloudStream {
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
+    if (record.kind === "access_unlock_request") this.rt.computerPicks.followAccessUnlock(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
     if (record.kind === "sandbox_resize_request" && fresh && acts(record)) this.rt.gpuApprovals.followResize(saved.threadId, record);
     if (record.kind === "hosted_deploy" && fresh && acts(record)) {

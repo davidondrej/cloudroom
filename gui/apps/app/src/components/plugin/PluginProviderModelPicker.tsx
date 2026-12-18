@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import type {
   ExperimentalProviderModelPickerProps,
   ExperimentalProviderModelPickerValue,
 } from "@cloudroom/plugin-sdk";
 import type { ServiceTier } from "@cloudroom/domain";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
+import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
 import {
   formatModelLabel,
   useThreadCreationOptions,
@@ -47,65 +48,71 @@ export function PluginProviderModelPicker({
     resolveProviderRouting: () => resolvedRouting.query,
   });
 
+  // Never disguise an unoffered/retired model as the catalog default; keep showing it until the user picks another.
+  const matchedInCatalog =
+    controller.selectedModel === value.model ||
+    controller.selectedModel.endsWith(`/${value.model}`) ||
+    controller.selectedModel === `${value.model}[1m]`;
+  const displayedModel =
+    !value.model || matchedInCatalog ? controller.selectedModel : value.model;
+
   const emit = useCallback(
     (next: ExperimentalProviderModelPickerValue) => {
+      if (disabled) return;
       if (selectionKey(next) !== selectionKey(value)) {
         onChange(next);
       }
     },
-    [onChange, value],
+    [disabled, onChange, value],
   );
-
-  useEffect(() => {
-    if (
-      !controller.modelCatalogIsVerified ||
-      controller.selectedModel.length === 0
-    ) {
-      return;
-    }
-    emit({
-      providerId: controller.selectedProviderId,
-      model: controller.selectedModel,
-      reasoningLevel: controller.reasoningLevel,
-      ...(controller.serviceTier === undefined
-        ? {}
-        : { serviceTier: controller.serviceTier }),
-    });
-  }, [
-    controller.modelCatalogIsVerified,
-    controller.reasoningLevel,
-    controller.selectedModel,
-    controller.selectedProviderId,
-    controller.serviceTier,
-    emit,
-  ]);
 
   const handleModelChange = useCallback(
     (model: string) => {
-      if (!controller.modelCatalogIsVerified) return;
-      controller.setSelectedModel(model);
+      if (disabled || !controller.modelCatalogIsVerified) return;
+      const nextModel = controller.catalogModels.find(
+        (entry) => entry.model === model,
+      );
+      const reasoningLevel = resolveModelReasoningLevel(
+        nextModel,
+        value.reasoningLevel ?? controller.reasoningLevel,
+      );
+      const supportsUltraFast =
+        controller.supportsServiceTier &&
+        nextModel?.serviceTiers?.includes("ultrafast") === true;
+      const serviceTier = !controller.supportsServiceTier
+        ? undefined
+        : controller.serviceTier === "ultrafast" && !supportsUltraFast
+          ? "default"
+          : controller.serviceTier;
+      emit({
+        providerId: controller.selectedProviderId,
+        model,
+        reasoningLevel,
+        ...(serviceTier === undefined ? {} : { serviceTier }),
+      });
     },
-    [controller],
+    [controller, disabled, emit, value.reasoningLevel],
   );
   const handleReasoningChange = useCallback(
     (
       reasoningLevel: ExperimentalProviderModelPickerValue["reasoningLevel"],
     ) => {
-      if (!controller.modelCatalogIsVerified) return;
+      if (disabled || !controller.modelCatalogIsVerified) return;
       emit({
         providerId: controller.selectedProviderId,
-        model: controller.selectedModel,
+        model: displayedModel,
         reasoningLevel,
         ...(controller.serviceTier === undefined
           ? {}
           : { serviceTier: controller.serviceTier }),
       });
     },
-    [controller, emit],
+    [controller, disabled, displayedModel, emit],
   );
   const handleServiceTierChange = useCallback(
     (serviceTier: ServiceTier) => {
       if (
+        disabled ||
         !controller.modelCatalogIsVerified ||
         !controller.supportsServiceTier
       ) {
@@ -113,12 +120,12 @@ export function PluginProviderModelPicker({
       }
       emit({
         providerId: controller.selectedProviderId,
-        model: controller.selectedModel,
+        model: displayedModel,
         reasoningLevel: controller.reasoningLevel,
         serviceTier,
       });
     },
-    [controller, emit],
+    [controller, disabled, displayedModel, emit],
   );
   const handleProviderPreviewResolved = useCallback(
     (selection: {
@@ -150,7 +157,7 @@ export function PluginProviderModelPicker({
       }
       requireVerifiedProviderPreview={allowProviderChange}
       hasMultipleProviders={controller.hasMultipleProviders}
-      modelValue={controller.selectedModel}
+      modelValue={displayedModel}
       modelOptions={controller.modelOptions}
       moreModelOptions={controller.moreModelOptions}
       modelIsLoading={controller.isLoadingModels}

@@ -477,6 +477,7 @@ export class CloudSync {
     // Moved to a computer, or deleted, on the session this thread is on: a later session (Teleport back to Cloud) isn't.
     if (row.state === "deleted" || row.state === "local") {
       if (row.session !== saved.sessionId) return;
+      this.host.sandboxes.cancelTransferWake(thread.id);
       if (state.account) dropPending(state.pendingArchivesByAccount, state.account, thread.id);
       this.host.detach(thread.id);
       this.local?.remove(thread);
@@ -486,6 +487,7 @@ export class CloudSync {
     // The user restored it here and the website hadn't taken that when it read this row: the restore wins. Archiving
     // it again closed the thread under the user, and the open row that followed left it closed.
     if (row.state === "archived" && !this.host.restoredSince(thread.id, this.asked)) {
+      this.host.sandboxes.cancelTransferWake(thread.id);
       if (!state.archived.includes(thread.id)) state.archived.push(thread.id);
       if (state.account) dropPending(state.pendingArchivesByAccount, state.account, thread.id);
       const pending = this.host.threadStates.get(thread.id);
@@ -515,19 +517,25 @@ export class CloudSync {
     const fallbackOnly = thread.title === null && row.title === thread.titleFallback;
     if (row.title && row.title !== thread.title && !fallbackOnly && !unsent.includes("title")) updateThread(this.deps.db, buffer, thread.id, { title: row.title });
     const parent = unsent.includes("parent") ? undefined : this.parentOf(row, state, thread);
-    if (parent !== undefined && parent !== thread.parentThreadId) updateThread(this.deps.db, buffer, thread.id, { parentThreadId: parent });
+    if (parent !== undefined && parent !== thread.parentThreadId) {
+      this.host.sandboxes.cancelTransferWake(thread.id);
+      updateThread(this.deps.db, buffer, thread.id, { parentThreadId: parent });
+    }
     const project = unsent.includes("project") ? null : this.project(row, state);
     if (project && project !== thread.projectId) {
+      this.host.sandboxes.cancelTransferWake(thread.id);
       movedAttachments?.push({ threadId: thread.id, sourceProjectId: thread.projectId, targetProjectId: project });
       updateThread(this.deps.db, buffer, thread.id, { projectId: project });
     }
     // Another computer's switch: follow the new session from here on, never back to one this thread left.
     if (row.session !== saved.sessionId) {
+      this.host.sandboxes.cancelTransferWake(thread.id);
       this.host.detach(thread.id);
       saveBinding(this.deps.db, thread.id, { sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), cursor: 0, nativeId: null, turnId: null, error: null });
       this.host.threadStates.set(thread.id, { home: null, from: null, ...known, session: row.session, actFrom: null, before: [saved.sessionId, ...known?.before ?? []].filter((id): id is string => Boolean(id)).slice(0, 5) });
     }
     if (row.harness && isCloudProvider(row.harness) && row.harness !== thread.providerId) {
+      this.host.sandboxes.cancelTransferWake(thread.id);
       const nextProvider = row.harness;
       this.deps.db.transaction((tx) => {
         updateThread(tx, buffer, thread.id, { providerId: nextProvider });

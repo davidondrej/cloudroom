@@ -68,6 +68,25 @@ export function saveProjectCopyProgress(db: DbQueryConnection, threadId: string,
     .onConflictDoUpdate({ target: [threadPluginMetadata.threadId, threadPluginMetadata.pluginId], set: { metadataJson: JSON.stringify(value) } }).run();
 }
 
+/** A Local parent already heard its Cloud child hasn't started after 10 minutes. Saved once the notice is queued, so an
+ *  app restart doesn't tell it again; it holds only for the same start attempt and parent. A start that goes through, a
+ *  retry, an archive or a removal clears it (#3574, ADR 20261128-121637). */
+const slowStartNamespace = "cloudroom.slow-start-told";
+type SlowStart = { startRequestId: string | null; parentThreadId: string };
+export function slowStartTold(db: DbQueryConnection, threadId: string, attempt: SlowStart): boolean {
+  const row = db.select({ value: threadPluginMetadata.metadataJson }).from(threadPluginMetadata)
+    .where(and(eq(threadPluginMetadata.threadId, threadId), eq(threadPluginMetadata.pluginId, slowStartNamespace))).get();
+  let saved: Partial<SlowStart> | null = null;
+  try { saved = row ? JSON.parse(row.value) as Partial<SlowStart> : null; } catch { return false; } // unreadable: tell, as before
+  return saved?.startRequestId === attempt.startRequestId && saved.parentThreadId === attempt.parentThreadId;
+}
+export function saveSlowStartTold(db: DbQueryConnection, threadId: string, attempt: SlowStart | null): void {
+  if (!attempt) { db.delete(threadPluginMetadata).where(and(eq(threadPluginMetadata.threadId, threadId), eq(threadPluginMetadata.pluginId, slowStartNamespace))).run(); return; }
+  const metadataJson = JSON.stringify(attempt);
+  db.insert(threadPluginMetadata).values({ threadId, pluginId: slowStartNamespace, metadataJson })
+    .onConflictDoUpdate({ target: [threadPluginMetadata.threadId, threadPluginMetadata.pluginId], set: { metadataJson } }).run();
+}
+
 const TRANSFER_PROGRESS_BATCH_SIZE = 900;
 
 export function listThreadTransferProgress(db: DbQueryConnection, threadIds: readonly string[]) {
@@ -226,6 +245,10 @@ export function baseBranch(input: string | undefined): string | undefined {
 export function command(db: DbQueryConnection, id: string): Command | null {
   return db.select().from(cloudroomCommands).where(eq(cloudroomCommands.id, id)).get() ?? null;
 }
+
+/** A thread the user made in the app (not an agent's child or fork): its first message, `first_<id>`, is the user's
+ *  own, so Core may show it the full-access card on turn 1 (#5005). Saved with that message. */
+export const personal = (request: { origin?: string }): { person?: true } => request.origin === "app" ? { person: true } : {};
 
 export function isRetryOfFirst(input: string): boolean {
   try { return JSON.parse(input).retry_of_first === true; } catch { return false; }

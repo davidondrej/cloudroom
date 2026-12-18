@@ -57,17 +57,18 @@ import { cloudroom } from "./commands.js";
 import { CloudroomError, RECORD_VALUES, values, type CloudroomClient } from "./client.js";
 import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
 import { sessionNotFound, telemetryErrorCode } from "./protocol.js";
-import { sandboxThread } from "./sandboxes.js";
+import { SandboxBusyError, sandboxThread } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
 import { assertTeleportAllowed } from "./teleport.js";
 import { binding, localTeleports, teleportProgress } from "./store.js";
 
-type Harness = "codex" | "pi" | "uncensored" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity";
+type Harness = "codex" | "pi" | "uncensored" | "cloudroom-agent" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity";
 const VM_SESSIONS: Record<Harness, string> = {
   codex: "$HOME/.codex/sessions",
   pi: "$HOME/.pi/agent/sessions",
   uncensored: "$HOME/.pi/agent/sessions",
+  "cloudroom-agent": "$HOME/.pi/agent/sessions",
   "claude-code": "$HOME/.claude/projects",
   "acp-cursor": "$HOME/.cursor/chats",
   "acp-opencode": "$HOME/.local/share/opencode",
@@ -166,6 +167,27 @@ async function sessionGone(deps: AppDeps, threadId: string, client: CloudroomCli
   return new ApiError(409, "teleport_unavailable", `This thread's Cloud session is gone from its sandbox, so there is no Cloud conversation to move. The thread stays in Cloud${own ? ": send it a message to start a new Cloud session, then Teleport again." : "."}`);
 }
 
+async function localTransferClient(deps: AppDeps, thread: Thread, sessionId: string, fork = false): Promise<CloudroomClient> {
+  const service = cloudroom(deps);
+  const code = fork ? "fork_source_unavailable" : "teleport_unavailable";
+  // Forks use the source thread's own connection and ownership check.
+  const pending = fork ? service.threadClient(thread.id, true, "teleport_local") : service.teleportClient(thread.id, "teleport_local");
+  const client = await pending.catch((error: unknown) => {
+    if (error instanceof SandboxBusyError) throw new ApiError(409, code, error.message, { retryable: true });
+    if (error instanceof CloudroomError && error.code === "transfer_changed") throw new ApiError(409, code, error.message);
+    throw error;
+  });
+  // Login sync can outlast the session, before the sandbox starts tracking the transfer.
+  const current = deps.db.select({ session: cloudroomThreads.sessionId, parent: threads.parentThreadId,
+    project: threads.projectId, provider: threads.providerId, archived: threads.archivedAt })
+    .from(threads).innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+    .where(and(eq(threads.id, thread.id), eq(threads.executionTarget, "cloud"), isNull(threads.deletedAt))).get();
+  if (current?.session !== sessionId || current.parent !== thread.parentThreadId || current.project !== thread.projectId ||
+      current.provider !== thread.providerId || current.archived !== thread.archivedAt)
+    throw new ApiError(409, code, "The thread changed during transfer.");
+  return client;
+}
+
 const freezes = new Map<string, NonNullable<Awaited<ReturnType<ReturnType<typeof cloudroom>["freezeForTeleport"]>>>>();
 
 async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void, onStage: (stage: string) => void, onClient: (client: CloudroomClient) => void): Promise<{ conflicts: number }> {
@@ -191,7 +213,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     ? getEnvironmentProvider(DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree) ?? null
     : null;
   const canWorktree = worktreeRecord !== null && (await git(checkout.path, ["rev-parse", "-q", "--verify", "HEAD"])) !== null;
-  const client = await cloudroom(deps).teleportClient(threadId, "teleport_local");
+  const client = await localTransferClient(deps, thread, saved.sessionId);
   onClient(client);
   // Other computers' sends wait until this lands (Core's freeze, #237); every message Core queued must be here first.
   onStage("freeze");
@@ -453,7 +475,7 @@ export async function prepareLocalFork(deps: AppDeps, source: Thread, request: {
   if (!saved?.sessionId || !saved.nativeId || !/^[A-Za-z0-9_-]+$/.test(saved.nativeId) || !FORK_HARNESSES.includes(harness))
     throw new ApiError(409, "fork_source_unavailable", `Only a started Claude Code or Codex Cloud thread can be forked to this ${computer}.`);
   const point = await cloudForkPoint(deps, source, request.sourceSeqEnd);
-  const client = await cloudroom(deps).threadClient(source.id, true, "teleport_local");
+  const client = await localTransferClient(deps, source, saved.sessionId, true);
   const vmPath = (await vm(client, findNative(harness, saved.nativeId))).toString().trim();
   if (!vmPath) throw new ApiError(409, "fork_source_unavailable", "The source conversation file was not found in its sandbox.");
   const lineage = harness === "codex" ? await codexLineage(client, vmPath) : [];
@@ -480,7 +502,7 @@ export async function prepareLocalForkCode(deps: AppDeps, source: Thread, folder
   requireThisMac(deps, requested);
   const saved = binding(deps.db, source.id);
   if (!saved?.sessionId) throw new ApiError(409, "fork_source_unavailable", "The source Cloud thread has not started yet.");
-  const client = await cloudroom(deps).threadClient(source.id, true, "teleport_local");
+  const client = await localTransferClient(deps, source, saved.sessionId, true);
   const cloud = await client.sessionWorkspace(saved.sessionId);
   const code = await landLocalForkCode(deps, client, source, cloud.path, folder ?? await localForkFolder(deps, source), requested);
   return {
@@ -543,7 +565,7 @@ export async function copyToMac(deps: AppDeps, threadId: string): Promise<{ bran
   const environment = await localEnvironment(deps, thread);
   if (await git(environment.path, ["rev-parse", "--git-dir"]) === null)
     throw new ApiError(409, "copy_unavailable", `This project's folder on this ${computer} is not a Git repository.`);
-  const client = await cloudroom(deps).teleportClient(threadId, "teleport_local");
+  const client = await localTransferClient(deps, thread, saved.sessionId);
   const cloud = await client.sessionWorkspace(saved.sessionId);
   const folder = await mkdtemp(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-copy-"));
   try {
@@ -1030,7 +1052,7 @@ async function installNative(harness: Harness, nativeId: string, vmPath: string,
         header.payload.runtime_workspace_roots = mapped.length || !roots.length ? mapped : [cwd]; // [] would mean "no workspace"
       }
     }
-    if ((harness === "pi" || harness === "uncensored") && header.type === "session") header.cwd = cwd;
+    if ((harness === "pi" || harness === "uncensored" || harness === "cloudroom-agent") && header.type === "session") header.cwd = cwd;
     data = Buffer.concat([Buffer.from(JSON.stringify(header)), bytes.subarray(end)]);
   }
   if (!nativeId) throw new Error("The cloud conversation file has an unexpected name.");
@@ -1151,7 +1173,7 @@ async function installCursor(nativeId: string, archive: Buffer, cwd: string) {
 }
 
 async function nativeTarget(harness: Harness, nativeId: string, name: string, cwd: string): Promise<string> {
-  if (harness === "pi" || harness === "uncensored")
+  if (harness === "pi" || harness === "uncensored" || harness === "cloudroom-agent")
     return join(
       process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
         process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||

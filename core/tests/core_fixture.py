@@ -1916,6 +1916,22 @@ for line in sys.stdin:
         self.assertEqual(self.status()["native_id"], forked)
         self.assertEqual((self.repo / (forked + ".requests")).read_text().splitlines(), ["corrected"])
 
+    def test_the_apps_mark_on_a_first_message_makes_it_the_users_after_a_restart(self):
+        # #5005: an app fork's first message keeps `first_<thread>`; only the app's header says the user typed it.
+        self.seed(); self.start(); self.ready()
+        self.prompt("first_kid", "hello")
+        self.wait(lambda: self.status()["receipts"]["first_kid"]["state"] == "completed", "agent's first turn")
+        self.assertNotIn("had_user_prompt", self.status())
+        body = {"request_id": "fork_thr_x", "before": "first_kid-turn", "replacement": {"request_id": "first_thr_x", "text": "typed"}}
+        self.service.request("POST", "/v1/sessions/cr_seed/rewind", body, 202, headers={"X-Cloudroom-Person": "1"})
+        self.wait(lambda: self.status()["receipts"].get("first_thr_x", {}).get("state") == "completed", "user's first turn")
+        self.service.stop(); self.start()
+        self.wait(lambda: self.status()["state"] == "idle", "resumed")
+        self.assertTrue(self.status()["had_user_prompt"])
+        typed = {"request_id": "first_thr_y", "text": "typed"}
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", typed, 202, headers={"X-Cloudroom-Person": "1"})
+        self.assertTrue(self.status()["receipts"]["first_thr_y"]["input"]["person"])
+
     def test_rewind_whose_agent_dies_never_blocks_the_thread(self):
         # #4166: the agent dies before answering the fork; the edit ends unknown and the thread is lost, never idle.
         self.seed(); self.start(); self.ready()

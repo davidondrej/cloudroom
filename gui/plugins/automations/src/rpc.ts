@@ -314,6 +314,7 @@ async function cloudThreadAgent(
 async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
   const { automations = [] } = result as {
     automations?: (Pick<CloudAutomation, "thread_id" | "agent" | "agents"> & {
+      thread_agent?: CloudAutomation["agent"];
       project_id?: string | null;
     })[];
   };
@@ -343,8 +344,8 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
           ...(automation.agents?.length
             ? { agents: automation.agents.map(summary) }
             : {}),
-          agent: automation.agent
-            ? summary(automation.agent)
+          agent: (automation.agent ?? automation.thread_agent)
+            ? summary((automation.agent ?? automation.thread_agent)!)
             : thread
               ? await cloudThreadAgent(threads, thread)
               : null,

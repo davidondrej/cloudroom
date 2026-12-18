@@ -223,10 +223,11 @@ def heading(d, state, n):
         return f"### reader {n}\n"
 
 
-def show_reason(thread_id, budget):
-    """Cloud's notice for an errored or pending thread, and the status `thread show` saw ("" when unread)."""
+def _show_reason(thread_id, budget):
+    """Cloud's notice for an errored or pending thread, the status `thread show` saw ("" when unread), and whether
+    the lookup confirmed Cloud's status (False on timeout, CLI error, missing status, or executionError)."""
     if budget <= 0:
-        return "", ""
+        return "", "", False
     try:
         got = json.loads(cli("thread", "show", thread_id, "--no-pr", "--json", check=True, timeout=budget).stdout)
         cloud = got.get("cloud") or {}
@@ -234,27 +235,47 @@ def show_reason(thread_id, budget):
         if not why and cloud.get("reconnecting"):
             why = "Cloudroom can't reach this thread's cloud"
         status = (got.get("thread") or {}).get("status")
-        status = status if isinstance(status, str) else ""
-        return why.splitlines()[0].strip() if status in ("error", "pending") and why else "", status
+        status = status.strip() if isinstance(status, str) else ""
+        why = why.splitlines()[0].strip() if status in ("error", "pending") and why else ""
+        exec_err = got.get("executionError")
+        exec_failed = bool(exec_err.strip()) if isinstance(exec_err, str) else bool(exec_err)
+        confirmed = bool(status) and (bool(why) or status not in ("error", "pending") or not exec_failed)
+        return why, status, confirmed
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, AttributeError):
-        return "", ""
+        return "", "", False
+
+
+def show_reason(thread_id, budget):
+    """Cloud's notice for an errored or pending thread, and the status `thread show` saw ("" when unread)."""
+    return _show_reason(thread_id, budget)[:2]
 
 
 def refusals(state, end):
     """At "done": why each reader that read nothing could not run (a failed retry spawn, or Cloud's error/wait notice
-    while `thread show` still says error or pending). At most 5 s a reader and 15 s in all, never past --max."""
+    while `thread show` still says error or pending, keeping the last confirmed notice if a later lookup fails).
+    At most 5 s a reader and 15 s in all, never past --max."""
     found, stop = {}, min(end, time.time() + 15)
     for n, r in state["readers"].items():
         if r["output"]:
+            r.pop("notice", None)
             continue
         if r.get("refused"):
+            r.pop("notice", None)
             found[n] = r["refused"]
             continue
         if (r.get("last") or "").strip():
+            r.pop("notice", None)
             continue
-        why, _ = show_reason(r["id"], min(5, stop - time.time()))
+        why, _, confirmed = _show_reason(r["id"], min(5, stop - time.time()))
         if why:
-            found[n] = why
+            r["notice"] = found[n] = why
+        elif confirmed:
+            r.pop("notice", None)
+        else:
+            saved = r.get("notice")
+            saved = saved.strip().splitlines()[0].strip() if isinstance(saved, str) and saved.strip() else ""
+            if saved:
+                found[n] = saved
     return found
 
 
@@ -349,6 +370,7 @@ def wait(d, limit=540):
                 r["output"], r["invented"] = drop_invented(output, slice_ids(d, n))
                 r["ok"] = now == "idle" and bool(CYBER_ROW.search(output))  # it finished and reported its repo; never a clone error (#3144)
                 r.pop("first_empty", None)  # its answer is final, even when every line named an invented chat
+                r.pop("notice", None)
                 if r["output"]:
                     r.pop("first", None)
                     r.pop("first_stuck", None)
@@ -366,6 +388,7 @@ def wait(d, limit=540):
                         show_left = max(0.0, show_left - max(0.0, time.time() - at))
                 if time.time() >= end:  # a slow output read or lookup ran out --max: the next wait reads and retries it (#3982)
                     continue
+                stuck = seen == "pending"  # a resumed pending reader (absent from thread list) never started either (#3982)
                 cli("thread", "archive", r["id"])
                 try:
                     status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
@@ -385,6 +408,7 @@ def wait(d, limit=540):
             # the last try: an answer with no line (a usage limit message) is a failed reader (#2515)
             if r.pop("first_empty", None) and stuck:  # only the retry never started: "no output; retry never started" (#3982)
                 r["first"] = "no output"
+            r.pop("notice", None)
             r["output"], r["stuck"], r["last"] = "", stuck, last
         save(d, state)
         done, queued = sum("output" in r for r in state["readers"].values()), len(missing(d, state))
@@ -392,7 +416,10 @@ def wait(d, limit=540):
         if not errors:  # its own retries would add ~50 s to a stalled pass
             report(d, state, "patterns" if finished else "reading")
         if finished:
+            notices = [(n, r["notice"]) for n, r in state["readers"].items() if "notice" in r]
             refused = refusals(state, end)
+            if [(n, r["notice"]) for n, r in state["readers"].items() if "notice" in r] != notices:
+                save(d, state)
             with open(os.path.join(d, "lines.txt"), "w", encoding="utf-8") as f:  # other scans list a failed reader's repo, never as clean
                 f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + not_checked(r, refused.get(n)))
                                     for n, r in state["readers"].items() if r["output"] or state.get("title")))

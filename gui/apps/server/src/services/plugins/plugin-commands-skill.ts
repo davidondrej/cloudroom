@@ -12,49 +12,55 @@ export interface PluginCliContribution {
   rendersHelp: boolean;
 }
 
-const SKILL_NAME = "plugin-commands";
+const GENERATED_SKILL_DIR_NAME = "plugin-commands";
 
 export function generatedSkillsRootPath(dataDir: string): string {
   return join(dataDir, "skills-generated");
 }
 
 export function pluginCommandsSkillDir(dataDir: string): string {
-  return join(generatedSkillsRootPath(dataDir), SKILL_NAME);
+  return join(generatedSkillsRootPath(dataDir), GENERATED_SKILL_DIR_NAME);
 }
 
-function renderPluginCommandsSkill(
+function rewriteCommandUsage(
+  usage: string,
+  commandName: string,
+  invocation: string,
+): string {
+  for (const prefix of [`room-cli ${commandName}`, `bb ${commandName}`]) {
+    if (usage === prefix || usage.startsWith(`${prefix} `)) {
+      return `${invocation}${usage.slice(prefix.length)}`;
+    }
+  }
+  return usage;
+}
+
+function formatContributionSection(entry: PluginCliContribution): string {
+  const invocation = pluginCliCall(entry.pluginId, entry.name);
+  const block = [
+    `## ${invocation} — ${entry.summary}`,
+    "",
+    `Contributed by plugin \`${entry.pluginId}\`. Run \`${invocation} --help\` for details.`,
+    `\`room-cli plugin run ${entry.pluginId} <args...>\` is always available.`,
+  ];
+
+  if (entry.commands.length > 0) {
+    block.push("");
+    for (const sub of entry.commands) {
+      const normalized = rewriteCommandUsage(sub.usage, entry.name, invocation);
+      block.push(`- \`${normalized}\` — ${sub.summary}`);
+    }
+  }
+  return block.join("\n");
+}
+
+function buildSkillDocument(
   contributions: readonly PluginCliContribution[],
 ): string {
-  const sections = contributions.map((contribution) => {
-    const directForms = [`room-cli ${contribution.name}`, `bb ${contribution.name}`];
-    const invocation = pluginCliCall(contribution.pluginId, contribution.name);
-    const lines = [
-      `## ${invocation} — ${contribution.summary}`,
-      "",
-      `Contributed by plugin \`${contribution.pluginId}\`. Run \`${invocation} --help\` for details.`,
-      `\`room-cli plugin run ${contribution.pluginId} <args...>\` is always available.`,
-    ];
-    if (contribution.commands.length > 0) {
-      lines.push("");
-      for (const command of contribution.commands) {
-        const direct = directForms.find(
-          (prefix) =>
-            command.usage === prefix || command.usage.startsWith(`${prefix} `),
-        );
-        const usage =
-          direct === undefined
-            ? command.usage
-            : `${invocation}${command.usage.slice(direct.length)}`;
-        lines.push(`- \`${usage}\` — ${command.summary}`);
-      }
-    }
-    return lines.join("\n");
-  });
   return [
     "---",
-    `name: ${SKILL_NAME}`,
+    `name: ${GENERATED_SKILL_DIR_NAME}`,
     "description: Discover CLI commands contributed by installed Cloudroom plugins and their invocation paths.",
-    // Kept out of the model's skill list: `room-cli --help` shows the same commands.
     "disable-model-invocation: true",
     "---",
     "",
@@ -65,7 +71,7 @@ function renderPluginCommandsSkill(
     "results fail atomically as `plugin_cli_output_too_large` and are never clipped;",
     "use pagination or file/streaming commands for large results.",
     "",
-    ...sections,
+    ...contributions.map(formatContributionSection),
     "",
   ].join("\n");
 }
@@ -74,15 +80,15 @@ export async function syncPluginCommandsSkill(
   dataDir: string,
   contributions: readonly PluginCliContribution[],
 ): Promise<void> {
-  const dir = pluginCommandsSkillDir(dataDir);
+  const targetDir = pluginCommandsSkillDir(dataDir);
   if (contributions.length === 0) {
-    await rm(dir, { recursive: true, force: true });
+    await rm(targetDir, { recursive: true, force: true });
     return;
   }
-  await mkdir(dir, { recursive: true });
+  await mkdir(targetDir, { recursive: true });
   await writeFile(
-    join(dir, "SKILL.md"),
-    renderPluginCommandsSkill(contributions),
+    join(targetDir, "SKILL.md"),
+    buildSkillDocument(contributions),
     "utf8",
   );
 }

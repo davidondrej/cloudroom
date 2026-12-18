@@ -7,6 +7,7 @@ import {
   releaseSignInHolds,
   setAutomationScriptSource,
 } from "./data.js";
+import { isModelUnavailableError } from "./fallback.js";
 import { pollWebhooks } from "./hooks.js";
 import { ingestLegacyImport } from "./legacy-import.js";
 import { pluginDataDirFromDb } from "./path.js";
@@ -155,6 +156,7 @@ export default async function plugin(room: RoomPluginApi) {
       rateLimited: errorInfo?.category === "rate-limit",
       ...(signIn ? { signIn: thread.providerId } : {}),
       refused: errorInfo?.category === "policy",
+      modelUnavailable: isModelUnavailableError(error, errorInfo),
       provider: thread.providerId,
     });
     reviewChanged(thread.id);

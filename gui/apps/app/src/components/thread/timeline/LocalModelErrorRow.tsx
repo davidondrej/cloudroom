@@ -11,13 +11,16 @@ import {
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
 import { ContinuePicker } from "./PlanLimitRow";
 import {
-  lastRowBeforeWarnings,
   usePlanLimitAgents,
   type PlanLimitAgent,
 } from "./plan-limit-agents";
 
 const LOCAL_MODEL_LOAD_ERROR_RE =
-  /the local model (?:ran out of memory|failed to load|process stopped|returned invalid tool call arguments|stopped mid-reply)|model name=.* failed to load|llama-server is not installed|could not start (?:ollama|llama\.cpp|lm studio)|there is not enough memory|thinking used the full output limit|output limit reached|context overflow recovery failed/iu;
+  /the local model (?:ran out of memory|failed to load|process stopped|returned invalid tool call arguments|stopped mid-reply|spent its entire output budget thinking|hit its output token limit)|model name=.* failed to load|llama-server is not installed|could not start (?:ollama|llama\.cpp|lm studio)|there is not enough memory/iu;
+const COMPACTION_FAILURE_RE =
+  /context compaction failed|context overflow recovery failed|during auto-compaction/iu;
+const LOCAL_PI_MODEL_PREFIX_RE =
+  /^(?:custom:)?(?:ollama|lmstudio|lm-studio|llamacpp|llama\.cpp|vllm|mlx|localai|local)[:/]/iu;
 
 export const LatestLocalModelErrorRowIdContext = createContext<string | null>(
   null,
@@ -27,8 +30,28 @@ export function isLocalModelLoadErrorRow(
   row: { title?: string | null; detail?: string | null } | null | undefined,
 ): boolean {
   if (!row) return false;
-  return LOCAL_MODEL_LOAD_ERROR_RE.test(
-    `${row.title ?? ""} ${row.detail ?? ""}`,
+  const text = `${row.title ?? ""} ${row.detail ?? ""}`;
+  return LOCAL_MODEL_LOAD_ERROR_RE.test(text) || COMPACTION_FAILURE_RE.test(text);
+}
+
+function isLocalPiThread(
+  thread: { providerId?: string | null; model?: string | null } | null | undefined,
+): boolean {
+  return (
+    thread?.providerId === "pi" &&
+    typeof thread.model === "string" &&
+    LOCAL_PI_MODEL_PREFIX_RE.test(thread.model.trim())
+  );
+}
+
+function lastRowBeforeWarningsOrCompaction(
+  rows: readonly ThreadTimelineViewRow[],
+): ThreadTimelineViewRow | undefined {
+  return rows.findLast(
+    (row) =>
+      row.kind !== "system" ||
+      row.systemKind !== "operation" ||
+      (row.operationKind !== "warning" && row.operationKind !== "compaction"),
   );
 }
 
@@ -40,7 +63,7 @@ export function findLatestLocalModelErrorRowId(
   if (running) return null;
   let candidates = rows;
   for (;;) {
-    const last = lastRowBeforeWarnings(candidates);
+    const last = lastRowBeforeWarningsOrCompaction(candidates);
     if (last?.kind === "turn" && last.children) {
       candidates = last.children;
       continue;
@@ -80,17 +103,25 @@ export function LocalModelErrorRow({
     threadId: string;
     gate: UncensoredGateState;
   } | null>(null);
-  const [checkingThreadId, setCheckingThreadId] = useState<string | null>(null);
+  const [checkingReq, setCheckingReq] = useState<{
+    threadId: string;
+    req: number;
+  } | null>(null);
   const uncensoredGenRef = useRef(0);
   useEffect(
     () => () => {
       uncensoredGenRef.current += 1;
     },
-    [threadId],
+    [threadId, latest],
   );
   const activeGate =
-    uncensoredGate?.threadId === threadId ? uncensoredGate.gate : null;
-  const checkingUncensored = checkingThreadId === threadId;
+    latest && uncensoredGate?.threadId === threadId ? uncensoredGate.gate : null;
+  const checkingUncensored = latest && checkingReq?.threadId === threadId;
+  const busy = update.isPending || checkingUncensored;
+  const showFallback =
+    latest &&
+    (LOCAL_MODEL_LOAD_ERROR_RE.test(`${title} ${detail ?? ""}`) ||
+      isLocalPiThread(thread));
   const options = [
     ...(cloudroomAgent ? [cloudroomAgent] : []),
     ...agents.filter((agent) => agent.resetsAt === null),
@@ -99,6 +130,8 @@ export function LocalModelErrorRow({
   const isCloud = thread?.executionTarget === "cloud";
   const switchTo = (agent: PlanLimitAgent) => {
     if (update.isPending) return;
+    uncensoredGenRef.current += 1;
+    setCheckingReq(null);
     update.mutate({
       id: threadId,
       providerId: agent.providerId,
@@ -107,20 +140,24 @@ export function LocalModelErrorRow({
       resend: true,
     });
   };
+  const pickAgent = (agent: PlanLimitAgent) => {
+    if (busy) return;
+    switchTo(agent);
+  };
   const continueWithUncensored = async (agent: PlanLimitAgent) => {
-    if (checkingUncensored || update.isPending) return;
-    const gen = uncensoredGenRef.current;
-    setCheckingThreadId(threadId);
+    if (busy) return;
+    const req = (uncensoredGenRef.current += 1);
+    setCheckingReq({ threadId, req });
     try {
       const result = await checkUncensoredGate();
-      if (uncensoredGenRef.current !== gen) return;
+      if (uncensoredGenRef.current !== req) return;
       if (result === "ready" || result.kind === "error") {
         switchTo(agent);
         return;
       }
       setUncensoredGate({ threadId, gate: result });
     } finally {
-      if (uncensoredGenRef.current === gen) setCheckingThreadId(null);
+      setCheckingReq((cur) => (cur?.req === req ? null : cur));
     }
   };
   const FallbackIcon = fallback?.icon;
@@ -139,15 +176,15 @@ export function LocalModelErrorRow({
       {detail ? (
         <p className="mt-1 pl-[34px] text-sm text-muted-foreground">{detail}</p>
       ) : null}
-      {latest && (fallback || uncensoredAgent) ? (
+      {showFallback && (fallback || uncensoredAgent) ? (
         <div className="mt-3.5 flex flex-wrap items-center gap-2 pl-[34px]">
           {fallback ? (
             <Button
               type="button"
               size="sm"
               variant="default"
-              disabled={update.isPending}
-              onClick={() => switchTo(fallback)}
+              disabled={busy}
+              onClick={() => pickAgent(fallback)}
             >
               {FallbackIcon ? (
                 <span style={fallback.tint} className="inline-flex">
@@ -164,7 +201,7 @@ export function LocalModelErrorRow({
               type="button"
               size="sm"
               variant={fallback ? "outline" : "default"}
-              disabled={update.isPending || checkingUncensored}
+              disabled={busy}
               onClick={() => void continueWithUncensored(uncensoredAgent)}
             >
               {UncensoredIcon ? (
@@ -182,8 +219,9 @@ export function LocalModelErrorRow({
               agents={options}
               environmentId={environmentId}
               hideLocalOnly={true}
+              disabled={busy}
               label="Other agent"
-              onPick={switchTo}
+              onPick={pickAgent}
             />
           ) : null}
         </div>

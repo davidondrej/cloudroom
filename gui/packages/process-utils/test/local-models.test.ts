@@ -766,6 +766,21 @@ describe("local-models", () => {
     ]);
   });
 
+  it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.port === "1234" && url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "qwen3-32b" }] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const { models } = await detectLocalInference();
+    const lm = models.find((m) => m.engine === "lmstudio" && m.id === "qwen3-32b");
+    expect(lm?.contextWindow).toBe(32768);
+    expect(lm?.maxTokens).toBe(16384);
+  });
+
   const managedCtx = managedLlamaContextWindow();
   it("reports the context a local server runs with, not the model's trained size", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());

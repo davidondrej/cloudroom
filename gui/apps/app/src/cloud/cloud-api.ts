@@ -21,6 +21,8 @@ export interface CloudThreadSummary {
   pinned_at?: string | null;
   turn_state?: CloudTurnState | null;
   last_turn_at?: string | null;
+  /** Where it runs; missing from older websites. */
+  machine?: "cloud" | "vps";
 }
 
 export interface CloudProjectSummary {
@@ -81,9 +83,13 @@ export interface CloudPromptSuggestionInput {
   styleSamples?: string[];
 }
 
+/** The first page of open Cloud threads by latest activity, plus every running and pinned one (#5002). `next` loads
+ *  the following page as `threads?before=<next>`; pages can repeat a thread, so merge them by ID. This sidebar shows
+ *  the first page only: paging it needs a load-more hook from the shared sidebar, which it doesn't have yet. */
 export interface CloudBootstrap {
   threads: CloudThreadSummary[];
   projects?: CloudProjectSummary[];
+  next?: string | null;
 }
 
 type CloudModel = { model: string; reasoning_levels: string[] };
@@ -130,6 +136,10 @@ export interface CloudApi {
   answerSecret(
     threadId: string,
     body: { id: string; values: Record<string, string> | null; reason?: string },
+  ): Promise<void>;
+  answerAccessUnlock(
+    threadId: string,
+    body: { request_id: string; allowed: boolean },
   ): Promise<void>;
   automations<T = Record<string, unknown>>(
     body: Record<string, unknown>,
@@ -285,6 +295,8 @@ export const cloudApi: CloudApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     })),
+  answerAccessUnlock: async (threadId, body) =>
+    void (await post(threadId, { action: "unlock_access", ...body })),
   automations: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
     request<T>("automations", {
       method: "POST",

@@ -143,6 +143,10 @@ struct Derived {
     #[serde(default)]
     resume_refused: bool,
     #[serde(default)]
+    awaits: Option<(String, String)>,
+    #[serde(default)]
+    waits: u32,
+    #[serde(default)]
     resume_plan_only: bool,
     #[serde(default)]
     guarded_turn: bool,
@@ -185,6 +189,8 @@ impl Derived {
             resume_loop: s.resume_loop.clone(),
             resume_spent: s.resume_spent.clone(),
             limit_episode: s.limit_episode,
+            awaits: s.awaits.clone(),
+            waits: s.waits,
             resume_plan_only: s.resume_plan_only,
             guarded_turn: s.guarded_turn,
             limit_resumes: s.limit_resumes,
@@ -216,6 +222,8 @@ impl Derived {
         s.limit_episode = self.limit_episode;
         s.limit_resumes = self.limit_resumes;
         s.resume_refused = self.resume_refused;
+        s.awaits = self.awaits;
+        s.waits = self.waits;
         s.resume_plan_only = self.resume_plan_only;
         s.guarded_turn = self.guarded_turn;
         s.replies = self.replies;
@@ -730,7 +738,8 @@ impl Local {
                             json!({"request_id":receipt.request_id,"sequence":record.sequence}),
                         );
                     }
-                    if super::user_request(&receipt.request_id) {
+                    if super::user_request(&receipt.request_id) || receipt.input["person"] == true {
+                        session.had_user_prompt = true;
                         session
                             .thread_reports
                             .retain(|report| report["kind"] != "archived");
@@ -749,21 +758,17 @@ impl Local {
                             session.queue.push(receipt.request_id.clone());
                         }
                         session.recovery_attempted = false; // A new user request permits one recovery.
-                        session.usage_limited = false;
-                        session.usage_resets_ms = None;
                         if let Some(window) = auto_compact_window_update(&receipt.input) {
                             session.auto_compact_window = window;
                         }
-                        session.resume_plan_only = false;
                         // Only the resume loop's own prompt counts toward the cap, not a notice, switch, or user's.
-                        if session.resume_loop.as_deref().is_some_and(|id| {
+                        let resumes = session.resume_loop.as_deref().is_some_and(|id| {
                             super::accounts::loop_request(id, &receipt.request_id)
-                        }) {
-                            session.limit_resumes += 1;
-                        }
+                        });
+                        session.limit_resumes += u32::from(resumes);
                         // Any accepted prompt ends this limit: its loop retires now, so a limit that hits again
                         // at once gets a loop with its own schedule, never this one.
-                        session.resume_spent.extend(session.resume_loop.take());
+                        session.moved_on(&receipt.request_id, resumes);
                     }
                     if !matches!(receipt.state.as_str(), "accepted" | "running" | "delivered") {
                         session.queue.retain(|id| id != &receipt.request_id);
@@ -951,10 +956,7 @@ impl Local {
                     session.queue.retain(|id| id != request);
                     // A newer turn runs: an earlier turn's limit no longer stops the thread, even if that limit was
                     // recorded after this prompt was accepted (queued behind it). Its loop retires now.
-                    session.usage_limited = false;
-                    session.usage_resets_ms = None;
-                    session.resume_plan_only = false;
-                    session.resume_spent.extend(session.resume_loop.take());
+                    session.moved_on(request, false);
                 }
             }
             "enqueue" => {} // Legacy queue membership is already reconstructed from its receipt.
@@ -1098,6 +1100,9 @@ impl Local {
                 if session.last_app_prompt.is_none() && !record.data["last_app_prompt"].is_null() {
                     session.last_app_prompt = Some(record.data["last_app_prompt"].clone());
                 }
+                if record.data["had_user_prompt"].as_bool() == Some(true) {
+                    session.had_user_prompt = true;
+                }
             }
             "child_state" => {
                 if let (Some(child), Some(state)) =
@@ -1213,13 +1218,22 @@ impl Local {
                 session.resume_refused = false;
                 session.limit_episode += 1;
             }
+            // A computer stayed away for three tries (`mac::away`): the thread waits for it. Null once one answered.
+            "computer_wait" => {
+                let text = |key: &str| record.data[key].as_str().map(str::to_owned);
+                session.awaits = text("name").zip(text("device"));
+                session.waits = session.awaits.as_ref().map_or(0, |_| session.waits + 1);
+                session.resume_plan_only |= session.awaits.is_some() && session.guarded_turn;
+                session.resume_refused = false;
+                session.limit_episode += 1;
+            }
             // A website loop that resumes the thread at the reset: made (`id`), removed (`deleted`), or not possible
             // (`failed`), for the limit `episode`. One that answers for an earlier limit, or none, retires at once.
             "resume_loop" => {
                 let current = record.data["episode"]
                     .as_u64()
                     .is_none_or(|e| e == session.limit_episode)
-                    && session.usage_limited;
+                    && session.stopped();
                 if let Some(gone) = record.data["deleted"].as_str() {
                     session.resume_spent.retain(|id| id != gone);
                     if session.resume_loop.as_deref() == Some(gone) {

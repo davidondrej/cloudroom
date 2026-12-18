@@ -28,7 +28,7 @@ import { assertUsableHostId } from "../hosts/primary-host.js";
 import { parseStoredEvent } from "../threads/thread-data.js";
 import { createClientTurnRequestId } from "../threads/thread-events.js";
 import { requireThisComputer, waitForStart } from "./bb-import.js";
-import { missingDir, scanFiles, type FileScan } from "./session-files.js";
+import { folderExists, missingDir, scanFiles, type FileScan } from "./session-files.js";
 import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, conductorSessions, hermesSessions, moreTurns, piSessions, scanT3, type MoreHarness } from "./session-import-more.js";
 import { antigravitySessions, cursorSessions, opencodeSessions } from "./session-import-agents.js";
 
@@ -198,8 +198,9 @@ interface ScanOptions {
 }
 
 export async function findSessions(deps: AppDeps, claudeDir: string, { left, wanted, report, signal }: ScanOptions) {
+  const exists: FileScan["exists"] = (folder, look) => folderExists(folder, wanted !== undefined, look);
   // Resolve cross-app ownership before publishing any counts.
-  const t3 = scanT3(deps, !wanted || wanted.some(item => item.harness === "t3code"));
+  const t3 = scanT3(deps, !wanted || wanted.some(item => item.harness === "t3code"), exists);
   const claimed = new Set([...t3.claimed, ...conductorClaims(deps)]);
   const fresh = await importFilter(deps);
   const scan = async (harness: SessionHarness, read: (options: FileScan) => Found[] | Promise<Found[]>) => {
@@ -209,14 +210,14 @@ export async function findSessions(deps: AppDeps, claudeDir: string, { left, wan
     try {
       const needsProvider = harness === "pi" || harness === "acp-hermes-agent";
       if (needsProvider) await deps.providerRegistry.whenRegistrationsSettled();
-      found = needsProvider && !deps.providerRegistry.get(harness) ? [] : await read({ harness, ids, signal, exclude: reason => leaveOut(left, harness, reason) });
+      found = needsProvider && !deps.providerRegistry.get(harness) ? [] : await read({ harness, ids, signal, exists, exclude: reason => leaveOut(left, harness, reason) });
     } catch (error) {
       if (!report && (harness === "claude-code" || harness === "codex")) throw error;
       deps.logger.warn({ error, harness }, "Chat import scan failed");
       report?.(harness, [], "Couldn’t read these chats.");
       return [];
     }
-    const available = uniqueSessions(ids ? found.filter(chat => ids.has(chat.id)) : found).filter(session => {
+    const available = uniqueSessions(ids ? found.filter(chat => ids.has(chat.id)) : found, exists).filter(session => {
       if (!fresh(session)) return leaveOut(left, harness, "already in Cloudroom");
       if (claimed.has(`${harness}:${session.id}`)) return leaveOut(left, harness, "listed under T3 Code or Conductor");
       if (session.skip) left?.skipped.push({ harness, id: session.id, title: session.title, reason: session.skip, updatedAt: session.updatedAt });
@@ -248,10 +249,10 @@ export async function findSessions(deps: AppDeps, claudeDir: string, { left, wan
   return { sessions: sessions.sort((a, b) => b.updatedAt - a.updatedAt), t3Error: t3.error };
 }
 
-function uniqueSessions(sessions: Found[]) {
+function uniqueSessions(sessions: Found[], exists: FileScan["exists"]) {
   // Claude can keep one session under a folder alias and its real path. Keep one copy: one with a typed message, then the
   // newest whose folder still exists. Each chat then gets exactly one outcome, counted once.
-  const better = (a: Found, b: Found) => (!a.skip !== !b.skip ? !a.skip : !existsSync(b.cwd) && existsSync(a.cwd));
+  const better = (a: Found, b: Found) => (!a.skip !== !b.skip ? !a.skip : !exists(b.cwd) && exists(a.cwd));
   const once = new Map<string, Found>();
   for (const session of sessions.sort((a, b) => b.updatedAt - a.updatedAt)) {
     const key = session.id;
@@ -316,11 +317,11 @@ async function claudeSessions(files: string[], options: FileScan): Promise<Found
     const skip = first ? undefined : "No message typed by a person, only slash commands, images, or messages from other agents or apps.";
     return { id, title: shorten(title ?? first ?? id), cwd, moved, updatedAt, path, ...skip ? { skip } : {} };
   });
-  return chats.map(({ moved, ...chat }) => {
-    let cwd = chat.cwd;
-    try { if (moved && statSync(moved, { throwIfNoEntry: false })?.isDirectory()) { accessSync(moved, constants.R_OK | constants.X_OK); cwd = moved; } } catch { /* keep the first cwd */ }
-    return { ...chat, cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(cwd)) };
-  });
+  return chats.map(({ moved, ...chat }) => ({ ...chat, cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(moved && options.exists(moved, canOpen) ? moved : chat.cwd)) }));
+}
+
+function canOpen(folder: string): boolean {
+  try { accessSync(folder, constants.R_OK | constants.X_OK); return statSync(folder).isDirectory(); } catch { return false; }
 }
 
 // Rust's fs::canonicalize() (used by Codex on Windows) writes \\?\C:\... paths, which host-path validation rejects.

@@ -7,7 +7,7 @@ type NativeBridge = {
   haptic(kind: "light" | "medium" | "heavy" | "selection" | "success" | "warning" | "error"): void;
   share(data: { title?: string; text?: string; url?: string }): Promise<void>;
   openExternal(url: string): void;
-  push: { state(): Promise<string>; enable(): Promise<void> };
+  push: { state(): Promise<string>; enable(): Promise<string>; disable?(): Promise<string> };
 };
 
 export const nativeApp = (): NativeBridge | null =>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { matchPath, useLocation, useNavigate, useParams } from "react-router";
 import {
   keepPreviousData,
+  useInfiniteQuery,
   useQueries,
   useQuery,
   useQueryClient,
@@ -47,13 +48,12 @@ import {
   fetchRegistrySkills,
   installRegistrySkill,
   isRegistrySkillAdded,
-  REGISTRY_PAGE_SIZE,
   registryRepositoryKey,
   resolveInstalledRegistrySkill,
 } from "@/lib/skills-registry";
 import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/skills-cache-effects";
 import { appToast } from "@/components/ui/app-toast";
-import type { RegistryRanking, RegistrySkill } from "@/lib/skills-registry";
+import type { RegistrySkill } from "@/lib/skills-registry";
 import {
   getRegistrySkillDetailRoutePath,
   getRegistrySkillsRoutePath,
@@ -183,7 +183,6 @@ export function SkillsLibrary() {
     }>();
   const [libraryQuery, setLibraryQuery] = useState("");
   const [registrySearch, setRegistrySearch] = useState("");
-  const [registryPage, setRegistryPage] = useState(0);
   const skillsQuery = useProjectSkills(PERSONAL_PROJECT_ID);
   const skills = skillsQuery.data?.skills ?? EMPTY_SKILLS;
   const skillGroups = useMemo(() => groupSkillCopies(skills), [skills]);
@@ -194,19 +193,33 @@ export function SkillsLibrary() {
     location.pathname === getRegistrySkillsRoutePath() ||
     (matchPath(getSkillsRoutePath(), location.pathname) !== null &&
       new URLSearchParams(location.search).get("view") !== "library");
-  const registryRequestPage =
-    isRegistryBrowseRoute || routeRegistrySkillId !== undefined
-      ? registryPage
-      : 0;
-  const registryQuery = useQuery({
-    queryKey: ["skills-registry", registrySearch.trim(), registryRequestPage],
-    queryFn: ({ signal }) =>
-      fetchRegistrySkills({
-        query: registrySearch,
-        page: registryRequestPage,
-        perPage: REGISTRY_PAGE_SIZE,
-        signal,
-      }),
+  const trimmedRegistrySearch = registrySearch.trim();
+  const skillName = trimmedRegistrySearch.replace(/^\/(?=[^/]+$)/, "").trim();
+  const registryQuery = useInfiniteQuery({
+    queryKey: ["skills-registry", trimmedRegistrySearch],
+    initialPageParam: { query: trimmedRegistrySearch, page: 0 },
+    queryFn: async ({ pageParam, signal }) => {
+      const result = await fetchRegistrySkills({ ...pageParam, signal });
+      // Keep literal repository matches first. Skip straight to the command on an empty result.
+      if (
+        pageParam.query !== skillName &&
+        !result.pagination.hasMore &&
+        result.skills.length === 0
+      ) {
+        const fallback = await fetchRegistrySkills({
+          query: skillName,
+          page: 0,
+          signal,
+        });
+        return { ...fallback, query: skillName };
+      }
+      return { ...result, query: pageParam.query };
+    },
+    getNextPageParam: ({ query, pagination }) => {
+      if (pagination.hasMore) return { query, page: pagination.page + 1 };
+      if (query !== skillName) return { query: skillName, page: 0 };
+      return undefined;
+    },
     enabled: isRegistryBrowseRoute,
     refetchOnWindowFocus: false,
     staleTime: REGISTRY_LIST_STALE_TIME_MS,
@@ -250,43 +263,45 @@ export function SkillsLibrary() {
       }),
     [featuredQuery.data],
   );
-  const trimmedRegistrySearch = registrySearch.trim();
-  const [loadedRegistry, setLoadedRegistry] = useState<{
-    ranking: RegistryRanking;
-    search: string;
-    skills: RegistrySkill[];
-    hasMore: boolean;
-  }>({
-    ranking: "trending",
-    search: trimmedRegistrySearch,
-    skills: [],
-    hasMore: false,
-  });
-  useEffect(() => {
-    const data = registryQuery.data;
-    if (data === undefined) return;
-    setLoadedRegistry((current) => {
-      const matches =
-        current.ranking === data.ranking &&
-        current.search === trimmedRegistrySearch;
-      const base = matches ? current.skills : [];
-      const seen = new Set(base.map((skill) => skill.id));
-      const fresh = data.skills.filter((skill) => !seen.has(skill.id));
-      return {
-        ranking: data.ranking,
-        search: trimmedRegistrySearch,
-        skills: fresh.length === 0 && matches ? base : [...base, ...fresh],
-        hasMore: data.pagination.hasMore,
-      };
-    });
-  }, [registryQuery.data, trimmedRegistrySearch]);
-  const loadedRegistrySkills = useMemo(
-    () =>
-      loadedRegistry.search === trimmedRegistrySearch
-        ? loadedRegistry.skills
-        : [],
-    [loadedRegistry, trimmedRegistrySearch],
-  );
+  const pages = registryQuery.data?.pages;
+  const registryRanking = pages?.at(-1)?.ranking ?? "trending";
+  const { loadedRegistrySkills, literalCount } = useMemo(() => {
+    let literalCount = 0;
+    const results = new Map<string, RegistrySkill>();
+    for (const page of pages ?? []) {
+      if (page.ranking !== registryRanking) {
+        results.clear();
+        literalCount = 0;
+        continue;
+      }
+      for (const skill of page.skills) {
+        if (!results.has(skill.id)) results.set(skill.id, skill);
+      }
+      if (page.query === trimmedRegistrySearch) literalCount = results.size;
+    }
+
+    // Append missing Starter pack matches only once all registry pages are in.
+    if (pages && skillName && !registryQuery.hasNextPage) {
+      const term = skillName.toLowerCase();
+      for (const skill of featuredQuery.data ?? []) {
+        if (
+          !results.has(skill.id) &&
+          (skill.name.toLowerCase().includes(term) ||
+            skill.skillId.toLowerCase().includes(term))
+        ) {
+          results.set(skill.id, skill);
+        }
+      }
+    }
+    return { loadedRegistrySkills: [...results.values()], literalCount };
+  }, [
+    pages,
+    trimmedRegistrySearch,
+    registryRanking,
+    skillName,
+    registryQuery.hasNextPage,
+    featuredQuery.data,
+  ]);
   const registryRepositorySources = useMemo(() => {
     const sources = new Map<string, string>();
     for (const skill of loadedRegistrySkills) {
@@ -326,7 +341,6 @@ export function SkillsLibrary() {
       ),
     }),
   });
-  const registryRanking = loadedRegistry.ranking;
   const registryDescriptionSkillIds = useMemo(
     () =>
       loadedRegistrySkills
@@ -513,15 +527,10 @@ export function SkillsLibrary() {
         );
         return;
       }
-      if (!isRegistryBrowseRoute) setRegistryPage(0);
       navigate(getRegistrySkillDetailRoutePath({ registrySkillId: skill.id }));
     },
-    [findLocalRegistrySkill, isRegistryBrowseRoute, navigate],
+    [findLocalRegistrySkill, navigate],
   );
-  const handleRegistryQueryChange = useCallback((nextQuery: string) => {
-    setRegistrySearch(nextQuery);
-    setRegistryPage(0);
-  }, []);
   const closeSkillDetail = useCallback(() => {
     navigate(getToolsOwnedCollectionRoutePath("skills"));
   }, [navigate]);
@@ -766,6 +775,7 @@ export function SkillsLibrary() {
           browseContent={
             <RegistrySkillsBrowsePage
               skills={registrySkills}
+              literalCount={literalCount}
               featuredSkills={featuredSkills}
               featuredStars={featuredStars}
               leading={modeToggle}
@@ -785,17 +795,20 @@ export function SkillsLibrary() {
               loadingMore={
                 registryQuery.isFetching && loadedRegistrySkills.length > 0
               }
-              hasMore={
-                loadedRegistry.search === trimmedRegistrySearch &&
-                loadedRegistry.hasMore
-              }
+              hasMore={registryQuery.hasNextPage}
               hasError={registryQuery.isError}
               query={registrySearch}
-              onRetry={() => void registryQuery.refetch()}
-              onQueryChange={handleRegistryQueryChange}
+              onRetry={() => {
+                if (registryQuery.isFetchNextPageError) {
+                  void registryQuery.fetchNextPage();
+                } else {
+                  void registryQuery.refetch();
+                }
+              }}
+              onQueryChange={setRegistrySearch}
               onLoadMore={() => {
                 if (!registryQuery.isFetching) {
-                  setRegistryPage((current) => current + 1);
+                  void registryQuery.fetchNextPage();
                 }
               }}
               onAdd={addRegistrySkill}

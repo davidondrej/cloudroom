@@ -2,9 +2,22 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 209
+
+Cloud threads wait for your computer (2026-12-18)
+
+### Changes
+
+- When a Cloud thread needs your computer while it sleeps, the thread waits at no cost and continues by itself once the computer wakes up.
+- Mention plugins in Cloud threads, and mention chips stay in your message after you send it.
+- On your phone, Cloud threads are sorted by latest activity, running and pinned threads always show, and more load as you scroll.
+- A model you pick for a sleeping loop applies to its next run, and a loop whose model was retired moves to a working one by itself.
+- When a Claude model needs extra usage credits, Cloudroom says so plainly and offers another account or agent.
+- Security fixes.
+
 ## 208
 
-Claude sign-in works on Macs again (2026-12-17)
+A Director mic on your phone (2026-12-17)
 
 ### Changes
 

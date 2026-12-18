@@ -276,7 +276,7 @@ describe("PluginProviderModelPicker", () => {
     );
   });
 
-  it("normalizes a stale controlled selection after the catalog is verified", async () => {
+  it("preserves a stale controlled selection on mount without calling onChange, even when disabled", async () => {
     const { queryClient, wrapper } = createQueryClientTestHarness();
     cacheCatalog(
       queryClient,
@@ -287,7 +287,25 @@ describe("PluginProviderModelPicker", () => {
     );
     const onChange = vi.fn();
 
-    render(
+    const { rerender } = render(
+      <PluginProviderModelPicker
+        value={{
+          providerId: "codex",
+          model: "gpt-removed",
+          reasoningLevel: "ultra",
+          serviceTier: "fast",
+        }}
+        disabled
+        onChange={onChange}
+      />,
+      { wrapper },
+    );
+
+    const trigger = screen.getByRole("button", { name: "Provider and model" });
+    expect(trigger.textContent).toContain("gpt-removed");
+    expect(onChange).not.toHaveBeenCalled();
+
+    rerender(
       <PluginProviderModelPicker
         value={{
           providerId: "codex",
@@ -297,9 +315,11 @@ describe("PluginProviderModelPicker", () => {
         }}
         onChange={onChange}
       />,
-      { wrapper },
     );
+    expect(onChange).not.toHaveBeenCalled();
 
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    fireEvent.click(screen.getByRole("button", { name: "GPT Current" }));
     await waitFor(() =>
       expect(onChange).toHaveBeenCalledWith({
         providerId: "codex",

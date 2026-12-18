@@ -87,6 +87,7 @@ const retryKey = (threadId: string, projectId: string | undefined) => [
  *  A refusal (say OpenAI's cybersecurity filter) gets the same card without the account switch: every account has the
  *  same filter (ADR 20261119-091500). */
 export function PlanLimitRow({
+  creditsTitle,
   rowId,
   rowAt,
   threadId,
@@ -97,6 +98,7 @@ export function PlanLimitRow({
   detail = null,
   className,
 }: {
+  creditsTitle?: string | undefined;
   /** The limit's timeline row: its card counts as viewed once per app run. */
   rowId: string;
   /** When the limit stopped the turn (ms). */
@@ -287,13 +289,13 @@ export function PlanLimitRow({
   const waitingRetry = useWaitingRetry(
     thread?.projectId,
     threadId,
-    shown && !refusal,
+    shown && !refusal && !creditsTitle,
   );
   const provider = thread?.providerId ?? "";
   const execution =
     thread?.executionTarget === "cloud" ? "cloud_sandbox" : "local";
   useEffect(() => {
-    if (!shown || refusal || !accounts.loaded || !agentsLoaded) return;
+    if (!shown || refusal || creditsTitle || !accounts.loaded || !agentsLoaded) return;
     if (Date.now() - rowAt > CARD_VIEW_MS) return;
     reportLimitCardViewed({
       key: rowId,
@@ -302,12 +304,13 @@ export function PlanLimitRow({
       can_switch_account: accounts.others.length > 0,
       other_agents: agents.length,
     });
-  }, [shown, refusal, accounts.loaded, agentsLoaded, rowId, rowAt, provider, execution, accounts.others.length, agents.length]);
+  }, [shown, refusal, creditsTitle, accounts.loaded, agentsLoaded, rowId, rowAt, provider, execution, accounts.others.length, agents.length]);
   if (!thread) return null;
   if (switching || switched) {
     if (switched && stopped && now - switched.at > SWITCH_STALE_MS) {
       return (
         <PlanLimitSwitchedRow
+          creditsTitle={creditsTitle}
           switched={switched}
           refusal={refusal}
           detail={detail}
@@ -320,6 +323,7 @@ export function PlanLimitRow({
       switched !== undefined || thread.providerId === switching?.to.providerId;
     return (
       <SwitchChecklist
+        creditsTitle={creditsTitle}
         from={switching?.from ?? (switched ? agentOf(switched.from) : null)}
         to={to}
         refusal={refusal}
@@ -335,6 +339,7 @@ export function PlanLimitRow({
   if (!stopped) {
     return (
       <PlanLimitPastRow
+        creditsTitle={creditsTitle}
         provider={limitProvider ?? thread.providerId}
         rowAt={rowAt}
         refusal={refusal}
@@ -370,7 +375,7 @@ export function PlanLimitRow({
     (noticeResetAt === null || noticeResetAt <= Date.now()
       ? null
       : new Date(noticeResetAt).toISOString());
-  const reset = formatUsageReset(resetsAt) ?? detailReset(detail, rowAt);
+  const reset = creditsTitle ? null : formatUsageReset(resetsAt) ?? detailReset(detail, rowAt);
   const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
   const inUse = accounts.inUse;
   const listed = accounts.others;
@@ -383,7 +388,7 @@ export function PlanLimitRow({
           ? "Google"
           : name;
   const SelfIcon = self?.icon;
-  const retryAt = refusal
+  const retryAt = refusal || creditsTitle
     ? null
     : (waitingRetry ?? (resetsAt ? Date.parse(resetsAt) : null));
   const retryScheduled = waitingRetry !== null;
@@ -431,7 +436,7 @@ export function PlanLimitRow({
             aria-hidden
           />
         )}
-        {refusal ? `${name} refused this task` : `${name} hit its ${limit}`}
+        {creditsTitle ?? (refusal ? `${name} refused this task` : `${name} hit its ${limit}`)}
         {refusal || reset ? (
           <span className="text-sm font-normal text-muted-foreground">
             {refusal ? `${vendor}'s safety filter` : reset}
@@ -740,6 +745,7 @@ function clockTime(at: number): string {
 /** Each step is a real signal: the switch request (new agent starting), the thread on the new agent (hidden "continue"
  *  with the conversation on its way), then its turn running. The card goes once the new agent shows output. */
 function SwitchChecklist({
+  creditsTitle,
   from,
   to,
   step,
@@ -747,6 +753,7 @@ function SwitchChecklist({
   refusal,
   className,
 }: {
+  creditsTitle?: string | undefined;
   refusal: boolean;
   from: Agent | null;
   to: Agent;
@@ -770,8 +777,7 @@ function SwitchChecklist({
       </p>
       <ul className="flex flex-col gap-2 pl-7 text-sm">
         <SwitchStep state="done">
-          {from?.name ?? "The last agent"}{" "}
-          {refusal ? "refused the task" : "hit its plan limit"}
+          {creditsTitle ?? `${from?.name ?? "The last agent"} ${refusal ? "refused the task" : "hit its plan limit"}`}
         </SwitchStep>
         {steps.map((label, index) => (
           <SwitchStep
@@ -814,11 +820,13 @@ function SwitchStep({
 
 /** After a switch, the plan-limit row is one line: who hit the limit and who took over. */
 export function PlanLimitSwitchedRow({
+  creditsTitle,
   switched,
   refusal = false,
   detail = null,
   className,
 }: {
+  creditsTitle?: string | undefined;
   switched: PlanLimitSwitch;
   refusal?: boolean | undefined;
   detail?: string | null;
@@ -835,7 +843,7 @@ export function PlanLimitSwitchedRow({
       )}
     >
       <LogoIcon logo={from} className="size-3.5" />
-      {from.name} {refusal ? "refused the task" : `hit its ${limitName(detail)}`}
+      {creditsTitle ?? `${from.name} ${refusal ? "refused the task" : `hit its ${limitName(detail)}`}`}
       <Icon name="ArrowRight" className="size-3.5" aria-hidden />
       <LogoIcon logo={to} className="size-3.5" />
       {to.name} took over
@@ -845,6 +853,7 @@ export function PlanLimitSwitchedRow({
 
 /** An earlier or running plan-limit / refusal row without a switch: one quiet line, like AuthFailureRow. */
 export function PlanLimitPastRow({
+  creditsTitle,
   provider,
   rowAt,
   refusal = false,
@@ -852,6 +861,7 @@ export function PlanLimitPastRow({
   detail = null,
   className,
 }: {
+  creditsTitle?: string | undefined;
   provider: string | undefined;
   rowAt?: number | undefined;
   refusal?: boolean | undefined;
@@ -864,7 +874,7 @@ export function PlanLimitPastRow({
   const providerId = provider ?? pastLimitProvider(title, detail);
   const agent = providerId ? agentOf(providerId) : null;
   const name = agent?.name ?? "Agent";
-  const reset = refusal ? null : detailReset(detail, rowAt);
+  const reset = refusal || creditsTitle ? null : detailReset(detail, rowAt);
   const expandableRefusal = refusal && Boolean(detail);
   const summary = (
     <>
@@ -874,9 +884,9 @@ export function PlanLimitPastRow({
         <Icon name="AlertCircle" className="size-3.5 shrink-0" aria-hidden />
       )}
       <span>
-        {refusal
+        {creditsTitle ?? (refusal
           ? `${name} refused the task`
-          : `${name} hit its ${limitName(detail)}`}
+          : `${name} hit its ${limitName(detail)}`)}
         {reset ? ` · ${reset}` : ""}
       </span>
     </>
@@ -918,10 +928,12 @@ export function PlanLimitPastRow({
 
 /** After an account switch, the plan-limit row is one quiet line (ADR 20261107-082837). */
 export function PlanLimitAccountSwitchedRow({
+  creditsTitle,
   switched,
   detail,
   className,
 }: {
+  creditsTitle?: string | undefined;
   switched: PlanLimitAccountSwitch;
   /** The limit error's text, which names the window Claude hit. */
   detail: string | null;
@@ -936,7 +948,7 @@ export function PlanLimitAccountSwitchedRow({
       )}
     >
       <LogoIcon logo={agent} className="size-3.5" />
-      {switched.from} hit its {limitName(detail)}
+      {creditsTitle ? `${switched.from} · ${creditsTitle}` : `${switched.from} hit its ${limitName(detail)}`}
       <Icon name="ArrowRight" className="size-3.5" aria-hidden />
       <LogoIcon logo={agent} className="size-3.5" />
       Continued on {switched.to}
@@ -1170,6 +1182,7 @@ export function ContinuePicker({
   agents,
   environmentId,
   hideLocalOnly,
+  disabled,
   onPick,
   label,
 }: {
@@ -1177,6 +1190,7 @@ export function ContinuePicker({
   agents: PlanLimitAgent[];
   environmentId: string | null;
   hideLocalOnly?: boolean;
+  disabled?: boolean;
   onPick: (agent: PlanLimitAgent) => void;
   /** A plain button with this text, instead of "Continue with <agent> ⌄". */
   label?: string;
@@ -1187,7 +1201,7 @@ export function ContinuePicker({
   return (
     <ModelReasoningPicker
       customTrigger={
-        <Button type="button" size="sm" variant="outline">
+        <Button type="button" size="sm" variant="outline" disabled={disabled}>
           <LogoIcon logo={primary} className="size-3.5" />
           {label ?? `Continue with ${primary.name}`}
           {label ? null : (

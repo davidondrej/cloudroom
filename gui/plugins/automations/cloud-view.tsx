@@ -35,6 +35,8 @@ export type CloudAutomation = {
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): its `prompt` is Jev's questions and it runs no agent. */
   jev_action?: string | null;
   agent?: AutomationAgentSummary | null;
+  /** Same-thread Cloud loop's live thread agent (read by newer apps; `agent` stays null for older apps). */
+  thread_agent?: AutomationAgentSummary | null;
   /** Two or more agents that take turns, in order; `agent` is the first. */
   agents?: AutomationAgentSummary[];
   project_id?: string | null;
@@ -61,6 +63,8 @@ export type CloudAutomationChanges = {
   harness?: string;
   model?: string;
   reasoning?: string;
+  /** Explicit opt-in to switch a same-thread Cloud loop's thread agent in place. */
+  switch_thread?: boolean;
   /** Two or more agents that take turns, one per run. */
   agents?: { harness: string; model: string; reasoning?: string }[];
   secrets?: string[];

@@ -6,6 +6,7 @@ import { useCallback, useMemo, useState } from "react";
 import { NavLink } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
 import type { JsonValue, PendingInteraction } from "@cloudroom/domain";
+import { ACCESS_UNLOCK_PLUGIN_ID, ACCESS_UNLOCK_RENDERER_ID, AccessUnlockCard } from "./AccessUnlockCard";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { drawsOwnPluginInteractionCard, isChatCardPluginInteraction, resolvePendingInteraction } from "@/lib/plugin-slot-resolvers";
 import { usePluginSlots } from "@/lib/plugin-slots";
@@ -89,7 +90,14 @@ export function PluginPendingInteractionComposer({
   }, [dismissal, interaction.id, interaction.threadId, stopThread]);
   const dismissLabel = dismissal === "cancel" ? "Cancel" : "Stop turn";
 
-  const form = (
+  const isBuiltInUnlock =
+    request.pluginId === ACCESS_UNLOCK_PLUGIN_ID &&
+    request.rendererId === ACCESS_UNLOCK_RENDERER_ID;
+  const form = isBuiltInUnlock ? (
+    <fieldset disabled={submitting}>
+      <AccessUnlockCard payload={request.data} submit={submit} cancel={cancel} />
+    </fieldset>
+  ) : (
     slot ? (
       <PluginSlotMount
         pluginId={slot.pluginId}

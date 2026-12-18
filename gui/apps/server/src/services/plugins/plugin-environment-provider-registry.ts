@@ -1,5 +1,7 @@
-import type { NormalizedPluginEnvironmentComposition } from "@cloudroom/plugin-sdk/internal/host-policy";
-import type { NormalizedPluginEnvironmentProvider } from "@cloudroom/plugin-sdk/internal/host-policy";
+import type {
+  NormalizedPluginEnvironmentComposition,
+  NormalizedPluginEnvironmentProvider,
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   DEFAULT_PLUGIN_HOOK_TIMEOUT_MS,
   invokeBridgedProvider,
@@ -17,6 +19,7 @@ export interface PluginEnvironmentCompositionRecord {
   composition: NormalizedPluginEnvironmentComposition;
   icon?: { bytes: Uint8Array; contentType: string; hash: string };
 }
+
 export interface PluginEnvironmentProviderBridge {
   listEnvironmentCompositions?(): PluginEnvironmentCompositionRecord[];
   listEnvironmentProviders(): PluginEnvironmentProviderRecord[];
@@ -31,59 +34,58 @@ export interface PluginEnvironmentProviderBridge {
   readonly decisionTimeoutMs: number;
 }
 
-let bridge: PluginEnvironmentProviderBridge | undefined;
-let recheckHandler: ((pluginId: string) => void) | undefined;
+let activeBridge: PluginEnvironmentProviderBridge | undefined;
+let providerRecheckCallback: ((pluginId: string) => void) | undefined;
+let provisioningRecheckCallback: ((threadId: string) => void) | undefined;
 
 export function setPluginEnvironmentProviderBridge(
   next: PluginEnvironmentProviderBridge | undefined,
 ): void {
-  bridge = next;
+  activeBridge = next;
 }
 
 export function listEnvironmentCompositions(): PluginEnvironmentCompositionRecord[] {
-  return bridge?.listEnvironmentCompositions?.() ?? [];
+  return activeBridge?.listEnvironmentCompositions?.() ?? [];
 }
 
 export function listEnvironmentProviders(): PluginEnvironmentProviderRecord[] {
-  return bridge?.listEnvironmentProviders() ?? [];
+  return activeBridge ? activeBridge.listEnvironmentProviders() : [];
 }
 
 export function getEnvironmentProvider(
   id: string,
 ): PluginEnvironmentProviderRecord | undefined {
-  return bridge?.getEnvironmentProvider(id);
+  return activeBridge?.getEnvironmentProvider(id);
 }
 
-export async function invokeEnvironmentProvider<T>(
+export function invokeEnvironmentProvider<T>(
   record: PluginEnvironmentProviderRecord,
   label: string,
   run: () => Promise<T>,
 ): Promise<PluginHookInvocation<T>> {
-  return invokeBridgedProvider(bridge, record.pluginId, label, run);
+  return invokeBridgedProvider(activeBridge, record.pluginId, label, run);
 }
 
 export function environmentProviderDecisionTimeoutMs(): number {
-  return bridge?.decisionTimeoutMs ?? DEFAULT_PLUGIN_HOOK_TIMEOUT_MS;
+  return activeBridge?.decisionTimeoutMs ?? DEFAULT_PLUGIN_HOOK_TIMEOUT_MS;
 }
 
 export function setEnvironmentProviderRecheckHandler(
   handler: ((pluginId: string) => void) | undefined,
 ): void {
-  recheckHandler = handler;
+  providerRecheckCallback = handler;
 }
 
 export function requestEnvironmentProviderRecheck(pluginId: string): void {
-  recheckHandler?.(pluginId);
+  providerRecheckCallback?.(pluginId);
 }
-
-let provisioningRecheckHandler: ((threadId: string) => void) | undefined;
 
 export function setEnvironmentProvisioningRecheckHandler(
   handler: ((threadId: string) => void) | undefined,
 ): void {
-  provisioningRecheckHandler = handler;
+  provisioningRecheckCallback = handler;
 }
 
 export function requestEnvironmentProvisioningRecheck(threadId: string): void {
-  provisioningRecheckHandler?.(threadId);
+  provisioningRecheckCallback?.(threadId);
 }

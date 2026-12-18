@@ -133,9 +133,9 @@ impl Remembered {
         self.computer.lock().unwrap().clone()
     }
 
-    fn save(&self, directory: &Path) {
+    fn save(&self, path: &Path) {
         let data = json!({"device":self.device, "name":self.name, "picker":self.computer()});
-        let _ = atomic(&directory.join("pinned.json"), &data);
+        let _ = atomic(path, &data);
     }
 }
 
@@ -172,6 +172,8 @@ pub struct Previews {
     /// the pairing again only when a Mac command needs it, so until then pairing and previews work as without a pick.
     /// A plain pick while it is away pins another computer for that task, and this stays.
     remembered: Mutex<Option<Arc<Remembered>>>,
+    /// The computer whose app last sent this thread a prompt, saved in `used.json`.
+    used: Mutex<Option<Arc<Remembered>>>,
 }
 #[derive(Debug)]
 pub struct Failure(StatusCode, String);
@@ -282,6 +284,9 @@ impl Previews {
             })
             .and_then(|bytes| Remembered::load(&bytes))
             .map(Arc::new);
+        let used = (fs::read(directory.join("used.json")).ok())
+            .and_then(|bytes| Remembered::load(&bytes))
+            .map(Arc::new);
         Ok(Arc::new(Self {
             directory,
             setup: Mutex::new(setup),
@@ -298,6 +303,7 @@ impl Previews {
             reserved: Mutex::default(),
             pinned: Mutex::default(),
             remembered: Mutex::new(remembered),
+            used: Mutex::new(used),
             sandbox: config
                 .instance
                 .as_deref()
@@ -398,6 +404,29 @@ impl Previews {
     pub(crate) fn remembered(&self) -> Option<Arc<Remembered>> {
         self.remembered.lock().unwrap().clone()
     }
+    pub(crate) fn used(&self) -> Option<Arc<Remembered>> {
+        self.used.lock().unwrap().clone()
+    }
+    pub(crate) fn note_used(&self, device: &str, name: Option<String>) {
+        let mut used = self.used.lock().unwrap();
+        if (used.as_ref()).is_none_or(|u| u.device != device || u.name != name) {
+            let now = Remembered {
+                device: device.to_owned(),
+                name,
+                computer: Mutex::default(),
+            };
+            now.save(&self.directory.join("used.json"));
+            *used = Some(Arc::new(now));
+        }
+    }
+    /// The computer to wait for while it is away (`mac::away`), and its name. Only apps that tell the website when they
+    /// are back send one, so no thread waits for an older app.
+    pub(crate) fn awaitable(&self) -> Option<(String, String)> {
+        let known = [self.remembered(), self.used()];
+        let device = &known.iter().flatten().next()?.device;
+        let mut same = known.iter().flatten().filter(|c| c.device == *device);
+        Some((device.clone(), same.find_map(|c| c.name.clone())?))
+    }
     /// Only the original installation can upgrade an old pick or refresh it after a cache reset.
     pub(crate) fn identify_pick(&self, device: &str, computer: &str) {
         let remembered = self.remembered.lock().unwrap();
@@ -406,13 +435,15 @@ impl Previews {
             && pick.computer().as_deref() != Some(computer)
         {
             *pick.computer.lock().unwrap() = Some(computer.to_owned());
-            pick.save(&self.directory);
+            pick.save(&self.directory.join("pinned.json"));
         }
     }
     /// A fresh pick (even of the same computer) invalidates waits for the previous choice.
     pub(crate) fn still_remembered(&self, pick: &Arc<Remembered>) -> bool {
-        self.remembered()
-            .is_some_and(|current| Arc::ptr_eq(&current, pick))
+        [self.remembered(), self.used()]
+            .iter()
+            .flatten()
+            .any(|current| Arc::ptr_eq(current, pick))
     }
     /// Only expire temporary pins. A concurrent Remember choice must survive.
     pub(crate) fn unpin(&self, device: &str) {
@@ -445,7 +476,7 @@ impl Previews {
                 name: None,
                 computer: Mutex::new(computer),
             };
-            pick.save(&self.directory);
+            pick.save(&self.directory.join("pinned.json"));
             *remembered = Some(Arc::new(pick));
         }
         self.pin_locked(&mut saved, device)
@@ -1293,6 +1324,7 @@ async fn reopening_a_failed_preview_checks_it_again() {
         sandbox: true,
         pinned: Mutex::default(),
         remembered: Mutex::default(),
+        used: Mutex::default(),
     };
     let device = "a".repeat(32);
     let key = format!("ssh-ed25519 {}", "A".repeat(68));

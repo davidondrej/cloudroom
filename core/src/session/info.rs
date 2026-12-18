@@ -48,7 +48,7 @@ async fn projects(
     ConnectInfo(peer): ConnectInfo<Peer>,
     Query(query): Query<ProjectsQuery>,
 ) -> Result<Json<Value>, Failure> {
-    let _ = caller(&m, peer, "project list")?;
+    let session = caller(&m, peer, "project list")?;
     let Some(api) = &m.history.api else {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -59,15 +59,20 @@ async fn projects(
         "include_personal",
         if query.include_personal { "1" } else { "0" },
     )];
-    let answer = match api.get("projects", &ask).await {
-        Err(super::history::ApiError::Status(404, _)) => {
-            return Err(fail(
-                StatusCode::BAD_GATEWAY,
-                "Cloudroom's website can't list projects yet. Try again after it updates.",
-            ));
-        }
-        answer => answer.map_err(|error| website_failure(error, "list the user's projects"))?,
-    };
+    let answer =
+        match super::history::with_unlock(&m, Some(&session), "list your projects", None, || {
+            api.get("projects", &ask)
+        })
+        .await
+        {
+            Err(super::history::ApiError::Status(404, _)) => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    "Cloudroom's website can't list projects yet. Try again after it updates.",
+                ));
+            }
+            answer => answer.map_err(|error| website_failure(error, "list the user's projects"))?,
+        };
     Ok(Json(answer))
 }
 
@@ -294,9 +299,9 @@ pub async fn project_cli(args: &[String]) -> io::Result<i32> {
         .filter(|word| *word != "--json")
         .collect();
     match words.as_slice() {
-        ["list"] => print("/projects", crate::mac::READ).await,
+        ["list"] => print("/projects", crate::mac::UNLOCK_WAIT).await,
         ["list", "--include-personal"] | ["--include-personal", "list"] => {
-            print(PERSONAL_PROJECTS, crate::mac::READ).await
+            print(PERSONAL_PROJECTS, crate::mac::UNLOCK_WAIT).await
         }
         [] | ["--help"] | ["-h"] | ["list", "--help"] | ["list", "-h"] => {
             println!("room-cli project list [--include-personal]");

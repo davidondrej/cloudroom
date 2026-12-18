@@ -35,6 +35,7 @@ import {
   type Db,
 } from "./data.js";
 import { createAutomationId } from "./ids.js";
+import { clearHolds } from "./fallback.js";
 import {
   providerRoutingForEnvironment,
   requireOfferedModel,
@@ -93,7 +94,7 @@ type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
       "config" | "executionOptions" | "providerStates" | "usageLimits"
     >;
     threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
-      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output">>;
+      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output" | "update">>;
     // Webhook loops' URLs live on the website (ADR 0262).
     cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
       Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
@@ -908,11 +909,17 @@ export function createAutomationService(args: {
             providerRoutingForEnvironment(updatedExecution.environment),
           );
         }
-        if (input.agent.agents !== undefined)
+        if (input.agent.agents !== undefined) {
+          if (updatedExecution.targetThreadId !== undefined && input.agent.agents.length > 1) {
+            throw new Error(
+              "A same-thread loop runs in one thread and can't take turns across agents.",
+            );
+          }
           await checkLoopAgents(bb, {
             ...updatedExecution,
             agents: input.agent.agents,
           });
+        }
         await checkLoopModels(
           bb,
           input.projectId,
@@ -950,10 +957,31 @@ export function createAutomationService(args: {
           throw new Error(
             "The loop changed while checking its model. Run the update again.",
           );
-        patch.execution =
+        const nextExecution =
           "execution" in latest
             ? applyAgentExecutionUpdate(latest.execution, input.agent)
             : updatedExecution;
+        // Updating a same-thread loop's agent switches its target thread directly and clears any fallback move state.
+        if (
+          nextExecution.mode === "agent" &&
+          nextExecution.targetThreadId !== undefined &&
+          (input.agent.providerId !== undefined ||
+            input.agent.model !== undefined ||
+            input.agent.reasoningLevel !== undefined ||
+            input.agent.serviceTier !== undefined)
+        ) {
+          await bb.sdk.threads.update?.({
+            threadId: nextExecution.targetThreadId,
+            providerId: nextExecution.providerId,
+            model: nextExecution.model,
+            reasoningLevel: nextExecution.reasoningLevel,
+          });
+          patch.execution = nextExecution.moved
+            ? { ...nextExecution, moved: undefined }
+            : nextExecution;
+        } else {
+          patch.execution = nextExecution;
+        }
       }
       if (patch.execution !== undefined)
         assertLoopWorkspace(project, patch.execution);
@@ -1031,6 +1059,15 @@ export function createAutomationService(args: {
             retryAt: null,
             lastError: null,
           }) ?? updated;
+      }
+      if (
+        input.execution !== undefined ||
+        (input.agent !== undefined &&
+          (input.agent.providerId !== undefined ||
+            input.agent.model !== undefined ||
+            input.agent.agents !== undefined))
+      ) {
+        clearHolds(current.id);
       }
       if (updated.enabled && patch.trigger !== undefined) onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");

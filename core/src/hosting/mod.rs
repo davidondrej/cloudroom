@@ -4,13 +4,13 @@ use crate::{
     preview::Peer,
     session::{
         Manager,
-        thread::{Failure, caller, website},
+        thread::{Failure, caller, fail},
     },
 };
 use axum::{
     Json, Router,
     extract::{ConnectInfo, State},
-    http::Uri,
+    http::{StatusCode, Uri},
     routing::post,
 };
 use serde_json::{Value, json};
@@ -72,7 +72,31 @@ async fn hosting(
     let product = uri.path().trim_start_matches('/');
     let session = caller(&m, peer, product)?;
     let is_commit = body.get("action").and_then(Value::as_str) == Some("deploy-commit");
-    let reply = website(&m, product, &body).await?;
+    let Some(api) = &m.history.api else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Run this from a Cloudroom cloud thread",
+        ));
+    };
+    let label = if product == "storage" {
+        "access Cloudroom storage"
+    } else {
+        "deploy or manage hosted sites"
+    };
+    let reply = crate::session::history::with_unlock(&m, Some(&session), label, None, || {
+        api.post_waking(product, &body)
+    })
+    .await
+    .map_err(|error| match error {
+        crate::session::history::ApiError::Status(status, message) => fail(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            &message,
+        ),
+        error => fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("Could not reach Cloudroom: {error}"),
+        ),
+    })?;
     if is_commit
         && let (Some(slug), Some(url)) = (
             reply.pointer("/site/slug").and_then(Value::as_str),

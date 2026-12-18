@@ -43,7 +43,10 @@ import {
   type ClaudeRateLimitEvent,
   type ClaudeResultMessage,
 } from "./schemas.js";
-import { buildClaudeProviderErrorInfo } from "./error-info.js";
+import {
+  buildClaudeProviderErrorInfo,
+  requiresUsageCredits,
+} from "./error-info.js";
 import {
   foldClaudeTaskToolResult,
   type ClaudeTaskPlanState,
@@ -377,8 +380,8 @@ function isClaudeResultFailure(message: ClaudeResultMessage): boolean {
   return message.is_error === true || message.subtype.startsWith("error");
 }
 
-function getClaudeResultErrorDetail(message: ClaudeResultMessage): string {
-  if (message.is_error && typeof message.result === "string") {
+function getClaudeResultErrorDetail(message: ClaudeResultMessage, creditError?: string): string {
+  if (message.is_error && typeof message.result === "string" && message.result.trim()) {
     return message.result;
   }
 
@@ -390,6 +393,7 @@ function getClaudeResultErrorDetail(message: ClaudeResultMessage): string {
   }
 
   return (
+    creditError ??
     claudeResultFallbackErrorDetails[message.subtype] ??
     `Claude Code result failed: ${message.subtype}`
   );
@@ -412,7 +416,7 @@ interface ClaudeThreadDialectState {
     | (ClaudeModelFallbackTransition & { segment: number })
     | undefined;
   armedHardRateLimitRejection: { detail: string; segment: number } | undefined;
-  assistantError: ClaudeAssistantMessageError | undefined;
+  assistantError: { code: ClaudeAssistantMessageError; creditError?: string } | undefined;
   selectedModel: string | null;
   selectedModelContextWindow: number | null;
   suppressUnacceptedTurnStart: boolean;
@@ -834,7 +838,11 @@ export function createClaudeDeltaTranslator(
       return [];
     }
     if (parentToolCallId === undefined && message.error !== undefined) {
-      state.assistantError = message.error;
+      const canRequireCredits = message.error === "rate_limit" || message.error === "billing_error";
+      const text = canRequireCredits && !message.isReplay ? extractAssistantText(message) : null;
+      state.assistantError = text && requiresUsageCredits(text)
+        ? { code: message.error, creditError: text }
+        : { code: message.error };
     }
     const parentRefField = parentToolCallId
       ? { parentRef: parentToolCallId }
@@ -1221,16 +1229,16 @@ export function createClaudeDeltaTranslator(
     if (failed) {
       const resultDetail = silentHookStop
         ? "A Claude Code hook stopped Claude before it replied. Check your Claude Code hooks."
-        : getClaudeResultErrorDetail(message);
+        : getClaudeResultErrorDetail(message, state.assistantError?.creditError);
       const resultErrorInfo = buildClaudeProviderErrorInfo({
         ...(state.assistantError === undefined
           ? {}
-          : { code: state.assistantError }),
+          : { code: state.assistantError.code }),
         httpStatusCode: message.api_error_status,
         resultSubtype: message.subtype,
         detail: resultDetail,
       });
-      const errorInfo =
+      let errorInfo =
         pendingHardRateLimitRejection === undefined
           ? resultErrorInfo
           : {
@@ -1238,10 +1246,18 @@ export function createClaudeDeltaTranslator(
               providerCode: resultErrorInfo?.providerCode ?? "rate_limit_event",
               httpStatusCode: resultErrorInfo?.httpStatusCode ?? null,
             };
+      // Claude also uses rate_limit when a model needs separately billed credits.
+      if (requiresUsageCredits(resultDetail)) {
+        errorInfo = {
+          category: "billing",
+          providerCode: "usage_credits_required",
+          httpStatusCode: errorInfo?.httpStatusCode ?? null,
+        };
+      }
       deltas.push({
         kind: "provider.error",
         message: "Provider error",
-        detail: resultFailed
+        detail: resultFailed || requiresUsageCredits(resultDetail)
           ? resultDetail
           : (pendingHardRateLimitRejection?.detail ?? resultDetail),
         ...(errorInfo === null ? {} : { errorInfo }),

@@ -3021,6 +3021,22 @@ function throwIfAgentUnreachable(dialect: AcpDialect, error: unknown): void {
   }
 }
 
+const shouldRetryBusyPrompt = (
+  session: AcpThreadSession,
+  error: unknown,
+  attempt: number,
+  hasHeldReply: boolean,
+): boolean =>
+  session.dialect.retryBusyPrompt === true &&
+  !session.stopping &&
+  !session.connection.exited &&
+  !session.cancelRequested &&
+  !session.turnOutput &&
+  !hasHeldReply &&
+  attempt < SESSION_BUSY_ATTEMPTS - 1 &&
+  error instanceof AcpAgentResponseError &&
+  session.dialect.isBusySession?.(error.message) === true;
+
 async function retryWhileSessionBusy<T>(
   dialect: AcpDialect,
   request: () => Promise<T>,
@@ -3173,6 +3189,7 @@ function runPrompts(
   session.turnSettled = (async () => {
     let pending = [firstInput];
     let refused: typeof pending | null = null;
+    let busyAttempts = 0;
     for (;;) {
       if (session.stopping) {
         for (const input of pending)
@@ -3197,7 +3214,9 @@ function runPrompts(
           session,
           pending.flatMap((input) => input.input),
         );
-        session.contextEstimate?.addPrompt(prompt);
+        if (busyAttempts === 0 && refused !== pending) {
+          session.contextEstimate?.addPrompt(prompt);
+        }
         const promptResult = session.connection.request({
           method: "session/prompt",
           params: { sessionId: session.providerThreadId, prompt },
@@ -3206,7 +3225,9 @@ function runPrompts(
         if (session.connection.exited) {
           await promptResult;
         }
-        if (refused !== pending) for (const input of pending) acceptTurnInput(session, input);
+        if (busyAttempts === 0 && refused !== pending) {
+          for (const input of pending) acceptTurnInput(session, input);
+        }
         const result = await promptResult;
         emitPromptUsage(session, result);
         session.wake.promptEnded();
@@ -3224,6 +3245,16 @@ function runPrompts(
         const held = session.heldReply;
         session.heldReply = null;
         const notice = held && held !== "decided" ? held : null;
+        if (shouldRetryBusyPrompt(session, error, busyAttempts, notice !== null)) {
+          session.promptRequestPending = false;
+          busyAttempts += 1;
+          await new Promise((resolve) => setTimeout(resolve, SESSION_BUSY_RETRY_MS));
+          if (session.connection.exited && !session.stopping) {
+            dropQueuedTurnInputs(session, "ACP agent exited before the steer was sent");
+            return;
+          }
+          continue;
+        }
         const failure = !session.stopping && !session.cancelRequested && error instanceof AcpAgentResponseError
           ? session.dialect.failureNotice?.(notice?.text ?? "", {
               code: error.code,
@@ -3350,6 +3381,7 @@ function runPrompts(
           0,
           command === 0 ? 1 : command < 0 ? queued.length : command,
         );
+        busyAttempts = 0;
         continue;
       }
 

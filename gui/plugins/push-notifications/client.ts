@@ -211,11 +211,30 @@ async function post(
   };
 }
 
+/** The iOS app's push (phone roadmap 5b): the phone's own APNs token, which the app registers itself. */
+type NativePush = {
+  state(): Promise<string>;
+  enable(): Promise<string>;
+  disable?(): Promise<string>;
+};
+const nativePush = () =>
+  (window as { cloudroomNative?: { push?: NativePush } }).cloudroomNative
+    ?.push;
+
 /** Whether this phone gets notifications with the app closed. iOS Safari outside the home-screen app can't. */
 export async function phonePushState(): Promise<PhonePush> {
-  // The native app (phone roadmap Phase 5) gets its own push (5b); its WebView has no Web Push, and the "add to the
-  // Home Screen" tip would be wrong there.
-  if (!onPhoneRelay() || "cloudroomNative" in window) return "unsupported";
+  // The iOS app has no Web Push, and the "add to the Home Screen" tip would be wrong there. Its switch shows once the
+  // app can push (a store or TestFlight build) and the website has the APNs keys.
+  if (!onPhoneRelay()) return "unsupported";
+  if ("cloudroomNative" in window) {
+    const native = nativePush();
+    const state = native?.disable ? await native.state() : "unsupported";
+    if (state === "unsupported") return "unsupported";
+    const { apns } = (await (await fetch(PUSH_PATH)).json()) as {
+      apns?: boolean;
+    };
+    return !apns ? "unsupported" : state === "on" ? "on" : "off";
+  }
   const registration = await pushRegistration().catch(() => null);
   if (!registration)
     return "PushManager" in window ? "unsupported" : "home-screen";
@@ -250,6 +269,12 @@ const toBase64Url = (key: ArrayBuffer) =>
 
 /** Asks permission, subscribes with the website's key, and saves the subscription there. */
 export async function turnOnPhonePush(): Promise<void> {
+  const native = nativePush();
+  if ("cloudroomNative" in window && native) {
+    // The app asks iOS, then saves its token with the website; a refusal rejects with what to do.
+    if ((await native.enable()) !== "on") throw new Error(PERMISSION_DENIED);
+    return;
+  }
   // Permission is asked before anything else, while the tap still counts as one: Safari asks only from a tap.
   const asked = Notification.requestPermission();
   const registration = await pushRegistration();
@@ -279,6 +304,10 @@ export async function turnOnPhonePush(): Promise<void> {
 }
 
 export async function turnOffPhonePush(): Promise<void> {
+  if ("cloudroomNative" in window) {
+    await nativePush()?.disable?.();
+    return;
+  }
   const subscription = await (
     await pushRegistration()
   )?.pushManager.getSubscription();

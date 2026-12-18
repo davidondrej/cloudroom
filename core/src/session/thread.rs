@@ -32,8 +32,8 @@ room-cli thread move --self --project PROJECT
 room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
-room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
-room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
+room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
+room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread search WORDS [--include-archived]
 room-cli thread wait --children
@@ -693,11 +693,22 @@ async fn launch(
     if let Some(project) = input.project {
         body["project"] = json!(project);
     }
+    let m = m.clone();
+    let session = session.to_owned();
+    let project_detail = body["project"].as_str().map(str::to_owned);
     let started = Instant::now();
     let task = tokio::spawn(async move {
         let mut wait = Duration::from_secs(10);
         loop {
-            match api.post_waking("launch", &body).await {
+            match super::history::with_unlock(
+                &m,
+                Some(&session),
+                "start a thread in another project",
+                project_detail.as_deref(),
+                || api.post_waking("launch", &body),
+            )
+            .await
+            {
                 // The website's time ran out, or the new sandbox is still busy with the last try's wake.
                 Err(super::history::ApiError::Network(_))
                 | Err(super::history::ApiError::Status(500..=599, _))
@@ -907,7 +918,7 @@ fn check_start(
     provider
         .map(|p| {
             crate::runtime::Kind::named(p).ok_or_else(|| {
-                bad("Use --provider codex, claude-code, cursor, pi, opencode, hermes, devin, droid, kimi, antigravity, fx, openclaw or agent-zero")
+                bad("Use --provider codex, claude-code, cursor, pi, opencode, hermes, devin, droid, kimi, antigravity, fx, openclaw, agent-zero or omp")
             })
         })
         .transpose()
@@ -1322,7 +1333,16 @@ async fn output(
         if let Some(at) = &query.input {
             let offset = query.offset.unwrap_or(0).to_string();
             let ask = [("thread", id.as_str()), ("input", at), ("offset", &offset)];
-            return (api.get("chat", &ask).await.map(Json)).map_err(|error| {
+            return (super::history::with_unlock(
+                &m,
+                Some(&parent),
+                "read another thread",
+                Some(&id),
+                || api.get("chat", &ask),
+            )
+            .await
+            .map(Json))
+            .map_err(|error| {
                 website_failure(
                     beside(&m, &parent, &id, error),
                     "read the child's tool input",
@@ -1331,8 +1351,16 @@ async fn output(
         }
         let all = if query.all { "1" } else { "0" };
         let failed = start_error(&m, &parent, &id);
-        let read = (api.get("chat", &[("thread", &id), ("all", all)]).await)
-            .map_err(|error| beside(&m, &parent, &id, error));
+        let chat_ask = [("thread", id.as_str()), ("all", all)];
+        let read = super::history::with_unlock(
+            &m,
+            Some(&parent),
+            "read another thread",
+            Some(&id),
+            || api.get("chat", &chat_ask),
+        )
+        .await
+        .map_err(|error| beside(&m, &parent, &id, error));
         // A row with no agent may be a Local thread's (`NO_SESSION`).
         let unstarted =
             matches!(&read, Err(super::history::ApiError::Status(409, said)) if said == NO_SESSION);
@@ -1765,7 +1793,15 @@ async fn search(
     let words: String = query.search.trim().chars().take(200).collect();
     let archived = if query.include_archived { "1" } else { "0" };
     let ask = [("search", words.as_str()), ("archived", archived)];
-    let mut answer = match api.get("threads", &ask).await {
+    let mut answer = match super::history::with_unlock(
+        &m,
+        Some(&caller),
+        "search other threads",
+        Some(&words),
+        || api.get("threads", &ask),
+    )
+    .await
+    {
         Err(super::history::ApiError::Status(404, _)) => {
             return Err(fail(
                 StatusCode::BAD_GATEWAY,
@@ -2430,7 +2466,11 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         body["request_id"] = json!(random_key()?);
     }
     let key = body["request_id"].as_str().unwrap_or_default().to_owned();
-    let limit = Some(SPAWN_ANSWER);
+    let limit = Some(if body["project"].is_string() {
+        crate::mac::UNLOCK_WAIT
+    } else {
+        SPAWN_ANSWER
+    });
     let answer = crate::mac::request_within(crate::mac::SOCKET, "POST", "/children", Some(body), limit)
         .await
         .map_err(|error| match error.kind() {
@@ -2587,6 +2627,9 @@ async fn call(method: &str, path: &str, body: Option<Value>) -> io::Result<Value
     // Reads never hang on a stalled Core (#1977); changes keep waiting for Core's own limits.
     let limit = match (method, path) {
         ("GET", "/thread" | "/working") => Some(crate::mac::QUICK),
+        ("GET", p) if p.starts_with("/threads") || p.contains("/output") => {
+            Some(crate::mac::UNLOCK_WAIT)
+        }
         ("GET", _) => Some(crate::mac::READ),
         _ => None,
     };

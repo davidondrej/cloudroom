@@ -184,8 +184,12 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     iconTint: { light: "#9333EA", dark: "#9333EA" },
     signInCommand: "omp login",
     installUrl: "https://omp.sh",
-    installer: { scriptUrl: "https://omp.sh/install" },
+    installer: {
+      scriptUrl: "https://omp.sh/install",
+      powershellUrl: "https://omp.sh/install.ps1",
+    },
     visibility: "installed",
+    dialect: "omp",
     supportsManualCompaction: true,
     fork: "tip",
     launch: {

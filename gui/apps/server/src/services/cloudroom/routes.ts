@@ -1,4 +1,4 @@
-import { COMPUTER } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
 import type { Hono, MiddlewareHandler } from "hono";
 import { stream } from "hono/streaming";
 import type { NativeSessionBatch } from "@cloudroom/sdk";
@@ -68,7 +68,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, freePlanLoopsReady, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { loopCard } from "./loop-card.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
@@ -93,6 +93,9 @@ function gitlabRouteError(error: unknown): never {
   throw new ApiError(status as ConstructorParameters<typeof ApiError>[0], error.code ?? "gitlab_request", error.message);
 }
 
+/** One switch-on at a time, so two reads at once can't start the plugin twice. */
+let directorTrialStarting = false;
+
 export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService): void {
   cloudroom(deps).teleportRecovery = () => teleports(deps).recover();
   cloudroom(deps).archiveRequest = (threadId, liveThreadIds, websiteHasIt) => {
@@ -113,7 +116,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     remove: (thread) => deleteThreadOnMac(deps, thread),
   };
   cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, cloud: true, ...(turnId ? { turnId } : {}) });
-  cloudroom(deps).childNotStarted = (childThreadId, reason) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason });
+  cloudroom(deps).childNotStarted = (childThreadId, reason, queued) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason, queued });
   cloudroom(deps).childTold = (parent, childId, text, queue) => acceptThreadSendRequest(deps, { thread: parent, payload: { input: [{ type: "text", text, mentions: [] }], mode: queue ? "queue-if-active" : "steer-if-active", senderThreadId: childId } });
   startClaudeVersionSync(deps, () => cloudroom(deps).teleportClient());
   startAutoDeleteSync(deps);
@@ -344,6 +347,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.get("/api/v1/cloudroom/popups", async (context) => {
     const state = await popupState(deps, context.req.query("fresh") === "1");
     if (!state) return context.json(null);
+    // The Director trial (docs/scopes/director.md#trial): switch it on once, after plugins finished starting (a
+    // switch-on during startup can be lost). Its tour then asks the user to turn it on. A failed try runs again.
+    if (!directorTrialStarting && state.directorTrial && directorTrialOpen(deps)) {
+      directorTrialStarting = true;
+      void deps.providerRegistry.whenRegistrationsSettled().then(() => plugins.setEnabled(DIRECTOR_PLUGIN_ID, true))
+        .catch((error: unknown) => deps.logger.warn({ error }, "Director trial: could not switch the Director on"))
+        .finally(() => { directorTrialStarting = false; });
+    }
     const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
     return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state), byHand: startsAgentsByHand(deps.db, await importedThreadIds(deps)) });
   });
@@ -904,12 +915,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
     const input = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), token: z.string().regex(/^sk-ant-oat[A-Za-z0-9_-]{20,}$/), plan: z.string().regex(/^[a-z_]{1,32}$/).optional(), follow: z.boolean().optional(), switched: switchedSchema }).strict().parse(await context.req.json());
-    noteCloudAccountSwitch("claude-code", input.switched);
+    const undoSwitch = noteCloudAccountSwitch("claude-code", input.switched);
     const status = await cloudroom(deps).claudeAuth("token", input.requestId, input.token, input.plan, input.follow).catch((error: unknown) => {
-      forgetCloudAccountSwitch("claude-code");
+      undoSwitch?.();
       throw error;
     });
-    if (status.state !== "connected") forgetCloudAccountSwitch("claude-code");
+    if (status.state !== "connected") undoSwitch?.();
     cloudroom(deps).restartAwake("claude-code");
     return context.json(status);
   });

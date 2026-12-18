@@ -51,17 +51,61 @@ const usageCache = new Map<
       | null;
   }
 >();
-// How long a loop passes over an agent after its run there: a week once refused (ADR 20261119-091500), an hour once it
-// stopped at a limit, or failed as a fallback. By loop and provider, kept until the app restarts.
-const HOLD_MS = { refused: 7 * 86_400_000, limit: 3_600_000, failed: 3_600_000 };
+// How long a loop passes over an agent after its run there: a week once refused (ADR 20261119-091500), a day when its
+// model was unavailable, an hour once it stopped at a limit, or failed as a fallback. By loop and provider, kept until the app restarts.
+const HOLD_MS = { refused: 7 * 86_400_000, model: 24 * 60 * 60_000, limit: 3_600_000, failed: 3_600_000 };
 type Hold = keyof typeof HOLD_MS;
 const holds = new Map<string, { until: number; why: Hold }>();
+const healedAt = new Map<string, number>();
+const holdsResetAt = new Map<string, number>();
 const softRefusalHolds = new Map<
   string,
   { until: number; target: "uncensored" | "gemini" }
 >();
+const MODEL_UNAVAILABLE_CODES = new Set([
+  "model_not_found",
+  "modelNotFound",
+  "invalid_model",
+  "model_rejected",
+]);
+const MODEL_UNAVAILABLE_TEXT =
+  /issue with the selected model|no longer offers the selected model|doesn't know the selected model|refused model |\b(?:model_not_found|modelNotFound|invalid_model|model_rejected)\b|\bthe model ["'`]?[\w./:@-]+["'`]? (?:does not exist|is not (?:available|offered))|\bmodel ["'`][\w./:@-]+["'`] (?:does not exist|(?:was )?not found|is not (?:available|offered))|\bmodels\/[\w./:@-]+ (?:is )?not found/i;
+
+/** True when a provider or host rejected the selected model as retired, unknown, or inaccessible. */
+export function isModelUnavailableError(
+  error?: string | null,
+  errorInfo?: { providerCode?: string | null; code?: string | null } | null,
+): boolean {
+  return (
+    MODEL_UNAVAILABLE_CODES.has(errorInfo?.providerCode ?? "") ||
+    MODEL_UNAVAILABLE_CODES.has(errorInfo?.code ?? "") ||
+    (typeof error === "string" && MODEL_UNAVAILABLE_TEXT.test(error))
+  );
+}
+
 export function passOver(automationId: string, providerId: string, why: Hold): void {
   holds.set(`${automationId}:${providerId}`, { until: Date.now() + HOLD_MS[why], why });
+}
+export function canHealModel(automationId: string, providerId: string): boolean {
+  const at = healedAt.get(`${automationId}:${providerId}`);
+  return at === undefined || Date.now() - at >= HOLD_MS.model;
+}
+export function markModelHealed(automationId: string, providerId: string): void {
+  healedAt.set(`${automationId}:${providerId}`, Date.now());
+}
+export function clearModelHealed(automationId: string): void {
+  const prefix = `${automationId}:`;
+  for (const key of healedAt.keys()) if (key.startsWith(prefix)) healedAt.delete(key);
+}
+export function clearHolds(automationId: string): void {
+  const prefix = `${automationId}:`;
+  for (const key of holds.keys()) if (key.startsWith(prefix)) holds.delete(key);
+  for (const key of softRefusalHolds.keys()) if (key.startsWith(prefix)) softRefusalHolds.delete(key);
+  clearModelHealed(automationId);
+  holdsResetAt.set(automationId, Date.now());
+}
+export function holdsResetTime(automationId: string): number {
+  return holdsResetAt.get(automationId) ?? 0;
 }
 function holdOn(automationId: string, providerId: string): Hold | null {
   const hold = holds.get(`${automationId}:${providerId}`);
@@ -201,9 +245,12 @@ function lastEnded(db: Db, automationId: string) {
   );
 }
 
-// run.ts skips a run its plan limit stopped (ADR 0344).
+// run.ts skips a run its plan limit stopped (ADR 0344), or a retired/unavailable model stopped.
 function limitSkipped(db: Db, automationId: string): boolean {
   return lastEnded(db, automationId)?.skipReason?.startsWith("plan limit:") === true;
+}
+function modelSkipped(db: Db, automationId: string): boolean {
+  return lastEnded(db, automationId)?.skipReason?.startsWith("model unavailable:") === true;
 }
 
 /** A loop with several agents gives each run the next one (docs/scopes/loops.md), past any at its plan limit or not
@@ -240,7 +287,7 @@ async function isOut(
     (limitedUntil.get(own.providerId) ?? 0) > Date.now();
   const limit = suspect && (await atLimit(sdk, own.providerId, own.model, failed));
   // When usage can't be read, a run that just stopped at a limit still says so.
-  return hold === "refused" || limit === true || (limit === null && hold === "limit");
+  return hold === "refused" || hold === "model" || limit === true || (limit === null && hold === "limit");
 }
 
 /** The first of the account's fallback agents that can run the loop: on another provider, not passed over, not at its
@@ -263,10 +310,11 @@ async function takeover(
   return undefined;
 }
 
-/** A plan-limit skip counts as a failed run here, or a limit that never fails a run would never switch (#1807). */
+/** A plan-limit or dead-model skip counts as a failed run here, so the next run switches instead of retrying the same failure (#1807). */
 const lastFailed = (db: Db, automation: AutomationRow) =>
   automation.lastRunStatus === "failed" ||
-  (automation.lastRunStatus === "skipped" && limitSkipped(db, automation.id));
+  (automation.lastRunStatus === "skipped" &&
+    (limitSkipped(db, automation.id) || modelSkipped(db, automation.id)));
 
 export async function loopAgent(
   sdk: FallbackSdk,
@@ -329,6 +377,7 @@ export async function moveThread(
   automation: AutomationRow,
   execution: AgentExecution,
   thread: { id: string; status: string; providerId?: string; environmentId?: string | null; executionTarget?: string },
+  healModel?: (providerId: string, model: string, reasoningLevel?: LoopAgent["reasoningLevel"]) => Promise<LoopAgent | null>,
 ): Promise<string> {
   const { id: threadId, providerId, environmentId } = thread;
   const repeats = automation.triggerType === "schedule" || automation.triggerType === "interval";
@@ -336,6 +385,31 @@ export async function moveThread(
   const options = await safely(() => sdk.threads.defaultExecutionOptions?.({ threadId }));
   if (!options) return "";
   const now: LoopAgent = { providerId, model: options.model, reasoningLevel: options.reasoningLevel };
+  const idle = thread.status === "idle" || thread.status === "error";
+  // Step A for a dead/retired model on a same-thread loop: heal in place to this provider's default model first.
+  if (idle && modelSkipped(db, automation.id)) {
+    const healed = canHealModel(automation.id, providerId)
+      ? await healModel?.(providerId, now.model, now.reasoningLevel).catch(() => null)
+      : null;
+    if (healed && healed.model !== now.model) {
+      const to = { providerId: healed.providerId, model: healed.model, reasoningLevel: healed.reasoningLevel };
+      if (await safely(() => sdk.threads.update?.({ threadId, ...to }))) {
+        markModelHealed(automation.id, providerId);
+        const latest = getAutomation(db, automation.id);
+        const saved = latest && decodeAutomationRow(latest).automation;
+        if (saved && !("problem" in saved) && saved.execution.mode === "agent" && saved.execution.moved)
+          updateAutomation(db, {
+            projectId: automation.projectId,
+            automationId: automation.id,
+            patch: { execution: { ...saved.execution, moved: undefined } },
+            keepPauseAge: true,
+          });
+        return "";
+      }
+    }
+    // Already on the default model or same-provider heal failed: escalate to Step B (backup agent fallback).
+    passOver(automation.id, providerId, "model");
+  }
   const from = execution.moved?.to === providerId ? execution.moved.from : undefined;
   const own: AgentExecution = {
     ...execution,
@@ -347,7 +421,6 @@ export async function moveThread(
   // Off its own agent, it checks that one before every run, after an app restart too.
   if (from) switched.add(automation.id);
   const out = await isOut(sdk, automation, own, lastFailed(db, automation));
-  const idle = thread.status === "idle" || thread.status === "error";
   // It stays on its own agent, or on the one it moved to while that one works.
   const stays = !idle || (from ? out && !holdOn(automation.id, providerId) : !out);
   let agent = stays ? undefined : out ? await takeover(sdk, automation, own) : from;
@@ -356,13 +429,16 @@ export async function moveThread(
     if (await safely(() => sdk.threads.update?.({ threadId, ...to }))) {
       const latest = getAutomation(db, automation.id);
       const saved = latest && decodeAutomationRow(latest).automation;
-      if (saved && !("problem" in saved) && saved.execution.mode === "agent")
+      if (saved && !("problem" in saved) && saved.execution.mode === "agent") {
+        // Never save a dead model in `moved.from` so the loop doesn't revert to it once the 24h hold expires.
+        const returnTo = holdOn(automation.id, providerId) === "model" ? undefined : (from ?? now);
         updateAutomation(db, {
           projectId: automation.projectId,
           automationId: automation.id,
-          patch: { execution: { ...saved.execution, moved: out ? { to: to.providerId, from: from ?? now } : undefined } },
+          patch: { execution: { ...saved.execution, moved: out && returnTo ? { to: to.providerId, from: returnTo } : undefined } },
           keepPauseAge: true,
         });
+      }
       return fallbackNote(automation, own, agent);
     }
     passOver(automation.id, to.providerId, "failed");
@@ -387,7 +463,9 @@ export function fallbackNote(
     holdOn(automation.id, execution.providerId) === "refused" ||
     (softRefusalHolds.get(`${automation.id}:${execution.providerId}`)?.until ?? 0) > Date.now()
       ? `${own} refused one of its recent runs`
-      : `${own} is at its plan limit`;
+      : holdOn(automation.id, execution.providerId) === "model"
+        ? `${own}'s model${execution.model ? ` (${execution.model})` : ""} wasn't available`
+        : `${own} is at its plan limit`;
   return `Note from Cloudroom: this run is on ${NAMES[agent.providerId] ?? agent.providerId} · ${agent.model} instead of this loop's own ${own}${execution.model ? ` · ${execution.model}` : ""}, because ${why}. Say so in your reply and your report. If the task needs a tool you don't have here, report needs-you and stop instead of working around it.\n\n`;
 }
 

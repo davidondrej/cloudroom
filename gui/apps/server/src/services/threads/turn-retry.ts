@@ -33,10 +33,15 @@ import { ApiError } from "../../errors.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { queueChildThreadContinuedNotificationBestEffort } from "./child-thread-notifications.js";
+import {
+  hasHistorySeed,
+  stripLeadingHistorySeeds,
+} from "./deferred-first-turn-context.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
 import { threadOutputText } from "./thread-data.js";
 import { appendThreadEvent, switchedProviderSince } from "./thread-events.js";
 import { toThreadQueuedMessage } from "./thread-queued-messages.js";
+import { latestSessionResetSequence } from "./thread-transcript.js";
 import {
   loadFailedTurn,
   loadFailedTurnInterruption,
@@ -234,11 +239,26 @@ function retryInput(
     visibility: "agent-only",
   });
   const groups = args.failed.request.inputGroups;
+  // Never resurrect a history seed from before a context clear, newer harness switch, or message edit.
+  const hasSeed =
+    hasHistorySeed(args.failed.request.input) ||
+    (groups?.[0] !== undefined && hasHistorySeed(groups[0]));
+  const superseded =
+    hasSeed &&
+    latestSessionResetSequence(deps.db, args.threadId) >
+      args.failed.requestSequence;
+  const sanitize = (blocks: PromptInput[]) =>
+    (superseded ? stripLeadingHistorySeeds(blocks) : blocks).map(agentOnly);
+  const sanitizedGroups = groups
+    ?.map((group, index) =>
+      index === 0 ? sanitize(group) : group.map(agentOnly),
+    )
+    .filter((group) => group.length > 0);
   return {
-    input: args.failed.request.input.map(agentOnly),
-    ...(groups === undefined
-      ? {}
-      : { inputGroups: groups.map((group) => group.map(agentOnly)) }),
+    input: sanitize(args.failed.request.input),
+    ...(sanitizedGroups !== undefined && sanitizedGroups.length > 0
+      ? { inputGroups: sanitizedGroups }
+      : {}),
   };
 }
 

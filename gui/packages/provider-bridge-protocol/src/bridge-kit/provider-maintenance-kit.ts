@@ -3,7 +3,6 @@ import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { z } from "zod";
 import {
   compare as semverCompare,
   valid as semverValid,
@@ -13,6 +12,7 @@ import {
   killProcessGroup,
   windowsExecutableExtensions,
 } from "@cloudroom/process-utils";
+import { z } from "zod";
 import type {
   ProviderInstallationCommand,
   ProviderInstallationSource,
@@ -24,26 +24,38 @@ export { findCliExecutable } from "@cloudroom/process-utils";
 
 const execFileAsync = promisify(execFile);
 
-const CLI_PROBE_TIMEOUT_MS = 5_000;
-const INSTALLATION_CHECK_TIMEOUT_MS = 15_000;
-const PROBE_KILL_GRACE_MS = 1_000;
-const PROBE_MAX_OUTPUT = 1024 * 1024;
+const VERSION_PROBE_MS = 5_000;
+const COMMAND_PROBE_MS = 15_000;
+const KILL_ESCALATION_MS = 1_000;
+const OUTPUT_BYTE_LIMIT = 1024 * 1024;
+const UNQUOTED_SHELL_WORD = /^[A-Za-z0-9_./:@+-]+$/u;
+const SEMVER_SUBSTRING_RE = /\bv?(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)/u;
+const LEADING_ZERO_TRIPLET_RE = /^(\d+)\.0*(\d+)\.0*(\d+)/u;
+
+const npmGlobalListSchema = z.object({
+  dependencies: z
+    .record(z.string(), z.object({ version: z.string().min(1) }))
+    .default({}),
+});
 
 export function selectResolvedExecutable(args: {
   candidates: readonly string[];
   platform: NodeJS.Platform;
   pathExt: string | undefined;
 }): string | null {
-  const candidates = args.candidates
-    .map((candidate) => candidate.trim())
-    .filter((candidate) => candidate.length > 0);
-  if (args.platform !== "win32") {
-    return candidates[0] ?? null;
+  const trimmed: string[] = [];
+  for (const raw of args.candidates) {
+    const clean = raw.trim();
+    if (clean) trimmed.push(clean);
   }
-  const extensions = windowsExecutableExtensions({ PATHEXT: args.pathExt });
+  if (args.platform !== "win32") return trimmed[0] ?? null;
+
+  const validExts = new Set(
+    windowsExecutableExtensions({ PATHEXT: args.pathExt }),
+  );
   return (
-    candidates.find((candidate) =>
-      extensions.includes(path.win32.extname(candidate).toLowerCase()),
+    trimmed.find((candidate) =>
+      validExts.has(path.win32.extname(candidate).toLowerCase()),
     ) ?? null
   );
 }
@@ -52,17 +64,16 @@ export async function resolveExecutablePath(
   command: string,
 ): Promise<string | null> {
   if (path.isAbsolute(command)) {
-    try {
-      await access(command, fsConstants.X_OK);
-      return command;
-    } catch {
-      return null;
-    }
+    return access(command, fsConstants.X_OK).then(
+      () => command,
+      () => null,
+    );
   }
+
   try {
-    const lookup = process.platform === "win32" ? "where" : "which";
-    const { stdout } = await execFileAsync(lookup, [command], {
-      timeout: CLI_PROBE_TIMEOUT_MS,
+    const tool = process.platform === "win32" ? "where" : "which";
+    const { stdout } = await execFileAsync(tool, [command], {
+      timeout: VERSION_PROBE_MS,
       windowsHide: true,
     });
     return selectResolvedExecutable({
@@ -75,123 +86,183 @@ export async function resolveExecutablePath(
   }
 }
 
-// Unix probes run in their own process group, which the runtime's stop of the
-// bridge's group misses: end them when this process ends.
-const liveProbes = new Set<ChildProcess>();
-let probesEndWithProcess = false;
+// Detached Unix probes run in their own process group, so stopping the bridge's
+// process group misses them; track every live probe group and SIGKILL it when
+// this process exits or receives a termination signal.
+class ProcessGroupRegistry {
+  readonly #groups = new Set<ChildProcess>();
+  #armed = false;
 
-function endProbesWithProcess(): void {
-  if (probesEndWithProcess) return;
-  probesEndWithProcess = true;
-  const endProbes = () => {
-    for (const child of liveProbes) {
+  track(child: ChildProcess): () => void {
+    this.#armOnce();
+    this.#groups.add(child);
+    return () => {
+      this.#groups.delete(child);
+    };
+  }
+
+  #terminateAll = (): void => {
+    for (const child of this.#groups) {
       killProcessGroup({ child, signal: "SIGKILL" });
     }
   };
-  process.once("exit", endProbes);
-  for (const signal of ["SIGTERM", "SIGINT"] as const) {
-    const onSignal = () => {
-      endProbes();
-      // With no other handler, keep the signal's default: end this process.
-      if (process.listenerCount(signal) === 1) {
-        process.removeListener(signal, onSignal);
-        process.kill(process.pid, signal);
-      }
-    };
-    process.prependListener(signal, onSignal);
+
+  #armOnce(): void {
+    if (this.#armed) return;
+    this.#armed = true;
+    process.once("exit", this.#terminateAll);
+    for (const sig of ["SIGTERM", "SIGINT"] as const) {
+      const onSignal = (): void => {
+        this.#terminateAll();
+        // Preserve default termination when no other listener is handling the signal.
+        if (process.listenerCount(sig) === 1) {
+          process.removeListener(sig, onSignal);
+          process.kill(process.pid, sig);
+        }
+      };
+      process.prependListener(sig, onSignal);
+    }
   }
 }
 
-/** Ends a Unix child's own process group if this process ends first. Returns the call that stops tracking it. */
+const activeProbeGroups = new ProcessGroupRegistry();
+
+/** Tracks a detached Unix child process group so it is terminated if this process exits first. */
 export function endGroupWithProcess(child: ChildProcess): () => void {
-  endProbesWithProcess();
-  liveProbes.add(child);
-  return () => liveProbes.delete(child);
+  return activeProbeGroups.track(child);
 }
 
-/**
- * Runs a short CLI check and returns its stdout and stderr. A timeout ends
- * everything the CLI started, and only that: on Unix the check gets its own
- * process group (execFile's timeout ends only the CLI, orphaning e.g. an
- * update's `git fetch`); Windows' execPortableFile already ends the tree.
- */
-function runCliProbe(
+function attachOutputToError(err: unknown, output: string): Error {
+  const target = err instanceof Error ? err : new Error(String(err));
+  return Object.assign(target, { output });
+}
+
+async function execWindowsProbe(
   command: string,
   args: readonly string[],
   timeoutMs: number,
 ): Promise<string> {
-  if (process.platform === "win32") {
-    // execFile can't run npm `.cmd` shims on Windows.
-    return execPortableFile(command, args, { timeoutMs }).then(
-      ({ stdout, stderr }) => `${stdout}\n${stderr}`,
-      // Keep a failed exit's output, like the Unix branch: it names a broken install (#1232).
-      (error: unknown) => {
-        const { stdout, stderr } = (error ?? {}) as Record<string, unknown>;
-        throw typeof stdout === "string" && typeof stderr === "string"
-          ? Object.assign(error as Error, { output: `${stdout}\n${stderr}` })
-          : error;
-      },
-    );
+  // Node's execFile cannot execute npm `.cmd` shims directly on Windows;
+  // execPortableFile also handles killing the entire spawned process tree.
+  try {
+    const res = await execPortableFile(command, args, { timeoutMs });
+    return `${res.stdout}\n${res.stderr}`;
+  } catch (caught) {
+    // Preserve stdout+stderr on non-zero exit (matching Unix) so broken installs
+    // still surface their diagnostic text (#1232).
+    if (caught && typeof caught === "object") {
+      const stdout = Reflect.get(caught, "stdout");
+      const stderr = Reflect.get(caught, "stderr");
+      if (typeof stdout === "string" && typeof stderr === "string") {
+        throw attachOutputToError(caught, `${stdout}\n${stderr}`);
+      }
+    }
+    throw caught;
   }
-  endProbesWithProcess();
-  return new Promise((resolve, reject) => {
+}
+
+/**
+ * Runs a bounded Unix CLI probe inside its own detached process group.
+ * Plain `execFile` timeouts only terminate the direct child and can orphan
+ * descendants such as an update's `git fetch`.
+ */
+function execUnixProbe(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise<string>((resolvePromise, rejectPromise) => {
     const child = spawn(command, [...args], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
-    liveProbes.add(child);
-    const output = { stdout: "", stderr: "" };
-    let outputBytes = 0;
-    let timedOut = false;
-    const stop = (signal: NodeJS.Signals) =>
-      killProcessGroup({ child, signal });
-    // Answer now: a descendant in its own session may hold the pipes open.
-    const abandon = (message: string) => {
+    const untrack = activeProbeGroups.track(child);
+
+    const stdoutParts: string[] = [];
+    const stderrParts: string[] = [];
+    let bytesCollected = 0;
+    let settled = false;
+    let escalatingTimeout = false;
+
+    const abortNow = (reason: string): void => {
+      if (settled) return;
+      settled = true;
+      // Reject immediately without waiting for EOF: a grandchild in its own
+      // session may keep stdout/stderr file descriptors open indefinitely.
       child.stdout.destroy();
       child.stderr.destroy();
-      reject(new Error(`${command} ${message}`));
+      rejectPromise(new Error(`${command} ${reason}`));
     };
-    // Once started, cleanup runs to SIGKILL even if the CLI itself exits:
-    // its descendants may have ignored SIGTERM.
+
     const timer = setTimeout(() => {
-      timedOut = true;
-      stop("SIGTERM");
+      escalatingTimeout = true;
+      killProcessGroup({ child, signal: "SIGTERM" });
+      // Keep the group tracked until SIGKILL escalation completes, even if the
+      // direct child exits first, because descendants may ignore SIGTERM.
       setTimeout(() => {
-        stop("SIGKILL");
-        liveProbes.delete(child);
-      }, PROBE_KILL_GRACE_MS);
-      abandon(`timed out after ${timeoutMs} ms`);
+        killProcessGroup({ child, signal: "SIGKILL" });
+        untrack();
+      }, KILL_ESCALATION_MS);
+      abortNow(`timed out after ${timeoutMs} ms`);
     }, timeoutMs);
-    for (const name of ["stdout", "stderr"] as const) {
-      child[name].setEncoding("utf8").on("data", (chunk: string) => {
-        output[name] += chunk;
-        outputBytes += Buffer.byteLength(chunk);
-        if (outputBytes > PROBE_MAX_OUTPUT) {
-          clearTimeout(timer);
-          stop("SIGKILL");
-          abandon("printed too much output");
-        }
-      });
-    }
-    child.once("error", (error) => {
+
+    const appendStream = (bucket: string[], text: string): void => {
+      bucket.push(text);
+      bytesCollected += Buffer.byteLength(text);
+      if (bytesCollected > OUTPUT_BYTE_LIMIT) {
+        clearTimeout(timer);
+        killProcessGroup({ child, signal: "SIGKILL" });
+        abortNow("printed too much output");
+      }
+    };
+
+    child.stdout
+      .setEncoding("utf8")
+      .on("data", (chunk: string) => appendStream(stdoutParts, chunk));
+    child.stderr
+      .setEncoding("utf8")
+      .on("data", (chunk: string) => appendStream(stderrParts, chunk));
+
+    child.once("error", (err) => {
       clearTimeout(timer);
-      reject(error);
+      if (!escalatingTimeout) untrack();
+      if (!settled) {
+        settled = true;
+        rejectPromise(err);
+      }
     });
-    child.once("close", (code) => {
-      // Keep timed-out groups tracked until escalation, even with closed pipes.
-      if (!timedOut) liveProbes.delete(child);
+
+    child.once("close", (exitCode) => {
+      // Leave timed-out groups tracked until the SIGKILL timer fires.
+      if (!escalatingTimeout) untrack();
       clearTimeout(timer);
-      if (code === 0) resolve(`${output.stdout}\n${output.stderr}`);
-      else
-        reject(
-          Object.assign(
-            new Error(`${command} exited with code ${String(code)}`),
-            { output: `${output.stdout}\n${output.stderr}` },
+      if (settled) return;
+      settled = true;
+
+      const combined = `${stdoutParts.join("")}\n${stderrParts.join("")}`;
+      if (exitCode === 0) {
+        resolvePromise(combined);
+      } else {
+        rejectPromise(
+          attachOutputToError(
+            new Error(`${command} exited with code ${String(exitCode)}`),
+            combined,
           ),
         );
+      }
     });
   });
+}
+
+function runBoundedProbe(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<string> {
+  return process.platform === "win32"
+    ? execWindowsProbe(command, args, timeoutMs)
+    : execUnixProbe(command, args, timeoutMs);
 }
 
 export async function commandOutput(
@@ -199,37 +270,34 @@ export async function commandOutput(
   args: readonly string[],
 ): Promise<string | null> {
   try {
-    return (
-      await runCliProbe(command, args, INSTALLATION_CHECK_TIMEOUT_MS)
-    ).trim();
+    return (await runBoundedProbe(command, args, COMMAND_PROBE_MS)).trim();
   } catch {
     return null;
   }
 }
 
 export function versionFrom(value: string | null): string | null {
-  // Date versions such as Cursor's 2026.11.05 are only valid without the zero.
-  const candidate = value
-    ?.match(/\bv?(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)/u)?.[1]
-    ?.replace(/^(\d+)\.0*(\d+)\.0*(\d+)/u, "$1.$2.$3");
-  return candidate !== undefined && semverValid(candidate) !== null
-    ? candidate
-    : null;
+  if (!value) return null;
+  const hit = SEMVER_SUBSTRING_RE.exec(value);
+  if (!hit?.[1]) return null;
+  // Date-style releases (e.g. Cursor's 2026.11.05) carry leading zeros that
+  // semver rejects unless normalized away first.
+  const candidate = hit[1].replace(LEADING_ZERO_TRIPLET_RE, "$1.$2.$3");
+  return semverValid(candidate) ? candidate : null;
 }
 
-/** readCliVersion, plus the output of a `--version` that exited non-zero (null on a timeout). */
+/** Runs `command --version` and returns combined output on non-zero exit (null on timeout). */
 export async function probeCliVersion(
   command: string,
 ): Promise<{ version: string | null; failedOutput: string | null }> {
   try {
-    const output = await runCliProbe(
-      command,
-      ["--version"],
-      CLI_PROBE_TIMEOUT_MS,
-    );
-    return { version: versionFrom(output), failedOutput: null };
-  } catch (error) {
-    const output = (error as { output?: unknown } | null)?.output;
+    const out = await runBoundedProbe(command, ["--version"], VERSION_PROBE_MS);
+    return { version: versionFrom(out), failedOutput: null };
+  } catch (caught) {
+    const output =
+      caught && typeof caught === "object"
+        ? Reflect.get(caught, "output")
+        : undefined;
     return {
       version: null,
       failedOutput: typeof output === "string" ? output : null,
@@ -249,17 +317,17 @@ export function npmCommand(): string {
   return process.platform === "win32" ? "npm.cmd" : "npm";
 }
 
+function quoteShellArg(arg: string): string {
+  return UNQUOTED_SHELL_WORD.test(arg)
+    ? arg
+    : `'${arg.replace(/'/gu, "'\\''")}'`;
+}
+
 export function formatCommand(
   command: string,
   args: readonly string[],
 ): string {
-  return [command, ...args]
-    .map((part) =>
-      /^[A-Za-z0-9_./:@+-]+$/u.test(part)
-        ? part
-        : `'${part.replace(/'/gu, "'\\''")}'`,
-    )
-    .join(" ");
+  return [command, ...args].map(quoteShellArg).join(" ");
 }
 
 export function npmGlobalInstallCommand(
@@ -283,62 +351,44 @@ export interface NpmGlobalPackageProbe {
   npmGlobalPackageVersion: string | null;
 }
 
-export async function probeNpmGlobalPackage(
-  npmPackage: string,
-): Promise<NpmGlobalPackageProbe> {
-  const npm = npmCommand();
-  const [prefixOutput, listOutput] = await Promise.all([
-    commandOutput(npm, ["prefix", "-g"]),
-    commandOutput(npm, ["list", "-g", npmPackage, "--depth=0", "--json"]),
-  ]);
-  const npmPrefix = firstLine(prefixOutput);
-  return {
-    npmBin:
-      npmPrefix === null
-        ? null
-        : process.platform === "win32"
-          ? npmPrefix
-          : path.join(npmPrefix, "bin"),
-    npmGlobalPackageVersion: npmGlobalPackageVersion(listOutput, npmPackage),
-  };
-}
-
-function firstLine(value: string | null): string | null {
-  return (
-    value
-      ?.split(/\r?\n/u)
-      .map((line) => line.trim())
-      .find(Boolean) ?? null
-  );
-}
-
-function npmGlobalPackageVersion(
-  value: string | null,
-  npmPackage: string,
+function readNpmListVersion(
+  rawJson: string | null,
+  pkgName: string,
 ): string | null {
-  if (value === null) return null;
+  if (!rawJson) return null;
   try {
-    const parsed = z
-      .object({
-        dependencies: z
-          .record(z.string(), z.object({ version: z.string().min(1) }))
-          .default({}),
-      })
-      .safeParse(JSON.parse(value));
-    return parsed.success
-      ? (parsed.data.dependencies[npmPackage]?.version ?? null)
+    const check = npmGlobalListSchema.safeParse(JSON.parse(rawJson));
+    return check.success
+      ? (check.data.dependencies[pkgName]?.version ?? null)
       : null;
   } catch {
     return null;
   }
 }
 
-function pathIsInside(child: string, parent: string): boolean {
-  const relativePath = path.relative(path.resolve(parent), path.resolve(child));
-  return (
-    relativePath === "" ||
-    (!relativePath.startsWith("..") && !path.isAbsolute(relativePath))
-  );
+export async function probeNpmGlobalPackage(
+  npmPackage: string,
+): Promise<NpmGlobalPackageProbe> {
+  const cli = npmCommand();
+  const [prefixOutput, listOutput] = await Promise.all([
+    commandOutput(cli, ["prefix", "-g"]),
+    commandOutput(cli, ["list", "-g", npmPackage, "--depth=0", "--json"]),
+  ]);
+  const prefixLine =
+    prefixOutput
+      ?.split(/\r?\n/u)
+      .map((line) => line.trim())
+      .find(Boolean) ?? null;
+
+  return {
+    npmBin:
+      prefixLine === null
+        ? null
+        : process.platform === "win32"
+          ? prefixLine
+          : path.join(prefixLine, "bin"),
+    npmGlobalPackageVersion: readNpmListVersion(listOutput, npmPackage),
+  };
 }
 
 export function npmGlobalInstallSource(args: {
@@ -346,30 +396,31 @@ export function npmGlobalInstallSource(args: {
   executablePath: string | null;
   npmBin: string | null;
 }): ProviderInstallationSource {
-  return !args.installed
-    ? "notInstalled"
-    : args.executablePath !== null &&
-        args.npmBin !== null &&
-        pathIsInside(args.executablePath, args.npmBin)
-      ? "npmGlobal"
-      : "external";
+  if (!args.installed) return "notInstalled";
+  if (args.executablePath === null || args.npmBin === null) return "external";
+  const rel = path.relative(
+    path.resolve(args.npmBin),
+    path.resolve(args.executablePath),
+  );
+  const insideNpmBin =
+    rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return insideNpmBin ? "npmGlobal" : "external";
 }
 
 export function installationVerification(
   status: Pick<ProviderInstallationStatus, "currentVersion" | "latestVersion">,
   action: "install" | "update",
 ): ProviderInstallationVerification {
-  return action === "install"
-    ? { kind: "installed" }
-    : status.latestVersion !== null
-      ? { kind: "version_at_least", version: status.latestVersion }
-      : {
-          kind: "version_changed",
-          previousVersion: status.currentVersion ?? "unknown",
-        };
+  if (action === "install") return { kind: "installed" };
+  return status.latestVersion !== null
+    ? { kind: "version_at_least", version: status.latestVersion }
+    : {
+        kind: "version_changed",
+        previousVersion: status.currentVersion ?? "unknown",
+      };
 }
 
-/** Refuses an install or update the host no longer offers, saying what it has now. */
+/** Rejects an install or update action no longer offered by the host, explaining current state. */
 export function installationRunUnavailable(
   name: string,
   action: "install" | "update",
@@ -378,18 +429,20 @@ export function installationRunUnavailable(
     "installed" | "currentVersion" | "installAction"
   >,
 ): { available: false; message: string } {
-  const current = !status.installed
+  const installedSummary = !status.installed
     ? `${name} is not installed`
     : status.currentVersion === null
       ? `${name} is installed (version unknown)`
       : `${name} ${status.currentVersion} is installed`;
-  const next =
-    status.installAction === null || status.installAction.kind === action
-      ? "Cloudroom has no install or update to run."
-      : `Run ${status.installAction.kind} instead.`;
+
+  const nextHint =
+    status.installAction !== null && status.installAction.kind !== action
+      ? `Run ${status.installAction.kind} instead.`
+      : "Cloudroom has no install or update to run.";
+
   return {
     available: false,
-    message: `${name} ${action} is not available on this host: ${current}. ${next}`,
+    message: `${name} ${action} is not available on this host: ${installedSummary}. ${nextHint}`,
   };
 }
 
@@ -397,11 +450,9 @@ export function downloadedInstallerCommand(
   url: string,
   options: { platform?: NodeJS.Platform; powershellUrl?: string } = {},
 ): ProviderInstallationCommand {
-  if (
-    (options.platform ?? process.platform) === "win32" &&
-    options.powershellUrl !== undefined
-  ) {
-    const powershellScript = `irm ${options.powershellUrl} | iex`;
+  const osPlatform = options.platform ?? process.platform;
+  if (osPlatform === "win32" && options.powershellUrl !== undefined) {
+    const commandText = `irm ${options.powershellUrl} | iex`;
     return {
       command: "powershell.exe",
       args: [
@@ -409,23 +460,26 @@ export function downloadedInstallerCommand(
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        powershellScript,
+        commandText,
       ],
-      displayCommand: powershellScript,
+      displayCommand: commandText,
     };
   }
-  const script = [
+
+  const shellCommand = [
     'tmp=$(mktemp "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
     "trap 'rm -f \"$tmp\"' EXIT",
     `curl -fsSL ${url} -o "$tmp"`,
     'bash "$tmp"',
   ].join(" && ");
-  return { command: "sh", args: ["-c", script], displayCommand: script };
+  return {
+    command: "sh",
+    args: ["-c", shellCommand],
+    displayCommand: shellCommand,
+  };
 }
 
 export function clampPercent(value: number): number {
-  return Math.min(
-    100,
-    Math.max(0, Math.round(Number.isFinite(value) ? value : 0)),
-  );
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
 }

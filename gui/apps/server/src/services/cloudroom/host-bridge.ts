@@ -55,6 +55,7 @@ import { deriveTitleFallback, shouldGenerateThreadTitle } from "../threads/title
 import { messagesFromRows, threadMessageRows, type ThreadMessage } from "../threads/thread-transcript.js";
 import { toListedThreadQueuedMessages, toThreadQueuedMessage } from "../threads/thread-queued-messages.js";
 import { resolvePluginProviderEnv } from "../plugins/plugin-agent-contributions.js";
+import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, hashedRequestId } from "./protocol.js";
 import { binding, type Command } from "./store.js";
 
@@ -70,8 +71,9 @@ export interface HostHooks {
   childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string) => void;
   moveRequest?: (threadId: string, project: string) => void;
   teleportLocalRequest?: (threadId: string, options?: { expired?: boolean }) => void;
-  /** A Cloud child that hasn't started after 10 minutes, and why, for its parent on this computer (ADR 20261128-121637). */
-  childNotStarted?: (threadId: string, reason: string) => void;
+  /** A Cloud child that hasn't started after 10 minutes, and why, for its parent on this computer (ADR 20261128-121637).
+   *  `queued` runs once the parent's notice is sent or durably queued (#3574). */
+  childNotStarted?: (threadId: string, reason: string, queued?: () => void) => void;
   /** A Cloud child's `thread tell --parent` for its parent on this computer, sent like a Local child's tell. */
   childTold?: (parent: Thread, childId: string, text: string, queue: boolean) => Promise<unknown>;
 }
@@ -469,6 +471,11 @@ export class CloudHostBridge {
       cloudPluginInstructions(db, { threadId, projectId }),
       projectNote,
     ].filter(Boolean).join("\n\n") || undefined;
+  }
+
+  async resolvePluginMentions(input: PromptInput[]): Promise<PromptInput[]> {
+    const context = await resolvePluginMentionContextInputs(input);
+    return context.length ? [...input, ...context] : input;
   }
 
   prepareInstructionInput(prompt: { text: string; content?: unknown }, customInstructions: string, limit: number) {

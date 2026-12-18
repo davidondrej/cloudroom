@@ -52,7 +52,7 @@
     "@cloudroom/tsconfig": "workspace:*",
     "@types/node": "^24.9.0",
     "@types/ws": "^8.18.1",
-    "electron": "44.11.5",
+    "electron": "44.13.3",
     "electron-builder": "^26.15.7",
     "esbuild": "^0.28.0",
     "tsx": "^4.23.1",

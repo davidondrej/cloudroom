@@ -2406,6 +2406,36 @@ describe("buildThreadTimelineFromEvents", () => {
     });
   });
 
+  it("shows a model's usage credits as its own card, not a plan limit", () => {
+    const said = "API Error: Fable 5.2 requires usage credits. Turn them on in Settings.";
+    const rowsFor = (message: string) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      return collectSystemRows(
+        buildTimelineRows(
+          fromRows([
+            event.turnStarted({ turnId: "turn-1" }),
+            event.assistantCompleted({ turnId: "turn-1", text: said }),
+            event.turnCompleted({ turnId: "turn-1", status: "failed" }),
+            event.systemError({ code: "turn_failed", message }),
+          ]),
+        ),
+      );
+    };
+    // New Core sends Claude's words; older Core wrapped them as a plan limit.
+    for (const message of [
+      said,
+      `Claude's plan limit (not Cloudroom's). Switch accounts to keep working. Claude said: ${said}`,
+    ]) {
+      const rows = rowsFor(message);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        title: "Fable 5.2 requires usage credits.",
+        usageCreditsRequired: true,
+      });
+      expect(rows[0]).not.toHaveProperty("planLimit");
+    }
+  });
+
   it("drops only the plan-limit echo and catches every limit wording", () => {
     const said = "You've hit your Fable limit · resets 3pm (UTC)";
     const event = createTimelineEventFactory({ threadId: "thread-1" });

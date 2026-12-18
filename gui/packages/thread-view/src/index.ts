@@ -17,6 +17,7 @@ export {
 export {
   ANTIGRAVITY_QUOTA_USED_UP,
   MAX_ERROR_TITLE_LENGTH,
+  fableCreditsTitle,
   googleVerifyLink,
   HIDDEN_OPERATIONS,
   isPlanLimitReply,

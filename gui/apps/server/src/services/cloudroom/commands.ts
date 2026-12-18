@@ -122,7 +122,7 @@ class CloudroomService {
     });
     this.queueEngine = new CloudQueue(this.rt, {
       deliver: (threadId) => this.delivery.deliver(threadId),
-      send: (thread, payload) => this.messaging.send(thread, payload),
+      send: (thread, payload, options) => this.messaging.send(thread, payload, options),
       control: (threadId, action, offline) => this.messaging.control(threadId, action, offline),
     });
     this.messaging = new CloudMessaging(this.rt, this.auth, this.statusPreviews, this.children, this.lifecycle, this.queueEngine, {

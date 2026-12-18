@@ -2568,7 +2568,9 @@ export default async function plugin(room: RoomPluginApi) {
 
   room.events.on("turn.failed", async (event) => {
     const category = event.errorInfo?.category;
-    if (category !== "rate-limit" && category !== "unauthorized") return;
+    // Wait for a login switch without limiting the whole account.
+    const modelCredits = category === "billing" && event.errorInfo?.providerCode === "usage_credits_required";
+    if (!modelCredits && category !== "rate-limit" && category !== "unauthorized") return;
     const observed = threadAccount.get(event.threadId);
     const thread = await room.sdk.threads
       .get({ threadId: event.threadId })
@@ -2594,7 +2596,7 @@ export default async function plugin(room: RoomPluginApi) {
       return;
     }
     const provider = providerSchema.safeParse(thread?.providerId);
-    if (!provider.success) return;
+    if (!provider.success || (modelCredits && provider.data !== "claude-code")) return;
     // The machine's own login hit its limit: no account here is limited, and no switch here moves the thread.
     if (onOwnLogin(thread)) return;
     // Local turns started before plugin startup have no known account. Cloud uses the selected login.
@@ -2608,6 +2610,7 @@ export default async function plugin(room: RoomPluginApi) {
         ? codexAccounts > 0
         : ids(provider.data).length > 1;
     if (
+      !modelCredits &&
       (ran !== undefined || thread?.executionTarget === "cloud") &&
       (used !== LOCAL || several)
     ) {

@@ -77,6 +77,11 @@ interface PendingRunSettlement {
   resolve: (outcome: PiPromptRunOutcome) => void;
 }
 
+interface AgentEndLeafReport {
+  leafId: string | null;
+  continuing: boolean;
+}
+
 interface ChannelReply {
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
@@ -164,16 +169,20 @@ export class PiRpcSession {
   private autoRetryInProgress = false;
   private heldOverflowEnd: {
     event: PiRpcEvent;
+    leafId: string | null;
     timer: ReturnType<typeof setTimeout> | null;
   } | null = null;
+  private pendingAgentEnd: {
+    event: PiRpcEvent;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+  private readonly deferredEvents: PiRpcEvent[] = [];
   private terminalSteerSettlement: Promise<void> | null = null;
   private readonly pendingRunSettlements: PendingRunSettlement[] = [];
   private readonly channelReplies = new Map<string, ChannelReply>();
   private nextChannelRequestId = 0;
   private lastKnownLeafId: string | null = null;
-  private readonly agentEndLeafReports: (string | null)[] = [];
-  private agentEndLeafWaiter: ((leafId: string | null) => void) | null = null;
-  private pendingExtensionContinue = false;
+  private readonly agentEndLeafReports: AgentEndLeafReport[] = [];
   private ready: {
     promise: Promise<void>;
     resolve: () => void;
@@ -635,18 +644,32 @@ export class PiRpcSession {
     }
   }
 
-  private handleEvent(raw: Record<string, unknown>, released = false): void {
+  private handleEvent(
+    raw: Record<string, unknown>,
+    released = false,
+    pairedLeafId: string | null = null,
+  ): void {
     if (typeof raw.type !== "string") {
       return;
     }
-    let event = raw as PiRpcEvent;
-    if (
-      !released &&
-      event.type === "agent_end" &&
-      this.pendingExtensionContinue
-    ) {
-      this.pendingExtensionContinue = false;
-      event = { ...event, willRetry: true };
+    const event = raw as PiRpcEvent;
+    if (!released && this.pendingAgentEnd !== null) {
+      this.deferredEvents.push(event);
+      return;
+    }
+    if (!released && event.type === "agent_end") {
+      const report = this.agentEndLeafReports.shift();
+      if (report !== undefined) {
+        this.handlePairedAgentEnd(event, report);
+      } else {
+        const timer = setTimeout(
+          () => this.resolvePendingAgentEnd({ leafId: null, continuing: false }),
+          AGENT_END_LEAF_TIMEOUT_MS,
+        );
+        timer.unref?.();
+        this.pendingAgentEnd = { event, timer };
+      }
+      return;
     }
     if (!released && this.holdPossibleOverflowEnd(event)) {
       return;
@@ -655,10 +678,9 @@ export class PiRpcSession {
     this.observeInputConsumption(event);
     this.observeTerminalSteerSettlement(event);
     if (event.type === "agent_end") {
-      this.deliverInOrder(async () => {
-        const leafId = await this.takeAgentEndLeaf();
-        if (leafId !== null) {
-          this.lastKnownLeafId = leafId;
+      this.deliverInOrder(() => {
+        if (pairedLeafId !== null) {
+          this.lastKnownLeafId = pairedLeafId;
         }
         this.onEvent({
           ...event,
@@ -686,6 +708,34 @@ export class PiRpcSession {
     });
   }
 
+  private handlePairedAgentEnd(
+    event: PiRpcEvent,
+    report: AgentEndLeafReport,
+  ): void {
+    if (report.continuing) {
+      this.handleEvent({ ...event, willRetry: true }, true, report.leafId);
+      return;
+    }
+    if (this.holdPossibleOverflowEnd(event, report.leafId)) {
+      return;
+    }
+    this.handleEvent(event, true, report.leafId);
+  }
+
+  private resolvePendingAgentEnd(report: AgentEndLeafReport): void {
+    const pending = this.pendingAgentEnd;
+    if (pending === null) {
+      return;
+    }
+    this.pendingAgentEnd = null;
+    clearTimeout(pending.timer);
+    this.handlePairedAgentEnd(pending.event, report);
+    while (this.pendingAgentEnd === null && this.deferredEvents.length > 0) {
+      const next = this.deferredEvents.shift()!;
+      this.handleEvent(next);
+    }
+  }
+
   /**
    * Pi reports a context overflow as a failed run, then may compact and retry
    * on its own. Hold a failed agent_end until Pi decides: a retry is passed on
@@ -694,7 +744,10 @@ export class PiRpcSession {
    * fails even when Pi's reply was only cut off. Anything else releases it
    * unchanged.
    */
-  private holdPossibleOverflowEnd(event: PiRpcEvent): boolean {
+  private holdPossibleOverflowEnd(
+    event: PiRpcEvent,
+    leafId: string | null = null,
+  ): boolean {
     const held = this.heldOverflowEnd;
     if (held === null) {
       if (event.type !== "agent_end" || event.willRetry === true) {
@@ -712,6 +765,7 @@ export class PiRpcSession {
       }
       this.heldOverflowEnd = {
         event,
+        leafId,
         timer: setTimeout(
           () => this.releaseOverflowEnd(false),
           OVERFLOW_DECISION_WAIT_MS,
@@ -734,7 +788,11 @@ export class PiRpcSession {
       );
       return false;
     }
-    if (event.type === "agent_start" || event.type === "compaction_start") {
+    if (
+      event.type === "agent_start" ||
+      event.type === "agent_end" ||
+      event.type === "compaction_start"
+    ) {
       this.releaseOverflowEnd(false);
     }
     return false;
@@ -759,6 +817,7 @@ export class PiRpcSession {
           ? { ...held.event, recoveryError }
           : held.event,
       true,
+      held.leafId,
     );
   }
 
@@ -814,27 +873,6 @@ export class PiRpcSession {
     }
   }
 
-  private takeAgentEndLeaf(): Promise<string | null> {
-    const queued = this.agentEndLeafReports.shift();
-    if (queued !== undefined) {
-      return Promise.resolve(queued);
-    }
-    return new Promise<string | null>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.agentEndLeafWaiter === settle) {
-          this.agentEndLeafWaiter = null;
-        }
-        resolve(null);
-      }, AGENT_END_LEAF_TIMEOUT_MS);
-      timer.unref?.();
-      const settle = (leafId: string | null) => {
-        clearTimeout(timer);
-        resolve(leafId);
-      };
-      this.agentEndLeafWaiter = settle;
-    });
-  }
-
   /**
    * Pi reports null tokens from compaction_end through the first reply after
    * it, which hid the context ring during a long local prefill (#4322). Until
@@ -874,20 +912,14 @@ export class PiRpcSession {
       return;
     }
     if (message.kind === "agent-end-leaf") {
-      const leafId = typeof message.leafId === "string" ? message.leafId : null;
-      const waiter = this.agentEndLeafWaiter;
-      if (waiter) {
-        this.agentEndLeafWaiter = null;
-        waiter(leafId);
+      const report: AgentEndLeafReport = {
+        leafId: typeof message.leafId === "string" ? message.leafId : null,
+        continuing: message.continuing === true,
+      };
+      if (this.pendingAgentEnd !== null) {
+        this.resolvePendingAgentEnd(report);
       } else {
-        this.agentEndLeafReports.push(leafId);
-      }
-      if (message.continuing === true) {
-        if (this.heldOverflowEnd !== null) {
-          this.releaseOverflowEnd(true);
-        } else {
-          this.pendingExtensionContinue = true;
-        }
+        this.agentEndLeafReports.push(report);
       }
       return;
     }
@@ -972,17 +1004,17 @@ export class PiRpcSession {
       clearTimeout(this.heldOverflowEnd.timer);
     }
     this.heldOverflowEnd = null;
-    this.pendingExtensionContinue = false;
+    if (this.pendingAgentEnd !== null) {
+      clearTimeout(this.pendingAgentEnd.timer);
+      this.pendingAgentEnd = null;
+    }
+    this.deferredEvents.length = 0;
+    this.agentEndLeafReports.length = 0;
     this.ready.reject(new PiRpcChildExitedError(info));
     for (const [, reply] of this.channelReplies) {
       reply.reject(new PiRpcChildExitedError(info));
     }
     this.channelReplies.clear();
-    const leafWaiter = this.agentEndLeafWaiter;
-    if (leafWaiter) {
-      this.agentEndLeafWaiter = null;
-      leafWaiter(null);
-    }
     this.rejectPendingInputConsumptions("Pi exited before input was consumed");
     for (const pending of this.pendingRunSettlements.splice(0)) {
       pending.resolve({ error: new PiRpcChildExitedError(info) });

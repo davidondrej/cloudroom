@@ -5,30 +5,31 @@ import {
 } from "@cloudroom/plugin-build";
 import type { PluginServiceDeps } from "./plugin-service-internal.js";
 
-const byDataDir = new Map<string, Promise<PluginBuildToolchain>>();
+const inflightToolchains = new Map<string, Promise<PluginBuildToolchain>>();
 
-export async function getPluginBuildToolchain(
+export function getPluginBuildToolchain(
   args: Pick<PluginServiceDeps, "dataDir" | "logger">,
 ): Promise<PluginBuildToolchain> {
-  const existing = byDataDir.get(args.dataDir);
-  if (existing !== undefined) return existing;
-  const pending = resolvePluginBuildToolchain(join(args.dataDir, "plugins"), {
+  const cached = inflightToolchains.get(args.dataDir);
+  if (cached !== undefined) return cached;
+
+  const task = resolvePluginBuildToolchain(join(args.dataDir, "plugins"), {
     onFetchStart: () => {
       args.logger.info(
         "downloading the plugin build toolchain (first plugin build on this machine)",
       );
     },
     onFetchDone: (elapsedMs) => {
-      args.logger.info(
-        `plugin build toolchain ready in ${Math.round(elapsedMs / 100) / 10}s`,
-      );
+      const seconds = Math.round(elapsedMs / 100) / 10;
+      args.logger.info(`plugin build toolchain ready in ${seconds}s`);
     },
+  }).catch((err: unknown) => {
+    if (inflightToolchains.get(args.dataDir) === task) {
+      inflightToolchains.delete(args.dataDir);
+    }
+    throw err;
   });
-  byDataDir.set(args.dataDir, pending);
-  try {
-    return await pending;
-  } catch (error) {
-    byDataDir.delete(args.dataDir);
-    throw error;
-  }
+
+  inflightToolchains.set(args.dataDir, task);
+  return task;
 }

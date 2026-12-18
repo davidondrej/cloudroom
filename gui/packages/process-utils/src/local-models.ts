@@ -1538,7 +1538,7 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
         baseUrl,
         apiKey: "lm-studio",
         contextWindow: 32768,
-        maxTokens: 8192,
+        maxTokens: localModelMaxTokens(32768),
         reasoning: REASONING_NAME_RE.test(id),
         vision: false,
         tools: true,

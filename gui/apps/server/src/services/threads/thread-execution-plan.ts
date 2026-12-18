@@ -40,6 +40,7 @@ import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import {
   getLastExecutionOptions,
   getLastTurnExecution,
+  initialSwitchPermissionMode,
   isPreSwitchModel,
 } from "./thread-events.js";
 import {
@@ -105,10 +106,6 @@ export function resolveExistingThreadPermissionMode(
   const projectDefaults = getProjectExecutionDefaults(deps.db, {
     projectId: thread.projectId,
   });
-  const projectExecution =
-    projectDefaults?.providerId === effectiveThread.providerId
-      ? projectDefaults
-      : null;
   const parentThread =
     thread.parentThreadId !== null
       ? getThread(deps.db, thread.parentThreadId)
@@ -116,23 +113,35 @@ export function resolveExistingThreadPermissionMode(
   if (parentThread !== null) {
     rehydrateThreadJournalToSqlite(deps.db, parentThread.id, deps.historyStore);
   }
-  const lastExecutionPermissionMode = getLastExecutionOptions(
-    deps,
-    thread.id,
-  )?.permissionMode;
+  const lastExecution = getLastExecutionOptions(deps, thread.id);
+  const policy = {
+    isInPlanMode: lastExecution ? isInPlanMode(deps, thread.id) : () => false,
+    parentThread,
+    parentThreadExecutionPermissionMode:
+      parentThread !== null
+        ? getLastExecutionOptions(deps, parentThread.id)?.permissionMode
+        : undefined,
+    projectExecutionPermissionMode:
+      projectDefaults?.providerId === thread.providerId
+        ? projectDefaults.permissionMode
+        : undefined,
+    thread,
+  };
+  // A switch inherits this thread's access, even before its first turn. The
+  // target's project default could either block Full or silently grant it.
+  const lastExecutionPermissionMode =
+    lastExecution?.permissionMode ??
+    initialSwitchPermissionMode(deps, thread) ??
+    (effectiveThread !== thread
+      ? resolveThreadExecutionPermissionMode(deps.providerRegistry, policy)
+      : undefined);
   const permissionMode = clampPermissionModeToHost(deps, {
     hostId: resolveEnvironmentHostId(deps, thread.environmentId),
     permissionMode: resolveThreadExecutionPermissionMode(
       deps.providerRegistry,
       {
-        isInPlanMode: isInPlanMode(deps, thread.id),
+        ...policy,
         lastExecutionPermissionMode,
-        parentThread,
-        parentThreadExecutionPermissionMode:
-          parentThread !== null
-            ? getLastExecutionOptions(deps, parentThread.id)?.permissionMode
-            : undefined,
-        projectExecutionPermissionMode: projectExecution?.permissionMode,
         thread: effectiveThread,
       },
     ),
@@ -490,6 +499,12 @@ export async function resolveExistingThreadExecutionPlan(
     throw createMissingThreadExecutionModelError(args.threadId);
   }
 
+  const fromThreadCreate = args.projectDefaults !== undefined;
+  const lastExecutionPermissionMode =
+    lastExecution?.permissionMode ??
+    (fromThreadCreate || input.permissionMode
+      ? undefined
+      : initialSwitchPermissionMode(deps, thread));
   const resolvePermissionMode = (requested: PermissionMode | undefined) =>
     clampPermissionModeToHost(deps, {
       hostId,
@@ -497,8 +512,10 @@ export async function resolveExistingThreadExecutionPlan(
         deps.providerRegistry,
         {
           requestedPermissionMode: requested,
-          isInPlanMode: isInPlanMode(deps, thread.id),
-          lastExecutionPermissionMode: lastExecution?.permissionMode,
+          isInPlanMode: lastExecution
+            ? isInPlanMode(deps, thread.id)
+            : () => false,
+          lastExecutionPermissionMode,
           parentThread,
           parentThreadExecutionPermissionMode: parentExecution?.permissionMode,
           projectExecutionPermissionMode: projectExecution?.permissionMode,
@@ -507,7 +524,6 @@ export async function resolveExistingThreadExecutionPlan(
       ),
       providerId: thread.providerId,
     });
-  const fromThreadCreate = args.projectDefaults !== undefined;
   const permissionMode = resolvePermissionMode(input.permissionMode?.value);
   validateProviderPermissionMode(
     deps.providerRegistry,

@@ -1,7 +1,7 @@
 //! Two-way Mac ↔ VM access (ADR 0113). VM agents reach the paired Mac through its helper; the Mac runs commands on the VM.
 use crate::{
     observability::{Signal, elapsed_ms},
-    preview::Peer,
+    preview::{Peer, Previews},
     session::Manager,
 };
 use axum::{
@@ -38,7 +38,8 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 
-mod pick;
+mod away;
+pub(crate) mod pick;
 mod transfer;
 pub(crate) use pick::Stream as PickStream;
 
@@ -60,10 +61,11 @@ const MOVE_GRACE: Duration = Duration::from_secs(60);
 /// A helper pairs with each awake sandbox once a minute, on its 10 s check (PAIR_SECONDS and POLL_SECONDS in
 /// client.py, PAIR and POLL in helper/mod.rs), so a longer silence means its Mac sleeps or is gone.
 const CHECK_IN: Duration = Duration::from_secs(90);
-const UNAVAILABLE: &str = "Mac unavailable: the paired Mac is offline, asleep, or has Mac access turned off. Continue cloud work and try again later.";
-const NOT_RESPONDING: &str = "Mac not responding: the paired Mac is connected but did not pick up this command in time. It may be asleep, very busy, or on a slow connection. Continue cloud work and try again later.";
+const UNAVAILABLE: &str =
+    "Mac unavailable: the paired Mac is offline, asleep, or has Mac access turned off.";
+const NOT_RESPONDING: &str = "Mac not responding: the paired Mac is connected but did not pick up this command in time. It may be asleep, very busy, or on a slow connection.";
 /// For `mac status`, which sends no command: the helper is connected, but the last command or check went unanswered.
-const STALE: &str = "Mac not responding: the paired Mac is connected but didn't answer in time. It may be asleep, very busy, or on a slow connection. Continue cloud work and try again later.";
+const STALE: &str = "Mac not responding: the paired Mac is connected but didn't answer in time. It may be asleep, very busy, or on a slow connection.";
 /// The Mac's helper process restarted while running this command, so its result never arrives (#569).
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
@@ -75,6 +77,8 @@ const RECONNECTED: &str = "Mac unavailable: the connection to the Mac restarted 
 pub(crate) const QUICK: Duration = Duration::from_secs(8);
 /// The same for a read that may ask the website, whose calls end within 30 s (history.rs).
 pub(crate) const READ: Duration = Duration::from_secs(45);
+/// How long room-cli waits for a command that may open a 5-minute interactive full-access unlock card.
+pub(crate) const UNLOCK_WAIT: Duration = Duration::from_secs(330);
 /// The Mac app resends its report every minute, so an older one may describe a Mac that has since slept.
 const REPORTED: Duration = Duration::from_secs(150);
 pub const SKILL: &str = include_str!("user-computer/SKILL.md");
@@ -153,6 +157,9 @@ pub struct AppReport {
     /// An older Windows app, which hid Mac access (#871); newer ones send none.
     #[serde(default)]
     unsupported: bool,
+    /// That computer's helper device; older apps send none.
+    #[serde(default)]
+    device: Option<String>,
 }
 
 struct Job {
@@ -205,7 +212,8 @@ pub struct Mac {
     since: Mutex<Instant>,
     /// When the paired helper last disconnected; None if it hasn't connected since Core started.
     left: Mutex<Option<Instant>>,
-    report: Mutex<Option<(AppReport, Instant)>>,
+    /// What each of the user's computers last reported, by its helper device (None: an app from before it sent one).
+    reports: Mutex<BTreeMap<Option<String>, (AppReport, Instant)>>,
     /// The last `mac run` refusal put in diagnostics. Agents retry fast, so at most one a minute per reason.
     refused: Mutex<Option<(&'static str, Instant)>>,
     /// What `kept_off` knows, so agents polling while the Mac sleeps ask the website at most once a minute (#4152).
@@ -232,6 +240,7 @@ pub struct Mac {
     vm_last: AtomicU64,
     /// Active computer-pick cards and streams (#232).
     pub(crate) pick: pick::Picks,
+    tries: away::Tries,
 }
 impl Default for Mac {
     fn default() -> Self {
@@ -243,7 +252,7 @@ impl Default for Mac {
             run: RandomState::new().hash_one(std::process::id()) as u32,
             since: Mutex::new(Instant::now()),
             left: Mutex::default(),
-            report: Mutex::default(),
+            reports: Mutex::default(),
             refused: Mutex::default(),
             scope: Mutex::default(),
             check: AtomicBool::default(),
@@ -255,6 +264,7 @@ impl Default for Mac {
             vm_running: AtomicUsize::default(),
             vm_last: AtomicU64::default(),
             pick: pick::Picks::default(),
+            tries: away::Tries::default(),
         }
     }
 }
@@ -549,12 +559,16 @@ impl Mac {
     }
     /// The Mac app sends its helper's device with each prompt (`mac_device` capability), so Core knows which Mac uses
     /// this sandbox. If the paired stream is missing or stale, wake this Mac's standby stream to claim the pairing.
-    pub(crate) fn note_using(&self, headers: &axum::http::HeaderMap) {
-        if let Some(device) = headers
-            .get("x-cloudroom-mac-device")
-            .and_then(|v| v.to_str().ok())
+    pub(crate) fn note_using(&self, headers: &axum::http::HeaderMap, previews: &Previews) {
+        let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+        if let Some(device) = header("x-cloudroom-mac-device")
             .filter(|d| d.len() == 32 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         {
+            // Hex, since a name can hold any character.
+            let name = header("x-cloudroom-mac-name")
+                .and_then(unhex)
+                .and_then(|name| String::from_utf8(name).ok());
+            previews.note_used(device, name.filter(|name| computer_name(name)));
             *self.using.lock().unwrap() = Some(device.to_owned());
             let healthy_paired = self
                 .devices
@@ -584,6 +598,10 @@ impl Mac {
         }
         Json(result)
     }
+    /// Whether `device` appears online (`online_devices`).
+    pub(super) fn online(&self, device: &str) -> bool {
+        (self.online_devices().iter()).any(|(id, _, _)| id == device)
+    }
     /// `device`'s computer name, if its helper sent one.
     pub(super) fn name_of(&self, device: &str) -> Option<String> {
         self.devices
@@ -609,11 +627,8 @@ impl Mac {
     }
     /// The app runs on Windows, so no helper will ever connect: refuse at once instead of waiting (#1334).
     fn unsupported(&self) -> bool {
-        self.report
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|(r, at)| r.unsupported && at.elapsed() < REPORTED)
+        (self.reports.lock().unwrap().values())
+            .any(|(r, at)| r.unsupported && at.elapsed() < REPORTED)
     }
     /// The user granted Mac access in the chat: a `kept_off` answer saved or asked before it is stale.
     fn granted(&self) {
@@ -621,20 +636,14 @@ impl Mac {
         scope.grants += 1;
         scope.saved = None;
     }
-    /// Why agents can't reach the Mac: the newest thing Core or the Mac app knows (#109).
-    fn unavailable(&self) -> String {
-        self.why_unavailable().1
+    fn kept_out(&self) -> bool {
+        (self.kept_out.lock().unwrap()).is_some_and(|at| at.elapsed() < REPORTED)
     }
-    /// The same answer, with a fixed reason for diagnostics. An agent asked, so the Mac app is asked to check too,
-    /// unless an away Mac keeps the pairing.
-    fn why_unavailable(&self) -> (&'static str, String) {
+    /// Why agents can't reach the Mac: the newest thing Core or the Mac app knows (#109), with a fixed reason for
+    /// diagnostics. An agent asked, so the Mac app is asked to check too, unless an away Mac keeps the pairing.
+    fn why_unavailable(&self, own: Option<&str>) -> (&'static str, String) {
         // A Mac checking now can't take a pairing an away Mac keeps (Marko, 2026-11-03), so it isn't asked to.
-        let kept_out = self
-            .kept_out
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() < REPORTED);
-        self.check.store(!kept_out, Ordering::Relaxed);
+        self.check.store(!self.kept_out(), Ordering::Relaxed);
         let paired_state = self.devices.lock().unwrap().values().find_map(|d| {
             d.stream
                 .as_ref()
@@ -651,20 +660,30 @@ impl Mac {
             Some((false, _)) => return ("reconnected", RECONNECTED.into()),
             None => {}
         }
-        let left = *self.left.lock().unwrap();
+        self.why_not_connected(own, true)
+    }
+    /// What the app on `own`, the thread's own computer, last reported: another computer's says nothing about it. With
+    /// none, the newest report. `paired`: whether the pairing's own past (`left`, `kept_out`) is this computer's.
+    fn why_not_connected(&self, own: Option<&str>, paired: bool) -> (&'static str, String) {
+        let kept_out = paired && self.kept_out();
+        let left = self.left.lock().unwrap().filter(|_| paired);
         let since = left.map_or(String::new(), |at| {
             format!(" (last connected {} ago)", ago(at))
         });
         // A report from before the Mac last dropped off can't know about the drop: a sleeping Mac sends none.
         let after = |at: &Instant| left.is_none_or(|left| *at > left);
-        let reported = self.report.lock().unwrap();
-        match reported.as_ref().filter(|(_, at)| at.elapsed() < REPORTED) {
+        let reports = self.reports.lock().unwrap();
+        let report = match own {
+            Some(device) => reports.get(&Some(device.to_owned())),
+            None => reports.values().max_by_key(|(_, at)| *at),
+        };
+        match report.filter(|(_, at)| at.elapsed() < REPORTED) {
             Some((AppReport { unsupported: true, .. }, _)) => ("unsupported", "Mac unavailable: the user's Cloudroom app on Windows is too old to let cloud agents use their computer. If you need it, ask them to update Cloudroom, then pick Computer access in its sidebar; otherwise continue cloud work.".into()),
             Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom on that computer: Settings → Machines → its row → Mac access (Computer access on Linux and Windows), or the Off chip at the bottom of the sidebar; otherwise continue cloud work.".into()),
             Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Machines, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
-            Some((_, at)) if after(at) && kept_out => ("paired_away", format!("Mac unavailable: this sandbox is paired with another of the user's Macs, which is away (asleep or offline){since}. It moves to the Mac the user is on once they send this thread a message from Cloudroom there. Continue cloud work meanwhile.")),
-            Some((_, at)) if after(at) => ("not_connected", format!("Mac unavailable: the user's Mac is online with Mac access on, but it isn't connected to this sandbox{since}. Cloudroom asked the Mac to reconnect; try again in a minute or two. If it still doesn't connect within a few minutes, the user can restart Cloudroom on their Mac. Continue cloud work meanwhile.")),
-            _ => left.map_or(("never_connected", UNAVAILABLE.into()), |at| ("disconnected", format!("Mac unavailable: the paired Mac disconnected {} ago. It may be asleep, offline, or have Mac access turned off. Continue cloud work and try again later.", ago(at)))),
+            Some((_, at)) if after(at) && kept_out => ("paired_away", format!("Mac unavailable: this sandbox is paired with another of the user's Macs, which is away (asleep or offline){since}. It moves to the Mac the user is on once they send this thread a message from Cloudroom there.")),
+            Some((_, at)) if after(at) => ("not_connected", format!("Mac unavailable: the user's Mac is online with Mac access on, but it isn't connected to this sandbox{since}. Cloudroom asked the Mac to reconnect. If it stays this way, the user can restart Cloudroom on their Mac.")),
+            _ => left.map_or(("never_connected", UNAVAILABLE.into()), |at| ("disconnected", format!("Mac unavailable: the paired Mac disconnected {} ago. It may be asleep, offline, or have Mac access turned off.", ago(at)))),
         }
     }
 }
@@ -689,8 +708,12 @@ fn ago(at: Instant) -> String {
     }
 }
 
+fn computer_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
+}
+
 #[derive(Debug)]
-pub struct Failure(StatusCode, String);
+pub struct Failure(pub(crate) StatusCode, pub(crate) String);
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error":self.1}))).into_response()
@@ -810,12 +833,18 @@ async fn app_report(
     State(m): State<Arc<Manager>>,
     Json(input): Json<AppReport>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if input.access.len() > 32 || input.problem.as_ref().is_some_and(|p| p.len() > 2048) {
+    if input.access.len() > 32
+        || input.problem.as_ref().is_some_and(|p| p.len() > 2048)
+        || input.device.as_ref().is_some_and(|d| d.len() != 32)
+    {
         return Err(conflict("Invalid Mac access report"));
     }
     // An agent here couldn't reach the Mac: the app checks now, as `room-cli cloud check` does (#608). Not when off.
     let check = input.access != "off" && m.mac.check.swap(false, Ordering::Relaxed);
-    *m.mac.report.lock().unwrap() = Some((input, Instant::now()));
+    let mut reports = m.mac.reports.lock().unwrap();
+    reports.retain(|_, (_, at)| at.elapsed() < REPORTED);
+    reports.insert(input.device.clone(), (input, Instant::now()));
+    drop(reports);
     // A `mac run` waiting for the helper rechecks, so a Windows report ends its wait.
     m.mac.touch();
     Ok((
@@ -833,9 +862,9 @@ async fn stream(
 ) -> Result<impl IntoResponse> {
     let (events, receiver) = mpsc::channel(64);
     let generation = m.mac.next.fetch_add(1, Ordering::Relaxed);
-    let name = input.name.as_deref().map(str::trim).filter(|name| {
-        !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
-    });
+    let name = (input.name.as_deref())
+        .map(str::trim)
+        .filter(|name| computer_name(name));
     let device = input.device;
     // Only helpers with Mac access on ask for jobs, so this computer could run this sandbox's commands (#232).
     // Keep the account-specific picker code out of URLs. Ignore legacy hardware-based query values.
@@ -1082,13 +1111,20 @@ pub(super) async fn kept_off_or(
         None => otherwise(),
     }
 }
+/// Why no computer answers, as the agent reads it.
+fn unreachable(m: &Manager) -> (&'static str, Failure) {
+    let own = m.previews.awaitable();
+    let own = own.as_ref().map(|(device, _)| device.as_str());
+    let (reason, message) = m.mac.why_unavailable(own);
+    (reason, Failure(away::code(reason), naming(m, message)))
+}
 fn refused(m: &Manager, started: Instant) -> Failure {
-    let (reason, message) = m.mac.why_unavailable();
+    let (reason, refusal) = unreachable(m);
     // For analysis only, never shown: a heuristic that can also fire during a slow reconnect or a single Mac's stalled
     // helper (#2641). Not `paired_away`, which means another Mac was turned away.
     let kept = reason == "not_connected" && m.mac.kept_by_prompting_mac(m.previews.holder_seen());
     record_refusal(m, if kept { "holder_silent" } else { reason }, started);
-    Failure(StatusCode::CONFLICT, naming(m, message))
+    refusal
 }
 /// The computer name of the Mac this sandbox is paired with, if its helper sent one.
 fn paired_name(m: &Manager) -> Option<String> {
@@ -1245,7 +1281,7 @@ async fn dispatch_job(
                 }
                 mac.check.store(true, Ordering::Relaxed);
                 record_refusal(m, "not_responding", started);
-                Failure(StatusCode::CONFLICT, naming(m, NOT_RESPONDING.into()))
+                Failure(away::AWAY, naming(m, NOT_RESPONDING.into()))
             })
             .await);
         }
@@ -1272,25 +1308,37 @@ async fn local_run(
             "This sandbox is going to sleep, so the command did not run. Try again.",
         ));
     };
+    let attempt = || run_on_mac(&m, peer, &run, &stdin, started);
+    away::settle(&m, peer, started, attempt).await
+}
+
+async fn run_on_mac(
+    m: &Arc<Manager>,
+    peer: Peer,
+    run: &Run,
+    stdin: &[u8],
+    started: Instant,
+) -> Result<Json<Value>> {
+    let mac = &m.mac;
     // Two or more computers could run it: the user picks one in the chat (#232).
-    let picked = pick::choose(&m, peer, &run).await?.unwrap_or_default();
-    let result = dispatch_job(&m, &run, &stdin, started, picked).await?;
+    let picked = pick::choose(m, peer, run).await?.unwrap_or_default();
+    let result = dispatch_job(m, run, stdin, started, picked).await?;
     if !is_loop_no_mac(&result.0) {
         return Ok(mac.named(result));
     }
     let denied_at = Instant::now();
-    let Some(asked) = pick::ask_mac_access(&m, peer, &run).await else {
+    let Some(asked) = pick::ask_mac_access(m, peer, run).await else {
         return Ok(mac.named(result));
     };
     asked?;
     mac.granted();
-    let retry = dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?;
+    let retry = dispatch_job(m, run, stdin, Instant::now(), Duration::ZERO).await?;
     // If approved from another Mac or phone within the paired helper's 2 s NO_MAC cooldown, wait it out once.
     if is_loop_no_mac(&retry.0)
         && let Some(wait) = Duration::from_millis(2200).checked_sub(denied_at.elapsed())
     {
         tokio::time::sleep(wait).await;
-        let last = dispatch_job(&m, &run, &stdin, Instant::now(), Duration::ZERO).await?;
+        let last = dispatch_job(m, run, stdin, Instant::now(), Duration::ZERO).await?;
         return Ok(mac.named(last));
     }
     Ok(mac.named(retry))
@@ -1342,27 +1390,30 @@ async fn local_status(
     ConnectInfo(peer): ConnectInfo<Peer>,
 ) -> Result<Json<Value>> {
     local_auth(&m, peer)?;
-    let mac = &m.mac;
-    let wait = match pick::kept(&m, peer).await {
-        Ok(wait) => wait,
-        Err(Failure(_, away)) => {
-            let reason = kept_off(&m).await.map_or(away, str::to_owned);
-            return Ok(Json(json!({"connected":false,"reason":reason,"mac":null})));
-        }
-    };
-    let connected = match attach(mac, wait).await {
-        Some((_, device, ..)) => mac.probe(&device, ACK).await,
-        None => false,
-    };
-    let name = paired_name(&m);
-    let mut status = if connected {
-        json!({"connected":true,"mac":name})
-    } else {
-        let reason = match kept_off(&m).await {
-            Some(why) => why.to_owned(),
-            None => naming(&m, mac.unavailable()),
+    let (mac, started) = (&m.mac, Instant::now());
+    let name = Mutex::new(None);
+    let check = || async {
+        let away = match pick::kept(&m, peer).await {
+            Err(away) => away,
+            Ok(wait) => {
+                let connected = match attach(mac, wait).await {
+                    Some((_, device, ..)) => mac.probe(&device, ACK).await,
+                    None => false,
+                };
+                *name.lock().unwrap() = paired_name(&m);
+                if connected {
+                    return Ok(());
+                }
+                unreachable(&m).1
+            }
         };
-        json!({"connected":false,"reason":reason,"mac":name})
+        Err(kept_off(&m).await.map_or(away, conflict))
+    };
+    let checked = away::settle(&m, peer, started, check).await;
+    let name = name.into_inner().unwrap();
+    let mut status = match checked {
+        Ok(()) => json!({"connected":true,"mac":name}),
+        Err(Failure(_, reason)) => json!({"connected":false,"reason":reason,"mac":name}),
     };
     // Windows runs commands in Git Bash with all four access levels.
     if let Some(os) = paired_os(&m) {
@@ -2041,12 +2092,13 @@ mod tests {
             let report = format!(r#"{{"access":"off","problem":null{extra}}}"#);
             let mac = super::Mac::default();
             let now = std::time::Instant::now();
-            *mac.report.lock().unwrap() = Some((serde_json::from_str(&report).unwrap(), now));
-            assert_eq!(mac.why_unavailable().0, reason, "{report}");
+            let reported = (serde_json::from_str(&report).unwrap(), now);
+            mac.reports.lock().unwrap().insert(None, reported);
+            assert_eq!(mac.why_unavailable(None).0, reason, "{report}");
             // #1334: only Windows skips the wait for the helper; an old report may predate a reinstall.
             assert_eq!(mac.unsupported(), !extra.is_empty(), "{report}");
             let old = now.checked_sub(super::REPORTED).unwrap();
-            mac.report.lock().unwrap().as_mut().unwrap().1 = old;
+            mac.reports.lock().unwrap().get_mut(&None).unwrap().1 = old;
             assert!(!mac.unsupported(), "{report}");
         }
         // #2641: diagnostics record `holder_silent` only for the prompting Mac holding the pairing with an old check-in.
@@ -2731,5 +2783,162 @@ mod tests {
         assert_eq!(redirect.to_string(), "redirected");
 
         let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn access_unlock_blocks_unattended_loops_and_retries_on_human_approval() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let config = pick_config();
+        let m = super::Manager::open(config.clone()).unwrap();
+        let sid = "cr_auto_unlock_test";
+        m.note(
+            sid,
+            "receipt",
+            serde_json::json!({"request_id":"auto_1_p","command":"start","state":"accepted","input":{"harness":"codex"}}),
+        )
+        .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(super::pick::UNLOCK_ASK_HEADER, "1".parse().unwrap());
+        let _stream = super::PickStream::open(m.clone(), sid.into(), &headers).unwrap();
+
+        // Unattended loop session and own-sandbox loop subagents never show an unlock card.
+        let sub_sid = "cr_sub_unlock_test";
+        m.note(
+            sub_sid,
+            "receipt",
+            serde_json::json!({"request_id":"sub_1_p","command":"start","state":"accepted","input":{"harness":"codex"}}),
+        )
+        .unwrap();
+        let _sub_stream = super::PickStream::open(m.clone(), sub_sid.into(), &headers).unwrap();
+        assert!(!m.interactive_human_turn(sid));
+        assert!(!m.interactive_human_turn(sub_sid));
+        for blocked_sid in [sid, sub_sid] {
+            let err = crate::session::history::with_unlock(
+                &m,
+                Some(blocked_sid),
+                "read another thread",
+                Some("thr_x"),
+                || async {
+                    Err(crate::session::history::ApiError::Restricted(
+                        "restricted".into(),
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, crate::session::history::ApiError::Status(403, _)),
+                "{blocked_sid}: {err:?}"
+            );
+        }
+
+        // Phone PWA UUID prompt marks the loop session interactive.
+        m.note(
+            sid,
+            "receipt",
+            serde_json::json!({"request_id":"11111111-2222-3333-4444-555555555555","command":"prompt","state":"accepted","input":{}}),
+        )
+        .unwrap();
+        assert!(m.interactive_human_turn(sid));
+
+        // Interactive approval retries the blocked call once and succeeds.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let m_bg = m.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                let records = m_bg.records(sid, 0).await.unwrap();
+                if let Some(id) = records
+                    .iter()
+                    .rev()
+                    .find(|r| r.kind == "access_unlock_request" && r.data["state"] == "open")
+                    .and_then(|r| r.data["id"].as_str())
+                {
+                    m_bg.mac.pick.ask_sent(id);
+                    assert!(m_bg.mac.pick.answer_for_test(sid, id, true));
+                    break;
+                }
+            }
+        });
+        let value = crate::session::history::with_unlock(
+            &m,
+            Some(sid),
+            "read another thread",
+            Some("thr_x"),
+            || {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err(crate::session::history::ApiError::Restricted(
+                            "restricted".into(),
+                        ))
+                    } else {
+                        Ok(serde_json::json!({"ok": true}))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    // A child a loop run spawned (`cr_sub_*`, own sandbox) shows no unlock card until a person prompts it (#5005).
+    #[tokio::test]
+    async fn access_unlock_waits_for_a_person_in_agent_started_threads() {
+        let config = pick_config();
+        let m = super::Manager::open(config.clone()).unwrap();
+        let sid = "cr_sub_0123456789abcdef0123456789abcdef";
+        for (request, command) in [
+            ("sub_0123456789abcdef0123456789abcdef", "start"),
+            ("sub_0123456789abcdef0123456789abcdef_p", "prompt"),
+        ] {
+            let receipt = serde_json::json!({"request_id":request,"command":command,"state":"accepted","input":{"harness":"codex"}});
+            m.note(sid, "receipt", receipt).unwrap();
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(super::pick::UNLOCK_ASK_HEADER, "1".parse().unwrap());
+        let _stream = super::PickStream::open(m.clone(), sid.into(), &headers).unwrap();
+        let asked = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::pick::ask_access_unlock(&m, sid, "deploy", Some("unlock me")),
+        )
+        .await;
+        let cards = m.records(sid, 0).await.unwrap();
+        assert!(
+            matches!(asked, Ok(None)) && !cards.iter().any(|r| r.kind == "access_unlock_request"),
+            "an unprompted child opened an unlock card"
+        );
+        // The user's own message makes it interactive, as in a loop thread.
+        let receipt = serde_json::json!({"request_id":"app_0123456789ab_1","command":"prompt","state":"accepted","input":{}});
+        m.note(sid, "receipt", receipt).unwrap();
+        assert!(m.interactive_human_turn(sid) && !m.unattended_loop(sid));
+        // A first message keeps its `first_`/`fork_` ID; only the app's mark (`x-cloudroom-person`) on one the user typed
+        // in a thread they made counts: an agent's launch, child or fork has none.
+        for (sid, request, command, person) in [
+            ("cr_launch_a", "launch_a_p", "prompt", false),
+            ("cr_child_start", "first_thr_child", "prompt", false),
+            ("cr_teleport_fork_agent", "fork_thr_agent", "rewind", false),
+            ("cr_teleport_fork_user", "fork_thr_user", "rewind", true),
+        ] {
+            let start = serde_json::json!({"request_id":sid,"command":"start","state":"accepted","input":{}});
+            let input = if person {
+                serde_json::json!({"person":true})
+            } else {
+                serde_json::json!({})
+            };
+            let receipt = serde_json::json!({"request_id":request,"command":command,"state":"accepted","input":input});
+            m.note(sid, "receipt", start).unwrap();
+            m.note(sid, "receipt", receipt).unwrap();
+            assert_eq!(m.interactive_human_turn(sid), person, "{sid}");
+        }
+        std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 }

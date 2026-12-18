@@ -15,7 +15,7 @@ import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommand
 
 export interface QueueHooks {
   deliver: (threadId: string) => Promise<void>;
-  send: (thread: Thread, payload: SendMessageRequest) => Promise<SendMessageResponse>;
+  send: (thread: Thread, payload: SendMessageRequest, options?: { skipPluginMentionResolution?: boolean }) => Promise<SendMessageResponse>;
   control: (threadId: string, action: "stop" | "resume", offline?: boolean) => Promise<void>;
 }
 
@@ -130,7 +130,8 @@ export class CloudQueue {
     const stored = effectivePrompt(this.rt.host.db, thread.id, current.id, true);
     const revision = Number(stored.revision ?? 1);
     const expectedRevision = payload.expectedUpdatedAt - current.createdAt + 1;
-    const parsed = promptPayload(payload.input, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning: stored.reasoning ?? saved.reasoning, service_tier: stored.service_tier ?? "default" };
     const id = appRequestId(await this.rt.me(), `qe_${createHash("sha256").update(JSON.stringify([thread.id, input])).digest("hex").slice(0, 60)}`);
     const previous = command(this.rt.host.db, id);
@@ -227,7 +228,7 @@ export class CloudQueue {
     if (active) {
       const capabilities = await this.rt.queueCapabilities(saved);
       if (feature(capabilities, "steer") && feature(capabilities, "queue_cancel") && harnessProfile(capabilities, thread.providerId)?.steer !== false) {
-        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true });
+        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true }, { skipPluginMentionResolution: true });
         await this.cancelQueued(thread, queuedMessageId).catch(() => {});
         return { ok: true, delivery: "sent" };
       }

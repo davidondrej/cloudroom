@@ -1742,6 +1742,7 @@ function TimelineRowView({
   const errorRow =
     row.kind === "system" && row.systemKind === "error" ? row : null;
   const planLimitSwitch = errorRow?.planLimitSwitch;
+  const creditsTitle = errorRow?.usageCreditsRequired ? errorRow.title : undefined;
   if (
     row.kind === "system" &&
     row.systemKind === "error" &&
@@ -1749,6 +1750,7 @@ function TimelineRowView({
   ) {
     return (
       <PlanLimitAccountSwitchedRow
+        creditsTitle={creditsTitle}
         switched={row.planLimitAccountSwitch}
         detail={row.detail ?? row.title}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
@@ -1798,6 +1800,7 @@ function TimelineRowView({
   if (row.id === latestPlanLimitRowId) {
     return (
       <PlanLimitRow
+        creditsTitle={creditsTitle}
         rowId={row.id}
         rowAt={row.createdAt}
         threadId={row.threadId}
@@ -1813,6 +1816,7 @@ function TimelineRowView({
   if (planLimitSwitch) {
     return (
       <PlanLimitSwitchedRow
+        creditsTitle={creditsTitle}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
         detail={errorRow?.detail ?? errorRow?.title}
@@ -1820,9 +1824,10 @@ function TimelineRowView({
       />
     );
   }
-  if (errorRow?.planLimit || errorRow?.refusal) {
+  if (errorRow?.planLimit || errorRow?.refusal || errorRow?.usageCreditsRequired) {
     return (
       <PlanLimitPastRow
+        creditsTitle={creditsTitle}
         provider={errorRow.planLimitProvider}
         rowAt={row.createdAt}
         refusal={errorRow.refusal}

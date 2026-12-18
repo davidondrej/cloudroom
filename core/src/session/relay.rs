@@ -258,7 +258,21 @@ pub(super) async fn command(
     };
     let body = json!({"action":action,"thread":id,"text":text,"request_id":request,"label":other,"parent":to_parent});
     let failed = start_error(m, caller, id).filter(|_| action != "archive");
-    let mut answer = match api.post_waking("relay", &body).await {
+    let unlock_session = (!(shared && !up)).then_some(caller);
+    let unlock_action = match action {
+        "stop" => "stop another thread",
+        "archive" => "archive another thread",
+        _ => "message another thread",
+    };
+    let mut answer = match super::history::with_unlock(
+        m,
+        unlock_session,
+        unlock_action,
+        Some(id),
+        || api.post_waking("relay", &body),
+    )
+    .await
+    {
         // The website may not know a child that just started yet (#317).
         Err(ApiError::Status(404, _)) if starting(m, caller, true).iter().any(|c| c == id) => {
             let why = waiting_start(m, caller, id).map(|why| format!("{why} Retry later."));
@@ -1277,7 +1291,14 @@ async fn drive_start(
         if m.is_stopping() || !still_pending(&m, &session, &request) {
             break None;
         }
-        let answer = api.post_waking("child", &body).await;
+        let answer = super::history::with_unlock(
+            &m,
+            Some(&session),
+            "start a thread in another project",
+            body["project"].as_str(),
+            || api.post_waking("child", &body),
+        )
+        .await;
         {
             let mut failing = STARTS_FAILING.lock().unwrap();
             *failing = match &answer {

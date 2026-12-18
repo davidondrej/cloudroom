@@ -107,6 +107,8 @@ export function splitNoCapacityReply(
   return { model: words.join(" "), rest: rest.join("\n").trim() };
 }
 
+export const fableCreditsTitle = (text: string) =>
+  text.match(/^\s*(?:API Error:\s*)?(Fable \d+(?:\.\d+)* requires usage credits\.)/u)?.[1];
 const CORE_PLAN_LIMIT = "plan limit (not Cloudroom's).";
 /** How Core's error for Antigravity's quota notice starts (core/src/runtime/antigravity.rs `QUOTA_USED_UP`, #2598). */
 export const ANTIGRAVITY_QUOTA_USED_UP =
@@ -137,7 +139,7 @@ export const HIDDEN_OPERATIONS: ReadonlySet<string> = new Set<string>([
   "storage_recovered",
 ]);
 
-const ERROR_CATEGORY_TITLES: Record<ProviderErrorCategory, string> = {
+export const ERROR_CATEGORY_TITLES: Record<ProviderErrorCategory, string> = {
   "active-turn-not-steerable": "Turn is not steerable",
   "bad-request": "Provider rejected request",
   billing: "Provider billing issue",
@@ -366,6 +368,13 @@ export function buildErrorRow(
   const rawMessage = event.message || "Error event";
   const rawDetail =
     event.detail && event.detail !== event.message ? event.detail : null;
+  // Older Core wrapped Claude's credits-only model errors as plan limits.
+  const providerMessage = (
+    rawMessage.startsWith(`Claude's ${CORE_PLAN_LIMIT}`)
+      ? rawMessage.split("Claude said: ")[1]
+      : rawDetail ?? rawMessage
+  )?.trimStart().replace(/^API Error:\s*/u, "");
+  const creditsTitle = providerMessage && fableCreditsTitle(providerMessage);
   const providerErrorInfo =
     event.type === "provider/error"
       ? event.errorInfo
@@ -421,7 +430,10 @@ export function buildErrorRow(
         title = rawMessage;
         detail = detailBeyondTitle(rawDetail, rawMessage);
       }
-      if (title.length > MAX_ERROR_TITLE_LENGTH) {
+      if (creditsTitle && providerMessage) {
+        title = creditsTitle;
+        detail = detailBeyondTitle(providerMessage, title);
+      } else if (title.length > MAX_ERROR_TITLE_LENGTH) {
         detail = detail === null ? title : `${title}\n\n${detail}`;
         title = event.type === "provider/error" ? "Provider error" : "System error";
       }
@@ -431,6 +443,7 @@ export function buildErrorRow(
   const combinedText = `${rawMessage}\n${rawDetail ?? ""}`;
   const planLimit =
     !isReconnect &&
+    !creditsTitle &&
     (providerErrorInfo?.category === "rate-limit" ||
       combinedText.includes(CORE_PLAN_LIMIT) ||
       // Core's own error, so it stays a limit row after the thread switches away from Antigravity.
@@ -455,6 +468,7 @@ export function buildErrorRow(
     detail,
     status: isReconnect ? null : "error",
     ...(planLimit ? { planLimit: true } : {}),
+    ...(!isReconnect && creditsTitle ? { usageCreditsRequired: true } : {}),
     ...(refusal ? { refusal: true } : {}),
   };
 }

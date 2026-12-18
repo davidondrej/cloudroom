@@ -4,6 +4,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNull,
   lt,
@@ -12,13 +13,14 @@ import {
 } from "drizzle-orm";
 import {
   events,
-  findStoredEventRow,
   type DbConnection,
   type DbQueryConnection,
   type ThreadHistoryStore,
 } from "@cloudroom/db";
 import { loadMergedJournalEventRows } from "./history-timeline.js";
 import {
+  THREAD_CONTEXT_CLEAR_OPERATION,
+  THREAD_EDIT_MESSAGE_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_IMPORT_OPERATION,
   THREAD_TELEPORT_LOCAL_OPERATION,
@@ -163,26 +165,147 @@ export const transcriptMarkdown = (
 
 const switchMetadataSchema = z.object({ seed: z.array(promptInputSchema), carried: z.literal(true).optional() });
 
+function seedCarrierCondition(seed: readonly PromptInput[]) {
+  const first = seed[0];
+  if (!first) return null;
+  const visibility =
+    first.visibility === "agent-only"
+      ? sql` AND json_extract(value, '$.visibility') = 'agent-only'`
+      : sql``;
+  if (first.type === "text") {
+    return sql`EXISTS (SELECT 1 FROM json_each(${events.data}, '$.input') WHERE json_extract(value, '$.type') = 'text' AND json_extract(value, '$.text') = ${first.text}${visibility})`;
+  }
+  if (first.type === "localFile" || first.type === "localImage") {
+    return sql`EXISTS (SELECT 1 FROM json_each(${events.data}, '$.input') WHERE json_extract(value, '$.type') = ${first.type} AND json_extract(value, '$.path') = ${first.path}${visibility})`;
+  }
+  return sql`EXISTS (SELECT 1 FROM json_each(${events.data}, '$.input') WHERE json_extract(value, '$.type') = 'image' AND json_extract(value, '$.url') = ${first.url}${visibility})`;
+}
+
 /**
  * After a harness switch (ADR 0211) or a text-only chat import, the first turn carries the earlier conversation as
- * agent-only input, saved on that event. It stays pending until a turn starts after it. Forked imports carry no seed.
+ * agent-only input, saved on that event. It stays pending until a turn after it completes, is in flight, or the
+ * provider accepts a request that carried it — never after a context clear, a newer switch, or a completed message
+ * edit. Forked imports carry no seed.
  */
 export function pendingHarnessSwitchSeed(
   db: DbQueryConnection,
   threadId: string,
-): { input: PromptInput[]; requestSequence: number; carried?: true } | null {
-  const seed = latestOperationSeed(db, threadId, [
-    THREAD_HARNESS_SWITCH_OPERATION,
-    THREAD_IMPORT_OPERATION,
-  ]);
-  return seed &&
-    !findStoredEventRow(db, {
-      threadId,
-      type: "turn/started",
-      afterSequence: seed.requestSequence,
-    })
-    ? seed
-    : null;
+  clearedSequence?: number,
+): {
+  input: PromptInput[];
+  requestSequence: number;
+  carried?: true;
+  retryChainRequestId?: string;
+} | null {
+  const row = db
+    .select({ sequence: events.sequence, data: events.data })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, threadId),
+        eq(events.type, "system/operation"),
+        or(
+          inArray(sql`json_extract(${events.data}, '$.operation')`, [
+            THREAD_HARNESS_SWITCH_OPERATION,
+            THREAD_IMPORT_OPERATION,
+          ]),
+          and(
+            inArray(sql`json_extract(${events.data}, '$.operation')`, [
+              THREAD_CONTEXT_CLEAR_OPERATION,
+              THREAD_EDIT_MESSAGE_OPERATION,
+            ]),
+            sql`json_extract(${events.data}, '$.status') = 'completed'`,
+          ),
+        ),
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  if (!row) return null;
+  if (clearedSequence !== undefined && row.sequence <= clearedSequence) {
+    return null;
+  }
+  const eventData = JSON.parse(row.data) as {
+    operation?: unknown;
+    metadata?: unknown;
+  };
+  if (
+    eventData.operation !== THREAD_HARNESS_SWITCH_OPERATION &&
+    eventData.operation !== THREAD_IMPORT_OPERATION
+  ) {
+    return null;
+  }
+  const parsed = switchMetadataSchema.safeParse(eventData.metadata);
+  if (!parsed.success || parsed.data.seed.length === 0) return null;
+  const seed = {
+    input: parsed.data.seed,
+    requestSequence: row.sequence,
+    ...(parsed.data.carried ? { carried: true as const } : {}),
+  };
+  const settledOrInFlight = db
+    .select({ sequence: events.sequence })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, threadId),
+        inArray(events.type, ["turn/completed", "turn/started"]),
+        gt(events.sequence, seed.requestSequence),
+        isNull(events.parentToolCallId),
+        or(
+          and(
+            eq(events.type, "turn/completed"),
+            sql`json_extract(${events.data}, '$.status') = 'completed'`,
+          ),
+          and(
+            eq(events.type, "turn/started"),
+            sql`(${events.turnId} IS NULL OR NOT EXISTS (
+              SELECT 1 FROM events AS completed
+              WHERE completed.thread_id = events.thread_id
+                AND completed.turn_id = events.turn_id
+                AND completed.type = 'turn/completed'
+                AND completed.sequence > events.sequence
+            ))`,
+          ),
+        ),
+      ),
+    )
+    .limit(1)
+    .get();
+  if (settledOrInFlight) return null;
+  const carrierFilter = seedCarrierCondition(seed.input);
+  if (carrierFilter) {
+    const carriers = db
+      .select({
+        chain: sql<
+          string | null
+        >`coalesce(json_extract(${events.data}, '$.retryOfRequestId'), json_extract(${events.data}, '$.requestId'))`,
+        accepted: sql<number>`EXISTS (
+          SELECT 1 FROM events AS acc
+          WHERE acc.thread_id = events.thread_id
+            AND acc.type = 'turn/input/accepted'
+            AND acc.sequence > events.sequence
+            AND json_extract(acc.data, '$.clientRequestId') = json_extract(events.data, '$.requestId')
+        )`,
+      })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, threadId),
+          eq(events.type, "client/turn/requested"),
+          gt(events.sequence, seed.requestSequence),
+          carrierFilter,
+        ),
+      )
+      .orderBy(desc(events.sequence))
+      .all();
+    if (carriers.some((row) => row.accepted === 1)) return null;
+    const latestChain = carriers[0]?.chain;
+    if (latestChain) {
+      return { ...seed, retryChainRequestId: latestChain };
+    }
+  }
+  return seed;
 }
 
 /** The agent-only seed saved on the newest of these operations' events. */
@@ -221,16 +344,45 @@ export const MISSING_SESSION_ERROR = /\bno rollout found for thread id\b/i;
 /** Antigravity's 24 MiB per-request inline media limit (`mediaresolve`), which permanently poisons that native session. */
 export const ANTIGRAVITY_MEDIA_BUDGET_ERROR = /\brequest inline media budget exceeded\b/i;
 
+/** Sequence of the latest completed harness switch, context clear, or message edit, which starts a fresh provider session. */
+export function latestSessionResetSequence(
+  db: DbQueryConnection,
+  threadId: string,
+): number {
+  return (
+    db
+      .select({ sequence: events.sequence })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, threadId),
+          eq(events.type, "system/operation"),
+          inArray(sql`json_extract(${events.data}, '$.operation')`, [
+            THREAD_HARNESS_SWITCH_OPERATION,
+            THREAD_CONTEXT_CLEAR_OPERATION,
+            THREAD_EDIT_MESSAGE_OPERATION,
+          ]),
+          sql`json_extract(${events.data}, '$.status') = 'completed'`,
+        ),
+      )
+      .orderBy(desc(events.sequence))
+      .limit(1)
+      .get()?.sequence ?? 0
+  );
+}
+
 /**
- * Whether a native session may hold history this transcript lacks (tool output, reasoning): it ran a turn, which is
- * when Codex saves it, or the thread came from a fork, a native import, a native edit fork or a Teleport.
+ * Whether a native session may hold history this transcript lacks (tool output, reasoning): it ran a turn that
+ * did not fail empty, or this session came from a fork, a native import, a native edit fork, or a Teleport since
+ * the last harness switch, context clear, or message edit.
  */
 export function sessionMayHoldHistory(
   db: DbQueryConnection,
   thread: Pick<Thread, "id" | "originKind">,
   providerThreadId: string,
 ): boolean {
-  if (thread.originKind === "fork") return true;
+  const reset = latestSessionResetSequence(db, thread.id);
+  if (reset === 0 && thread.originKind === "fork") return true;
   const row = db
     .select({ sequence: events.sequence })
     .from(events)
@@ -238,11 +390,31 @@ export function sessionMayHoldHistory(
       and(
         eq(events.threadId, thread.id),
         // Both types up front, so SQLite seeks events_thread_type_sequence_idx instead of reading the whole thread.
+        // Inclusive of `reset` so a native edit fork's own `replacementProviderThreadId` at `reset` is preserved.
         inArray(events.type, ["turn/started", "system/operation"]),
+        gte(events.sequence, reset),
         or(
           and(
             eq(events.type, "turn/started"),
             eq(events.providerThreadId, providerThreadId),
+            sql`(
+              ${events.turnId} IS NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM events AS completed
+                WHERE completed.thread_id = events.thread_id
+                  AND completed.turn_id = events.turn_id
+                  AND completed.type = 'turn/completed'
+                  AND completed.sequence > events.sequence
+                  AND json_extract(completed.data, '$.status') = 'failed'
+              )
+              OR EXISTS (
+                SELECT 1 FROM events AS item
+                WHERE item.thread_id = events.thread_id
+                  AND item.turn_id = events.turn_id
+                  AND item.type IN ('item/started', 'item/completed')
+                  AND item.sequence > events.sequence
+              )
+            )`,
           ),
           and(
             eq(events.type, "system/operation"),

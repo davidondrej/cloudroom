@@ -61,7 +61,7 @@ export class CloudTransfers {
       // Teleported threads get their own sandbox too; this wakes it for the transfer.
       const coreUrl = SANDBOX_PREFIX + sandbox;
       if (threadId) this.rt.state(threadId).teleportUrl = coreUrl;
-      return this.rt.client({ coreUrl } as Binding, true, trigger);
+      return this.rt.client({ coreUrl, threadId } as Binding, true, trigger);
     }
     const connection = await this.rt.connection();
     const saved = threadId ? binding(this.rt.host.db, threadId) : null;

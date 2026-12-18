@@ -134,7 +134,7 @@ function piUserText(line: Line): string | null {
   return line.type === "message" && line.message?.role === "user" ? contentText(line.message.content) : null;
 }
 
-export function hermesSessions(): Found[] {
+export function hermesSessions({ exists }: FileScan): Found[] {
   const path = hermesDb();
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {
@@ -150,7 +150,7 @@ export function hermesSessions(): Found[] {
     return compact(rows.map((row): Found | null => {
       const first = hermesText(row.first);
       if (!first || row.lastAt === null) return null;
-      const cwd = row.cwd && existsSync(row.cwd) ? row.cwd : homedir();
+      const cwd = row.cwd && exists(row.cwd) ? row.cwd : homedir();
       return { harness: "acp-hermes-agent", id: row.id, title: shorten(row.title || first), cwd, updatedAt: row.lastAt * 1000, path };
     }));
   });
@@ -219,7 +219,7 @@ function t3ReadError(error: unknown): string {
   return "Cloudroom couldn’t read your T3 Code chats. Check that T3 Code can open them.";
 }
 
-export function scanT3(deps: AppDeps, includeSessions: boolean): { sessions: Found[]; claimed: string[]; error?: string } {
+export function scanT3(deps: AppDeps, includeSessions: boolean, exists: FileScan["exists"]): { sessions: Found[]; claimed: string[]; error?: string } {
   const dir = join(process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "userdata");
   try {
     // T3 upgrades by copying state.sqlite. Its old copy can still contain chats deleted since then.
@@ -232,7 +232,7 @@ export function scanT3(deps: AppDeps, includeSessions: boolean): { sessions: Fou
         ${legacy ? "" : `UNION ALL SELECT json_extract(payload_json, '$.driver'), json_extract(payload_json, '$.nativeThreadRef.nativeId') FROM orchestration_v2_projection_provider_threads`}
       `).all() as { driver: string | null; id: string | null }[];
       const claimed = rows.flatMap(({ driver, id }) => (driver && id && T3_HARNESSES[driver] ? [`${T3_HARNESSES[driver]}:${id}`] : []));
-      return { sessions: includeSessions ? t3Sessions(db, path, legacy) : [], claimed };
+      return { sessions: includeSessions ? t3Sessions(db, path, legacy, exists) : [], claimed };
     }, T3_READ_OPTIONS);
   } catch (error) {
     deps.logger.warn({ error }, "T3 Code chat scan failed");
@@ -240,7 +240,7 @@ export function scanT3(deps: AppDeps, includeSessions: boolean): { sessions: Fou
   }
 }
 
-function t3Sessions(db: Database.Database, path: string, legacy: boolean): Found[] {
+function t3Sessions(db: Database.Database, path: string, legacy: boolean, exists: FileScan["exists"]): Found[] {
   const first = (table: string, text: string) => `(SELECT ${text} FROM ${table} m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at, m.message_id LIMIT 1)`;
   const rows = db.prepare(legacy ? `
     SELECT t.thread_id AS id, t.title, t.updated_at AS updatedAt, p.workspace_root AS root,
@@ -271,7 +271,7 @@ function t3Sessions(db: Database.Database, path: string, legacy: boolean): Found
     if (!first || Number.isNaN(updatedAt)) return null;
     const [driver, nativeId] = row.driver ? [row.driver, row.nativeId] : [row.legacyDriver, row.legacyNativeId];
     const harness = driver ? T3_HARNESSES[driver] : undefined;
-    const moved = row.worktree !== null && !existsSync(row.worktree);
+    const moved = row.worktree !== null && !exists(row.worktree);
     const native = harness ? { harness, ...(nativeId ? { id: nativeId } : {}), ...(moved ? { moved } : {}) } : undefined;
     return { harness: "t3code", id: row.id, title: shorten(row.title || first), cwd: moved ? row.root : row.worktree ?? row.root, updatedAt, path, ...(native ? { native } : {}) };
   }));
@@ -322,7 +322,7 @@ function conductorSql(db: Database.Database) {
   };
 }
 
-export function conductorSessions(): Found[] {
+export function conductorSessions({ exists }: FileScan): Found[] {
   const path = conductorDb();
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {
@@ -345,9 +345,9 @@ export function conductorSessions(): Found[] {
       const first = conductorUserText(row.first);
       const updatedAt = conductorTime(row.lastAt);
       if (!first || updatedAt === null || sessions.has(row.id)) continue;
-      const base = row.root && existsSync(row.root) ? row.root : null;
+      const base = row.root && exists(row.root) ? row.root : null;
       const worktree = [row.worktree, row.repo && row.dir && join(root, "workspaces", row.repo, row.dir), base && row.dir && join(base, ".conductor", row.dir)]
-        .find((dir): dir is string => typeof dir === "string" && existsSync(dir));
+        .find((dir): dir is string => typeof dir === "string" && exists(dir));
       const repo = row.root ?? row.repo;
       if (worktree && !base && repo && !orphans.has(repo)) orphans.set(repo, worktree);
       const home = base ?? (repo ? orphans.get(repo) : undefined);

@@ -62,7 +62,7 @@ import {
   type SandboxWakeTrigger,
 } from "./sandboxes.js";
 import { CloudSecrets } from "./secrets.js";
-import { binding, command, coreInUse, saveBinding, type Binding } from "./store.js";
+import { binding, command, coreInUse, saveBinding, saveSlowStartTold, type Binding } from "./store.js";
 import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 
 /** Unified per-thread ephemeral runtime state. */
@@ -262,7 +262,7 @@ export class CloudRuntime implements SyncHost {
   /** A start that went through, a retry, an archive or a removal starts the "not started" clocks over (#865, ADR
    *  20261128-121637). */
   resetStartClocks(threadId: string): void {
-    const entry = this.peek(threadId);
+    const entry = this.peek(threadId); saveSlowStartTold(this.host.db, threadId, null);
     if (entry) Object.assign(entry, { refusedSince: undefined, unstartedSince: undefined, slowStartTold: false });
   }
 
@@ -507,12 +507,12 @@ export class CloudRuntime implements SyncHost {
       // A sandbox archived while one of its threads is active comes back only for an Undo here whose restore didn't land.
       // Any other archive (its agent's, another computer's, one the list is still applying) wins, and the list brings it
       // here (#2246).
-      const found = await this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent).catch(async (error: unknown) => {
+      const found = await this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent, saved?.threadId).catch(async (error: unknown) => {
         if (!(error instanceof CloudroomError && error.code === "sandbox_archived") || !coreInUse(this.host.db, SANDBOX_PREFIX + sandbox)) throw error;
         const undo = this.peek(sandbox)?.undo;
         if (!undo || this.host.getThread(undo)?.archivedAt !== null) { this.sync.changed(); throw error; }
         await this.hooks.restore?.(undo, true);
-        return this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent);
+        return this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent, saved?.threadId);
       });
       if (!found) throw new SandboxAsleep();
       return found;

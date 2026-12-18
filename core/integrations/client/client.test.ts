@@ -272,8 +272,8 @@ test("never forwards either credential to a redirect destination", async (t) => 
 test("routes commands, preserves caller request IDs, and never treats acceptance as completion", async (t) => {
   const prompts: unknown[] = [];
   const service = await fixture((req, res, body) => {
-    const sender = req.headers["x-cloudroom-sender"];
-    if (req.url?.endsWith("/prompts")) prompts.push(sender ? { ...body, sender } : body);
+    const sender = req.headers["x-cloudroom-sender"], person = req.headers["x-cloudroom-person"];
+    if (req.url?.endsWith("/prompts")) prompts.push({ ...body, ...(sender ? { sender } : {}), ...(person ? { person } : {}) });
     const command =
       req.url === "/v1/sessions"
         ? "start"
@@ -302,16 +302,20 @@ test("routes commands, preserves caller request IDs, and never treats acceptance
   assert.equal(accepted.saving, "pending");
   await service.client.prompt("s1", "message_1", "hello");
   await service.client.prompt("s1", "message_1", "hello");
+  await service.client.prompt("s1", "first_thr_a", "typed", undefined, { person: true });
   await service.client.prompt("s1", "odd", "x", undefined, { sender: "thr_🟠" });
   await service.client.prompt("s1", "level", "next", "high", { sender: "thr_a" });
   await service.client.interrupt("s1", "stop_1", "message_1");
   await service.client.close("s1", "close_1");
   assert.deepEqual(prompts[0], { request_id: "message_1", text: "hello" });
+  // The first message the user typed in a thread they made keeps its ID; a header says it is theirs (#5005).
+  assert.deepEqual(prompts[2], { request_id: "first_thr_a", text: "typed", person: "1" });
   // Another thread's tell names its sender in a header (#2633); a user's prompt doesn't.
   assert.deepEqual(prompts.at(-1), { request_id: "level", text: "next", reasoning: "high", sender: "thr_a" });
   assert.deepEqual(prompts.at(-2), { request_id: "odd", text: "x" }, "a sender that isn't a thread ID sends no header");
   assert.deepEqual(service.requests, [
     "POST /v1/sessions",
+    "POST /v1/sessions/s1/prompts",
     "POST /v1/sessions/s1/prompts",
     "POST /v1/sessions/s1/prompts",
     "POST /v1/sessions/s1/prompts",
@@ -324,7 +328,7 @@ test("routes commands, preserves caller request IDs, and never treats acceptance
 test("posts edit, cancel, steer, compact, rewind, and freeze commands", async (t) => {
   const bodies: object[] = [];
   const service = await fixture((req, res, body) => {
-    bodies.push({ url: req.url, ...body });
+    bodies.push({ url: req.url, ...body, ...(req.headers["x-cloudroom-person"] ? { person: req.headers["x-cloudroom-person"] } : {}) });
     // Core answers a freeze with 200, not a command's 202 (#1554).
     if (req.url?.endsWith("/freeze"))
       return sendJson(res, { frozen: true }, 200);
@@ -341,6 +345,7 @@ test("posts edit, cancel, steer, compact, rewind, and freeze commands", async (t
   await service.client.compact("s1", "k1");
   await service.client.rewind("s1", "r1", "turn-1");
   await service.client.freeze("s1", "f1");
+  await service.client.rewind("s1", "fork_thr_a", "turn-1", undefined, { request_id: "first_thr_a", text: "typed" }, true, true);
   assert.deepEqual(service.requests, [
     "POST /v1/sessions/s1/edit",
     "POST /v1/sessions/s1/cancel",
@@ -348,10 +353,13 @@ test("posts edit, cancel, steer, compact, rewind, and freeze commands", async (t
     "POST /v1/sessions/s1/compact",
     "POST /v1/sessions/s1/rewind",
     "POST /v1/sessions/s1/freeze",
+    "POST /v1/sessions/s1/rewind",
   ]);
   assert.equal((bodies[0] as { expected_revision?: number }).expected_revision, 1);
   assert.equal((bodies[2] as { text?: string }).text, "turn left");
   assert.equal((bodies[4] as { before?: string }).before, "turn-1");
+  assert.equal((bodies[4] as { person?: string }).person, undefined);
+  assert.equal((bodies[6] as { person?: string }).person, "1");
 });
 
 test("rejects invalid requests before network access", async (t) => {

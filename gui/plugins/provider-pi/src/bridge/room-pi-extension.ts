@@ -1090,8 +1090,6 @@ export default function bbExtension(pi) {
         ctx?.hasPendingMessages?.() === true,
       )
     ) {
-      consecutiveLengthContinues += 1;
-      continuing = true;
       try {
         await pi.sendMessage(
           {
@@ -1101,11 +1099,23 @@ export default function bbExtension(pi) {
           },
           { deliverAs: "followUp" },
         );
+        consecutiveLengthContinues += 1;
+        continuing = true;
       } catch {
         continuing = false;
       }
     } else {
-      consecutiveLengthContinues = 0;
+      const messages = Array.isArray(event?.messages) ? event.messages : [];
+      let lastStopReason;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === "assistant") {
+          lastStopReason = messages[i].stopReason;
+          break;
+        }
+      }
+      if (lastStopReason === "stop") {
+        consecutiveLengthContinues = 0;
+      }
     }
     writeLine(CHILD_TO_BRIDGE_FD, {
       kind: "agent-end-leaf",

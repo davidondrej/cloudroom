@@ -142,6 +142,7 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   setEnvironmentSelectionValue: StringSelectionSetter;
   clearReuseEnvironment: ClearSelectionHandler;
   activeModel: AvailableModel | undefined;
+  catalogModels: readonly AvailableModel[];
   modelOptions: ModelPickerOption[];
   moreModelOptions: ModelPickerOption[];
   isLoadingModels: boolean;
@@ -683,6 +684,14 @@ export function useThreadCreationOptions(
     return supportByProvider;
   }, [providers]);
   const serviceTierFastLabel = fastServiceTierLabel(selectedProviderInfo);
+
+  const catalogModels = useMemo(
+    () => [
+      ...(cloudModels ?? hostModels ?? []),
+      ...(cloudModels ? [] : (executionOptionsQuery.data?.selectedOnlyModels ?? [])),
+    ],
+    [cloudModels, hostModels, executionOptionsQuery.data?.selectedOnlyModels],
+  );
 
   const {
     selectedModel,
@@ -1241,6 +1250,7 @@ export function useThreadCreationOptions(
     setEnvironmentSelectionValue,
     clearReuseEnvironment,
     activeModel,
+    catalogModels,
     modelOptions,
     moreModelOptions,
     isLoadingModels,

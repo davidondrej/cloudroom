@@ -664,7 +664,8 @@ impl Manager {
                 | runtime::Kind::Kimi
                 | runtime::Kind::Antigravity
                 | runtime::Kind::OpenClaw
-                | runtime::Kind::AgentZero => {
+                | runtime::Kind::AgentZero
+                | runtime::Kind::Omp => {
                     let capabilities = runtime::cursor::capabilities(*kind);
                     for (key, value) in capabilities.as_object().unwrap() {
                         harness[key] = value.clone();
@@ -678,6 +679,7 @@ impl Manager {
                         runtime::Kind::Antigravity => runtime::antigravity::LEVELS,
                         runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS,
                         runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS,
+                        runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS,
                         _ => runtime::PI_REASONING_LEVELS,
                     });
                     // Cursor and OpenCode open images from the attached path; fx gets them inline.
@@ -812,6 +814,7 @@ impl Manager {
                     | runtime::Kind::Kimi
                     | runtime::Kind::OpenClaw
                     | runtime::Kind::AgentZero
+                    | runtime::Kind::Omp
             ) && session.reasoning.as_deref() != Some(reasoning)
             {
                 return Err(Error::Conflict("invalid reasoning effort"));

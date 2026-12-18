@@ -21,11 +21,23 @@ export class PluginSettingsValidationError extends Error {
   }
 }
 
+export interface PluginSettingsView {
+  schema: Record<string, PublicPluginSettingDescriptor>;
+  values: Record<string, unknown>;
+}
+
+interface SettingsContext {
+  db: DbConnection;
+  dataDir: string;
+  pluginId: string;
+  descriptors: PluginSettingDescriptors;
+}
+
 export function pluginSecretsDir(dataDir: string, pluginId: string): string {
   return join(dataDir, "plugins", pluginId, "secrets");
 }
 
-function secretFilePath(
+function resolveSecretPath(
   dataDir: string,
   pluginId: string,
   key: string,
@@ -33,8 +45,23 @@ function secretFilePath(
   return join(pluginSecretsDir(dataDir, pluginId), key);
 }
 
-function isSecret(descriptor: PluginSettingDescriptor): boolean {
+function isSecretDescriptor(descriptor: PluginSettingDescriptor): boolean {
   return descriptor.type === "string" && descriptor.secret === true;
+}
+
+function decodeStoredValue(
+  descriptor: PluginSettingDescriptor,
+  encoded: string | undefined,
+): PluginSettingValue | undefined {
+  let decoded: unknown;
+  if (encoded !== undefined) {
+    try {
+      decoded = JSON.parse(encoded);
+    } catch {
+      decoded = undefined;
+    }
+  }
+  return coerceStoredPluginSettingValue(descriptor, decoded);
 }
 
 export async function readSecret(
@@ -43,118 +70,103 @@ export async function readSecret(
   key: string,
 ): Promise<string | undefined> {
   try {
-    return await readFile(secretFilePath(dataDir, pluginId, key), "utf8");
-  } catch (error) {
-    const code =
-      error instanceof Error && "code" in error ? error.code : undefined;
-    if (code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
-interface PluginSettingsStoreArgs {
-  db: DbConnection;
-  dataDir: string;
-  pluginId: string;
-  descriptors: PluginSettingDescriptors;
-}
-
-function parseStoredSettingValue(
-  descriptor: PluginSettingDescriptor,
-  raw: string | undefined,
-): PluginSettingValue | undefined {
-  let parsed: unknown;
-  if (raw !== undefined) {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = undefined;
+    return await readFile(resolveSecretPath(dataDir, pluginId, key), "utf8");
+  } catch (err) {
+    if (err instanceof Error && "code" in err && err.code === "ENOENT") {
+      return undefined;
     }
+    throw err;
   }
-  return coerceStoredPluginSettingValue(descriptor, parsed);
 }
 
 export function readPluginSettingsValuesSync(
-  args: Omit<PluginSettingsStoreArgs, "dataDir">,
+  args: Omit<SettingsContext, "dataDir">,
 ): Record<string, PluginSettingValue | undefined> {
-  const stored = getPluginSettingsValues(args.db, args.pluginId);
-  const values: Record<string, PluginSettingValue | undefined> = {};
+  const persisted = getPluginSettingsValues(args.db, args.pluginId);
+  const resolved: Record<string, PluginSettingValue | undefined> = {};
+
   for (const [key, descriptor] of Object.entries(args.descriptors)) {
-    if (isSecret(descriptor)) continue;
-    values[key] = parseStoredSettingValue(descriptor, stored[key]);
+    if (isSecretDescriptor(descriptor)) continue;
+    resolved[key] = decodeStoredValue(descriptor, persisted[key]);
   }
-  return values;
+  return resolved;
 }
 
 export async function readPluginSettingsValues(
-  args: PluginSettingsStoreArgs,
+  args: SettingsContext,
 ): Promise<Record<string, PluginSettingValue | undefined>> {
-  const values = readPluginSettingsValuesSync(args);
+  const resolved = readPluginSettingsValuesSync(args);
   for (const [key, descriptor] of Object.entries(args.descriptors)) {
-    if (!isSecret(descriptor)) continue;
-    values[key] =
-      (await readSecret(args.dataDir, args.pluginId, key)) ??
-      descriptor.default;
+    if (!isSecretDescriptor(descriptor)) continue;
+    const secret = await readSecret(args.dataDir, args.pluginId, key);
+    resolved[key] = secret ?? descriptor.default;
   }
-  return values;
+  return resolved;
 }
 
 export async function writePluginSettingsUpdate(
-  args: PluginSettingsStoreArgs & { values: Record<string, unknown> },
+  args: SettingsContext & { values: Record<string, unknown> },
 ): Promise<void> {
-  const rowUpdates: Record<string, string | null> = {};
-  for (const [key, value] of Object.entries(args.values)) {
+  const dbPatch: Record<string, string | null> = {};
+  let hasDbWrites = false;
+
+  for (const [key, nextValue] of Object.entries(args.values)) {
     const descriptor = args.descriptors[key];
     if (!descriptor) continue;
-    if (isSecret(descriptor)) {
-      const path = secretFilePath(args.dataDir, args.pluginId, key);
-      if (value === null) await deleteSecretFile(path);
-      else await writeSecretFile(path, value as string);
+
+    if (isSecretDescriptor(descriptor)) {
+      const filePath = resolveSecretPath(args.dataDir, args.pluginId, key);
+      if (nextValue === null) {
+        await deleteSecretFile(filePath);
+      } else {
+        await writeSecretFile(filePath, nextValue as string);
+      }
       continue;
     }
-    rowUpdates[key] = value === null ? null : JSON.stringify(value);
+
+    dbPatch[key] = nextValue === null ? null : JSON.stringify(nextValue);
+    hasDbWrites = true;
   }
-  if (Object.keys(rowUpdates).length > 0) {
-    setPluginSettingsValues(args.db, args.pluginId, rowUpdates);
+
+  if (hasDbWrites) {
+    setPluginSettingsValues(args.db, args.pluginId, dbPatch);
   }
 }
 
-export interface PluginSettingsView {
-  schema: Record<string, PublicPluginSettingDescriptor>;
-  values: Record<string, unknown>;
-}
-
-function publicSettingDescriptor(
+function stripInternalSchema(
   descriptor: PluginSettingDescriptor,
 ): PublicPluginSettingDescriptor {
-  const publicDescriptor = { ...descriptor };
-  delete publicDescriptor.experimental_schema;
-  return publicDescriptor;
+  const { experimental_schema: _omitted, ...publicCopy } = descriptor;
+  return publicCopy;
+}
+
+async function secretFileExists(filePath: string): Promise<boolean> {
+  try {
+    await stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function buildPluginSettingsView(
-  args: PluginSettingsStoreArgs,
+  args: SettingsContext,
 ): Promise<PluginSettingsView> {
-  const effective = await readPluginSettingsValues(args);
+  const current = await readPluginSettingsValues(args);
+  const schema: Record<string, PublicPluginSettingDescriptor> = {};
   const values: Record<string, unknown> = {};
+
   for (const [key, descriptor] of Object.entries(args.descriptors)) {
-    if (isSecret(descriptor)) {
-      values[key] = {
-        set: await stat(secretFilePath(args.dataDir, args.pluginId, key))
-          .then(() => true)
-          .catch(() => false),
-      };
-    } else if (effective[key] !== undefined) {
-      values[key] = effective[key];
+    schema[key] = stripInternalSchema(descriptor);
+    if (isSecretDescriptor(descriptor)) {
+      const exists = await secretFileExists(
+        resolveSecretPath(args.dataDir, args.pluginId, key),
+      );
+      values[key] = { set: exists };
+    } else if (current[key] !== undefined) {
+      values[key] = current[key];
     }
   }
-  return {
-    schema: Object.fromEntries(
-      Object.entries(args.descriptors).map(([key, descriptor]) => [
-        key,
-        publicSettingDescriptor(descriptor),
-      ]),
-    ),
-    values,
-  };
+
+  return { schema, values };
 }

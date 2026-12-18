@@ -1926,6 +1926,7 @@ async function queueChildThreadListNotice(
   parentThreadId: string,
   lines: readonly { child: ChildThreadNotificationSource; text: string }[],
   guidance: string,
+  delivered?: () => void,
 ): Promise<void> {
   const segments = lines.flatMap(
     ({ child, text }, index): ParentSystemInputSegment[] => [
@@ -1955,6 +1956,7 @@ async function queueChildThreadListNotice(
     systemMessageSubject: single
       ? childThreadSubject(single)
       : { kind: "thread-batch", count: lines.length },
+    delivered,
   }).catch(() => undefined);
 }
 
@@ -1967,7 +1969,9 @@ const CHILD_THREAD_STUCK_GUIDANCE: Record<ChildThreadStuck, string> = {
   "not-started":
     "Cloudroom keeps trying, and it starts by itself once that clears, so don't spawn a duplicate. If the work can't wait, tell the user.",
 };
-const childThreadStuckBatches = new Map<string, Map<string, string>>();
+/** `queued`: runs once the host accepted the parent's notice or it is durably queued, for a child it names (#3574). */
+type ChildThreadStuckLine = { text: string; queued?: () => void };
+const childThreadStuckBatches = new Map<string, Map<string, ChildThreadStuckLine>>();
 
 /**
  * A child that sent nothing for 10 minutes, or hasn't started after 10
@@ -1977,7 +1981,7 @@ const childThreadStuckBatches = new Map<string, Map<string, string>>();
  */
 export function queueChildThreadStuckNotice(
   deps: LoggedPendingInteractionWorkSessionDeps,
-  args: { childThreadId: string; kind: ChildThreadStuck; reason?: string },
+  args: { childThreadId: string; kind: ChildThreadStuck; reason?: string; queued?: () => void },
   batchMs = CHILD_THREAD_STUCK_BATCH_MS,
 ): void {
   const child = getThread(deps.db, args.childThreadId);
@@ -1992,7 +1996,7 @@ export function queueChildThreadStuckNotice(
     return;
   }
   const key = `${child.parentThreadId}:${args.kind}`;
-  const batch = childThreadStuckBatches.get(key) ?? new Map<string, string>();
+  const batch = childThreadStuckBatches.get(key) ?? new Map<string, ChildThreadStuckLine>();
   if (!childThreadStuckBatches.has(key)) {
     childThreadStuckBatches.set(key, batch);
     const parentThreadId = child.parentThreadId;
@@ -2008,21 +2012,22 @@ export function queueChildThreadStuckNotice(
     }, batchMs).unref();
   }
   const reason = args.reason?.trim().replace(/\.$/u, "");
-  batch.set(
-    child.id,
-    args.kind === "silent"
-      ? " has sent nothing for 10 minutes and may be stuck."
-      : ` has not started after 10 minutes${reason ? `: ${reason.length > 300 ? `${reason.slice(0, 299)}…` : reason}` : ""}.`,
-  );
+  batch.set(child.id, {
+    text:
+      args.kind === "silent"
+        ? " has sent nothing for 10 minutes and may be stuck."
+        : ` has not started after 10 minutes${reason ? `: ${reason.length > 300 ? `${reason.slice(0, 299)}…` : reason}` : ""}.`,
+    queued: args.queued,
+  });
 }
 
 async function queueChildThreadStuckBatch(
   deps: LoggedPendingInteractionWorkSessionDeps,
   parentThreadId: string,
   kind: ChildThreadStuck,
-  batch: ReadonlyMap<string, string>,
+  batch: ReadonlyMap<string, ChildThreadStuckLine>,
 ): Promise<void> {
-  const lines = [...batch].flatMap(([id, text]) => {
+  const lines = [...batch].flatMap(([id, { text, queued }]) => {
     const child = getThread(deps.db, id);
     // Archived, removed, or moved to another parent during the wait: not this parent's to hear of.
     if (
@@ -2038,7 +2043,7 @@ async function queueChildThreadStuckBatch(
       kind === "silent"
         ? child.status === "active"
         : child.status === "pending" || child.status === "starting";
-    return stuck ? [{ child, text }] : [];
+    return stuck ? [{ child, text, queued }] : [];
   });
   if (lines.length === 0) return;
   await queueChildThreadListNotice(
@@ -2046,5 +2051,18 @@ async function queueChildThreadStuckBatch(
     parentThreadId,
     lines,
     CHILD_THREAD_STUCK_GUIDANCE[kind],
+    () => {
+      // One child's failed save never skips the others' (#3574).
+      for (const line of lines) {
+        try {
+          line.queued?.();
+        } catch (error) {
+          deps.logger.warn(
+            { err: error, parentThreadId, childThreadId: line.child.id },
+            "Stuck-child notice callback failed",
+          );
+        }
+      }
+    },
   );
 }

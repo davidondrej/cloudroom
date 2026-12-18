@@ -815,3 +815,61 @@ it("stops Local threads for the Director or Full-access Cloud sandboxes and enfo
     } finally { service.stop(); }
   });
 }, 30_000);
+
+it("followAccessUnlock unlocks restricted Default loop threads on approval and refuses named environments and scans", async () => {
+  const { ComputerPicks } = await import("../../src/services/cloudroom/computer-picks.js");
+  await withTestHarness(async (harness) => {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({
+      threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_unlock", nativeId: "native", startRequestId: "start_unlock", model: "test-model", reasoning: "high",
+    }).run();
+
+    let reach: { keys: string[] | null; environment: string | null; allowMac: boolean; unlockable?: boolean } | undefined = { keys: ["DEEPAPI_API_KEY"], environment: null, allowMac: false, unlockable: true };
+    const unlockAccess = vi.fn(async () => {});
+    const answerAccessUnlock = vi.fn(async () => {});
+    const client = { answerAccessUnlock } as never;
+    const picks = new ComputerPicks(harness.deps, () => "claude-code", {
+      sandboxReach: async () => reach,
+      allowMac: async () => {},
+      unlockAccess,
+    });
+
+    // Transient website lookup failure stays silent so another device can still answer.
+    reach = undefined;
+    picks.followAccessUnlock(client, thread.id, { sequence: 1, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u0", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(answerAccessUnlock).not.toHaveBeenCalled();
+    expect(harness.deps.pendingInteractions.listPendingThreadInteractions(thread.id)).toHaveLength(0);
+
+    // Named Cloud environment is auto-denied without prompting.
+    reach = { keys: ["DEEPAPI_API_KEY"], environment: "cenv_0123456789ab", allowMac: false, unlockable: false };
+    picks.followAccessUnlock(client, thread.id, { sequence: 1, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u1", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u1", false));
+    expect(unlockAccess).not.toHaveBeenCalled();
+
+    // Security scan (scan:* or read-only excludeGitlab marked unlockable: false) is auto-denied without prompting.
+    reach = { keys: ["scan:claude"], environment: null, allowMac: false, unlockable: false };
+    picks.followAccessUnlock(client, thread.id, { sequence: 2, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u2", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u2", false));
+    reach = { keys: [], environment: null, allowMac: false, unlockable: false };
+    picks.followAccessUnlock(client, thread.id, { sequence: 3, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u2b", state: "open", action: "run a command on your computer", detail: "ls" } } as never);
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u2b", false));
+    expect(unlockAccess).not.toHaveBeenCalled();
+
+    // Restricted Default loop thread prompts and unlocks on user approval.
+    reach = { keys: ["DEEPAPI_API_KEY"], environment: null, allowMac: false, unlockable: true };
+    picks.followAccessUnlock(client, thread.id, { sequence: 4, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u3", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    let cardId = "";
+    await vi.waitFor(() => {
+      const pending = harness.deps.pendingInteractions.listPendingThreadInteractions(thread.id);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.origin).toEqual({ kind: "plugin", pluginId: "connect", rendererId: "access-unlock" });
+      cardId = pending[0]!.id;
+    });
+    harness.deps.pendingInteractions.respondToPluginInteraction({ threadId: thread.id, interactionId: cardId, value: { allowed: true } });
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u3", true));
+    expect(unlockAccess).toHaveBeenCalledWith(thread.id);
+  });
+}, 30_000);

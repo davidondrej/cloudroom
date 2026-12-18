@@ -4,7 +4,8 @@ A thin Expo app around the phone app (`gui/apps/app` at `app.cloudroom.run`): on
 
 - **Own install:** its own `pnpm-workspace.yaml` and lockfile; `gui/pnpm-workspace.yaml` excludes this folder.
 - **Addresses:** `CLOUDROOM_APP_URL` (default `https://app.cloudroom.run`) and `CLOUDROOM_SITE_URL` (default `https://www.cloudroom.dev`) at build time, in `app.config.ts`. The app reads them back through `expo-constants`, so the JS and Info.plist agree.
-- **Files:** `App.tsx` (the WebView and the two native screens), `src/rules.ts` (links and bridge checks, tested with `pnpm test`), `src/signin.ts` (PKCE sign-in).
+- **Files:** `App.tsx` (the WebView and the two native screens), `src/rules.ts` (links, bridge checks and push scripts, tested with `pnpm test`), `src/signin.ts` (PKCE sign-in), `src/push.ts` (push: permission, token, the foreground drop).
+- **Push:** after each page load, the page posts the APNs token to `/__cloud/push` (when the token or account changed, or daily). The website sends straight to Apple ([web/lib/push.ts](../../../web/lib/push.ts)).
 - **Android's top-frame check runs in native code:** `patches/react-native-webview@14.0.1.patch` (applied by pnpm) decides in `shouldOverrideUrlLoading` and `shouldInterceptRequest`, since the JS check answers late there and never sees POSTs. It reads the app's origin from a manifest entry that `app.config.ts` adds. `pnpm test:android` (JDK 17) runs it on `src/top-frame-cases.txt`, which `pnpm test` also checks against `src/rules.ts`.
 
 ## Sign-in

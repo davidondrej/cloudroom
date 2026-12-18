@@ -13,7 +13,8 @@ export function loopRun(text: string) {
   const match = HEADER.exec(text);
   if (match === null) return null;
   const body = text.slice(match[0].length).trim();
-  const name = match[2] ?? match[3] ?? body.split("\n", 1)[0]!.slice(0, 80);
+  // Core's own loops end in the computer and session they are for.
+  const name = (match[2] ?? match[3] ?? body.split("\n", 1)[0]!.slice(0, 80)).replace(/( · [0-9a-f]{12})? · cr_\w+$/, "");
   return {
     id: match[1] ?? match[4]!,
     cloud: match[1] === undefined,

@@ -57,16 +57,25 @@ async fn usage(
             "Cloud Credits apply only to Cloudroom cloud threads",
         ));
     };
+    let session = peer
+        .1
+        .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)));
     let view = input.view.as_deref().map(|view| ("view", view));
-    api.get("usage", view.as_slice())
-        .await
-        .map(Json)
-        .map_err(|error| {
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("Could not read Cloud Credits: {error}"),
-            )
-        })
+    super::history::with_unlock(
+        &m,
+        session.as_deref(),
+        "view other threads' usage",
+        input.view.as_deref(),
+        || api.get("usage", view.as_slice()),
+    )
+    .await
+    .map(Json)
+    .map_err(|error| {
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("Could not read Cloud Credits: {error}"),
+        )
+    })
 }
 
 async fn report(

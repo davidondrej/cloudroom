@@ -15,13 +15,15 @@ export const providerRecoveryHintSchema = z.object({
   message: z.string().min(1),
   retryable: z.boolean(),
 });
+
 export type ProviderRecoveryHint = z.infer<typeof providerRecoveryHintSchema>;
 
 export const bridgeErrorDataSchema = z
   .object({
     recovery: providerRecoveryHintSchema.optional(),
-    /** The failure's own code (`cli_missing`), so the host daemon can report what failed, not just that it did. */
+    /** Machine-readable failure reason (for example `cli_missing`) forwarded to the host daemon. */
     reason: z.string().optional(),
   })
   .passthrough();
+
 export type BridgeErrorData = z.infer<typeof bridgeErrorDataSchema>;

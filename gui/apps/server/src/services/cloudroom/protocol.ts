@@ -332,25 +332,36 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   const skills: { name: string; chunk: number; start: number; end: number }[] = [];
   const attachments: PromptAttachment[] = [];
   const chunks: string[] = [];
+  const content: PromptInput[] = [];
   for (const part of input) {
     if (part.type === "text") {
+      content.push(part);
       const chunk = chunks.push(part.text) - 1;
       for (const { resource, start, end } of part.mentions) {
         // Thread tags stay as plain `@thread:thr_...` text; the cloud agent reads that thread through Mac access.
         if (resource.kind === "thread") continue;
         // Project and folder tags stay as plain text too, like local threads; workspace paths are relative to the sandbox's project copy (#1253).
         if (resource.kind === "project" || (resource.kind === "path" && resource.source === "workspace")) continue;
+        // Plugin mentions are resolved on the desktop server into agent-only context blocks, keeping the mention chip in `content`.
+        if (resource.kind === "plugin") continue;
         // `/context` stays plain text; Claude Code runs it as its own command.
         if (harness === "claude-code" && resource.kind === "command" && resource.source === "command" && resource.origin === "builtin" && resource.name === "context") continue;
-        if (resource.kind !== "command" || resource.source !== "skill") throw new ApiError(400, "cloudroom_unsupported", "Cloud supports skill, thread, project, and folder tags, but other mentions and commands are not enabled.");
+        if (resource.kind !== "command" || resource.source !== "skill") throw new ApiError(400, "cloudroom_unsupported", "Cloud supports skill, thread, project, folder, and plugin tags, but other mentions and commands are not enabled.");
         if (!resource.name || /\s/.test(resource.name) || start >= end || end > part.text.length || part.text.slice(start, end) !== `/${resource.name}`) throw new ApiError(400, "invalid_request", "The selected skill tag is invalid. Remove it and select the skill again.");
         skills.push({ name: resource.name, chunk, start, end });
       }
       continue;
     }
+    if (part.type === "image" && part.visibility === "agent-only") {
+      const note = `[Attached image URL: ${part.url}]`;
+      chunks.push(note);
+      content.push({ type: "text", text: note, mentions: [], visibility: "agent-only" });
+      continue;
+    }
     if (!attachmentsEnabled) throw new ApiError(400, "cloudroom_unsupported", "Cloud attachments are not enabled.");
     if (part.type !== "localImage" && part.type !== "localFile") throw new ApiError(400, "cloudroom_unsupported", "Cloud attachments must be uploaded files.");
     if (typeof attachmentsEnabled === "object" && !(part.type === "localImage" ? attachmentsEnabled.images : attachmentsEnabled.files)) throw new ApiError(400, "cloudroom_unsupported", "This attachment type is not enabled for the cloud harness.");
+    content.push(part);
     attachments.push({
       name: (process.platform === "win32" ? win32.basename(part.path) : part.path.split("/").pop()) || "attachment",
       kind: part.type === "localImage" ? "image" : "file",
@@ -365,7 +376,7 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   if (!text.trim() && attachments.length === 0) throw new ApiError(400, "invalid_request", "Message is empty.");
   const bytes = Buffer.byteLength(text);
   if (bytes > limit) throw new ApiError(400, "invalid_request", `Message is too long (${Math.ceil(bytes / 1024)} KB). ${cloudLimitText(limit)} Shorten it or remove quoted messages.`);
-  return { text, content: input, attachments };
+  return { text, content, attachments };
 }
 
 export function assertCloudPiModel(harness: CloudProvider, model: string): void {
@@ -391,6 +402,12 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
 
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
+  if (harness === "cloudroom-agent") {
+    const allowed = ["low", "medium", "high"];
+    return profile?.reasoning_levels?.length
+      ? allowed.filter((level) => profile.reasoning_levels.includes(level))
+      : allowed;
+  }
   if (harness === "uncensored") {
     // Core's `pi` harness advertises all Pi levels (including medium/xhigh), which Uncensored models reject (HTTP 409).
     const modelId = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;

@@ -912,23 +912,39 @@ fn computer_name() -> String {
     name.chars().take(64).collect()
 }
 
-/// True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that puts the Mac to sleep (so Dark Wake /
-/// Power Nap doesn't advertise a closed laptop as available, while desktop Macs and docked clamshell mode stay on).
+/// True when `ioreg -r -d1 -c IOPMrootDomain` shows macOS is in Dark Wake / Power Nap rather than Full Wake.
+/// Checks `System Capabilities` (`kIOPMSystemCapabilityGraphics`, 0x2) and `IOPMUserIsActive` instead of
+/// `AppleClamshellState` + `AppleClamshellCausesSleep`, because Apple Silicon leaves `AppleClamshellCausesSleep = Yes`
+/// even while docked to an external display in clamshell mode. Fails open if the field is missing or unparseable.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn clamshell_sleeping(ioreg: &str) -> bool {
-    let (mut closed, mut sleeps) = (false, false);
+pub(super) fn is_dark_wake(ioreg: &str) -> bool {
+    const GRAPHICS: u64 = 0x2; // kIOPMSystemCapabilityGraphics (IOKit/pwr_mgt/IOPM.h)
+    let (mut caps, mut user_active) = (None, false);
     for line in ioreg.lines() {
-        let line = line.trim();
-        if line.contains("\"AppleClamshellState\"") && line.ends_with("= Yes") {
-            closed = true;
-        } else if line.contains("\"AppleClamshellCausesSleep\"") && line.ends_with("= Yes") {
-            sleeps = true;
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '|');
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key == "\"System Capabilities\"" {
+            let (body, radix) = match value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                Some(hex) => (hex, 16),
+                None => (value, 10),
+            };
+            caps = (!body.is_empty() && !body.starts_with(['+', '-']))
+                .then(|| u64::from_str_radix(body, radix).ok())
+                .flatten();
+        } else if key == "\"IOPMUserIsActive\"" && value == "Yes" {
+            user_active = true;
         }
     }
-    closed && sleeps
+    caps.is_some_and(|bits| (bits & GRAPHICS) == 0) && !user_active
 }
 
-async fn lid_asleep() -> bool {
+pub(super) async fn dark_wake() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
@@ -942,7 +958,7 @@ async fn lid_asleep() -> bool {
     )
     .await;
     output.ok().and_then(|res| res.ok()).is_some_and(|out| {
-        out.status.success() && clamshell_sleeping(&String::from_utf8_lossy(&out.stdout))
+        out.status.success() && is_dark_wake(&String::from_utf8_lossy(&out.stdout))
     })
 }
 
@@ -1407,7 +1423,7 @@ impl Jobs {
     async fn follow(self: Arc<Self>, core: Core, device: String, computer: Option<String>) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
-            if lid_asleep().await {
+            if dark_wake().await {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = self.shared.nudge.notified() => {}
@@ -1511,13 +1527,15 @@ impl Jobs {
                 } else if let Some(data) = line.strip_prefix("data:") {
                     let data: Value = serde_json::from_str(data)
                         .map_err(|error| Error::value(error.to_string()))?;
+                    if matches!(event.as_deref(), Some("job" | "ping" | "pair"))
+                        && dark_wake().await
+                    {
+                        return Ok(());
+                    }
                     match event.as_deref() {
                         Some("job") => self.take(core, device, data),
                         Some("cancel") => self.cancel(data["id"].as_str().unwrap_or_default()),
                         Some("ping") => {
-                            if lid_asleep().await {
-                                return Ok(());
-                            }
                             self.pong(core, device, data["id"].as_str().unwrap_or_default());
                         }
                         Some("pair") => return Err(Error::Http(403)),
@@ -1526,7 +1544,7 @@ impl Jobs {
                 } else if line.starts_with(':')
                     && (self.enabled().is_none()
                         || !self.wanted.lock().unwrap().contains(&core.key)
-                        || lid_asleep().await)
+                        || dark_wake().await)
                 {
                     return Ok(());
                 }

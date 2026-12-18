@@ -35,18 +35,18 @@ export function parseProviderBridgeEntry(
       problem: `exports no "${PROVIDER_BRIDGE_EXPORT_NAME}"`,
     };
   }
-  const candidate = value as Partial<ProviderBridgeEntry>;
-  if (candidate.experimental_apiVersion !== 1) {
+  const obj = value as Partial<ProviderBridgeEntry>;
+  if (obj.experimental_apiVersion !== 1) {
     return {
       entry: null,
-      problem: `exports "${PROVIDER_BRIDGE_EXPORT_NAME}" with unsupported apiVersion ${String(candidate.experimental_apiVersion)} (expected 1) — build it with experimental_defineProviderBridge()`,
+      problem: `exports "${PROVIDER_BRIDGE_EXPORT_NAME}" with unsupported apiVersion ${String(obj.experimental_apiVersion)} (expected 1) — build it with experimental_defineProviderBridge()`,
     };
   }
-  if (typeof candidate.handleLine !== "function") {
+  if (typeof obj.handleLine !== "function") {
     return {
       entry: null,
       problem: `exports "${PROVIDER_BRIDGE_EXPORT_NAME}" without a handleLine function`,
     };
   }
-  return { entry: candidate as ProviderBridgeEntry, problem: null };
+  return { entry: obj as ProviderBridgeEntry, problem: null };
 }

@@ -2,70 +2,80 @@ import type { PromptInput } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
 import { resolvePluginMention } from "./plugin-agent-contributions.js";
 
-type PluginMentionResource = Extract<
+type PluginMentionRef = Extract<
   Extract<PromptInput, { type: "text" }>["mentions"][number]["resource"],
   { kind: "plugin" }
 >;
 
-function collectPluginMentionResources(
-  input: readonly PromptInput[],
-): PluginMentionResource[] {
-  const seen = new Set<string>();
-  const resources: PluginMentionResource[] = [];
-  for (const item of input) {
-    if (item.type !== "text") continue;
-    for (const mention of item.mentions) {
-      const resource = mention.resource;
-      if (resource.kind !== "plugin") continue;
-      const key = `${resource.pluginId}::${resource.itemId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      resources.push(resource);
+function extractUniquePluginMentions(
+  inputs: readonly PromptInput[],
+): PluginMentionRef[] {
+  const seenKeys = new Set<string>();
+  const unique: PluginMentionRef[] = [];
+
+  for (const part of inputs) {
+    if (part.type !== "text") continue;
+    for (const mention of part.mentions) {
+      if (mention.resource.kind !== "plugin") continue;
+      const dedupeKey = `${mention.resource.pluginId}::${mention.resource.itemId}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      unique.push(mention.resource);
     }
   }
-  return resources;
+  return unique;
 }
 
 export async function resolvePluginMentionContextInputs(
   input: readonly PromptInput[],
 ): Promise<PromptInput[]> {
-  const resources = collectPluginMentionResources(input);
-  if (resources.length === 0) return [];
-  const contextInputs: PromptInput[] = [];
-  for (const resource of resources) {
-    const result = await resolvePluginMention({
-      pluginId: resource.pluginId,
-      itemId: resource.itemId,
+  const refs = extractUniquePluginMentions(input);
+  if (refs.length === 0) return [];
+
+  const resolvedParts: PromptInput[] = [];
+  for (const ref of refs) {
+    const outcome = await resolvePluginMention({
+      pluginId: ref.pluginId,
+      itemId: ref.itemId,
     });
-    if (!result.ok) {
+    if (!outcome.ok) {
       throw new ApiError(
         422,
         "plugin_mention_resolve_failed",
-        `Could not resolve @${resource.label} (plugin "${resource.pluginId}"): ${result.error}`,
+        `Could not resolve @${ref.label} (plugin "${ref.pluginId}"): ${outcome.error}`,
       );
     }
-    contextInputs.push({
+
+    resolvedParts.push({
       type: "text",
-      text: `Context for @${resource.label} (resolved by plugin "${resource.pluginId}"):\n\n${result.context}`,
+      text: `Context for @${ref.label} (resolved by plugin "${ref.pluginId}"):\n\n${outcome.context}`,
       mentions: [],
       visibility: "agent-only",
     });
-    for (const image of result.images) {
-      if (image.context?.trim()) {
-        contextInputs.push({
+
+    for (const img of outcome.images) {
+      if (img.context !== undefined && img.context.trim().length > 0) {
+        resolvedParts.push({
           type: "text",
-          text: image.context,
+          text: img.context,
           mentions: [],
           visibility: "agent-only",
         });
       }
-      contextInputs.push({
-        ...(image.type === "image"
-          ? { type: "image" as const, url: image.url }
-          : { type: "localImage" as const, path: image.path }),
-        visibility: "agent-only",
-      });
+      if (img.type === "image") {
+        resolvedParts.push({
+          type: "image",
+          url: img.url,
+          visibility: "agent-only",
+        });
+      } else {
+        resolvedParts.push({
+          type: "localImage",
+          path: img.path,
+          visibility: "agent-only",
+        });
+      }
     }
   }
-  return contextInputs;
+  return resolvedParts;
 }

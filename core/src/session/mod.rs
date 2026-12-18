@@ -240,6 +240,9 @@ pub struct Session {
     /// computer where the user last used the thread (#237).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_app_prompt: Option<Value>,
+    /// True once any human prompt (desktop `app_*` or phone UUID) has been accepted in this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_user_prompt: bool,
     /// This session's own changes still owed to the website, oldest first (relay.rs `watch_thread_reports`, #237).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_reports: Vec<Value>,
@@ -303,6 +306,11 @@ pub struct Session {
     // The website refused this limit's loop (an archived thread, 100 loops); the next limit tries again.
     #[serde(skip)]
     resume_refused: bool,
+    // The away computer this thread waits for (its name and helper device), and its waits in a row that never reached it.
+    #[serde(skip)]
+    awaits: Option<(String, String)>,
+    #[serde(skip)]
+    waits: u32,
     // The limit stopped a `plan_only` loop run, so its automatic continuations stay `plan_only` (ADR 0292).
     #[serde(skip)]
     resume_plan_only: bool,
@@ -1069,12 +1077,45 @@ impl Manager {
             if session.current_request.as_deref().is_some_and(user_request) {
                 return false;
             }
-            if id.starts_with("cr_auto_") && session.last_app_prompt.is_none() {
+            if id.starts_with("cr_auto_")
+                && session.last_app_prompt.is_none()
+                && !session.had_user_prompt
+            {
                 return true;
             }
             current = session.parent_session.as_deref();
         }
         false
+    }
+
+    /// Positive gate for unlock and Mac-access cards: true only when this session (or an in-sandbox
+    /// parent) has received a human prompt and no ancestor is currently running an unattended loop turn.
+    /// Blocks unattended fresh-thread loops and their own-sandbox (`sub_*`) subagents.
+    pub(crate) fn interactive_human_turn(&self, session_id: &str) -> bool {
+        let local = self.local.lock().unwrap();
+        let mut current = Some(session_id);
+        let mut human = false;
+        for _ in 0..8 {
+            let Some(id) = current else { break };
+            let Some(session) = local.sessions.get(id) else {
+                break;
+            };
+            if session
+                .current_request
+                .as_deref()
+                .is_some_and(tokens::loop_run)
+            {
+                return false;
+            }
+            if session.current_request.as_deref().is_some_and(user_request)
+                || session.had_user_prompt
+                || session.last_app_prompt.is_some()
+            {
+                human = true;
+            }
+            current = session.parent_session.as_deref();
+        }
+        human
     }
 
     /// Teleport to Local holds session `id` for `request` (#237): until `release`, a close, or FREEZE_MS without a
@@ -1297,6 +1338,7 @@ impl Manager {
                 "quiet",
                 "restart",
                 "background",
+                "person",
             ] {
                 fields.remove(key);
             }
@@ -1453,6 +1495,7 @@ impl Manager {
             runtime::Kind::Antigravity => runtime::antigravity::LEVELS.contains(&reasoning),
             runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS.contains(&reasoning),
+            runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS.contains(&reasoning),
         };
         if !supported {
             return Err(Error::Conflict("invalid reasoning effort"));
@@ -1793,12 +1836,21 @@ impl Manager {
                 s.reasoning.clone(),
                 s.workspace.clone(),
                 s.last_app_prompt.clone(),
+                s.had_user_prompt,
                 s.continued.clone(),
             );
             local.append(&from, "continuing", json!({"session":id}), None)?;
             (old, options)
         };
-        let (old_harness, old_model, old_reasoning, old_workspace, last_app_prompt, earlier) = old;
+        let (
+            old_harness,
+            old_model,
+            old_reasoning,
+            old_workspace,
+            last_app_prompt,
+            had_user_prompt,
+            earlier,
+        ) = old;
         let harness = harness.unwrap_or(old_harness);
         let model = model.or_else(|| (harness == old_harness).then_some(old_model).flatten());
         // Same folder as before, unless a project move names another (the app's rule before #237).
@@ -1866,7 +1918,7 @@ impl Manager {
         if let Some((full, _)) = &history {
             prompt::save_history(&self.config.state_dir, &id, full);
         }
-        let continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt});
+        let continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt,"had_user_prompt":had_user_prompt});
         self.note(&id, "continued", continued)?;
         if let (Some(path), Some((_, tail))) = (&path, &history) {
             let what = if harness == old_harness {

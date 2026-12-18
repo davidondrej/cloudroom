@@ -3302,6 +3302,14 @@ it("loop list shows the Local loops when the Cloud lookup stalls, before Connect
     await vi.advanceTimersByTimeAsync(20_000);
     return listing;
   };
+  // A page filled by Local loops answers immediately without touching Cloud (#3644).
+  expect(
+    await cli!.run(["list", "--project", "proj_test", "--limit", "1"], {}),
+  ).toEqual({
+    exitCode: 0,
+    stdout: expect.stringContaining("Wake: check the deploy"),
+  });
+  expect(answers).toHaveLength(0);
   expect(await list()).toMatchObject({
     exitCode: 0,
     stdout: expect.stringContaining("Wake: check the deploy"),
@@ -3322,10 +3330,31 @@ it("loop list shows the Local loops when the Cloud lookup stalls, before Connect
 
 it("loop list --json pages with --limit and --offset when it is too big for one reply (#2857)", async () => {
   const room = createAutomationServiceRoom();
-  let cloudDown = false, lookupDown = false, isSignedOut = false;
-  const threads = { ...room.sdk.threads, get: async () => (lookupDown ? Promise.reject(new Error("offline")) : { projectId: "proj_test", providerId: "codex" }), defaultExecutionOptions: async () => ({ model: "gpt-5", permissionMode: "full" }) };
+  let cloudDown = false,
+    lookupDown = false,
+    isSignedOut = false,
+    cloudCalls = 0,
+    lookupCalls = 0;
+  const threads = {
+    ...room.sdk.threads,
+    get: async ({ threadId }: { threadId: string }) => {
+      if (threadId !== "thr_me") lookupCalls++;
+      return lookupDown
+        ? Promise.reject(new Error("offline"))
+        : { projectId: "proj_test", providerId: "codex" };
+    },
+    defaultExecutionOptions: async () => ({
+      model: "gpt-5",
+      permissionMode: "full",
+    }),
+  };
   const cloudLoop = { id: "cloud_1", name: "c", thread_id: "thr_cloud", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 0 };
-  const automations = async () => (cloudDown ? Promise.reject(new Error("offline")) : { automations: [cloudLoop] });
+  const automations = async () => {
+    cloudCalls++;
+    return cloudDown
+      ? Promise.reject(new Error("offline"))
+      : { automations: [cloudLoop] };
+  };
   const snippets = async () => (isSignedOut ? null : "user_1");
   const sdk = {
     ...room.sdk,
@@ -3350,6 +3379,8 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
     /--project proj_test --active --json --limit \d+ --offset 0,/,
   );
   const ids: string[] = [];
+  cloudCalls = 0;
+  lookupCalls = 0;
   for (let offset = 0, limit = "100"; ; ) {
     const { body } = await list("--limit", limit, "--offset", String(offset));
     if (body.error) {
@@ -3361,8 +3392,17 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
     offset += body.length;
   }
   expect([ids.length, new Set(ids).size, ids.at(-1)]).toEqual([241, 241, "cloud_1"]);
+  // Only the mixed tail page and the empty end page needed Cloud; Local-only pages and the local overflow skipped it (#3644).
+  expect([cloudCalls, lookupCalls]).toEqual([2, 2]);
   for (const down of ["cloud", "thread lookup"]) {
     [cloudDown, lookupDown] = [down === "cloud", down !== "cloud"];
+    cloudCalls = 0;
+    lookupCalls = 0;
+    expect(await list("--limit", "5", "--offset", "235")).toMatchObject({
+      exitCode: 0,
+      body: [{}, {}, {}, {}, {}],
+    });
+    expect([cloudCalls, lookupCalls]).toEqual([0, 0]);
     expect(await list("--limit", "5", "--offset", "238")).toMatchObject({ exitCode: 1, body: { error: { code: "cloud_loops_unavailable" } } });
   }
   // Signed out, Cloud loops can't exist, so the last pages show the Local loops instead of failing.
@@ -3374,9 +3414,12 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
 it("loop list --active leaves out finished wakes, Local and Cloud, before paging (#3644)", async () => {
   const room = createAutomationServiceRoom();
   let lookupDown = false;
+  let cloudCalls = 0;
+  let lookupCalls = 0;
   const threads = {
     ...room.sdk.threads,
     get: async ({ threadId }: { threadId: string }) => {
+      if (threadId !== "thr_me") lookupCalls++;
       // Another project's loop has its project as its home, never a thread to look up.
       if ((lookupDown && threadId === "thr_done") || threadId === "proj_other")
         throw Object.assign(new Error("offline"), { status: 500 });
@@ -3393,13 +3436,16 @@ it("loop list --active leaves out finished wakes, Local and Cloud, before paging
     thread_id: enabled ? "thr_cloud" : "thr_done",
     enabled,
   });
-  const automations = async () => ({
-    automations: [
-      cloud("cloud off", false),
-      cloud("cloud on", true),
-      { ...cloud("other project", true), thread_id: "proj_other" },
-    ],
-  });
+  const automations = async () => {
+    cloudCalls++;
+    return {
+      automations: [
+        cloud("cloud off", false),
+        cloud("cloud on", true),
+        { ...cloud("other project", true), thread_id: "proj_other" },
+      ],
+    };
+  };
   const sdk = {
     ...room.sdk,
     threads,
@@ -3437,6 +3483,20 @@ it("loop list --active leaves out finished wakes, Local and Cloud, before paging
   );
   const page = ["--active", "--limit", "1", "--offset", "3"];
   expect(await names(...list, ...page)).toEqual(["cloud on"]);
+  // Local-only pages skip Cloud both with and without --active; --active still reaches Cloud once active Local rows run out.
+  cloudCalls = 0;
+  lookupCalls = 0;
+  expect(
+    (await names(...list, "--active", "--limit", "3", "--offset", "0")).sort(),
+  ).toEqual(["Wake: broken", "Wake: running", "Wake: waiting"].sort());
+  expect(await names(...list, "--limit", "4", "--offset", "0")).toHaveLength(4);
+  expect([cloudCalls, lookupCalls]).toEqual([0, 0]);
+  expect(
+    (await names(...list, "--active", "--limit", "4", "--offset", "0")).sort(),
+  ).toEqual(
+    ["cloud on", "Wake: broken", "Wake: running", "Wake: waiting"].sort(),
+  );
+  expect(cloudCalls).toBe(1);
   // A finished Cloud loop's thread isn't looked up, so its failed lookup can't fail an active page.
   lookupDown = true;
   expect(await names(...list, ...page)).toEqual(["cloud on"]);
@@ -4772,6 +4832,231 @@ describe("loop fallback", () => {
     expect(await run()).toBe("acp-cursor");
   });
 
+  it("auto-heals retired Local loop models (fresh and same-thread) and updates same-thread agents directly", async () => {
+    const db = createTestDb();
+    let claudeModels = [
+      { model: "claude-opus-5-5", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+    ];
+    const spawned: Record<string, unknown>[] = [];
+    const thread = {
+      id: "thr_local_dead",
+      status: "idle",
+      archivedAt: null,
+      deletedAt: null,
+      providerId: "claude-code",
+      model: "monaka-lune",
+      reasoningLevel: "high",
+    };
+    const threadUpdates: Record<string, unknown>[] = [];
+    const sdk = {
+      cloudroom: {
+        automations: async () => ({
+          fallback: true,
+          agents: [{ provider: "codex", model: "gpt-6.3-astra", reasoning: "high" }],
+        }),
+      },
+      projects: {
+        get: async () => ({ id: "proj_test", name: "Test", deletedAt: null, archivedAt: null }),
+      },
+      providers: {
+        list: async () => [
+          { id: "claude-code", available: true, capabilities: { permissionModes: ["full", "auto"] } },
+          { id: "codex", available: true, capabilities: { permissionModes: ["full", "auto"] } },
+        ],
+      },
+      system: {
+        usageLimits: async ({ providerId }: { providerId: string }) => ({
+          [providerId]: { status: "ok", windows: [{ label: "Weekly", usedPercent: 10, resetsAt: null }] },
+        }),
+        providerStates: async ({ providerId }: { providerId: string }) => ({
+          providers: [{ providerId, status: "ready" }],
+        }),
+        executionOptions: async ({ providerId }: { providerId: string }) => ({
+          models: providerId === "claude-code" ? claudeModels : [{ model: "gpt-6.3-astra", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+          selectedOnlyModels: [],
+          modelLoadError: null,
+        }),
+      },
+      threads: {
+        get: async () => ({ ...thread, dispatchingMessageCount: 0 }),
+        stop: async () => ({}),
+        defaultExecutionOptions: async () => ({ ...thread }),
+        update: async (args: Record<string, unknown>) => {
+          threadUpdates.push(args);
+          Object.assign(thread, {
+            ...(args.providerId ? { providerId: args.providerId } : {}),
+            ...(args.model ? { model: args.model } : {}),
+            ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
+          });
+          return { ...thread };
+        },
+        send: async () => ({ requestId: "req_sent" }),
+        spawn: async (args: Record<string, unknown>) => {
+          spawned.push(args);
+          return { id: `thr_spawn_${spawned.length}`, status: "active", archivedAt: null, deletedAt: null };
+        },
+      },
+    } as unknown as FallbackSdk;
+    const { executeAgentRun, closeAutomationRunForSettledThread } = await import("./run.js");
+    const { isModelUnavailableError } = await import("./fallback.js");
+    const room = { ...createAutomationServiceRoom(), sdk } as never;
+
+    // 0. False-positive text never matches model-unavailable detection.
+    expect(isModelUnavailableError("The model tried to read a file that does not exist")).toBe(false);
+    expect(isModelUnavailableError("MCP server for model context not found")).toBe(false);
+    expect(isModelUnavailableError("Reasoning effort 'xhigh' for model 'gpt-5' is not supported")).toBe(false);
+    expect(isModelUnavailableError("The model `monaka-lune` does not exist")).toBe(true);
+
+    // 1. Fresh-thread Local loop keeps uncataloged models until a real failure, then Step A -> Step B -> pauses cleanly.
+    createAutomation(db, {
+      id: "auto_fresh_dead",
+      projectId: "proj_test",
+      name: "Fresh dead",
+      enabled: true,
+      origin: "human",
+      createdByThreadId: null,
+      nextRunAt: 1,
+      trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" },
+      runMode: "agent",
+      execution: {
+        mode: "agent",
+        prompt: "check",
+        providerId: "claude-code",
+        model: "monaka-lune",
+        reasoningLevel: "high",
+        permissionMode: "full",
+        environment: { type: "host", hostId: "host-mac", workspace: { type: "personal" } },
+      },
+    } as never);
+    let now = Date.now();
+    const runFresh = async () => {
+      const { run } = createManualRun(db, { automationId: "auto_fresh_dead", runMode: "agent", now: ++now });
+      const loop = getAutomation(db, "auto_fresh_dead")!;
+      await executeAgentRun(room, db, { automation: loop, run, execution: JSON.parse(loop.execution), onFailure: () => undefined });
+      return run.id;
+    };
+    await runFresh();
+    expect(spawned[0]!.model).toBe("monaka-lune");
+
+    // Real model failure -> Step A heals saved model to claude-opus-5-5 and skips (#1, 0 failures).
+    await closeAutomationRunForSettledThread(room, db, {
+      threadId: "thr_spawn_1",
+      status: "failed",
+      error: "There's an issue with the selected model (monaka-lune). It may not exist or you may not have access to it.",
+      modelUnavailable: true,
+      provider: "claude-code",
+    });
+    expect(getAutomation(db, "auto_fresh_dead")!.consecutiveFailures).toBe(0);
+    await runFresh();
+    expect(spawned[1]!.providerId).toBe("claude-code");
+    expect(spawned[1]!.model).toBe("claude-opus-5-5");
+
+    // If healed flagship ALSO fails -> Step B holds claude-code for 24h, skips (#2, 0 failures), and falls back to Codex.
+    await closeAutomationRunForSettledThread(room, db, {
+      threadId: "thr_spawn_2",
+      status: "failed",
+      error: "There's an issue with the selected model (claude-opus-5-5). It may not exist or you may not have access to it.",
+      modelUnavailable: true,
+      provider: "claude-code",
+    });
+    expect(getAutomation(db, "auto_fresh_dead")!.consecutiveFailures).toBe(0);
+    await runFresh();
+    expect(spawned[2]!.providerId).toBe("codex");
+    expect(spawned[2]!.model).toBe("gpt-6.3-astra");
+    expect(String(spawned[2]!.prompt)).toContain("wasn't available");
+
+    // If ALL models fail beyond the 2-skip cap, failures accumulate and the loop pauses cleanly after 3 failures.
+    for (let i = 3; i <= 5; i++) {
+      const targetThread = `thr_spawn_${i}`;
+      await closeAutomationRunForSettledThread(room, db, {
+        threadId: targetThread,
+        status: "failed",
+        error: "There's an issue with the selected model (gpt-6.3-astra). It may not exist or you may not have access to it.",
+        modelUnavailable: true,
+        provider: String(spawned[i - 1]!.providerId),
+      });
+      if (i < 5) await runFresh();
+    }
+    const pausedFresh = getAutomation(db, "auto_fresh_dead")!;
+    expect(pausedFresh.consecutiveFailures).toBe(3);
+    expect(pausedFresh.enabled).toBe(false);
+    expect(pausedFresh.pauseReason).toBe("failures");
+
+    // Editing the loop's agent clears its 24h model hold immediately instead of falling back to Codex.
+    const { createAutomationService } = await import("./service.js");
+    const service = createAutomationService({
+      bb: room,
+      db,
+      pluginDataDir: "/tmp/automations-test",
+      serverUrl: "http://127.0.0.1:1",
+    });
+    service.resume({ projectId: "proj_test", automationId: "auto_fresh_dead" });
+    await service.update({
+      projectId: "proj_test",
+      automationId: "auto_fresh_dead",
+      agent: { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
+    });
+    await runFresh();
+    expect(spawned.at(-1)!.providerId).toBe("claude-code");
+    expect(spawned.at(-1)!.model).toBe("claude-opus-5-5");
+
+    // 2. Same-thread Local loop: Step A heals monaka-lune -> claude-opus-5-5, then Step B moves to Codex if flagship also fails.
+    createAutomation(db, {
+      id: "auto_same_dead",
+      projectId: "proj_test",
+      name: "Same dead",
+      enabled: true,
+      origin: "human",
+      createdByThreadId: null,
+      nextRunAt: 1,
+      trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" },
+      runMode: "agent",
+      execution: {
+        mode: "agent",
+        prompt: "check",
+        providerId: "claude-code",
+        model: "monaka-lune",
+        reasoningLevel: "high",
+        permissionMode: "full",
+        targetThreadId: thread.id,
+        environment: { type: "host", hostId: "host-mac", workspace: { type: "personal" } },
+      },
+    } as never);
+    const runSame = async (failModel = false) => {
+      const { run } = createManualRun(db, { automationId: "auto_same_dead", runMode: "agent", now: ++now });
+      const loop = getAutomation(db, "auto_same_dead")!;
+      await executeAgentRun(room, db, { automation: loop, run, execution: JSON.parse(loop.execution), onFailure: () => undefined });
+      if (failModel) {
+        await closeAutomationRunForSettledThread(room, db, {
+          threadId: thread.id,
+          status: "failed",
+          error: `There's an issue with the selected model (${thread.model}). It may not exist or you may not have access to it.`,
+          modelUnavailable: true,
+          provider: thread.providerId,
+        });
+      }
+    };
+    await runSame(true);
+    expect(getAutomation(db, "auto_same_dead")!.consecutiveFailures).toBe(0);
+    await runSame(true);
+    expect(thread.providerId).toBe("claude-code");
+    expect(thread.model).toBe("claude-opus-5-5");
+    await runSame(false);
+    expect(thread.providerId).toBe("codex");
+    expect(thread.model).toBe("gpt-6.3-astra");
+    expect(claudeModels.length).toBe(1);
+
+    // 3. Part 3: service.update on a Local same-thread loop switches targetThreadId directly.
+    await service.update({
+      projectId: "proj_test",
+      automationId: "auto_same_dead",
+      agent: { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
+    });
+    expect(thread.providerId).toBe("claude-code");
+    expect(thread.model).toBe("claude-opus-5-5");
+    expect(threadUpdates.at(-1)).toMatchObject({ threadId: "thr_local_dead", providerId: "claude-code", model: "claude-opus-5-5" });
+  });
+
   it("gives each run the next of a loop's agents, past one at its plan limit or not ready", async () => {
     const fable = { providerId: "claude-code", model: "claude-fable-5-2", reasoningLevel: "xhigh" as const };
     const gemini = { providerId: "acp-cursor", model: "gemini-4-carbon", reasoningLevel: "high" as const };
@@ -5539,6 +5824,13 @@ assert ", never started: 01" in t and "first" not in saved, (t, saved)
 for show in ({"thread": {"status": "pending"}}, {}):
     t, _, saved = run(None, show, "pending")
     assert ", never started: 01" in t and "first" not in saved, (t, saved)
+t, _, saved = run(None, {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "pending", t2_show={"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}})
+assert ", never started: 01" in t and saved.get("first_stuck") is True and t.count(concurrent) == 1 and "retry never started" not in t, (t, saved)
+for show in ({"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, {"thread": {"status": "pending"}}):
+    t, _, saved = run(None, show, "refused", spawn_err=hourly)
+    assert ", never started: 01" in t and saved.get("stuck") is True, (t, saved)
+t, _, saved = run("pending", {"thread": {"status": "error"}, "cloud": {"error": auth}}, "pending")
+assert ", never started:" not in t and "first_stuck" not in saved, (t, saved)
 for mode, out in (("idle", "c-12345678 | good line"), ("idle", "c-1234567f | invented chat"), ("error", "")):
     t, _, saved = run("error", {"thread": {"status": "error"}}, mode, t2_out=out)
     assert "retry never started" not in t and "first" not in saved and "first_empty" not in saved, (t, saved)
@@ -5554,6 +5846,40 @@ t, _, _ = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": 
 assert ", never started:" not in t and f"Readers 01 could not run: {concurrent}; retry failed: no output" in t, t
 t, _, saved = run("pending", {"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}, "idle", t2_out="c-12345678 | good line")
 assert t.endswith("\\ndone\\n") and "first" not in saved and "first_stuck" not in saved, (t, saved)
+
+# Repeated wait preserves a confirmed Cloud notice when a later lookup fails, updates on a new notice, and clears stale notices permanently.
+for clear_show in ({"thread": {"status": "idle"}, "cloud": {"error": auth}}, {"thread": {"status": "pending"}}):
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "slices").mkdir()
+        (Path(d) / "slices/slice-01.txt").write_text("Repo: example/x\\nPRIVATE\\n")
+        readers.save(d, {"provider": "p", "model": "m", "all": ["t1", "t2"], "title": "Cyber scan",
+                         "readers": {"01": {"id": "t2", "tries": 2, "at": time.time() - 400, "first": auth}}})
+        mode = ["confirm"]
+        def repeat_cli(*a, check=False, timeout=None):
+            if a[:2] == ("thread", "list"): return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t2", "status": "pending"}]), "")
+            if a[:2] == ("thread", "show"):
+                if mode[0] == "confirm": return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "pending"}, "cloud": {"waiting": concurrent}}), "")
+                if mode[0] == "timeout": raise subprocess.TimeoutExpired(a, timeout or 5)
+                if mode[0] == "error": raise subprocess.CalledProcessError(1, a, "", "Error: busy\\n")
+                if mode[0] == "exec_err": return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "pending"}, "executionError": "HTTP 503"}), "")
+                if mode[0] == "newer": return subprocess.CompletedProcess(a, 0, json.dumps({"thread": {"status": "pending"}, "cloud": {"waiting": hourly}}), "")
+                return subprocess.CompletedProcess(a, 0, json.dumps(clear_show), "")
+            return subprocess.CompletedProcess(a, 0, "{}", "")
+        readers.cli = repeat_cli
+        def repeat_wait(step, lim=5):
+            mode[0] = step
+            with contextlib.redirect_stdout(io.StringIO()) as out: readers.wait(d, lim)
+            return out.getvalue(), (Path(d) / "lines.txt").read_text(), readers.load(d)["readers"]["01"]
+        t1, l1, s1 = repeat_wait("confirm")
+        assert f"{auth}; retry never started: {concurrent}" in t1 and f"not checked: {auth}; retry never started: {concurrent}" in l1 and s1.get("notice") == concurrent and "status" not in s1, (t1, l1, s1)
+        for step, lim in (("timeout", 5), ("error", 5), ("exec_err", 5), ("confirm", 0)):
+            t2, l2, s2 = repeat_wait(step, lim)
+            assert t2 == t1 and l2 == l1 and s2.get("notice") == concurrent and readers.refusals(readers.load(d), 0).get("01") == concurrent, (step, t2, l2, s2)
+        t3, l3, s3 = repeat_wait("newer")
+        assert f"{auth}; retry never started: {hourly}" in t3 and f"not checked: {auth}; retry never started: {hourly}" in l3 and s3.get("notice") == hourly, (t3, l3, s3)
+        t4, l4, s4 = repeat_wait("clear")
+        t5, l5, s5 = repeat_wait("timeout")
+        assert "notice" not in s4 and "notice" not in s5 and hourly not in t4 + l4 + t5 + l5 and f"not checked: {auth}; retry never started" in l4 and t5 == t4 and l5 == l4, (t4, l4, t5, l5, s4, s5)
 
 # Finished idle readers are read before try-1 error readers query thread show or restart.
 order = []

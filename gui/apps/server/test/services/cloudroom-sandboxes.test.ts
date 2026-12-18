@@ -191,7 +191,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     harness.deps.db.insert(cloudroomCommands).values({ id: "edit-queued", threadId: thread.id, command: "edit", input: JSON.stringify({ target_request_id: harness.deps.db.select().from(cloudroomCommands).all().find(item => item.id.endsWith("_over-limit"))!.id, expected_revision: 1, text: "Not now, edited" }), createdAt: Date.now() + 1 }).run();
     // A delivery is preparing to wake the sandbox for the message, copying logins first, when Stop lands. Every login is
     // skipped, so no real one is read.
-    const allLogins = new Set(["codex", "pi", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "cursor", "github"]);
+    const allLogins = new Set(["codex", "pi", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "omp", "cursor", "github"]);
     let releaseLogins: (() => void) | null = null;
     service.sandboxes.skipLogins = () => releaseLogins ? Promise.resolve(allLogins) : new Promise(resolve => { releaseLogins = () => resolve(allLogins); });
     await setCopyLogins(harness.deps, true);
@@ -647,7 +647,7 @@ it("a login copy started under one Cloudroom account never finishes under the ne
     expect(cloudClaudeEnvironment()).toEqual([]);
     // Mac → cloud: a copy A started stops at the switch, so B gets nothing from it.
     signedIn = a; switchOn = "save codex";
-    directory.skipLogins = async () => new Set(["claude", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "cursor", "github"]);
+    directory.skipLogins = async () => new Set(["claude", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "omp", "cursor", "github"]);
     await expect(directory.copyMacLogins(true)).rejects.toThrow("account changed");
     expect(toB).toEqual([]);
     // A → B → A between two account reads: A's login is never sent as B.
@@ -2474,6 +2474,50 @@ it("out of credits, a transfer to Local survives an overlapping thread view wake
     await expect(refusedExit).rejects.toThrow(transfer);
     await expect(sharedView).rejects.toThrow(account);
     expect(triggers).toEqual(["teleport_local"]);
+  } finally {
+    directory.reset();
+    vi.unstubAllEnvs();
+    website.closeAllConnections(); website.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
+it("a transfer to Local retries a busy claim once, never a busy wake that started, and stops when its thread changes", async () => {
+  const wakes: string[] = [];
+  let answers: { status: number; code?: string }[] = [];
+  let held = () => {};
+  const arrived = new Promise<void>(resolve => { held = resolve; });
+  const website = createServer(async (req, res) => {
+    const input = await body(req);
+    if (input.action !== "wake") return res.end("{}");
+    wakes.push(input.thread);
+    const answer = answers.shift() ?? { status: 200 };
+    if (answer.status === 0) return held(); // Held until the test closes it.
+    res.writeHead(answer.status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(answer.status === 200
+      ? { thread: input.thread, state: "awake", generation: 1, issue: null, origin: "http://127.0.0.1:1", token: "t".repeat(64) }
+      : { error: "This sandbox is busy with another operation. Try again in a few seconds.", code: answer.code }));
+  });
+  const url = await listen(website);
+  const dir = await mkdtemp(join(tmpdir(), "busy-exit-"));
+  for (const name of ["PATH", "HOME"]) vi.stubEnv(name, dir);
+  const directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  const project = { id: "p", repository: null, folder: "/tmp" };
+  try {
+    answers = [{ status: 409, code: "sandbox_claim_busy" }];
+    await expect(directory.connection("thr_a", project, true, "teleport_local")).resolves.toEqual({ url: "http://127.0.0.1:1", token: "t".repeat(64) });
+    expect(wakes).toEqual(["thr_a", "thr_a"]);
+
+    // Busy after the claim may have started work, so the transfer stops with the website's answer.
+    wakes.length = 0; answers = [{ status: 409, code: "sandbox_busy" }];
+    await expect(directory.connection("thr_b", project, true, "teleport_local")).rejects.toThrow(/busy/);
+    expect(wakes).toEqual(["thr_b"]);
+
+    wakes.length = 0; answers = [{ status: 0 }];
+    const waiting = directory.connection("thr_c", project, true, "teleport_local");
+    await arrived;
+    directory.cancelTransferWake("thr_c");
+    await expect(waiting).rejects.toMatchObject({ code: "transfer_changed" });
   } finally {
     directory.reset();
     vi.unstubAllEnvs();

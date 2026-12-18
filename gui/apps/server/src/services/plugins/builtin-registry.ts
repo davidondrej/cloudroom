@@ -300,7 +300,7 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "workflows",
     defaultEnabled: false,
   },
-  // Off while the team uses it internally (docs/scopes/director.md).
+  // Off by default. A trial switches it on for 30% of current users, from the website (docs/scopes/director.md#trial).
   {
     name: "director",
     pluginId: "director",

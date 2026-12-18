@@ -1,124 +1,160 @@
-import type { MachineEnrollmentService } from "../machines/machine-services.js";
-import { AsyncLocalStorage } from "node:async_hooks";
+import * as Db from "@cloudroom/db";
+import * as Domain from "@cloudroom/domain";
+import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract/protocol";
+import {
+  HOST_ZOD_SPECIFIER,
+  buildPluginApp,
+  buildPluginHost,
+  isIgnoredPluginDevPath,
+} from "@cloudroom/plugin-build";
+import type * as Sdk from "@cloudroom/plugin-sdk";
+import { experimental_aiServicesHostContract } from "@cloudroom/plugin-sdk/ai-services";
 import {
   assertAiServiceRegistrable,
   providerWithoutBridgeMessage,
   type NormalizedPluginProviderDeclaration,
 } from "@cloudroom/plugin-sdk/internal/host-policy";
+import { createNodeRoomSdk, type RoomSdk } from "@cloudroom/sdk";
+import type { PluginRuntimeStatus } from "@cloudroom/server-contract";
+import { createJiti } from "jiti";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
   existsSync,
   readFileSync,
   realpathSync,
-  type FSWatcher,
 } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
-import { dirname, extname, join, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire, registerHooks } from "node:module";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
-import { createJiti } from "jiti";
-import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract/protocol";
-import {
-  calculateExponentialBackoffDelay,
-  isPluginOwnedIconPath,
-  parseNamespacedGlyph,
-  PLUGIN_SDK_MAJOR,
-  PLUGIN_SDK_VERSION,
-  type Thread,
-  type ThreadQueuedMessage,
-} from "@cloudroom/domain";
-import {
-  buildPluginApp,
-  buildPluginHost,
-  HOST_ZOD_SPECIFIER,
-  isIgnoredPluginDevPath,
-} from "@cloudroom/plugin-build";
-import { PluginHostArtifactRegistry } from "./plugin-host-artifact-registry.js";
-import { getPluginBuildToolchain } from "./build-toolchain.js";
-import { createNodeRoomSdk, type RoomSdk } from "@cloudroom/sdk";
-import { experimental_aiServicesHostContract } from "@cloudroom/plugin-sdk/ai-services";
-import {
-  getInstalledPlugin,
-  getPluginSafeMode,
-  listInstalledPlugins,
-  prunePluginSchedules,
-  upsertPluginSchedule,
-  type InstalledPluginRow,
-} from "@cloudroom/db";
-import { toThreadResponseFromThread } from "../threads/thread-runtime-display.js";
-import {
-  brandingAssetHash,
-  loadPluginAppBundle,
-  loadPluginBrandingAssets,
-  parsePluginAppBundleMeta,
-  readPluginAppBundleMeta,
-  validatePluginArtifactMeta,
-  type PluginAppBundleSnapshot,
-  type PluginBrandingAssetSet,
-} from "./app-bundle.js";
-import { parsePluginSource } from "./install-sources.js";
-import { readPluginManifest, type PluginManifest } from "./manifest.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createKeyedLock } from "../lib/async-deduper.js";
+import type { MachineEnrollmentService } from "../machines/machine-services.js";
 import { buildPluginProviderRegistration } from "../providers/plugin-provider-registration.js";
 import type { ProviderInstallRank } from "../providers/provider-registry.js";
+import { runEventLoopWork } from "../system/event-loop-work.js";
+import { toThreadResponseFromThread } from "../threads/thread-runtime-display.js";
+import * as AppBundle from "./app-bundle.js";
+import { getPluginBuildToolchain } from "./build-toolchain.js";
 import { BUNDLED_PLUGINS } from "./builtin-registry.js";
-import { readPluginSettingsValuesSync } from "./plugin-settings.js";
-import { appendPluginLogLine } from "./plugin-log.js";
+import { parsePluginSource } from "./install-sources.js";
+import { readPluginManifest, type PluginManifest } from "./manifest.js";
 import {
-  nextCronRunAt,
-  raceTimeout,
-  settledWithin,
-  TimeoutError,
-} from "./plugin-time-box.js";
-import type {
-  PluginHookName,
-  PluginSettingDescriptors,
-  PluginTelemetryValue,
-} from "@cloudroom/plugin-sdk";
-import type { PluginHookRegistration } from "./plugin-hook-registry.js";
-import type { PluginEnvironmentProviderRecord } from "./plugin-environment-provider-registry.js";
-import type { PluginMachineProviderRecord } from "./plugin-machine-provider-registry.js";
-import {
-  isPluginSdkRangeSatisfied,
-  pluginSdkRangeProblem,
-} from "./sdk-compat.js";
-import {
+  PluginContextStaleError,
   createPluginApi,
   isNeedsConfigurationError,
-  PluginContextStaleError,
-  type RoomPluginApi,
+  type CreatePluginApiOptions,
   type PluginApiHandle,
   type PluginThreadEventName,
   type PluginThreadEventPayloads,
+  type RoomPluginApi,
 } from "./plugin-api.js";
-import type {
-  PluginHandlerStats,
-  PluginRuntimeStatus,
-} from "@cloudroom/server-contract";
-import type {
-  LoadedPlugin,
-  PluginServiceDeps,
-  PluginHostArtifactSnapshot,
-  PluginWireLookup,
-  ServiceRuntime,
-} from "./plugin-service-internal.js";
+import type { PluginEnvironmentProviderRecord } from "./plugin-environment-provider-registry.js";
+import type { PluginHookRegistration } from "./plugin-hook-registry.js";
+import { appendPluginLogLine } from "./plugin-log.js";
+import type { PluginMachineProviderRecord } from "./plugin-machine-provider-registry.js";
 import {
   createPluginRpcCallerRegistry,
   pluginSdkFetch,
 } from "./plugin-rpc-caller.js";
-import { createKeyedLock } from "../lib/async-deduper.js";
-import { runEventLoopWork } from "../system/event-loop-work.js";
+import type {
+  LoadedPlugin,
+  PluginHostArtifactSnapshot,
+  PluginServiceDeps,
+  PluginWireLookup,
+  ServiceRuntime,
+} from "./plugin-service-internal.js";
+import { readPluginSettingsValuesSync } from "./plugin-settings.js";
+import {
+  createPluginStateStore,
+  type PluginDevBuildKind,
+  type PluginStateStore,
+} from "./plugin-state-store.js";
+import {
+  TimeoutError,
+  nextCronRunAt,
+  raceTimeout,
+  settledWithin,
+} from "./plugin-time-box.js";
+import {
+  isPluginSdkRangeSatisfied,
+  pluginSdkRangeProblem,
+} from "./sdk-compat.js";
 
-const pluginSdkRuntimePath = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "plugin-sdk-runtime.js",
-);
+type SafeModeRow = Pick<
+  Db.InstalledPluginRow,
+  "provenance" | "sourceKind" | "sourceBuiltinName"
+>;
+type SafeModeEnabledRow = SafeModeRow & Pick<Db.InstalledPluginRow, "enabled">;
+
+interface CandidateApiInputs {
+  row: Db.InstalledPluginRow;
+  manifest: PluginManifest;
+  hostArtifactCandidate: PluginHostArtifactSnapshot | null;
+  hostArtifactProblem: string | null;
+  brandingAssetCandidate: AppBundle.PluginBrandingAssetSet;
+  settingsDescriptorsRef: { current: Sdk.PluginSettingDescriptors };
+}
+
+function requireDep<T>(value: T | undefined, message: string): T {
+  if (value === undefined) throw new Error(message);
+  return value;
+}
+
 const CLOUDROOM_PLUGIN_SDK_SPECIFIER = "@cloudroom-dev/plugin-sdk";
 const PLUGIN_SDK_SPECIFIER = "@cloudroom/plugin-sdk";
-
 const LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER = "@get-bb/plugin-sdk";
 const LEGACY_PLUGIN_SDK_SPECIFIER = "@bb/plugin-sdk";
+
+const currentDir = dirname(fileURLToPath(import.meta.url));
+const pluginSdkRuntimePath = join(currentDir, "plugin-sdk-runtime.js");
+const hostZodRuntimePath = join(currentDir, "zod-runtime.js");
+
+const pluginSdkAlias = existsSync(pluginSdkRuntimePath)
+  ? pluginSdkAliasFor(pluginSdkRuntimePath)
+  : undefined;
+const pluginSdkRuntimeUrl =
+  pluginSdkAlias === undefined
+    ? null
+    : pathToFileURL(pluginSdkRuntimePath).href;
+const hostZodRuntimeUrl = existsSync(hostZodRuntimePath)
+  ? pathToFileURL(hostZodRuntimePath).href
+  : null;
+
+const PROVIDER_ICON_CONTENT_TYPES: Record<string, string> = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
+};
+
+const REGISTRATION_MUTATION_KEY = "plugin-registration-mutations";
+const PREVIOUS_INSTANCE_KEPT = "the previous instance is still running";
+const PLUGIN_SAFE_MODE_DETAIL = "safe mode is on";
+
+const DEFAULT_LOAD_TIMEOUT_MS = 30_000;
+const DEFAULT_SERVICE_STOP_TIMEOUT_MS = 5_000;
+const DEFAULT_SERVICE_RESTART_BASE_MS = 1_000;
+const SERVICE_RESTART_MAX_MS = 60_000;
+const SERVICE_HEALTHY_RESET_MS = 5 * 60_000;
+const LOAD_RETRY_ATTEMPTS = 5;
+const HANDLER_FAILURE_LOG_INTERVAL_MS = 60_000;
+
+interface MutableRoot {
+  id: number;
+  epoch: number;
+}
+
+const mutableRoots = new Map<string, MutableRoot>();
+const MUTABLE_ROOT_MARKER = /[?&](?:room|bb)PluginLoad=(\d+)\.(\d+)/;
+let nextMutableRootId = 1;
+let nextMutableRootEpoch = 1;
+let mutableRootHooks: { deregister: () => void } | null = null;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 function isPluginSdkSpecifier(specifier: string): boolean {
   return (
@@ -127,6 +163,140 @@ function isPluginSdkSpecifier(specifier: string): boolean {
     specifier === LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER ||
     specifier === LEGACY_PLUGIN_SDK_SPECIFIER
   );
+}
+
+export function pluginSdkAliasFor(runtimePath: string): Record<string, string> {
+  return {
+    [CLOUDROOM_PLUGIN_SDK_SPECIFIER]: runtimePath,
+    [PLUGIN_SDK_SPECIFIER]: runtimePath,
+    [LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER]: runtimePath,
+    [LEGACY_PLUGIN_SDK_SPECIFIER]: runtimePath,
+  };
+}
+
+export function readPluginProviderIcon(
+  rootDir: string,
+  icon: string | undefined,
+): { bytes: Uint8Array; contentType: string; hash: string } | null {
+  if (icon === undefined || !Domain.isPluginOwnedIconPath(icon)) return null;
+  const contentType = PROVIDER_ICON_CONTENT_TYPES[extname(icon).toLowerCase()];
+  if (contentType === undefined) return null;
+  const resolved = resolve(rootDir, icon);
+  if (!resolved.startsWith(resolve(rootDir) + sep)) return null;
+  try {
+    const bytes = new Uint8Array(readFileSync(resolved));
+    return { bytes, contentType, hash: AppBundle.brandingAssetHash(bytes) };
+  } catch {
+    return null;
+  }
+}
+
+function mutableRootDir(rootDir: string): string {
+  try {
+    return realpathSync(rootDir);
+  } catch {
+    return rootDir;
+  }
+}
+
+function mutableRootUrl(canonicalDir: string): string {
+  return pathToFileURL(join(canonicalDir, "/")).href;
+}
+
+function findMutableRoot(url: string): MutableRoot | undefined {
+  let match: MutableRoot | undefined;
+  let longest = 0;
+  for (const [rootUrl, root] of mutableRoots) {
+    if (rootUrl.length <= longest || !url.startsWith(rootUrl)) continue;
+    match = root;
+    longest = rootUrl.length;
+  }
+  return match;
+}
+
+function ensureMutableRootHooks(): void {
+  if (mutableRootHooks !== null) return;
+  mutableRootHooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === HOST_ZOD_SPECIFIER) {
+        return hostZodRuntimeUrl !== null
+          ? { url: hostZodRuntimeUrl, shortCircuit: true }
+          : nextResolve("zod", { ...context, parentURL: import.meta.url });
+      }
+      if (
+        isPluginSdkSpecifier(specifier) &&
+        findMutableRoot(context.parentURL ?? "") !== undefined
+      ) {
+        return pluginSdkRuntimeUrl !== null
+          ? { url: pluginSdkRuntimeUrl, shortCircuit: true }
+          : nextResolve(PLUGIN_SDK_SPECIFIER, {
+              ...context,
+              parentURL: import.meta.url,
+            });
+      }
+      const resolved = nextResolve(specifier, context);
+      if (mutableRoots.size === 0 || !resolved.url.startsWith("file:")) {
+        return resolved;
+      }
+      const match = findMutableRoot(resolved.url);
+      if (match === undefined) return resolved;
+      const parent = MUTABLE_ROOT_MARKER.exec(context.parentURL ?? "");
+      const epoch =
+        parent !== null && Number(parent[1]) === match.id
+          ? parent[2]
+          : match.epoch;
+      const sepChar = resolved.url.includes("?") ? "&" : "?";
+      return {
+        ...resolved,
+        url: `${resolved.url}${sepChar}roomPluginLoad=${match.id}.${epoch}`,
+        shortCircuit: true,
+      };
+    },
+  });
+}
+
+function evictCommonJsCache(canonicalDir: string): Map<string, NodeModule> {
+  const prefix = join(canonicalDir, "/");
+  const cache = createRequire(import.meta.url).cache;
+  const evicted = new Map<string, NodeModule>();
+  for (const filename of Object.keys(cache)) {
+    if (!filename.startsWith(prefix)) continue;
+    const entry = cache[filename];
+    if (entry !== undefined) evicted.set(filename, entry);
+    delete cache[filename];
+  }
+  return evicted;
+}
+
+function bumpMutableRootGeneration(rootDir: string): () => void {
+  ensureMutableRootHooks();
+  const canonicalDir = mutableRootDir(rootDir);
+  const rootUrl = mutableRootUrl(canonicalDir);
+  const previous = mutableRoots.get(rootUrl);
+  mutableRoots.set(rootUrl, {
+    id: previous?.id ?? nextMutableRootId++,
+    epoch: nextMutableRootEpoch++,
+  });
+  const evicted = evictCommonJsCache(canonicalDir);
+  return () => {
+    if (previous === undefined) mutableRoots.delete(rootUrl);
+    else mutableRoots.set(rootUrl, previous);
+    const cache = createRequire(import.meta.url).cache;
+    for (const [filename, entry] of evicted) {
+      if (cache[filename] === undefined) cache[filename] = entry;
+    }
+  };
+}
+
+function releaseMutableRoots(rootUrls: Iterable<string>): void {
+  for (const rootUrl of rootUrls) mutableRoots.delete(rootUrl);
+  if (mutableRoots.size > 0 || mutableRootHooks === null) return;
+  mutableRootHooks.deregister();
+  mutableRootHooks = null;
+}
+
+export function forgetMutableRoot(rootDir: string): void {
+  releaseMutableRoots([mutableRootUrl(mutableRootDir(rootDir))]);
 }
 
 async function hashFile(
@@ -151,198 +321,152 @@ async function hashFile(
     : { digest, byteLength };
 }
 
-export function pluginSdkAliasFor(runtimePath: string): Record<string, string> {
-  return {
-    [CLOUDROOM_PLUGIN_SDK_SPECIFIER]: runtimePath,
-    [PLUGIN_SDK_SPECIFIER]: runtimePath,
-    [LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER]: runtimePath,
-    [LEGACY_PLUGIN_SDK_SPECIFIER]: runtimePath,
-  };
-}
-
-const pluginSdkAlias: Record<string, string> | undefined = existsSync(
-  pluginSdkRuntimePath,
-)
-  ? pluginSdkAliasFor(pluginSdkRuntimePath)
-  : undefined;
-const pluginSdkRuntimeUrl =
-  pluginSdkAlias === undefined ? null : pathToFileURL(pluginSdkRuntimePath).href;
-
-// Built-in plugins import zod as HOST_ZOD_SPECIFIER; all of them get this one
-// copy. A server run from source has no built file and uses its own zod.
-const hostZodRuntimePath = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "zod-runtime.js",
-);
-const hostZodRuntimeUrl = existsSync(hostZodRuntimePath)
-  ? pathToFileURL(hostZodRuntimePath).href
-  : null;
-
-interface MutableRoot {
-  id: number;
-  epoch: number;
-}
-
-const mutableRoots = new Map<string, MutableRoot>();
-const MUTABLE_ROOT_MARKER = /[?&](?:room|bb)PluginLoad=(\d+)\.(\d+)/;
-let nextMutableRootId = 1;
-let nextMutableRootEpoch = 1;
-let mutableRootHooks: { deregister: () => void } | null = null;
-
-function mutableRootFor(url: string): MutableRoot | undefined {
-  let match: MutableRoot | undefined;
-  let matchedLength = 0;
-  for (const [rootUrl, root] of mutableRoots) {
-    if (rootUrl.length <= matchedLength || !url.startsWith(rootUrl)) continue;
-    match = root;
-    matchedLength = rootUrl.length;
+function sourceKindOf(source: string): "path" | "git" | "npm" | "builtin" {
+  try {
+    return parsePluginSource(source).kind;
+  } catch {
+    return "path";
   }
-  return match;
 }
 
-function registerMutableRootHooks(): void {
-  if (mutableRootHooks !== null) return;
-  mutableRootHooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === HOST_ZOD_SPECIFIER) {
-        return hostZodRuntimeUrl !== null
-          ? { url: hostZodRuntimeUrl, shortCircuit: true }
-          : nextResolve("zod", { ...context, parentURL: import.meta.url });
-      }
-      if (
-        isPluginSdkSpecifier(specifier) &&
-        mutableRootFor(context.parentURL ?? "") !== undefined
-      ) {
-        return pluginSdkRuntimeUrl !== null
-          ? { url: pluginSdkRuntimeUrl, shortCircuit: true }
-          : nextResolve(PLUGIN_SDK_SPECIFIER, {
-              ...context,
-              parentURL: import.meta.url,
-            });
-      }
-      const resolved = nextResolve(specifier, context);
-      if (mutableRoots.size === 0) return resolved;
-      if (!resolved.url.startsWith("file:")) return resolved;
-      const match = mutableRootFor(resolved.url);
-      if (match === undefined) return resolved;
-      const parent = MUTABLE_ROOT_MARKER.exec(context.parentURL ?? "");
-      const epoch =
-        parent !== null && Number(parent[1]) === match.id
-          ? parent[2]
-          : match.epoch;
-      const separator = resolved.url.includes("?") ? "&" : "?";
-      return {
-        ...resolved,
-        url: `${resolved.url}${separator}roomPluginLoad=${match.id}.${epoch}`,
-        shortCircuit: true,
-      };
-    },
-  });
-}
-
-const PROVIDER_ICON_CONTENT_TYPES: Record<string, string> = {
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".webp": "image/webp",
-};
-
-export function readPluginProviderIcon(
+function isPackagedArtifact(
+  kind: ReturnType<typeof sourceKindOf>,
+  manifest: PluginManifest,
   rootDir: string,
-  icon: string | undefined,
-): { bytes: Uint8Array; contentType: string; hash: string } | null {
-  if (icon === undefined || !isPluginOwnedIconPath(icon)) {
-    return null;
-  }
-  const asset = icon;
-  const contentType = PROVIDER_ICON_CONTENT_TYPES[extname(asset).toLowerCase()];
-  if (contentType === undefined) {
-    return null;
-  }
-  const resolved = resolve(rootDir, asset);
-  if (!resolved.startsWith(resolve(rootDir) + sep)) {
-    return null;
-  }
-  try {
-    const bytes = new Uint8Array(readFileSync(resolved));
-    return { bytes, contentType, hash: brandingAssetHash(bytes) };
-  } catch {
-    return null;
-  }
+  artifact: "app" | "server" | "host",
+): boolean {
+  const entry =
+    artifact === "app"
+      ? manifest.appEntry
+      : artifact === "host"
+        ? manifest.hostEntry
+        : manifest.serverEntry;
+  return (
+    kind === "builtin" && entry === resolve(rootDir, "dist", `${artifact}.js`)
+  );
 }
 
-function mutableRootDir(rootDir: string): string {
-  try {
-    return realpathSync(rootDir);
-  } catch {
-    return rootDir;
+function isPackagedBuiltinEntry(args: {
+  kind: ReturnType<typeof sourceKindOf>;
+  manifest: PluginManifest;
+  rootDir: string;
+  artifact: "app" | "server" | "host";
+}): boolean {
+  return isPackagedArtifact(
+    args.kind,
+    args.manifest,
+    args.rootDir,
+    args.artifact,
+  );
+}
+
+function checkPluginSdkRange(manifest: PluginManifest): string | undefined {
+  if (!manifest.pluginSdkRange) return undefined;
+  return isPluginSdkRangeSatisfied(manifest.pluginSdkRange)
+    ? undefined
+    : pluginSdkRangeProblem(manifest.pluginSdkRange);
+}
+
+function isPrebuiltServerSdkCompatible(
+  meta: { sdkMajor: number; sdkVersion: string } | null,
+): boolean {
+  if (meta === null || meta.sdkMajor !== Domain.PLUGIN_SDK_MAJOR) return false;
+  return Domain.PLUGIN_SDK_MAJOR === 0
+    ? meta.sdkVersion === Domain.PLUGIN_SDK_VERSION
+    : true;
+}
+
+function hungServicesDetail(hung: ReadonlySet<string>): string {
+  return `service ${[...hung].join(", ")} did not stop`;
+}
+
+function discardCandidateHandle(handle: PluginApiHandle): void {
+  for (const database of handle.databaseHandles.splice(0)) {
+    try {
+      database.close();
+    } catch {}
   }
+  handle.invalidate();
 }
 
-function mutableRootUrl(canonicalDir: string): string {
-  return pathToFileURL(join(canonicalDir, "/")).href;
-}
-
-function evictCommonJsCache(canonicalDir: string): Map<string, NodeModule> {
-  const prefix = join(canonicalDir, "/");
-  const cache = createRequire(import.meta.url).cache;
-  const evicted = new Map<string, NodeModule>();
-  for (const filename of Object.keys(cache)) {
-    if (!filename.startsWith(prefix)) continue;
-    const entry = cache[filename];
-    if (entry !== undefined) evicted.set(filename, entry);
-    delete cache[filename];
-  }
-  return evicted;
-}
-
-function bumpMutableRootGeneration(rootDir: string): () => void {
-  registerMutableRootHooks();
-  const canonicalDir = mutableRootDir(rootDir);
-  const rootUrl = mutableRootUrl(canonicalDir);
-  const previous = mutableRoots.get(rootUrl);
-  mutableRoots.set(rootUrl, {
-    id: previous?.id ?? nextMutableRootId++,
-    epoch: nextMutableRootEpoch++,
-  });
-  const evicted = evictCommonJsCache(canonicalDir);
-  return () => {
-    if (previous === undefined) mutableRoots.delete(rootUrl);
-    else mutableRoots.set(rootUrl, previous);
-    const cache = createRequire(import.meta.url).cache;
-    for (const [filename, entry] of evicted) {
-      if (cache[filename] === undefined) cache[filename] = entry;
-    }
+function providerInstallRank(row: Db.InstalledPluginRow): ProviderInstallRank {
+  const name = row.sourceKind === "builtin" ? row.sourceBuiltinName : null;
+  const idx =
+    name === null
+      ? -1
+      : BUNDLED_PLUGINS.findIndex((plugin) => plugin.name === name);
+  return {
+    bundledIndex: idx === -1 ? null : idx,
+    installedAt: row.installedAt,
   };
 }
 
-export function forgetMutableRoot(rootDir: string): void {
-  releaseMutableRoots([mutableRootUrl(mutableRootDir(rootDir))]);
+async function packagedBuiltinArtifactProblem(
+  row: Db.InstalledPluginRow,
+  manifest: PluginManifest,
+): Promise<string | null> {
+  const kind = sourceKindOf(row.source);
+  if (!isPackagedArtifact(kind, manifest, row.rootDir, "server")) return null;
+  for (const artifact of ["server", "app", "host"] as const) {
+    if (
+      artifact !== "server" &&
+      !isPackagedArtifact(kind, manifest, row.rootDir, artifact)
+    ) {
+      continue;
+    }
+    let raw: string;
+    try {
+      raw = await readFile(
+        join(row.rootDir, "dist", `${artifact}.meta.json`),
+        "utf8",
+      );
+    } catch {
+      return `${artifact} artifact for plugin "${manifest.id}" is missing dist/${artifact}.meta.json`;
+    }
+    const problem = AppBundle.validatePluginArtifactMeta({
+      artifact,
+      raw,
+      pluginId: manifest.id,
+      pluginVersion: manifest.version,
+    });
+    if (problem !== null) return problem;
+  }
+  return null;
 }
 
-function releaseMutableRoots(rootUrls: Iterable<string>): void {
-  for (const rootUrl of rootUrls) mutableRoots.delete(rootUrl);
-  if (mutableRoots.size > 0 || mutableRootHooks === null) return;
-  mutableRootHooks.deregister();
-  mutableRootHooks = null;
+async function isMutableAppBundleStale(rootDir: string): Promise<boolean> {
+  let artifactMtimeMs: number;
+  try {
+    artifactMtimeMs = (await stat(join(rootDir, "dist", "app.js"))).mtimeMs;
+  } catch {
+    return true;
+  }
+  const pending = [""];
+  while (pending.length > 0) {
+    const relDir = pending.pop()!;
+    const absDir = join(rootDir, relDir);
+    let entries;
+    try {
+      if ((await stat(absDir)).mtimeMs > artifactMtimeMs) return true;
+      entries = await readdir(absDir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      const relPath = join(relDir, entry.name);
+      if (isIgnoredPluginDevPath(relPath)) continue;
+      try {
+        if ((await stat(join(rootDir, relPath))).mtimeMs > artifactMtimeMs) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+      if (entry.isDirectory()) pending.push(relPath);
+    }
+  }
+  return false;
 }
-
-type PluginDevBuildKind = "frontend" | "host";
-
-const DEV_BUILD_PROBLEM_LABELS: Record<PluginDevBuildKind, string> = {
-  frontend: "frontend bundle build failed",
-  host: "host bundle build failed",
-};
-
-const PREVIOUS_INSTANCE_KEPT = "the previous instance is still running";
-
-const DEFAULT_LOAD_TIMEOUT_MS = 30_000;
-const DEFAULT_SERVICE_STOP_TIMEOUT_MS = 5_000;
-const DEFAULT_SERVICE_RESTART_BASE_MS = 1_000;
-const SERVICE_RESTART_MAX_MS = 60_000;
-const SERVICE_HEALTHY_RESET_MS = 5 * 60_000;
-const LOAD_RETRY_ATTEMPTS = 5;
-/** A plugin failing on every call writes each distinct failure to plugin.log at most this often; status keeps the full count. */
-const HANDLER_FAILURE_LOG_INTERVAL_MS = 60_000;
 
 interface ServiceInstance {
   id: string;
@@ -351,1736 +475,1513 @@ interface ServiceInstance {
   uncaughtError: { error: unknown } | undefined;
 }
 
+export interface SafeModeActivationRefusalArgs {
+  pluginId: string;
+  provenance: Db.InstalledPluginRow["provenance"];
+  builtinName: string | null;
+  action: "install" | "update";
+}
+
 interface PluginRuntimeContext {
   machineEnrollments: MachineEnrollmentService | null;
   deps: PluginServiceDeps;
-  /** Bundled plugins that ship with the app; safe mode keeps them running. */
   includedBuiltinNames: ReadonlySet<string>;
   settingsChanged?: () => void;
   loadRetried?: () => void;
 }
 
-export interface SafeModeActivationRefusalArgs {
-  pluginId: string;
-  provenance: InstalledPluginRow["provenance"];
-  builtinName: string | null;
-  action: "install" | "update";
+interface RuntimeInternals {
+  deps: PluginServiceDeps;
+  store: PluginStateStore;
+  machineEnrollments: MachineEnrollmentService | null;
+  includedBuiltinNames: ReadonlySet<string>;
+  settingsChanged: () => void;
+  loadRetried: () => void;
+  loadTimeoutMs: number;
+  serviceStopTimeoutMs: number;
+  serviceRestartBaseMs: number;
+  rpcCallers: ReturnType<typeof createPluginRpcCallerRegistry>;
+  withLifecycleLock: ReturnType<typeof createKeyedLock<string>>;
+  withArtifactLock: ReturnType<typeof createKeyedLock<string>>;
+  withPluginOperationLock: ReturnType<typeof createKeyedLock<string>>;
+  ownedRootUrls: Set<string>;
+  serviceContext: AsyncLocalStorage<ServiceInstance>;
+  boundSdk: RoomSdk | undefined;
+  boundLoopbackBaseUrl: string | undefined;
+  boundCallerToken: string | undefined;
 }
 
-const PLUGIN_SAFE_MODE_DETAIL = "safe mode is on";
+interface PreparedCandidate {
+  manifest: PluginManifest;
+  handle: PluginApiHandle;
+  appBundleCandidate: {
+    snapshot: AppBundle.PluginAppBundleSnapshot;
+    problem: string | null;
+  };
+  hostArtifactCandidate: PluginHostArtifactSnapshot | null;
+  brandingAssetCandidate: AppBundle.PluginBrandingAssetSet;
+}
 
-export function createPluginRuntime(context: PluginRuntimeContext) {
-  const { deps } = context;
-  const settingsChanged = context.settingsChanged ?? (() => {});
-  const loadRetried = context.loadRetried ?? (() => {});
-  const logger = deps.logger;
-  const loadTimeoutMs = deps.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
-  const serviceStopTimeoutMs =
-    deps.serviceStopTimeoutMs ?? DEFAULT_SERVICE_STOP_TIMEOUT_MS;
-  const rpcCallers = createPluginRpcCallerRegistry();
-  const serviceRestartBaseMs =
-    deps.serviceRestartBaseMs ?? DEFAULT_SERVICE_RESTART_BASE_MS;
+function isSafeModeExempt(
+  ctx: RuntimeInternals,
+  args: {
+    provenance: Db.InstalledPluginRow["provenance"];
+    builtinName: string | null;
+  },
+): boolean {
+  return (
+    args.provenance === "builtin" ||
+    (args.builtinName !== null &&
+      ctx.includedBuiltinNames.has(args.builtinName))
+  );
+}
 
-  const loaded = new Map<string, LoadedPlugin>();
-  deps.pendingInteractions?.setPluginDirectory({
-    isLoaded: (pluginId) => loaded.has(pluginId),
+function isSafeModeExemptRow(ctx: RuntimeInternals, row: SafeModeRow): boolean {
+  return isSafeModeExempt(ctx, {
+    provenance: row.provenance,
+    builtinName: row.sourceKind === "builtin" ? row.sourceBuiltinName : null,
   });
-  const unavailableProviderRegistrations = new Map<
-    string,
-    Array<{ dispose(): void }>
-  >();
-  const withLifecycleLock = createKeyedLock<string>();
-  const withArtifactLock = createKeyedLock<string>();
-  const withPluginOperationLock = createKeyedLock<string>();
-  const REGISTRATION_MUTATION_KEY = "plugin-registration-mutations";
-  const disposingPluginIds = new Set<string>();
-  const builtinSourceWatchers: FSWatcher[] = [];
-  const ownedRootUrls = new Set<string>();
+}
 
-  const statuses = new Map<
-    string,
-    { status: PluginRuntimeStatus; detail: string | null }
-  >();
-  const baseStatuses = new Map<
-    string,
-    { status: PluginRuntimeStatus; detail: string | null }
-  >();
-  const devBuildProblems = new Map<
-    string,
-    Partial<Record<PluginDevBuildKind, string>>
-  >();
-  const statusListeners = new Map<
-    string,
-    Set<(status: PluginRuntimeStatus, detail: string | null) => void>
-  >();
-  const stabilizingPluginIds = new Set<string>();
-  const appBundles = new Map<string, PluginAppBundleSnapshot>();
-  const hostArtifacts =
-    deps.pluginHostArtifacts ?? new PluginHostArtifactRegistry();
-  const brandingAssets = new Map<string, PluginBrandingAssetSet>();
-  const identities = new Map<
-    string,
-    { manifest: PluginManifest; brandingAssets: PluginBrandingAssetSet }
-  >();
-  const hungServices = new Map<string, Set<string>>();
-  const needsConfiguration = new Map<string, string>();
-  const agentToolProblems = new Map<string, string>();
-  const handlerStats = new Map<string, PluginHandlerStats>();
-  const handlerFailuresLoggedAt = new Map<string, Map<string, number>>();
-  const loadRetries = new Map<
-    string,
-    { attempt: number; timer: NodeJS.Timeout }
-  >();
-  let boundSdk: RoomSdk | undefined;
-  let boundLoopbackBaseUrl: string | undefined;
-  let boundCallerToken: string | undefined;
+function isSuppressedBySafeMode(
+  ctx: RuntimeInternals,
+  row: SafeModeEnabledRow,
+): boolean {
+  return (
+    row.enabled &&
+    !isSafeModeExemptRow(ctx, row) &&
+    Db.getPluginSafeMode(ctx.deps.db)
+  );
+}
 
-  function publishStatus(
-    id: string,
-    status: PluginRuntimeStatus,
-    detail: string | null,
-  ): void {
-    statuses.set(id, { status, detail });
-    for (const listener of statusListeners.get(id) ?? []) {
-      listener(status, detail);
+function reportNeedsConfiguration(
+  ctx: RuntimeInternals,
+  id: string,
+  message: string,
+): void {
+  ctx.store.setNeedsConfiguration(id, message);
+  ctx.store.setStatus(id, "needs-configuration", message);
+}
+
+function reportAgentToolProblem(
+  ctx: RuntimeInternals,
+  id: string,
+  message: string,
+): void {
+  ctx.store.setAgentToolProblem(id, message);
+  ctx.deps.logger.warn(`[plugin:${id}] ${message}`);
+  if (ctx.store.getStatus(id)?.status === "running") {
+    ctx.store.setStatus(id, "running", message);
+  }
+}
+
+function findAgentToolOwner(
+  ctx: RuntimeInternals,
+  name: string,
+  excludePluginId: string,
+): string | undefined {
+  for (const [otherId, plugin] of ctx.store.loadedEntries()) {
+    if (otherId === excludePluginId) continue;
+    if (plugin.handle.agentTools.some((tool) => tool.name === name)) {
+      return otherId;
     }
   }
+  return undefined;
+}
 
-  function setStatus(
-    id: string,
-    status: PluginRuntimeStatus,
-    detail: string | null = null,
-  ): void {
-    baseStatuses.set(id, { status, detail });
-    const buildProblems = devBuildProblems.get(id);
-    publishStatus(
+function onServiceSettled(
+  ctx: RuntimeInternals,
+  id: string,
+  service: ServiceRuntime,
+  outcome: { crashed: false } | { crashed: true; error: unknown },
+): void {
+  service.current = null;
+  service.controller = null;
+  if (service.disposed) return;
+  const { logger } = ctx.deps;
+  const name = service.record.name;
+  if (!outcome.crashed) {
+    service.state = "stopped";
+    logger.info(`[plugin:${id}] service ${name} stopped`);
+    return;
+  }
+  if (isNeedsConfigurationError(outcome.error)) {
+    service.state = "stopped";
+    reportNeedsConfiguration(
+      ctx,
       id,
-      status,
-      [detail, buildProblems?.frontend, buildProblems?.host]
-        .filter((part): part is string => part !== null && part !== undefined)
-        .join("; ") || null,
+      outcome.error.message || `service ${name} needs configuration`,
     );
-  }
-
-  function getStatus(row: Pick<InstalledPluginRow, "id" | "enabled">): {
-    status: PluginRuntimeStatus;
-    detail: string | null;
-  } {
-    return (
-      statuses.get(row.id) ?? {
-        status: row.enabled ? "starting" : "disabled",
-        detail: null,
-      }
+    logger.info(
+      `[plugin:${id}] service ${name} needs configuration; not restarting until reload`,
     );
+    return;
   }
-
-  function setDevBuildProblem(
-    id: string,
-    kind: PluginDevBuildKind,
-    message: string | null,
-  ): void {
-    const problems = devBuildProblems.get(id) ?? {};
-    if (message === null) {
-      if (problems[kind] === undefined) return;
-      delete problems[kind];
-    } else {
-      problems[kind] = `${DEV_BUILD_PROBLEM_LABELS[kind]}: ${message}`;
-    }
-    if (Object.keys(problems).length === 0) devBuildProblems.delete(id);
-    else devBuildProblems.set(id, problems);
-    const base = baseStatuses.get(id);
-    if (base !== undefined) setStatus(id, base.status, base.detail);
-  }
-
-  /** Writes a handler failure to the plugin's own log (#3745), each distinct line at most once a minute. */
-  function logHandlerFailure(id: string, line: string): void {
-    const now = performance.now();
-    let loggedAt = handlerFailuresLoggedAt.get(id);
-    if (!loggedAt) {
-      loggedAt = new Map();
-      handlerFailuresLoggedAt.set(id, loggedAt);
-    }
-    const last = loggedAt.get(line);
-    if (last !== undefined && now - last < HANDLER_FAILURE_LOG_INTERVAL_MS) {
-      return;
-    }
-    for (const [key, at] of loggedAt) {
-      if (now - at >= HANDLER_FAILURE_LOG_INTERVAL_MS) loggedAt.delete(key);
-    }
-    loggedAt.set(line, now);
-    appendPluginLogLine(deps.dataDir, id, "error", line);
-  }
-
-  function statsFor(id: string): PluginHandlerStats {
-    let stats = handlerStats.get(id);
-    if (!stats) {
-      stats = { count: 0, totalMs: 0, maxMs: 0, errorCount: 0 };
-      handlerStats.set(id, stats);
-    }
-    return stats;
-  }
-
-  function reportNeedsConfiguration(id: string, message: string): void {
-    needsConfiguration.set(id, message);
-    setStatus(id, "needs-configuration", message);
-  }
-
-  function reportAgentToolProblem(id: string, message: string): void {
-    agentToolProblems.set(id, message);
-    logger.warn(`[plugin:${id}] ${message}`);
-    if (statuses.get(id)?.status === "running") {
-      setStatus(id, "running", message);
-    }
-  }
-
-  function findAgentToolOwner(
-    name: string,
-    excludePluginId: string,
-  ): string | undefined {
-    for (const [otherId, plugin] of loaded) {
-      if (otherId === excludePluginId) continue;
-      if (plugin.handle.agentTools.some((tool) => tool.name === name)) {
-        return otherId;
-      }
-    }
-    return undefined;
-  }
-
-  const serviceContext = new AsyncLocalStorage<ServiceInstance>();
-  /** Plugins already logged for a stale detached callback; it repeats per tick. */
-  const staleCallbackPluginIds = new Set<string>();
-
-  function runService(id: string, service: ServiceRuntime): void {
-    const controller = new AbortController();
-    service.controller = controller;
-    service.state = "running";
-    service.startedAt = Date.now();
-    const instance: ServiceInstance = {
-      id,
-      service,
-      controller,
-      uncaughtError: undefined,
-    };
-    const current = serviceContext.run(instance, async () => {
-      await service.record.start(controller.signal);
-    });
-    service.current = current;
-    current.then(
-      () =>
-        instance.uncaughtError === undefined
-          ? onServiceSettled(id, service, { crashed: false })
-          : onServiceSettled(id, service, {
-              crashed: true,
-              error: instance.uncaughtError.error,
-            }),
-      (error: unknown) =>
-        onServiceSettled(id, service, {
-          crashed: true,
-          error: instance.uncaughtError?.error ?? error,
-        }),
-    );
-  }
-
-  function handleUncaughtException(error: unknown): boolean {
-    const instance = serviceContext.getStore();
-    if (instance === undefined) {
-      // A factory timer or other detached callback outlived its reloaded or
-      // disabled plugin; the handle already refused the call.
-      if (!(error instanceof PluginContextStaleError)) return false;
-      if (!staleCallbackPluginIds.has(error.pluginId)) {
-        staleCallbackPluginIds.add(error.pluginId);
-        logger.warn(
-          `Contained a detached callback error, logged once per plugin: ${error.message}`,
-        );
-      }
-      return true;
-    }
-    const { id, service, controller } = instance;
-    const name = service.record.name;
-    const message = error instanceof Error ? error.message : String(error);
-    if (service.controller !== controller || service.disposed) {
-      logger.warn(
-        `[plugin:${id}] service ${name} raised an uncaught exception from a stopped run: ${message}`,
-      );
-      return true;
-    }
-    if (instance.uncaughtError !== undefined) return true;
-    instance.uncaughtError = { error };
+  const message = errorMessage(outcome.error);
+  if (ctx.store.read(id)?.stabilizing === true) {
+    service.state = "stopped";
+    ctx.store.setStatus(id, "error", `service ${name} crashed: ${message}`);
     logger.warn(
-      { err: error },
-      `[plugin:${id}] service ${name} raised an uncaught exception outside start(): ${message} — aborting it`,
+      `[plugin:${id}] service ${name} crashed during activation: ${message}`,
     );
-    const current = service.current;
-    controller.abort();
-    if (current === null) return true;
-    void settledWithin(current, serviceStopTimeoutMs).then((settled) => {
-      if (settled || service.controller !== controller || service.disposed) {
-        return;
-      }
-      setStatus(
+    return;
+  }
+  if (Date.now() - service.startedAt >= SERVICE_HEALTHY_RESET_MS) {
+    service.consecutiveCrashes = 0;
+  }
+  const delayMs = Domain.calculateExponentialBackoffDelay({
+    attempt: service.consecutiveCrashes + 1,
+    baseDelayMs: ctx.serviceRestartBaseMs,
+    maxDelayMs: SERVICE_RESTART_MAX_MS,
+  });
+  service.consecutiveCrashes += 1;
+  service.state = "backoff";
+  logger.warn(
+    `[plugin:${id}] service ${name} crashed: ${message} — restarting in ${delayMs}ms`,
+  );
+  const timer = setTimeout(() => {
+    service.restartTimer = null;
+    if (!service.disposed) runService(ctx, id, service);
+  }, delayMs);
+  timer.unref?.();
+  service.restartTimer = timer;
+}
+
+function runService(
+  ctx: RuntimeInternals,
+  id: string,
+  service: ServiceRuntime,
+): void {
+  const controller = new AbortController();
+  service.controller = controller;
+  service.state = "running";
+  service.startedAt = Date.now();
+  const instance: ServiceInstance = {
+    id,
+    service,
+    controller,
+    uncaughtError: undefined,
+  };
+  const current = ctx.serviceContext.run(instance, async () => {
+    await service.record.start(controller.signal);
+  });
+  service.current = current;
+  current.then(
+    () =>
+      onServiceSettled(
+        ctx,
         id,
-        "degraded",
-        `service ${name} did not stop after an uncaught exception`,
+        service,
+        instance.uncaughtError === undefined
+          ? { crashed: false }
+          : { crashed: true, error: instance.uncaughtError.error },
+      ),
+    (error: unknown) =>
+      onServiceSettled(ctx, id, service, {
+        crashed: true,
+        error: instance.uncaughtError?.error ?? error,
+      }),
+  );
+}
+
+function handleUncaughtException(
+  ctx: RuntimeInternals,
+  error: unknown,
+): boolean {
+  const instance = ctx.serviceContext.getStore();
+  if (instance === undefined) {
+    if (!(error instanceof PluginContextStaleError)) return false;
+    if (ctx.store.markStaleCallbackLogged(error.pluginId)) {
+      ctx.deps.logger.warn(
+        `Contained a detached callback error, logged once per plugin: ${error.message}`,
       );
-      logger.warn(
-        `[plugin:${id}] service ${name} did not stop within ${serviceStopTimeoutMs}ms of its uncaught exception — plugin degraded until it does`,
-      );
-    });
+    }
     return true;
   }
-
-  function onServiceSettled(
-    id: string,
-    service: ServiceRuntime,
-    outcome: { crashed: false } | { crashed: true; error: unknown },
-  ): void {
-    service.current = null;
-    service.controller = null;
-    if (service.disposed) return;
-    const name = service.record.name;
-    if (!outcome.crashed) {
-      service.state = "stopped";
-      logger.info(`[plugin:${id}] service ${name} stopped`);
-      return;
-    }
-    if (isNeedsConfigurationError(outcome.error)) {
-      service.state = "stopped";
-      reportNeedsConfiguration(
-        id,
-        outcome.error.message || `service ${name} needs configuration`,
-      );
-      logger.info(
-        `[plugin:${id}] service ${name} needs configuration; not restarting until reload`,
-      );
-      return;
-    }
-    const message =
-      outcome.error instanceof Error
-        ? outcome.error.message
-        : String(outcome.error);
-    if (stabilizingPluginIds.has(id)) {
-      service.state = "stopped";
-      setStatus(id, "error", `service ${name} crashed: ${message}`);
-      logger.warn(
-        `[plugin:${id}] service ${name} crashed during activation: ${message}`,
-      );
-      return;
-    }
-    if (Date.now() - service.startedAt >= SERVICE_HEALTHY_RESET_MS) {
-      service.consecutiveCrashes = 0;
-    }
-    const delayMs = calculateExponentialBackoffDelay({
-      attempt: service.consecutiveCrashes + 1,
-      baseDelayMs: serviceRestartBaseMs,
-      maxDelayMs: SERVICE_RESTART_MAX_MS,
-    });
-    service.consecutiveCrashes += 1;
-    service.state = "backoff";
-    logger.warn(
-      `[plugin:${id}] service ${name} crashed: ${message} — restarting in ${delayMs}ms`,
+  const { id, service, controller } = instance;
+  const name = service.record.name;
+  const message = errorMessage(error);
+  if (service.controller !== controller || service.disposed) {
+    ctx.deps.logger.warn(
+      `[plugin:${id}] service ${name} raised an uncaught exception from a stopped run: ${message}`,
     );
-    const timer = setTimeout(() => {
+    return true;
+  }
+  if (instance.uncaughtError !== undefined) return true;
+  instance.uncaughtError = { error };
+  ctx.deps.logger.warn(
+    { err: error },
+    `[plugin:${id}] service ${name} raised an uncaught exception outside start(): ${message} — aborting it`,
+  );
+  const current = service.current;
+  controller.abort();
+  if (current === null) return true;
+  void settledWithin(current, ctx.serviceStopTimeoutMs).then((settled) => {
+    if (settled || service.controller !== controller || service.disposed) {
+      return;
+    }
+    ctx.store.setStatus(
+      id,
+      "degraded",
+      `service ${name} did not stop after an uncaught exception`,
+    );
+    ctx.deps.logger.warn(
+      `[plugin:${id}] service ${name} did not stop within ${ctx.serviceStopTimeoutMs}ms of its uncaught exception — plugin degraded until it does`,
+    );
+  });
+  return true;
+}
+
+async function stopServices(
+  ctx: RuntimeInternals,
+  id: string,
+  plugin: LoadedPlugin,
+): Promise<void> {
+  for (const service of plugin.services) {
+    service.disposed = true;
+    if (service.restartTimer !== null) {
+      clearTimeout(service.restartTimer);
       service.restartTimer = null;
-      if (!service.disposed) runService(id, service);
-    }, delayMs);
-    timer.unref?.();
-    service.restartTimer = timer;
-  }
-
-  async function stopServices(id: string, plugin: LoadedPlugin): Promise<void> {
-    for (const service of plugin.services) {
-      service.disposed = true;
-      if (service.restartTimer !== null) {
-        clearTimeout(service.restartTimer);
-        service.restartTimer = null;
-      }
-      service.controller?.abort();
     }
-    for (const service of plugin.services) {
-      const current = service.current;
-      const name = service.record.name;
-      if (current !== null) {
-        const stopped = await settledWithin(current, serviceStopTimeoutMs);
-        if (!stopped) {
-          let hung = hungServices.get(id);
-          if (!hung) {
-            hung = new Set();
-            hungServices.set(id, hung);
-          }
-          hung.add(name);
-          setStatus(id, "degraded", `service ${name} did not stop`);
-          logger.warn(
-            `[plugin:${id}] service ${name} did not stop within ${serviceStopTimeoutMs}ms — plugin degraded until it does`,
-          );
-          void current.then(
-            () => onHungServiceSettled(id, name),
-            () => onHungServiceSettled(id, name),
-          );
-        }
-      }
-      service.state = "stopped";
-    }
+    service.controller?.abort();
   }
-
-  function onHungServiceSettled(id: string, name: string): void {
-    const hung = hungServices.get(id);
-    if (!hung) return;
-    hung.delete(name);
-    if (hung.size === 0) hungServices.delete(id);
-    logger.info(
-      `[plugin:${id}] service ${name} eventually stopped — reload to recover`,
-    );
-  }
-
-  /**
-   * The handlers registered for one hook, in plugin install order (the `loaded`
-   * map's insertion order, which is the order `listInstalledPlugins` returns).
-   */
-  function listPluginHooks<K extends PluginHookName>(
-    hook: K,
-  ): PluginHookRegistration<K>[] {
-    const registrations: PluginHookRegistration<K>[] = [];
-    for (const [id, plugin] of loaded) {
-      const handler = plugin.handle.hooks[hook];
-      if (handler !== null) registrations.push({ pluginId: id, handler });
-    }
-    return registrations;
-  }
-
-  function resolveRegisteredProviderIcon(
-    pluginId: string,
-    plugin: LoadedPlugin,
-    icon: string | null,
-  ): ReturnType<typeof readPluginProviderIcon> {
-    const declared = icon === null ? null : parseNamespacedGlyph(icon);
-    return declared !== null
-      ? (brandingAssets.get(pluginId)?.icons.get(declared.name) ?? null)
-      : readPluginProviderIcon(plugin.manifest.rootDir, icon ?? undefined);
-  }
-
-  function listPluginEnvironmentCompositions() {
-    return Array.from(loaded).flatMap(([pluginId, plugin]) =>
-      Array.from(
-        plugin.handle.environmentCompositions.values(),
-        (composition) => {
-          const icon = resolveRegisteredProviderIcon(
-            pluginId,
-            plugin,
-            composition.icon,
-          );
-          return { pluginId, composition, ...(icon === null ? {} : { icon }) };
-        },
-      ),
-    );
-  }
-
-  function collectUniqueProviderRecords<
-    P extends { id: string; icon: string | null },
-  >(kindLabel: string, select: (plugin: LoadedPlugin) => Iterable<P>) {
-    const records: Array<{
-      pluginId: string;
-      provider: P;
-      icon?: NonNullable<ReturnType<typeof readPluginProviderIcon>>;
-    }> = [];
-    const seen = new Set<string>();
-    for (const [pluginId, plugin] of loaded) {
-      for (const provider of select(plugin)) {
-        if (seen.has(provider.id)) {
-          logger.warn(
-            `[plugin:${pluginId}] ${kindLabel} provider "${provider.id}" is already registered by another plugin; ignoring`,
-          );
-          continue;
-        }
-        seen.add(provider.id);
-        const icon = resolveRegisteredProviderIcon(
-          pluginId,
-          plugin,
-          provider.icon,
+  for (const service of plugin.services) {
+    const current = service.current;
+    const name = service.record.name;
+    if (current !== null) {
+      const stopped = await settledWithin(current, ctx.serviceStopTimeoutMs);
+      if (!stopped) {
+        ctx.store.addHungService(id, name);
+        ctx.store.setStatus(id, "degraded", `service ${name} did not stop`);
+        ctx.deps.logger.warn(
+          `[plugin:${id}] service ${name} did not stop within ${ctx.serviceStopTimeoutMs}ms — plugin degraded until it does`,
         );
-        records.push({
-          pluginId,
-          provider,
-          ...(icon === null ? {} : { icon }),
-        });
-      }
-    }
-    return records;
-  }
-
-  function listPluginEnvironmentProviders(): PluginEnvironmentProviderRecord[] {
-    return collectUniqueProviderRecords("environment", (plugin) =>
-      plugin.handle.environmentProviders.values(),
-    );
-  }
-
-  function getPluginEnvironmentProvider(
-    id: string,
-  ): PluginEnvironmentProviderRecord | undefined {
-    return listPluginEnvironmentProviders().find(
-      (record) => record.provider.id === id,
-    );
-  }
-
-  function listPluginServerAccessProviders() {
-    return [...loaded].flatMap(([pluginId, plugin]) =>
-      [...plugin.handle.serverAccessProviders.values()].map((provider) => ({
-        pluginId,
-        provider,
-      })),
-    );
-  }
-
-  function listPluginMachineProviders(): PluginMachineProviderRecord[] {
-    return collectUniqueProviderRecords("machine", (plugin) =>
-      plugin.handle.machineProviders.values(),
-    );
-  }
-
-  function getPluginMachineProvider(
-    id: string,
-  ): PluginMachineProviderRecord | undefined {
-    return listPluginMachineProviders().find(
-      (record) => record.provider.id === id,
-    );
-  }
-
-  function hasThreadEventHandlers(event: PluginThreadEventName): boolean {
-    if (loaded.size === 0) return false;
-    for (const plugin of loaded.values()) {
-      if (plugin.handle.threadEventHandlers[event].length > 0) return true;
-    }
-    return false;
-  }
-
-  const pendingInvocations = new Map<string, Set<Promise<void>>>();
-
-  async function invokeWrapped<T>(
-    id: string,
-    label: string,
-    run: () => T | Promise<T>,
-  ): Promise<
-    { ok: true; value: T } | { ok: false; error: string; cause: unknown }
-  > {
-    const stats = statsFor(id);
-    const startedAt = performance.now();
-    let settle!: () => void;
-    const marker = new Promise<void>((resolveMarker) => {
-      settle = resolveMarker;
-    });
-    let pending = pendingInvocations.get(id);
-    if (!pending) {
-      pending = new Set();
-      pendingInvocations.set(id, pending);
-    }
-    pending.add(marker);
-    try {
-      return {
-        ok: true,
-        value: await runEventLoopWork(`plugin:${id} ${label}`, run),
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const failure = `${label} failed: ${message}`;
-      stats.errorCount += 1;
-      logger.warn(`[plugin:${id}] ${failure}`);
-      logHandlerFailure(id, failure);
-      if (statuses.get(id)?.status === "running") {
-        setStatus(id, "running", failure);
-      }
-      return { ok: false, error: message, cause: error };
-    } finally {
-      const elapsedMs = performance.now() - startedAt;
-      stats.count += 1;
-      stats.totalMs += elapsedMs;
-      if (elapsedMs > stats.maxMs) stats.maxMs = elapsedMs;
-      pending.delete(marker);
-      settle();
-    }
-  }
-
-  async function drainInvocations(id: string): Promise<void> {
-    const pending = pendingInvocations.get(id);
-    if (!pending || pending.size === 0) return;
-    const drained = await settledWithin(
-      Promise.all([...pending]),
-      serviceStopTimeoutMs,
-    );
-    if (!drained) {
-      logger.warn(
-        `plugin ${id}: ${pending.size} in-flight invocation(s) did not settle before dispose; proceeding`,
-      );
-    }
-    if (pending.size === 0) pendingInvocations.delete(id);
-  }
-
-  /**
-   * Fire-and-forget dispatch: the lifecycle seam returns immediately; the
-   * payload is assembled and handlers run on the next macrotask, after the
-   * transition (and any surrounding transaction) has settled. Handlers are
-   * looked up live at dispatch time, so a plugin disposed in between
-   * receives nothing.
-   *
-   * A builder may return null for "on second look there is nothing to
-   * announce" — a `turn.failed` on a thread that never dispatched a turn, say.
-   * The builder runs only when a handler is listening, so that second look
-   * costs nothing on a stock install.
-   *
-   * The returned promise settles once every handler it reached has; callers that don't need that ignore it.
-   */
-  function emitThreadEvent<E extends PluginThreadEventName>(
-    event: E,
-    buildPayload: () => PluginThreadEventPayloads[E] | null,
-  ): Promise<void> {
-    if (!hasThreadEventHandlers(event)) return Promise.resolve();
-    return new Promise((resolve) => {
-      setImmediate(() => {
-        let payload: PluginThreadEventPayloads[E] | null;
-        try {
-          payload = buildPayload();
-        } catch (error) {
-          logger.warn(
-            `failed to build ${event} plugin event payload: ${error instanceof Error ? error.message : String(error)}`,
-          );
-          return resolve();
-        }
-        if (payload === null) return resolve();
-        const delivered = payload;
-        const handled: Promise<unknown>[] = [];
-        for (const [id, plugin] of loaded) {
-          for (const handler of [...plugin.handle.threadEventHandlers[event]]) {
-            handled.push(
-              invokeWrapped(id, `${event} handler`, () => handler(delivered)),
+        const onSettled = () => {
+          if (ctx.store.clearHungService(id, name)) {
+            ctx.deps.logger.info(
+              `[plugin:${id}] service ${name} eventually stopped — reload to recover`,
             );
           }
-        }
-        void Promise.all(handled).then(() => resolve());
-      });
-    });
-  }
-
-  function buildQueuedMessageEventEmitter(
-    event: Extract<PluginThreadEventName, `message.${string}`>,
-  ): (entry: ThreadQueuedMessage) => void {
-    return (entry) => {
-      emitThreadEvent(event, () => ({ entry }));
-    };
-  }
-
-  function buildThreadDto(thread: Thread) {
-    return toThreadResponseFromThread(
-      { db: deps.db, hub: deps.hub },
-      { thread },
-    );
-  }
-
-  function checkPluginSdkRange(manifest: PluginManifest): string | undefined {
-    if (!manifest.pluginSdkRange) return undefined;
-    if (!isPluginSdkRangeSatisfied(manifest.pluginSdkRange)) {
-      return pluginSdkRangeProblem(manifest.pluginSdkRange);
-    }
-    return undefined;
-  }
-
-  function cancelLoadRetry(id: string): void {
-    const retry = loadRetries.get(id);
-    if (retry !== undefined) clearTimeout(retry.timer);
-    loadRetries.delete(id);
-  }
-
-  function scheduleLoadRetry(id: string): number | null {
-    const attempt = (loadRetries.get(id)?.attempt ?? 0) + 1;
-    cancelLoadRetry(id);
-    if (attempt > LOAD_RETRY_ATTEMPTS) return null;
-    const delayMs = calculateExponentialBackoffDelay({
-      attempt,
-      baseDelayMs: serviceRestartBaseMs,
-      maxDelayMs: SERVICE_RESTART_MAX_MS,
-    });
-    const timer = setTimeout(() => {
-      void withLifecycleLock(id, async () => {
-        const row = getInstalledPlugin(deps.db, id);
-        if (row !== undefined && !loaded.has(id)) await loadOne(row);
-      }).then(loadRetried, (error: unknown) =>
-        logger.warn(
-          `plugin ${id} load retry failed: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
-    }, delayMs);
-    timer.unref?.();
-    loadRetries.set(id, { attempt, timer });
-    return delayMs;
-  }
-
-  async function runFactoryTimeBoxed(
-    factory: (api: RoomPluginApi) => unknown,
-    api: RoomPluginApi,
-  ): Promise<void> {
-    await raceTimeout(
-      Promise.resolve(factory(api)),
-      loadTimeoutMs,
-      `load timed out after ${loadTimeoutMs}ms`,
-    );
-  }
-
-  function sourceKind(source: string): "path" | "git" | "npm" | "builtin" {
-    try {
-      return parsePluginSource(source).kind;
-    } catch {
-      return "path";
-    }
-  }
-
-  function isPackagedBuiltinEntry(args: {
-    kind: ReturnType<typeof sourceKind>;
-    manifest: PluginManifest;
-    rootDir: string;
-    artifact: "app" | "server" | "host";
-  }): boolean {
-    const entry = {
-      app: args.manifest.appEntry,
-      server: args.manifest.serverEntry,
-      host: args.manifest.hostEntry,
-    }[args.artifact];
-    return (
-      args.kind === "builtin" &&
-      entry === resolve(args.rootDir, "dist", `${args.artifact}.js`)
-    );
-  }
-
-  async function packagedBuiltinArtifactProblem(
-    row: InstalledPluginRow,
-    manifest: PluginManifest,
-  ): Promise<string | null> {
-    const kind = sourceKind(row.source);
-    if (
-      !isPackagedBuiltinEntry({
-        kind,
-        manifest,
-        rootDir: row.rootDir,
-        artifact: "server",
-      })
-    ) {
-      return null;
-    }
-    async function validate(
-      artifact: "server" | "app" | "host",
-    ): Promise<string | null> {
-      let raw: string;
-      try {
-        raw = await readFile(
-          join(row.rootDir, "dist", `${artifact}.meta.json`),
-          "utf8",
-        );
-      } catch {
-        return `${artifact} artifact for plugin "${manifest.id}" is missing dist/${artifact}.meta.json`;
-      }
-      return validatePluginArtifactMeta({
-        artifact,
-        raw,
-        pluginId: manifest.id,
-        pluginVersion: manifest.version,
-      });
-    }
-    const serverProblem = await validate("server");
-    if (serverProblem !== null) return serverProblem;
-    if (
-      isPackagedBuiltinEntry({
-        kind,
-        manifest,
-        rootDir: row.rootDir,
-        artifact: "app",
-      })
-    ) {
-      const appProblem = await validate("app");
-      if (appProblem !== null) return appProblem;
-    }
-    if (
-      isPackagedBuiltinEntry({
-        kind,
-        manifest,
-        rootDir: row.rootDir,
-        artifact: "host",
-      })
-    ) {
-      return validate("host");
-    }
-    return null;
-  }
-
-  function isBuiltinPluginId(id: string): boolean {
-    const row = getInstalledPlugin(deps.db, id);
-    return row !== undefined && row.provenance === "builtin";
-  }
-
-  function isPrebuiltServerSdkCompatible(
-    meta: { sdkMajor: number; sdkVersion: string } | null,
-  ): boolean {
-    if (meta === null) return false;
-    if (meta.sdkMajor !== PLUGIN_SDK_MAJOR) return false;
-    if (PLUGIN_SDK_MAJOR === 0) return meta.sdkVersion === PLUGIN_SDK_VERSION;
-    return true;
-  }
-
-  async function isMutableAppBundleStale(rootDir: string): Promise<boolean> {
-    let artifactMtimeMs: number;
-    try {
-      artifactMtimeMs = (await stat(join(rootDir, "dist", "app.js"))).mtimeMs;
-    } catch {
-      return true;
-    }
-
-    const pendingDirectories = [""];
-    while (pendingDirectories.length > 0) {
-      const relativeDirectory = pendingDirectories.pop();
-      if (relativeDirectory === undefined) break;
-      const directory = join(rootDir, relativeDirectory);
-      let entries;
-      try {
-        const directoryStats = await stat(directory);
-        if (directoryStats.mtimeMs > artifactMtimeMs) return true;
-        entries = await readdir(directory, { withFileTypes: true });
-      } catch {
-        return true;
-      }
-
-      for (const entry of entries) {
-        const relativePath = join(relativeDirectory, entry.name);
-        if (isIgnoredPluginDevPath(relativePath)) continue;
-        try {
-          const entryStats = await stat(join(rootDir, relativePath));
-          if (entryStats.mtimeMs > artifactMtimeMs) return true;
-        } catch {
-          return true;
-        }
-        if (entry.isDirectory()) pendingDirectories.push(relativePath);
+        };
+        void current.then(onSettled, onSettled);
       }
     }
-    return false;
+    service.state = "stopped";
   }
+}
 
-  async function resolveServerEntry(
-    row: InstalledPluginRow,
-    manifest: PluginManifest,
-  ): Promise<string> {
-    if (
-      row.sourceKind === "path" ||
-      (row.sourceKind === "builtin" &&
-        !isPackagedBuiltinEntry({
-          kind: row.sourceKind,
-          manifest,
-          rootDir: row.rootDir,
-          artifact: "server",
-        }))
-    ) {
-      return manifest.serverEntry;
-    }
-    const distJsPath = join(row.rootDir, "dist", "server.js");
-    try {
-      await stat(distJsPath);
-    } catch {
-      return manifest.serverEntry;
-    }
-    let meta: { sdkMajor: number; sdkVersion: string } | null = null;
-    try {
-      meta = parsePluginAppBundleMeta(
-        await readFile(join(row.rootDir, "dist", "server.meta.json"), "utf8"),
-      );
-    } catch {}
-    if (!isPrebuiltServerSdkCompatible(meta)) {
-      logger.warn(
-        `plugin ${row.id}: ignoring prebuilt dist/server.js (built with SDK ${meta?.sdkVersion ?? "unknown"}, running SDK is ${PLUGIN_SDK_VERSION}) — loading from source`,
-      );
-      return manifest.serverEntry;
-    }
-    return distJsPath;
-  }
-
-  async function loadAppBundleCandidate(
-    row: InstalledPluginRow,
-    manifest: PluginManifest,
-  ): Promise<{
-    snapshot: PluginAppBundleSnapshot;
-    problem: string | null;
-  }> {
-    if (manifest.appEntry === undefined) {
-      return {
-        snapshot: { state: { hasApp: false, bundle: null }, assets: null },
-        problem: null,
-      };
-    }
-    const kind = row.sourceKind;
-    if (
-      (kind === "path" || kind === "builtin") &&
-      !isPackagedBuiltinEntry({
-        kind,
-        manifest,
-        rootDir: row.rootDir,
-        artifact: "app",
-      })
-    ) {
-      const meta = await readPluginAppBundleMeta(row.rootDir);
-      const sdkChanged = meta?.sdkVersion !== PLUGIN_SDK_VERSION;
-      const sourceChanged =
-        !sdkChanged && (await isMutableAppBundleStale(row.rootDir));
-      if (sdkChanged || sourceChanged) {
-        const reason = sdkChanged
-          ? `built with SDK ${meta?.sdkVersion ?? "unknown"}, running SDK is ${PLUGIN_SDK_VERSION}`
-          : "plugin source is newer than dist/app.js";
-        logger.info(`plugin ${row.id}: rebuilding frontend bundle (${reason})`);
-        try {
-          await buildPluginApp(
-            row.rootDir,
-            deps.appVersion,
-            await getPluginBuildToolchain(deps),
-          );
-          setDevBuildProblem(row.id, "frontend", null);
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
-          logger.warn(
-            `plugin ${row.id}: frontend bundle rebuild failed: ${message}`,
-          );
-          return {
-            snapshot: { state: { hasApp: true, bundle: null }, assets: null },
-            problem: `frontend bundle rebuild failed: ${message}`,
-          };
-        }
-      }
-    }
+async function invokeWrapped<T>(
+  ctx: RuntimeInternals,
+  id: string,
+  label: string,
+  run: () => T | Promise<T>,
+): Promise<
+  { ok: true; value: T } | { ok: false; error: string; cause: unknown }
+> {
+  const startedAt = performance.now();
+  let settle!: () => void;
+  const marker = new Promise<void>((resolveMarker) => {
+    settle = resolveMarker;
+  });
+  const untrack = ctx.store.trackInvocation(id, marker);
+  let errored = false;
+  try {
     return {
-      snapshot: await loadPluginAppBundle(row.id, row.rootDir),
+      ok: true,
+      value: await runEventLoopWork(`plugin:${id} ${label}`, run),
+    };
+  } catch (error) {
+    errored = true;
+    const message = errorMessage(error);
+    const failure = `${label} failed: ${message}`;
+    ctx.deps.logger.warn(`[plugin:${id}] ${failure}`);
+    if (
+      ctx.store.shouldLogHandlerFailure(
+        id,
+        failure,
+        performance.now(),
+        HANDLER_FAILURE_LOG_INTERVAL_MS,
+      )
+    ) {
+      appendPluginLogLine(ctx.deps.dataDir, id, "error", failure);
+    }
+    if (ctx.store.getStatus(id)?.status === "running") {
+      ctx.store.setStatus(id, "running", failure);
+    }
+    return { ok: false, error: message, cause: error };
+  } finally {
+    ctx.store.recordHandlerCall(id, performance.now() - startedAt, errored);
+    untrack();
+    settle();
+  }
+}
+
+async function drainInvocations(
+  ctx: RuntimeInternals,
+  id: string,
+): Promise<void> {
+  const pending = ctx.store.read(id)?.pendingInvocations;
+  if (!pending || pending.size === 0) return;
+  const drained = await settledWithin(
+    Promise.all([...pending]),
+    ctx.serviceStopTimeoutMs,
+  );
+  if (!drained) {
+    ctx.deps.logger.warn(
+      `plugin ${id}: ${pending.size} in-flight invocation(s) did not settle before dispose; proceeding`,
+    );
+  }
+}
+
+function emitThreadEvent<E extends PluginThreadEventName>(
+  ctx: RuntimeInternals,
+  event: E,
+  buildPayload: () => PluginThreadEventPayloads[E] | null,
+): Promise<void> {
+  let hasListener = false;
+  for (const [, plugin] of ctx.store.loadedEntries()) {
+    if (plugin.handle.threadEventHandlers[event].length > 0) {
+      hasListener = true;
+      break;
+    }
+  }
+  if (!hasListener) return Promise.resolve();
+  return new Promise((resolvePromise) => {
+    setImmediate(() => {
+      let payload: PluginThreadEventPayloads[E] | null;
+      try {
+        payload = buildPayload();
+      } catch (error) {
+        ctx.deps.logger.warn(
+          `failed to build ${event} plugin event payload: ${errorMessage(error)}`,
+        );
+        return resolvePromise();
+      }
+      if (payload === null) return resolvePromise();
+      const delivered = payload;
+      const handled: Promise<unknown>[] = [];
+      for (const [id, plugin] of ctx.store.loadedEntries()) {
+        for (const handler of [...plugin.handle.threadEventHandlers[event]]) {
+          handled.push(
+            invokeWrapped(ctx, id, `${event} handler`, () =>
+              handler(delivered),
+            ),
+          );
+        }
+      }
+      void Promise.all(handled).then(() => resolvePromise());
+    });
+  });
+}
+
+function resolveRegisteredProviderIcon(
+  ctx: RuntimeInternals,
+  pluginId: string,
+  plugin: LoadedPlugin,
+  icon: string | null,
+): ReturnType<typeof readPluginProviderIcon> {
+  const declared = icon === null ? null : Domain.parseNamespacedGlyph(icon);
+  return declared !== null
+    ? (ctx.store.read(pluginId)?.brandingAssets?.icons.get(declared.name) ??
+        null)
+    : readPluginProviderIcon(plugin.manifest.rootDir, icon ?? undefined);
+}
+
+function collectUniqueProviderRecords<
+  P extends { id: string; icon: string | null },
+>(
+  ctx: RuntimeInternals,
+  kindLabel: string,
+  select: (plugin: LoadedPlugin) => Iterable<P>,
+) {
+  const records: Array<{
+    pluginId: string;
+    provider: P;
+    icon?: NonNullable<ReturnType<typeof readPluginProviderIcon>>;
+  }> = [];
+  const seen = new Set<string>();
+  for (const [pluginId, plugin] of ctx.store.loadedEntries()) {
+    for (const provider of select(plugin)) {
+      if (seen.has(provider.id)) {
+        ctx.deps.logger.warn(
+          `[plugin:${pluginId}] ${kindLabel} provider "${provider.id}" is already registered by another plugin; ignoring`,
+        );
+        continue;
+      }
+      seen.add(provider.id);
+      const icon = resolveRegisteredProviderIcon(
+        ctx,
+        pluginId,
+        plugin,
+        provider.icon,
+      );
+      records.push({ pluginId, provider, ...(icon === null ? {} : { icon }) });
+    }
+  }
+  return records;
+}
+
+function registerPluginProvider(
+  ctx: RuntimeInternals,
+  args: {
+    available: boolean;
+    declaration: NormalizedPluginProviderDeclaration;
+    row: Db.InstalledPluginRow;
+    settingsDescriptors: Sdk.PluginSettingDescriptors;
+    brandingAssets: AppBundle.PluginBrandingAssetSet;
+  },
+): { dispose(): void } {
+  const registry = requireDep(
+    ctx.deps.providerRegistry,
+    "the provider registry is unavailable in this host",
+  );
+  const declaredIcon =
+    args.declaration.icon === undefined
+      ? null
+      : Domain.parseNamespacedGlyph(args.declaration.icon);
+  let icon: { bytes: Uint8Array; contentType: string; hash: string } | null;
+  if (declaredIcon !== null) {
+    const asset =
+      declaredIcon.pluginId === args.row.id
+        ? args.brandingAssets.icons.get(declaredIcon.name)
+        : undefined;
+    if (asset === undefined) {
+      throw new Error(
+        `provider "${args.declaration.id}" icon "${args.declaration.icon}" is not an icon declared by plugin "${args.row.id}"`,
+      );
+    }
+    icon = {
+      bytes: asset.bytes,
+      contentType: asset.contentType,
+      hash: asset.hash,
+    };
+  } else {
+    icon = readPluginProviderIcon(args.row.rootDir, args.declaration.icon);
+  }
+  return registry.register({
+    ...buildPluginProviderRegistration({
+      available: args.available,
+      pluginId: args.row.id,
+      declaration: args.declaration,
+      iconHash: icon?.hash ?? null,
+      readSettings: () =>
+        readPluginSettingsValuesSync({
+          db: ctx.deps.db,
+          pluginId: args.row.id,
+          descriptors: args.settingsDescriptors,
+        }),
+    }),
+    ...(icon !== null && { icon }),
+    pluginId: args.row.id,
+    iconNames: new Set(args.brandingAssets.icons.keys()),
+    installRank: providerInstallRank(args.row),
+  });
+}
+
+function replaceUnavailableProviderRegistrations(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  declarations: readonly NormalizedPluginProviderDeclaration[],
+  settingsDescriptors: Sdk.PluginSettingDescriptors,
+  brandingAssets: AppBundle.PluginBrandingAssetSet,
+): void {
+  ctx.store.disposeUnavailableProviders(row.id);
+  const registrations: Array<{ dispose(): void }> = [];
+  try {
+    for (const declaration of declarations) {
+      registrations.push(
+        registerPluginProvider(ctx, {
+          available: false,
+          declaration,
+          row,
+          settingsDescriptors,
+          brandingAssets,
+        }),
+      );
+    }
+  } catch (error) {
+    for (const registration of registrations) registration.dispose();
+    throw error;
+  }
+  ctx.store.setUnavailableProviders(row.id, registrations);
+}
+
+async function resolveServerEntry(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  manifest: PluginManifest,
+): Promise<string> {
+  if (
+    row.sourceKind === "path" ||
+    (row.sourceKind === "builtin" &&
+      !isPackagedArtifact(row.sourceKind, manifest, row.rootDir, "server"))
+  ) {
+    return manifest.serverEntry;
+  }
+  const distJsPath = join(row.rootDir, "dist", "server.js");
+  try {
+    await stat(distJsPath);
+  } catch {
+    return manifest.serverEntry;
+  }
+  let meta: { sdkMajor: number; sdkVersion: string } | null = null;
+  try {
+    meta = AppBundle.parsePluginAppBundleMeta(
+      await readFile(join(row.rootDir, "dist", "server.meta.json"), "utf8"),
+    );
+  } catch {}
+  if (!isPrebuiltServerSdkCompatible(meta)) {
+    ctx.deps.logger.warn(
+      `plugin ${row.id}: ignoring prebuilt dist/server.js (built with SDK ${meta?.sdkVersion ?? "unknown"}, running SDK is ${Domain.PLUGIN_SDK_VERSION}) — loading from source`,
+    );
+    return manifest.serverEntry;
+  }
+  return distJsPath;
+}
+
+async function loadAppBundleCandidate(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  manifest: PluginManifest,
+): Promise<{
+  snapshot: AppBundle.PluginAppBundleSnapshot;
+  problem: string | null;
+}> {
+  if (manifest.appEntry === undefined) {
+    return {
+      snapshot: { state: { hasApp: false, bundle: null }, assets: null },
       problem: null,
     };
   }
-
-  async function loadHostArtifactCandidate(
-    row: InstalledPluginRow,
-    manifest: PluginManifest,
-  ): Promise<PluginHostArtifactSnapshot | null> {
-    if (manifest.hostEntry === undefined) return null;
-    const kind = row.sourceKind;
-    const packaged = isPackagedBuiltinEntry({
-      kind,
-      manifest,
-      rootDir: row.rootDir,
-      artifact: "host",
-    });
-    if ((kind === "path" || kind === "builtin") && !packaged) {
-      await buildPluginHost(
-        row.rootDir,
-        deps.appVersion,
-        await getPluginBuildToolchain(deps),
+  const kind = row.sourceKind;
+  if (
+    (kind === "path" || kind === "builtin") &&
+    !isPackagedArtifact(kind, manifest, row.rootDir, "app")
+  ) {
+    const meta = await AppBundle.readPluginAppBundleMeta(row.rootDir);
+    const sdkChanged = meta?.sdkVersion !== Domain.PLUGIN_SDK_VERSION;
+    const sourceChanged =
+      !sdkChanged && (await isMutableAppBundleStale(row.rootDir));
+    if (sdkChanged || sourceChanged) {
+      const reason = sdkChanged
+        ? `built with SDK ${meta?.sdkVersion ?? "unknown"}, running SDK is ${Domain.PLUGIN_SDK_VERSION}`
+        : "plugin source is newer than dist/app.js";
+      ctx.deps.logger.info(
+        `plugin ${row.id}: rebuilding frontend bundle (${reason})`,
       );
-      setDevBuildProblem(row.id, "host", null);
-    }
-    const jsPath = join(row.rootDir, "dist", "host.js");
-    const metaPath = join(row.rootDir, "dist", "host.meta.json");
-    const artifactStats = await stat(jsPath).catch((error) => {
-      throw new Error(
-        `host artifact for plugin "${manifest.id}" is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    });
-    if (artifactStats.size > HOST_ARTIFACT_MAX_BYTES) {
-      throw new Error(
-        `host artifact for plugin "${manifest.id}" exceeds the ${HOST_ARTIFACT_MAX_BYTES} byte limit`,
-      );
-    }
-    const [artifact, rawMeta] = await Promise.all([
-      // A packaged builtin lives in the app's install folder, which an update can
-      // swap under a running server; keep the bytes it loaded (#3275).
-      hashFile(jsPath, packaged),
-      readFile(metaPath, "utf8"),
-    ]).catch((error) => {
-      throw new Error(
-        `host artifact for plugin "${manifest.id}" is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    });
-    if (artifact.byteLength > HOST_ARTIFACT_MAX_BYTES) {
-      throw new Error(
-        `host artifact for plugin "${manifest.id}" exceeds the ${HOST_ARTIFACT_MAX_BYTES} byte limit`,
-      );
-    }
-    const metadataProblem = validatePluginArtifactMeta({
-      artifact: "host",
-      raw: rawMeta,
-      pluginId: manifest.id,
-      pluginVersion: manifest.version,
-    });
-    if (metadataProblem !== null) throw new Error(metadataProblem);
-    let declaredDigest: unknown;
-    try {
-      const parsed: unknown = JSON.parse(rawMeta);
-      declaredDigest =
-        typeof parsed === "object" && parsed !== null
-          ? Reflect.get(parsed, "artifactDigest")
-          : undefined;
-    } catch {
-      declaredDigest = undefined;
-    }
-    const digest = artifact.digest;
-    if (declaredDigest !== digest) {
-      throw new Error(
-        `host artifact for plugin "${manifest.id}" has digest ${String(declaredDigest)}, expected ${digest}`,
-      );
-    }
-    return {
-      path: jsPath,
-      byteLength: artifact.byteLength,
-      digest,
-      generation: randomUUID(),
-      ...(artifact.bytes === undefined ? {} : { bytes: artifact.bytes }),
-    };
-  }
-
-  async function populateIdentity(row: InstalledPluginRow): Promise<void> {
-    try {
-      const manifest = await readPluginManifest(row.rootDir);
-      identities.set(row.id, {
-        manifest,
-        brandingAssets: await loadPluginBrandingAssets(row.id, manifest),
-      });
-    } catch {
-      identities.delete(row.id);
-    }
-  }
-
-  function disposeUnavailableProviderRegistrations(pluginId: string): void {
-    const registrations = unavailableProviderRegistrations.get(pluginId);
-    if (registrations === undefined) return;
-    unavailableProviderRegistrations.delete(pluginId);
-    for (const registration of registrations) registration.dispose();
-  }
-
-  function providerInstallRank(row: InstalledPluginRow): ProviderInstallRank {
-    const name = row.sourceKind === "builtin" ? row.sourceBuiltinName : null;
-    const bundledIndex =
-      name === null
-        ? -1
-        : BUNDLED_PLUGINS.findIndex((plugin) => plugin.name === name);
-    return {
-      bundledIndex: bundledIndex === -1 ? null : bundledIndex,
-      installedAt: row.installedAt,
-    };
-  }
-
-  function registerPluginProvider(args: {
-    available: boolean;
-    declaration: NormalizedPluginProviderDeclaration;
-    row: InstalledPluginRow;
-    settingsDescriptors: PluginSettingDescriptors;
-    brandingAssets: PluginBrandingAssetSet;
-  }): { dispose(): void } {
-    if (!deps.providerRegistry) {
-      throw new Error("the provider registry is unavailable in this host");
-    }
-    const declaredIcon =
-      args.declaration.icon === undefined
-        ? null
-        : parseNamespacedGlyph(args.declaration.icon);
-    let icon: { bytes: Uint8Array; contentType: string; hash: string } | null;
-    if (declaredIcon !== null) {
-      const asset =
-        declaredIcon.pluginId === args.row.id
-          ? args.brandingAssets.icons.get(declaredIcon.name)
-          : undefined;
-      if (asset === undefined) {
-        throw new Error(
-          `provider "${args.declaration.id}" icon "${args.declaration.icon}" is not an icon declared by plugin "${args.row.id}"`,
-        );
-      }
-      icon = {
-        bytes: asset.bytes,
-        contentType: asset.contentType,
-        hash: asset.hash,
-      };
-    } else {
-      icon = readPluginProviderIcon(args.row.rootDir, args.declaration.icon);
-    }
-    return deps.providerRegistry.register({
-      ...buildPluginProviderRegistration({
-        available: args.available,
-        pluginId: args.row.id,
-        declaration: args.declaration,
-        iconHash: icon?.hash ?? null,
-        readSettings: () =>
-          readPluginSettingsValuesSync({
-            db: deps.db,
-            pluginId: args.row.id,
-            descriptors: args.settingsDescriptors,
-          }),
-      }),
-      ...(icon === null ? {} : { icon }),
-      pluginId: args.row.id,
-      iconNames: new Set(args.brandingAssets.icons.keys()),
-      installRank: providerInstallRank(args.row),
-    });
-  }
-
-  function replaceUnavailableProviderRegistrations(
-    row: InstalledPluginRow,
-    declarations: readonly NormalizedPluginProviderDeclaration[],
-    settingsDescriptors: PluginSettingDescriptors,
-    brandingAssets: PluginBrandingAssetSet,
-  ): void {
-    disposeUnavailableProviderRegistrations(row.id);
-    const registrations: Array<{ dispose(): void }> = [];
-    try {
-      for (const declaration of declarations) {
-        registrations.push(
-          registerPluginProvider({
-            available: false,
-            declaration,
-            row,
-            settingsDescriptors,
-            brandingAssets,
-          }),
-        );
-      }
-    } catch (error) {
-      for (const registration of registrations) registration.dispose();
-      throw error;
-    }
-    if (registrations.length > 0) {
-      unavailableProviderRegistrations.set(row.id, registrations);
-    }
-  }
-
-  function hungServicesDetail(hung: ReadonlySet<string>): string {
-    return `service ${[...hung].join(", ")} did not stop`;
-  }
-
-  function discardCandidateHandle(handle: PluginApiHandle): void {
-    for (const database of handle.databaseHandles.splice(0)) {
       try {
-        database.close();
-      } catch {}
-    }
-    handle.invalidate();
-  }
-
-  // Plugin safe mode stops every plugin that does not ship with the app. Each
-  // plugin keeps its own enabled flag, so turning safe mode off restores them.
-  function isSafeModeExempt(args: {
-    provenance: InstalledPluginRow["provenance"];
-    builtinName: string | null;
-  }): boolean {
-    return (
-      args.provenance === "builtin" ||
-      (args.builtinName !== null &&
-        context.includedBuiltinNames.has(args.builtinName))
-    );
-  }
-
-  function isSafeModeExemptRow(
-    row: Pick<
-      InstalledPluginRow,
-      "provenance" | "sourceKind" | "sourceBuiltinName"
-    >,
-  ): boolean {
-    return isSafeModeExempt({
-      provenance: row.provenance,
-      builtinName: row.sourceKind === "builtin" ? row.sourceBuiltinName : null,
-    });
-  }
-
-  function isSuppressedBySafeMode(
-    row: Pick<
-      InstalledPluginRow,
-      "enabled" | "provenance" | "sourceKind" | "sourceBuiltinName"
-    >,
-  ): boolean {
-    return (
-      row.enabled && !isSafeModeExemptRow(row) && getPluginSafeMode(deps.db)
-    );
-  }
-
-  function safeModeActivationRefusal(
-    args: SafeModeActivationRefusalArgs,
-  ): string | null {
-    if (isSafeModeExempt(args) || !getPluginSafeMode(deps.db)) return null;
-    return `plugin safe mode is on; turn it off with \`room-cli plugin safe-mode off\` before you ${args.action} "${args.pluginId}"`;
-  }
-
-  async function loadOne(row: InstalledPluginRow): Promise<string | null> {
-    if (isSuppressedBySafeMode(row)) {
-      await disposeOne(row.id);
-      await populateIdentity(row);
-      if ((hungServices.get(row.id)?.size ?? 0) === 0) {
-        setStatus(row.id, "disabled", PLUGIN_SAFE_MODE_DETAIL);
-      }
-      return null;
-    }
-    if (row.enabled && !loaded.has(row.id)) setStatus(row.id, "starting");
-    await populateIdentity(row);
-    if (!row.enabled) {
-      setStatus(row.id, "disabled");
-      return null;
-    }
-    const previous = loaded.get(row.id);
-    function failBeforeFactory(
-      status: PluginRuntimeStatus,
-      detail: string,
-    ): string {
-      if (previous !== undefined) {
-        setStatus(row.id, "running", `reload failed: ${detail}`);
-        logger.warn(
-          `plugin ${row.id} reload failed (kept previous instance): ${detail}`,
+        await buildPluginApp(
+          row.rootDir,
+          ctx.deps.appVersion,
+          await getPluginBuildToolchain(ctx.deps),
         );
-        return `${detail} (${PREVIOUS_INSTANCE_KEPT})`;
-      }
-      setStatus(row.id, status, detail);
-      logger.warn(`plugin ${row.id} not loaded (${status}): ${detail}`);
-      return detail;
-    }
-    const hung = hungServices.get(row.id);
-    if (hung !== undefined && hung.size > 0) {
-      const detail = hungServicesDetail(hung);
-      setStatus(row.id, "degraded", detail);
-      logger.warn(`plugin ${row.id} not loaded (degraded): ${detail}`);
-      return detail;
-    }
-    try {
-      await stat(row.rootDir);
-    } catch {
-      return failBeforeFactory(
-        "missing",
-        `plugin directory not found: ${row.rootDir} (reinstall)`,
-      );
-    }
-    let manifest: PluginManifest;
-    try {
-      manifest = await readPluginManifest(row.rootDir);
-    } catch (error) {
-      return failBeforeFactory(
-        "error",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    const engineProblem = checkPluginSdkRange(manifest);
-    if (engineProblem) {
-      return failBeforeFactory("incompatible", engineProblem);
-    }
-    const artifactProblem = await packagedBuiltinArtifactProblem(row, manifest);
-    if (artifactProblem !== null) {
-      return failBeforeFactory("incompatible", artifactProblem);
-    }
-    const appBundleCandidate = await loadAppBundleCandidate(row, manifest);
-    let hostArtifactCandidate: PluginHostArtifactSnapshot | null = null;
-    let hostArtifactProblem: string | null = null;
-    try {
-      hostArtifactCandidate = await loadHostArtifactCandidate(row, manifest);
-    } catch (error) {
-      hostArtifactProblem =
-        error instanceof Error ? error.message : String(error);
-      if (previous !== undefined) {
-        return failBeforeFactory("error", hostArtifactProblem);
-      }
-    }
-    const brandingAssetCandidate = await loadPluginBrandingAssets(
-      row.id,
-      manifest,
-    );
-    const settingsDescriptorsRef: { current: PluginSettingDescriptors } = {
-      current: {},
-    };
-    const handle = createPluginApi({
-      pluginId: row.id,
-      logger: deps.logger,
-      db: deps.db,
-      dataDir: deps.dataDir,
-      getSdk: () => boundSdk,
-      getMachineEnrollments: () => {
-        if (!context.machineEnrollments)
-          throw new Error(
-            "Machine enrollment is unavailable in this plugin host",
-          );
-        return context.machineEnrollments.forOwner(row.id);
-      },
-      getAppUrl: deps.getAppUrl ?? (() => null),
-      getLoopbackBaseUrl: () => boundLoopbackBaseUrl,
-      getCallerToken: () => boundCallerToken,
-      ...(row.id === "accounts" && { claudeSetupToken: deps.claudeSetupToken }),
-      completeInference: deps.completeInference,
-      rpcCaller: rpcCallers.issue(row.id),
-      publishSignal: (channel, payload) => {
-        deps.hub.notifyPluginSignal(row.id, channel, payload);
-      },
-      settingsChanged: () => {
-        deps.onSettingsChanged?.(row.id);
-        settingsChanged();
-      },
-      reportNeedsConfiguration: (message) => {
-        reportNeedsConfiguration(row.id, message);
-      },
-      ...(row.provenance === "builtin"
-        ? { captureTelemetry: (name: string, properties: Record<string, PluginTelemetryValue>) => deps.telemetry.capturePlugin(row.id, name, properties) }
-        : {}),
-      isAgentToolNameTaken: (name) => findAgentToolOwner(name, row.id),
-      isEnvironmentProviderIdTaken: (id) => {
-        for (const [pluginId, plugin] of loaded) {
-          if (
-            pluginId !== row.id &&
-            (plugin.handle.environmentProviders.has(id) ||
-              plugin.handle.environmentCompositions.has(id))
-          ) {
-            return pluginId;
-          }
-        }
-        return undefined;
-      },
-      isMachineProviderIdTaken: (id) => {
-        for (const [pluginId, plugin] of loaded) {
-          if (pluginId !== row.id && plugin.handle.machineProviders.has(id)) {
-            return pluginId;
-          }
-        }
-        return undefined;
-      },
-      reportAgentToolProblem: (message) => {
-        reportAgentToolProblem(row.id, message);
-      },
-      requestQueueDrain: () => {
-        // Unwired in isolated plugin-runtime tests, which have no thread
-        // queue to walk; asking for a drain there is honestly a no-op.
-        deps.requestQueueDrain?.();
-      },
-      requestInteraction: (args) => {
-        if (!deps.pendingInteractions) {
-          throw new Error("Plugin interactions are unavailable in this host");
-        }
-        if (disposingPluginIds.has(row.id)) {
-          throw new Error(`plugin "${row.id}" is disposing`);
-        }
-        return deps.pendingInteractions.requestPluginInteraction({
-          ...args,
-          pluginId: row.id,
-        });
-      },
-      ensureSharedPortTunnel: (hostId) => {
-        if (!deps.ensureSharedPortTunnel) {
-          throw new Error("host shared-port control plane is unavailable");
-        }
-        return deps.ensureSharedPortTunnel(hostId);
-      },
-      validateSharedPortDeclaration: (hostId, ports) => {
-        if (!deps.sharedPorts) {
-          throw new Error("host shared-port control plane is unavailable");
-        }
-        return deps.sharedPorts.validateSharedPortDeclaration(hostId, ports);
-      },
-      declareSharedPorts: (hostId, ports) => {
-        if (!deps.sharedPorts) {
-          throw new Error("host shared-port control plane is unavailable");
-        }
-        deps.sharedPorts.declareSharedPorts({
-          ownerId: row.id,
-          hostId,
-          ports,
-        });
-      },
-      replaceDeclaredSharedPorts: (declarations) => {
-        if (declarations.length > 0 && !deps.sharedPorts) {
-          throw new Error("host shared-port control plane is unavailable");
-        }
-        deps.sharedPorts?.replaceDeclarationsForOwner(row.id, declarations);
-      },
-      callPluginHost: (args) => {
-        if (hostArtifactCandidate === null) {
-          throw new Error(
-            `plugin "${row.id}" does not declare a bb.host entry`,
-          );
-        }
-        if (!deps.callPluginHost) {
-          throw new Error("host plugin transport is unavailable");
-        }
-        return deps.callPluginHost({
-          pluginId: row.id,
-          ...args,
-          artifact: hostArtifactCandidate,
-        });
-      },
-      registerAiService: (declaration, binding) => {
-        if (binding.artifact === null) {
-          throw new Error(
-            `AI service "${declaration.id}" cannot go live: its host artifact failed to build: ${binding.problem}`,
-          );
-        }
-        const artifact = binding.artifact;
-        if (!deps.callPluginHost) {
-          throw new Error("host plugin transport is unavailable");
-        }
-        const callPluginHost = deps.callPluginHost;
-        const call = (
-          method: keyof typeof experimental_aiServicesHostContract,
-          input: unknown,
-          options: { hostId: string; timeoutMs: number; signal?: AbortSignal },
-        ): Promise<unknown> =>
-          callPluginHost({
-            pluginId: row.id,
-            contract: experimental_aiServicesHostContract,
-            method,
-            input,
-            hostId: options.hostId,
-            timeoutMs: options.timeoutMs,
-            ...(options.signal === undefined ? {} : { signal: options.signal }),
-            artifact,
-          });
-        return deps.aiServices.register({
-          ...declaration,
-          pluginId: row.id,
-          completeInference: async (input, options) =>
-            experimental_aiServicesHostContract[
-              "ai.inference.complete"
-            ].output.parse(await call("ai.inference.complete", input, options)),
-          transcribeVoice: async (input, options) =>
-            experimental_aiServicesHostContract[
-              "ai.voice.transcribe"
-            ].output.parse(await call("ai.voice.transcribe", input, options)),
-        });
-      },
-      registerProvider: (declaration) => {
-        return registerPluginProvider({
-          available: true,
-          declaration,
-          row,
-          settingsDescriptors: settingsDescriptorsRef.current,
-          brandingAssets: brandingAssetCandidate,
-        });
-      },
-      declaredIconNames: new Set(manifest.branding.icons.keys()),
-      assertProviderRegistrable: (providerId) => {
-        if (manifest.hostEntry !== undefined) {
-          return;
-        }
-        throw new Error(providerWithoutBridgeMessage(providerId));
-      },
-      isAiServiceIdTaken: (serviceId) => {
-        const existing = deps.aiServices.get(serviceId);
-        return existing !== null && existing.pluginId !== row.id;
-      },
-      assertAiServiceRegistrable: (serviceId) =>
-        assertAiServiceRegistrable({
-          id: serviceId,
-          hostArtifact: hostArtifactCandidate,
-          hostArtifactProblem,
-        }),
-      isProviderIdTaken: (providerId) => {
-        if (!deps.providerRegistry) {
-          throw new Error("the provider registry is unavailable in this host");
-        }
-        const existing = deps.providerRegistry.get(providerId);
-        return existing !== null && existing.pluginId !== row.id;
-      },
-    });
-    settingsDescriptorsRef.current = handle.settings.descriptors;
-    let rollbackGeneration: (() => void) | undefined;
-    if (row.sourceKind === "path" || row.sourceKind === "builtin") {
-      rollbackGeneration = bumpMutableRootGeneration(row.rootDir);
-      ownedRootUrls.add(mutableRootUrl(mutableRootDir(row.rootDir)));
-    }
-    try {
-      const entry = await resolveServerEntry(row, manifest);
-      const loadsNatively =
-        rollbackGeneration !== undefined &&
-        isPackagedBuiltinEntry({
-          kind: sourceKind(row.source),
-          manifest,
-          rootDir: row.rootDir,
-          artifact: "server",
-        });
-      const mod = (await (loadsNatively
-        ? import(pathToFileURL(entry).href)
-        : createJiti(import.meta.url, {
-            moduleCache: false,
-            ...(pluginSdkAlias === undefined ? {} : { alias: pluginSdkAlias }),
-          }).import(entry))) as {
-        default?: unknown;
-      };
-      const factory = mod.default;
-      if (typeof factory !== "function") {
-        throw new Error(
-          `server entry must default-export a factory (bb) => void, got ${typeof factory}`,
-        );
-      }
-      await runFactoryTimeBoxed(
-        factory as (api: RoomPluginApi) => unknown,
-        handle.api,
-      );
-    } catch (error) {
-      rollbackGeneration?.();
-      discardCandidateHandle(handle);
-      let message = error instanceof Error ? error.message : String(error);
-      if (/ERR_DLOPEN_FAILED|\.node/.test(message)) {
-        message += " (native dependencies are not supported in Cloudroom plugins)";
-      }
-      if (previous !== undefined) {
-        setStatus(row.id, "running", `reload failed: ${message}`);
-      } else {
-        const retryMs =
-          error instanceof TimeoutError ? scheduleLoadRetry(row.id) : null;
-        setStatus(
-          row.id,
-          "error",
-          retryMs === null
-            ? message
-            : `${message}; retrying in ${Math.ceil(retryMs / 1000)}s`,
-        );
-      }
-      logger.warn(
-        `plugin ${row.id} failed to load: ${statuses.get(row.id)?.detail}`,
-      );
-      return previous !== undefined
-        ? `${message} (${PREVIOUS_INSTANCE_KEPT})`
-        : message;
-    }
-    if (hostArtifactProblem !== null) {
-      rollbackGeneration?.();
-      try {
-        replaceUnavailableProviderRegistrations(
-          row,
-          handle.listProviderDeclarations(),
-          handle.settings.descriptors,
-          brandingAssetCandidate,
-        );
+        ctx.store.setDevBuildProblem(row.id, "frontend", null);
       } catch (error) {
-        hostArtifactProblem += `; failed to retain provider declaration: ${
-          error instanceof Error ? error.message : String(error)
-        }`;
-      }
-      discardCandidateHandle(handle);
-      setStatus(row.id, "error", hostArtifactProblem);
-      logger.warn(`plugin ${row.id} failed to load: ${hostArtifactProblem}`);
-      return hostArtifactProblem;
-    }
-    const plugin: LoadedPlugin = {
-      manifest,
-      handle,
-      services: handle.backgroundServices.map((record) => ({
-        record,
-        state: "stopped" as const,
-        controller: null,
-        current: null,
-        restartTimer: null,
-        consecutiveCrashes: 0,
-        startedAt: 0,
-        disposed: false,
-      })),
-    };
-    if (previous !== undefined) {
-      await disposePluginInstance(row.id, previous);
-      const hungAfterDispose = hungServices.get(row.id);
-      if (hungAfterDispose !== undefined && hungAfterDispose.size > 0) {
-        loaded.delete(row.id);
-        deps.sharedPorts?.clearDeclarationsForOwner(row.id);
-        discardCandidateHandle(handle);
-        return hungServicesDetail(hungAfterDispose);
-      }
-    }
-    disposeUnavailableProviderRegistrations(row.id);
-    loaded.set(row.id, plugin);
-    cancelLoadRetry(row.id);
-    appBundles.set(row.id, appBundleCandidate.snapshot);
-    if (hostArtifactCandidate === null) hostArtifacts.delete(row.id);
-    else hostArtifacts.set(row.id, hostArtifactCandidate);
-    brandingAssets.set(row.id, brandingAssetCandidate);
-    needsConfiguration.delete(row.id);
-    agentToolProblems.delete(row.id);
-    handle.activate();
-    const now = Date.now();
-    prunePluginSchedules(
-      deps.db,
-      row.id,
-      handle.schedules.map((schedule) => schedule.name),
-    );
-    for (const schedule of handle.schedules) {
-      upsertPluginSchedule(deps.db, {
-        pluginId: row.id,
-        name: schedule.name,
-        cron: schedule.cron,
-        nextRunAt: nextCronRunAt(schedule.cron, now),
-      });
-    }
-    for (const service of plugin.services) {
-      runService(row.id, service);
-    }
-    if (!needsConfiguration.has(row.id)) {
-      const details = [
-        agentToolProblems.get(row.id),
-        appBundleCandidate.problem,
-      ].filter((detail): detail is string => typeof detail === "string");
-      setStatus(
-        row.id,
-        "running",
-        details.length > 0 ? details.join("; ") : null,
-      );
-    }
-    logger.info(`plugin ${row.id}@${manifest.version} loaded`);
-    return null;
-  }
-
-  async function disposePluginInstance(
-    id: string,
-    plugin: LoadedPlugin,
-  ): Promise<void> {
-    disposingPluginIds.add(id);
-    try {
-      plugin.handle.closeWebSockets();
-      const hostArtifact = hostArtifacts.get(id);
-      if (hostArtifact !== undefined && deps.disposePluginHost) {
-        try {
-          await deps.disposePluginHost({
-            pluginId: id,
-            generation: hostArtifact.generation,
-          });
-        } catch (error) {
-          logger.warn(
-            `plugin ${id} host-worker cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-      try {
-        deps.pendingInteractions?.interruptPluginInteractions(id);
-      } catch (error) {
-        logger.warn(
-          `plugin ${id} interaction cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+        const message = errorMessage(error);
+        ctx.deps.logger.warn(
+          `plugin ${row.id}: frontend bundle rebuild failed: ${message}`,
         );
+        return {
+          snapshot: { state: { hasApp: true, bundle: null }, assets: null },
+          problem: `frontend bundle rebuild failed: ${message}`,
+        };
       }
-      await stopServices(id, plugin);
-      for (const hook of [...plugin.handle.disposeHooks].reverse()) {
-        try {
-          await hook();
-        } catch (error) {
-          logger.warn(
-            `plugin ${id} dispose hook failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-      await drainInvocations(id);
-      for (const database of plugin.handle.databaseHandles.splice(0)) {
-        try {
-          database.close();
-        } catch (error) {
-          logger.warn(
-            `plugin ${id} database close failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-    } finally {
-      plugin.handle.invalidate();
-      disposingPluginIds.delete(id);
-      handlerFailuresLoggedAt.delete(id);
     }
   }
-
-  async function disposeOne(id: string): Promise<void> {
-    cancelLoadRetry(id);
-    disposeUnavailableProviderRegistrations(id);
-    const plugin = loaded.get(id);
-    if (!plugin) return;
-    loaded.delete(id);
-    await disposePluginInstance(id, plugin);
-    hostArtifacts.delete(id);
-    deps.sharedPorts?.clearDeclarationsForOwner(id);
-  }
-
-  async function disposeAll(): Promise<void> {
-    for (const id of [...loadRetries.keys()]) cancelLoadRetry(id);
-    const pluginIds = new Set([
-      ...loaded.keys(),
-      ...unavailableProviderRegistrations.keys(),
-    ]);
-    for (const id of pluginIds) {
-      await withLifecycleLock(id, () => disposeOne(id));
-    }
-    releaseMutableRoots(ownedRootUrls);
-    ownedRootUrls.clear();
-  }
-
-  async function loadAll(): Promise<void> {
-    const rows = listInstalledPlugins(deps.db).filter(
-      (row) => !loaded.has(row.id),
-    );
-    // Every load ends before this does, so one plugin's failure never ends startup while another still loads (#1190).
-    const results = await Promise.allSettled(
-      rows.map((row) => withLifecycleLock(row.id, () => loadOne(row))),
-    );
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed) throw failed.reason;
-  }
-
-  function wireLookup<T>(
-    id: string,
-    find: (plugin: LoadedPlugin) => T | undefined,
-  ): PluginWireLookup<T> {
-    const plugin = loaded.get(id);
-    if (!plugin) {
-      const row = getInstalledPlugin(deps.db, id);
-      if (!row) return { outcome: "unknown-plugin" };
-      return {
-        outcome: "not-running",
-        ...getStatus(row),
-      };
-    }
-    const value = find(plugin);
-    if (value === undefined) return { outcome: "not-found" };
-    return { outcome: "found", value };
-  }
-
-  function bindSdk(args: { baseUrl: string; callerToken?: string }): void {
-    boundSdk = createNodeRoomSdk({
-      baseUrl: args.baseUrl,
-      callerToken: args.callerToken,
-      fetch: pluginSdkFetch,
-    });
-    boundLoopbackBaseUrl = args.baseUrl;
-    boundCallerToken = args.callerToken;
-  }
-
   return {
-    REGISTRATION_MUTATION_KEY,
-    agentToolProblems,
-    appBundles,
-    hostArtifacts,
-    bindSdk,
-    resolveRpcCaller: rpcCallers.resolve,
-    buildThreadDto,
-    builtinSourceWatchers,
-    checkPluginSdkRange,
-    disposeAll,
-    disposeOne,
-    buildQueuedMessageEventEmitter,
-    emitThreadEvent,
-    getStatus,
-    handlerStats,
-    handleUncaughtException,
-    hungServices,
-    invokeWrapped,
-    isBuiltinPluginId,
-    isSafeModeExemptRow,
-    isSuppressedBySafeMode,
-    listPluginHooks,
-    listPluginEnvironmentCompositions,
-    listPluginEnvironmentProviders,
-    getPluginEnvironmentProvider,
-    listPluginMachineProviders,
-    listPluginServerAccessProviders,
-    getPluginMachineProvider,
-    identities,
-    isPackagedBuiltinEntry,
-    loadAll,
-    loaded,
-    loadOne,
-    brandingAssets,
-    safeModeActivationRefusal,
-    setDevBuildProblem,
-    setStatus,
-    sourceKind,
-    stabilizingPluginIds,
-    statuses,
-    statusListeners,
-    wireLookup,
-    withArtifactLock,
-    withLifecycleLock,
-    withPluginOperationLock,
+    snapshot: await AppBundle.loadPluginAppBundle(row.id, row.rootDir),
+    problem: null,
   };
 }
+
+async function loadHostArtifactCandidate(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  manifest: PluginManifest,
+): Promise<PluginHostArtifactSnapshot | null> {
+  if (manifest.hostEntry === undefined) return null;
+  const kind = row.sourceKind;
+  const packaged = isPackagedArtifact(kind, manifest, row.rootDir, "host");
+  if ((kind === "path" || kind === "builtin") && !packaged) {
+    await buildPluginHost(
+      row.rootDir,
+      ctx.deps.appVersion,
+      await getPluginBuildToolchain(ctx.deps),
+    );
+    ctx.store.setDevBuildProblem(row.id, "host", null);
+  }
+  const jsPath = join(row.rootDir, "dist", "host.js");
+  const metaPath = join(row.rootDir, "dist", "host.meta.json");
+  const unreadable = (error: unknown): never => {
+    throw new Error(
+      `host artifact for plugin "${manifest.id}" is missing or unreadable: ${errorMessage(error)}`,
+    );
+  };
+  const assertWithinLimit = (size: number) => {
+    if (size > HOST_ARTIFACT_MAX_BYTES) {
+      throw new Error(
+        `host artifact for plugin "${manifest.id}" exceeds the ${HOST_ARTIFACT_MAX_BYTES} byte limit`,
+      );
+    }
+  };
+  assertWithinLimit((await stat(jsPath).catch(unreadable)).size);
+  const [artifact, rawMeta] = await Promise.all([
+    hashFile(jsPath, packaged),
+    readFile(metaPath, "utf8"),
+  ]).catch(unreadable);
+  assertWithinLimit(artifact.byteLength);
+  const metaProblem = AppBundle.validatePluginArtifactMeta({
+    artifact: "host",
+    raw: rawMeta,
+    pluginId: manifest.id,
+    pluginVersion: manifest.version,
+  });
+  if (metaProblem !== null) throw new Error(metaProblem);
+  let declaredDigest: unknown;
+  try {
+    const parsed: unknown = JSON.parse(rawMeta);
+    declaredDigest =
+      typeof parsed === "object" && parsed !== null
+        ? Reflect.get(parsed, "artifactDigest")
+        : undefined;
+  } catch {}
+  if (declaredDigest !== artifact.digest) {
+    throw new Error(
+      `host artifact for plugin "${manifest.id}" has digest ${String(declaredDigest)}, expected ${artifact.digest}`,
+    );
+  }
+  return {
+    path: jsPath,
+    byteLength: artifact.byteLength,
+    digest: artifact.digest,
+    generation: randomUUID(),
+    ...(artifact.bytes !== undefined && { bytes: artifact.bytes }),
+  };
+}
+
+async function populateIdentity(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+): Promise<void> {
+  try {
+    const manifest = await readPluginManifest(row.rootDir);
+    ctx.store.setIdentity(row.id, {
+      manifest,
+      brandingAssets: await AppBundle.loadPluginBrandingAssets(
+        row.id,
+        manifest,
+      ),
+    });
+  } catch {
+    ctx.store.setIdentity(row.id, null);
+  }
+}
+
+function buildHostAndRegistryCallbacks(
+  ctx: RuntimeInternals,
+  args: CandidateApiInputs,
+) {
+  const { deps } = ctx;
+  const { row, manifest, hostArtifactCandidate, hostArtifactProblem } = args;
+  const sharedPorts = () =>
+    requireDep(
+      deps.sharedPorts,
+      "host shared-port control plane is unavailable",
+    );
+  const hostCaller = () =>
+    requireDep(deps.callPluginHost, "host plugin transport is unavailable");
+  return {
+    ensureSharedPortTunnel: (hostId: string) =>
+      requireDep(
+        deps.ensureSharedPortTunnel,
+        "host shared-port control plane is unavailable",
+      )(hostId),
+    validateSharedPortDeclaration: (hostId: string, ports: readonly number[]) =>
+      sharedPorts().validateSharedPortDeclaration(hostId, ports),
+    declareSharedPorts: (hostId: string, ports: readonly number[]) =>
+      sharedPorts().declareSharedPorts({ ownerId: row.id, hostId, ports }),
+    replaceDeclaredSharedPorts: (
+      declarations: readonly { hostId: string; ports: readonly number[] }[],
+    ) => {
+      if (declarations.length > 0) sharedPorts();
+      deps.sharedPorts?.replaceDeclarationsForOwner(row.id, declarations);
+    },
+    callPluginHost: (
+      callArgs: Parameters<CreatePluginApiOptions["callPluginHost"]>[0],
+    ) => {
+      const artifact = requireDep(
+        hostArtifactCandidate ?? undefined,
+        `plugin "${row.id}" does not declare a bb.host entry`,
+      );
+      return hostCaller()({ pluginId: row.id, ...callArgs, artifact });
+    },
+    registerAiService: (
+      declaration: Parameters<CreatePluginApiOptions["registerAiService"]>[0],
+      binding: Parameters<CreatePluginApiOptions["registerAiService"]>[1],
+    ) => {
+      const artifact = requireDep(
+        binding.artifact ?? undefined,
+        `AI service "${declaration.id}" cannot go live: its host artifact failed to build: ${binding.problem}`,
+      );
+      const callHost = hostCaller();
+      const invoke = (
+        method: keyof typeof experimental_aiServicesHostContract,
+        input: unknown,
+        options: { hostId: string; timeoutMs: number; signal?: AbortSignal },
+      ) =>
+        callHost({
+          pluginId: row.id,
+          contract: experimental_aiServicesHostContract,
+          method,
+          input,
+          hostId: options.hostId,
+          timeoutMs: options.timeoutMs,
+          ...(options.signal !== undefined && { signal: options.signal }),
+          artifact,
+        });
+      return deps.aiServices.register({
+        ...declaration,
+        pluginId: row.id,
+        completeInference: async (input, options) =>
+          experimental_aiServicesHostContract[
+            "ai.inference.complete"
+          ].output.parse(await invoke("ai.inference.complete", input, options)),
+        transcribeVoice: async (input, options) =>
+          experimental_aiServicesHostContract[
+            "ai.voice.transcribe"
+          ].output.parse(await invoke("ai.voice.transcribe", input, options)),
+      });
+    },
+    registerProvider: (declaration: NormalizedPluginProviderDeclaration) =>
+      registerPluginProvider(ctx, {
+        available: true,
+        declaration,
+        row,
+        settingsDescriptors: args.settingsDescriptorsRef.current,
+        brandingAssets: args.brandingAssetCandidate,
+      }),
+    declaredIconNames: new Set(manifest.branding.icons.keys()),
+    assertProviderRegistrable: (providerId: string) => {
+      if (manifest.hostEntry === undefined) {
+        throw new Error(providerWithoutBridgeMessage(providerId));
+      }
+    },
+    isAiServiceIdTaken: (serviceId: string) => {
+      const existing = deps.aiServices.get(serviceId);
+      return existing !== null && existing.pluginId !== row.id;
+    },
+    assertAiServiceRegistrable: (serviceId: string) =>
+      assertAiServiceRegistrable({
+        id: serviceId,
+        hostArtifact: hostArtifactCandidate,
+        hostArtifactProblem,
+      }),
+    isProviderIdTaken: (providerId: string) => {
+      const existing = requireDep(
+        deps.providerRegistry,
+        "the provider registry is unavailable in this host",
+      ).get(providerId);
+      return existing !== null && existing.pluginId !== row.id;
+    },
+  };
+}
+
+function buildPluginApiOptions(
+  ctx: RuntimeInternals,
+  args: CandidateApiInputs,
+): CreatePluginApiOptions {
+  const { deps, store } = ctx;
+  const { row } = args;
+  return {
+    pluginId: row.id,
+    logger: deps.logger,
+    db: deps.db,
+    dataDir: deps.dataDir,
+    getSdk: () => ctx.boundSdk,
+    getMachineEnrollments: () =>
+      requireDep(
+        ctx.machineEnrollments ?? undefined,
+        "Machine enrollment is unavailable in this plugin host",
+      ).forOwner(row.id),
+    getAppUrl: deps.getAppUrl ?? (() => null),
+    getLoopbackBaseUrl: () => ctx.boundLoopbackBaseUrl,
+    getCallerToken: () => ctx.boundCallerToken,
+    ...(row.id === "accounts" && { claudeSetupToken: deps.claudeSetupToken }),
+    completeInference: deps.completeInference,
+    rpcCaller: ctx.rpcCallers.issue(row.id),
+    publishSignal: (channel, payload) => {
+      deps.hub.notifyPluginSignal(row.id, channel, payload);
+    },
+    settingsChanged: () => {
+      deps.onSettingsChanged?.(row.id);
+      ctx.settingsChanged();
+    },
+    reportNeedsConfiguration: (message) =>
+      reportNeedsConfiguration(ctx, row.id, message),
+    ...(row.provenance === "builtin" && {
+      captureTelemetry: (
+        name: string,
+        properties: Record<string, Sdk.PluginTelemetryValue>,
+      ) => deps.telemetry.capturePlugin(row.id, name, properties),
+    }),
+    isAgentToolNameTaken: (name) => findAgentToolOwner(ctx, name, row.id),
+    isEnvironmentProviderIdTaken: (id) =>
+      store
+        .loadedEntries()
+        .find(
+          ([pluginId, plugin]) =>
+            pluginId !== row.id &&
+            (plugin.handle.environmentProviders.has(id) ||
+              plugin.handle.environmentCompositions.has(id)),
+        )?.[0],
+    isMachineProviderIdTaken: (id) =>
+      store
+        .loadedEntries()
+        .find(
+          ([pluginId, plugin]) =>
+            pluginId !== row.id && plugin.handle.machineProviders.has(id),
+        )?.[0],
+    reportAgentToolProblem: (message) =>
+      reportAgentToolProblem(ctx, row.id, message),
+    requestQueueDrain: () => deps.requestQueueDrain?.(),
+    requestInteraction: (interaction) => {
+      const interactions = requireDep(
+        deps.pendingInteractions,
+        "Plugin interactions are unavailable in this host",
+      );
+      if (store.read(row.id)?.disposing === true) {
+        throw new Error(`plugin "${row.id}" is disposing`);
+      }
+      return interactions.requestPluginInteraction({
+        ...interaction,
+        pluginId: row.id,
+      });
+    },
+    ...buildHostAndRegistryCallbacks(ctx, args),
+  };
+}
+
+function scheduleLoadRetry(ctx: RuntimeInternals, id: string): number | null {
+  const attempt = (ctx.store.read(id)?.loadRetry?.attempt ?? 0) + 1;
+  ctx.store.cancelLoadRetry(id);
+  if (attempt > LOAD_RETRY_ATTEMPTS) return null;
+  const delayMs = Domain.calculateExponentialBackoffDelay({
+    attempt,
+    baseDelayMs: ctx.serviceRestartBaseMs,
+    maxDelayMs: SERVICE_RESTART_MAX_MS,
+  });
+  const timer = setTimeout(() => {
+    void ctx
+      .withLifecycleLock(id, async () => {
+        if (
+          Db.getInstalledPlugin(ctx.deps.db, id) !== undefined &&
+          !ctx.store.hasLoaded(id)
+        ) {
+          await loadOne(ctx, id);
+        }
+      })
+      .then(ctx.loadRetried, (error: unknown) =>
+        ctx.deps.logger.warn(
+          `plugin ${id} load retry failed: ${errorMessage(error)}`,
+        ),
+      );
+  }, delayMs);
+  timer.unref?.();
+  ctx.store.setLoadRetry(id, attempt, timer);
+  return delayMs;
+}
+
+function failBeforeFactory(
+  ctx: RuntimeInternals,
+  id: string,
+  previous: LoadedPlugin | undefined,
+  status: PluginRuntimeStatus,
+  detail: string,
+): string {
+  if (previous !== undefined) {
+    ctx.store.setStatus(id, "running", `reload failed: ${detail}`);
+    ctx.deps.logger.warn(
+      `plugin ${id} reload failed (kept previous instance): ${detail}`,
+    );
+    return `${detail} (${PREVIOUS_INSTANCE_KEPT})`;
+  }
+  ctx.store.setStatus(id, status, detail);
+  ctx.deps.logger.warn(`plugin ${id} not loaded (${status}): ${detail}`);
+  return detail;
+}
+
+async function checkLoadPreconditions(
+  ctx: RuntimeInternals,
+  id: string,
+  row: Db.InstalledPluginRow | undefined,
+): Promise<
+  | { kind: "done"; error: string | null }
+  | {
+      kind: "ready";
+      row: Db.InstalledPluginRow;
+      manifest: PluginManifest;
+      previous: LoadedPlugin | undefined;
+    }
+> {
+  if (row === undefined) {
+    await disposeOne(ctx, id);
+    ctx.store.forget(id);
+    return { kind: "done", error: null };
+  }
+  if (isSuppressedBySafeMode(ctx, row)) {
+    await disposeOne(ctx, row.id);
+    await populateIdentity(ctx, row);
+    if (!ctx.store.hasHungServices(row.id)) {
+      ctx.store.setStatus(row.id, "disabled", PLUGIN_SAFE_MODE_DETAIL);
+    }
+    return { kind: "done", error: null };
+  }
+  if (row.enabled && !ctx.store.hasLoaded(row.id)) {
+    ctx.store.setStatus(row.id, "starting");
+  }
+  await populateIdentity(ctx, row);
+  if (!row.enabled) {
+    await disposeOne(ctx, row.id);
+    if (!ctx.store.hasHungServices(row.id)) {
+      ctx.store.setStatus(row.id, "disabled");
+    }
+    return { kind: "done", error: null };
+  }
+  const previous = ctx.store.getLoaded(row.id);
+  const hung = ctx.store.read(row.id)?.hungServices;
+  if (hung !== undefined && hung.size > 0) {
+    const detail = hungServicesDetail(hung);
+    ctx.store.setStatus(row.id, "degraded", detail);
+    ctx.deps.logger.warn(`plugin ${row.id} not loaded (degraded): ${detail}`);
+    return { kind: "done", error: detail };
+  }
+  const fail = (status: PluginRuntimeStatus, detail: string) => ({
+    kind: "done" as const,
+    error: failBeforeFactory(ctx, row.id, previous, status, detail),
+  });
+  try {
+    await stat(row.rootDir);
+  } catch {
+    return fail(
+      "missing",
+      `plugin directory not found: ${row.rootDir} (reinstall)`,
+    );
+  }
+  let manifest: PluginManifest;
+  try {
+    manifest = await readPluginManifest(row.rootDir);
+  } catch (error) {
+    return fail("error", errorMessage(error));
+  }
+  const engineProblem = checkPluginSdkRange(manifest);
+  if (engineProblem) return fail("incompatible", engineProblem);
+  const artifactProblem = await packagedBuiltinArtifactProblem(row, manifest);
+  if (artifactProblem !== null) return fail("incompatible", artifactProblem);
+  return { kind: "ready", row, manifest, previous };
+}
+
+async function runPluginServerFactory(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  manifest: PluginManifest,
+  handle: PluginApiHandle,
+  hasRollbackGeneration: boolean,
+): Promise<void> {
+  const entry = await resolveServerEntry(ctx, row, manifest);
+  const loadsNatively =
+    hasRollbackGeneration &&
+    isPackagedArtifact(
+      sourceKindOf(row.source),
+      manifest,
+      row.rootDir,
+      "server",
+    );
+  const mod = (await (loadsNatively
+    ? import(pathToFileURL(entry).href)
+    : createJiti(import.meta.url, {
+        moduleCache: false,
+        ...(pluginSdkAlias !== undefined && { alias: pluginSdkAlias }),
+      }).import(entry))) as { default?: unknown };
+  if (typeof mod.default !== "function") {
+    throw new Error(
+      `server entry must default-export a factory (bb) => void, got ${typeof mod.default}`,
+    );
+  }
+  await raceTimeout(
+    Promise.resolve(
+      (mod.default as (api: RoomPluginApi) => unknown)(handle.api),
+    ),
+    ctx.loadTimeoutMs,
+    `load timed out after ${ctx.loadTimeoutMs}ms`,
+  );
+}
+
+async function buildPluginCandidate(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  manifest: PluginManifest,
+  previous: LoadedPlugin | undefined,
+): Promise<
+  | { kind: "failed"; error: string }
+  | { kind: "ready"; candidate: PreparedCandidate }
+> {
+  const appBundleCandidate = await loadAppBundleCandidate(ctx, row, manifest);
+  let hostArtifactCandidate: PluginHostArtifactSnapshot | null = null;
+  let hostArtifactProblem: string | null = null;
+  try {
+    hostArtifactCandidate = await loadHostArtifactCandidate(ctx, row, manifest);
+  } catch (error) {
+    hostArtifactProblem = errorMessage(error);
+    if (previous !== undefined) {
+      return {
+        kind: "failed",
+        error: failBeforeFactory(
+          ctx,
+          row.id,
+          previous,
+          "error",
+          hostArtifactProblem,
+        ),
+      };
+    }
+  }
+  const brandingAssetCandidate = await AppBundle.loadPluginBrandingAssets(
+    row.id,
+    manifest,
+  );
+  const settingsDescriptorsRef: { current: Sdk.PluginSettingDescriptors } = {
+    current: {},
+  };
+  const handle = createPluginApi(
+    buildPluginApiOptions(ctx, {
+      row,
+      manifest,
+      hostArtifactCandidate,
+      hostArtifactProblem,
+      brandingAssetCandidate,
+      settingsDescriptorsRef,
+    }),
+  );
+  settingsDescriptorsRef.current = handle.settings.descriptors;
+  let rollbackGeneration: (() => void) | undefined;
+  if (row.sourceKind === "path" || row.sourceKind === "builtin") {
+    rollbackGeneration = bumpMutableRootGeneration(row.rootDir);
+    ctx.ownedRootUrls.add(mutableRootUrl(mutableRootDir(row.rootDir)));
+  }
+  try {
+    await runPluginServerFactory(
+      ctx,
+      row,
+      manifest,
+      handle,
+      rollbackGeneration !== undefined,
+    );
+  } catch (error) {
+    rollbackGeneration?.();
+    discardCandidateHandle(handle);
+    let message = errorMessage(error);
+    if (/ERR_DLOPEN_FAILED|\.node/.test(message)) {
+      message +=
+        " (native dependencies are not supported in Cloudroom plugins)";
+    }
+    if (previous !== undefined) {
+      ctx.store.setStatus(row.id, "running", `reload failed: ${message}`);
+    } else {
+      const retryMs =
+        error instanceof TimeoutError ? scheduleLoadRetry(ctx, row.id) : null;
+      ctx.store.setStatus(
+        row.id,
+        "error",
+        retryMs === null
+          ? message
+          : `${message}; retrying in ${Math.ceil(retryMs / 1000)}s`,
+      );
+    }
+    ctx.deps.logger.warn(
+      `plugin ${row.id} failed to load: ${ctx.store.getStatus(row.id)?.detail}`,
+    );
+    return {
+      kind: "failed",
+      error:
+        previous !== undefined
+          ? `${message} (${PREVIOUS_INSTANCE_KEPT})`
+          : message,
+    };
+  }
+  if (hostArtifactProblem !== null) {
+    rollbackGeneration?.();
+    try {
+      replaceUnavailableProviderRegistrations(
+        ctx,
+        row,
+        handle.listProviderDeclarations(),
+        handle.settings.descriptors,
+        brandingAssetCandidate,
+      );
+    } catch (error) {
+      hostArtifactProblem += `; failed to retain provider declaration: ${errorMessage(error)}`;
+    }
+    discardCandidateHandle(handle);
+    ctx.store.setStatus(row.id, "error", hostArtifactProblem);
+    ctx.deps.logger.warn(
+      `plugin ${row.id} failed to load: ${hostArtifactProblem}`,
+    );
+    return { kind: "failed", error: hostArtifactProblem };
+  }
+  return {
+    kind: "ready",
+    candidate: {
+      manifest,
+      handle,
+      appBundleCandidate,
+      hostArtifactCandidate,
+      brandingAssetCandidate,
+    },
+  };
+}
+
+async function commitPluginCandidate(
+  ctx: RuntimeInternals,
+  row: Db.InstalledPluginRow,
+  candidate: PreparedCandidate,
+  previous: LoadedPlugin | undefined,
+): Promise<string | null> {
+  const { manifest, handle, appBundleCandidate } = candidate;
+  const plugin: LoadedPlugin = {
+    manifest,
+    handle,
+    services: handle.backgroundServices.map((record) => ({
+      record,
+      state: "stopped" as const,
+      controller: null,
+      current: null,
+      restartTimer: null,
+      consecutiveCrashes: 0,
+      startedAt: 0,
+      disposed: false,
+    })),
+  };
+  if (previous !== undefined) {
+    await disposePluginInstance(ctx, row.id, previous);
+    const hungAfterDispose = ctx.store.read(row.id)?.hungServices;
+    if (hungAfterDispose !== undefined && hungAfterDispose.size > 0) {
+      ctx.store.clearLoaded(row.id);
+      ctx.store.clearHostArtifact(row.id);
+      ctx.deps.sharedPorts?.clearDeclarationsForOwner(row.id);
+      discardCandidateHandle(handle);
+      return hungServicesDetail(hungAfterDispose);
+    }
+  }
+  ctx.store.disposeUnavailableProviders(row.id);
+  ctx.store.commitLoaded(row.id, {
+    plugin,
+    appBundle: appBundleCandidate.snapshot,
+    hostArtifact: candidate.hostArtifactCandidate,
+    brandingAssets: candidate.brandingAssetCandidate,
+  });
+  handle.activate();
+  const now = Date.now();
+  Db.prunePluginSchedules(
+    ctx.deps.db,
+    row.id,
+    handle.schedules.map((schedule) => schedule.name),
+  );
+  for (const schedule of handle.schedules) {
+    Db.upsertPluginSchedule(ctx.deps.db, {
+      pluginId: row.id,
+      name: schedule.name,
+      cron: schedule.cron,
+      nextRunAt: nextCronRunAt(schedule.cron, now),
+    });
+  }
+  for (const service of plugin.services) runService(ctx, row.id, service);
+  if (ctx.store.read(row.id)?.needsConfiguration === undefined) {
+    const details = [
+      ctx.store.read(row.id)?.agentToolProblem,
+      appBundleCandidate.problem,
+    ].filter((detail): detail is string => typeof detail === "string");
+    ctx.store.setStatus(
+      row.id,
+      "running",
+      details.length > 0 ? details.join("; ") : null,
+    );
+  }
+  ctx.deps.logger.info(`plugin ${row.id}@${manifest.version} loaded`);
+  return null;
+}
+
+async function loadOne(
+  ctx: RuntimeInternals,
+  id: string,
+): Promise<string | null> {
+  const row = Db.getInstalledPlugin(ctx.deps.db, id);
+  const checked = await checkLoadPreconditions(ctx, id, row);
+  if (checked.kind === "done") return checked.error;
+  const built = await buildPluginCandidate(
+    ctx,
+    checked.row,
+    checked.manifest,
+    checked.previous,
+  );
+  if (built.kind === "failed") return built.error;
+  return commitPluginCandidate(
+    ctx,
+    checked.row,
+    built.candidate,
+    checked.previous,
+  );
+}
+
+async function disposePluginInstance(
+  ctx: RuntimeInternals,
+  id: string,
+  plugin: LoadedPlugin,
+): Promise<void> {
+  ctx.store.setFlag(id, "disposing", true);
+  try {
+    plugin.handle.closeWebSockets();
+    const hostArtifact = ctx.store.getHostArtifact(id);
+    if (hostArtifact !== undefined && ctx.deps.disposePluginHost) {
+      try {
+        await ctx.deps.disposePluginHost({
+          pluginId: id,
+          generation: hostArtifact.generation,
+        });
+      } catch (error) {
+        ctx.deps.logger.warn(
+          `plugin ${id} host-worker cleanup failed: ${errorMessage(error)}`,
+        );
+      }
+    }
+    try {
+      ctx.deps.pendingInteractions?.interruptPluginInteractions(id);
+    } catch (error) {
+      ctx.deps.logger.warn(
+        `plugin ${id} interaction cleanup failed: ${errorMessage(error)}`,
+      );
+    }
+    await stopServices(ctx, id, plugin);
+    for (const hook of [...plugin.handle.disposeHooks].reverse()) {
+      try {
+        await hook();
+      } catch (error) {
+        ctx.deps.logger.warn(
+          `plugin ${id} dispose hook failed: ${errorMessage(error)}`,
+        );
+      }
+    }
+    await drainInvocations(ctx, id);
+    for (const database of plugin.handle.databaseHandles.splice(0)) {
+      try {
+        database.close();
+      } catch (error) {
+        ctx.deps.logger.warn(
+          `plugin ${id} database close failed: ${errorMessage(error)}`,
+        );
+      }
+    }
+  } finally {
+    plugin.handle.invalidate();
+    ctx.store.setFlag(id, "disposing", false);
+    ctx.store.clearHandlerFailureLog(id);
+  }
+}
+
+async function disposeOne(ctx: RuntimeInternals, id: string): Promise<void> {
+  ctx.store.cancelLoadRetry(id);
+  ctx.store.disposeUnavailableProviders(id);
+  const plugin = ctx.store.getLoaded(id);
+  if (!plugin) return;
+  ctx.store.clearLoaded(id);
+  await disposePluginInstance(ctx, id, plugin);
+  ctx.store.clearHostArtifact(id);
+  ctx.deps.sharedPorts?.clearDeclarationsForOwner(id);
+}
+
+function buildRuntimeProviders(ctx: RuntimeInternals) {
+  const { store } = ctx;
+  const listEnvironmentProviders = (): PluginEnvironmentProviderRecord[] =>
+    collectUniqueProviderRecords(ctx, "environment", (plugin) =>
+      plugin.handle.environmentProviders.values(),
+    );
+  const listMachineProviders = (): PluginMachineProviderRecord[] =>
+    collectUniqueProviderRecords(ctx, "machine", (plugin) =>
+      plugin.handle.machineProviders.values(),
+    );
+  return {
+    listHooks<K extends Sdk.PluginHookName>(
+      hook: K,
+    ): PluginHookRegistration<K>[] {
+      const registrations: PluginHookRegistration<K>[] = [];
+      for (const [id, plugin] of store.loadedEntries()) {
+        const handler = plugin.handle.hooks[hook];
+        if (handler !== null) registrations.push({ pluginId: id, handler });
+      }
+      return registrations;
+    },
+    listEnvironmentCompositions() {
+      return store.loadedEntries().flatMap(([pluginId, plugin]) =>
+        [...plugin.handle.environmentCompositions.values()].map(
+          (composition) => {
+            const icon = resolveRegisteredProviderIcon(
+              ctx,
+              pluginId,
+              plugin,
+              composition.icon,
+            );
+            return {
+              pluginId,
+              composition,
+              ...(icon === null ? {} : { icon }),
+            };
+          },
+        ),
+      );
+    },
+    listEnvironmentProviders,
+    getEnvironmentProvider: (id: string) =>
+      listEnvironmentProviders().find((record) => record.provider.id === id),
+    listMachineProviders,
+    getMachineProvider: (id: string) =>
+      listMachineProviders().find((record) => record.provider.id === id),
+    listServerAccessProviders() {
+      return store.loadedEntries().flatMap(([pluginId, plugin]) =>
+        [...plugin.handle.serverAccessProviders.values()].map((provider) => ({
+          pluginId,
+          provider,
+        })),
+      );
+    },
+  };
+}
+
+export function createPluginRuntime(context: PluginRuntimeContext) {
+  const store = createPluginStateStore(context.deps.pluginHostArtifacts);
+  context.deps.pendingInteractions?.setPluginDirectory({
+    isLoaded: (pluginId) => store.hasLoaded(pluginId),
+  });
+  const ctx: RuntimeInternals = {
+    deps: context.deps,
+    store,
+    machineEnrollments: context.machineEnrollments,
+    includedBuiltinNames: context.includedBuiltinNames,
+    settingsChanged: context.settingsChanged ?? (() => {}),
+    loadRetried: context.loadRetried ?? (() => {}),
+    loadTimeoutMs: context.deps.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS,
+    serviceStopTimeoutMs:
+      context.deps.serviceStopTimeoutMs ?? DEFAULT_SERVICE_STOP_TIMEOUT_MS,
+    serviceRestartBaseMs:
+      context.deps.serviceRestartBaseMs ?? DEFAULT_SERVICE_RESTART_BASE_MS,
+    rpcCallers: createPluginRpcCallerRegistry(),
+    withLifecycleLock: createKeyedLock<string>(),
+    withArtifactLock: createKeyedLock<string>(),
+    withPluginOperationLock: createKeyedLock<string>(),
+    ownedRootUrls: new Set<string>(),
+    serviceContext: new AsyncLocalStorage<ServiceInstance>(),
+    boundSdk: undefined,
+    boundLoopbackBaseUrl: undefined,
+    boundCallerToken: undefined,
+  };
+  return {
+    store,
+    statuses: store.statusesView,
+    locks: {
+      registrationKey: REGISTRATION_MUTATION_KEY,
+      withLifecycle: ctx.withLifecycleLock,
+      withArtifact: ctx.withArtifactLock,
+      withOperation: ctx.withPluginOperationLock,
+    },
+    setStatus: (
+      id: string,
+      status: PluginRuntimeStatus,
+      detail: string | null = null,
+    ) => store.setStatus(id, status, detail),
+    setDevBuildProblem: (
+      id: string,
+      kind: PluginDevBuildKind,
+      message: string | null,
+    ) => store.setDevBuildProblem(id, kind, message),
+    bindSdk(args: { baseUrl: string; callerToken?: string }): void {
+      ctx.boundSdk = createNodeRoomSdk({
+        baseUrl: args.baseUrl,
+        callerToken: args.callerToken,
+        fetch: pluginSdkFetch,
+      });
+      ctx.boundLoopbackBaseUrl = args.baseUrl;
+      ctx.boundCallerToken = args.callerToken;
+    },
+    resolveRpcCaller: ctx.rpcCallers.resolve,
+    loadOne: (id: string) => loadOne(ctx, id),
+    disposeOne: (id: string) => disposeOne(ctx, id),
+    async loadAll(): Promise<void> {
+      const ids = Db.listInstalledPlugins(ctx.deps.db)
+        .filter((row) => !store.hasLoaded(row.id))
+        .map((row) => row.id);
+      const results = await Promise.allSettled(
+        ids.map((id) => ctx.withLifecycleLock(id, () => loadOne(ctx, id))),
+      );
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+    },
+    async disposeAll(): Promise<void> {
+      store.cancelAllLoadRetries();
+      for (const id of store.listDisposablePluginIds()) {
+        await ctx.withLifecycleLock(id, () => disposeOne(ctx, id));
+      }
+      releaseMutableRoots(ctx.ownedRootUrls);
+      ctx.ownedRootUrls.clear();
+    },
+    handleUncaughtException: (error: unknown) =>
+      handleUncaughtException(ctx, error),
+    invokeWrapped: <T>(id: string, label: string, run: () => T | Promise<T>) =>
+      invokeWrapped(ctx, id, label, run),
+    wireLookup<T>(
+      id: string,
+      find: (plugin: LoadedPlugin) => T | undefined,
+    ): PluginWireLookup<T> {
+      const plugin = store.getLoaded(id);
+      if (!plugin) {
+        const row = Db.getInstalledPlugin(ctx.deps.db, id);
+        if (!row) return { outcome: "unknown-plugin" };
+        return { outcome: "not-running", ...store.getStatusForRow(row) };
+      }
+      const value = find(plugin);
+      return value === undefined
+        ? { outcome: "not-found" }
+        : { outcome: "found", value };
+    },
+    emitThreadEvent: <E extends PluginThreadEventName>(
+      event: E,
+      buildPayload: () => PluginThreadEventPayloads[E] | null,
+    ) => emitThreadEvent(ctx, event, buildPayload),
+    buildQueuedMessageEventEmitter:
+      (event: Extract<PluginThreadEventName, `message.${string}`>) =>
+      (entry: Domain.ThreadQueuedMessage) => {
+        void emitThreadEvent(ctx, event, () => ({ entry }));
+      },
+    buildThreadDto: (thread: Domain.Thread) =>
+      toThreadResponseFromThread(
+        { db: ctx.deps.db, hub: ctx.deps.hub },
+        { thread },
+      ),
+    checkPluginSdkRange,
+    sourceKind: sourceKindOf,
+    isPackagedBuiltinEntry,
+    isBuiltinPluginId: (id: string) =>
+      Db.getInstalledPlugin(ctx.deps.db, id)?.provenance === "builtin",
+    isSafeModeExemptRow: (row: SafeModeRow) => isSafeModeExemptRow(ctx, row),
+    isSuppressedBySafeMode: (row: SafeModeEnabledRow) =>
+      isSuppressedBySafeMode(ctx, row),
+    safeModeActivationRefusal(
+      args: SafeModeActivationRefusalArgs,
+    ): string | null {
+      if (isSafeModeExempt(ctx, args) || !Db.getPluginSafeMode(ctx.deps.db)) {
+        return null;
+      }
+      return `plugin safe mode is on; turn it off with \`room-cli plugin safe-mode off\` before you ${args.action} "${args.pluginId}"`;
+    },
+    providers: buildRuntimeProviders(ctx),
+  };
+}
+
+export type PluginRuntime = ReturnType<typeof createPluginRuntime>;

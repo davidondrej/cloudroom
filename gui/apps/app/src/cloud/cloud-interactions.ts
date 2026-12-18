@@ -3,6 +3,7 @@ import { cloudApi, CloudError } from "./cloud-api";
 import type { CloudRecord } from "./cloud-timeline";
 
 const PINT_ALPHABET = "23456789abcdefghijkmnpqrstuvwxyz";
+const ACCESS_UNLOCK_TTL_MS = 5 * 60_000;
 const GPU_CARD_TTL_MS = 60 * 60_000;
 const GPU_RECHECK_MS = 60_000;
 const UUID_RE =
@@ -33,6 +34,11 @@ type TrackedEntry =
       resizeId: string;
       targetVcpus: number;
       targetMemoryMib: number;
+      interaction: PluginPendingInteraction;
+    }
+  | {
+      kind: "access_unlock";
+      requestId: string;
       interaction: PluginPendingInteraction;
     };
 
@@ -71,13 +77,13 @@ export class CloudInteractions {
     return (this.byThread.get(threadId)?.size ?? 0) > 0;
   }
 
-  /** Drops open secret requests for a thread once its sandbox is asleep (Core discards waiters on stop). */
+  /** Drops open Core-held requests for a thread once its sandbox is asleep (Core discards waiters on stop). */
   clearSecrets(threadId: string): void {
     const map = this.byThread.get(threadId);
     if (!map) return;
     let changed = false;
     for (const [id, entry] of map) {
-      if (entry.kind === "secret") {
+      if (entry.kind === "secret" || entry.kind === "access_unlock") {
         map.delete(id);
         changed = true;
       }
@@ -94,6 +100,8 @@ export class CloudInteractions {
     for (const record of records) {
       if (record.kind === "secret_request") {
         if (this.applySecret(threadId, record, live)) changed = true;
+      } else if (record.kind === "access_unlock_request") {
+        if (this.applyAccessUnlock(threadId, record)) changed = true;
       } else if (record.kind === "gpu_request") {
         this.applyGpu(threadId, record);
       } else if (record.kind === "sandbox_resize_request") {
@@ -101,6 +109,63 @@ export class CloudInteractions {
       }
     }
     if (changed) this.onChanged(threadId);
+  }
+
+  private applyAccessUnlock(threadId: string, record: CloudRecord): boolean {
+    const data =
+      record.data && typeof record.data === "object"
+        ? (record.data as Record<string, unknown>)
+        : null;
+    if (!data || typeof data.id !== "string" || !data.id) return false;
+    const map = this.threadMap(threadId);
+    if (data.state === "closed") {
+      let removed = false;
+      for (const [interactionId, entry] of map) {
+        if (entry.kind === "access_unlock" && entry.requestId === data.id) {
+          map.delete(interactionId);
+          removed = true;
+        }
+      }
+      return removed;
+    }
+    if (data.state !== "open" || typeof data.action !== "string") return false;
+    if (record.timestamp_ms && Date.now() - record.timestamp_ms > ACCESS_UNLOCK_TTL_MS) {
+      return false;
+    }
+    for (const [interactionId, entry] of map) {
+      if (entry.kind === "access_unlock") {
+        if (entry.requestId === data.id) return false;
+        map.delete(interactionId);
+      }
+    }
+    const id = newInteractionId();
+    const interaction: PluginPendingInteraction = {
+      id,
+      threadId,
+      turnId: null,
+      status: "pending",
+      statusReason: null,
+      createdAt: record.timestamp_ms ?? Date.now(),
+      resolvedAt: null,
+      origin: {
+        kind: "plugin",
+        pluginId: "connect",
+        rendererId: "access-unlock",
+      },
+      payload: {
+        kind: "plugin",
+        title: "Unlock full access for this thread?",
+        data: {
+          agent: "The agent",
+          action: data.action,
+          detail: typeof data.detail === "string" ? data.detail : null,
+          ...(typeof data.kind === "string" ? { kind: data.kind } : {}),
+        },
+      },
+      resolution: null,
+    };
+    map.set(id, { kind: "access_unlock", requestId: data.id, interaction });
+    return true;
   }
 
   private applySecret(
@@ -400,6 +465,18 @@ export class CloudInteractions {
         values[k] = v;
       }
       await cloudApi.answerSecret(threadId, { id: entry.secretId, values });
+    } else if (entry.kind === "access_unlock") {
+      const obj =
+        value && typeof value === "object"
+          ? (value as Record<string, unknown>)
+          : null;
+      if (typeof obj?.allowed !== "boolean") {
+        throw new Error("Unlock decision is required.");
+      }
+      await cloudApi.answerAccessUnlock(threadId, {
+        request_id: entry.requestId,
+        allowed: obj.allowed,
+      });
     } else {
       const obj =
         value && typeof value === "object"
@@ -450,6 +527,11 @@ export class CloudInteractions {
         id: entry.secretId,
         values: null,
         reason: "user",
+      });
+    } else if (entry.kind === "access_unlock") {
+      await cloudApi.answerAccessUnlock(threadId, {
+        request_id: entry.requestId,
+        allowed: false,
       });
     } else if (entry.kind === "gpu") {
       await cloudApi.gpu({

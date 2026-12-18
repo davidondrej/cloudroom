@@ -14,7 +14,7 @@ import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspac
 import { assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
-import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
 import { importCodexLogin } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
 
@@ -48,6 +48,7 @@ export class CloudLifecycle {
   archived(threadId: string): void {
     // Only a turn still shown running is behind: one shown ended (idle, error) was seen to its end here.
     const status = this.rt.host.getThread(threadId)?.status, behind = status === "active" || status === "stopping";
+    this.rt.sandboxes.cancelTransferWake(threadId);
     this.rt.detach(threadId);
     if (behind) saveStatus(this.rt.host.db, threadId, "idle");
     const saved = binding(this.rt.host.db, threadId), sandbox = saved && sandboxThread(saved.coreUrl);
@@ -212,6 +213,7 @@ export class CloudLifecycle {
     this.rt.resetStartClocks(threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
+    this.rt.sandboxes.cancelTransferWake(threadId);
     this.rt.detach(threadId);
     this.rt.threadStates.set(threadId, null);
     const ownsSandbox = sandboxThread(saved.coreUrl) === threadId;
@@ -232,7 +234,10 @@ export class CloudLifecycle {
       return saved && sandboxThread(saved.coreUrl) === id ? [{ id, session: saved.sessionId }] : [];
     });
     for (const id of threadIds) if (!own.some((item) => item.id === id)) this.archive(id);
-    for (const { id } of own) this.rt.detach(id);
+    for (const { id } of own) {
+      this.rt.sandboxes.cancelTransferWake(id);
+      this.rt.detach(id);
+    }
     this.archiving = this.archiving.then(async () => {
       for (const { id, session } of own) {
         await this.rt.sync.archiveOnWebsite(id, {
@@ -335,7 +340,8 @@ export class CloudLifecycle {
     const project = this.rt.host.getProject(source.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
     const profile = capabilities ? harnessProfile(capabilities, source.providerId) : null;
-    const payload = promptPayload(request.input, source.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
+    const resolvedInput = await this.rt.host.resolvePluginMentions(request.input);
+    const payload = promptPayload(resolvedInput, source.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
     const reasoning = request.reasoningLevel ?? (saved ? this.hooks.currentReasoning(source.id, saved) : last?.reasoningLevel ?? "none");
     const workspace = project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) };
     const projectNote = project.id === PERSONAL_PROJECT_ID ? undefined : await localProjectNote(this.rt.host.deps, project.id);
@@ -348,7 +354,7 @@ export class CloudLifecycle {
       tx.insert(cloudroomCommands).values({
         id: `first_${created.id}`, threadId: created.id, command: "prompt",
         input: JSON.stringify(this.rt.host.snapshotInstructions(tx, created, "prompt", {
-          ...payload, ...workspace, fork, ...keys,
+          ...payload, ...workspace, fork, ...keys, ...personal(request),
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
           ...(this.rt.host.getAppSettings().codexContextWindow !== null ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! } : {}),
@@ -630,6 +636,7 @@ export class CloudLifecycle {
       // A child the website started stays one, so its Core alone reports its turns, as before the switch (#1579).
       const startRequestId = `${saved.startRequestId?.startsWith(WEBSITE_CHILD) ? WEBSITE_CHILD : ""}${randomUUID()}`;
       const saveSwitch = (session: string) => {
+        this.rt.sandboxes.cancelTransferWake(thread.id);
         this.rt.detach(thread.id);
         this.rt.host.db.transaction((tx) => {
           apply(tx, { sessionId: session, startRequestId, reasoning });
@@ -703,7 +710,7 @@ export class CloudLifecycle {
 
   /**
    * Running child agents and Cloud automations stay tied to the old session, which a switch closes.
-   * Core's own "Resume after … plan limit" loops don't block; their ids come back to delete after the switch.
+   * Core's own "Resume after … plan limit" and "Resume when … is back" loops don't block; their ids come back to delete after the switch.
    */
   private async requireNoSessionDependents(saved: Binding, sandbox: string | null): Promise<string[]> {
     if (!sandbox) return [];
@@ -712,7 +719,7 @@ export class CloudLifecycle {
     }).safeParse(await this.rt.sandboxes.automations({ action: "list", thread: sandbox }).catch(() => null));
     if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
     const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
-    const resume = own.filter((automation) => automation.id && /^Resume after (\w+ )?plan limit · /.test(automation.name));
+    const resume = own.filter((automation) => automation.id && /^Resume (after (\w+ )?plan limit|when .+ is back) · /.test(automation.name));
     if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop. Pause or delete it, then switch.");
     return resume.map((automation) => automation.id);
   }

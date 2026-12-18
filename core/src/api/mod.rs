@@ -1097,7 +1097,7 @@ async fn start(
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     manager.mac.expect();
-    manager.mac.note_using(&headers);
+    manager.mac.note_using(&headers, &manager.previews);
     if body.provider.as_ref().is_some_and(|p| {
         p.is_empty()
             || p.chars()
@@ -1422,7 +1422,7 @@ async fn prompt(
     Json(body): Json<Prompt>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
-    manager.mac.note_using(&headers);
+    manager.mac.note_using(&headers, &manager.previews);
     let mut input = prompt_input(
         body.text,
         body.content,
@@ -1444,6 +1444,7 @@ async fn prompt(
     {
         input["sent"] = json!(crate::observability::now_ms());
     }
+    person(&headers, &mut input);
     // An accepted retry must not depend on the model catalog still being available.
     if !manager.known_request(&id, &body.request_id) {
         manager.check_plan_only(&id, &input).await?;
@@ -1461,6 +1462,14 @@ async fn prompt(
         .command(&id, body.request_id, "prompt", input)
         .map_err(|error| preserve_start_failure(&manager, &id, error))?;
     Ok(accepted(&manager, &id, receipt))
+}
+
+/// The app's mark on a first message the user typed in a thread they made, such as a fork, whose request ID stays
+/// `first_<thread>` (#5005). A header, as older Cores refuse unknown body fields. Only token holders reach this route.
+fn person(headers: &HeaderMap, input: &mut Value) {
+    if headers.get("x-cloudroom-person").is_some_and(|v| v == "1") {
+        input["person"] = json!(true);
+    }
 }
 
 fn preserve_start_failure(manager: &Manager, id: &str, error: session::Error) -> session::Error {
@@ -1665,10 +1674,12 @@ async fn clear(
 async fn rewind(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Rewind>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     let mut input = json!({});
+    person(&headers, &mut input);
     if let Some(before) = body.before {
         input["before"] = json!(before);
     }
@@ -1926,6 +1937,9 @@ async fn stream(
     let shows_mac_ask = picks
         .as_ref()
         .is_some_and(crate::mac::PickStream::shows_mac_ask);
+    let shows_unlock_ask = picks
+        .as_ref()
+        .is_some_and(crate::mac::PickStream::shows_unlock_ask);
     tokio::spawn(async move {
         loop {
             if manager.is_stopping() {
@@ -1939,7 +1953,9 @@ async fn stream(
                             Some(0u8)
                         } else if shows_picks && record.kind == "computer_pick" {
                             Some(1u8)
-                        } else if shows_mac_ask && record.kind == "mac_access_request" {
+                        } else if (shows_mac_ask && record.kind == "mac_access_request")
+                            || (shows_unlock_ask && record.kind == "access_unlock_request")
+                        {
                             Some(2u8)
                         } else {
                             None

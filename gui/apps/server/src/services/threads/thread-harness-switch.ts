@@ -224,7 +224,13 @@ async function switchThenResend(
     const prepare = async (
       seeded = true,
       history?: ReturnType<typeof historyRows>,
+      permissionMode?: PermissionMode,
     ) => {
+      const switched = {
+        from: thread.providerId,
+        to: target.providerId,
+        ...(permissionMode ? { permissionMode } : {}),
+      };
       const seed = !seeded
         ? []
         : await historySeed(
@@ -249,7 +255,7 @@ async function switchThenResend(
               operationId: createEventId(),
               status: "completed",
               message: `Selected ${target.model} for the next turn.`,
-              metadata: { from: thread.providerId, to: target.providerId },
+              metadata: switched,
             },
           });
         };
@@ -266,8 +272,7 @@ async function switchThenResend(
             status: "completed",
             message: `Switched from ${thread.providerId} to ${target.providerId} (${target.model}).`,
             metadata: {
-              from: thread.providerId,
-              to: target.providerId,
+              ...switched,
               model: target.model,
               seed,
               // A plan-limit card shows the new agent picking up only after a switch that continues right away.
@@ -327,7 +332,7 @@ async function switchThenResend(
     // Read once the stop has saved the old agent's last reply: one read for the seed and the inherited effort (#2692).
     const history = historyRows(deps, thread);
     const override = resolveOverride(lastTurnReasoningLevel(history));
-    const record = await prepare(true, history);
+    const record = await prepare(true, history, permissionMode);
     if (run.late) throw switchTimeout();
     deps.db.transaction((tx) => {
       updateThread(tx, deps.hub, threadId, { providerId: target.providerId });

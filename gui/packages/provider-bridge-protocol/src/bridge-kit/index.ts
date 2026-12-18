@@ -13,8 +13,8 @@ export * from "./presentation.js";
 export * from "./provider-bridge-entry.js";
 export * from "./provider-maintenance-kit.js";
 export * from "./provider-tool-call-contract.js";
-export * from "./provider-visibility.js";
 export * from "./provider-visibility-helpers.js";
+export * from "./provider-visibility.js";
 export * from "./runtime-json-rpc.js";
 export * from "./tool-arg-schemas.js";
 

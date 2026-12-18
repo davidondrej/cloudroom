@@ -2,6 +2,7 @@
 // It sits on top of the recording. If any of its text may be missing, the recording is transcribed as before.
 import { isPhoneRelay } from "@/cloud/phone-relay";
 import { fetchWithAppSurface } from "./app-surface";
+import { withLocalStorage } from "./browser-storage";
 
 export interface LiveText {
   settled: string;
@@ -16,13 +17,17 @@ const SAMPLE_RATE = 16_000;
 const CHUNK_MS = 100;
 const SOCKET_URL = `wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_${SAMPLE_RATE}&commit_strategy=vad&keepalive_interval_ms=2000&token=`;
 const MAX_RECONNECTS = 5;
-/** The server speaks every 2 s. A phone that loses signal can take minutes to notice that its connection died. */
-const DEAD_AFTER_MS = 6_000;
-/** Kept when text settles: the newest second of audio can already hold the next words. */
-const OVERLAP_CHUNKS = 1_000 / CHUNK_MS;
+/** ElevenLabs answers every 2 s of audio. A phone that loses signal can take minutes to notice that its connection died. */
+const DEAD_AFTER_CHUNKS = 6_000 / CHUNK_MS;
+/** A locked phone or a phone call stops the audio here, while the recording's clock runs on. */
+const MAX_MISSING_MS = 500;
 /** Two texts can settle at the end, one for the last pause and one for Stop, so wait until it's quiet. */
-const QUIET_MS = 400;
+const QUIET_MS = 600;
 const LAST_WORDS_LIMIT_MS = 3_000;
+/** ElevenLabs settles text about every 36 s. Keeping more would only cost mobile data after a lost connection. */
+const MAX_UNSETTLED_CHUNKS = 60_000 / CHUNK_MS;
+/** "1" on a phone whose account has live voice, so nobody else's ever opens a second audio path. */
+const ACCESS_KEY = "cloudroom.live-voice";
 
 // Runs on the audio thread, so a busy page never drops a word.
 const PCM_WORKLET = `registerProcessor("pcm", class extends AudioWorkletProcessor {
@@ -55,8 +60,10 @@ export function startLiveVoice(
   let socket: WebSocket | undefined;
   let isReady = false;
   let isClosed = false;
+  /** Words can go missing where two connections meet. Good enough to look at, not to send. */
+  let hasDropped = false;
   let reconnects = 0;
-  let answeredAt = 0;
+  let unanswered = 0;
   let heardMs = 0;
   /** Audio with no settled text yet. A new connection gets it again. */
   let unsettled: Int16Array[] = [];
@@ -79,12 +86,16 @@ export function startLiveVoice(
     void audio?.close().catch(() => {});
   };
   const reconnect = () => {
+    hasDropped ||= isReady;
     hangUp();
     if (isClosed) return;
     if (reconnects === MAX_RECONNECTS) return close();
-    setTimeout(() => {
-      if (!isClosed) void connect().catch(reconnect);
-    }, 1_000 * 2 ** reconnects++);
+    setTimeout(
+      () => {
+        if (!isClosed) void connect().catch(reconnect);
+      },
+      1_000 * 2 ** reconnects++,
+    );
   };
 
   const send = (chunk: Int16Array, commit = false) => {
@@ -109,12 +120,14 @@ export function startLiveVoice(
     if (!response.ok) throw new Error("No live voice token");
     const { token } = (await response.json()) as { token: string | null };
     isOff = token === null;
+    withLocalStorage((s) => s.setItem(ACCESS_KEY, isOff ? "" : "1"), undefined);
     if (isOff) close();
+    await microphone; // ElevenLabs hangs up after 15 s without audio.
     if (isClosed) return;
     socket = new WebSocket(SOCKET_URL + token);
     socket.onclose = reconnect;
     socket.onmessage = ({ data }: MessageEvent<string>) => {
-      answeredAt = Date.now();
+      unanswered = 0;
       const { message_type: type, text = "" } = JSON.parse(data) as {
         message_type: string;
         text?: string;
@@ -127,12 +140,13 @@ export function startLiveVoice(
         // Even with no words yet, this says live words are on.
         onText({ settled, changing });
       } else if (type === "partial_transcript") {
+        reconnects = 0;
         changing = text;
         onText({ settled, changing });
       } else if (type === "committed_transcript") {
         settled = `${settled} ${text}`.trim();
         changing = "";
-        unsettled = unsettled.slice(-OVERLAP_CHUNKS);
+        unsettled = [];
         onText({ settled, changing });
         onSettled?.();
       }
@@ -140,6 +154,7 @@ export function startLiveVoice(
   };
 
   const listen = async () => {
+    if (isClosed) return;
     const context = (audio = new AudioContext({ sampleRate: SAMPLE_RATE }));
     const worklet = new Blob([PCM_WORKLET], { type: "text/javascript" });
     await context.audioWorklet.addModule(URL.createObjectURL(worklet));
@@ -148,30 +163,40 @@ export function startLiveVoice(
     tap.port.onmessage = ({ data }: MessageEvent<Int16Array>) => {
       heardMs += CHUNK_MS;
       unsettled.push(data);
+      // Never before the first connection: its text has to be whole.
+      if (isReady || hasDropped)
+        unsettled = unsettled.slice(-MAX_UNSETTLED_CHUNKS);
       if (!isReady) return;
-      if (Date.now() - answeredAt > DEAD_AFTER_MS) reconnect();
+      if (++unanswered > DEAD_AFTER_CHUNKS) reconnect();
       else send(data);
     };
     source.connect(tap);
     await context.resume();
   };
 
-  void listen().catch(close);
-  void connect().catch(reconnect);
+  const connecting = connect();
+  connecting.catch(reconnect);
+  const hasAccess = withLocalStorage((s) => s.getItem(ACCESS_KEY), null);
+  void (hasAccess ? listen() : connecting.then(listen)).catch(close);
 
   return async (seconds = Infinity) => {
-    // A locked phone or a phone call stops the audio here, while the recording's clock runs on.
-    const heardAll = isReady && heardMs > (seconds - 1) * 1_000;
     const isWhole =
-      heardAll &&
+      isReady &&
+      !hasDropped &&
+      Math.abs(seconds * 1_000 - heardMs) < MAX_MISSING_MS &&
       (await new Promise<boolean>((resolve) => {
-        let quiet: ReturnType<typeof setTimeout> | undefined;
-        onSettled = () => {
-          clearTimeout(quiet);
-          quiet = setTimeout(() => resolve(changing === ""), QUIET_MS);
-        };
+        if (socket) socket.onclose = () => resolve(false);
         // The last chunk is still on its way here.
-        setTimeout(() => send(new Int16Array(), true), CHUNK_MS);
+        setTimeout(() => {
+          source?.disconnect();
+          let quiet: ReturnType<typeof setTimeout> | undefined;
+          onSettled = () => {
+            clearTimeout(quiet);
+            quiet = setTimeout(() => resolve(changing === ""), QUIET_MS);
+          };
+          // With half a second of silence: ElevenLabs hangs up when asked to settle less than 0.3 s of new audio.
+          send(new Int16Array(SAMPLE_RATE / 2), true);
+        }, 2 * CHUNK_MS);
         setTimeout(() => resolve(false), LAST_WORDS_LIMIT_MS);
       }));
     close();

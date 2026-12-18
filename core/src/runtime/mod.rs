@@ -31,6 +31,7 @@ mod fx;
 pub(crate) mod hermes;
 mod kimi;
 pub(crate) mod linux;
+mod omp;
 mod openclaw;
 pub(crate) mod opencode;
 pub(crate) mod pi;
@@ -76,6 +77,7 @@ pub enum Kind {
     OpenClaw,
     #[serde(rename = "agent-zero")]
     AgentZero,
+    Omp,
 }
 impl Kind {
     /// A harness as Core or the app names it: `cursor` or `acp-cursor`, `hermes` or `acp-hermes-agent`.
@@ -245,6 +247,7 @@ pub use devin::REASONING_LEVELS as DEVIN_REASONING_LEVELS;
 pub use droid::REASONING_LEVELS as DROID_REASONING_LEVELS;
 pub use hermes::REASONING_LEVELS as HERMES_REASONING_LEVELS;
 pub use kimi::REASONING_LEVELS as KIMI_REASONING_LEVELS;
+pub use omp::REASONING_LEVELS as OMP_REASONING_LEVELS;
 pub use openclaw::REASONING_LEVELS as OPENCLAW_REASONING_LEVELS;
 pub use opencode::REASONING_LEVELS as OPENCODE_REASONING_LEVELS;
 pub use opencode::import as import_opencode;
@@ -845,6 +848,12 @@ impl Handle {
                 None,
                 None,
             ),
+            Kind::Omp => (
+                omp::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), omp::OMP)),
+                None,
+                None,
+            ),
             Kind::OpenClaw => (
                 openclaw::command(config, &profile)?,
                 Box::new(cursor::Protocol::new(
@@ -1030,6 +1039,7 @@ impl Handle {
                 | Kind::Antigravity
                 | Kind::OpenClaw
                 | Kind::AgentZero
+                | Kind::Omp
         ) {
             return cursor::capabilities(self.kind);
         }
@@ -1054,6 +1064,7 @@ impl Handle {
             Kind::Antigravity => antigravity::start(&startup).await,
             Kind::OpenClaw => openclaw::start(&startup).await,
             Kind::AgentZero => agent_zero::start(&startup).await,
+            Kind::Omp => omp::start(&startup).await,
         }
     }
     /// Starts a `spawn_fork` harness and returns the side chat's new native ID.
@@ -1108,7 +1119,8 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::send(self, request, input)
+            | Kind::AgentZero
+            | Kind::Omp => cursor::send(self, request, input)
                 .await
                 .map(|()| Vec::new()),
             Kind::Fx => fx::send(self, request, input).await.map(|()| Vec::new()),
@@ -1134,7 +1146,8 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::steer(self, request, text).await,
+            | Kind::AgentZero
+            | Kind::Omp => cursor::steer(self, request, text).await,
             Kind::Fx => fx::steer(self, request, text).await,
         }
     }
@@ -1143,7 +1156,7 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
-            Kind::Antigravity => cursor::compact(self).await,
+            Kind::Antigravity | Kind::Omp => cursor::compact(self).await,
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -1184,7 +1197,8 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Err(io::Error::new(
+            | Kind::AgentZero
+            | Kind::Omp => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP rewind is not supported",
             )),
@@ -1313,7 +1327,8 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Ok(None),
+            | Kind::AgentZero
+            | Kind::Omp => Ok(None),
         }
     }
     pub async fn interrupt(&self, request: &str) -> io::Result<()> {
@@ -1337,7 +1352,8 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::interrupt(self, state).await,
+            | Kind::AgentZero
+            | Kind::Omp => cursor::interrupt(self, state).await,
         }
     }
     pub async fn system_message(&self, text: &str) -> io::Result<()> {
@@ -1354,7 +1370,8 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Err(io::Error::new(
+            | Kind::AgentZero
+            | Kind::Omp => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP context-only notices are unavailable",
             )),
@@ -1407,6 +1424,7 @@ pub fn check_resume_history(
         Kind::Kimi => return kimi::validate(profile, saved, identity),
         Kind::OpenClaw => return openclaw::validate(profile, saved, identity),
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
+        Kind::Omp => return omp::validate(profile, saved, identity),
         _ => {}
     }
     let file = files::open(
@@ -1459,6 +1477,7 @@ pub fn recover_records(
         Kind::AgentZero => {
             agent_zero::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
+        Kind::Omp => omp::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
         Kind::Codex => codex::recover(
             profile,
             saved,
@@ -1530,7 +1549,8 @@ pub fn checkpoint(
         | Kind::Kimi
         | Kind::Antigravity
         | Kind::OpenClaw
-        | Kind::AgentZero => Err(io::Error::other("ACP stream has no native records")),
+        | Kind::AgentZero
+        | Kind::Omp => Err(io::Error::other("ACP stream has no native records")),
     }
 }
 

@@ -4,6 +4,7 @@ import {
   getThreadExecutionOverride,
   listEvents,
   setThreadExecutionOverride,
+  upsertProjectExecutionDefaults,
 } from "@cloudroom/db";
 import { turnScope } from "@cloudroom/domain";
 import {
@@ -25,11 +26,13 @@ import {
   seedQueuedMessage,
   seedStoredEvent,
   seedThread,
+  seedThreadFixture,
   seedThreadRuntimeState,
 } from "../helpers/seed.js";
 import { textInput } from "../helpers/prompt-input.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { resolveExistingThreadPermissionMode } from "../../src/services/threads/thread-execution-plan.js";
 import type { TestAppHarness } from "../helpers/test-app.js";
 
 function stubProviderCatalog(
@@ -798,6 +801,95 @@ describe("PATCH /threads/:id execution override", () => {
         model: "claude-opus-5",
         reasoningLevel: "none",
       });
+    });
+  });
+
+  it("skips switch history for pending Local threads (#2365)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "pending" },
+      });
+      setThreadExecutionOverride(harness.db, {
+        threadId: thread.id,
+        modelOverride: "gpt-5",
+        reasoningLevelOverride: null,
+      });
+      const prepare = vi.spyOn(harness.db.$client, "prepare");
+      try {
+        const defaults = await harness.app.request(
+          `/api/v1/threads/${thread.id}/default-execution-options`,
+        );
+        const permissionMode = resolveExistingThreadPermissionMode(
+          harness.deps,
+          thread.id,
+        );
+        expect(await readJson(defaults)).toMatchObject({ permissionMode });
+        expect(prepare).not.toHaveBeenCalledWith(
+          expect.stringContaining("$.metadata.permissionMode"),
+        );
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+  });
+
+  it.each([
+    ["pi", null],
+    ["acp-opencode", "fork"],
+  ] as const)(
+    "keeps Full through a first switch to %s despite stale project defaults (#2365)",
+    async (providerId, originKind) => {
+      await withTestHarness(async (harness) => {
+        const seeded = seedThreadFixture(harness, {
+          thread: { providerId: "claude-code", originKind },
+        });
+        const { thread } = seeded;
+        registerSwitchHost(harness, seeded);
+        setThreadExecutionOverride(harness.db, {
+          threadId: thread.id,
+          modelOverride: "claude-opus-4-8",
+          reasoningLevelOverride: null,
+        });
+        const target = { providerId, model: "gpt-5" };
+        upsertProjectExecutionDefaults(harness.db, {
+          projectId: thread.projectId,
+          ...target,
+          permissionMode: "accept-edits",
+          reasoningLevel: "low",
+          serviceTier: "default",
+        });
+        const path = `/api/v1/threads/${thread.id}/default-execution-options`;
+        const defaults = async () => readJson(await harness.app.request(path));
+        expect(await defaults()).toMatchObject({ permissionMode: "full" });
+        const switched = await patchThread(harness, thread.id, target);
+        expect(switched.status).toBe(200);
+        expect(await defaults()).toMatchObject({
+          model: target.model,
+          permissionMode: "full",
+        });
+      });
+    },
+  );
+
+  it("keeps inherited Auto across switches before the first turn (#2365)", async () => {
+    await withTestHarness(async (harness) => {
+      const seeded = seedProviderThread(harness);
+      const { thread } = seeded;
+      registerSwitchHost(harness, seeded);
+      upsertProjectExecutionDefaults(harness.db, {
+        projectId: thread.projectId,
+        providerId: thread.providerId,
+        model: "claude-opus-4-8",
+        permissionMode: "auto",
+        reasoningLevel: "low",
+        serviceTier: "default",
+      });
+      const switchTo = (providerId: string) =>
+        patchThread(harness, thread.id, { providerId, model: "gpt-5" });
+      expect((await switchTo("pi")).status).toBe(400);
+      expect((await switchTo("codex")).status).toBe(200);
+      expect((await switchTo("acp-opencode")).status).toBe(400);
+      expect(getThread(harness.db, thread.id)?.providerId).toBe("codex");
     });
   });
 

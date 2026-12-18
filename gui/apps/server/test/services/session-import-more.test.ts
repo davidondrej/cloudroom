@@ -1,19 +1,23 @@
 import Database from "better-sqlite3";
-import { existsSync, statSync } from "node:fs";
+import fs, { existsSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listProjectSourcesByProjectIds } from "@cloudroom/db";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listEvents, listProjectSourcesByProjectIds } from "@cloudroom/db";
+import { turnScope } from "@cloudroom/domain";
+import { groupHostDaemonEvents, type HostDaemonEventEnvelope } from "@cloudroom/host-daemon-contract";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
+import { switchThreadHarness } from "../../src/services/threads/thread-harness-switch.js";
 import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
-import { threadMessages } from "../../src/services/threads/thread-transcript.js";
-import { reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
+import { pendingHarnessSwitchSeed, threadMessages } from "../../src/services/threads/thread-transcript.js";
+import { internalAuthHeaders, reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { textInput } from "../helpers/prompt-input.js";
 import { seedHostSession, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
@@ -1003,7 +1007,7 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     ? Buffer.concat([varint((num << 3) | 2), varint(val.length), val])
     : Buffer.concat([varint(num << 3), varint(val)]);
 
-  it("discovers, filters, and imports Antigravity CLI, OpenCode (native fork + legacy), and Cursor (IDE + CLI)", async () => {
+  async function agentFixtures() {
     const root = await realpath(await mkdtemp(join(tmpdir(), "import-agents-")));
     const project = join(root, "proj");
     const agyDir = join(root, "agy");
@@ -1113,7 +1117,11 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     };
     writeStoreDb(join(curCfg, "chats", "hash1", "cur-cli"), "cur-cli", "Cursor CLI store", "Decode store.db", "Decoded protobuf.");
     writeStoreDb(join(curCfg, "acp-sessions", "cur-acp"), "cur-acp", "ACP internal", "Should stay hidden", "Hidden.");
+    return { project };
+  }
 
+  it("discovers, filters, and imports Antigravity CLI, OpenCode (native fork + legacy), and Cursor (IDE + CLI)", async () => {
+    const { project } = await agentFixtures();
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, { id: "host-import-agents" });
       const left: LeftOut = { skipped: [], leftOut: [] };
@@ -1188,6 +1196,312 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
 
       // Already-imported sessions do not reappear on rescan.
       expect(await listNativeSessions(harness.deps)).toEqual([]);
+    });
+  }, 60_000);
+
+  // macOS asks the user before an app looks in Documents, so here every app's chats live in one.
+  it.each([
+    ["Claude Code, Codex, Pi, and Hermes", fixtures], ["T3 Code", t3Fixtures], ["Conductor", conductorFixtures], ["Antigravity, OpenCode, and Cursor", agentFixtures],
+  ])("looks in no chat's folder until the user clicks Import: %s", async (_apps, create) => {
+    const home = await mkdtemp(join(tmpdir(), "import-home-")), platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    await mkdir(join(home, "Documents"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("TMPDIR", join(home, "Documents"));
+    await create();
+    const spies = (["existsSync", "statSync", "accessSync"] as const).map((name) => vi.spyOn(fs, name));
+    syncBuiltinESMExports();
+    onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); Object.defineProperty(process, "platform", platform); });
+    await withTestHarness(async (harness) => {
+      const list = async (value: string) => {
+        Object.defineProperty(process, "platform", { ...platform, value });
+        spies.forEach((spy) => spy.mockClear());
+        const folders = (await listNativeSessions(harness.deps)).map(({ cwd }) => cwd);
+        return { folders, looked: spies.flatMap((spy) => spy.mock.calls.map(([path]) => String(path))) };
+      };
+      const mac = await list("darwin"), linux = await list("linux"), folders = [...mac.folders, ...linux.folders];
+      expect(mac.looked.filter((path) => folders.includes(path))).toEqual([]);
+      expect(linux.looked.filter((path) => folders.includes(path))).not.toEqual([]);
+    });
+  });
+
+  it("preserves imported history after a failed first start on a Claude-to-Codex switch and on a text-only import (#137)", async () => {
+    await fixtures();
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-import-switch-137",
+      });
+      const result = await importAll(harness, host.id, [
+        { harness: "claude-code", id: "claude-1" },
+        { harness: "acp-hermes-agent", id: "h-cli" },
+      ]);
+      expect(result.skipped).toEqual([]);
+      const byId = new Map(
+        result.imported.map((entry) => [entry.id, entry.threadId]),
+      );
+      const claudeThreadId = byId.get("claude-1")!;
+      const hermesThreadId = byId.get("h-cli")!;
+
+      let switching = true;
+      const stopResponder = (async () => {
+        while (switching) {
+          const stop = await waitForQueuedCommand(
+            harness,
+            ({ command }) => command.type === "thread.stop",
+            100,
+          ).catch(() => null);
+          if (stop?.command.type === "thread.stop") {
+            await reportQueuedCommandSuccess(harness, stop, {
+              providerCheckpointId: null,
+            });
+          }
+        }
+      })();
+      await switchThreadHarness(harness.deps, claudeThreadId, {
+        providerId: "codex",
+        model: "gpt-5",
+      });
+      switching = false;
+      await stopResponder;
+
+      const postEvents = (envelopes: HostDaemonEventEnvelope[]) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents(envelopes),
+          }),
+        });
+      const textOf = (input: readonly { type: string; text?: string }[]) =>
+        input
+          .filter((part) => part.type === "text")
+          .map((part) => part.text ?? "")
+          .join("\n");
+
+      // Switched Claude -> Codex thread: first turn fails after turn/started without acceptance.
+      const codexThread = getThread(harness.deps.db, claudeThreadId)!;
+      const codexEnv = getEnvironment(
+        harness.deps.db,
+        codexThread.environmentId!,
+      )!;
+      await sendThreadMessage(harness.deps, {
+        environment: codexEnv,
+        payload: {
+          input: textInput("First Codex attempt"),
+          mode: "start",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: codexThread,
+        trigger: "user",
+      });
+      const codexStart1 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" &&
+          command.threadId === claudeThreadId,
+      );
+      if (codexStart1.command.type !== "thread.start") {
+        throw new Error("Expected thread.start");
+      }
+      expect(textOf(codexStart1.command.input)).toContain("Refactor the API");
+      await reportQueuedCommandSuccess(harness, codexStart1, {
+        providerThreadId: "codex-import-1",
+      });
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t1"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t1"),
+                type: "turn/completed",
+                status: "failed",
+                error: { message: "Auth failed" },
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+
+      // Next message still receives the imported Claude history seed once.
+      await sendThreadMessage(harness.deps, {
+        environment: codexEnv,
+        payload: {
+          input: textInput("Second Codex attempt"),
+          mode: "start",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: getThread(harness.deps.db, claudeThreadId)!,
+        trigger: "user",
+      });
+      const codexSubmit2 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" && command.threadId === claudeThreadId,
+      );
+      if (codexSubmit2.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(textOf(codexSubmit2.command.input)).toContain("Refactor the API");
+      expect(
+        codexSubmit2.command.input.filter(
+          (part) =>
+            part.type === "localFile" &&
+            part.name === "conversation-history.md",
+        ),
+      ).toHaveLength(1);
+      await reportQueuedCommandSuccess(harness, codexSubmit2, {
+        appliedAs: "new-turn",
+      });
+      const req2 = listEvents(harness.deps.db, {
+        threadId: claudeThreadId,
+        limit: 100,
+      })
+        .filter((row) => row.type === "client/turn/requested")
+        .at(-1)!;
+      const req2Id = (JSON.parse(req2.data) as { requestId: string }).requestId;
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t2"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t2"),
+                type: "turn/input/accepted",
+                clientRequestId: req2Id,
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: claudeThreadId,
+              event: {
+                threadId: claudeThreadId,
+                providerThreadId: "codex-import-1",
+                scope: turnScope("t2"),
+                type: "turn/completed",
+                status: "completed",
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+      expect(
+        pendingHarnessSwitchSeed(harness.deps.db, claudeThreadId),
+      ).toBeNull();
+
+      // Text-only Hermes import also retains its history seed after a failed unaccepted first start.
+      const hermesThread = getThread(harness.deps.db, hermesThreadId)!;
+      const hermesEnv = getEnvironment(
+        harness.deps.db,
+        hermesThread.environmentId!,
+      )!;
+      await sendThreadMessage(harness.deps, {
+        environment: hermesEnv,
+        payload: {
+          input: textInput("First Hermes attempt"),
+          mode: "start",
+          model: "default",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: hermesThread,
+        trigger: "user",
+      });
+      const hermesStart1 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" &&
+          command.threadId === hermesThreadId,
+      );
+      await reportQueuedCommandSuccess(harness, hermesStart1, {
+        providerThreadId: "hermes-1",
+      });
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: hermesThreadId,
+              event: {
+                threadId: hermesThreadId,
+                providerThreadId: "hermes-1",
+                scope: turnScope("h1"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: hermesThreadId,
+              event: {
+                threadId: hermesThreadId,
+                providerThreadId: "hermes-1",
+                scope: turnScope("h1"),
+                type: "turn/completed",
+                status: "failed",
+                error: { message: "Init error" },
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+      expect(
+        pendingHarnessSwitchSeed(harness.deps.db, hermesThreadId),
+      ).not.toBeNull();
+      await sendThreadMessage(harness.deps, {
+        environment: hermesEnv,
+        payload: {
+          input: textInput("Second Hermes attempt"),
+          mode: "start",
+          model: "default",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: getThread(harness.deps.db, hermesThreadId)!,
+        trigger: "user",
+      });
+      const hermesSubmit2 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" && command.threadId === hermesThreadId,
+      );
+      if (hermesSubmit2.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(textOf(hermesSubmit2.command.input)).toContain("Plan the deploy");
+      expect(
+        hermesSubmit2.command.input.filter(
+          (part) =>
+            part.type === "localFile" &&
+            part.name === "conversation-history.md",
+        ),
+      ).toHaveLength(1);
     });
   }, 60_000);
 });

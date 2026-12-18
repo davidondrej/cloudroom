@@ -1405,10 +1405,14 @@ class CloudServer {
     const catalog = await this.cloudCatalog();
     const providers = cloudProviders(Array.isArray(saved?.providers) ? saved.providers :
       await this.savedArray("/api/v1/system/providers"), catalog);
-    const defaultProvider = object(providers.find(p => object(p).id !== "uncensored")).id;
+    const defaultProvider = object(providers.find(p => { const id = object(p).id; return id !== "uncensored" && id !== "cloudroom-agent"; })).id;
     const provider = providerId || (typeof defaultProvider === "string" ? defaultProvider : "claude-code");
     const harness = provider === "acp-antigravity" ? "antigravity" : provider;
     const options = { permissionCeiling: "full", selectedOnlyModels: [], modelLoadError: null, ...saved, providers };
+    if (harness === "cloudroom-agent") {
+      const known = Array.isArray(saved?.models) ? saved.models : [];
+      return { ...options, models: known.length ? known : [{ id: "cloudroom/cloudroom-agent", model: "cloudroom/cloudroom-agent", displayName: "Cloudroom", description: "A mix of frontier models", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
+    }
     if (harness !== "codex" && harness !== "claude-code" && harness !== "antigravity" && harness !== "pi") return { models: [], ...options };
     const live = catalog[harness] ?? [];
     const known = Array.isArray(saved?.models) ? saved.models : [];

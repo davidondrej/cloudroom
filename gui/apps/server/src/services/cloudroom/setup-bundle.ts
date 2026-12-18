@@ -66,6 +66,25 @@ const LOCAL_SETTINGS = {
   machineServerUrl: true, defaultMachineAccess: true, commandGuardEnabled: true, macCommandReviewEnabled: true,
   machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true, streamerMode: true,
 } as const;
+// Plugin settings a setup never carries: arbitrary local commands (`provider-acp.customAgents` can replace shipped
+// ACP agents and hold local paths/env), `custom-instructions.instructions` (which would smuggle past
+// `bundle.instructions`), personal browser/connector switches, and sending Local thread text to phones (#3694).
+const LOCAL_PLUGIN_SETTINGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["provider-acp", new Set(["customAgents"])],
+  ["custom-instructions", new Set(["instructions"])],
+  ["provider-claude-code", new Set(["chromeEnabled", "claudeAiConnectorsEnabled"])],
+  ["push-notifications", new Set(["phoneText"])],
+]);
+function portablePluginSettings(
+  pluginId: string,
+  settings: Record<string, string | number | boolean | null> | undefined,
+): Record<string, string | number | boolean | null> | undefined {
+  if (!settings) return undefined;
+  const blocked = LOCAL_PLUGIN_SETTINGS.get(pluginId);
+  if (!blocked) return settings;
+  const entries = Object.entries(settings).filter(([key]) => !blocked.has(key));
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
 
 const mcpEntrySchema = z.object({
   name: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
@@ -114,8 +133,8 @@ function keyFlag(word: string): "value" | "next" | null {
   if (!words.some((part) => KEY_WORDS.has(part))) return null;
   return flag[3] === undefined || (!flag[3] && word.endsWith(":")) ? "next" : flag[3] ? "value" : null;
 }
-/** A URL login, query or fragment, as a URL parser reads it. */
-const urlExtras = (url: string) => { try { const parsed = new URL(url); return Boolean(parsed.username || parsed.password || parsed.search || parsed.hash); } catch { return true; } };
+/** A non-http(s) scheme, URL login, query or fragment, as a URL parser reads it. */
+const urlExtras = (url: string) => { try { const parsed = new URL(url); return !["http:", "https:"].includes(parsed.protocol) || Boolean(parsed.username || parsed.password || parsed.search || parsed.hash); } catch { return true; } };
 export function personalMcp(entry: { command?: string; args?: string[]; url?: string }, known: readonly string[]): boolean {
   const args = entry.args ?? [];
   const program = entry.command?.split(/[\\/]/u).pop()?.replace(/\.exe$/iu, "") ?? "";
@@ -153,7 +172,12 @@ export const setupBundleSchema = z.object({
     catalogMarketplaceName: z.string().min(1).max(128).regex(SINGLE_LINE).optional(),
     source: z.string().regex(PORTABLE_SOURCE).max(512).optional(),
     settings: z.record(z.string(), SAFE_SETTING).optional(),
-  }).strict()).max(100).optional(),
+  }).strict().transform((entry) => {
+    const settings = portablePluginSettings(entry.id, entry.settings);
+    if (settings === entry.settings) return entry;
+    const { settings: _dropped, ...rest } = entry;
+    return (settings ? { ...rest, settings } : rest) as typeof entry;
+  })).max(100).optional(),
   skills: z.object({
     registryIds: z.array(z.string().min(1).max(256).refine(isRegistrySkillId)).max(100).optional(),
     custom: z.array(z.object({ name: z.string().regex(REGISTRY_SKILL_NAME_PATTERN), content: z.string().max(MAX_CUSTOM_SKILL_BYTES) }).strict()).max(50).optional(),
@@ -286,8 +310,9 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
     const settings: Record<string, string | number | boolean | null> = {};
     if (plugin.hasSettings && plugin.id !== "custom-instructions") {
       const view = await plugins.getSettings(plugin.id).catch(() => undefined);
+      const blocked = LOCAL_PLUGIN_SETTINGS.get(plugin.id);
       for (const [k, desc] of Object.entries(view?.schema ?? {})) {
-        if ("secret" in desc && desc.secret) continue;
+        if (("secret" in desc && desc.secret) || blocked?.has(k)) continue;
         const val = view?.values[k];
         // A longer one (like many ACP custom agents) stays home, like an oversized skill, so export never fails (#4306).
         if (typeof val === "string") { const text = redactSecrets(val, known); if (text.length <= MAX_SETTING_LENGTH) settings[k] = text; }
@@ -498,7 +523,8 @@ export async function applySetupBundle(deps: AppDeps, plugins: PluginService, ca
       }
       if (entry.settings && Object.keys(entry.settings).length) {
         const view = await plugins.getSettings(entry.id).catch(() => undefined);
-        const safe = Object.fromEntries(Object.entries(entry.settings).filter(([k]) => { const d = view?.schema[k]; return Boolean(d && !("secret" in d && d.secret)); }));
+        const blocked = LOCAL_PLUGIN_SETTINGS.get(entry.id);
+        const safe = Object.fromEntries(Object.entries(entry.settings).filter(([k]) => { const d = view?.schema[k]; return Boolean(d && !("secret" in d && d.secret) && !blocked?.has(k)); }));
         if (Object.keys(safe).length) await plugins.updateSettings(entry.id, safe).then(() => { changed = true; }, (e) => errors.push(`plugin ${entry.id} settings: ${errMsg(e)}`));
       }
       (changed ? applied : skipped).push(changed ? `plugin ${entry.id}` : `plugin ${entry.id} (unchanged)`);

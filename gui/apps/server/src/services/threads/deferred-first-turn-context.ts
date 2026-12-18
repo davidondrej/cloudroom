@@ -12,7 +12,10 @@ import {
 } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
 import { parseStoredTurnRequestEvent } from "./thread-events.js";
-import { pendingHarnessSwitchSeed } from "./thread-transcript.js";
+import {
+  latestSessionResetSequence,
+  pendingHarnessSwitchSeed,
+} from "./thread-transcript.js";
 import {
   pendingOperationNote,
   pendingWorktreeMoveNote,
@@ -59,8 +62,17 @@ export function resolveDeferredFirstTurnContext(
   const threadId = thread.id;
   const cleared =
     getLatestCompletedThreadContextClearSequence(db, { threadId }) ?? 0;
+  const rawSpawnSeed = spawnSeedContext(db, threadId);
+  const spawnSeed =
+    rawSpawnSeed !== null &&
+    rawSpawnSeed.requestSequence > cleared &&
+    (rawSpawnSeed.retryChainRequestId === retryOfRequestId ||
+      rawSpawnSeed.requestSequence > latestSessionResetSequence(db, threadId))
+      ? rawSpawnSeed
+      : null;
+  const switchSeed = pendingHarnessSwitchSeed(db, threadId, cleared);
   const newest =
-    [spawnSeedContext(db, threadId), pendingHarnessSwitchSeed(db, threadId)]
+    [spawnSeed, switchSeed]
       .filter(
         (context): context is DeferredFirstTurnContext =>
           context !== null && context.requestSequence > cleared,
@@ -72,12 +84,14 @@ export function resolveDeferredFirstTurnContext(
     (newest?.carried || newest?.retryChainRequestId === retryOfRequestId)
       ? null
       : newest;
-  // A failed request that carried a note already holds it, in its retry's input or in the seed saved from it.
+  // A failed request that carried a note already holds it, in its retry's input or in the spawn seed saved from it.
+  const seedNoteChain =
+    seed === spawnSeed ? seed?.retryChainRequestId : undefined;
   const unsent = (note: DeferredFirstTurnContext | null) => {
     const carried = note?.retryChainRequestId;
     return note &&
       (carried === undefined ||
-        (carried !== retryOfRequestId && carried !== seed?.retryChainRequestId))
+        (carried !== retryOfRequestId && carried !== seedNoteChain))
       ? note
       : null;
   };
@@ -152,6 +166,46 @@ function spawnSeedContext(
   };
 }
 
+const HISTORY_SEED_FILE = "conversation-history.md";
+const HISTORY_SEED_MARKER = `The full conversation so far is in the attached ${HISTORY_SEED_FILE}:`;
+
+function isHistorySeedPair(
+  first: PromptInput | undefined,
+  second: PromptInput | undefined,
+): boolean {
+  return (
+    first?.type === "text" &&
+    first.visibility === "agent-only" &&
+    first.text.includes(HISTORY_SEED_MARKER) &&
+    second?.type === "localFile" &&
+    second.visibility === "agent-only" &&
+    second.name === HISTORY_SEED_FILE
+  );
+}
+
+export function hasHistorySeed(input: readonly PromptInput[]): boolean {
+  for (let index = 0; index + 1 < input.length; index += 1) {
+    if (isHistorySeedPair(input[index], input[index + 1])) return true;
+  }
+  return false;
+}
+
+/** Strips a superseded leading Cloudroom history seed before prepending a newer one (e.g. fresh-session retry). */
+export function stripLeadingHistorySeeds(input: PromptInput[]): PromptInput[] {
+  const kept: PromptInput[] = [];
+  let inLeadingAgentOnly = true;
+  for (let index = 0; index < input.length; index += 1) {
+    const current = input[index]!;
+    if (current.visibility !== "agent-only") inLeadingAgentOnly = false;
+    if (inLeadingAgentOnly && isHistorySeedPair(current, input[index + 1])) {
+      index += 1;
+      continue;
+    }
+    kept.push(current);
+  }
+  return kept;
+}
+
 export function prependDeferredFirstTurnContext(
   prompt: GroupedPrompt,
   context: DeferredFirstTurnContext | null,
@@ -167,12 +221,21 @@ export function prependDeferredFirstTurnContext(
   if (!context) {
     return prompt;
   }
+  const replaceHistorySeed = hasHistorySeed(context.input);
+  const input = replaceHistorySeed
+    ? stripLeadingHistorySeeds(prompt.input)
+    : prompt.input;
   return {
-    input: [...context.input, ...prompt.input],
+    input: [...context.input, ...input],
     ...(prompt.inputGroups !== undefined
       ? {
           inputGroups: [
-            [...context.input, ...prompt.inputGroups[0]!],
+            [
+              ...context.input,
+              ...(replaceHistorySeed
+                ? stripLeadingHistorySeeds(prompt.inputGroups[0]!)
+                : prompt.inputGroups[0]!),
+            ],
             ...prompt.inputGroups.slice(1),
           ],
         }

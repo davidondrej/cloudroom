@@ -18,10 +18,11 @@ function threadRow(skipId: string | null, fallback: HTMLElement): HTMLElement {
   return fallback;
 }
 
-/** The row can be pointed at. A collapsed sidebar keeps its width but is invisible and off-screen; phones have no room. */
+/** The row can be pointed at. A collapsed sidebar keeps its width but is invisible and off-screen; phones have no room.
+ *  A blocking dialog hides the app behind it (`aria-hidden`), so the tour waits its turn. */
 function shown(row: HTMLElement): boolean {
   const box = row.getBoundingClientRect();
-  return window.innerWidth >= 768 && box.width > 0 && box.right > 0 && row.closest("[inert]") === null && row.checkVisibility?.({ visibilityProperty: true }) !== false;
+  return window.innerWidth >= 768 && box.width > 0 && box.right > 0 && row.closest('[inert], [aria-hidden="true"]') === null && row.checkVisibility?.({ visibilityProperty: true }) !== false;
 }
 
 export function DirectorTour({ view, row, onTurnOn, onEnd }: { view: View; row: HTMLElement; onTurnOn(): Promise<void>; onEnd(): void }) {
@@ -41,7 +42,7 @@ export function DirectorTour({ view, row, onTurnOn, onEnd }: { view: View; row: 
     measure();
     // Opening or closing the sidebar flips its data-state, then slides it in or out.
     const observer = new MutationObserver(measure);
-    observer.observe(document.body, { attributes: true, attributeFilter: ["data-state"], subtree: true });
+    observer.observe(document.body, { attributes: true, attributeFilter: ["data-state", "aria-hidden"], subtree: true });
     const events = ["resize", "scroll", "transitionend"];
     for (const name of events) window.addEventListener(name, measure, true);
     return () => {
@@ -50,7 +51,12 @@ export function DirectorTour({ view, row, onTurnOn, onEnd }: { view: View; row: 
     };
   }, [step, row, view.threadId]);
   const visible = box !== null;
-  useEffect(() => main.current?.focus(), [step, visible]);
+  // The trial (docs/scopes/director.md#trial) shows the tour by itself, maybe mid-sentence: the first card never takes
+  // the keyboard from a text box, so a typed space or Enter can't click through to "Turn it on".
+  useEffect(() => {
+    const typing = document.activeElement instanceof HTMLElement && document.activeElement.matches("input, textarea, [contenteditable]:not([contenteditable=false])");
+    if (step > 0 || !typing) main.current?.focus();
+  }, [step, visible]);
   // Escape only ends a tour the user can see, and not while it is starting.
   useEffect(() => {
     if (!visible || busy) return;

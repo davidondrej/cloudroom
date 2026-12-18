@@ -238,6 +238,8 @@ export type LoopDialogLoop = {
   /** Two or more agents that take turns; `agent` is the first. */
   agents?: ExperimentalProviderModelPickerValue[];
   agentEditable: boolean;
+  /** Whether the loop can rotate across multiple agents (fresh-thread loops only); defaults to `agentEditable`. */
+  agentsEditable?: boolean;
   agentRouting?: ExperimentalProviderModelPickerRouting;
   /** Whether it falls back at its agent's plan limit. Omitted when it never can: agents that take turns, Jev, a script,
    *  or a one-time run in an existing thread. */
@@ -681,6 +683,7 @@ export function LoopDialog({
       ? undefined
       : fallbackAgents.find((each) => each.provider !== loop.agent?.providerId);
   const [savingPrompt, setSavingPrompt] = useState(false);
+  const [savingAgent, setSavingAgent] = useState(false);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
   const [seenPrompt, setSeenPrompt] = useState(loop.prompt);
   if (seenPrompt !== loop.prompt) {
@@ -743,13 +746,18 @@ export function LoopDialog({
 
   const apply = (changes: LoopDialogChanges, undo: () => void) =>
     void onSave(changes).then((saved) => saved || undo());
+  const canRotateAgents = loop.agentsEditable ?? loop.agentEditable;
   // One agent is the loop's agent; two or more take turns, one per run, in this order.
   const saveAgents = (next: ExperimentalProviderModelPickerValue[]) => {
+    if (savingAgent) return;
     const previous = agents;
     setAgents(next);
-    apply(next.length > 1 ? { agents: next } : { agent: next[0]! }, () =>
-      setAgents(previous),
-    );
+    setSavingAgent(true);
+    void onSave(next.length > 1 ? { agents: next } : { agent: next[0]! })
+      .then((saved) => {
+        if (!saved) setAgents(previous);
+      })
+      .finally(() => setSavingAgent(false));
   };
 
   const savePrompt = async () => {
@@ -1032,6 +1040,12 @@ export function LoopDialog({
                   </ReadOnlyValue>
                 ) : agents === null ? (
                   <ReadOnlyValue>Set by the loop</ReadOnlyValue>
+                ) : !loop.agentEditable ? (
+                  <ReadOnlyValue>
+                    <span className="truncate">
+                      {agents.map((each) => formatModelName(each.model)).join(" · ")}
+                    </span>
+                  </ReadOnlyValue>
                 ) : (
                   <div className="flex min-w-0 flex-col">
                     {agents.map((value, index) => (
@@ -1052,7 +1066,7 @@ export function LoopDialog({
                             : { routing: loop.agentRouting })}
                           allowProviderChange
                           {...(jevChoice ? { extraChoice: jevChoice } : {})}
-                          disabled={!loop.agentEditable}
+                          disabled={savingAgent}
                           className="h-6 max-w-full"
                         />
                         {agents.length > 1 && (
@@ -1062,11 +1076,12 @@ export function LoopDialog({
                                 next
                               </span>
                             )}
-                            {loop.agentEditable && (
+                            {canRotateAgents && (
                               <button
                                 type="button"
+                                disabled={savingAgent}
                                 aria-label="Remove this agent"
-                                className="rounded p-0.5 text-muted-foreground opacity-0 hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                                className="rounded p-0.5 text-muted-foreground opacity-0 hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-50"
                                 onClick={() =>
                                   saveAgents(agents.filter((_, at) => at !== index))
                                 }
@@ -1078,10 +1093,11 @@ export function LoopDialog({
                         )}
                       </div>
                     ))}
-                    {loop.agentEditable && agents.length < MAX_LOOP_AGENTS && (
+                    {canRotateAgents && agents.length < MAX_LOOP_AGENTS && (
                       <button
                         type="button"
-                        className="flex h-7 items-center gap-1.5 rounded-md px-1 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
+                        disabled={savingAgent}
+                        className="flex h-7 items-center gap-1.5 rounded-md px-1 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground disabled:opacity-50"
                         onClick={() => saveAgents([...agents, agents[agents.length - 1]!])}
                       >
                         <Icon name="Plus" className="size-3.5" aria-hidden />
@@ -1381,7 +1397,8 @@ export function CloudLoopDialog({
       ...(cloudAgentValues(automation)
         ? { agents: cloudAgentValues(automation) }
         : {}),
-      agentEditable: automation.new_thread === true,
+      agentEditable: !automation.jev_action,
+      agentsEditable: automation.new_thread === true,
       ...(automation.jev_action ||
       (automation.agents?.length ?? 0) > 1 ||
       !(automation.new_thread || automation.cron)
@@ -1478,6 +1495,7 @@ export function CloudLoopDialog({
           cloudChanges.model = changes.agent.model;
           if (changes.agent.reasoningLevel)
             cloudChanges.reasoning = changes.agent.reasoningLevel;
+          if (!automation.new_thread) cloudChanges.switch_thread = true;
         }
         return actions.onSave(automation, cloudChanges);
       }}

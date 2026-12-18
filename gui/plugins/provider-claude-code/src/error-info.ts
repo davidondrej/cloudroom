@@ -33,6 +33,9 @@ const CLAUDE_NETWORK_ERROR =
 const CLAUDE_CAPACITY_ERROR =
   /capacity|overloaded|saturated|temporarily limiting|high load|not your usage limit/i;
 
+export const requiresUsageCredits = (text: string) =>
+  /^\s*(?:API Error:\s*)?Fable \d+(?:\.\d+)* requires usage credits\./u.test(text);
+
 function getProviderErrorCategoryFromHttpStatus(
   httpStatusCode: number,
 ): ProviderErrorCategory {

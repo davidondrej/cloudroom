@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { useAtom, useAtomValue, useSetAtom } from "jotai";
+import { getDefaultStore, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import type { NativeSession } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -16,26 +16,31 @@ import { importProgressAtom, useImportSessions } from "@/hooks/queries/cloudroom
 import { useSidebarProjects } from "@/hooks/queries/sidebar-navigation-query";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { fetchWithAppSurface } from "@/lib/app-surface";
+import { isDocumentVisible, subscribeToDocumentVisibility } from "@/lib/document-visibility";
 import { useOnboardingOpen } from "@/lib/popups";
 import { getThreadRoutePath } from "@/lib/route-paths";
+import { sdk } from "@/lib/sdk";
 import { ghostRowsAtom, sidebarOrganizationModeAtom } from "./sidebarCollapsedAtoms";
 
 // Ghost chats (docs/scopes/ghost-chats.md): the empty part of a new user's sidebar shows their chats from other agent apps,
 // faded, with one button that imports them. The same spot helps them sign in. The server picks what to offer.
 type Ask = "import" | "connect";
 interface GhostChat { harness: NativeSession["harness"]; id: string; title: string; projectId: string | null; project: string }
-interface GhostAgent { id: string; name: string; ready: boolean; installed: boolean }
+interface GhostAgent { id: string; name: string; needs: "install" | "update" | "login" | null }
 type Offer = { ask: "import"; chats: GhostChat[] } | { ask: "connect"; choose: boolean; agents: GhostAgent[] };
 
-const PATH = "/api/v1/cloudroom/ghost-chats";
+const PATH = "/api/v1/cloudroom/ghost-chats", KEY = "cloudroom-ghost-chats";
 const ROW = 30, GROUP = 44, BUTTON = 64;
 const LABEL = "mb-1 flex h-6 items-center justify-between pl-2 text-xs text-muted-foreground";
 const ROW_CLASS = "flex h-(--room-sidebar-row-height) w-full items-center gap-1.5 rounded-md px-2 text-left text-sm text-sidebar-foreground";
 
-/** `turn` flips at each app start, so two open asks take turns. One install in five is held out, to measure the effect. */
+/** One install in five is held out, to measure the effect. */
 const savedAtom = atomWithStorage<{ closed: Ask[]; turn: boolean; heldOut: boolean }>(
   "cloudroom.ghostChats", { closed: [], turn: false, heldOut: Math.random() < 0.2 }, undefined, { getOnInit: true },
 );
+/** This file loads once per app start. Two open asks take turns by start, and closing one brings up the other only at the next. */
+const { closed, turn, heldOut } = getDefaultStore().get(savedAtom);
+getDefaultStore().set(savedAtom, (saved) => ({ ...saved, turn: !turn }));
 const reported = new Set<string>();
 
 function report(ask: Ask, action: "viewed" | "clicked" | "closed" | "done" | "held_out", agent?: string) {
@@ -84,26 +89,28 @@ function GhostRows({ chats, lit, open, className }: { chats: GhostChat[]; lit: s
   </div>;
 }
 
-/** Sits right after the thread list, in the same scroll area. */
+/** Sits right after the thread list, in the same scroll area. Not there during setup, which can change what to offer. */
 export function GhostChats() {
+  return useOnboardingOpen() ? null : <Ghosts />;
+}
+
+function Ghosts() {
   const root = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  const client = useQueryClient();
   const { localHostId } = useHostDaemon();
   const [saved, save] = useAtom(savedAtom);
-  // Read once: closing one ask must not bring up the other right away.
-  const [{ closed, turn, heldOut }] = useState(saved);
-  useEffect(() => save((current) => ({ ...current, turn: !turn })), [save, turn]);
-  const setupOpen = useOnboardingOpen();
   const byProject = useAtomValue(sidebarOrganizationModeAtom) === "project";
   const query = useQuery({
-    queryKey: ["cloudroom-ghost-chats", localHostId], enabled: localHostId !== null && byProject && !setupOpen, retry: false, staleTime: Infinity,
+    // gcTime 0: back from setup or Settings, it asks again instead of showing an old answer.
+    queryKey: [KEY, localHostId], enabled: localHostId !== null && byProject, retry: false, staleTime: 10_000, gcTime: 0,
     queryFn: async ({ signal }) => {
       const response = await fetchWithAppSurface(`${PATH}?${new URLSearchParams({ hostId: localHostId!, closed: closed.join(), turn: String(turn) })}`, { signal });
       if (!response.ok) throw new Error("Couldn't check for chats to import.");
       return await response.json() as Offer | null;
     },
   });
-  const offer = byProject && !setupOpen && query.data && !saved.closed.includes(query.data.ask) ? query.data : null;
+  const offer = byProject && query.data && !saved.closed.includes(query.data.ask) ? query.data : null;
   const free = useFreeHeight(root, offer !== null);
 
   // An imported chat is a real thread with the same title, and its new project has the same name.
@@ -119,18 +126,23 @@ export function GhostChats() {
     if (!visible || !ask || reported.has(ask)) return;
     reported.add(ask);
     report(ask, heldOut ? "held_out" : "viewed");
-  }, [visible, ask, heldOut]);
+  }, [visible, ask]);
+  // They may sign in somewhere else, so check again when they come back to the window.
+  useEffect(() => show && ask === "connect" ? subscribeToDocumentVisibility(() => {
+    if (isDocumentVisible()) void client.refetchQueries({ queryKey: [KEY], stale: true });
+  }) : undefined, [show, ask, client]);
 
   const progress = useAtomValue(importProgressAtom);
   const importSessions = useImportSessions();
-  const run = (sessions: GhostChat[], oneByOne: number) => importSessions.mutateAsync({ hostId: localHostId!, sessions: sessions.map(({ harness, id }) => ({ harness, id })), oneByOne });
-  const failed = (error: Error) => { appToast.error(error.message); };
-  const importAll = () => {
+  const run = async (sessions: GhostChat[], oneByOne: number) => {
     report("import", "clicked");
-    run(found, chats.length).then((result) => { reportImport(result); report("import", "done"); }, failed);
+    const result = await importSessions.mutateAsync({ hostId: localHostId!, sessions: sessions.map(({ harness, id }) => ({ harness, id })), oneByOne });
+    if (result.imported.length > 0) report("import", "done");
+    return result;
   };
+  const failed = (error: Error) => { appToast.error(error.message); };
+  const importAll = () => { run(found, chats.length).then(reportImport, failed); };
   const open = (chat: GhostChat) => {
-    report("import", "clicked");
     run([chat], 1).then(({ imported: [thread], skipped }) => {
       if (thread) void navigate(getThreadRoutePath(thread));
       else appToast.error(skipped[0]?.reason ?? "This chat is no longer on this computer.");
@@ -142,22 +154,30 @@ export function GhostChats() {
     const own = chats.filter((chat) => chat.projectId === projectId);
     return own.length > 0 ? <GhostRows chats={own} lit={lit} open={open} className="pt-0.5" /> : null;
   } } : null));
+  useEffect(() => () => setRows(null), [setRows]);
 
   const { busyJobKeys, startInstall } = useProviderCliInstallRunner();
-  const connect = ({ id, name, installed }: GhostAgent) => {
+  const connect = ({ id, name, needs }: GhostAgent) => {
     const works = async () => {
-      const next = (await query.refetch()).data;
-      const ready = next?.ask !== "connect" || next.agents.some((agent) => agent.id === id && agent.ready);
+      void query.refetch();
+      const ready = await sdk.system.providerStates({ hostId: localHostId!, providerId: id })
+        .then(({ providers }) => providers.some((agent) => agent.providerId === id && agent.status === "ready"), () => false);
       if (ready) report("connect", "done", id);
       return ready;
     };
     const signIn = () => window.dispatchEvent(new CustomEvent(PROVIDER_LOGIN_EVENT, { detail: { providerId: id, hostId: localHostId, onDone: () => void works() } }));
     report("connect", "clicked", id);
-    if (installed) signIn();
-    // The desktop app may have signed in already, so a fresh install can be ready at once.
-    else startInstall({ hostId: localHostId!, issue: missingProviderTarget({ id, displayName: name }), onInstalled: () => void works().then((ready) => ready || signIn()) });
+    if (needs === "install" || needs === "update") {
+      const target = missingProviderTarget({ id, displayName: name });
+      // It may be signed in already, from its desktop app or before the update.
+      startInstall({ hostId: localHostId!, issue: { ...target, action: { ...target.action, kind: needs } }, onInstalled: () => void works().then((ready) => ready || signIn()) });
+    } else signIn();
   };
   const installing = (id: string) => busyJobKeys.has(providerCliJobKey(localHostId ?? "", id));
+  const label = ({ id, needs }: GhostAgent, name = "") => {
+    const [todo, doing] = needs === "update" ? ["Update", "Updating"] : ["Connect", "Installing"];
+    return installing(id) ? `${doing}${name}…` : `${todo}${name}`;
+  };
   const close = (className: string) => (
     <button type="button" aria-label="Don't show this again" className={className}
       onClick={() => { save((current) => ({ ...current, closed: [...current.closed, ask!] })); report(ask!, "closed"); }}>
@@ -166,7 +186,7 @@ export function GhostChats() {
   );
 
   const running = progress && progress.total > 1 ? progress : null;
-  const next = agents.find((agent) => !agent.ready);
+  const next = agents.find((agent) => agent.needs);
   const choose = offer?.ask === "connect" && offer.choose;
   const groups = Map.groupBy(chats.filter((chat) => !chat.projectId), (chat) => chat.project);
   if (!offer && !running) return null;
@@ -180,11 +200,11 @@ export function GhostChats() {
       <div className="group/ghost grid gap-0.5 px-2">
         <div className={LABEL}>{choose ? <>Which one do you use?{close("grid size-6 place-items-center rounded-md opacity-0 group-hover/ghost:opacity-100 hover:bg-sidebar-accent focus-visible:opacity-100")}</> : "Agents"}</div>
         {agents.map((agent) => (
-          <div key={agent.id} className={cn(ROW_CLASS, !agent.ready && !choose && "opacity-40")}>
+          <div key={agent.id} className={cn(ROW_CLASS, agent.needs && !choose && "opacity-40")}>
             <AppLogo id={agent.id} className="size-3.5" />
             <span className="mr-auto truncate">{agent.name}</span>
-            {choose ? <Button size="sm" variant="secondary" className="h-6 px-2 text-xs" disabled={installing(agent.id)} onClick={() => connect(agent)}>{installing(agent.id) ? "Installing…" : "Connect"}</Button>
-              : agent.ready && <Icon name="Check" className="size-3.5 text-muted-foreground" aria-label="Connected" />}
+            {choose ? <Button size="sm" variant="secondary" className="h-6 px-2 text-xs" disabled={installing(agent.id)} onClick={() => connect(agent)}>{label(agent)}</Button>
+              : !agent.needs && <Icon name="Check" className="size-3.5 text-muted-foreground" aria-label="Connected" />}
           </div>
         ))}
       </div>
@@ -202,7 +222,7 @@ export function GhostChats() {
         <div className="group/ghost pointer-events-auto relative">
           <button type="button" disabled={progress !== null || (next && installing(next.id))} onClick={() => next ? connect(next) : importAll()}
             className="flex h-9 w-[212px] items-center justify-center gap-2 rounded-full bg-foreground text-[13px] font-medium text-background shadow-lg transition-colors enabled:hover:bg-primary enabled:hover:text-primary-foreground [&>span]:text-inherit!">
-            {next ? <><AppLogo id={next.id} className="size-4" />{installing(next.id) ? `Installing ${next.name}…` : `Connect ${next.name}`}</>
+            {next ? <><AppLogo id={next.id} className="size-4" />{label(next, ` ${next.name}`)}</>
               : <>{[...new Set(found.map((chat) => chat.harness))].slice(0, 3).map((id) => <AppLogo key={id} id={id} className="size-4" />)}Import {chatCount(found.length)}</>}
           </button>
           {close("absolute top-1.5 right-1.5 grid size-6 place-items-center rounded-full text-background/60 opacity-0 group-hover/ghost:opacity-100 hover:text-background focus-visible:opacity-100")}

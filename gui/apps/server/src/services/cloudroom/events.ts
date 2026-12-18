@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { fableCreditsTitle } from "@cloudroom/thread-view";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
 import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
@@ -18,15 +19,17 @@ import { binding, command, coreFailure, isRetryOfFirst, queuedPrompts, saveBindi
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
 // GUI provider ID → cloud core harness ID.
-export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" } as const;
+export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "cloudroom-agent": "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp" } as const;
 export type CloudProvider = keyof typeof CLOUD_HARNESSES;
 export const isCloudProvider = (id: string | undefined): id is CloudProvider => id !== undefined && Object.hasOwn(CLOUD_HARNESSES, id);
-export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero" };
-/** Uncensored runs on Core's Pi with its own provider (ADR 20261206-131201), so Pi's rules cover both. */
-export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" => id === "pi" || id === "uncensored";
+export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero", "acp-omp": "omp" };
+/** Uncensored and Cloudroom run on Core's Pi with their own providers, so Pi's rules cover all three. */
+export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" | "cloudroom-agent" => id === "pi" || id === "uncensored" || id === "cloudroom-agent";
 /** The app's agent for one of Core's harnesses. */
 export const appProvider = (harness: unknown, model?: string | null): CloudProvider | undefined =>
-  harness === "pi" && model?.startsWith("uncensored/") ? "uncensored" : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
+  harness === "pi" && model?.startsWith("uncensored/") ? "uncensored"
+  : harness === "pi" && model?.startsWith("cloudroom/") ? "cloudroom-agent"
+  : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
 /** Accept a GUI provider ID or Core's harness ID. Pi models can identify Uncensored. */
 export const normalizeCloudProvider = (
   id: string,
@@ -120,10 +123,16 @@ function switchContinuation(db: DbQueryConnection, threadId: string, provider: s
   const text = effectivePrompt(db, threadId, request.id).text;
   const core = request.id.startsWith("continue_");
   if (!provider || !(core || (typeof text === "string" && LIMIT_RESUME.test(text)))) return null;
-  const switched = cloudAccountSwitch(provider);
+  const switched = cloudAccountSwitch(provider, request.createdAt);
+  if (!switched) return null;
   const limit = db.select({ data: events.data, createdAt: events.createdAt }).from(events)
     .where(and(eq(events.threadId, threadId), eq(events.type, "system/error"))).orderBy(desc(events.sequence)).limit(1).get();
-  if (!switched || !limit?.data.includes(CORE_PLAN_LIMIT) || (!core && limit.createdAt > switched.at)) return null;
+  if (!limit || (!core && limit.createdAt > switched.at)) return null;
+  if (!limit.data.includes(CORE_PLAN_LIMIT)) {
+    const { message } = JSON.parse(limit.data);
+    if (provider !== "claude-code" || typeof message !== "string" ||
+        !fableCreditsTitle(message)) return null;
+  }
   return { provider, from: switched.from, to: switched.to };
 }
 
@@ -269,8 +278,11 @@ export function recordSaving(record: SessionRecord): "wait" | "now" | "alone" {
 export type EarlierSession = { session: string; after: number; nativeId: string | null; turnId: string | null; harness: string | null };
 /** The app's agent for a session, from its start receipt (Core names its own harness). */
 export function sessionHarness(records: readonly SessionRecord[]): string | null {
-  const start = records.find((record) => record.kind === "receipt" && (record.data as { command?: unknown }).command === "start")?.data as { input?: { harness?: unknown } } | undefined;
-  return appProvider(start?.input?.harness) ?? null;
+  const start = records.find((record) => record.kind === "receipt" && (record.data as { command?: unknown }).command === "start")?.data as { input?: { harness?: unknown; provider?: unknown; model?: unknown } } | undefined;
+  const model = typeof start?.input?.model === "string"
+    ? (typeof start?.input?.provider === "string" && !start.input.model.includes("/") ? `${start.input.provider}/${start.input.model}` : start.input.model)
+    : undefined;
+  return appProvider(start?.input?.harness, model) ?? null;
 }
 
 /** Saved history shown here (#237, App 4): never acted on, and its turns change no status or date and tell no plugin.

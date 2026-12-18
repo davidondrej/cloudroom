@@ -102,3 +102,94 @@ it("defaults Pi readiness budget to 100s and applies it to initial get_state wit
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("pairs agent_end with a delayed FD 3 agent-end-leaf before handling continuation agent_start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "room-pi-pipe-race-"));
+  const script = `
+    const { writeSync } = require("node:fs");
+    const sendFd3 = (obj) => writeSync(3, JSON.stringify(obj) + "\\n");
+    const sendOut = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+    sendFd3({ kind: "ready" });
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.type === "get_state") {
+          sendOut({ id: msg.id, type: "response", command: "get_state", success: true, data: { isStreaming: false, isCompacting: false } });
+        } else if (msg.type === "prompt") {
+          sendOut({ id: msg.id, type: "response", command: "prompt", success: true });
+          sendOut({ type: "agent_start" });
+          sendOut({
+            type: "agent_end",
+            messages: [{ role: "assistant", content: [{ type: "text", text: "Part 1" }], stopReason: "length", usage: { output: 16384 } }],
+          });
+          // Continuation starts on stdout BEFORE FD 3 delivers agent-end-leaf.
+          sendOut({ type: "agent_start" });
+          setTimeout(() => {
+            sendFd3({ kind: "agent-end-leaf", leafId: "leaf-1", continuing: true });
+            setTimeout(() => {
+              sendFd3({ kind: "agent-end-leaf", leafId: "leaf-2" });
+              sendOut({
+                type: "agent_end",
+                messages: [{ role: "assistant", content: [{ type: "text", text: "Part 2" }], stopReason: "stop", usage: { output: 20 } }],
+              });
+            }, 20);
+          }, 30);
+        }
+      }
+    });
+    process.stdin.on("end", () => process.exit(0));
+  `;
+  vi.stubEnv(PI_BRIDGE_COMMAND_ENV, process.execPath);
+  vi.stubEnv(PI_BRIDGE_ARGS_ENV, JSON.stringify(["-e", script, "--"]));
+  const events: Array<Record<string, unknown>> = [];
+  const session = new PiRpcSession(
+    {
+      cwd: dir,
+      sessionFilePath: join(dir, "session.jsonl"),
+      sessionDir: dir,
+      scratchDir: dir,
+      extensionPath: join(dir, "extension.mjs"),
+      recordThreadId: "thr_pipe_race",
+      noSession: true,
+    },
+    async () => ({ content: "", isError: true }),
+    (event) => events.push(event),
+    () => undefined,
+  );
+  try {
+    await session.start();
+    const dispatch = await session.prompt("hello");
+    const outcome = await dispatch.settled;
+    expect(outcome).toEqual({});
+    expect(events.map((e) => e.type)).toEqual([
+      "agent_start",
+      "agent_end",
+      "agent_start",
+      "agent_end",
+    ]);
+    expect(events[1]).toMatchObject({
+      type: "agent_end",
+      willRetry: true,
+      providerCheckpointId: "leaf-1",
+    });
+    expect(events[3]).toMatchObject({
+      type: "agent_end",
+      providerCheckpointId: "leaf-2",
+    });
+    expect(events[3]?.willRetry).toBeUndefined();
+    expect(
+      (session as unknown as { isProcessing: boolean }).isProcessing,
+    ).toBe(false);
+  } finally {
+    session.kill();
+    await session.waitForExit(2_000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

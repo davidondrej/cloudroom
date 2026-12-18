@@ -1,3 +1,4 @@
+import { resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import { cloudPromptLimit, feature, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -59,4 +60,11 @@ export function promptContext(rt: CloudRuntime, threadId: string, coreUrl: strin
     context = withCoach;
   }
   return context;
+}
+
+/** Claude Code's auto-compact window for a Cloud thread, when its Core takes one. */
+export async function autoCompactOption(rt: CloudRuntime, threadId: string, capabilities: { auto_compact_window?: boolean }, harness: string | undefined, model: string): Promise<{ auto_compact_window?: number }> {
+  if (!capabilities.auto_compact_window || harness !== "claude-code") return {};
+  const window = await resolveClaudeAutoCompactWindowForCloud(threadId, rt.host.getThread(threadId)?.projectId, model, (m, e, meta) => rt.host.warn(m, e, meta));
+  return window === undefined ? {} : { auto_compact_window: window };
 }

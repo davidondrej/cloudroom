@@ -22,32 +22,32 @@ export interface PluginMachineProviderBridge {
   readonly decisionTimeoutMs: number;
 }
 
-let bridge: PluginMachineProviderBridge | undefined;
+let activeBridge: PluginMachineProviderBridge | undefined;
 
 export function setPluginMachineProviderBridge(
   next: PluginMachineProviderBridge | undefined,
 ): void {
-  bridge = next;
+  activeBridge = next;
 }
 
 export function listMachineProviders(): PluginMachineProviderRecord[] {
-  return bridge?.listMachineProviders() ?? [];
+  return activeBridge ? activeBridge.listMachineProviders() : [];
 }
 
 export function getMachineProvider(
   id: string,
 ): PluginMachineProviderRecord | undefined {
-  return bridge?.getMachineProvider(id);
+  return activeBridge?.getMachineProvider(id);
 }
 
-export async function invokeMachineProvider<T>(
+export function invokeMachineProvider<T>(
   record: PluginMachineProviderRecord,
   label: string,
   run: () => Promise<T>,
 ): Promise<PluginHookInvocation<T>> {
-  return invokeBridgedProvider(bridge, record.pluginId, label, run);
+  return invokeBridgedProvider(activeBridge, record.pluginId, label, run);
 }
 
 export function machineProviderDecisionTimeoutMs(): number {
-  return bridge?.decisionTimeoutMs ?? DEFAULT_PLUGIN_HOOK_TIMEOUT_MS;
+  return activeBridge?.decisionTimeoutMs ?? DEFAULT_PLUGIN_HOOK_TIMEOUT_MS;
 }

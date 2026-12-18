@@ -9,7 +9,11 @@ import {
   updateQueuedThreadMessage,
 } from "@cloudroom/db";
 import {
+  THREAD_CONTEXT_CLEAR_OPERATION,
+  THREAD_EDIT_MESSAGE_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_IMPORT_OPERATION,
+  threadScope,
   turnScope,
   type ThreadQueuedMessage,
 } from "@cloudroom/domain";
@@ -27,15 +31,24 @@ import {
 import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-thread-events.js";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
+import { editThreadMessage } from "../../src/services/threads/thread-edit-message.js";
+import { createClientTurnRequestId } from "../../src/services/threads/thread-events.js";
+import { messagesSeed } from "../../src/services/threads/thread-harness-switch.js";
+import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import { queueParentSystemMessage } from "../../src/services/threads/parent-system-messages.js";
 import { requeueRefusedTurnRequest } from "../../src/services/threads/queue-waits.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
 import { toThreadQueuedMessage } from "../../src/services/threads/thread-queued-messages.js";
+import {
+  pendingHarnessSwitchSeed,
+  sessionMayHoldHistory,
+} from "../../src/services/threads/thread-transcript.js";
 import { buildTurnFailedEvent } from "../../src/services/threads/turn-failed.js";
 import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
 import {
   internalAuthHeaders,
+  reportQueuedCommandError,
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
@@ -2023,6 +2036,920 @@ describe("retrying a failed turn", () => {
             THREAD_HARNESS_SWITCH_OPERATION,
       );
       expect(compactSwitches).toHaveLength(0);
+    });
+  });
+
+  it("keeps a harness switch history seed across failed unaccepted starts, hides it while in flight, avoids duplicating accepted history, and auto-recovers an empty failed Codex session (#137)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-switch-seed-137",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: WORKSPACE_PATH,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: WORKSPACE_PATH,
+      });
+      const thread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+        providerId: "codex",
+        status: "idle",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "claude-prior-137",
+        threadId: thread.id,
+        inputText: "Earlier Claude question",
+        sequenceStart: 1,
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "claude-prior-137",
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "item/completed",
+        scope: turnScope("claude-turn-1"),
+        data: {
+          providerThreadId: "claude-prior-137",
+          item: {
+            id: "claude-item-1",
+            type: "agentMessage",
+            text: "Earlier Claude reply",
+          },
+        },
+      });
+      const seed = await messagesSeed(
+        harness.deps.config.dataDir,
+        project.id,
+        [
+          { role: "user", text: "Earlier Claude question" },
+          { role: "agent", text: "Earlier Claude reply" },
+        ],
+        "[Cloudroom] The user switched this thread from claude-code to codex.",
+      );
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "op-switch-137",
+          status: "completed",
+          message: "Switched from claude-code to codex.",
+          metadata: { from: "claude-code", to: "codex", seed },
+        },
+      });
+      const postEvents = (envelopes: HostDaemonEventEnvelope[]) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents(envelopes),
+          }),
+        });
+      const countHistoryFiles = (
+        blocks: readonly { type?: string; name?: string }[],
+      ) =>
+        blocks.filter(
+          (block) =>
+            block.type === "localFile" &&
+            block.name === "conversation-history.md",
+        ).length;
+
+      const sent = await harness.app.request(
+        `/api/v1/threads/${thread.id}/send`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            input: textInput("First try"),
+            mode: "auto",
+            model: "gpt-5",
+            permissionMode: "full",
+            reasoningLevel: "medium",
+            serviceTier: "default",
+          }),
+        },
+      );
+      expect(sent.status, await sent.clone().text()).toBe(200);
+      const start1 = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" && command.threadId === thread.id,
+      );
+      if (start1.command.type !== "thread.start") {
+        throw new Error("Expected thread.start");
+      }
+      expect(countHistoryFiles(start1.command.input)).toBe(1);
+      await reportQueuedCommandSuccess(harness, start1, {
+        providerThreadId: "codex-137-1",
+      });
+
+      // While turn-1 is in flight, the seed must stay hidden so steers/sends never duplicate it.
+      const startedRes = await postEvents([
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "codex-137-1",
+            scope: turnScope("turn-1"),
+            type: "turn/started",
+          },
+        } as HostDaemonEventEnvelope,
+      ]);
+      expect(startedRes.status).toBe(200);
+      expect(pendingHarnessSwitchSeed(harness.db, thread.id)).toBeNull();
+
+      // When turn-1 fails before acceptance, the seed stays pending for new sends and does not duplicate on retry.
+      const failed1Res = await postEvents([
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "codex-137-1",
+            scope: turnScope("turn-1"),
+            type: "turn/completed",
+            status: "failed",
+            error: { message: "Auth failed" },
+          },
+        } as HostDaemonEventEnvelope,
+      ]);
+      expect(failed1Res.status).toBe(200);
+      const req1 = lastTurnRequest(harness, thread.id);
+      expect(
+        pendingHarnessSwitchSeed(harness.db, thread.id)?.retryChainRequestId,
+      ).toBe(req1.requestId);
+
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, thread.id),
+        request: { turnRequestId: null, sendAt: null, reason: "Retry" },
+      });
+      const retry1Cmd = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" && command.threadId === thread.id,
+      );
+      if (retry1Cmd.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(countHistoryFiles(retry1Cmd.command.input)).toBe(1);
+      await reportQueuedCommandSuccess(harness, retry1Cmd, {
+        appliedAs: "new-turn",
+      });
+      const req2 = lastTurnRequest(harness, thread.id);
+
+      // Once Codex accepts the seed-carrying retry and then fails empty (401), do not duplicate on same session,
+      // and allow automatic fresh-session recovery on "no rollout found".
+      const acceptedFailRes = await postEvents([
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "codex-137-1",
+            scope: turnScope("turn-2"),
+            type: "turn/started",
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "codex-137-1",
+            scope: turnScope("turn-2"),
+            type: "turn/input/accepted",
+            clientRequestId: req2.requestId,
+          },
+        } as HostDaemonEventEnvelope,
+        {
+          threadId: thread.id,
+          event: {
+            threadId: thread.id,
+            providerThreadId: "codex-137-1",
+            scope: turnScope("turn-2"),
+            type: "turn/completed",
+            status: "failed",
+            error: { message: "401 Unauthorized" },
+          },
+        } as HostDaemonEventEnvelope,
+      ]);
+      expect(acceptedFailRes.status).toBe(200);
+      expect(pendingHarnessSwitchSeed(harness.db, thread.id)).toBeNull();
+      expect(sessionMayHoldHistory(harness.db, thread, "codex-137-1")).toBe(
+        false,
+      );
+
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, thread.id),
+        request: { turnRequestId: null, sendAt: null, reason: "Retry" },
+      });
+      const retry2Cmd = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" && command.threadId === thread.id,
+      );
+      if (retry2Cmd.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(countHistoryFiles(retry2Cmd.command.input)).toBe(0);
+      await reportQueuedCommandError(harness, retry2Cmd, {
+        errorCode: "provider_error",
+        errorMessage: "no rollout found for thread id codex-137-1",
+      });
+
+      const freshStart = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" && command.threadId === thread.id,
+      );
+      if (freshStart.command.type !== "thread.start") {
+        throw new Error("Expected fresh thread.start");
+      }
+      expect(countHistoryFiles(freshStart.command.input)).toBe(1);
+      expect(
+        freshStart.command.input
+          .filter((block) => block.type === "text")
+          .map((block) => block.text)
+          .join("\n"),
+      ).toContain("Earlier Claude question");
+
+      // Conservative guard: once a failed turn recorded an item, sessionMayHoldHistory stays true.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "codex-137-2",
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "turn/started",
+        scope: turnScope("turn-3"),
+        data: { providerThreadId: "codex-137-2" },
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "codex-137-2",
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "item/completed",
+        scope: turnScope("turn-3"),
+        data: {
+          providerThreadId: "codex-137-2",
+          item: { id: "item-1", type: "agentMessage", text: "Partial work" },
+        },
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "codex-137-2",
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "turn/completed",
+        scope: turnScope("turn-3"),
+        data: {
+          providerThreadId: "codex-137-2",
+          status: "failed",
+        },
+      });
+      expect(sessionMayHoldHistory(harness.db, thread, "codex-137-2")).toBe(
+        true,
+      );
+    });
+  });
+
+  it("never resurrects a superseded history seed after a context clear or a newer switch (#137)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-switch-reset-137",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: WORKSPACE_PATH,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: WORKSPACE_PATH,
+      });
+      const seed = await messagesSeed(
+        harness.deps.config.dataDir,
+        project.id,
+        [{ role: "user", text: "Stale pre-reset history" }],
+        "[Cloudroom] The user switched this thread from claude-code to codex.",
+      );
+      const makeFailedSeededThread = async () => {
+        const thread = seedThread(harness.deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+          providerId: "codex",
+          status: "idle",
+        });
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          sequence: 1,
+          type: "system/operation",
+          scope: threadScope(),
+          data: {
+            operation: THREAD_HARNESS_SWITCH_OPERATION,
+            operationId: `op-sw-${thread.id}`,
+            status: "completed",
+            message: "Switched.",
+            metadata: { from: "claude-code", to: "codex", seed },
+          },
+        });
+        const res = await harness.app.request(
+          `/api/v1/threads/${thread.id}/send`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              input: textInput("Prompt before reset"),
+              mode: "auto",
+              model: "gpt-5",
+              permissionMode: "full",
+              reasoningLevel: "medium",
+              serviceTier: "default",
+            }),
+          },
+        );
+        expect(res.status, await res.clone().text()).toBe(200);
+        const start = await waitForQueuedCommand(
+          harness,
+          ({ command }) =>
+            command.type === "thread.start" && command.threadId === thread.id,
+        );
+        await reportQueuedCommandError(harness, start, {
+          errorCode: "provider_error",
+          errorMessage: "start failed",
+        });
+        failThread(harness, thread.id);
+        return thread;
+      };
+
+      // Case 1: Context clear invalidates pending seed and strips it on retry.
+      const clearedThread = await makeFailedSeededThread();
+      seedEvent(harness.deps, {
+        threadId: clearedThread.id,
+        environmentId: environment.id,
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: clearedThread.id }) +
+          1,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_CONTEXT_CLEAR_OPERATION,
+          operationId: "op-clear-137",
+          status: "completed",
+          message: "Cleared context.",
+        },
+      });
+      expect(pendingHarnessSwitchSeed(harness.db, clearedThread.id)).toBeNull();
+      expect(
+        resolveDeferredFirstTurnContext(harness.db, clearedThread),
+      ).toBeNull();
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, clearedThread.id),
+        request: { turnRequestId: null, sendAt: null, reason: "Retry" },
+      });
+      const clearedRetry = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" &&
+          command.threadId === clearedThread.id,
+      );
+      if (clearedRetry.command.type !== "thread.start") {
+        throw new Error("Expected thread.start");
+      }
+      expect(
+        clearedRetry.command.input.some(
+          (block) =>
+            block.type === "localFile" &&
+            block.name === "conversation-history.md",
+        ),
+      ).toBe(false);
+      expect(
+        clearedRetry.command.input
+          .filter((block) => block.type === "text")
+          .map((block) => block.text),
+      ).toEqual(["Prompt before reset"]);
+
+      // Case 2: A newer empty switch blocks spawnSeedContext resurrection and strips old seed on retry.
+      const reswitchedThread = await makeFailedSeededThread();
+      seedEvent(harness.deps, {
+        threadId: reswitchedThread.id,
+        environmentId: environment.id,
+        sequence:
+          getLatestThreadSequence(harness.db, {
+            threadId: reswitchedThread.id,
+          }) + 1,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "op-reswitch-empty-137",
+          status: "completed",
+          message: "Switched again.",
+          metadata: { from: "codex", to: "codex", seed: [] },
+        },
+      });
+      expect(
+        resolveDeferredFirstTurnContext(harness.db, reswitchedThread),
+      ).toBeNull();
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, reswitchedThread.id),
+        request: { turnRequestId: null, sendAt: null, reason: "Retry" },
+      });
+      const reswitchedRetry = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" &&
+          command.threadId === reswitchedThread.id,
+      );
+      if (reswitchedRetry.command.type !== "thread.start") {
+        throw new Error("Expected thread.start");
+      }
+      expect(
+        reswitchedRetry.command.input.some(
+          (block) =>
+            block.type === "localFile" &&
+            block.name === "conversation-history.md",
+        ),
+      ).toBe(false);
+      expect(
+        reswitchedRetry.command.input
+          .filter((block) => block.type === "text")
+          .map((block) => block.text),
+      ).toEqual(["Prompt before reset"]);
+    });
+  });
+
+  it("skips extra session-reset operation scans on plain sends and plain retries (#137)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedFailableThread(harness, "host-plain-sql-137");
+      const client = (
+        harness.db as unknown as {
+          $client: { prepare: (...args: unknown[]) => unknown };
+        }
+      ).$client;
+      const origPrepare = client.prepare.bind(client);
+      let resetScans = 0;
+      let opScans = 0;
+      client.prepare = ((sqlText: string, ...rest: unknown[]) => {
+        if (typeof sqlText === "string" && sqlText.includes("$.operation")) {
+          opScans += 1;
+          if (
+            sqlText.includes("$.status") &&
+            sqlText.includes(" in (") &&
+            !sqlText.includes(" or ")
+          ) {
+            resetScans += 1;
+          }
+        }
+        return origPrepare(sqlText, ...rest);
+      }) as typeof client.prepare;
+
+      try {
+        resolveDeferredFirstTurnContext(harness.db, thread);
+        expect(resetScans).toBe(0);
+        expect(opScans).toBe(4);
+
+        failThread(harness, thread.id);
+        resetScans = 0;
+        await retryFailedTurn(harness.deps, {
+          thread: requireThread(harness, thread.id),
+          request: { turnRequestId: null, sendAt: null, reason: "Retry" },
+        });
+        expect(resetScans).toBe(0);
+
+        const retry1 = await waitForQueuedCommand(
+          harness,
+          ({ command }) =>
+            command.type === "turn.submit" && command.threadId === thread.id,
+        );
+        await reportQueuedCommandError(harness, retry1, {
+          errorCode: "provider_error",
+          errorMessage: "transient error",
+        });
+        failThread(harness, thread.id);
+        resetScans = 0;
+        await retryFailedTurn(harness.deps, {
+          thread: requireThread(harness, thread.id),
+          request: { turnRequestId: null, sendAt: null, reason: "Retry 2" },
+        });
+        expect(resetScans).toBe(0);
+      } finally {
+        client.prepare = origPrepare;
+      }
+    });
+  });
+
+  it("supersedes prior switch/import seeds after a completed non-native message edit while preserving native edit fork history (#137)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-edit-seed-137",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: WORKSPACE_PATH,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: WORKSPACE_PATH,
+      });
+      const postEvents = (envelopes: HostDaemonEventEnvelope[]) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents(envelopes),
+          }),
+        });
+      const countHistoryFiles = (
+        blocks: readonly { type?: string; name?: string }[],
+      ) =>
+        blocks.filter(
+          (block) =>
+            block.type === "localFile" &&
+            block.name === "conversation-history.md",
+        ).length;
+      const textOf = (blocks: readonly { type?: string; text?: string }[]) =>
+        blocks
+          .filter((block) => block.type === "text")
+          .map((block) => block.text ?? "")
+          .join("\n");
+
+      const setupEditedThread = async (
+        tag: string,
+        operation:
+          | typeof THREAD_HARNESS_SWITCH_OPERATION
+          | typeof THREAD_IMPORT_OPERATION,
+      ) => {
+        const thread = seedThread(harness.deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+          providerId: "acp-cursor",
+          status: "idle",
+        });
+        const priorProviderThreadId =
+          operation === THREAD_HARNESS_SWITCH_OPERATION ? `prior-${tag}` : null;
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: priorProviderThreadId,
+          sequence: 1,
+          type: "client/turn/requested",
+          scope: threadScope(),
+          data: {
+            direction: "outbound",
+            requestId: createClientTurnRequestId(),
+            source: "tell",
+            initiator: "user",
+            senderThreadId: null,
+            input: textInput("Prior question"),
+            target: { kind: "new-turn" },
+            request: { method: "turn/start", params: {} },
+            execution: {
+              source: "client/turn/requested",
+              model: "default",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+            },
+          },
+        });
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: priorProviderThreadId,
+          sequence: 2,
+          type: "item/completed",
+          scope: turnScope(`prior-turn-${tag}`),
+          data: {
+            providerThreadId: priorProviderThreadId ?? `imported-${tag}`,
+            item: {
+              id: `prior-item-${tag}`,
+              type: "agentMessage",
+              text: "Prior reply",
+            },
+          },
+        });
+        const priorSeed = await messagesSeed(
+          harness.deps.config.dataDir,
+          project.id,
+          [
+            { role: "user", text: "Prior question" },
+            { role: "agent", text: "Prior reply" },
+          ],
+          operation === THREAD_HARNESS_SWITCH_OPERATION
+            ? "[Cloudroom] The user switched this thread from claude-code to acp-cursor."
+            : "[Cloudroom] This chat was imported from Hermes Agent as text only.",
+        );
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          sequence:
+            getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+          type: "system/operation",
+          scope: threadScope(),
+          data: {
+            operation,
+            operationId: `op-seed-${tag}`,
+            status: "completed",
+            message: "Seeded.",
+            metadata:
+              operation === THREAD_HARNESS_SWITCH_OPERATION
+                ? { from: "claude-code", to: "acp-cursor", seed: priorSeed }
+                : { seed: priorSeed },
+          },
+        });
+
+        await sendThreadMessage(harness.deps, {
+          environment,
+          payload: {
+            input: textInput("First turn"),
+            mode: "start",
+            model: "default",
+            permissionMode: "full",
+            reasoningLevel: "medium",
+            serviceTier: "default",
+          },
+          thread: requireThread(harness, thread.id),
+          trigger: "user",
+        });
+        const start1 = await waitForQueuedCommand(
+          harness,
+          ({ command }) =>
+            command.type === "thread.start" && command.threadId === thread.id,
+        );
+        await reportQueuedCommandSuccess(harness, start1, {
+          providerThreadId: `cursor-1-${tag}`,
+        });
+        const req1Row = listEvents(harness.db, {
+          threadId: thread.id,
+          limit: 100,
+        })
+          .filter((row) => row.type === "client/turn/requested")
+          .at(-1)!;
+        const req1Id = (JSON.parse(req1Row.data) as { requestId: string })
+          .requestId;
+        expect(
+          (
+            await postEvents([
+              {
+                threadId: thread.id,
+                event: {
+                  threadId: thread.id,
+                  providerThreadId: `cursor-1-${tag}`,
+                  scope: turnScope(`t1-${tag}`),
+                  type: "turn/started",
+                },
+              } as HostDaemonEventEnvelope,
+              {
+                threadId: thread.id,
+                event: {
+                  threadId: thread.id,
+                  providerThreadId: `cursor-1-${tag}`,
+                  scope: turnScope(`t1-${tag}`),
+                  type: "turn/input/accepted",
+                  clientRequestId: req1Id,
+                },
+              } as HostDaemonEventEnvelope,
+              {
+                threadId: thread.id,
+                event: {
+                  threadId: thread.id,
+                  providerThreadId: `cursor-1-${tag}`,
+                  scope: turnScope(`t1-${tag}`),
+                  type: "item/completed",
+                  item: {
+                    id: `m1-${tag}`,
+                    type: "agentMessage",
+                    text: "First reply",
+                  },
+                },
+              } as HostDaemonEventEnvelope,
+              {
+                threadId: thread.id,
+                event: {
+                  threadId: thread.id,
+                  providerThreadId: `cursor-1-${tag}`,
+                  scope: turnScope(`t1-${tag}`),
+                  type: "turn/completed",
+                  status: "completed",
+                },
+              } as HostDaemonEventEnvelope,
+            ])
+          ).status,
+        ).toBe(200);
+
+        await editThreadMessage(harness.deps, {
+          environment,
+          thread: requireThread(harness, thread.id),
+          payload: {
+            operationId: `edit-op-${tag}`,
+            expectedRequestSequence: req1Row.sequence,
+            input: textInput("Edited turn"),
+          },
+        });
+        const editStart = await waitForQueuedCommand(
+          harness,
+          ({ command }) =>
+            command.type === "thread.start" && command.threadId === thread.id,
+        );
+        const editReq = lastTurnRequest(harness, thread.id);
+        return { threadId: thread.id, editStart, editReqId: editReq.requestId };
+      };
+
+      // Case 1 (switch): edited turn accepted then interrupted -> next send carries no obsolete switch history.
+      const interrupted = await setupEditedThread(
+        "sw-int",
+        THREAD_HARNESS_SWITCH_OPERATION,
+      );
+      await reportQueuedCommandSuccess(harness, interrupted.editStart, {
+        providerThreadId: "cursor-edit-int",
+      });
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: interrupted.threadId,
+              event: {
+                threadId: interrupted.threadId,
+                providerThreadId: "cursor-edit-int",
+                scope: turnScope("te-int"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: interrupted.threadId,
+              event: {
+                threadId: interrupted.threadId,
+                providerThreadId: "cursor-edit-int",
+                scope: turnScope("te-int"),
+                type: "turn/input/accepted",
+                clientRequestId: interrupted.editReqId,
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: interrupted.threadId,
+              event: {
+                threadId: interrupted.threadId,
+                providerThreadId: "cursor-edit-int",
+                scope: turnScope("te-int"),
+                type: "turn/completed",
+                status: "interrupted",
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+      expect(
+        pendingHarnessSwitchSeed(harness.db, interrupted.threadId),
+      ).toBeNull();
+      await sendThreadMessage(harness.deps, {
+        environment,
+        payload: {
+          input: textInput("Follow-up after stop"),
+          mode: "start",
+          model: "default",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: requireThread(harness, interrupted.threadId),
+        trigger: "user",
+      });
+      const followUp = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" &&
+          command.threadId === interrupted.threadId,
+      );
+      if (followUp.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(countHistoryFiles(followUp.command.input)).toBe(0);
+      expect(textOf(followUp.command.input)).not.toContain(
+        "switched this thread",
+      );
+
+      // Case 2 (text import): edited turn fails before acceptance -> retry keeps rewind seed, never obsolete import seed.
+      const failedEdit = await setupEditedThread(
+        "imp-fail",
+        THREAD_IMPORT_OPERATION,
+      );
+      await reportQueuedCommandSuccess(harness, failedEdit.editStart, {
+        providerThreadId: "cursor-edit-fail",
+      });
+      expect(
+        (
+          await postEvents([
+            {
+              threadId: failedEdit.threadId,
+              event: {
+                threadId: failedEdit.threadId,
+                providerThreadId: "cursor-edit-fail",
+                scope: turnScope("te-fail"),
+                type: "turn/started",
+              },
+            } as HostDaemonEventEnvelope,
+            {
+              threadId: failedEdit.threadId,
+              event: {
+                threadId: failedEdit.threadId,
+                providerThreadId: "cursor-edit-fail",
+                scope: turnScope("te-fail"),
+                type: "turn/completed",
+                status: "failed",
+                error: { message: "Auth error" },
+              },
+            } as HostDaemonEventEnvelope,
+          ])
+        ).status,
+      ).toBe(200);
+      expect(
+        pendingHarnessSwitchSeed(harness.db, failedEdit.threadId),
+      ).toBeNull();
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, failedEdit.threadId),
+        request: { turnRequestId: null, sendAt: null, reason: "Retry" },
+      });
+      const retryEdit = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "turn.submit" &&
+          command.threadId === failedEdit.threadId,
+      );
+      if (retryEdit.command.type !== "turn.submit") {
+        throw new Error("Expected turn.submit");
+      }
+      expect(countHistoryFiles(retryEdit.command.input)).toBe(1);
+      expect(textOf(retryEdit.command.input)).toContain(
+        "The user edited an earlier message",
+      );
+      expect(textOf(retryEdit.command.input)).not.toContain(
+        "imported from Hermes Agent",
+      );
+
+      // Case 3: Native edit fork's own replacementProviderThreadId is preserved in sessionMayHoldHistory,
+      // and cleared only by a later harness switch.
+      const nativeFork = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+        providerId: "codex",
+        status: "idle",
+      });
+      seedEvent(harness.deps, {
+        threadId: nativeFork.id,
+        environmentId: environment.id,
+        sequence: 1,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_EDIT_MESSAGE_OPERATION,
+          operationId: "op-native-edit-137",
+          status: "completed",
+          message: "Message edited",
+          metadata: {
+            cutoffSequence: 1,
+            oldMaxSequence: 1,
+            removedTurnId: "t1",
+            replacementProviderThreadId: "codex-staged-fork",
+            fingerprint: "fp-native-edit",
+            requestSequence: 2,
+          },
+        },
+      });
+      expect(
+        sessionMayHoldHistory(harness.db, nativeFork, "codex-fork-session"),
+      ).toBe(true);
+      seedEvent(harness.deps, {
+        threadId: nativeFork.id,
+        environmentId: environment.id,
+        sequence: 2,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "op-switch-after-edit-137",
+          status: "completed",
+          message: "Switched.",
+          metadata: { from: "codex", to: "codex", seed: [] },
+        },
+      });
+      expect(
+        sessionMayHoldHistory(harness.db, nativeFork, "codex-fresh-session"),
+      ).toBe(false);
     });
   });
 });

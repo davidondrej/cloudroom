@@ -34,7 +34,7 @@ import { availableModelFixture } from "../helpers/available-models.js";
 import { registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
 import { seedEnvironment, seedEvent, seedHostSession, seedPrimaryHost, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
 import { THREAD_HARNESS_SWITCH_OPERATION, threadScope, turnScope } from "@cloudroom/domain";
-import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands, threads } from "@cloudroom/db";
+import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands, threads, threadPluginMetadata } from "@cloudroom/db";
 
 /** The app tags each prompt, steer, edit and rewind with its install (#237): `tagged` names one, `untagged` reads one. */
 const untagged = (id: string | undefined) => id?.replace(/^app_[a-f0-9]{12}_/, "");
@@ -1288,6 +1288,10 @@ it.each<[string, string[]]>([["a Cloud loop's pick", ["SENTRY_TOKEN"]], ["a name
       // What its first wake sends as `from`, even after an app restart.
       expect(service.sandboxes.keySource(id)).toBe(run.id);
     }
+    // Only a child or fork the user made in the app marks its first message as theirs, so it may unlock on turn 1 (#5005).
+    const userChild = await service.create({ ...start, origin: "app", parentThreadId: shared.id, requestId: "user-child", originKind: null }, true);
+    const userFork = await service.create({ ...start, origin: "app", originKind: "fork", sourceThreadId: run.id, requestId: "user-fork" }, true);
+    expect([child, fork, userChild, userFork].map((made) => JSON.parse(command(harness.db, `first_${made.id}`)!.input).person)).toEqual([undefined, undefined, true, true]);
   } finally { service.stop(); await harness.cleanup(); }
 });
 
@@ -2832,18 +2836,43 @@ it("tells a Local parent once when its Cloud child hasn't started after 10 minut
       clock.mockRestore();
     };
     for (const after of [0, 9, 10, 20]) await deliver(after * 60_000);
-    expect(told.mock.calls).toEqual([[child.id, expect.stringContaining("can't start right now")]]);
+    expect(told.mock.calls).toEqual([[child.id, expect.stringContaining("can't start right now"), expect.any(Function)]]);
+    // An app restart forgets the in-memory clocks (#3574). A notice that never got queued is told again...
+    const restart = () => (service as unknown as { rt: { threads: Map<string, unknown> } }).rt.threads.clear();
+    restart();
+    for (const after of [21, 31]) await deliver(after * 60_000);
+    expect(told).toHaveBeenCalledTimes(2);
+    // ...one that did is not, for the same start; a fresh start ID waits a fresh 10 minutes.
+    told.mock.calls[1]![2]();
+    restart();
+    for (const after of [32, 42]) await deliver(after * 60_000);
+    expect(told).toHaveBeenCalledTimes(2);
+    harness.db.update(cloudroomThreads).set({ startRequestId: `again_${child.id}` }).where(eq(cloudroomThreads.threadId, child.id)).run();
+    restart();
+    for (const after of [43, 53]) await deliver(after * 60_000);
+    expect(told).toHaveBeenCalledTimes(3);
     expect(command(harness.db, `first_${child.id}`)?.state).toBe("sending");
-    // A permanent refusal fails the start and says nothing more; a retry 31 minutes in waits a fresh 10 minutes.
+    // A permanent refusal fails the start and says nothing more; a retry waits a fresh 10 minutes.
     refuse = true;
-    await deliver(30 * 60_000);
+    await deliver(54 * 60_000);
     expect(command(harness.db, `first_${child.id}`)?.state).toBe("failed");
     refuse = false;
-    await deliver(31 * 60_000, true);
-    await deliver(40 * 60_000);
-    expect(told).toHaveBeenCalledTimes(1);
-    await deliver(41 * 60_000);
-    expect(told).toHaveBeenCalledTimes(2);
+    await deliver(55 * 60_000, true);
+    await deliver(64 * 60_000);
+    expect(told).toHaveBeenCalledTimes(3);
+    await deliver(65 * 60_000);
+    expect(told).toHaveBeenCalledTimes(4);
+    // The pre-retry notice's late ack saves nothing for the retried start...
+    told.mock.calls[2]![2]();
+    restart();
+    for (const after of [66, 76]) await deliver(after * 60_000);
+    expect(told).toHaveBeenCalledTimes(5);
+    // ...and an unreadable saved row tells, as before.
+    told.mock.calls[4]![2]();
+    harness.db.update(threadPluginMetadata).set({ metadataJson: "{" }).where(eq(threadPluginMetadata.threadId, child.id)).run();
+    restart();
+    for (const after of [77, 87]) await deliver(after * 60_000);
+    expect(told).toHaveBeenCalledTimes(6);
   } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
 });
 
@@ -2988,7 +3017,7 @@ it("rewinds a Cloud ACP turn without a saved checkpoint by falling back to turn/
   const service = cloudroom(harness.deps);
   const records: object[] = [];
   const streams = new Set<ServerResponse>();
-  const commands: { url?: string; request_id?: string; before?: string; replacement?: { request_id: string; text: string } }[] = [];
+  const commands: { url?: string; request_id?: string; before?: string; person?: unknown; replacement?: { request_id: string; text: string } }[] = [];
   const sid = "cr_acp_edit";
   const record = (kind: string, data: object) => {
     const value = { sequence: records.length + 1, timestamp_ms: 1700000000000 + records.length, session_id: sid, kind, data };
@@ -3015,7 +3044,7 @@ it("rewinds a Cloud ACP turn without a saved checkpoint by falling back to turn/
     }
     let text = ""; for await (const chunk of req) text += chunk;
     const body = text ? JSON.parse(text) : {};
-    commands.push({ url: req.url, ...body });
+    commands.push({ url: req.url, ...body, ...(req.headers["x-cloudroom-person"] ? { person: req.headers["x-cloudroom-person"] } : {}) });
     if (req.url === "/v1/sessions") {
       record("native_identity", { id: "agy-native-1" });
       record("state", { state: "idle" });
@@ -3049,6 +3078,9 @@ it("rewinds a Cloud ACP turn without a saved checkpoint by falling back to turn/
     const rewind = commands.find((item) => item.url?.endsWith("/rewind"))!;
     expect(rewind.before).toBe(`first_${thread.id}`);
     expect(rewind.replacement?.text).toBe("edited acp");
+    // The first message the user typed keeps its `first_` ID, with the app's mark that it is theirs (#5005); an edit's
+    // own `app_` ID needs none.
+    expect([commands.find((item) => item.request_id === `first_${thread.id}`)?.person, rewind.person]).toEqual(["1", undefined]);
     record("rewind", { id: "agy-native-2", request_id: rewind.request_id, before: rewind.before, replacement: { request_id: rewind.replacement!.request_id, input: rewind.replacement } });
     record("state", { state: "starting_turn", request_id: rewind.replacement!.request_id });
     record("state", { state: "idle" });

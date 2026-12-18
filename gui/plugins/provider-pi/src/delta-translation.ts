@@ -21,6 +21,7 @@ import {
   type ThreadDelta,
   type ThreadEventTokenUsageBreakdown,
 } from "@cloudroom/plugin-sdk/provider-bridge";
+import { isLocalPiModel } from "./bridge/room-pi-extension.js";
 import { toCanonicalPiModelId } from "./model-list.js";
 import { piVisibilityMetadata } from "./visibility.js";
 
@@ -686,9 +687,9 @@ export function createPiDeltaTranslator(
             message: parsed.data.aborted
               ? "Context compaction interrupted"
               : "Context compaction failed",
-            detail:
-              parsed.data.errorMessage ??
-              "Automatic context compaction was interrupted",
+            detail: parsed.data.errorMessage
+              ? formatCompactionErrorDetail(parsed.data.errorMessage)
+              : "Automatic context compaction was interrupted",
           },
         ];
       }
@@ -698,16 +699,20 @@ export function createPiDeltaTranslator(
         if (!piEvent.success) {
           return unexpectedSdkEventDeltas(event, context);
         }
+        // Consume the overflow-compaction marker on the exact agent_end it
+        // belongs to so a willRetry run never leaks it into the next run.
+        const overflowCompacted = overflowCompactionThreadIds.delete(
+          context?.threadId ?? "",
+        );
         const lastAssistant = findLastAssistantMessage(piEvent.data.messages);
         if (piEvent.data.recoveryError !== undefined) {
           // Pi gave up on the run: its overflow compaction failed (#1876).
-          overflowCompactionThreadIds.delete(context?.threadId ?? "");
           clearThreadToolShapes(context);
           return [
             {
               kind: "provider.error",
               message: "Context compaction failed",
-              detail: piEvent.data.recoveryError,
+              detail: formatCompactionErrorDetail(piEvent.data.recoveryError),
               settlesTurn: true,
             },
           ];
@@ -723,12 +728,16 @@ export function createPiDeltaTranslator(
               },
             ];
           }
-          return [];
+          // Close the streamed reply and record its usage before the
+          // continuation starts, so the next response does not overwrite it.
+          return buildAssistantEndDeltas(
+            lastAssistant,
+            context,
+            parentRefField,
+            cumulativeTokensByThreadId,
+            resolveModelContextWindow,
+          );
         }
-        // Pi cut this run short for its context overflow, not an output limit.
-        const overflowCompacted = overflowCompactionThreadIds.delete(
-          context?.threadId ?? "",
-        );
         if (lastAssistant && isPiAssistantError(lastAssistant)) {
           clearThreadToolShapes(context);
           return [
@@ -750,33 +759,17 @@ export function createPiDeltaTranslator(
           !overflowCompacted &&
           (lastAssistant.usage?.output ?? 0) > 0;
         clearThreadToolShapes(context);
-        const deltas: ThreadDelta[] = [];
         const text = lastAssistant
           ? extractAssistantText(lastAssistant)
           : undefined;
-        if (text) {
-          deltas.push({
-            kind: "item.textClose",
-            key: { channel: ASSISTANT_STREAM_KEY, ...parentRefField },
-            channel: "agentMessage",
-            text,
-          });
-        }
-        const usage = toAssistantUsageBreakdown(lastAssistant);
-        if (usage) {
-          const threadKey = context?.threadId ?? "";
-          const total = addTokenUsage(
-            cumulativeTokensByThreadId.get(threadKey) ?? ZERO_TOKEN_USAGE,
-            usage,
-          );
-          cumulativeTokensByThreadId.set(threadKey, total);
-          deltas.push({
-            kind: "usage",
-            total,
-            last: usage,
-            modelContextWindow: resolveModelContextWindow(lastAssistant),
-          });
-        }
+        const deltas = buildAssistantEndDeltas(
+          lastAssistant,
+          context,
+          parentRefField,
+          cumulativeTokensByThreadId,
+          resolveModelContextWindow,
+          text,
+        );
         if (hitOutputLimit) {
           const thinkingOnly =
             !text &&
@@ -788,14 +781,17 @@ export function createPiDeltaTranslator(
                   block.thinking.trim().length > 0,
               ),
             );
+          const subject = isLocalPiModel({ provider: lastAssistant?.provider })
+            ? "The local model"
+            : "The model";
           deltas.push({
             kind: "provider.error",
             message: thinkingOnly
               ? "Thinking used the full output limit"
               : "Output limit reached",
             detail: thinkingOnly
-              ? "The model spent its entire output budget thinking before answering. Try a simpler prompt or switch models."
-              : 'The model hit its output token limit before it finished. Send "continue" to resume.',
+              ? `${subject} spent its entire output budget thinking before answering. Try a simpler prompt or switch models.`
+              : `${subject} hit its output token limit before it finished. Send "continue" to resume.`,
             errorInfo: {
               category: "max-output-tokens",
               providerCode: null,
@@ -1117,6 +1113,47 @@ function extractPiCommandExecutionOutput(content: unknown): string | undefined {
 function extractPiToolProgressText(event: PiToolExecutionUpdateEvent): string {
   const text = extractResultText(event.partialResult).trim();
   return text.length > 0 ? text : `${event.toolName} progress update`;
+}
+
+function formatCompactionErrorDetail(detail: string): string {
+  return /compaction|context overflow/iu.test(detail)
+    ? detail
+    : `Context compaction failed: ${detail}`;
+}
+
+function buildAssistantEndDeltas(
+  lastAssistant: PiAssistantMessage | undefined,
+  context: PiDeltaTranslationContext | undefined,
+  parentRefField: { parentRef?: string },
+  cumulativeTokensByThreadId: Map<string, ThreadEventTokenUsageBreakdown>,
+  resolveModelContextWindow: PiModelContextWindowResolver,
+  extractedText = lastAssistant ? extractAssistantText(lastAssistant) : undefined,
+): ThreadDelta[] {
+  const deltas: ThreadDelta[] = [];
+  if (extractedText) {
+    deltas.push({
+      kind: "item.textClose",
+      key: { channel: ASSISTANT_STREAM_KEY, ...parentRefField },
+      channel: "agentMessage",
+      text: extractedText,
+    });
+  }
+  const usage = toAssistantUsageBreakdown(lastAssistant);
+  if (usage) {
+    const threadKey = context?.threadId ?? "";
+    const total = addTokenUsage(
+      cumulativeTokensByThreadId.get(threadKey) ?? ZERO_TOKEN_USAGE,
+      usage,
+    );
+    cumulativeTokensByThreadId.set(threadKey, total);
+    deltas.push({
+      kind: "usage",
+      total,
+      last: usage,
+      modelContextWindow: resolveModelContextWindow(lastAssistant),
+    });
+  }
+  return deltas;
 }
 
 function toAssistantUsageBreakdown(

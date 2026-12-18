@@ -1,5 +1,6 @@
-import type { Stats } from "node:fs";
+import { existsSync, type Stats } from "node:fs";
 import { stat } from "node:fs/promises";
+import { macAsksFirst } from "./local-repos.js";
 import type { Found, SessionHarness } from "./session-import.js";
 
 export interface FileScan {
@@ -7,7 +8,11 @@ export interface FileScan {
   ids?: Set<string>;
   signal?: AbortSignal;
   exclude(reason: string): null;
+  /** `folderExists`, for the chats' own folders. Never call it inside `scanFiles`' `read`: its answers are cached. */
+  exists(folder: string, look?: (folder: string) => boolean): boolean;
 }
+/** Until the user clicks Import, a folder macOS would ask about counts as there, without a look. */
+export const folderExists = (folder: string, clicked = false, look: (folder: string) => boolean = existsSync) => (!clicked && macAsksFirst(folder)) || look(folder);
 type FileChat = Found & { moved?: string; fromT3?: boolean };
 type Result = Omit<FileChat, "harness"> | string | null; // Strings explain exclusions to the CLI.
 type Entry = { stamp: string; result: Result };

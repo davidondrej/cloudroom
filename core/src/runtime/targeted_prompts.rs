@@ -37,6 +37,7 @@ fn canonical_harness(kind: Kind, provider: Option<&str>) -> &'static str {
         Kind::Antigravity => "antigravity",
         Kind::OpenClaw => "openclaw",
         Kind::AgentZero => "agent-zero",
+        Kind::Omp => "omp",
     }
 }
 

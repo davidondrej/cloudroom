@@ -30,7 +30,7 @@ function withDb<T>(path: string, read: (db: Database.Database) => T): T {
 
 const tableNames = (db: Database.Database) => new Set((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name));
 const columnNames = (db: Database.Database, table: string) => new Set((db.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((r) => r.name));
-const existingOrHome = (dir: string | null | undefined) => (dir && existsSync(dir) ? dir : homedir());
+const existingOrHome = (dir: string | null | undefined, { exists }: FileScan) => (dir && exists(dir) ? dir : homedir());
 
 function fileUriToPath(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
@@ -75,9 +75,9 @@ function buildTurns(rows: ChatRow[]): Turn[] {
 const antigravityDir = () => process.env.ANTIGRAVITY_CLI_DIR?.trim() || join(homedir(), ".gemini", "antigravity-cli");
 const cleanAntigravityUser = (raw: unknown) => textOf(raw)?.replace(/^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/i, "$1").trim() || null;
 
-function antigravityWorkspace(uris: unknown): string {
+function antigravityWorkspace(uris: unknown, { exists }: FileScan): string {
   const list = typeof uris === "string" ? parseLine(uris) : uris;
-  if (Array.isArray(list)) for (const uri of list) { const dir = fileUriToPath(uri); if (dir && existsSync(dir)) return dir; }
+  if (Array.isArray(list)) for (const uri of list) { const dir = fileUriToPath(uri); if (dir && exists(dir)) return dir; }
   return homedir();
 }
 
@@ -111,7 +111,7 @@ export async function antigravitySessions(options: FileScan): Promise<Found[]> {
     return {
       id: row.id,
       title: shorten(row.title?.trim() || row.preview?.trim() || cleanAntigravityUser(firstLine.content)!),
-      cwd: antigravityWorkspace(row.workspaces),
+      cwd: homedir(),
       updatedAt: toMs(row.updatedAt) ?? info.mtimeMs,
       path,
     };
@@ -122,7 +122,7 @@ export async function antigravitySessions(options: FileScan): Promise<Found[]> {
     if (row.title?.trim()) chat.title = shorten(row.title.trim());
     const at = toMs(row.updatedAt);
     if (at !== null) chat.updatedAt = at;
-    chat.cwd = antigravityWorkspace(row.workspaces);
+    chat.cwd = antigravityWorkspace(row.workspaces, options);
   }
   return chats;
 }
@@ -194,7 +194,7 @@ function opencodeDbSessions(dbPath: string, seen: Set<string>, options: FileScan
         if (OWN_PROMPT.test(first)) { options.exclude(SCRIPT); continue; }
         out.push({
           harness: "acp-opencode", id: row.id, title: shorten(opencodeAutoTitle(row.title) ? first : row.title!),
-          cwd: existingOrHome(row.cwd), updatedAt: toMs(row.updatedAt) ?? toMs(row.createdAt) ?? Date.now(),
+          cwd: existingOrHome(row.cwd, options), updatedAt: toMs(row.updatedAt) ?? toMs(row.createdAt) ?? Date.now(),
           path: dbPath, native: { harness: "acp-opencode", id: row.id, path: dbPath },
         });
       }
@@ -236,9 +236,9 @@ export async function opencodeSessions(options: FileScan): Promise<Found[]> {
     const first = (await opencodeLegacyTurns(storage, id))[0]?.text;
     if (!first) return EMPTY;
     if (OWN_PROMPT.test(first)) return SCRIPT;
-    return { id, title: shorten(opencodeAutoTitle(meta.title) ? first : meta.title), cwd: existingOrHome(typeof meta.directory === "string" ? meta.directory : null), updatedAt: toMs(meta.time?.updated) ?? toMs(meta.time?.created) ?? info.mtimeMs, path: join(storage, `${id}.legacy`), native: { harness: "acp-opencode", moved: true } };
+    return { id, title: shorten(opencodeAutoTitle(meta.title) ? first : meta.title), cwd: typeof meta.directory === "string" ? meta.directory : homedir(), updatedAt: toMs(meta.time?.updated) ?? toMs(meta.time?.created) ?? info.mtimeMs, path: join(storage, `${id}.legacy`), native: { harness: "acp-opencode", moved: true } };
   }, 4);
-  return [...out, ...legacy.filter((chat) => !seen.has(chat.id))];
+  return [...out, ...legacy.filter((chat) => !seen.has(chat.id)).map((chat) => ({ ...chat, cwd: existingOrHome(chat.cwd, options) }))];
 }
 
 async function opencodeTurns(path: string, id: string): Promise<Turn[]> {
@@ -285,7 +285,7 @@ function cleanCursorText(raw: string | null): string | null {
 
 function cursorWorkspaceHint(raw: string): string | null {
   const dir = /Workspace Path:\s*([^\r\n]+)/i.exec(raw)?.[1]?.trim();
-  return dir && isAbsolute(dir) && existsSync(dir) ? dir : null;
+  return dir && isAbsolute(dir) ? dir : null;
 }
 
 function protoFields(buf: Buffer): { num: number; wire: number; val: Buffer | number }[] {
@@ -465,7 +465,7 @@ export async function cursorSessions(options: FileScan): Promise<Found[]> {
             if (folder && !wsMap.has(id)) wsMap.set(id, folder);
             if (!Array.isArray(entry[convField]) || !entry[convField].length) continue;
             const msgs = cursorIdeMessages(entry[convField]), first = msgs.find((m) => m.role === "user" && m.text)?.text;
-            if (first) keep({ harness: "acp-cursor", id, title: shorten(entry.name || entry.title || first), cwd: existingOrHome(folder), updatedAt: toMs(entry.lastUpdatedAt ?? entry.createdAt) ?? msgs.at(-1)?.at ?? Date.now(), path: dbPath });
+            if (first) keep({ harness: "acp-cursor", id, title: shorten(entry.name || entry.title || first), cwd: existingOrHome(folder, options), updatedAt: toMs(entry.lastUpdatedAt ?? entry.createdAt) ?? msgs.at(-1)?.at ?? Date.now(), path: dbPath });
           }
         }
       });
@@ -501,7 +501,7 @@ export async function cursorSessions(options: FileScan): Promise<Found[]> {
             if (!first && Array.isArray(full?.conversation)) first = cursorIdeMessages(full.conversation).find((m) => m.role === "user" && m.text)?.text ?? null;
           }
           if (!first) { options.exclude(EMPTY); continue; }
-          keep({ harness: "acp-cursor", id, title: shorten(row.name?.trim() || first), cwd: existingOrHome(wsMap.get(id)), updatedAt: toMs(row.lastUpdatedAt) ?? toMs(row.createdAt) ?? statSync(globalDb).mtimeMs, path: globalDb });
+          keep({ harness: "acp-cursor", id, title: shorten(row.name?.trim() || first), cwd: existingOrHome(wsMap.get(id), options), updatedAt: toMs(row.lastUpdatedAt) ?? toMs(row.createdAt) ?? statSync(globalDb).mtimeMs, path: globalDb });
         }
       });
     } catch { /* ignore unreadable global DB */ }
@@ -525,8 +525,8 @@ export async function cursorSessions(options: FileScan): Promise<Found[]> {
       first = cleanCursorText(raw);
       if (first) break;
     }
-    return first ? { id, title: shorten(first), cwd: existingOrHome(cwd), updatedAt: info.mtimeMs, path } : EMPTY;
-  }, 4)) keep(session);
+    return first ? { id, title: shorten(first), cwd: cwd ?? homedir(), updatedAt: info.mtimeMs, path } : EMPTY;
+  }, 4)) keep({ ...session, cwd: existingOrHome(session.cwd, options) });
 
   // D. Cursor CLI store.db (~/.cursor/chats/**/store.db — skips ~/.cursor/acp-sessions/)
   const chatsRoot = join(cfg, "chats");
@@ -540,7 +540,7 @@ export async function cursorSessions(options: FileScan): Promise<Found[]> {
       const first = parsed.rows.find((r) => r.role === "user" && r.text)?.text;
       if (!first) { options.exclude(EMPTY); continue; }
       const name = typeof parsed.meta.name === "string" && parsed.meta.name.trim() ? parsed.meta.name.trim() : first;
-      keep({ harness: "acp-cursor", id, title: shorten(name), cwd: existingOrHome(parsed.cwd), updatedAt: parsed.updatedAt ?? toMs(parsed.meta.createdAt) ?? statSync(dbPath).mtimeMs, path: dbPath });
+      keep({ harness: "acp-cursor", id, title: shorten(name), cwd: existingOrHome(parsed.cwd, options), updatedAt: parsed.updatedAt ?? toMs(parsed.meta.createdAt) ?? statSync(dbPath).mtimeMs, path: dbPath });
     } catch { /* skip unreadable store.db */ }
   }
 

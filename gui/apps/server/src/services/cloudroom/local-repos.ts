@@ -1,10 +1,12 @@
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 export interface LocalRepo { name: string; path: string; updatedAt: number; remote: string | null }
 
-export const MAC_PRIVACY_FOLDERS = new Set(["Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"]);
+const MAC_PRIVACY_FOLDERS = new Set(["Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"]);
+/** Whether macOS asks the user before an app looks in this folder. */
+export const macAsksFirst = (folder: string) => process.platform === "darwin" && (folder.startsWith("/Volumes/") || MAC_PRIVACY_FOLDERS.has(relative(homedir(), folder).split(sep)[0]!));
 const ROOTS = ["", "code", "Code", "Projects", "projects", "Developer", "dev", "src", "repos", "GitHub", "work"];
 /** Where Visual Studio and GitHub Desktop clone on Windows. A Mac asks before anything reads ~/Documents. */
 const WINDOWS_ROOTS: [string, string][] = process.platform === "win32" ? [["source", "repos"], ["Documents", "GitHub"]] : [];
