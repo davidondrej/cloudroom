@@ -364,13 +364,21 @@ async function runElectronBuilder(args, signingPlan, trustedSigningModule) {
   process.exitCode = 1;
 }
 
+// Core is built with the host Cargo toolchain, so package Electron for the same CPU.
+export function nativeLinuxArchFlag(arch = process.arch) {
+  if (arch === "arm64" || arch === "x64") return `--${arch}`;
+  throw new Error(`Unsupported Linux desktop architecture: ${arch}`);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const printConfig = args.includes(printConfigFlag);
   const adHoc = args.includes("--ad-hoc");
-  const electronBuilderArgs = args.filter(
-    (arg) => arg !== printConfigFlag && arg !== "--ad-hoc" && arg !== stampFlag,
-  );
+  const electronBuilderArgs = args
+    .map((arg) => (arg === "--native-linux" ? nativeLinuxArchFlag() : arg))
+    .filter(
+      (arg) => arg !== printConfigFlag && arg !== "--ad-hoc" && arg !== stampFlag,
+    );
   const windows = !electronBuilderArgs.includes("--win")
     ? false
     : electronBuilderArgs.includes("--mac") ? "with-mac" : "only";

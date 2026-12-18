@@ -2,13 +2,15 @@ import { access, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 export async function resolvePackagedAppBinary({
+  arch = process.arch,
   executableName,
   platform,
   productName,
   releaseDir,
 }) {
   if (platform === "linux") {
-    return join(releaseDir, "linux-unpacked", executableName);
+    const folder = arch === "arm64" ? "linux-arm64-unpacked" : "linux-unpacked";
+    return join(releaseDir, folder, executableName);
   }
   if (platform === "win32") {
     return join(releaseDir, "win-unpacked", `${productName}.exe`);

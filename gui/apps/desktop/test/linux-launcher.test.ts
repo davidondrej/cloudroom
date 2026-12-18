@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   chmod,
   mkdir,
@@ -64,4 +65,17 @@ describe("installLinuxLauncher", () => {
     );
     expect((await modeOf(join(root, "resources.pak"))).toString(8)).toBe("640");
   });
+});
+
+it.runIf(process.platform === "linux")("starts the Linux launcher with an empty PATH", async () => {
+  root = await mkdtemp(join(tmpdir(), "linux-launcher-"));
+  const binary = join(root, "gui-cloudroom");
+  await writeFile(binary, '#!/bin/bash\nprintf "%s" "$1:$PATH"\n', { mode: 0o755 });
+  await installLinuxLauncher(root, "gui-cloudroom");
+  expect(
+    execFileSync(binary, ["ok"], {
+      env: { PATH: "", ELECTRON_RUN_AS_NODE: "1" },
+      encoding: "utf8",
+    }),
+  ).toBe("ok:");
 });
