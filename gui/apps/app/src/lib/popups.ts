@@ -3,6 +3,7 @@ import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
 
 const ORDER = ["credits", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
@@ -75,6 +76,12 @@ function usePopupState() {
   });
 }
 
+/** Settings → Appearance → Tips and suggestions. Off: no pop-ups, cards above the chat input, top-right cards,
+ *  or update banners. Cloudroom updates still show in the sidebar Updates badge. */
+export function useTipsEnabled(): boolean {
+  return useSystemConfig().data?.generalSettings?.tipsEnabled ?? true;
+}
+
 // The cards above the chat input, most important first. Only the first one that wants to show does (ADR 20261111-222457).
 // The update card is a notice. The Cloud and star cards spend the account's weekly budget when they show. The skill
 // card shows only while that budget has a card left, and keeps its own limit of one a week (docs/scopes/skill-suggestions.md).
@@ -87,8 +94,9 @@ const cardRefusedAtom = atom(false);
 
 /** True when this card may show: nothing more important wants the space above the chat input.
  *  Pass null while this card is still loading what it needs to decide, so a less important card waits for it. */
-export function useCard(card: Card, wants: boolean | null): boolean {
+export function useCard(card: Card, asks: boolean | null): boolean {
   const [all, setAll] = useAtom(cardWantsAtom);
+  const wants = useTipsEnabled() ? asks : false;
   const holds = wants !== false;
   useEffect(() => {
     if (!holds) return;
@@ -130,7 +138,9 @@ export function useChecklistHides() {
 
 /** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), riding on the shared pop-up query. */
 export function usePlanLoopsPopup() {
-  const offer = usePopupState().data?.planLoops ?? null;
+  const tips = useTipsEnabled();
+  const planLoops = usePopupState().data?.planLoops ?? null;
+  const offer = tips ? planLoops : null;
   const client = useQueryClient();
   const save = useCallback(async (event: "enabled" | "skipped") => {
     client.setQueryData<State | null>(KEY, (current) => current && { ...current, planLoops: null });
@@ -190,7 +200,8 @@ export function checkStrikeSoon(client: QueryClient) {
   }, STRIKE_CHECK_MS);
 }
 
-export function usePopup(id: Popup, eligible: boolean | null) {
+export function usePopup(id: Popup, asks: boolean | null) {
+  const eligible = useTipsEnabled() ? asks : false;
   const state = usePopupState().data;
   const client = useQueryClient();
   const setStatus = useSetAtom(statusAtom);

@@ -236,6 +236,8 @@ function AppearanceSettingsStory() {
       faviconColor={state.appearance.faviconColor}
       generalSettingsDisabled={false}
       onAgentQuestionsEnabledChange={() => undefined}
+      onTipsEnabledChange={() => undefined}
+      tipsEnabled
       onAppearanceThemeChange={(themeId) =>
         state.setAppearance((current) => ({ ...current, themeId }))
       }

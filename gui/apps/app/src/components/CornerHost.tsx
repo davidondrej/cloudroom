@@ -4,6 +4,7 @@ import { CORNER_CARDS, setCorner, useCornerState, type CornerAnswer, type Corner
 import { useCornerTop } from "@/components/ActivationChecklist";
 import { useIsNativeBrowserViewShown } from "@/hooks/useBrowserDimmingModal";
 import { fetchWithAppSurface } from "@/lib/app-surface";
+import { useTipsEnabled } from "@/lib/popups";
 
 // The one place that decides which card shows at the top right (ADR 20261115-004019, docs/scopes/corner-cards.md).
 // Cards ask with `useCorner`. The most important one that wants to show gets the corner. Wrapped and Scan wait for
@@ -17,6 +18,7 @@ export function CornerHost() {
   const { wants, shown } = useCornerState();
   const compact = useIsCompactViewport();
   const covered = useIsNativeBrowserViewShown();
+  const tips = useTipsEnabled();
   const top = useCornerTop();
   // Per showing: true once the account said yes, or the time a "no" stops counting.
   const [claims, setClaims] = useState<Record<string, true | number>>({});
@@ -57,7 +59,7 @@ export function CornerHost() {
 
   // The most important card that wants the corner: `next` may show now, `ask` first needs the account's yes.
   let next: CornerShown | null = null, ask: CornerShown | null = null, claimed = false;
-  for (const card of covered ? [] : CORNER_CARDS) {
+  for (const card of covered || !tips ? [] : CORNER_CARDS) {
     const want = wants[card.id];
     if (!want || (compact && !("phone" in card))) continue;
     const showing = { card: card.id, key: want.key }, claim = claims[id(showing)];

@@ -67,6 +67,16 @@ repository. Cloud OpenClaw always strips, even with the setting off.
 It needs Git 2.54 or newer. While it is on, pull requests Claude Code opens end
 with `Built with [Cloudroom](https://cloudroom.dev)`; off, Claude Code writes its own line.
 
+## Tips and suggestions
+
+Settings → Appearance → Tips and suggestions is on by default. Set
+`tipsEnabled` with `room-cli settings general tipsEnabled <true|false|on|off>`.
+Off hides pop-ups (credits, star, install app, 1-click Loops), the cards above
+the chat input, the top-right corner cards, and the Cloudroom update banner and
+card. Cloudroom updates then show only in the sidebar Updates badge, like
+harness CLI updates. Warnings such as Git for Windows, low disk, and renewal
+still show.
+
 ## Command Guard
 
 Settings → Advanced → Command Guard is on by default. Set `commandGuardEnabled` with

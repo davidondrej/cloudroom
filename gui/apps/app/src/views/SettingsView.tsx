@@ -210,6 +210,8 @@ interface AppearanceSettingsSectionProps {
   onCreatePalette: () => void;
   onFaviconColorChange: (faviconColor: FaviconColorPreference) => void;
   onThemePreferenceChange: (themePreference: ThemePreference) => void;
+  onTipsEnabledChange: (enabled: boolean) => void;
+  tipsEnabled: boolean;
   themePreference: ThemePreference;
 }
 
@@ -751,7 +753,9 @@ export function AppearanceSettingsSection({
   onFaviconColorChange,
   onCreatePalette,
   onThemePreferenceChange,
+  onTipsEnabledChange,
   themePreference,
+  tipsEnabled,
 }: AppearanceSettingsSectionProps) {
   const paletteSelectedRef = useRef(false);
   const previewPalette = (themeId: string | null) => {
@@ -893,6 +897,17 @@ export function AppearanceSettingsSection({
             disabled={generalSettingsDisabled}
             onCheckedChange={onAgentQuestionsEnabledChange}
             aria-label="Question cards"
+          />
+        </SettingsWithControl>
+        <SettingsWithControl
+          label="Tips and suggestions"
+          description="Pop-ups, cards above the chat input, top-right cards, and the update banner. Off: Cloudroom updates show only in the sidebar Updates badge."
+        >
+          <Switch
+            checked={tipsEnabled}
+            disabled={generalSettingsDisabled}
+            onCheckedChange={onTipsEnabledChange}
+            aria-label="Tips and suggestions"
           />
         </SettingsWithControl>
         <OneClickScansSetting />
@@ -1310,6 +1325,8 @@ export function SettingsView() {
         onAgentQuestionsEnabledChange={setGeneralSetting(
           "agentQuestionsEnabled",
         )}
+        tipsEnabled={generalSettings.tipsEnabled}
+        onTipsEnabledChange={setGeneralSetting("tipsEnabled")}
         themePreference={themePreference}
         onAppearanceThemeChange={(themeId) =>
           updateAppearanceMutation.mutate(

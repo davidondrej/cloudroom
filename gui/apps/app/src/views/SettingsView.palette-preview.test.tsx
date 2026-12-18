@@ -37,6 +37,8 @@ function renderSection({ compact = false } = {}) {
       faviconColor="default"
       generalSettingsDisabled={false}
       onAgentQuestionsEnabledChange={vi.fn()}
+      onTipsEnabledChange={vi.fn()}
+      tipsEnabled
       onAppearanceThemeChange={onAppearanceThemeChange}
       onAppearanceThemePrefetch={onAppearanceThemePrefetch}
       onAppearanceThemePreview={onAppearanceThemePreview}

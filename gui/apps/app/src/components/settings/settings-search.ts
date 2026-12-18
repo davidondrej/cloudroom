@@ -169,6 +169,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Sidebar footer", "buttons reorder"],
     ["Loop mark", "loops infinity icon sidebar threads started by automation tile"],
     ["Question cards", "agent questions ask"],
+    ["Tips and suggestions", "tips hints pop-ups popups cards nudges onboarding update banner quiet"],
     ["Wallpaper", "background image photo picture gif"],
     ["Always show one-click scans", "workflow cyber scan new thread loops"],
   ]),
