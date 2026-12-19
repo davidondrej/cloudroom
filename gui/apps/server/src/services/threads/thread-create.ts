@@ -4,6 +4,7 @@ import {
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
+  reconcileReasoningLevel,
   unofferedModelMessage,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
@@ -30,6 +31,7 @@ import type {
   ProjectExecutionDefaults,
   Project,
   PromptInput,
+  ReasoningLevel,
   Thread,
   ThreadOriginKind,
   ThreadVisibility,
@@ -95,7 +97,10 @@ import {
   resolveCreateThreadEnvironment,
   supportedReasoningLevel,
 } from "./thread-default-policy.js";
-import { getSupportedReasoningLevelsForProvider } from "./thread-reasoning-policy.js";
+import {
+  getSupportedReasoningLevelsForProvider,
+  resolveSupportedReasoningLevelsForModel,
+} from "./thread-reasoning-policy.js";
 import { assertValidParentThread } from "./thread-parent.js";
 import { offersSignIn } from "./thread-lifecycle.js";
 import {
@@ -112,7 +117,10 @@ import {
   createCheckoutInspectionCache,
   getCachedProjectSourceByHost,
 } from "../environments/provider-availability.js";
-import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import {
+  requireConnectedPrimaryHostId,
+  resolvePrimaryHostId,
+} from "../hosts/primary-host.js";
 import {
   getEnvironmentProvider,
   listEnvironmentCompositions,
@@ -155,6 +163,75 @@ interface ResolveCatalogExecutionDefaultsArgs {
   remembersStart: boolean;
   requestedModel: string | null;
   requestedReasoningLevel: boolean;
+}
+
+/** A spawn that names a reasoning level the model doesn't offer used to start and die in its first turn with
+ *  "model does not support thinking level". Refuse it here, as a thread update already does, before anything is saved. */
+async function assertRequestedReasoningLevelSupported(
+  deps: ThreadCreateDeps,
+  args: {
+    cwd?: string | undefined;
+    hostId: string | null;
+    model: string | null;
+    providerId: string;
+    reasoningLevel: ReasoningLevel;
+  },
+): Promise<void> {
+  if (args.hostId === null || args.model === null) return;
+  const catalog = await resolveSystemProviderModels(deps, {
+    ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+    hostId: args.hostId,
+    providerId: args.providerId,
+    requiredModel: args.model,
+  }).catch(() => null);
+  // A listing that failed or didn't offer the model says nothing about its levels.
+  if (catalog === null || catalog.modelLoadError !== null) return;
+  const entry = [...catalog.models, ...catalog.selectedOnlyModels].find(
+    (candidate) => candidate.model === args.model,
+  );
+  if (entry === undefined) return;
+  const supported = resolveSupportedReasoningLevelsForModel(deps.providerRegistry, {
+    model: entry,
+    providerId: args.providerId,
+  });
+  if (supported.length === 0 || supported.includes(args.reasoningLevel)) return;
+  throw new ApiError(
+    400,
+    "invalid_request",
+    `Reasoning level "${args.reasoningLevel}" is not supported by model "${args.model}". Supported reasoning levels: ${supported.join(", ")}.`,
+  );
+}
+
+/** A Cloud start has no child host, so its catalog can only come from this Mac. An older local CLI lists fewer levels
+ *  than the Cloud VM offers, so refusing the level would block a spawn that runs on the VM. Move the wish to the nearest
+ *  level the local catalog offers instead, as an update does. An incomplete catalog (failed listing, model not listed)
+ *  says nothing about the VM, so the wish stays unchanged. */
+async function reconcileRequestedReasoningLevelForCloud(
+  deps: ThreadCreateDeps,
+  args: {
+    hostId: string | null;
+    model: string | null;
+    providerId: string;
+    reasoningLevel: ReasoningLevel;
+  },
+): Promise<ReasoningLevel> {
+  if (args.hostId === null || args.model === null) return args.reasoningLevel;
+  const catalog = await resolveSystemProviderModels(deps, {
+    hostId: args.hostId,
+    providerId: args.providerId,
+    requiredModel: args.model,
+  }).catch(() => null);
+  if (catalog === null || catalog.modelLoadError !== null) return args.reasoningLevel;
+  const entry = [...catalog.models, ...catalog.selectedOnlyModels].find(
+    (candidate) => candidate.model === args.model,
+  );
+  if (entry === undefined) return args.reasoningLevel;
+  const supported = resolveSupportedReasoningLevelsForModel(deps.providerRegistry, {
+    model: entry,
+    providerId: args.providerId,
+  });
+  if (supported.length === 0 || supported.includes(args.reasoningLevel)) return args.reasoningLevel;
+  return reconcileReasoningLevel(args.reasoningLevel, supported);
 }
 
 async function loadCatalogDefaultForProvider(
@@ -1018,7 +1095,28 @@ export async function createThreadFromRequest(
     throw new ApiError(409, "cloudroom_unsupported", "Only forks and child threads can start from a Cloud thread; native fallback is blocked.");
   }
   if (rawRequestInput.executionTarget === "cloud" || cloudChild || cloudFork) {
-    const cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
+    let cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
+    // A Cloud start has no child host whose catalog could be read; check against the user's primary host, as the Cloud
+    // default level does above. That catalog can be older than the VM's, so its answer moves the level instead of
+    // refusing the start. Without that host or with an incomplete catalog the explicit level stays as wished.
+    if (rawRequestInput.reasoningLevel !== undefined) {
+      const catalogHostId = resolvePrimaryHostId(deps);
+      if (
+        catalogHostId !== null &&
+        cloudRequest.providerId !== undefined &&
+        cloudRequest.model !== undefined
+      ) {
+        const reconciled = await reconcileRequestedReasoningLevelForCloud(deps, {
+          hostId: catalogHostId,
+          model: cloudRequest.model,
+          providerId: cloudRequest.providerId,
+          reasoningLevel: rawRequestInput.reasoningLevel,
+        });
+        if (reconciled !== cloudRequest.reasoningLevel) {
+          cloudRequest = { ...cloudRequest, reasoningLevel: reconciled };
+        }
+      }
+    }
     const thread = await cloudroom(deps).create({ ...cloudRequest, origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
     // Cloud threads count in the same usage events as local ones, tagged with where they run.
     const execution = cloudExecution(deps, thread.id);
@@ -1330,6 +1428,17 @@ export async function createThreadFromRequest(
       );
     }
     request.providerId = resolvedExecutionDefaults.providerId;
+  }
+  // A spawn's explicit level must name one its model offers, not just one its provider does. Plugin runs keep the
+  // models their config stored (checkModel leaves them alone), so a model the catalog doesn't list is not checked.
+  if (requestedReasoningLevel && request.reasoningLevel !== undefined) {
+    await assertRequestedReasoningLevelSupported(deps, {
+      ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
+      hostId: childHostId,
+      model: requestedModel ?? resolvedExecutionDefaults?.model ?? null,
+      providerId: request.providerId,
+      reasoningLevel: request.reasoningLevel,
+    });
   }
 
   const { environmentId, environmentIntent } =
