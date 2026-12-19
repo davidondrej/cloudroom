@@ -157,6 +157,11 @@
       "source": "./src/mime-types.ts",
       "types": "./src/mime-types.ts",
       "default": "./src/mime-types.ts"
+    },
+    "./site-files": {
+      "source": "./src/site-files.ts",
+      "types": "./src/site-files.ts",
+      "default": "./src/site-files.ts"
     }
   },
   "scripts": {

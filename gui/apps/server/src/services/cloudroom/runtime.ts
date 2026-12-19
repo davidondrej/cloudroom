@@ -793,7 +793,7 @@ export class CloudRuntime implements SyncHost {
     this.notify(threadId);
   }
 
-  archiveDeferred(threadId: string): boolean { return (this.peek(threadId)?.forkReads ?? 0) > 0 || hasPendingForkFrom(this.host.db, threadId); }
+  archiveDeferred(threadId: string, excludeThreadId?: string): boolean { return (this.peek(threadId)?.forkReads ?? 0) > 0 || hasPendingForkFrom(this.host.db, threadId, excludeThreadId); }
 
   // Status patches one sidebar row. Queue and list refreshes go out only when the queue really changed.
   notify(threadId: string, eventTypes: ThreadEventType[] = [], stateChanged = true): void {

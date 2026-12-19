@@ -7,9 +7,9 @@ import {
   parseProviderModelConfig,
   type ProviderModelInfo,
 } from "@cloudroom/config/inference-model";
-import { validateToolCall } from "@earendil-works/pi-ai";
 import type { Static, TSchema, Tool, ToolCall } from "@earendil-works/pi-ai";
-import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import type { builtinModels as BuiltinModelsFn } from "@earendil-works/pi-ai/providers/all";
+import { loadPiAiRuntime } from "../../pi-ai-loader.js";
 import type { AppDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { providerLoginEnv } from "../hosts/host-environment.js";
@@ -23,24 +23,37 @@ import {
 
 type BaseInferenceDeps = Pick<AppDeps, "config" | "logger">;
 
-type InferenceModels = ReturnType<typeof builtinModels>;
+type InferenceModels = ReturnType<typeof BuiltinModelsFn>;
 
-let inferenceModelsInstance: InferenceModels | undefined;
+let piAiRuntimePromise: ReturnType<typeof loadPiAiRuntime> | undefined;
+let inferenceModelsPromise: Promise<InferenceModels> | undefined;
 
-function getInferenceModels(): InferenceModels {
-  inferenceModelsInstance ??= builtinModels();
-  return inferenceModelsInstance;
+function getPiAiRuntime() {
+  piAiRuntimePromise ??= loadPiAiRuntime();
+  return piAiRuntimePromise;
+}
+
+async function getInferenceModels(): Promise<InferenceModels> {
+  inferenceModelsPromise ??= getPiAiRuntime().then(({ builtinModels }) =>
+    builtinModels(),
+  );
+  return inferenceModelsPromise;
+}
+
+async function getValidateToolCall() {
+  return (await getPiAiRuntime()).validateToolCall;
 }
 
 export function isServerDirectAiServiceId(id: string): boolean {
   return SERVER_DIRECT_AI_SERVICE_IDS.includes(id);
 }
 
-function getInferenceModel(
+async function getInferenceModel(
   deps: BaseInferenceDeps,
   modelInfo: ProviderModelInfo,
-): ReturnType<InferenceModels["getModel"]> | null {
-  const model = getInferenceModels().getModel(
+): Promise<ReturnType<InferenceModels["getModel"]> | null> {
+  const models = await getInferenceModels();
+  const model = models.getModel(
     modelInfo.provider,
     modelInfo.modelId,
   );
@@ -182,10 +195,10 @@ function toToolCallArguments(value: JsonValue): JsonObject {
   return value;
 }
 
-function validateStructuredResult<T extends TSchema>(
+async function validateStructuredResult<T extends TSchema>(
   schema: T,
   value: JsonValue,
-): Static<T> {
+): Promise<Static<T>> {
   const tools: Tool<T>[] = [
     {
       name: RESULT_TOOL_NAME,
@@ -200,6 +213,7 @@ function validateStructuredResult<T extends TSchema>(
     arguments: toToolCallArguments(value),
   };
 
+  const validateToolCall = await getValidateToolCall();
   return validateToolCall(tools, toolCall) as Static<T>;
 }
 
@@ -451,7 +465,7 @@ export async function inferenceComplete<T extends TSchema>(
     return completeWithAiService(deps, modelInfo, args);
   }
 
-  const model = getInferenceModel(deps, modelInfo);
+  const model = await getInferenceModel(deps, modelInfo);
   if (!model) {
     return null;
   }
@@ -486,12 +500,13 @@ export async function inferenceComplete<T extends TSchema>(
     args.reasoningEffort && args.reasoningEffort !== "none"
       ? args.reasoningEffort
       : null;
+  const inferenceModels = await getInferenceModels();
   const completionPromise = reasoning
-    ? getInferenceModels().completeSimple(model, context, {
+    ? inferenceModels.completeSimple(model, context, {
         ...options,
         reasoning,
       })
-    : getInferenceModels().complete(model, context, options);
+    : inferenceModels.complete(model, context, options);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let response;
@@ -520,5 +535,6 @@ export async function inferenceComplete<T extends TSchema>(
     return null;
   }
 
+  const validateToolCall = await getValidateToolCall();
   return validateToolCall(tools, toolCall) as Static<T>;
 }

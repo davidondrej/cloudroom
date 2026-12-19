@@ -5,7 +5,6 @@ import type {
   ServiceTier,
 } from "@cloudroom/domain";
 import path from "node:path";
-
 import {
   ACP_DEFAULT_MODEL_ID,
   type AcpBridgeNativeReasoning,
@@ -16,6 +15,12 @@ import {
 import { cursorParameterizedSelection } from "./cursor-model-selection.js";
 import type { AcpLaunchSpec } from "./launch-spec.js";
 
+export interface AcpSkillRoot {
+  id: string;
+  skillDirectoryRootPath: string;
+  skills: readonly { name: string; description: string }[];
+}
+
 export interface AcpSessionExecutionOptions {
   model?: string | undefined;
   serviceTier?: ServiceTier | undefined;
@@ -24,12 +29,6 @@ export interface AcpSessionExecutionOptions {
   envVars?: Record<string, string> | undefined;
   permissionMode: PermissionMode;
   skillRoots?: readonly AcpSkillRoot[] | undefined;
-}
-
-export interface AcpSkillRoot {
-  id: string;
-  skillDirectoryRootPath: string;
-  skills: readonly { name: string; description: string }[];
 }
 
 export interface AcpAgentCommandParam {
@@ -68,7 +67,6 @@ export interface AcpSessionParams {
   cwd: string;
   agent: { command: string; args: string[] };
   dialectId?: string | undefined;
-  // The thread's Cloudroom provider, which a rate-limit state it reports must name.
   providerId?: string | undefined;
   modelSelection?: AcpModelSelection;
   launchReasoningLevel?: ReasoningLevel;
@@ -84,92 +82,87 @@ export interface AcpSessionParams {
   dynamicTools?: readonly DynamicTool[];
 }
 
-function sanitizeAcpSkillDescription(description: string): string {
-  const sanitized = description
+const SKILLS_HEADER =
+  "Cloudroom skills are reusable instruction folders. When the current task matches a listed skill description, read that skill's SKILL.md at the absolute path before proceeding; you may read supporting files in the same skill directory that SKILL.md references. If a listed path does not exist, the list is stale and should be ignored.";
+
+function cleanSkillDescription(raw: string): string {
+  const cleaned = raw
     .replace(/[\r\n]+/gu, " ")
     .replace(/\s+/gu, " ")
     .replace(/[<>]/gu, "")
     .trim();
-  return sanitized.length > 0 ? sanitized : "(description unavailable)";
+  return cleaned.length > 0 ? cleaned : "(description unavailable)";
 }
 
-function buildAcpSkillsInstructions(
-  skillRoots: readonly AcpSkillRoot[] | undefined,
+function formatSkillsBlock(
+  roots: readonly AcpSkillRoot[] | undefined,
 ): string | undefined {
-  if (!skillRoots || skillRoots.length === 0) {
+  if (!roots || roots.length === 0) {
     return undefined;
   }
-
-  const skillLines = skillRoots.flatMap((skillRoot) => {
-    return skillRoot.skills.map((skill) => {
-      const skillFilePath = path.join(
-        skillRoot.skillDirectoryRootPath,
+  const bullets: string[] = [];
+  for (const root of roots) {
+    for (const skill of root.skills) {
+      const skillDoc = path.join(
+        root.skillDirectoryRootPath,
         skill.name,
         "SKILL.md",
       );
-      return `- ${skill.name}: ${sanitizeAcpSkillDescription(skill.description)} (SKILL.md: ${skillFilePath})`;
-    });
-  });
-  if (skillLines.length === 0) {
+      bullets.push(
+        `- ${skill.name}: ${cleanSkillDescription(skill.description)} (SKILL.md: ${skillDoc})`,
+      );
+    }
+  }
+  if (bullets.length === 0) {
     return undefined;
   }
-
-  return [
-    "Cloudroom skills are reusable instruction folders. When the current task matches a listed skill description, read that skill's SKILL.md at the absolute path before proceeding; you may read supporting files in the same skill directory that SKILL.md references. If a listed path does not exist, the list is stale and should be ignored.",
-    "",
-    "Available Cloudroom skills:",
-    ...skillLines,
-  ].join("\n");
+  return [SKILLS_HEADER, "", "Available Cloudroom skills:", ...bullets].join(
+    "\n",
+  );
 }
 
-function buildAcpSessionInstructions(
+function combineInstructions(
   options: AcpSessionExecutionOptions,
 ): string | undefined {
-  const baseInstructions = options.instructions?.trim();
-  const skillsInstructions = buildAcpSkillsInstructions(options.skillRoots);
-  const instructions = [baseInstructions, skillsInstructions].filter(
-    (value): value is string => value !== undefined && value.length > 0,
-  );
-  return instructions.length > 0 ? instructions.join("\n\n") : undefined;
+  const sections: string[] = [];
+  const base = options.instructions?.trim();
+  if (base) {
+    sections.push(base);
+  }
+  const skills = formatSkillsBlock(options.skillRoots);
+  if (skills) {
+    sections.push(skills);
+  }
+  return sections.length > 0 ? sections.join("\n\n") : undefined;
 }
 
-function launchEnvVars(launchSpec: AcpLaunchSpec): {
-  envVars?: Record<string, string>;
-} {
-  return Object.keys(launchSpec.env).length > 0
-    ? { envVars: launchSpec.env }
-    : {};
+function toCommandParam(
+  spec: AcpLaunchSpec,
+  args: readonly string[],
+): AcpAgentCommandParam {
+  const param: AcpAgentCommandParam = {
+    command: spec.command,
+    args: [...args],
+  };
+  if (spec.cwd !== undefined) {
+    param.cwd = spec.cwd;
+  }
+  if (Object.keys(spec.env).length > 0) {
+    param.envVars = spec.env;
+  }
+  return param;
 }
 
-function buildAcpModelListCommand(
-  launchSpec: AcpLaunchSpec,
+function modelListCommandFor(
+  spec: AcpLaunchSpec,
 ): AcpAgentCommandParam | undefined {
-  if (!launchSpec.modelCli || launchSpec.modelCli.listArgs.length === 0) {
+  if (!spec.modelCli || spec.modelCli.listArgs.length === 0) {
     return undefined;
   }
-  return {
-    command: launchSpec.command,
-    args: [...launchSpec.modelCli.listArgs],
-    ...(launchSpec.cwd !== undefined ? { cwd: launchSpec.cwd } : {}),
-    ...launchEnvVars(launchSpec),
-  };
+  return toCommandParam(spec, spec.modelCli.listArgs);
 }
 
-function buildAcpModelDiscoveryAgentCommand(
-  launchSpec: AcpLaunchSpec,
-): AcpAgentCommandParam | undefined {
-  if (buildAcpModelListCommand(launchSpec) !== undefined) {
-    return undefined;
-  }
-  return {
-    command: launchSpec.command,
-    args: [...launchSpec.args],
-    ...(launchSpec.cwd !== undefined ? { cwd: launchSpec.cwd } : {}),
-    ...launchEnvVars(launchSpec),
-  };
-}
-
-interface AcpModelListOptions {
+interface BuildModelListOptions {
   parameterizedModelPicker: boolean;
   primaryModels?: readonly string[];
   reasoningProbePriorityModelIds: readonly string[];
@@ -177,167 +170,141 @@ interface AcpModelListOptions {
 
 export function buildAcpModelListParams(
   launchSpec: AcpLaunchSpec | null,
-  options: AcpModelListOptions,
+  options: BuildModelListOptions,
 ): AcpModelListParams {
-  const primaryModels = [
-    ...(options.primaryModels ?? launchSpec?.modelCli?.primaryModels ?? []),
-  ];
-  const reasoningProbePriorityModelIds = [
-    ...options.reasoningProbePriorityModelIds,
-  ];
-  if (launchSpec === null) {
-    return {
-      primaryModels,
-      reasoningProbePriorityModelIds,
-      parameterizedModelPicker: options.parameterizedModelPicker,
-    };
-  }
-  const listCommand = buildAcpModelListCommand(launchSpec);
-  const agent = buildAcpModelDiscoveryAgentCommand(launchSpec);
-  return {
-    ...(listCommand !== undefined ? { listCommand } : {}),
-    ...(agent !== undefined ? { agent } : {}),
-    primaryModels,
-    reasoningProbePriorityModelIds,
+  const base: AcpModelListParams = {
+    primaryModels: [
+      ...(options.primaryModels ?? launchSpec?.modelCli?.primaryModels ?? []),
+    ],
+    reasoningProbePriorityModelIds: [...options.reasoningProbePriorityModelIds],
     parameterizedModelPicker: options.parameterizedModelPicker,
-    ...(launchSpec.reasoningCli !== undefined
-      ? { reasoningCli: launchSpec.reasoningCli }
-      : {}),
-    ...(launchSpec.nativeReasoning !== undefined
-      ? { nativeReasoning: launchSpec.nativeReasoning }
-      : {}),
   };
+  if (!launchSpec) {
+    return base;
+  }
+  const listCommand = modelListCommandFor(launchSpec);
+  if (listCommand) {
+    base.listCommand = listCommand;
+  } else {
+    base.agent = toCommandParam(launchSpec, launchSpec.args);
+  }
+  if (launchSpec.reasoningCli !== undefined) {
+    base.reasoningCli = launchSpec.reasoningCli;
+  }
+  if (launchSpec.nativeReasoning !== undefined) {
+    base.nativeReasoning = launchSpec.nativeReasoning;
+  }
+  return base;
 }
 
-type AcpModelOptions = Pick<
+type ModelSelectionInput = Pick<
   AcpSessionExecutionOptions,
   "model" | "reasoningLevel" | "serviceTier"
 >;
 
-function buildAcpModelParams(
-  launchSpec: AcpLaunchSpec,
-  options: AcpModelOptions,
-  parameterizedModelPicker: boolean,
+function resolveModelSelection(
+  spec: AcpLaunchSpec,
+  input: ModelSelectionInput,
+  parameterizedPicker: boolean,
   dialectId: string | undefined,
-): Pick<AcpSessionParams, "modelSelection" | "launchReasoningLevel"> {
-  return {
-    ...buildAcpModelSelectionParam(
-      launchSpec,
-      options,
-      parameterizedModelPicker,
-      dialectId,
-    ),
-    ...(launchSpec.reasoningCli !== undefined &&
-    options.reasoningLevel !== undefined
-      ? { launchReasoningLevel: options.reasoningLevel }
-      : {}),
+): AcpModelSelection | undefined {
+  const model = input.model;
+  if (!model || model === ACP_DEFAULT_MODEL_ID) {
+    return undefined;
+  }
+  const listCommand = modelListCommandFor(spec);
+  const selectFlag = spec.modelCli?.selectFlag;
+  if (parameterizedPicker || !listCommand || !selectFlag) {
+    const selected =
+      parameterizedPicker && dialectId === "cursor"
+        ? cursorParameterizedSelection(model, input.reasoningLevel)
+        : {
+            modelId: model,
+            ...(input.reasoningLevel !== undefined
+              ? { reasoningLevel: input.reasoningLevel }
+              : {}),
+          };
+    return parameterizedPicker && input.serviceTier !== undefined
+      ? { ...selected, serviceTier: input.serviceTier }
+      : selected;
+  }
+  const cliSelection: AcpModelSelection = {
+    listCommand,
+    selectFlag,
+    model,
   };
+  if (input.reasoningLevel !== undefined) {
+    cliSelection.reasoningLevel = input.reasoningLevel;
+  }
+  if (input.serviceTier === "fast") {
+    cliSelection.serviceTier = input.serviceTier;
+  }
+  return cliSelection;
 }
 
-function acpPermissionMode(
-  permissionMode: PermissionMode,
+function validatePermissionMode(
+  mode: PermissionMode,
   providerLabel: string,
-): AcpSessionParams["permissionMode"] {
-  if (permissionMode === "auto") {
+): "accept-edits" | "full" {
+  if (mode === "auto") {
     throw new Error(
       `Provider "${providerLabel}" does not support permission mode "auto".`,
     );
   }
-  return permissionMode;
+  return mode;
 }
 
 export function applyAcpTurnSettings(
   construction: AcpSessionParams,
   launchSpec: AcpLaunchSpec | null,
-  options: AcpModelOptions &
+  options: ModelSelectionInput &
     Pick<AcpSessionExecutionOptions, "envVars"> &
     Partial<Pick<AcpSessionExecutionOptions, "permissionMode">>,
 ): AcpSessionParams {
-  let next = construction;
+  let updated = construction;
   if (launchSpec !== null && options.model !== undefined) {
     const {
-      modelSelection: _modelSelection,
-      launchReasoningLevel: _launchReasoningLevel,
-      ...rest
+      modelSelection: _prevModel,
+      launchReasoningLevel: _prevReasoning,
+      ...base
     } = construction;
-    next = {
-      ...rest,
-      ...buildAcpModelParams(
-        launchSpec,
-        options,
-        construction.parameterizedModelPicker,
-        construction.dialectId,
-      ),
+    const modelSelection = resolveModelSelection(
+      launchSpec,
+      options,
+      construction.parameterizedModelPicker,
+      construction.dialectId,
+    );
+    updated = {
+      ...base,
+      ...(modelSelection !== undefined ? { modelSelection } : {}),
+      ...(launchSpec.reasoningCli !== undefined &&
+      options.reasoningLevel !== undefined
+        ? { launchReasoningLevel: options.reasoningLevel }
+        : {}),
     };
   }
-  if (Object.keys(options.envVars ?? {}).length > 0) {
-    next = { ...next, envVars: { ...launchSpec?.env, ...options.envVars } };
+  if (options.envVars && Object.keys(options.envVars).length > 0) {
+    updated = {
+      ...updated,
+      envVars: { ...launchSpec?.env, ...options.envVars },
+    };
   }
   if (
     options.permissionMode !== undefined &&
     options.permissionMode !== construction.permissionMode
   ) {
-    next = {
-      ...next,
-      permissionMode: acpPermissionMode(
+    updated = {
+      ...updated,
+      permissionMode: validatePermissionMode(
         options.permissionMode,
         launchSpec?.displayName ?? construction.agent.command,
       ),
     };
   }
-  return next;
+  return updated;
 }
 
-function buildAcpModelSelectionParam(
-  launchSpec: AcpLaunchSpec,
-  options: AcpModelOptions,
-  parameterizedModelPicker: boolean,
-  dialectId: string | undefined,
-): { modelSelection?: AcpModelSelection } {
-  const model = options.model;
-  const listCommand = buildAcpModelListCommand(launchSpec);
-  if (!model || model === ACP_DEFAULT_MODEL_ID) {
-    return {};
-  }
-  if (
-    parameterizedModelPicker ||
-    !listCommand ||
-    !launchSpec.modelCli?.selectFlag
-  ) {
-    const modelSelection =
-      parameterizedModelPicker && dialectId === "cursor"
-        ? cursorParameterizedSelection(model, options.reasoningLevel)
-        : {
-            modelId: model,
-            ...(options.reasoningLevel !== undefined
-              ? { reasoningLevel: options.reasoningLevel }
-              : {}),
-          };
-    return {
-      modelSelection: {
-        ...modelSelection,
-        ...(parameterizedModelPicker && options.serviceTier !== undefined
-          ? { serviceTier: options.serviceTier }
-          : {}),
-      },
-    };
-  }
-  return {
-    modelSelection: {
-      listCommand,
-      selectFlag: launchSpec.modelCli.selectFlag,
-      model,
-      ...(options.reasoningLevel !== undefined
-        ? { reasoningLevel: options.reasoningLevel }
-        : {}),
-      ...(options.serviceTier === "fast"
-        ? { serviceTier: options.serviceTier }
-        : {}),
-    },
-  };
-}
-
-interface BuildAcpSessionParamsArgs {
+interface BuildSessionParamsInput {
   additionalWorkspaceWriteRoots: readonly string[];
   cwd: string;
   dialectId?: string | undefined;
@@ -351,53 +318,70 @@ interface BuildAcpSessionParamsArgs {
 }
 
 export function buildAcpSessionParams(
-  args: BuildAcpSessionParamsArgs,
+  args: BuildSessionParamsInput,
 ): AcpSessionParams {
-  const { options, launchSpec } = args;
-  const instructions = buildAcpSessionInstructions(options);
+  const { launchSpec, options } = args;
   const cwd = launchSpec.cwd ?? args.cwd;
-  const envVars = {
-    ...launchSpec.env,
-    ...(options.envVars ?? {}),
-  };
-  const permissionMode = acpPermissionMode(
+  const mergedEnv = { ...launchSpec.env, ...options.envVars };
+  const permissionMode = validatePermissionMode(
     options.permissionMode,
     args.providerLabel,
   );
-  return {
+  const modelSelection = resolveModelSelection(
+    launchSpec,
+    options,
+    args.parameterizedModelPicker,
+    args.dialectId,
+  );
+  const instructions = combineInstructions(options);
+
+  const params: AcpSessionParams = {
     threadId: args.threadId,
     cwd,
     agent: {
       command: launchSpec.command,
       args: [...launchSpec.args],
     },
-    ...(args.dialectId === undefined ? {} : { dialectId: args.dialectId }),
-    ...(args.providerId === undefined ? {} : { providerId: args.providerId }),
-    ...buildAcpModelParams(
-      launchSpec,
-      options,
-      args.parameterizedModelPicker,
-      args.dialectId,
-    ),
     parameterizedModelPicker: args.parameterizedModelPicker,
-    ...(launchSpec.reasoningCli !== undefined
-      ? { reasoningCli: launchSpec.reasoningCli }
-      : {}),
-    ...(launchSpec.nativeReasoning !== undefined
-      ? { nativeReasoning: launchSpec.nativeReasoning }
-      : {}),
-    ...(launchSpec.permissionCli !== undefined
-      ? { permissionCli: launchSpec.permissionCli }
-      : {}),
-    ...(launchSpec.permissionEnv !== undefined
-      ? { permissionEnv: launchSpec.permissionEnv }
-      : {}),
     permissionMode,
     workspaceWriteRoots: [cwd, ...args.additionalWorkspaceWriteRoots],
-    ...(Object.keys(envVars).length > 0 ? { envVars } : {}),
-    ...(instructions ? { instructions } : {}),
-    ...(args.dynamicTools && args.dynamicTools.length > 0
-      ? { dynamicTools: args.dynamicTools }
-      : {}),
   };
+
+  if (args.dialectId !== undefined) {
+    params.dialectId = args.dialectId;
+  }
+  if (args.providerId !== undefined) {
+    params.providerId = args.providerId;
+  }
+  if (modelSelection !== undefined) {
+    params.modelSelection = modelSelection;
+  }
+  if (
+    launchSpec.reasoningCli !== undefined &&
+    options.reasoningLevel !== undefined
+  ) {
+    params.launchReasoningLevel = options.reasoningLevel;
+  }
+  if (launchSpec.reasoningCli !== undefined) {
+    params.reasoningCli = launchSpec.reasoningCli;
+  }
+  if (launchSpec.nativeReasoning !== undefined) {
+    params.nativeReasoning = launchSpec.nativeReasoning;
+  }
+  if (launchSpec.permissionCli !== undefined) {
+    params.permissionCli = launchSpec.permissionCli;
+  }
+  if (launchSpec.permissionEnv !== undefined) {
+    params.permissionEnv = launchSpec.permissionEnv;
+  }
+  if (Object.keys(mergedEnv).length > 0) {
+    params.envVars = mergedEnv;
+  }
+  if (instructions !== undefined) {
+    params.instructions = instructions;
+  }
+  if (args.dynamicTools && args.dynamicTools.length > 0) {
+    params.dynamicTools = args.dynamicTools;
+  }
+  return params;
 }

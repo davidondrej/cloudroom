@@ -3000,6 +3000,13 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       return providerProcesses.listRunningProviders();
     },
 
+    async shutdownProvider({ providerId, bridgeLaunch }) {
+      await providerProcesses.shutdownProvider({
+        processKey: resolveProviderProcessKey({ bridgeLaunch, providerId }),
+        providerId,
+      });
+    },
+
     async configureSkillRoots(args) {
       assertAbsoluteSkillRoots(args.roots);
       await providerProcesses.configureSkillRoots(args);

@@ -949,6 +949,9 @@
     "room-plugin-streamer-mode#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
+    "room-plugin-sites#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
     "room-plugin-swarm#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },

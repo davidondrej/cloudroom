@@ -77,8 +77,9 @@ export class CloudLifecycle {
       const stillArchived = () => this.rt.host.getThread(threadId)?.archivedAt === archivedAt;
       for (const pending of commands(this.rt.host.db, threadId, "sending")) if (pending.command === "unarchive_session") saveCommandState(this.rt.host.db, threadId, pending.id, "cancelled");
       const last = !coreInUse(this.rt.host.db, saved.coreUrl);
+      const deferred = last && this.rt.archiveDeferred(sandbox);
       const session = saved.sessionId;
-      if (!last && session) {
+      if ((!last || deferred) && session) {
         const stop = randomUUID(), sleep = randomUUID();
         this.hooks.enqueue(threadId, stop, "stop", { archivedAt });
         this.hooks.enqueue(threadId, sleep, "sleep", { archivedAt });
@@ -119,7 +120,7 @@ export class CloudLifecycle {
       const saved = binding(this.rt.host.db, threadId);
       if (!saved) return;
       const sandbox = sandboxThread(saved.coreUrl)!;
-      const needed = () => this.rt.host.getThread(threadId)?.archivedAt === archivedAt && coreInUse(this.rt.host.db, saved.coreUrl);
+      const needed = () => this.rt.host.getThread(threadId)?.archivedAt === archivedAt && (coreInUse(this.rt.host.db, saved.coreUrl) || this.rt.archiveDeferred(sandbox));
       for (let tries = 1; ; tries++) {
         try {
           await this.rt.inArchiveOrder(sandbox, async () => {

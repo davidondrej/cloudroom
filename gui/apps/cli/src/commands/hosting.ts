@@ -1,28 +1,15 @@
-import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, readdir, rm, stat } from "node:fs/promises";
-import { request } from "node:https";
-import { basename, extname, join, relative, resolve } from "node:path";
+import { createWriteStream } from "node:fs";
+import { rm, stat } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Command } from "commander";
+import { collectFiles, mimeFor, uploadAll, uploadToR2, type LocalFile } from "@cloudroom/config/site-files";
 import { action } from "../action.js";
 import { cliFetch } from "../client.js";
 import { outputJson, type JsonOutputOptions } from "./helpers.js";
 
-const IGNORED_DIRS = new Set([".git", "node_modules", ".next", ".cloudroom", ".turbo", ".vercel"]);
-const UPLOAD_CONCURRENCY = 6;
-const MIME: Record<string, string> = {
-  ".html": "text/html", ".htm": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
-  ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
-  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
-  ".ico": "image/x-icon", ".woff2": "font/woff2", ".woff": "font/woff", ".pdf": "application/pdf",
-  ".txt": "text/plain", ".xml": "application/xml", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
-};
-
 type SiteSummary = { slug: string; url: string; visibility: string; status: string };
-export type LocalFile = { rel: string; full: string; size: number; contentType: string };
-
-const mimeFor = (filePath: string) => MIME[extname(filePath).toLowerCase()] ?? "application/octet-stream";
 
 /** Sends `body` to the website as this account, through the app's server. */
 export async function callAccount<T>(baseUrl: string, path: string, body: Record<string, unknown>): Promise<T> {
@@ -57,50 +44,6 @@ async function resolveDeployDir(dirArg?: string): Promise<string> {
   }
   if (await isFile(resolve("index.html"))) return resolve(".");
   throw new Error("No build folder found (checked dist/, build/, out/, and ./index.html). Pass a directory: room-cli deploy <dir>.");
-}
-
-export async function collectFiles(root: string, dir: string, out: LocalFile[]): Promise<void> {
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const name = entry.name;
-    if (name === ".DS_Store" || name === ".env" || name.startsWith(".env.") || IGNORED_DIRS.has(name)) continue;
-    const full = join(dir, name);
-    const info = await lstat(full);
-    if (info.isSymbolicLink()) continue;
-    if (info.isDirectory()) {
-      await collectFiles(root, full, out);
-    } else if (info.isFile()) {
-      const rel = relative(root, full).replaceAll("\\", "/");
-      if (rel === "_storage" || rel.startsWith("_storage/") || rel.startsWith("__cloudroom_")) continue;
-      out.push({ rel, full, size: info.size, contentType: mimeFor(full) });
-    }
-  }
-}
-
-/** Streams the file from disk, so a 5 GB video never sits in memory. A dropped or stalled upload starts over twice. */
-async function uploadToR2(url: string, fullPath: string, contentType: string, retries = 2): Promise<void> {
-  const { size } = await stat(fullPath);
-  const failure = await new Promise<string | null>((done, reject) => {
-    const upload = request(url, { method: "PUT", timeout: 60_000, headers: { "content-type": contentType, "content-length": size } }, (res) => {
-      res.resume();
-      done(res.statusCode === 200 ? null : `HTTP ${res.statusCode}`);
-    });
-    upload.on("timeout", () => upload.destroy(new Error("stalled for a minute")));
-    upload.on("error", reject); // pipeline stops listening once the file is sent, before R2 answers.
-    pipeline(createReadStream(fullPath), upload).catch(reject);
-  }).catch((error: unknown) => String(error));
-  if (failure && retries > 0) return uploadToR2(url, fullPath, contentType, retries - 1);
-  if (failure) throw new Error(`Upload failed for ${basename(fullPath)} (${failure})`);
-}
-
-async function uploadAll(items: { uploadUrl: string; full: string; contentType: string }[]): Promise<void> {
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(UPLOAD_CONCURRENCY, items.length) }, async () => {
-    while (cursor < items.length) {
-      const item = items[cursor++]!;
-      await uploadToR2(item.uploadUrl, item.full, item.contentType);
-    }
-  });
-  await Promise.all(workers);
 }
 
 export function registerDeployCommands(program: Command, getUrl: () => string): void {

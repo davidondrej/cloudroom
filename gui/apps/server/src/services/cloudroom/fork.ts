@@ -29,6 +29,7 @@ import { workspaceContextFromPath } from "../environments/workspace-command-targ
 import { CloudroomError, UPLOAD_PART, type CloudroomClient, type Harness, type TeleportManifest } from "./client.js";
 import { cloudroom } from "./commands.js";
 import { PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
+import { staleSandboxAddress } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, isDead } from "./store.js";
@@ -269,14 +270,14 @@ export const isPermanentForkError = (error: ApiError) =>
 const forkSandbox = (rt: CloudRuntime, sourceId: string) =>
   sandboxThread(binding(rt.host.db, sourceId)?.coreUrl ?? "") ?? sourceId;
 
-export function releaseForkSource(rt: CloudRuntime, sourceId: string): void {
+export function releaseForkSource(rt: CloudRuntime, sourceId: string, excludeThreadId?: string): void {
   const sandbox = forkSandbox(rt, sourceId);
-  if (!rt.archiveDeferred(sandbox)) void rt.sync.flushPendingArchive(sandbox);
+  if (!rt.archiveDeferred(sandbox, excludeThreadId)) void rt.sync.flushPendingArchive(sandbox);
 }
 
 export function releaseForkThread(rt: CloudRuntime, threadId: string): void {
   const thread = rt.host.getThread(threadId);
-  if (thread?.originKind === "fork" && thread.sourceThreadId) releaseForkSource(rt, thread.sourceThreadId);
+  if (thread?.originKind === "fork" && thread.sourceThreadId) releaseForkSource(rt, thread.sourceThreadId, threadId);
 }
 
 export function holdForkSource(rt: CloudRuntime, sourceId: string): () => void {
@@ -293,12 +294,33 @@ export function holdForkSource(rt: CloudRuntime, sourceId: string): () => void {
   };
 }
 
-function wrapForkSourceError(error: unknown): never {
+function wrapForkSourceLookup(error: unknown, codeOnly = false): never {
   if (error instanceof CloudroomError && error.code === "sandbox_archived")
-    throw new ApiError(409, "fork_source_unavailable", "The source thread is archived. Restore it, then retry this fork.");
+    throw new ApiError(409, "fork_source_unavailable", codeOnly ? "The source thread is archived, so its code could not be copied." : "The source thread is archived. Restore it, then retry this fork.");
   if (error instanceof CloudroomError && error.status === 410)
-    throw new ApiError(409, "fork_source_unavailable", "The source thread was deleted, so this fork can't copy its conversation.");
+    throw new ApiError(409, "fork_source_unavailable", codeOnly ? "The source thread was deleted, so its code could not be copied." : "The source thread was deleted, so this fork can't copy its conversation.");
   throw error;
+}
+
+/** Runs `read` against a Cloud source thread's sandbox. Translates website archived/deleted refusals cleanly, and
+ *  forgets a stale cached Core address (404/410/401) once so a sleeping source wakes instead of looking deleted. */
+async function withSourceClient<T>(
+  deps: Parameters<typeof cloudroom>[0],
+  sourceId: string,
+  read: (client: CloudroomClient) => Promise<T>,
+  codeOnly = false,
+): Promise<T> {
+  const service = cloudroom(deps);
+  const sandbox = sandboxThread(binding(deps.db, sourceId)?.coreUrl ?? "");
+  for (let retried = false; ; retried = true) {
+    const client = await service.threadClient(sourceId).catch((error) => wrapForkSourceLookup(error, codeOnly));
+    try {
+      return await read(client);
+    } catch (error) {
+      if (retried || !sandbox || !staleSandboxAddress(error)) throw error;
+      service.sandboxes.forget(sandbox);
+    }
+  }
 }
 
 async function cloudForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: string, harness: string): Promise<ForkSource> {
@@ -306,12 +328,11 @@ async function cloudForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: 
   if (!source?.sessionId || !source.nativeId || !/^[A-Za-z0-9_-]+$/.test(source.nativeId))
     throw new ApiError(409, "fork_source_unavailable", "The source Cloud thread has no saved conversation to fork.");
   const { sessionId, nativeId } = source;
-  const from = await cloudroom(deps).threadClient(sourceId).catch(wrapForkSourceError);
-  const workspace = (await from.sessionWorkspace(sessionId).catch(wrapForkSourceError)).path;
+  const workspace = await withSourceClient(deps, sourceId, async (from) => (await from.sessionWorkspace(sessionId)).path);
   return {
     nativeId,
-    code: (id) => sourceCode(from, workspace, id),
-    files: () => (async () => {
+    code: (id) => withSourceClient(deps, sourceId, (from) => sourceCode(from, workspace, id), true),
+    files: () => withSourceClient(deps, sourceId, async (from) => {
       const path = (await vm(from, findNative(harness as "codex" | "claude-code", nativeId))).toString().trim();
       if (!path) throw new ApiError(409, "fork_source_unavailable", "The source conversation file was not found in its sandbox.");
       // The conversation and its parents are all held at once, so they share one allowance.
@@ -323,7 +344,7 @@ async function cloudForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: 
       for (const parent of harness === "codex" ? await codexLineage(from, path) : [])
         files.push({ path: basename(parent), kind: "lineage", data: await download(from, parent, allowed) });
       return files;
-    })().catch(wrapForkSourceError),
+    }),
   };
 }
 
@@ -523,8 +544,7 @@ async function parentCode(deps: Parameters<typeof cloudroom>[0], threadId: strin
       await restoreParkedWorktree(deps, threadId, environment.id);
       return await localCode(environment.path, id);
     }
-    const from = await cloudroom(deps).threadClient(threadId);
-    return await sourceCode(from, (await from.sessionWorkspace(source.sessionId)).path, id);
+    return await withSourceClient(deps, threadId, async (from) => sourceCode(from, (await from.sessionWorkspace(source.sessionId!)).path, id), true);
   } catch (error) { return error instanceof Error ? error : new Error(String(error)); }
 }
 

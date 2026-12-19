@@ -1,23 +1,26 @@
 import { startEventLoopDelaySampler } from "@cloudroom/process-utils";
 import type { HostDaemonLogger } from "./logger.js";
 
-interface EventLoopStallMonitorOptions {
-  logger: Pick<HostDaemonLogger, "warn">;
-  now?: () => number;
+export interface EventLoopStallMonitorOptions {
+  readonly logger: Pick<HostDaemonLogger, "warn">;
+  readonly now?: () => number;
 }
 
-interface EventLoopStallMonitor {
-  stop: () => void;
+export interface EventLoopStallMonitorHandle {
+  stop(): void;
 }
 
 export function startEventLoopStallMonitor(
-  options: EventLoopStallMonitorOptions,
-): EventLoopStallMonitor {
+  config: EventLoopStallMonitorOptions,
+): EventLoopStallMonitorHandle {
+  const { logger, now } = config;
   return startEventLoopDelaySampler({
-    now: options.now,
-    onSample: ({ stall }) => {
-      if (stall !== null)
-        options.logger.warn(stall, "Host daemon event loop stalled");
+    now,
+    onSample(sample) {
+      if (sample.stall === null) {
+        return;
+      }
+      logger.warn(sample.stall, "Host daemon event loop stalled");
     },
   });
 }

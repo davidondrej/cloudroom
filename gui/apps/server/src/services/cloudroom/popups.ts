@@ -39,7 +39,8 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // The call ticket comes back 3 days after it was closed or clicked, while the website still says the account is owed one.
 // `afterOpenWaitDays`: after an `opened` answer, wait that many days before showing again.
 // `maxCloses`: stop showing once the user has closed this card that many times (distinct days).
-// `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md).
+// `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md). `sites` is a card there
+// too: it offers the Sites & files plugin once (docs/scopes/hosting-offering.md#sites--files).
 const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number }> = {
   invite: {},
   call: { everyDays: 3 },
@@ -49,6 +50,7 @@ const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; after
   scan: { quiet: true, everyDays: 45 },
   partner: { everyDays: 14, afterOpenDays: 30 },
   build: {},
+  sites: {},
 };
 const QUIET_DAYS = 3;
 const CORNER_KEPT = 12;

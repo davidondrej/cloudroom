@@ -299,7 +299,6 @@ export const CLOUDROOM_COMMANDS = [
     description: "Run a team of agents on one task",
     argumentHint: "<task>",
     pluginId: "swarm",
-    harness: "cloudroom",
   },
 ] as const satisfies readonly ProviderCommand[];
 

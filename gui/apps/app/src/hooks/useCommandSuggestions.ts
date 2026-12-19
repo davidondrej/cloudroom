@@ -14,7 +14,7 @@ import {
 } from "./queries/project-queries";
 import {
   commandCatalogCacheKey,
-  readCachedCommandCatalog,
+  hasFreshCommandCatalog,
 } from "@/lib/command-catalog-cache";
 import type { LiveTypeaheadConfig } from "@/components/promptbox/prompt-box-types";
 import { COPY_COMMAND_NAME } from "./useCopyCommand";
@@ -35,6 +35,7 @@ interface UseCommandSuggestionsArgs {
 }
 
 const COMMAND_CATALOG_PREFETCH_STALE_TIME_MS = 30_000;
+const inflightCatalogPrefetches = new Set<string>();
 
 const COPY_COMMAND_SUGGESTION: ProviderCommandSuggestion = {
   kind: "command",
@@ -171,21 +172,29 @@ export function useCommandSuggestions(
       hostId: prefetchHostId,
       threadId: prefetchThreadId,
     });
-    // Desktop composers autofocus on every mount, so warm only a project
-    // with no saved list there.
+    // Desktop composers autofocus on every mount. Refresh any list saved from
+    // an earlier session once in the background, then skip repeat prefetches.
+    const cacheKey = commandCatalogCacheKey(
+      prefetchProjectId,
+      prefetchProviderId,
+    );
     if (
       !isPointerCoarse &&
-      readCachedCommandCatalog(
-        commandCatalogCacheKey(prefetchProjectId, prefetchProviderId),
-      ) !== null
+      (hasFreshCommandCatalog(cacheKey) ||
+        inflightCatalogPrefetches.has(cacheKey))
     ) {
       return;
     }
-    void queryClient.prefetchQuery({
-      ...catalogQuery,
-      retry: false,
-      staleTime: COMMAND_CATALOG_PREFETCH_STALE_TIME_MS,
-    });
+    inflightCatalogPrefetches.add(cacheKey);
+    void queryClient
+      .prefetchQuery({
+        ...catalogQuery,
+        retry: false,
+        staleTime: COMMAND_CATALOG_PREFETCH_STALE_TIME_MS,
+      })
+      .finally(() => {
+        inflightCatalogPrefetches.delete(cacheKey);
+      });
   }, [
     isPointerCoarse,
     prefetchEnvironmentId,

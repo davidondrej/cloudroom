@@ -4,7 +4,7 @@ Keep going when Claude Code or Codex hits its plan limit. Cloudroom picks up the
 
 - A "Continue with Cloudroom" button on the plan-limit card.
 - Cloudroom in the agent picker, for new threads too.
-- It runs on a mix of frontier models and is paid with your Cloud Credits, at cost plus 5.5%.
+- It runs curated frontier models (plus Auto) and is paid with your Cloud Credits.
 
 ## How it works
 

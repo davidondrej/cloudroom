@@ -1,0 +1,13 @@
+One page for everything you host and store on Cloudroom, at the top left of your sidebar.
+
+## What you get
+
+- **Sites:** every `*.cloudroom.page` site your agents published. Open it, copy its link, make it public or private, or delete it.
+- **Files:** everything in your private storage. Open a file, copy a link that works for an hour, or delete it.
+- What it all costs, in Cloud Credits a month.
+
+## How it works
+
+Your agents do the publishing. Ask any of them to "publish this site" or "store this file", and it shows up here.
+
+Publishing sites needs a paid plan. Storing files needs a paid plan or $10 of bought credits.

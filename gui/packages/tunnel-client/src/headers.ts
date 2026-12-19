@@ -1,59 +1,67 @@
 import type { HeaderPair } from "@cloudroom/tunnel-contract";
 
-const SKIP_REQUEST_HEADERS = new Set(["host", "content-length", "connection"]);
+const STRIPPED_REQUEST_HEADERS = new Set([
+  "host",
+  "content-length",
+  "connection",
+]);
 const GATE_AUTH_HEADER = "x-room-gate-auth";
 const LEGACY_GATE_AUTH_HEADER = "x-bb-gate-auth";
 
-interface LoopbackHeaderRewrite {
+export interface LoopbackHeaderRewrite {
   publicOrigin: string;
   loopbackOrigin: string;
   host?: string;
   headers?: Readonly<Record<string, string>>;
   /**
-   * When true (Connect tunnel traffic to this Mac's own server), always mark the request with
-   * `x-room-gate-auth` ("machine" if sent by the relay, otherwise "session"), so a compromised or
-   * misconfigured relay can never omit or spoof the header to impersonate a local desktop caller.
+   * When true, always stamp `x-room-gate-auth` ("machine" if sent by the relay, otherwise "session")
+   * and strip any spoofed or legacy gate-auth headers before forwarding to loopback.
    */
   enforceGateAuth?: boolean;
+}
+
+function isGateAuthHeader(lowerName: string): boolean {
+  return (
+    lowerName === GATE_AUTH_HEADER || lowerName === LEGACY_GATE_AUTH_HEADER
+  );
 }
 
 export function headersForLoopbackRequest(
   headers: HeaderPair[],
   rewrite: LoopbackHeaderRewrite,
 ): Record<string, string> {
-  const forwarded: Record<string, string> = {};
-  const replaced = new Set(
+  const overrideNames = new Set(
     Object.keys(rewrite.headers ?? {}).map((name) => name.toLowerCase()),
   );
+  const out: Record<string, string> = {};
   let gateAuth: "machine" | "session" = "session";
+
   for (const [name, value] of headers) {
-    const lowerName = name.toLowerCase();
-    if (
-      rewrite.enforceGateAuth &&
-      (lowerName === GATE_AUTH_HEADER || lowerName === LEGACY_GATE_AUTH_HEADER)
-    ) {
+    const lower = name.toLowerCase();
+    if (rewrite.enforceGateAuth && isGateAuthHeader(lower)) {
       if (value === "machine") gateAuth = "machine";
       continue;
     }
-    if (SKIP_REQUEST_HEADERS.has(lowerName) || replaced.has(lowerName))
+    if (STRIPPED_REQUEST_HEADERS.has(lower) || overrideNames.has(lower)) {
       continue;
-    forwarded[name] =
-      lowerName === "origin" && value === rewrite.publicOrigin
+    }
+    out[name] =
+      lower === "origin" && value === rewrite.publicOrigin
         ? rewrite.loopbackOrigin
         : value;
   }
+
   if (rewrite.host !== undefined) {
-    forwarded.Host = rewrite.host;
+    out.Host = rewrite.host;
   }
-  const result = { ...forwarded, ...rewrite.headers };
-  if (rewrite.enforceGateAuth) {
-    for (const key of Object.keys(result)) {
-      const lower = key.toLowerCase();
-      if (lower === GATE_AUTH_HEADER || lower === LEGACY_GATE_AUTH_HEADER) {
-        delete result[key];
-      }
+  for (const [name, value] of Object.entries(rewrite.headers ?? {})) {
+    if (rewrite.enforceGateAuth && isGateAuthHeader(name.toLowerCase())) {
+      continue;
     }
-    result[GATE_AUTH_HEADER] = gateAuth;
+    out[name] = value;
   }
-  return result;
+  if (rewrite.enforceGateAuth) {
+    out[GATE_AUTH_HEADER] = gateAuth;
+  }
+  return out;
 }

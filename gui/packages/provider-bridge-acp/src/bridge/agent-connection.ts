@@ -1,3 +1,5 @@
+// Synchronous `ps` snapshot must run before `child.kill()` reparents descendants to PID 1.
+// oxlint-disable-next-line no-restricted-imports
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
@@ -9,8 +11,9 @@ import {
 import type { z } from "zod";
 import { ACP_PROTOCOL_VERSION, acpInitializeResultSchema } from "../wire.js";
 
-const STDERR_TAIL_MAX_CHUNKS = 40;
-const KILL_ESCALATION_MS = 4_000;
+const MAX_STDERR_LINES = 40;
+const SIGKILL_GRACE_MS = 4_000;
+const PS_TIMEOUT_MS = 2_000;
 
 export interface AcpAgentRequestResponder {
   result(value: unknown): void;
@@ -23,7 +26,7 @@ export interface AcpAgentExitInfo {
   stderrTail: string;
 }
 
-interface CreateAcpAgentConnectionOptions {
+interface AgentConnectionConfig {
   command: string;
   args: string[];
   cwd: string;
@@ -38,17 +41,15 @@ interface CreateAcpAgentConnectionOptions {
   onExit(info: AcpAgentExitInfo): void;
 }
 
-interface AcpAgentRequestArgs<TResult> {
+interface OutboundRequestSpec<TResult> {
   method: string;
   params: unknown;
   resultSchema: z.ZodType<TResult>;
 }
 
 export interface AcpAgentConnection {
-  request<TResult>(args: AcpAgentRequestArgs<TResult>): Promise<TResult>;
+  request<TResult>(args: OutboundRequestSpec<TResult>): Promise<TResult>;
   notify(method: string, params: unknown): void;
-  /** Stops the agent; settles once it has exited. */
-  /** `tree` also ends the agent's descendants on Windows, where SIGTERM reaches only the root. */
   kill(options?: { tree?: boolean; descendants?: boolean }): Promise<void>;
   readonly exited: boolean;
   readonly pid?: number | undefined;
@@ -73,54 +74,37 @@ export class AcpAgentResponseError extends Error {
   }
 }
 
-interface PendingAgentRequest {
-  resolve(value: unknown): void;
-  reject(error: Error): void;
-}
-
-interface ParsedAgentMessage {
-  id?: string | number;
-  method?: string;
-  result?: unknown;
-  error?: AgentErrorObject;
-  params?: unknown;
-}
-
-interface AgentErrorObject {
+interface RawAgentError {
   code?: number;
   message?: string;
   data?: unknown;
 }
 
-export function formatAgentError(error: AgentErrorObject): string {
-  const message =
-    error.message ?? `ACP agent returned error code ${error.code ?? "unknown"}`;
-  const details = formatAgentErrorData(error.data);
-  return details === undefined ? message : `${message}: ${details}`;
+interface RawWireMessage {
+  id?: string | number;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: RawAgentError;
 }
 
-/** The HTTP status an agent put in its error's data (Grok: `http_status`), when it gave one. */
-export function agentErrorHttpStatus(data: unknown): number | undefined {
-  if (typeof data !== "object" || data === null) return undefined;
-  const fields = data as Record<string, unknown>;
-  const status = fields.http_status ?? fields.httpStatus ?? fields.status;
-  return typeof status === "number" && status >= 100 && status < 600 ? status : undefined;
+interface InflightRpc {
+  resolve(payload: unknown): void;
+  reject(err: Error): void;
 }
 
-function formatAgentErrorData(data: unknown): string | undefined {
-  if (data === undefined || data === null) {
+function describeErrorData(data: unknown): string | undefined {
+  if (data === null || data === undefined) {
     return undefined;
   }
   if (typeof data === "string") {
-    return data.trim() === "" ? undefined : data;
+    return data.trim().length > 0 ? data : undefined;
   }
-  if (
-    typeof data === "object" &&
-    "details" in data &&
-    typeof data.details === "string" &&
-    data.details.trim() !== ""
-  ) {
-    return data.details;
+  if (typeof data === "object" && "details" in data) {
+    const details = (data as { details?: unknown }).details;
+    if (typeof details === "string" && details.trim().length > 0) {
+      return details;
+    }
   }
   try {
     return JSON.stringify(data);
@@ -129,235 +113,299 @@ function formatAgentErrorData(data: unknown): string | undefined {
   }
 }
 
-function parseAgentLine(line: string): ParsedAgentMessage | null {
-  const trimmed = line.trim();
+export function formatAgentError(error: RawAgentError): string {
+  const headline =
+    error.message ?? `ACP agent returned error code ${error.code ?? "unknown"}`;
+  const extra = describeErrorData(error.data);
+  return extra !== undefined ? `${headline}: ${extra}` : headline;
+}
+
+export function agentErrorHttpStatus(data: unknown): number | undefined {
+  if (typeof data !== "object" || data === null) {
+    return undefined;
+  }
+  const obj = data as Record<string, unknown>;
+  const code = obj["http_status"] ?? obj["httpStatus"] ?? obj["status"];
+  return typeof code === "number" && code >= 100 && code < 600
+    ? code
+    : undefined;
+}
+
+function decodeLine(raw: string): RawWireMessage | null {
+  const trimmed = raw.trim();
   if (!trimmed) {
     return null;
   }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    const parsed: unknown = JSON.parse(trimmed);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+    ) {
+      return parsed as RawWireMessage;
+    }
   } catch {
-    return null;
+    // Ignore non-JSON chatter from agent stdout.
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return null;
+  return null;
+}
+
+function spawnAgentProcess(config: AgentConnectionConfig): ChildProcess {
+  if (process.platform === "win32") {
+    return spawnPortableProcess({
+      command: config.command,
+      args: config.args,
+      cwd: config.cwd,
+      env: config.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
   }
-  return parsed as ParsedAgentMessage;
+  return spawn(config.command, config.args, {
+    cwd: config.cwd,
+    env: config.env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+export function killDescendants(pid: number): void {
+  let psOut: string;
+  try {
+    // oxlint-disable-next-line bb/no-blocking-child-process-call
+    psOut = execFileSync("ps", ["-A", "-o", "pid=,ppid="], {
+      encoding: "utf8",
+      timeout: PS_TIMEOUT_MS,
+    });
+  } catch {
+    return;
+  }
+  const byParent = new Map<number, number[]>();
+  for (const line of psOut.split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 2) {
+      continue;
+    }
+    const childPid = Number(parts[0]);
+    const parentPid = Number(parts[1]);
+    if (!Number.isFinite(childPid) || !Number.isFinite(parentPid)) {
+      continue;
+    }
+    if (childPid <= 0 || parentPid <= 0) {
+      continue;
+    }
+    const list = byParent.get(parentPid);
+    if (list) {
+      list.push(childPid);
+    } else {
+      byParent.set(parentPid, [childPid]);
+    }
+  }
+  const visited = new Set<number>([pid]);
+  const frontier: number[] = [pid];
+  while (frontier.length > 0) {
+    const current = frontier.pop()!;
+    const kids = byParent.get(current);
+    if (!kids) {
+      continue;
+    }
+    for (const kid of kids) {
+      if (visited.has(kid)) {
+        continue;
+      }
+      visited.add(kid);
+      frontier.push(kid);
+      try {
+        process.kill(kid, "SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }
+  }
 }
 
 export function createAcpAgentConnection(
-  options: CreateAcpAgentConnectionOptions,
+  options: AgentConnectionConfig,
 ): AcpAgentConnection {
-  const child: ChildProcess =
-    process.platform === "win32"
-      ? spawnPortableProcess({
-          command: options.command,
-          args: options.args,
-          cwd: options.cwd,
-          env: options.env,
-          stdio: ["pipe", "pipe", "pipe"],
-          windowsHide: true,
-        })
-      : spawn(options.command, options.args, {
-          cwd: options.cwd,
-          env: options.env,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-  experimental_recordProviderChildIo(child, {
+  const proc = spawnAgentProcess(options);
+  experimental_recordProviderChildIo(proc, {
     threadId: options.recordThreadId,
   });
 
-  const pending = new Map<number, PendingAgentRequest>();
-  const stderrChunks: string[] = [];
-  let nextRequestId = 1;
-  let exited = false;
-  let stopping = false;
-  const exit = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-    child.once("error", () => resolve());
+  const inflight = new Map<number, InflightRpc>();
+  const stderrRing: string[] = [];
+  let seq = 1;
+  let closed = false;
+  let shuttingDown = false;
+
+  const exitSettled = new Promise<void>((resolve) => {
+    proc.once("exit", () => resolve());
+    proc.once("error", () => resolve());
   });
 
-  function rejectAllPending(error: Error): void {
-    for (const [, request] of pending) {
-      request.reject(error);
+  function failAllInflight(err: Error): void {
+    for (const entry of inflight.values()) {
+      entry.reject(err);
     }
-    pending.clear();
+    inflight.clear();
   }
 
-  function closeForAgentStdin(error: Error): void {
-    if (exited) {
+  function handleBrokenStdin(err: Error): void {
+    if (closed) {
       return;
     }
-    exited = true;
-    const code =
-      "code" in error && typeof error.code === "string"
-        ? ` (${error.code})`
-        : "";
-    const detail = `stdin closed${code}: ${error.message}`;
-    rejectAllPending(
-      new AcpAgentExitedError(`ACP agent "${options.command}" ${detail}`),
+    closed = true;
+    const errno =
+      "code" in err && typeof err.code === "string" ? ` (${err.code})` : "";
+    const reason = `stdin closed${errno}: ${err.message}`;
+    failAllInflight(
+      new AcpAgentExitedError(`ACP agent "${options.command}" ${reason}`),
     );
-    child.kill("SIGKILL");
-    const stderrTail = [...stderrChunks, detail].join("\n");
+    proc.kill("SIGKILL");
+    const stderrTail = [...stderrRing, reason].join("\n");
     options.onExit({ code: null, signal: null, stderrTail });
   }
 
-  function writeLine(message: object): void {
-    if (stopping) {
+  function sendFrame(payload: object): void {
+    if (shuttingDown) {
       return;
     }
-    const stdin = child.stdin;
+    const stdin = proc.stdin;
     if (!stdin || stdin.destroyed || !stdin.writable) {
-      closeForAgentStdin(new Error("stdin is not writable"));
+      handleBrokenStdin(new Error("stdin is not writable"));
       return;
     }
-    stdin.write(JSON.stringify(message) + "\n");
+    stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  child.stdin?.on("error", (error) => {
-    if (!isClosedPipeError(error)) {
-      throw error;
+  proc.stdin?.on("error", (err) => {
+    if (!isClosedPipeError(err)) {
+      throw err;
     }
-    if (stopping) {
-      child.kill("SIGKILL");
+    if (shuttingDown) {
+      proc.kill("SIGKILL");
       return;
     }
-    closeForAgentStdin(error);
+    handleBrokenStdin(err);
   });
 
-  if (child.stdout) {
-    const stdoutLines = createInterface({
-      input: child.stdout,
-      terminal: false,
-    });
-    stdoutLines.on("line", (line) => {
-      if (stopping) {
+  if (proc.stdout) {
+    const reader = createInterface({ input: proc.stdout, terminal: false });
+    reader.on("line", (rawLine) => {
+      if (shuttingDown) {
         return;
       }
-      const message = parseAgentLine(line);
-      if (!message) {
+      const msg = decodeLine(rawLine);
+      if (!msg) {
         return;
       }
-
-      const id = message.id;
-      if (
-        (typeof id === "string" || typeof id === "number") &&
-        message.method === undefined
-      ) {
-        const numericId = typeof id === "number" ? id : Number(id);
-        const request = pending.get(numericId);
-        if (!request) {
+      const hasId = typeof msg.id === "string" || typeof msg.id === "number";
+      if (hasId && msg.method === undefined) {
+        const key = typeof msg.id === "number" ? msg.id : Number(msg.id);
+        const pending = inflight.get(key);
+        if (!pending) {
           return;
         }
-        pending.delete(numericId);
-        if (message.error) {
-          request.reject(
+        inflight.delete(key);
+        if (msg.error) {
+          pending.reject(
             new AcpAgentResponseError(
-              formatAgentError(message.error),
-              message.error.code,
-              message.error.data,
+              formatAgentError(msg.error),
+              msg.error.code,
+              msg.error.data,
             ),
           );
         } else {
-          request.resolve(message.result);
+          pending.resolve(msg.result);
         }
         return;
       }
-
-      if (typeof message.method !== "string") {
+      if (typeof msg.method !== "string") {
         return;
       }
-
-      if (typeof id === "string" || typeof id === "number") {
-        let settled = false;
-        options.onRequest(message.method, message.params, {
-          result(value) {
-            if (settled) return;
-            settled = true;
-            writeLine({ jsonrpc: "2.0", id, result: value ?? null });
+      if (hasId) {
+        const reqId = msg.id!;
+        let answered = false;
+        options.onRequest(msg.method, msg.params, {
+          result(val) {
+            if (answered) {
+              return;
+            }
+            answered = true;
+            sendFrame({ jsonrpc: "2.0", id: reqId, result: val ?? null });
           },
-          error(code, errorMessage) {
-            if (settled) return;
-            settled = true;
-            writeLine({
-              jsonrpc: "2.0",
-              id,
-              error: { code, message: errorMessage },
-            });
+          error(code, message) {
+            if (answered) {
+              return;
+            }
+            answered = true;
+            sendFrame({ jsonrpc: "2.0", id: reqId, error: { code, message } });
           },
         });
         return;
       }
-
-      options.onNotification(message.method, message.params);
+      options.onNotification(msg.method, msg.params);
     });
   }
 
-  if (child.stderr) {
-    const stderrLines = createInterface({
-      input: child.stderr,
-      terminal: false,
-    });
-    stderrLines.on("line", (line) => {
-      stderrChunks.push(line);
-      if (stderrChunks.length > STDERR_TAIL_MAX_CHUNKS) {
-        stderrChunks.shift();
+  if (proc.stderr) {
+    const errReader = createInterface({ input: proc.stderr, terminal: false });
+    errReader.on("line", (line) => {
+      stderrRing.push(line);
+      if (stderrRing.length > MAX_STDERR_LINES) {
+        stderrRing.shift();
       }
     });
   }
 
-  child.on("error", (error) => {
-    if (exited) {
+  proc.on("error", (err) => {
+    if (closed) {
       return;
     }
-    exited = true;
-    rejectAllPending(
+    closed = true;
+    failAllInflight(
       new AcpAgentExitedError(
-        `Failed to launch ACP agent "${options.command}": ${error.message}`,
-        // Keeps spawn's ENOENT, so a missing CLI reads as not installed.
-        { cause: error },
+        `Failed to launch ACP agent "${options.command}": ${err.message}`,
+        { cause: err },
       ),
     );
-    options.onExit({ code: null, signal: null, stderrTail: error.message });
+    options.onExit({ code: null, signal: null, stderrTail: err.message });
   });
 
-  child.on("exit", (code, signal) => {
-    if (exited) {
+  proc.on("exit", (code, signal) => {
+    if (closed) {
       return;
     }
-    exited = true;
-    const stderrTail = stderrChunks.join("\n");
-    rejectAllPending(
+    closed = true;
+    const stderrTail = stderrRing.join("\n");
+    const suffix = stderrTail ? `: ${stderrTail}` : "";
+    failAllInflight(
       new AcpAgentExitedError(
-        `ACP agent "${options.command}" exited (code ${code ?? "null"}, signal ${signal ?? "null"})${
-          stderrTail ? `: ${stderrTail}` : ""
-        }`,
+        `ACP agent "${options.command}" exited (code ${code ?? "null"}, signal ${signal ?? "null"})${suffix}`,
       ),
     );
     options.onExit({ code, signal, stderrTail });
   });
 
   return {
-    pid: child.pid,
+    pid: proc.pid,
     get exited() {
-      return stopping || exited;
+      return shuttingDown || closed;
     },
 
     request({ method, params, resultSchema }) {
-      if (stopping || exited) {
+      if (shuttingDown || closed) {
         return Promise.reject(
           new AcpAgentExitedError(
             `ACP agent "${options.command}" is not running`,
           ),
         );
       }
-      const id = nextRequestId;
-      nextRequestId += 1;
+      const id = seq++;
       return new Promise((resolve, reject) => {
-        pending.set(id, {
-          resolve: (value) => {
-            const parsed = resultSchema.safeParse(value);
+        inflight.set(id, {
+          resolve(rawValue) {
+            const parsed = resultSchema.safeParse(rawValue);
             if (parsed.success) {
               resolve(parsed.data);
             } else {
@@ -370,106 +418,65 @@ export function createAcpAgentConnection(
           },
           reject,
         });
-        writeLine({ jsonrpc: "2.0", id, method, params });
+        sendFrame({ jsonrpc: "2.0", id, method, params });
       });
     },
 
     notify(method, params) {
-      if (stopping || exited) {
+      if (shuttingDown || closed) {
         return;
       }
-      writeLine({ jsonrpc: "2.0", method, params });
+      sendFrame({ jsonrpc: "2.0", method, params });
     },
 
-    kill(killOptions) {
-      if (stopping || exited) {
-        return exit;
+    kill(killOpts) {
+      if (shuttingDown || closed) {
+        return exitSettled;
       }
-      stopping = true;
-      rejectAllPending(
+      shuttingDown = true;
+      failAllInflight(
         new AcpAgentExitedError(
           `ACP agent "${options.command}" is not running`,
         ),
       );
-      // An agent slow to exit (omp's teardown) is killed, so stopped threads
-      // leave no agents behind (#607).
-      const escalation = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
+      const killTimer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          proc.kill("SIGKILL");
         }
-      }, KILL_ESCALATION_MS);
-      escalation.unref();
-      void exit.then(() => clearTimeout(escalation));
-      if (killOptions?.descendants && process.platform !== "win32" && child.pid) {
-        killDescendants(child.pid);
+      }, SIGKILL_GRACE_MS);
+      killTimer.unref();
+      void exitSettled.then(() => clearTimeout(killTimer));
+
+      if (killOpts?.descendants && process.platform !== "win32" && proc.pid) {
+        killDescendants(proc.pid);
       }
-      if (killOptions?.tree && process.platform === "win32" && child.pid) {
-        void terminateWindowsProcessTrees([child.pid]);
+      if (killOpts?.tree && process.platform === "win32" && proc.pid) {
+        void terminateWindowsProcessTrees([proc.pid]);
       } else {
-        child.kill("SIGTERM");
+        proc.kill("SIGTERM");
       }
-      return exit;
+      return exitSettled;
     },
-  };
-}
-
-/** Kills every process `pid` started, found through `ps` before any dies: an agent's shells may run in process
- *  groups of their own (Agent Zero's), which a signal to the agent never reaches. */
-export function killDescendants(pid: number): void {
-  let table: string;
-  try {
-    table = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 });
-  } catch {
-    return;
-  }
-  const children = new Map<number, number[]>();
-  for (const line of table.split("\n")) {
-    const [child, parent] = line.trim().split(/\s+/).map(Number);
-    if (child && parent) children.set(parent, [...(children.get(parent) ?? []), child]);
-  }
-  for (const stack = [pid], seen = new Set(stack); stack.length > 0; ) {
-    for (const child of children.get(stack.pop()!) ?? []) {
-      if (seen.has(child)) continue;
-      seen.add(child);
-      stack.push(child);
-      try {
-        process.kill(child, "SIGKILL");
-      } catch {
-        // Already gone.
-      }
-    }
-  }
-}
-
-function acpClientCapabilities(
-  parameterizedModelPicker: boolean,
-  fsAccess: boolean,
-) {
-  return {
-    fs: { readTextFile: fsAccess, writeTextFile: fsAccess },
-    terminal: false,
-    ...(parameterizedModelPicker === true
-      ? { _meta: { parameterizedModelPicker: true } }
-      : {}),
   };
 }
 
 export function requestAcpInitialize(
   connection: AcpAgentConnection,
-  {
-    parameterizedModelPicker,
-    fsAccess,
-  }: { parameterizedModelPicker: boolean; fsAccess: boolean },
+  opts: { parameterizedModelPicker: boolean; fsAccess: boolean },
 ) {
+  const capabilities = {
+    fs: { readTextFile: opts.fsAccess, writeTextFile: opts.fsAccess },
+    terminal: false,
+    ...(opts.parameterizedModelPicker
+      ? { _meta: { parameterizedModelPicker: true } }
+      : {}),
+  };
   return connection.request({
     method: "initialize",
     params: {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientInfo: { name: "bb", version: "1.0.0" },
-      clientCapabilities: acpClientCapabilities(
-        parameterizedModelPicker,
-        fsAccess,
-      ),
+      clientCapabilities: capabilities,
     },
     resultSchema: acpInitializeResultSchema,
   });

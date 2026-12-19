@@ -7,7 +7,7 @@ import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface, getAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
-import { useCard, useCardBudget } from "@/lib/popups";
+import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
 
 // One round of the question. A new round needs a new `ROUND` and its own `BETS`: every account is then asked again.
 const ROUND = "1";
@@ -40,13 +40,7 @@ const readSeen = (): number[] => {
 // null: not asked yet. "asking": the account is deciding. "open": it shows. A bet: just ticked. "done": gone until the app restarts.
 const noteAtom = atom<null | "asking" | "open" | "done" | Bet>(null);
 
-/** Claims the showing or saves the answer in the account's card record. null: it could not be reached. */
-const send = async (event: "shown" | "opened" | "closed", variant?: Bet): Promise<boolean | null> => {
-  const response = await fetchWithAppSurface("/api/v1/cloudroom/corner", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ card: "build", key: ROUND, event, ...(variant ? { variant } : {}) }),
-  }).catch(() => null);
-  return response?.ok ? (await response.json().catch(() => null) as { ok?: boolean } | null)?.ok === true : null;
-};
+const send = (event: "shown" | "opened" | "closed", variant?: Bet) => sendCorner("build", ROUND, event, variant);
 
 /**
  * The sticky note on the chat input that asks which big bet to build next (docs/scopes/build-next.md). It comes

@@ -1,3 +1,3 @@
 import type { HostDaemonSkillTree } from "@cloudroom/host-daemon-contract";
 
-export type FetchSkillTree = (treeHash: string) => Promise<HostDaemonSkillTree>;
+export type FetchSkillTree = (hash: string) => Promise<HostDaemonSkillTree>;

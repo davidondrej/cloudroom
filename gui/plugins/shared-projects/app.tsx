@@ -104,7 +104,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                   <li key={person.id ?? `${person.name}/${index}`} className="flex items-center gap-3 px-4 py-2.5">
                     <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold text-foreground">{person.name[0]?.toUpperCase()}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm text-foreground">{person.email ?? person.name}</span>
+                      <span title={person.email ?? person.name} className="block break-all text-sm text-foreground">{person.email ?? person.name}</span>
                       <span className="block text-xs text-muted-foreground">{status(person)}</span>
                     </span>
                     {person.id && person.role === "member" && (confirm === person.id ? (
@@ -137,7 +137,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                       <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold text-foreground">{thread.ownerName[0]?.toUpperCase()}</span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium text-foreground">{thread.title}</span>
-                        <span className="block truncate text-xs text-muted-foreground">{[thread.ownerName, thread.model ?? thread.harness].filter(Boolean).join(" · ")}</span>
+                        <span title={thread.ownerName} className="block truncate text-xs text-muted-foreground">{[thread.ownerName, thread.model ?? thread.harness].filter(Boolean).join(" · ")}</span>
                       </span>
                       <span className="shrink-0 text-xs text-muted-foreground">{when(thread.at)}</span>
                     </button>
@@ -248,7 +248,8 @@ function InviteCard() {
   // In the sidebar, above the plan card. While the sidebar is hidden, the invite waits.
   return createPortal(
     <section {...scopeProps} aria-label="Project invite" className="rounded-lg border border-border bg-surface-raised-solid p-3">
-      <p className="truncate text-xs text-muted-foreground">{invite.from} shared a project</p>
+      {/* The sharer's full email, never cut off: a long address could hide its domain behind "…". */}
+      <p className="text-xs text-muted-foreground"><span className="break-all font-medium text-foreground">{invite.from}</span> shared a project</p>
       <p title={`github.com/${invite.repo}`} className="mt-1 truncate text-sm font-medium text-foreground">{invite.repo}</p>
       <p className="mt-2 text-xs text-muted-foreground">You'll both see each other's Cloud threads in it, and can take them over.</p>
       {problem && <p role="alert" className="mt-2 text-xs text-destructive">{problem}</p>}

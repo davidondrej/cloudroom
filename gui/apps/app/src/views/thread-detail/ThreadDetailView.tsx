@@ -3015,7 +3015,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
               Report a bug
             </Button>
           )}
-          {lock ? null : <ThreadShareButton threadId={thread.id} />}
+          {lock ? null : <ThreadShareButton key={thread.id} threadId={thread.id} />}
         </>
       }
       threadId={thread.id}

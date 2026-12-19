@@ -615,6 +615,10 @@ export interface CloudroomArea {
   director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" | "match" } & Record<string, unknown>): Promise<unknown>;
   /** GPUs (docs/scopes/gpus.md): one `room-cli gpu` step for `/api/desktop/gpu`, signed in as this account. */
   gpu(input: { argv: string[]; thread?: string }): Promise<unknown>;
+  /** Hosted sites (docs/scopes/hosting-offering.md): one `room-cli deploy` step for `/api/desktop/hosting`, signed in as this account. */
+  hosting(input: { action: string } & Record<string, unknown>): Promise<unknown>;
+  /** Stored files (docs/scopes/storage-offering.md): one `room-cli storage` step for `/api/desktop/storage`, signed in as this account. */
+  storage(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
   inference(): Promise<unknown>;
   /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time confirmation, and scoped token from `/api/desktop/uncensored`. */
@@ -714,6 +718,10 @@ export interface CloudroomArea {
   setShareAutoUpdate(threadId: string, enabled: boolean): Promise<ThreadShare>;
   /** Turns the thread's share link off and deletes its shared copy. */
   stopSharingThread(threadId: string): Promise<void>;
+  /** The website in the thread's folder. Never wakes a sandbox or calls the website. */
+  threadSite(threadId: string, signal?: AbortSignal): Promise<ThreadSite>;
+  /** Puts it on cloudroom.page as `name`, replacing a site of the account's with that name. A new one is for anyone with the link; `update` keeps who can open it. */
+  publishThreadSite(threadId: string, input: { name: string; update: boolean }): Promise<HostedSite>;
   /** Copies a shared thread into a new Local thread that starts by reading it. */
   continueShare(link: string): Promise<{ threadId: string; projectId: string }>;
   /** The signed-in Cloudroom account, for Cloudroom Connect. `blocked` says why this Mac can't use Connect. */
@@ -776,6 +784,27 @@ export interface ThreadShare {
   updatedAt: string;
   autoUpdate?: boolean;
   canUpdate?: boolean;
+}
+
+/** The website a thread built. `ready`: it can go online as it is; otherwise it needs a build first. */
+export interface ThreadSite {
+  folder: string | null;
+  builtAt: number | null;
+  ready: boolean;
+  /** Names for it on cloudroom.page when it's new, best first. */
+  names: string[];
+  /** Names it may already be online under, likeliest first. */
+  online: string[];
+}
+
+export interface HostedSite {
+  slug: string;
+  url: string;
+  visibility: "public" | "private";
+  status: "active" | "grace" | "paused" | "killed";
+  /** 0 until its first upload finishes. */
+  deployBytes: number;
+  updatedAt: string;
 }
 
 export interface RoomImportResult {
@@ -881,6 +910,8 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
     director: (input) => transport.readJson(request("/director", input)),
     gpu: (input) => transport.readJson(request("/gpu", input)),
+    hosting: (input) => transport.readJson(request("/hosting", input)),
+    storage: (input) => transport.readJson(request("/storage", input)),
     phonePush: (input) => transport.readJson(request("/push", input)),
     inference: () => transport.readJson(request("/inference", {})),
     uncensored: (input = {}) => transport.readJson(request("/uncensored", input)) as Promise<CloudroomUncensoredStatus>,
@@ -961,6 +992,8 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     shareThread: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save" }) })) as Promise<ThreadShare>,
     setShareAutoUpdate: (threadId, enabled) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "auto-update", enabled }) })) as Promise<ThreadShare>,
     stopSharingThread: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) })),
+    threadSite: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { signal })) as Promise<ThreadSite>,
+    publishThreadSite: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<HostedSite>,
     continueShare: (link) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/shares/continue`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link }) })) as Promise<{ threadId: string; projectId: string }>,
     connectAccount: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`)) as Promise<{ accountId: string | null; blocked?: string }>,
     connectRegister: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<CloudroomConnectRegistration>,

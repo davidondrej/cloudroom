@@ -16,19 +16,20 @@ import {
 } from "@cloudroom/plugin-sdk/internal/host-policy";
 import { createNodeRoomSdk, type RoomSdk } from "@cloudroom/sdk";
 import type { PluginRuntimeStatus } from "@cloudroom/server-contract";
-import { createJiti } from "jiti";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
+  createWriteStream,
   existsSync,
   readFileSync,
   realpathSync,
 } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createKeyedLock } from "../lib/async-deduper.js";
 import type { MachineEnrollmentService } from "../machines/machine-services.js";
@@ -301,24 +302,100 @@ export function forgetMutableRoot(rootDir: string): void {
 
 async function hashFile(
   path: string,
-  keepBytes = false,
 ): Promise<{
   digest: string;
   byteLength: number;
-  bytes?: Buffer<ArrayBuffer>;
 }> {
   const hash = createHash("sha256");
-  const chunks: Buffer[] = [];
   let byteLength = 0;
   for await (const chunk of createReadStream(path)) {
     byteLength += chunk.byteLength;
     hash.update(chunk);
-    if (keepBytes) chunks.push(chunk);
   }
-  const digest = hash.digest("hex");
-  return keepBytes
-    ? { digest, byteLength, bytes: Buffer.concat(chunks) }
-    : { digest, byteLength };
+  return { digest: hash.digest("hex"), byteLength };
+}
+
+/**
+ * Stages a packaged plugin's `host.js` under a digest-named file in `dataDir`
+ * so app updates cannot swap the file mid-run (#3275) without pinning 17+ MB
+ * of buffers in server RAM.
+ */
+async function stageImmutableHostArtifact(args: {
+  dataDir: string;
+  sourcePath: string;
+  expectedDigest: string;
+  expectedByteLength: number;
+}): Promise<string> {
+  const dir = join(args.dataDir, "plugin-host-artifacts");
+  const targetPath = join(dir, `${args.expectedDigest}.js`);
+  const existing = await stat(targetPath).catch(() => null);
+  if (existing?.isFile() && existing.size === args.expectedByteLength) {
+    const verified = await hashFile(targetPath).catch(() => null);
+    if (
+      verified !== null &&
+      verified.digest === args.expectedDigest &&
+      verified.byteLength === args.expectedByteLength
+    ) {
+      return targetPath;
+    }
+  }
+  await mkdir(dir, { recursive: true });
+  const tempPath = join(dir, `${args.expectedDigest}.${randomUUID()}.tmp`);
+  const hash = createHash("sha256");
+  let byteLength = 0;
+  try {
+    // pipeline rejects on any read or write error (ENOSPC, EACCES) instead of an unhandled 'error' event.
+    await pipeline(
+      createReadStream(args.sourcePath),
+      async function* (source: AsyncIterable<Buffer>) {
+        for await (const chunk of source) {
+          byteLength += chunk.byteLength;
+          hash.update(chunk);
+          yield chunk;
+        }
+      },
+      createWriteStream(tempPath, { mode: 0o600 }),
+    );
+    const stagedDigest = hash.digest("hex");
+    if (
+      stagedDigest !== args.expectedDigest ||
+      byteLength !== args.expectedByteLength
+    ) {
+      throw new Error("host artifact changed while staging");
+    }
+    await rename(tempPath, targetPath);
+    return targetPath;
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+const HOST_ARTIFACT_PRUNE_MIN_AGE_MS = 10 * 60_000;
+
+async function pruneStaleHostArtifacts(
+  dataDir: string,
+  registry: PluginServiceDeps["pluginHostArtifacts"],
+): Promise<void> {
+  if (!registry) return;
+  const dir = join(dataDir, "plugin-host-artifacts");
+  const activeNames = new Set<string>();
+  for (const [, artifact] of registry.entries()) {
+    activeNames.add(`${artifact.digest}.js`);
+  }
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  // Skip fresh files: another plugin may be staging or registering one right now.
+  const cutoffMs = Date.now() - HOST_ARTIFACT_PRUNE_MIN_AGE_MS;
+  await Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && !activeNames.has(entry.name))
+      .map(async (entry) => {
+        const path = join(dir, entry.name);
+        const stats = await stat(path).catch(() => null);
+        if (stats === null || stats.mtimeMs > cutoffMs) return;
+        await rm(path, { force: true }).catch(() => undefined);
+      }),
+  );
 }
 
 function sourceKindOf(source: string): "path" | "git" | "npm" | "builtin" {
@@ -1126,7 +1203,7 @@ async function loadHostArtifactCandidate(
   };
   assertWithinLimit((await stat(jsPath).catch(unreadable)).size);
   const [artifact, rawMeta] = await Promise.all([
-    hashFile(jsPath, packaged),
+    hashFile(jsPath),
     readFile(metaPath, "utf8"),
   ]).catch(unreadable);
   assertWithinLimit(artifact.byteLength);
@@ -1150,12 +1227,19 @@ async function loadHostArtifactCandidate(
       `host artifact for plugin "${manifest.id}" has digest ${String(declaredDigest)}, expected ${artifact.digest}`,
     );
   }
+  const artifactPath = packaged
+    ? await stageImmutableHostArtifact({
+        dataDir: ctx.deps.dataDir,
+        sourcePath: jsPath,
+        expectedDigest: artifact.digest,
+        expectedByteLength: artifact.byteLength,
+      }).catch(unreadable)
+    : jsPath;
   return {
-    path: jsPath,
+    path: artifactPath,
     byteLength: artifact.byteLength,
     digest: artifact.digest,
     generation: randomUUID(),
-    ...(artifact.bytes !== undefined && { bytes: artifact.bytes }),
   };
 }
 
@@ -1498,10 +1582,12 @@ async function runPluginServerFactory(
     );
   const mod = (await (loadsNatively
     ? import(pathToFileURL(entry).href)
-    : createJiti(import.meta.url, {
-        moduleCache: false,
-        ...(pluginSdkAlias !== undefined && { alias: pluginSdkAlias }),
-      }).import(entry))) as { default?: unknown };
+    : (await import("jiti"))
+        .createJiti(import.meta.url, {
+          moduleCache: false,
+          ...(pluginSdkAlias !== undefined && { alias: pluginSdkAlias }),
+        })
+        .import(entry))) as { default?: unknown };
   if (typeof mod.default !== "function") {
     throw new Error(
       `server entry must default-export a factory (bb) => void, got ${typeof mod.default}`,
@@ -1919,6 +2005,10 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         .map((row) => row.id);
       const results = await Promise.allSettled(
         ids.map((id) => ctx.withLifecycleLock(id, () => loadOne(ctx, id))),
+      );
+      void pruneStaleHostArtifacts(
+        ctx.deps.dataDir,
+        ctx.deps.pluginHostArtifacts,
       );
       const failed = results.find((result) => result.status === "rejected");
       if (failed) throw failed.reason;

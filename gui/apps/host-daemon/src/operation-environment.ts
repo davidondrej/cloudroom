@@ -1,21 +1,27 @@
-import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
+import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
 
 export function operationEnvironment(
-  entries: readonly HostDaemonContributedEnvEntry[],
-  base: NodeJS.ProcessEnv,
-  inherited = false,
+  contributions: readonly HostDaemonContributedEnvEntry[],
+  baseEnv: NodeJS.ProcessEnv,
+  sanitizeInherited = false,
 ): NodeJS.ProcessEnv {
-  const env = inherited
-    ? sanitizeInheritedChildProcessEnv({ env: base })
-    : { ...base };
-  for (const entry of entries) {
-    if (typeof entry.value === "string") env[entry.name] = entry.value;
-    else {
-      if (!base.ROOM_SERVER_URL)
-        throw new Error("Host environment requires ROOM_SERVER_URL");
-      env[entry.name] = `${base.ROOM_SERVER_URL}${entry.value.serverPath}`;
+  const output: NodeJS.ProcessEnv = sanitizeInherited
+    ? sanitizeInheritedChildProcessEnv({ env: baseEnv })
+    : { ...baseEnv };
+
+  for (const contribution of contributions) {
+    if (typeof contribution.value === "string") {
+      output[contribution.name] = contribution.value;
+      continue;
     }
+    const serverOrigin = baseEnv.ROOM_SERVER_URL;
+    if (!serverOrigin) {
+      throw new Error("Host environment requires ROOM_SERVER_URL");
+    }
+    output[contribution.name] =
+      `${serverOrigin}${contribution.value.serverPath}`;
   }
-  return env;
+
+  return output;
 }

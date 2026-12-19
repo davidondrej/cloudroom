@@ -381,6 +381,12 @@ export interface AgentRuntime {
 
   listRunningProviders(): string[];
 
+  /** Shuts down one idle provider bridge process without tearing down the rest of the runtime. */
+  shutdownProvider?(args: {
+    providerId: string;
+    bridgeLaunch: AgentRuntimeBridgeLaunch;
+  }): Promise<void>;
+
   /** Sends a provider's newer skill catalog to its running bridges and to later ones (#4264). */
   configureSkillRoots?(args: {
     providerId: string;

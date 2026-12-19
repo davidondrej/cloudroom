@@ -111,6 +111,7 @@ import {
 import { isBackgroundCommandTaskType } from "@cloudroom/domain";
 import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
+import { SandboxResizeNotice, sandboxResize } from "./SandboxResizeNotice.js";
 import {
   HermesLoginRow,
   hermesLoginRow,
@@ -1145,6 +1146,10 @@ const ConversationRowContent = memo(function ConversationRowContent({
   const loop = row.role === "user" ? loopRun(row.text) : null;
   if (loop !== null) {
     return <LoopRunMarker run={loop} createdAt={row.createdAt} />;
+  }
+  const resize = row.role === "user" ? sandboxResize(row.text) : null;
+  if (resize !== null) {
+    return <SandboxResizeNotice resize={resize} />;
   }
   if (row.role === "user") {
     const originKind = isForkSeedAnchorRow(row) ? threadOriginKind : null;

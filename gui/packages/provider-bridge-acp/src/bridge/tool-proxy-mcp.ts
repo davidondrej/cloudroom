@@ -1,9 +1,8 @@
-import { dynamicToolSchema } from "@cloudroom/domain";
-import type { DynamicTool } from "@cloudroom/domain";
+import { dynamicToolSchema, type DynamicTool } from "@cloudroom/domain";
 import {
-  buildBridgeToolCallContent as experimental_buildBridgeToolCallContent,
-  providerToolCallCancellationSchema,
   PROVIDER_TOOL_CALL_CANCELLED_METHOD,
+  buildBridgeToolCallContent,
+  providerToolCallCancellationSchema,
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
@@ -11,12 +10,15 @@ import { z } from "zod";
 
 export const ACP_BRIDGE_MCP_SERVER_NAME = "room-bridge";
 
-const ENV_HOST = "ROOM_ACP_DYNAMIC_TOOL_HOST";
-const ENV_PORT = "ROOM_ACP_DYNAMIC_TOOL_PORT";
-const ENV_TOKEN = "ROOM_ACP_DYNAMIC_TOOL_TOKEN";
-const ENV_THREAD_ID = "ROOM_ACP_DYNAMIC_TOOL_THREAD_ID";
-const ENV_TOOLS = "ROOM_ACP_DYNAMIC_TOOLS";
-const ENV_PROGRESS_INTERVAL_MS = "ROOM_ACP_DYNAMIC_TOOL_PROGRESS_INTERVAL_MS";
+const ENV_BRIDGE_HOST = "ROOM_ACP_DYNAMIC_TOOL_HOST";
+const ENV_BRIDGE_PORT = "ROOM_ACP_DYNAMIC_TOOL_PORT";
+const ENV_BRIDGE_TOKEN = "ROOM_ACP_DYNAMIC_TOOL_TOKEN";
+const ENV_BRIDGE_THREAD = "ROOM_ACP_DYNAMIC_TOOL_THREAD_ID";
+const ENV_BRIDGE_TOOLS = "ROOM_ACP_DYNAMIC_TOOLS";
+const ENV_HEARTBEAT_MS = "ROOM_ACP_DYNAMIC_TOOL_PROGRESS_INTERVAL_MS";
+
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const FALLBACK_MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export interface AcpMcpServerConfig {
   name: string;
@@ -25,7 +27,7 @@ export interface AcpMcpServerConfig {
   env: { name: string; value: string }[];
 }
 
-interface BuildAcpMcpServerConfigArgs {
+interface McpConfigInput {
   bridgeArgs: string[];
   command: string;
   dynamicTools: readonly DynamicTool[];
@@ -53,15 +55,17 @@ export const dynamicToolBridgeRequestSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-type BridgeRequest = z.input<typeof dynamicToolBridgeRequestSchema>;
+type OutboundBridgeFrame = z.input<typeof dynamicToolBridgeRequestSchema>;
+type OutboundBridgeBody =
+  | { kind: "initialized"; toolCount: number }
+  | {
+      kind: "toolCall";
+      arguments: Record<string, unknown>;
+      callId: string;
+      tool: string;
+    };
 
-type BridgeRequestPayload = BridgeRequest extends infer R
-  ? R extends unknown
-    ? Omit<R, "threadId" | "token">
-    : never
-  : never;
-
-const bridgeToolCallResponseSchema = z.union([
+const bridgeReplySchema = z.union([
   z.object({
     ok: z.literal(true),
     content: z.string(),
@@ -84,30 +88,26 @@ const bridgeToolCallResponseSchema = z.union([
   }),
   z.object({ ok: z.literal(false), error: z.string() }),
 ]);
-type BridgeToolCallResponse = z.infer<typeof bridgeToolCallResponseSchema>;
+type BridgeReply = z.infer<typeof bridgeReplySchema>;
 
-const jsonRpcMessageSchema = z.object({
+const inboundMcpFrameSchema = z.object({
   id: z.union([z.string(), z.number().int()]).optional(),
   method: z.string().optional(),
   params: z.unknown().optional(),
 });
-type JsonRpcMessage = z.infer<typeof jsonRpcMessageSchema>;
+type InboundMcpFrame = z.infer<typeof inboundMcpFrameSchema>;
 
-interface McpServerEnvironment {
+interface ProxyRuntimeConfig {
   host: string;
   port: number;
-  progressIntervalMs: number | undefined;
+  heartbeatMs: number | undefined;
   threadId: string;
   token: string;
   tools: DynamicTool[];
 }
 
-let nextMcpToolCallId = 0;
-
-const TOOL_CALL_PROGRESS_INTERVAL_MS = 15_000;
-
 export function buildAcpMcpServerConfig(
-  args: BuildAcpMcpServerConfigArgs,
+  args: McpConfigInput,
 ): AcpMcpServerConfig {
   return {
     name: ACP_BRIDGE_MCP_SERVER_NAME,
@@ -115,281 +115,300 @@ export function buildAcpMcpServerConfig(
     args: args.bridgeArgs,
     env: [
       ...args.runtimeEnv,
-      { name: ENV_HOST, value: args.host },
-      { name: ENV_PORT, value: String(args.port) },
-      { name: ENV_TOKEN, value: args.token },
-      { name: ENV_THREAD_ID, value: args.threadId },
-      { name: ENV_TOOLS, value: JSON.stringify(args.dynamicTools) },
+      { name: ENV_BRIDGE_HOST, value: args.host },
+      { name: ENV_BRIDGE_PORT, value: String(args.port) },
+      { name: ENV_BRIDGE_TOKEN, value: args.token },
+      { name: ENV_BRIDGE_THREAD, value: args.threadId },
+      { name: ENV_BRIDGE_TOOLS, value: JSON.stringify(args.dynamicTools) },
     ],
   };
 }
 
-function readEnvironment(): McpServerEnvironment {
-  const port = Number(process.env[ENV_PORT]);
+function loadProxyConfig(): ProxyRuntimeConfig {
+  const port = Number(process.env[ENV_BRIDGE_PORT]);
   if (!Number.isInteger(port) || port <= 0) {
-    throw new Error(`${ENV_PORT} must be a positive integer`);
+    throw new Error(`${ENV_BRIDGE_PORT} must be a positive integer`);
   }
-  const host = process.env[ENV_HOST];
-  const token = process.env[ENV_TOKEN];
-  const threadId = process.env[ENV_THREAD_ID];
-  const toolsJson = process.env[ENV_TOOLS];
-  if (!host || !token || !threadId || !toolsJson) {
+  const host = process.env[ENV_BRIDGE_HOST];
+  const token = process.env[ENV_BRIDGE_TOKEN];
+  const threadId = process.env[ENV_BRIDGE_THREAD];
+  const rawTools = process.env[ENV_BRIDGE_TOOLS];
+  if (!host || !token || !threadId || !rawTools) {
     throw new Error("Missing ACP dynamic tool MCP server environment");
   }
-  const parsedTools = JSON.parse(toolsJson) as unknown;
-  const tools = dynamicToolSchema.array().parse(parsedTools);
-  const rawProgressInterval = process.env[ENV_PROGRESS_INTERVAL_MS];
-  const progressIntervalMs =
-    rawProgressInterval !== undefined && Number(rawProgressInterval) > 0
-      ? Number(rawProgressInterval)
-      : undefined;
+  const tools = dynamicToolSchema
+    .array()
+    .parse(JSON.parse(rawTools) as unknown);
+  const rawInterval = process.env[ENV_HEARTBEAT_MS];
+  const parsedInterval = rawInterval !== undefined ? Number(rawInterval) : NaN;
   return {
     host,
     port,
-    progressIntervalMs,
+    heartbeatMs:
+      Number.isFinite(parsedInterval) && parsedInterval > 0
+        ? parsedInterval
+        : undefined,
     threadId,
     token,
     tools,
   };
 }
 
-function writeJson(message: unknown): void {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+function emitStdoutJson(payload: unknown): void {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-function writeResult(id: string | number, result: unknown): void {
-  writeJson({ jsonrpc: "2.0", id, result });
+function replyResult(id: string | number, result: unknown): void {
+  emitStdoutJson({ jsonrpc: "2.0", id, result });
 }
 
-function writeError(id: string | number, code: number, message: string): void {
-  writeJson({ jsonrpc: "2.0", id, error: { code, message } });
+function replyError(id: string | number, code: number, message: string): void {
+  emitStdoutJson({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-function mcpToolCallId(toolName: string): string {
-  nextMcpToolCallId += 1;
-  return `acp-mcp-${toolName}-${Date.now()}-${nextMcpToolCallId}`;
-}
-
-function callBridge(
-  env: McpServerEnvironment,
-  request: BridgeRequestPayload,
-  signal?: AbortSignal,
-): Promise<BridgeToolCallResponse> {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection({ host: env.host, port: env.port });
-    const abort = () => {
-      socket.destroy();
-      reject(new Error("ACP dynamic tool call cancelled"));
-    };
-    signal?.addEventListener("abort", abort, { once: true });
-    socket.once("close", () => signal?.removeEventListener("abort", abort));
-    if (signal?.aborted) abort();
-    let buffer = "";
-    socket.setEncoding("utf8");
-    socket.on("connect", () => {
-      const payload: BridgeRequest = {
-        ...request,
-        threadId: env.threadId,
-        token: env.token,
-      };
-      socket.write(`${JSON.stringify(payload)}\n`);
-    });
-    socket.on("data", (chunk) => {
-      buffer += chunk;
-      const newlineIndex = buffer.indexOf("\n");
-      if (newlineIndex === -1) {
-        return;
-      }
-      const line = buffer.slice(0, newlineIndex);
-      socket.end();
-      try {
-        resolve(bridgeToolCallResponseSchema.parse(JSON.parse(line)));
-      } catch (error) {
-        reject(error);
-      }
-    });
-    socket.on("error", reject);
-    socket.on("end", () => {
-      if (!buffer.includes("\n")) {
-        reject(new Error("ACP dynamic tool bridge closed without a response"));
-      }
-    });
-  });
-}
-
-function objectParams(params: unknown): Record<string, unknown> {
-  return params && typeof params === "object" && !Array.isArray(params)
-    ? (params as Record<string, unknown>)
+function asObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
     : {};
 }
 
-function readProgressToken(params: unknown): string | number | null {
-  const meta = objectParams(objectParams(params)._meta).progressToken;
-  return typeof meta === "string" || typeof meta === "number" ? meta : null;
+function extractProgressToken(params: unknown): string | number | null {
+  const meta = asObject(asObject(params)["_meta"]);
+  const token = meta["progressToken"];
+  return typeof token === "string" || typeof token === "number" ? token : null;
 }
 
-function startProgressHeartbeat(args: {
-  intervalMs?: number;
-  progressToken: string | number;
-}): () => void {
-  let progress = 0;
-  const timer = setInterval(() => {
-    progress += 1;
-    writeJson({
+function sendBridgeRequest(
+  cfg: ProxyRuntimeConfig,
+  body: OutboundBridgeBody,
+  signal?: AbortSignal,
+): Promise<BridgeReply> {
+  return new Promise((resolve, reject) => {
+    const conn = createConnection({ host: cfg.host, port: cfg.port });
+    let finished = false;
+    let chunkBuf = "";
+
+    const settle = (fn: () => void) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+
+    const onAbort = () => {
+      conn.destroy();
+      settle(() => reject(new Error("ACP dynamic tool call cancelled")));
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    conn.setEncoding("utf8");
+    conn.on("connect", () => {
+      const frame: OutboundBridgeFrame = {
+        ...body,
+        threadId: cfg.threadId,
+        token: cfg.token,
+      };
+      conn.write(`${JSON.stringify(frame)}\n`);
+    });
+
+    conn.on("data", (chunk: string) => {
+      chunkBuf += chunk;
+      const nl = chunkBuf.indexOf("\n");
+      if (nl === -1) {
+        return;
+      }
+      const line = chunkBuf.slice(0, nl);
+      conn.end();
+      settle(() => {
+        try {
+          resolve(bridgeReplySchema.parse(JSON.parse(line)));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+
+    conn.on("error", (err) => settle(() => reject(err)));
+    conn.on("end", () => {
+      if (!chunkBuf.includes("\n")) {
+        settle(() =>
+          reject(
+            new Error("ACP dynamic tool bridge closed without a response"),
+          ),
+        );
+      }
+    });
+    conn.once("close", () => signal?.removeEventListener("abort", onAbort));
+  });
+}
+
+function beginHeartbeat(
+  token: string | number,
+  intervalMs: number | undefined,
+): () => void {
+  let tick = 0;
+  const handle = setInterval(() => {
+    tick += 1;
+    emitStdoutJson({
       jsonrpc: "2.0",
       method: "notifications/progress",
-      params: { progressToken: args.progressToken, progress },
+      params: { progressToken: token, progress: tick },
     });
-  }, args.intervalMs ?? TOOL_CALL_PROGRESS_INTERVAL_MS);
-  return () => clearInterval(timer);
+  }, intervalMs ?? DEFAULT_HEARTBEAT_MS);
+  return () => clearInterval(handle);
 }
 
-async function handleRequest(
-  env: McpServerEnvironment,
-  message: JsonRpcMessage,
-  pending: Map<string | number, AbortController>,
-): Promise<void> {
-  if (message.method === PROVIDER_TOOL_CALL_CANCELLED_METHOD) {
-    const cancellation = providerToolCallCancellationSchema.safeParse(
-      message.params,
-    );
-    if (cancellation.success) pending.get(cancellation.data.requestId)?.abort();
-    return;
-  }
-  if (message.id === undefined || message.method === undefined) {
-    return;
-  }
+export function runAcpDynamicToolMcpServer(): void {
+  const cfg = loadProxyConfig();
+  const inflightById = new Map<string | number, AbortController>();
+  let callCounter = 0;
 
-  switch (message.method) {
-    case "initialize":
-      writeResult(message.id, {
+  async function dispatch(frame: InboundMcpFrame): Promise<void> {
+    if (frame.method === PROVIDER_TOOL_CALL_CANCELLED_METHOD) {
+      const parsed = providerToolCallCancellationSchema.safeParse(frame.params);
+      if (parsed.success) {
+        inflightById.get(parsed.data.requestId)?.abort();
+      }
+      return;
+    }
+    if (frame.id === undefined || frame.method === undefined) {
+      return;
+    }
+
+    if (frame.method === "initialize") {
+      const clientVersion = asObject(frame.params)["protocolVersion"];
+      replyResult(frame.id, {
         protocolVersion:
-          typeof objectParams(message.params).protocolVersion === "string"
-            ? objectParams(message.params).protocolVersion
-            : "2024-11-05",
+          typeof clientVersion === "string"
+            ? clientVersion
+            : FALLBACK_MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },
         serverInfo: { name: ACP_BRIDGE_MCP_SERVER_NAME, version: "1.0.0" },
       });
-      void callBridge(env, {
+      void sendBridgeRequest(cfg, {
         kind: "initialized",
-        toolCount: env.tools.length,
-      }).catch((error) => {
+        toolCount: cfg.tools.length,
+      }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
         process.stderr.write(
-          `room-bridge MCP: failed to report initialize: ${
-            error instanceof Error ? error.message : String(error)
-          }\n`,
+          `room-bridge MCP: failed to report initialize: ${msg}\n`,
         );
       });
       return;
+    }
 
-    case "tools/list":
-      writeResult(message.id, {
-        tools: env.tools.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
+    if (frame.method === "tools/list") {
+      replyResult(frame.id, {
+        tools: cfg.tools.map(({ name, description, inputSchema }) => ({
+          name,
+          description,
+          inputSchema,
         })),
       });
       return;
+    }
 
-    case "tools/call": {
-      if (pending.has(message.id)) return;
-      const params = objectParams(message.params);
-      const name = typeof params.name === "string" ? params.name : "";
-      const tool = env.tools.find((candidate) => candidate.name === name);
-      if (!tool) {
-        writeError(message.id, -32602, `Unknown tool: ${name}`);
+    if (frame.method === "tools/call") {
+      if (inflightById.has(frame.id)) {
         return;
       }
-      const rawArguments = params.arguments;
-      const toolArguments =
-        rawArguments &&
-        typeof rawArguments === "object" &&
-        !Array.isArray(rawArguments)
-          ? (rawArguments as Record<string, unknown>)
-          : {};
+      const params = asObject(frame.params);
+      const toolName = typeof params["name"] === "string" ? params["name"] : "";
+      const spec = cfg.tools.find((item) => item.name === toolName);
+      if (!spec) {
+        replyError(frame.id, -32602, `Unknown tool: ${toolName}`);
+        return;
+      }
+      const toolArgs = asObject(params["arguments"]);
       const controller = new AbortController();
-      pending.set(message.id, controller);
-      const progressToken = readProgressToken(message.params);
+      inflightById.set(frame.id, controller);
+
+      const progressToken = extractProgressToken(frame.params);
       const stopHeartbeat =
-        progressToken === null
-          ? () => {}
-          : startProgressHeartbeat({
-              intervalMs: env.progressIntervalMs,
-              progressToken,
-            });
-      controller.signal.addEventListener("abort", stopHeartbeat, {
-        once: true,
-      });
+        progressToken !== null
+          ? beginHeartbeat(progressToken, cfg.heartbeatMs)
+          : undefined;
+      if (stopHeartbeat) {
+        controller.signal.addEventListener("abort", stopHeartbeat, {
+          once: true,
+        });
+      }
+
       try {
-        const result = await callBridge(
-          env,
+        callCounter += 1;
+        const reply = await sendBridgeRequest(
+          cfg,
           {
             kind: "toolCall",
-            arguments: toolArguments,
-            callId: mcpToolCallId(tool.name),
-            tool: tool.name,
+            arguments: toolArgs,
+            callId: `acp-mcp-${spec.name}-${Date.now()}-${callCounter}`,
+            tool: spec.name,
           },
           controller.signal,
         );
-        if (controller.signal.aborted) return;
-        if (!result.ok) {
-          writeResult(message.id, {
-            content: [{ type: "text", text: result.error }],
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (!reply.ok) {
+          replyResult(frame.id, {
+            content: [{ type: "text", text: reply.error }],
             isError: true,
           });
           return;
         }
-        writeResult(message.id, {
-          content: experimental_buildBridgeToolCallContent(result),
-          ...(result.isError ? { isError: true } : {}),
+        replyResult(frame.id, {
+          content: buildBridgeToolCallContent(reply),
+          ...(reply.isError ? { isError: true } : {}),
         });
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        writeResult(message.id, {
+      } catch (err) {
+        if (controller.signal.aborted) {
+          return;
+        }
+        replyResult(frame.id, {
           content: [
             {
               type: "text",
-              text: error instanceof Error ? error.message : String(error),
+              text: err instanceof Error ? err.message : String(err),
             },
           ],
           isError: true,
         });
       } finally {
-        stopHeartbeat();
-        controller.signal.removeEventListener("abort", stopHeartbeat);
-        pending.delete(message.id);
+        stopHeartbeat?.();
+        if (stopHeartbeat) {
+          controller.signal.removeEventListener("abort", stopHeartbeat);
+        }
+        inflightById.delete(frame.id);
       }
       return;
     }
 
-    default:
-      writeError(
-        message.id,
-        -32601,
-        `Unsupported MCP method: ${message.method}`,
-      );
+    replyError(frame.id, -32601, `Unsupported MCP method: ${frame.method}`);
   }
-}
 
-export function runAcpDynamicToolMcpServer(): void {
-  const env = readEnvironment();
-  const pending = new Map<string | number, AbortController>();
-  const rl = createInterface({ input: process.stdin, terminal: false });
-  rl.on("close", () => {
-    for (const controller of pending.values()) controller.abort();
+  const reader = createInterface({ input: process.stdin, terminal: false });
+  reader.on("close", () => {
+    for (const ctrl of inflightById.values()) {
+      ctrl.abort();
+    }
   });
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
+  reader.on("line", (rawLine) => {
+    const trimmed = rawLine.trim();
     if (!trimmed) {
       return;
     }
-    let message: JsonRpcMessage;
     try {
-      message = jsonRpcMessageSchema.parse(JSON.parse(trimmed));
+      const parsed = inboundMcpFrameSchema.parse(JSON.parse(trimmed));
+      void dispatch(parsed);
     } catch {
-      return;
+      // Ignore malformed lines on stdin.
     }
-    void handleRequest(env, message, pending);
   });
 }

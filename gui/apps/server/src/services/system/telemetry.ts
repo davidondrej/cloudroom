@@ -265,7 +265,7 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
 /** The cards at the top right, as the app's corner module lists them (packages/shared-ui/src/lib/corner.ts).
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
  *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build"] as const;
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
@@ -432,7 +432,7 @@ export function createNoopTelemetryService(): TelemetryService {
   return noopTelemetryService;
 }
 
-/** The surface of the request being handled (`desktop`, `web`, `mobile`, `api`); undefined outside a request. */
+/** The surface of the request being handled (`desktop`, `web`, `mobile`, `ios_app`, `android_app`, `api`); undefined outside a request. */
 export function currentAppSurface(): RequestAppSurface | undefined {
   return telemetryAppSurfaceStorage.getStore();
 }

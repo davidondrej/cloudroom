@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
   render,
@@ -19,7 +20,7 @@ function renderSection(overrides?: {
   onManagedBranchPrefixChange?: (prefix: string) => void;
 }) {
   return render(
-    <>
+    <QueryClientProvider client={new QueryClient()}>
       <GeneralSettingsSection
         collapseFinishedTurns
         desktopBrowserAvailable={false}
@@ -52,7 +53,7 @@ function renderSection(overrides?: {
         bugReportsEnabled
         onBugReportsEnabledChange={vi.fn()}
       />
-    </>,
+    </QueryClientProvider>,
   );
 }
 

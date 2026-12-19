@@ -1,40 +1,45 @@
 import {
   ACP_AGENT_MANAGED_REASONING_EFFORT,
   reasoningLevelValues,
+  type AvailableModel,
+  type ReasoningLevel,
+  type ServiceTier,
 } from "@cloudroom/domain";
-import type { AvailableModel, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
 import {
   isLocalProviderId,
   resolveLocalModelDisplayName,
 } from "@cloudroom/process-utils/local-models";
 import type { AcpConfigOption, AcpSessionModels } from "../wire.js";
 
-interface RawAgentModel {
+interface ParsedModelLine {
   id: string;
   displayName: string;
   isDefault?: true;
 }
-
-export const ACP_NATIVE_REASONING_EFFORTS: AvailableModel["supportedReasoningEfforts"] =
-  [ACP_AGENT_MANAGED_REASONING_EFFORT];
 
 export interface AcpNativeReasoningSupport {
   supportedReasoningEfforts: AvailableModel["supportedReasoningEfforts"];
   defaultReasoningEffort: ReasoningLevel;
 }
 
-interface AgentModelVariant extends RawAgentModel {
-  effort: ReasoningLevel;
-  effortToken: string | undefined;
-  fast: boolean;
-  thinking: boolean;
+export interface AgentModelCatalog {
+  models: AvailableModel[];
+  cliDefaultModelId?: string;
+  resolveVariant(args: {
+    model: string;
+    reasoningLevel?: ReasoningLevel;
+    serviceTier?: ServiceTier;
+  }): string | undefined;
 }
 
-const MODEL_LINE_PATTERN = /^(\S+) - (.+)$/;
-const BARE_PROVIDER_MODEL_LINE_PATTERN = /^\S+\/\S+$/;
-const BULLETED_MODEL_LINE_PATTERN = /^[*-]\s+(\S+)(?:\s+\(([^)]*)\))?$/u;
+export const ACP_NATIVE_REASONING_EFFORTS: AvailableModel["supportedReasoningEfforts"] =
+  [ACP_AGENT_MANAGED_REASONING_EFFORT];
 
-const EFFORT_TOKENS: ReadonlyArray<readonly [string, ReasoningLevel]> = [
+const DASH_LINE_RE = /^(\S+) - (.+)$/;
+const BULLET_LINE_RE = /^[*-]\s+(\S+)(?:\s+\(([^)]*)\))?$/u;
+const SLASH_ID_RE = /^\S+\/\S+$/;
+
+const EFFORT_SUFFIXES: readonly (readonly [string, ReasoningLevel])[] = [
   ["extra-high", "xhigh"],
   ["medium", "medium"],
   ["xhigh", "xhigh"],
@@ -44,397 +49,398 @@ const EFFORT_TOKENS: ReadonlyArray<readonly [string, ReasoningLevel]> = [
   ["none", "none"],
 ];
 
-const FAST_TAIL = "-fast";
-const THINKING_TOKEN = "thinking";
+const EFFORT_RANK: ReadonlyMap<ReasoningLevel, number> = new Map(
+  reasoningLevelValues.map((lvl, idx) => [lvl, idx]),
+);
 
-export interface AgentModelCatalog {
-  models: AvailableModel[];
-  /** Set only when the CLI marked a model "(default)", like Grok's `* grok-4.7 (default)`. */
-  cliDefaultModelId?: string;
-  resolveVariant(args: {
-    model: string;
-    reasoningLevel?: ReasoningLevel;
-    serviceTier?: ServiceTier;
-  }): string | undefined;
+const NATIVE_VALUE_TO_LEVEL: ReadonlyMap<string, ReasoningLevel> = new Map([
+  ["none", "none"],
+  ["minimal", "low"],
+  ["low", "low"],
+  ["medium", "medium"],
+  ["high", "high"],
+  ["xhigh", "xhigh"],
+  ["ultracode", "ultracode"],
+  ["max", "max"],
+  ["ultra", "ultra"],
+]);
+
+const LEVEL_TO_NATIVE_VALUES: ReadonlyMap<ReasoningLevel, readonly string[]> =
+  new Map([
+    ["none", ["none"]],
+    ["low", ["low", "minimal"]],
+    ["medium", ["medium"]],
+    ["high", ["high"]],
+    ["xhigh", ["xhigh"]],
+    ["ultracode", ["ultracode", "xhigh"]],
+    ["max", ["max", "xhigh"]],
+    ["ultra", ["ultra", "max"]],
+  ]);
+
+const BRAND_CASING: ReadonlyMap<string, string> = new Map([
+  ["gpt", "GPT"],
+  ["glm", "GLM"],
+  ["deepseek", "DeepSeek"],
+  ["minimax", "MiniMax"],
+  ["mimo", "MiMo"],
+]);
+
+const EFFORT_LABELS: ReadonlyMap<string, string> = new Map([
+  ["extra-high", "Extra High"],
+  ["medium", "Medium"],
+  ["xhigh", "Extra High"],
+  ["high", "High"],
+  ["low", "Low"],
+  ["max", "Max"],
+  ["ultra", "Ultra"],
+  ["none", "None"],
+]);
+
+function compareReasoningLevels(a: ReasoningLevel, b: ReasoningLevel): number {
+  return (EFFORT_RANK.get(a) ?? 0) - (EFFORT_RANK.get(b) ?? 0);
 }
 
-export function parseAgentModelLines(stdout: string): RawAgentModel[] {
-  const models: RawAgentModel[] = [];
-  for (const line of stdout.split("\n")) {
-    const trimmed = line.trim();
-    const match = MODEL_LINE_PATTERN.exec(trimmed);
-    if (!match) {
-      const bulletMatch = BULLETED_MODEL_LINE_PATTERN.exec(trimmed);
-      if (bulletMatch) {
-        const [, id, note] = bulletMatch;
-        models.push({
-          id,
-          displayName: id,
-          ...(note === "default" ? { isDefault: true as const } : {}),
-        });
-        continue;
-      }
-      if (BARE_PROVIDER_MODEL_LINE_PATTERN.test(trimmed)) {
-        models.push({ id: trimmed, displayName: trimmed });
-      }
+function ensureOneDefault(models: AvailableModel[]): AvailableModel[] {
+  if (models.length === 0 || models.some((m) => m.isDefault)) {
+    return models;
+  }
+  return models.map((m, idx) => (idx === 0 ? { ...m, isDefault: true } : m));
+}
+
+export function parseAgentModelLines(stdout: string): ParsedModelLine[] {
+  const parsed: ParsedModelLine[] = [];
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
       continue;
     }
-    const [, id, displayName] = match;
-    models.push({ id, displayName });
+    const dashMatch = DASH_LINE_RE.exec(line);
+    if (dashMatch) {
+      parsed.push({ id: dashMatch[1]!, displayName: dashMatch[2]! });
+      continue;
+    }
+    const bulletMatch = BULLET_LINE_RE.exec(line);
+    if (bulletMatch) {
+      const id = bulletMatch[1]!;
+      const note = bulletMatch[2];
+      parsed.push(
+        note === "default"
+          ? { id, displayName: id, isDefault: true }
+          : { id, displayName: id },
+      );
+      continue;
+    }
+    if (SLASH_ID_RE.test(line)) {
+      parsed.push({ id: line, displayName: line });
+    }
   }
-  return models;
+  return parsed;
 }
 
 export function findAcpModelConfigOption(
   configOptions: readonly AcpConfigOption[] | undefined,
 ): AcpConfigOption | undefined {
-  const options = configOptions ?? [];
-  // fx 0.0.14+ also tags its "provider" select as category "model", ahead of the real "model" select.
+  if (!configOptions || configOptions.length === 0) {
+    return undefined;
+  }
   return (
-    options.find(
-      (option) => option.category === "model" && option.id === "model",
-    ) ??
-    options.find((option) => option.category === "model") ??
-    options.find((option) => option.id === "model")
+    configOptions.find((o) => o.category === "model" && o.id === "model") ??
+    configOptions.find((o) => o.category === "model") ??
+    configOptions.find((o) => o.id === "model")
   );
 }
 
 export function findAcpThoughtLevelConfigOption(
   configOptions: readonly AcpConfigOption[] | undefined,
 ): AcpConfigOption | undefined {
-  return (configOptions ?? []).find(
-    (option) => option.category === "thought_level",
-  );
-}
-
-const ACP_NATIVE_REASONING_LEVEL_BY_VALUE: Readonly<
-  Partial<Record<string, ReasoningLevel>>
-> = {
-  none: "none",
-  minimal: "low",
-  low: "low",
-  medium: "medium",
-  high: "high",
-  xhigh: "xhigh",
-  ultracode: "ultracode",
-  max: "max",
-  ultra: "ultra",
-};
-
-const ACP_NATIVE_REASONING_VALUE_CANDIDATES_BY_LEVEL: Readonly<
-  Partial<Record<ReasoningLevel, readonly string[]>>
-> = {
-  none: ["none"],
-  low: ["low", "minimal"],
-  medium: ["medium"],
-  high: ["high"],
-  xhigh: ["xhigh"],
-  ultracode: ["ultracode", "xhigh"],
-  max: ["max", "xhigh"],
-  ultra: ["ultra", "max"],
-};
-
-function acpNativeValueToReasoningLevel(
-  value: string | undefined,
-): ReasoningLevel | undefined {
-  return value === undefined
-    ? undefined
-    : ACP_NATIVE_REASONING_LEVEL_BY_VALUE[value];
+  return configOptions?.find((o) => o.category === "thought_level");
 }
 
 export function acpNativeReasoningLevelToValue(
   level: ReasoningLevel,
   thoughtLevelOption: AcpConfigOption,
 ): string | undefined {
-  const candidateValues = ACP_NATIVE_REASONING_VALUE_CANDIDATES_BY_LEVEL[level];
-  if (candidateValues === undefined) {
+  const candidates = LEVEL_TO_NATIVE_VALUES.get(level);
+  if (!candidates) {
     return undefined;
   }
-  const values = new Set(
-    (thoughtLevelOption.options ?? []).map((o) => o.value),
+  const available = new Set(
+    (thoughtLevelOption.options ?? []).map((opt) => opt.value),
   );
-  return candidateValues.find((value) => values.has(value));
+  return candidates.find((candidate) => available.has(candidate));
 }
 
 export function buildAcpNativeReasoningSupport(
   thoughtLevelOption: AcpConfigOption | undefined,
 ): AcpNativeReasoningSupport {
-  const options = thoughtLevelOption?.options ?? [];
-  const seen = new Set<ReasoningLevel>();
-  const matchedValueByLevel = new Map<ReasoningLevel, string>();
-  const supportedReasoningEfforts: AvailableModel["supportedReasoningEfforts"] =
-    [];
-  for (const option of options) {
-    const level = acpNativeValueToReasoningLevel(option.value);
-    if (level === undefined) {
-      continue;
-    }
-    if (seen.has(level)) {
-      const previousValue = matchedValueByLevel.get(level);
-      if (previousValue !== level && option.value === level) {
-        const effort = supportedReasoningEfforts.find(
-          (candidate) => candidate.reasoningEffort === level,
-        );
-        if (effort) {
-          effort.description = option.name ?? option.value;
-        }
-        matchedValueByLevel.set(level, option.value);
-      }
-      continue;
-    }
-    seen.add(level);
-    matchedValueByLevel.set(level, option.value);
-    supportedReasoningEfforts.push({
-      reasoningEffort: level,
-      description: option.name ?? option.value,
-    });
-  }
-  supportedReasoningEfforts.sort(
-    (a, b) =>
-      reasoningLevelValues.indexOf(a.reasoningEffort) -
-      reasoningLevelValues.indexOf(b.reasoningEffort),
-  );
-  if (supportedReasoningEfforts.length === 0) {
+  if (!thoughtLevelOption) {
     return {
-      supportedReasoningEfforts:
-        thoughtLevelOption === undefined ? ACP_NATIVE_REASONING_EFFORTS : [],
+      supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
       defaultReasoningEffort: "medium",
     };
   }
-  const currentLevel = acpNativeValueToReasoningLevel(
-    thoughtLevelOption?.currentValue,
-  );
-  const supportedLevels = supportedReasoningEfforts.map(
-    (effort) => effort.reasoningEffort,
-  );
-  return {
-    supportedReasoningEfforts,
-    defaultReasoningEffort:
-      currentLevel !== undefined && supportedLevels.includes(currentLevel)
-        ? currentLevel
-        : supportedReasoningEfforts[0].reasoningEffort,
-  };
+  const byLevel = new Map<
+    ReasoningLevel,
+    { rawValue: string; description: string }
+  >();
+  for (const opt of thoughtLevelOption.options ?? []) {
+    const level = NATIVE_VALUE_TO_LEVEL.get(opt.value);
+    if (level === undefined) {
+      continue;
+    }
+    const existing = byLevel.get(level);
+    const shouldReplace =
+      existing === undefined ||
+      (existing.rawValue !== level && opt.value === level);
+    if (shouldReplace) {
+      byLevel.set(level, {
+        rawValue: opt.value,
+        description: opt.name ?? opt.value,
+      });
+    }
+  }
+  if (byLevel.size === 0) {
+    return {
+      supportedReasoningEfforts: [],
+      defaultReasoningEffort: "medium",
+    };
+  }
+  const sortedLevels = Array.from(byLevel.keys()).sort(compareReasoningLevels);
+  const supportedReasoningEfforts = sortedLevels.map((lvl) => ({
+    reasoningEffort: lvl,
+    description: byLevel.get(lvl)!.description,
+  }));
+  const current = thoughtLevelOption.currentValue
+    ? NATIVE_VALUE_TO_LEVEL.get(thoughtLevelOption.currentValue)
+    : undefined;
+  const defaultReasoningEffort =
+    current !== undefined && byLevel.has(current) ? current : sortedLevels[0]!;
+  return { supportedReasoningEfforts, defaultReasoningEffort };
 }
 
-const MODEL_ID_WORDS: Readonly<Record<string, string>> = {
-  gpt: "GPT",
-  glm: "GLM",
-  deepseek: "DeepSeek",
-  minimax: "MiniMax",
-  mimo: "MiMo",
-};
-
-// fx names models by raw id: "moonshotai/kimi-k3.1-pro" -> "Kimi K3.1 Pro".
-function configOptionModelName(
+function prettifySlashModelId(
   value: string,
-  name: string | undefined,
+  label: string | undefined,
 ): string {
-  if ((name ?? value) !== value || !value.includes("/")) {
-    return name ?? value;
+  const effective = label ?? value;
+  if (effective !== value || !value.includes("/")) {
+    return effective;
   }
-  return value
-    .slice(value.indexOf("/") + 1)
-    .split("-")
-    .map(
-      (word) =>
-        MODEL_ID_WORDS[word] ??
-        (/^o\d/.test(word)
-          ? word
-          : word.charAt(0).toUpperCase() + word.slice(1)),
-    )
-    .join(" ")
-    .replace(/^GPT (?=\d)/, "GPT-");
+  const slug = value.slice(value.indexOf("/") + 1);
+  const words = slug.split("-").map((token) => {
+    const branded = BRAND_CASING.get(token);
+    if (branded !== undefined) {
+      return branded;
+    }
+    if (/^o\d/.test(token)) {
+      return token;
+    }
+    return token.length > 0 ? token[0]!.toUpperCase() + token.slice(1) : token;
+  });
+  return words.join(" ").replace(/^GPT (?=\d)/, "GPT-");
 }
 
 export function buildModelCatalogFromConfigOptions(
   modelOption: AcpConfigOption | undefined,
   reasoningByModel?: ReadonlyMap<string, AcpNativeReasoningSupport>,
 ): AvailableModel[] {
-  const options = modelOption?.options ?? [];
-  if (options.length === 0) {
+  const opts = modelOption?.options;
+  if (!opts || opts.length === 0) {
     return [];
   }
-  const currentValue = modelOption?.currentValue;
-  const models = options.map((option, index): AvailableModel => {
-    const isDefault =
-      currentValue !== undefined ? option.value === currentValue : index === 0;
-    const reasoning = reasoningByModel?.get(option.value) ?? {
+  const activeId = modelOption.currentValue;
+  const models = opts.map((opt, idx): AvailableModel => {
+    const reasoning = reasoningByModel?.get(opt.value) ?? {
       supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
       defaultReasoningEffort: "medium" as ReasoningLevel,
     };
     return {
-      id: option.value,
-      model: option.value,
-      displayName: configOptionModelName(option.value, option.name),
+      id: opt.value,
+      model: opt.value,
+      displayName: prettifySlashModelId(opt.value, opt.name),
       description: "",
       supportedReasoningEfforts: reasoning.supportedReasoningEfforts,
       defaultReasoningEffort: reasoning.defaultReasoningEffort,
-      isDefault,
+      isDefault: activeId !== undefined ? opt.value === activeId : idx === 0,
     };
   });
-  return models.some((model) => model.isDefault)
-    ? models
-    : models.map((model, index) =>
-        index === 0 ? { ...model, isDefault: true } : model,
-      );
+  return ensureOneDefault(models);
 }
 
-function stripLocalProviderPrefix(modelId: string): string {
-  const parts = modelId.split(":");
+function trimLocalPrefix(modelId: string): string {
+  const segments = modelId.split(":");
   if (
-    parts[0]?.toLowerCase() === "custom" &&
-    parts[1] &&
-    isLocalProviderId(parts[1]) &&
-    parts.length >= 3
+    segments.length >= 3 &&
+    segments[0]!.toLowerCase() === "custom" &&
+    segments[1] &&
+    isLocalProviderId(segments[1])
   ) {
-    return parts.slice(2).join(":");
+    return segments.slice(2).join(":");
   }
-  if (parts.length >= 2 && isLocalProviderId(parts[0])) {
-    return parts.slice(1).join(":");
+  if (segments.length >= 2 && isLocalProviderId(segments[0])) {
+    return segments.slice(1).join(":");
   }
   return modelId;
 }
 
-function sessionModelDisplayName(
-  model: NonNullable<AcpSessionModels["availableModels"]>[number],
-  localOnly: boolean,
-): string {
-  const name = model.name ?? model.modelId;
-  const split = name.indexOf(" · ");
-  const provider = name.slice(0, split);
-  const hasProviderPrefix =
-    split > 0 && model.description?.startsWith(`Provider: ${provider}`);
-  const baseName = hasProviderPrefix ? name.slice(split + 3) : name;
-  if (localOnly) {
-    const strippedId = stripLocalProviderPrefix(model.modelId);
-    const rawName = hasProviderPrefix
-      ? baseName
-      : stripLocalProviderPrefix(baseName);
-    const fallbackName = rawName !== strippedId ? rawName : undefined;
-    return resolveLocalModelDisplayName(strippedId, fallbackName);
+type SessionModelItem = NonNullable<
+  AcpSessionModels["availableModels"]
+>[number];
+
+function extractRouteProvider(model: SessionModelItem): string | undefined {
+  const fromDesc = model.description?.match(/^Provider:\s*([^\s,;|]+)/u);
+  if (fromDesc?.[1]) {
+    return fromDesc[1];
   }
-  return hasProviderPrefix ? `${baseName} (${provider})` : name;
+  const segments = model.modelId.split(":");
+  if (segments[0] === "custom" && segments[1]) {
+    return segments[1];
+  }
+  if (segments.length >= 2 && isLocalProviderId(segments[0])) {
+    return segments[0];
+  }
+  return undefined;
 }
 
-function sessionModelRouteProvider(
-  model: NonNullable<AcpSessionModels["availableModels"]>[number],
-): string | undefined {
-  const descMatch = model.description?.match(/^Provider:\s*([^\s,;|]+)/u);
-  if (descMatch?.[1]) return descMatch[1];
-  const parts = model.modelId.split(":");
-  if (parts[0] === "custom" && parts[1]) return parts[1];
-  if (parts.length >= 2 && isLocalProviderId(parts[0])) return parts[0];
-  return undefined;
+function formatSessionModelLabel(
+  model: SessionModelItem,
+  isLocal: boolean,
+): string {
+  const rawName = model.name ?? model.modelId;
+  const dotIdx = rawName.indexOf(" · ");
+  const providerPrefix = dotIdx > 0 ? rawName.slice(0, dotIdx) : "";
+  const matchesDescription =
+    dotIdx > 0 &&
+    (model.description?.startsWith(`Provider: ${providerPrefix}`) ?? false);
+  const body = matchesDescription ? rawName.slice(dotIdx + 3) : rawName;
+
+  if (isLocal) {
+    const bareId = trimLocalPrefix(model.modelId);
+    const cleanedName = matchesDescription ? body : trimLocalPrefix(body);
+    return resolveLocalModelDisplayName(
+      bareId,
+      cleanedName !== bareId ? cleanedName : undefined,
+    );
+  }
+  return matchesDescription ? `${body} (${providerPrefix})` : rawName;
+}
+
+function dedupeLocalModels(models: AvailableModel[]): AvailableModel[] {
+  const localKey = (m: AvailableModel): string | null => {
+    if (!m.localOnly) {
+      return null;
+    }
+    const provider = (m.routeProviderId ?? "")
+      .toLowerCase()
+      .replace(/^custom:/u, "");
+    return `${provider}/${trimLocalPrefix(m.id).toLowerCase()}`;
+  };
+
+  const buckets = new Map<string, AvailableModel[]>();
+  for (const m of models) {
+    const k = localKey(m);
+    if (k === null) {
+      continue;
+    }
+    const list = buckets.get(k);
+    if (list) {
+      list.push(m);
+    } else {
+      buckets.set(k, [m]);
+    }
+  }
+
+  const chosenByKey = new Map<string, AvailableModel>();
+  for (const [k, group] of buckets) {
+    const winner =
+      group.find((m) => m.id.toLowerCase().startsWith("custom:")) ?? group[0]!;
+    const markDefault = group.some((m) => m.isDefault);
+    chosenByKey.set(
+      k,
+      winner.isDefault === markDefault
+        ? winner
+        : { ...winner, isDefault: markDefault },
+    );
+  }
+
+  const result: AvailableModel[] = [];
+  const emitted = new Set<string>();
+  for (const m of models) {
+    const k = localKey(m);
+    if (k === null) {
+      result.push(m);
+    } else if (!emitted.has(k)) {
+      emitted.add(k);
+      result.push(chosenByKey.get(k)!);
+    }
+  }
+  return result;
 }
 
 export function buildModelCatalogFromSessionModels(
   sessionModels: AcpSessionModels | undefined,
 ): AvailableModel[] {
-  const availableModels = sessionModels?.availableModels ?? [];
-  if (availableModels.length === 0) {
+  const list = sessionModels?.availableModels;
+  if (!list || list.length === 0) {
     return [];
   }
-  const currentModelId = sessionModels?.currentModelId;
-  const models = availableModels.map((model, index): AvailableModel => {
-    const isDefault =
-      currentModelId !== undefined
-        ? model.modelId === currentModelId
-        : index === 0;
-    const routeProviderId = sessionModelRouteProvider(model);
+  const activeId = sessionModels.currentModelId;
+  const converted = list.map((item, idx): AvailableModel => {
+    const routeProviderId = extractRouteProvider(item);
     const localOnly =
-      isLocalProviderId(routeProviderId) || isLocalProviderId(model.modelId);
+      isLocalProviderId(routeProviderId) || isLocalProviderId(item.modelId);
     return {
-      id: model.modelId,
-      model: model.modelId,
-      displayName: sessionModelDisplayName(model, localOnly),
+      id: item.modelId,
+      model: item.modelId,
+      displayName: formatSessionModelLabel(item, localOnly),
       ...(routeProviderId ? { routeProviderId } : {}),
-      description: model.description ?? "",
+      description: item.description ?? "",
       supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
       defaultReasoningEffort: "medium",
-      isDefault,
+      isDefault: activeId !== undefined ? item.modelId === activeId : idx === 0,
       ...(localOnly ? { localOnly: true } : {}),
     };
   });
-  const deduped = dedupeLocalSessionModels(models);
-  return deduped.some((model) => model.isDefault)
-    ? deduped
-    : deduped.map((model, index) =>
-        index === 0 ? { ...model, isDefault: true } : model,
-      );
+  return ensureOneDefault(dedupeLocalModels(converted));
 }
 
-/**
- * Hermes lists each model of a `providers:` local engine twice, as `llamacpp:<id>` and
- * `custom:llamacpp:<id>`, and both get the same display name. Only the `custom:` form reaches
- * the local server (the bare form went to the default cloud provider in a real run), so keep
- * one row per engine and model, preferring `custom:`, and carry the current-model mark over.
- */
-function dedupeLocalSessionModels(models: AvailableModel[]): AvailableModel[] {
-  const keyOf = (model: AvailableModel): string | null => {
-    if (!model.localOnly) return null;
-    const provider = (model.routeProviderId ?? "").toLowerCase().replace(/^custom:/u, "");
-    return `${provider}/${stripLocalProviderPrefix(model.id).toLowerCase()}`;
-  };
-  const isCustom = (model: AvailableModel) => model.id.toLowerCase().startsWith("custom:");
-  const groups = new Map<string, AvailableModel[]>();
-  for (const model of models) {
-    const key = keyOf(model);
-    if (key !== null) groups.set(key, [...(groups.get(key) ?? []), model]);
-  }
-  const keep = new Map<string, AvailableModel>();
-  for (const [key, group] of groups) {
-    const kept = group.find(isCustom) ?? group[0]!;
-    const isDefault = group.some((model) => model.isDefault);
-    keep.set(key, kept.isDefault === isDefault ? kept : { ...kept, isDefault });
-  }
-  const out: AvailableModel[] = [];
-  const placed = new Set<string>();
-  for (const model of models) {
-    const key = keyOf(model);
-    if (key === null) {
-      out.push(model);
-    } else if (!placed.has(key)) {
-      placed.add(key);
-      out.push(keep.get(key)!);
-    }
-  }
-  return out;
-}
-
-function splitVariant(id: string): {
+interface ParsedVariant {
   familyKey: string;
   effort: ReasoningLevel;
   effortToken: string | undefined;
   fast: boolean;
   thinking: boolean;
-} {
-  let rest = id;
+}
+
+function parseVariantId(modelId: string): ParsedVariant {
+  let stem = modelId;
   let fast = false;
-  if (rest.endsWith(FAST_TAIL)) {
+  if (stem.endsWith("-fast")) {
     fast = true;
-    rest = rest.slice(0, -FAST_TAIL.length);
+    stem = stem.slice(0, -"-fast".length);
   }
   let thinking = false;
-  if (rest.endsWith(`-${THINKING_TOKEN}`)) {
+  if (stem.endsWith("-thinking")) {
     thinking = true;
-    rest = rest.slice(0, -(THINKING_TOKEN.length + 1));
-  } else if (rest.includes(`-${THINKING_TOKEN}-`)) {
+    stem = stem.slice(0, -"-thinking".length);
+  } else if (stem.includes("-thinking-")) {
     thinking = true;
-    rest = rest.replace(`-${THINKING_TOKEN}-`, "-");
+    stem = stem.replace("-thinking-", "-");
   }
-  for (const [token, effort] of EFFORT_TOKENS) {
-    if (rest.endsWith(`-${token}`)) {
+  for (const [suffix, effort] of EFFORT_SUFFIXES) {
+    const tail = `-${suffix}`;
+    if (stem.endsWith(tail)) {
       return {
-        familyKey: rest.slice(0, -(token.length + 1)),
+        familyKey: stem.slice(0, -tail.length),
         effort,
-        effortToken: token,
+        effortToken: suffix,
         fast,
         thinking,
       };
     }
   }
   return {
-    familyKey: rest,
+    familyKey: stem,
     effort: "medium",
     effortToken: undefined,
     fast,
@@ -443,195 +449,163 @@ function splitVariant(id: string): {
 }
 
 export function agentModelFamilyId(id: string): string {
-  return splitVariant(id).familyKey;
+  return parseVariantId(id).familyKey;
 }
 
-const EFFORT_DISPLAY_WORDS: Readonly<Record<string, string>> = {
-  "extra-high": "Extra High",
-  medium: "Medium",
-  xhigh: "Extra High",
-  high: "High",
-  low: "Low",
-  max: "Max",
-  ultra: "Ultra",
-  none: "None",
-};
-
-function familyDisplayName(
-  displayName: string,
+function formatFamilyLabel(
+  rawLabel: string,
   effortToken: string | undefined,
 ): string {
-  const word = effortToken ? EFFORT_DISPLAY_WORDS[effortToken] : undefined;
-  if (!word) {
-    return cleanDisplayName(displayName);
+  let label = rawLabel;
+  const effortWord = effortToken ? EFFORT_LABELS.get(effortToken) : undefined;
+  if (effortWord) {
+    label = label.replace(new RegExp(`(^|\\s)${effortWord}(?=\\s|$)`), "$1");
   }
-  return cleanDisplayName(
-    displayName.replace(new RegExp(`(^|\\s)${word}(?=\\s|$)`), "$1"),
-  );
-}
-
-function cleanDisplayName(name: string): string {
-  return name
+  return label
     .replace(/\s*\((?:NO ZDR|default|current)\)/gi, "")
     .replace(/(^|\s)(?:1M|Thinking)(?=\s|$)/g, "$1")
     .replace(/\s{2,}/g, " ")
     .trim();
 }
 
-interface VariantTier {
+interface TierSlots {
   normal?: string;
   fast?: string;
 }
 
+interface CatalogMember extends ParsedModelLine, ParsedVariant {}
+
 export function buildAgentModelCatalog(
-  rawModels: readonly RawAgentModel[],
+  rawModels: readonly ParsedModelLine[],
 ): AgentModelCatalog | null {
-  const families = new Map<string, AgentModelVariant[]>();
+  const familyBuckets = new Map<string, CatalogMember[]>();
   for (const raw of rawModels) {
-    const { familyKey, effort, effortToken, fast, thinking } = splitVariant(
-      raw.id,
-    );
-    const members = families.get(familyKey) ?? [];
-    members.push({ ...raw, effort, effortToken, fast, thinking });
-    families.set(familyKey, members);
+    const parsed = parseVariantId(raw.id);
+    const list = familyBuckets.get(parsed.familyKey);
+    const member: CatalogMember = { ...raw, ...parsed };
+    if (list) {
+      list.push(member);
+    } else {
+      familyBuckets.set(parsed.familyKey, [member]);
+    }
   }
-  if (families.size === 0) {
+  if (familyBuckets.size === 0) {
     return null;
   }
 
-  const models: AvailableModel[] = [];
-  const variantsByFamilyId = new Map<
-    string,
-    Map<ReasoningLevel, VariantTier>
-  >();
-  const defaultEffortByFamilyId = new Map<string, ReasoningLevel>();
+  const catalogModels: AvailableModel[] = [];
+  const tierIndex = new Map<string, Map<ReasoningLevel, TierSlots>>();
+  const defaultLevelIndex = new Map<string, ReasoningLevel>();
   let cliDefaultModelId: string | undefined;
-  for (const members of families.values()) {
-    const hasThinking = members.some((m) => m.thinking);
-    const leveled = members.map((member) => ({
+
+  for (const members of familyBuckets.values()) {
+    const anyThinking = members.some((m) => m.thinking);
+    const assigned = members.map((member) => ({
       member,
       level: member.thinking
         ? member.effort
-        : hasThinking
+        : anyThinking
           ? ("none" as ReasoningLevel)
           : member.effort,
     }));
 
-    const byLevel = new Map<ReasoningLevel, VariantTier>();
-    const repEffortByCell = new Map<string, ReasoningLevel>();
-    for (const { member, level } of leveled) {
-      const slot: keyof VariantTier = member.fast ? "fast" : "normal";
-      const tier = byLevel.get(level) ?? {};
-      const cellKey = `${level}:${slot}`;
-      const upgradesNoneRep =
+    const tiers = new Map<ReasoningLevel, TierSlots>();
+    const chosenEffortBySlot = new Map<string, ReasoningLevel>();
+    const descriptionByLevel = new Map<ReasoningLevel, string>();
+
+    for (const { member, level } of assigned) {
+      if (!descriptionByLevel.has(level)) {
+        descriptionByLevel.set(level, member.displayName);
+      }
+      const kind: keyof TierSlots = member.fast ? "fast" : "normal";
+      const slotKey = `${level}:${kind}`;
+      const slot = tiers.get(level) ?? {};
+      const shouldPromoteMediumForNone =
         level === "none" &&
         member.effort === "medium" &&
-        repEffortByCell.get(cellKey) !== "medium";
-      if (tier[slot] === undefined || upgradesNoneRep) {
-        tier[slot] = member.id;
-        repEffortByCell.set(cellKey, member.effort);
-        byLevel.set(level, tier);
+        chosenEffortBySlot.get(slotKey) !== "medium";
+      if (slot[kind] === undefined || shouldPromoteMediumForNone) {
+        slot[kind] = member.id;
+        chosenEffortBySlot.set(slotKey, member.effort);
+        tiers.set(level, slot);
       }
     }
 
-    const nonFast = leveled.filter((entry) => !entry.member.fast);
-    const pool = nonFast.length > 0 ? nonFast : leveled;
-    const defaultEntry =
-      pool.find((entry) => entry.level === "medium") ??
-      pool.find((entry) => entry.level !== "none") ??
-      pool[0];
-    const defaultVariant = defaultEntry.member;
+    const regularPool = assigned.filter((x) => !x.member.fast);
+    const candidates = regularPool.length > 0 ? regularPool : assigned;
+    const representative =
+      candidates.find((x) => x.level === "medium") ??
+      candidates.find((x) => x.level !== "none") ??
+      candidates[0]!;
+    const repMember = representative.member;
 
-    const levelsInLadderOrder = [...byLevel.keys()].sort(
-      (a, b) =>
-        reasoningLevelValues.indexOf(a) - reasoningLevelValues.indexOf(b),
-    );
-    const nameByLevel = new Map<ReasoningLevel, string>();
-    for (const { member, level } of leveled) {
-      if (!nameByLevel.has(level)) {
-        nameByLevel.set(level, member.displayName);
-      }
-    }
-
-    models.push({
-      id: defaultVariant.id,
-      model: defaultVariant.id,
-      displayName: familyDisplayName(
-        defaultVariant.displayName,
-        defaultVariant.effortToken,
+    const orderedLevels = Array.from(tiers.keys()).sort(compareReasoningLevels);
+    catalogModels.push({
+      id: repMember.id,
+      model: repMember.id,
+      displayName: formatFamilyLabel(
+        repMember.displayName,
+        repMember.effortToken,
       ),
       description: "",
-      supportedReasoningEfforts: levelsInLadderOrder.map((level) => ({
-        reasoningEffort: level,
-        description: nameByLevel.get(level) ?? "",
+      supportedReasoningEfforts: orderedLevels.map((lvl) => ({
+        reasoningEffort: lvl,
+        description: descriptionByLevel.get(lvl) ?? "",
       })),
-      defaultReasoningEffort: defaultEntry.level,
-      isDefault: models.length === 0,
+      defaultReasoningEffort: representative.level,
+      isDefault: catalogModels.length === 0,
     });
-    // Only an exact match: a marked -fast variant would launch its family's normal variant.
-    if (defaultVariant.isDefault) {
-      cliDefaultModelId = defaultVariant.id;
+
+    if (repMember.isDefault) {
+      cliDefaultModelId = repMember.id;
     }
-    variantsByFamilyId.set(defaultVariant.id, byLevel);
-    defaultEffortByFamilyId.set(defaultVariant.id, defaultEntry.level);
+    tierIndex.set(repMember.id, tiers);
+    defaultLevelIndex.set(repMember.id, representative.level);
   }
 
   return {
-    models,
-    ...(cliDefaultModelId === undefined ? {} : { cliDefaultModelId }),
+    models: catalogModels,
+    ...(cliDefaultModelId !== undefined ? { cliDefaultModelId } : {}),
     resolveVariant({ model, reasoningLevel, serviceTier }) {
-      const byLevel = variantsByFamilyId.get(model);
-      if (!byLevel) {
+      const tiers = tierIndex.get(model);
+      if (!tiers) {
         return undefined;
       }
-      const level = reasoningLevel ?? defaultEffortByFamilyId.get(model);
-      const tier = level === undefined ? undefined : byLevel.get(level);
-      if (!tier) {
+      const targetLevel = reasoningLevel ?? defaultLevelIndex.get(model);
+      const slot =
+        targetLevel !== undefined ? tiers.get(targetLevel) : undefined;
+      if (!slot) {
         return undefined;
       }
-      if (serviceTier === "fast" && tier.fast !== undefined) {
-        return tier.fast;
+      if (serviceTier === "fast" && slot.fast !== undefined) {
+        return slot.fast;
       }
-      return tier.normal ?? tier.fast;
+      return slot.normal ?? slot.fast;
     },
   };
-}
-
-interface SplitPrimaryModelsResult {
-  models: AvailableModel[];
-  selectedOnlyModels: AvailableModel[];
 }
 
 export function splitPrimaryModels(
   catalogModels: readonly AvailableModel[],
   primaryModels: readonly string[],
-): SplitPrimaryModelsResult {
-  const primaryIds = new Set(primaryModels);
-  const modelsById = new Map(catalogModels.map((model) => [model.id, model]));
-  const models = primaryModels.flatMap((id) => {
-    const model = modelsById.get(id);
-    return model ? [model] : [];
-  });
-  if (models.length === 0) {
+): { models: AvailableModel[]; selectedOnlyModels: AvailableModel[] } {
+  const byId = new Map(catalogModels.map((m) => [m.id, m]));
+  const picked: AvailableModel[] = [];
+  for (const id of primaryModels) {
+    const found = byId.get(id);
+    if (found) {
+      picked.push(found);
+    }
+  }
+  if (picked.length === 0) {
     return { models: [...catalogModels], selectedOnlyModels: [] };
   }
-  const selectedOnlyModels = catalogModels.filter(
-    (model) => !primaryIds.has(model.id),
-  );
-  if (models.some((model) => model.isDefault)) {
-    return {
-      models,
-      selectedOnlyModels: selectedOnlyModels.map((model) =>
-        model.isDefault ? { ...model, isDefault: false } : model,
-      ),
-    };
-  }
+  const primarySet = new Set(primaryModels);
+  const secondary = catalogModels
+    .filter((m) => !primarySet.has(m.id))
+    .map((m) => (m.isDefault ? { ...m, isDefault: false } : m));
   return {
-    models: models.map((model, index) =>
-      index === 0 ? { ...model, isDefault: true } : model,
-    ),
-    selectedOnlyModels: selectedOnlyModels.map((model) =>
-      model.isDefault ? { ...model, isDefault: false } : model,
-    ),
+    models: ensureOneDefault(picked),
+    selectedOnlyModels: secondary,
   };
 }

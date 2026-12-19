@@ -88,15 +88,25 @@ export async function stopProcess(childProcess: ChildProcess, name: string, sign
   await waitForProcessExitWithTimeout({ childProcess, timeoutMs: KILL_TIMEOUT_MS });
 }
 
+// Bounds V8 young generations so boot allocations don't leave huge empty nurseries pinned in RSS.
+const MANAGED_PROCESS_NODE_EXEC_ARGS: Record<
+  ManagedProcessName,
+  readonly string[]
+> = {
+  server: ["--max-semi-space-size=8"],
+  daemon: ["--max-semi-space-size=8"],
+};
+
 export function spawnManaged(args: {
   processName: ManagedProcessName;
   entry: string;
   env: NodeJS.ProcessEnv;
   logDir: string;
 }): ChildProcessRun {
+  const execArgs = MANAGED_PROCESS_NODE_EXEC_ARGS[args.processName];
   const childProcess = spawnLoggedProcess({
     command: process.execPath,
-    args: [args.entry],
+    args: [...execArgs, args.entry],
     env: args.env,
     logDir: args.logDir,
     logName: logName(args.processName),

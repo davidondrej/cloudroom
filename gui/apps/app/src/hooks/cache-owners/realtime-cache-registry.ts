@@ -26,6 +26,7 @@ import {
   updateCachedThreadListStatusState,
   updateCachedThreadListStatusStates,
 } from "./query-cache";
+import { markCommandCatalogsStale } from "@/lib/command-catalog-cache";
 import { bumpDiffPatchFreshnessGeneration } from "./environment-diff-patch-cache-owner";
 import { removeLiveThreadsFromCachedLists } from "./thread-archive-cache";
 import { invalidateSystemExecutionOptions } from "./system-cache-effects";
@@ -1413,6 +1414,7 @@ function dirtyPluginContributionQueries(): QueryKey[] {
 }
 
 function dirtyProjectCommandCatalogQueries(): QueryKey[] {
+  markCommandCatalogsStale();
   return [allProjectCommandsQueryKeyPrefix()];
 }
 

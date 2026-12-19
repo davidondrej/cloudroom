@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, gt, inArray, isNull, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { cloudroomCommands, cloudroomThreads, events, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
 import type { ProjectCopyProgress, TeleportLocalStep } from "@cloudroom/domain";
 import { cloudTurnsElsewhere, emitPluginThreadStatusEntered } from "../plugins/plugin-thread-events.js";
@@ -204,12 +204,13 @@ export function coreInUse(db: DbQueryConnection, coreUrl: string): boolean {
 }
 
 /** Whether an unstarted Cloud fork still needs this sandbox to copy its source conversation and code. */
-export function hasPendingForkFrom(db: DbQueryConnection, sandboxId: string): boolean {
+export function hasPendingForkFrom(db: DbQueryConnection, sandboxId: string, excludeThreadId?: string): boolean {
   const coreUrl = SANDBOX_PREFIX + sandboxId;
   return Boolean(db.select({ id: threads.id }).from(threads)
     .innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
     .innerJoin(cloudroomCommands, eq(cloudroomCommands.id, sql`'first_' || ${threads.id}`))
     .where(and(
+      excludeThreadId ? ne(threads.id, excludeThreadId) : undefined,
       eq(threads.originKind, "fork"),
       isNull(threads.archivedAt),
       isNull(threads.deletedAt),

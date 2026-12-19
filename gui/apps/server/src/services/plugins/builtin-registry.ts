@@ -192,6 +192,12 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "organization",
     defaultEnabled: false,
   },
+  // "Sites & files": off until the user turns it on (David, 2026-12-19, docs/scopes/hosting-offering.md).
+  {
+    name: "sites",
+    pluginId: "sites",
+    defaultEnabled: false,
+  },
   // `/swarm` on every harness: on for everyone, and people can turn it off (docs/scopes/swarm.md).
   {
     name: "swarm",

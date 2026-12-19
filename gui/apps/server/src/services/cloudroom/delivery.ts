@@ -351,7 +351,8 @@ export class CloudDelivery {
         syncProjectWithEnvToCloud(this.rt.host.deps, thread?.projectId, this.rt.sandboxes);
       }
       const failure = (error: unknown) => error instanceof Error ? error : new Error(String(error));
-      if (fork && !fork.local) ctx.releaseFork = holdForkSource(this.rt, fork.source_thread_id);
+      const forkSource = fork && !fork.local ? fork.source_thread_id : thread?.originKind === "fork" ? codeFrom : undefined;
+      if (forkSource) ctx.releaseFork = holdForkSource(this.rt, forkSource);
       // A copy that can't be planned fails where the user and `room-cli files wait` see it, never as nothing to copy (#337).
       [planned, started] = await Promise.all([
         target ? planNewProjectCopy(this.rt.host.deps, client, threadId, target, plan).catch(failure) : null,

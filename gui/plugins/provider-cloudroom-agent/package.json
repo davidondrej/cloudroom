@@ -23,6 +23,7 @@
     "room-plugin"
   ],
   "scripts": {
+    "test": "node --test src/host.test.ts",
     "typecheck": "bun check",
     "prepare:bundled": "room-plugin-build prepare-bundled"
   },

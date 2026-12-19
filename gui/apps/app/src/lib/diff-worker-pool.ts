@@ -1,7 +1,7 @@
 import { POINTER_COARSE_QUERY } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 
-const DIFF_WORKER_POOL_MAX_SIZE = 4;
-const DIFF_WORKER_POOL_CONSTRAINED_MAX_SIZE = 2;
+const DIFF_WORKER_POOL_MAX_SIZE = 2;
+const DIFF_WORKER_POOL_CONSTRAINED_MAX_SIZE = 1;
 const DIFF_WORKER_POOL_MIN_SIZE = 1;
 const CONSTRAINED_DEVICE_MEMORY_GB = 4;
 

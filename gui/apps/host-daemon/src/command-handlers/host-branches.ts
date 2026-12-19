@@ -3,6 +3,7 @@ import type {
   GitBranchRefClassification,
   WorkspaceGitOperation,
 } from "@cloudroom/domain";
+import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
 import {
   detectGitRepoKind,
   detectLinkedWorktree,
@@ -13,305 +14,266 @@ import {
   listBranchRefsWithDefaults,
   readDefaultBranchRefs,
   readWorkspaceGitState,
-  type GitProcessOptions,
   withGitRefMutationLock,
+  type GitProcessOptions,
 } from "@cloudroom/host-workspace";
-import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
 import { repoConfigSafety } from "room-environment-provider-host/git";
-import { CommandDispatchError } from "../command-dispatch-support.js";
-import type {
-  CommandDispatchOptions,
-  CommandOf,
+import {
+  CommandDispatchError,
+  type CommandDispatchOptions,
+  type CommandOf,
 } from "../command-dispatch-support.js";
 import { userExecutableProcessOptions } from "../user-executable-env.js";
 
-interface LimitBranchListArgs {
-  branches: readonly string[];
-  limit: number;
-  query?: string;
-}
+const REMOTE_SYNC_COOLDOWN_MS = 30_000;
+const REMOTE_SYNC_BUDGET_MS = 5_000;
+const NO_ACTIVE_GIT_OP: WorkspaceGitOperation = { kind: "none" };
 
-interface LimitedBranchList {
-  branches: string[];
-  truncated: boolean;
-}
+type FetchSlot = {
+  completedAtMs: number;
+  inFlight: Promise<void> | null;
+  needsInteractiveRetry: boolean;
+};
 
-interface PinBranchArgs {
-  branches: readonly string[];
-  branch: string | undefined;
-}
+class RemoteBranchFetchCoalescer {
+  private readonly slots = new Map<string, FetchSlot>();
 
-interface ClassifySelectedBranchArgs {
-  branches: readonly string[];
-  remoteBranches: readonly string[];
-  selectedBranch?: string;
-}
+  async sync(
+    cwd: string,
+    gitOpts: GitProcessOptions,
+    blocking: boolean,
+  ): Promise<void> {
+    const commonDir = await getGitCommonDir(cwd, gitOpts);
 
-interface ReadBranchOptionsArgs extends GitProcessOptions {
-  path: string;
-  limit: number;
-  query?: string;
-  selectedBranch?: string;
-}
+    for (let pass = 0; pass < 2; pass += 1) {
+      const active = this.slots.get(commonDir)?.inFlight;
+      if (!active) break;
+      await active;
+      if (pass === 1) return;
+    }
 
-const REMOTE_BRANCH_FETCH_THROTTLE_MS = 30_000;
-const REMOTE_BRANCH_FETCH_TIMEOUT_MS = 5_000;
-const NO_GIT_OPERATION: WorkspaceGitOperation = { kind: "none" };
+    const latest = this.slots.get(commonDir);
+    const isFresh =
+      latest !== undefined &&
+      Date.now() - latest.completedAtMs < REMOTE_SYNC_COOLDOWN_MS;
+    if (isFresh && !(blocking && latest.needsInteractiveRetry)) {
+      return;
+    }
 
-type RemoteRefreshMode = "background" | "blocking";
-
-const remoteBranchFetchStateByCommonDir = new Map<
-  string,
-  {
-    fetchedAt: number;
-    inFlight: Promise<void> | null;
-    needsInteractiveRetry: boolean;
-  }
->();
-
-function limitBranchList({
-  branches,
-  limit,
-  query,
-}: LimitBranchListArgs): LimitedBranchList {
-  const normalizedQuery = query?.trim().toLowerCase();
-  const filteredBranches =
-    normalizedQuery && normalizedQuery.length > 0
-      ? branches.filter((branch) =>
-          branch.toLowerCase().includes(normalizedQuery),
-        )
-      : [...branches];
-  return {
-    branches: filteredBranches.slice(0, limit),
-    truncated: filteredBranches.length > limit,
-  };
-}
-
-function pinBranch({ branches, branch }: PinBranchArgs): string[] {
-  if (!branch || !branches.includes(branch)) {
-    return [...branches];
+    const expiresAt = Date.now() + REMOTE_SYNC_BUDGET_MS;
+    const task = this.executeLockedFetch(
+      commonDir,
+      cwd,
+      gitOpts,
+      blocking,
+      expiresAt,
+    );
+    this.slots.set(commonDir, {
+      completedAtMs: Date.now(),
+      inFlight: task,
+      needsInteractiveRetry: false,
+    });
+    await task;
   }
 
-  return [branch, ...branches.filter((candidate) => candidate !== branch)];
-}
-
-function classifySelectedBranch({
-  branches,
-  remoteBranches,
-  selectedBranch,
-}: ClassifySelectedBranchArgs): GitBranchRefClassification | null {
-  if (!selectedBranch) {
-    return null;
-  }
-
-  if (branches.includes(selectedBranch)) {
-    return { name: selectedBranch, kind: "local" };
-  }
-
-  if (remoteBranches.includes(selectedBranch)) {
-    return { name: selectedBranch, kind: "remote" };
-  }
-
-  return { name: selectedBranch, kind: "missing" };
-}
-
-async function refreshRemoteBranches(
-  cwd: string,
-  options: GitProcessOptions,
-  mode: RemoteRefreshMode,
-): Promise<void> {
-  const commonDir = await getGitCommonDir(cwd, options);
-  const interactive = mode === "blocking";
-  const existingState = remoteBranchFetchStateByCommonDir.get(commonDir);
-  if (existingState?.inFlight) {
-    await existingState.inFlight;
-  }
-
-  const settledState = remoteBranchFetchStateByCommonDir.get(commonDir);
-  if (settledState?.inFlight) {
-    await settledState.inFlight;
-    return;
-  }
-  const throttled =
-    settledState !== undefined &&
-    Date.now() - settledState.fetchedAt < REMOTE_BRANCH_FETCH_THROTTLE_MS;
-  if (throttled && !(interactive && settledState.needsInteractiveRetry)) {
-    return;
-  }
-
-  const refreshDeadline = Date.now() + REMOTE_BRANCH_FETCH_TIMEOUT_MS;
-  const inFlight = withGitRefMutationLock(
-    commonDir,
-    () => {
-      const remainingTimeoutMs = Math.max(1, refreshDeadline - Date.now());
-      return fetchRemoteBranches(cwd, {
-        ...options,
-        interactive,
-        timeoutMs: remainingTimeoutMs,
-      });
-    },
-    { timeoutMs: REMOTE_BRANCH_FETCH_TIMEOUT_MS },
-  )
-    .then(
-      (result) => !interactive && result.status === "failed",
-      () => false,
-    )
-    .then((needsInteractiveRetry) => {
-      remoteBranchFetchStateByCommonDir.set(commonDir, {
-        fetchedAt: Date.now(),
+  private async executeLockedFetch(
+    commonDir: string,
+    cwd: string,
+    gitOpts: GitProcessOptions,
+    blocking: boolean,
+    expiresAt: number,
+  ): Promise<void> {
+    let needsInteractiveRetry = false;
+    try {
+      const outcome = await withGitRefMutationLock(
+        commonDir,
+        () =>
+          fetchRemoteBranches(cwd, {
+            ...gitOpts,
+            interactive: blocking,
+            timeoutMs: Math.max(1, expiresAt - Date.now()),
+          }),
+        { timeoutMs: REMOTE_SYNC_BUDGET_MS },
+      );
+      needsInteractiveRetry = !blocking && outcome.status === "failed";
+    } catch {
+      needsInteractiveRetry = false;
+    } finally {
+      this.slots.set(commonDir, {
+        completedAtMs: Date.now(),
         inFlight: null,
         needsInteractiveRetry,
       });
-    });
-
-  remoteBranchFetchStateByCommonDir.set(commonDir, {
-    fetchedAt: Date.now(),
-    inFlight,
-    needsInteractiveRetry: false,
-  });
-
-  await inFlight;
+    }
+  }
 }
 
-async function readBranchOptions({
-  path: cwd,
-  limit,
-  query,
-  selectedBranch: requestedBranch,
-  ...gitProcessOptions
-}: ReadBranchOptionsArgs): Promise<
-  HostDaemonOnlineRpcResult<"host.list_branch_options">
-> {
-  const { branches, defaultBranch, originDefaultBranch, remoteBranches } =
-    await listBranchRefsWithDefaults(cwd, gitProcessOptions);
-  const limitedBranches = limitBranchList({
-    branches: pinBranch({ branches, branch: defaultBranch }),
-    limit,
-    query,
-  });
-  const limitedRemoteBranches = limitBranchList({
-    branches: pinBranch({
-      branches: remoteBranches,
-      branch: originDefaultBranch,
-    }),
-    limit,
-    query,
-  });
+const remoteFetchCoalescer = new RemoteBranchFetchCoalescer();
+
+function requireAbsoluteRepoPath(candidate: string): void {
+  if (!path.isAbsolute(candidate)) {
+    throw new CommandDispatchError("invalid_path", "Path must be absolute");
+  }
+}
+
+function buildBranchPage(args: {
+  all: readonly string[];
+  preferred: string | undefined;
+  query: string | undefined;
+  limit: number;
+}): { items: string[]; truncated: boolean } {
+  const ordered =
+    args.preferred && args.all.includes(args.preferred)
+      ? [args.preferred, ...args.all.filter((b) => b !== args.preferred)]
+      : [...args.all];
+  const term = args.query?.trim().toLowerCase() ?? "";
+  const filtered =
+    term.length === 0
+      ? ordered
+      : ordered.filter((name) => name.toLowerCase().includes(term));
   return {
-    branches: limitedBranches.branches,
-    branchesTruncated: limitedBranches.truncated,
-    remoteBranches: limitedRemoteBranches.branches,
-    remoteBranchesTruncated: limitedRemoteBranches.truncated,
-    selectedBranch: classifySelectedBranch({
-      branches,
-      remoteBranches,
-      selectedBranch: requestedBranch,
-    }),
+    items: filtered.slice(0, args.limit),
+    truncated: filtered.length > args.limit,
   };
+}
+
+function resolveSelectedBranchKind(
+  selected: string | undefined,
+  locals: readonly string[],
+  remotes: readonly string[],
+): GitBranchRefClassification | null {
+  if (!selected) return null;
+  const kind = locals.includes(selected)
+    ? "local"
+    : remotes.includes(selected)
+      ? "remote"
+      : "missing";
+  return { kind, name: selected };
+}
+
+/**
+ * Repos with custom git smudge/clean filters run read-only status checks with
+ * filters disabled, so files that require those filters can show as changed.
+ * The picker then leaves the call to the switch the user starts, which runs them (#3721).
+ */
+async function repoDisablesReadonlyFilters(cwd: string): Promise<boolean> {
+  try {
+    return (await repoConfigSafety(cwd, { env: process.env })).filtersOff;
+  } catch {
+    return false;
+  }
 }
 
 export async function listHostBranchOptions(
   command: CommandOf<"host.list_branch_options">,
   options?: Pick<CommandDispatchOptions, "runtimeManager">,
 ): Promise<HostDaemonOnlineRpcResult<"host.list_branch_options">> {
-  if (!path.isAbsolute(command.path)) {
-    throw new CommandDispatchError("invalid_path", "Path must be absolute");
-  }
-
-  const gitProcessOptions = userExecutableProcessOptions(
+  requireAbsoluteRepoPath(command.path);
+  const gitOpts = userExecutableProcessOptions(
     options?.runtimeManager.getShellEnv() ?? {},
   );
-  if ((await detectGitRepoKind(command.path, gitProcessOptions)) === "none") {
+
+  if ((await detectGitRepoKind(command.path, gitOpts)) === "none") {
     return {
       branches: [],
       branchesTruncated: false,
       remoteBranches: [],
       remoteBranchesTruncated: false,
-      selectedBranch: classifySelectedBranch({
-        branches: [],
-        remoteBranches: [],
-        selectedBranch: command.selectedBranch,
-      }),
+      selectedBranch: resolveSelectedBranchKind(command.selectedBranch, [], []),
     };
   }
 
   if (command.remoteRefresh === "background") {
-    void refreshRemoteBranches(
-      command.path,
-      gitProcessOptions,
-      "background",
-    ).catch(() => undefined);
+    void remoteFetchCoalescer
+      .sync(command.path, gitOpts, false)
+      .catch(() => undefined);
   }
 
-  return readBranchOptions({ ...command, ...gitProcessOptions });
-}
+  const catalog = await listBranchRefsWithDefaults(command.path, gitOpts);
+  const locals = buildBranchPage({
+    all: catalog.branches,
+    limit: command.limit,
+    preferred: catalog.defaultBranch,
+    query: command.query,
+  });
+  const remotes = buildBranchPage({
+    all: catalog.remoteBranches,
+    limit: command.limit,
+    preferred: catalog.originDefaultBranch,
+    query: command.query,
+  });
 
-/**
- * This automatic status runs with the checkout's own filters off, so files they read as clean (nbstripout, git-crypt)
- * can show as changed. The picker then leaves the call to the switch the user starts, which runs them (#3721).
- */
-function readsWithFiltersOff(cwd: string): Promise<boolean> {
-  return repoConfigSafety(cwd, { env: process.env }).then(
-    ({ filtersOff }) => filtersOff,
-    () => false,
-  );
+  return {
+    branches: locals.items,
+    branchesTruncated: locals.truncated,
+    remoteBranches: remotes.items,
+    remoteBranchesTruncated: remotes.truncated,
+    selectedBranch: resolveSelectedBranchKind(
+      command.selectedBranch,
+      catalog.branches,
+      catalog.remoteBranches,
+    ),
+  };
 }
 
 export async function inspectHostGitSource(
   command: CommandOf<"host.inspect_git_source">,
   options?: Pick<CommandDispatchOptions, "runtimeManager">,
 ): Promise<HostDaemonOnlineRpcResult<"host.inspect_git_source">> {
-  if (!path.isAbsolute(command.path)) {
-    throw new CommandDispatchError("invalid_path", "Path must be absolute");
-  }
-
-  const gitProcessOptions = userExecutableProcessOptions(
+  requireAbsoluteRepoPath(command.path);
+  const gitOpts = userExecutableProcessOptions(
     options?.runtimeManager.getShellEnv() ?? {},
   );
-  const repo = await inspectGitRepoKind(command.path, gitProcessOptions);
-  if (repo.kind === "none") {
+  const inspection = await inspectGitRepoKind(command.path, gitOpts);
+  if (inspection.kind === "none") {
     return {
-      checkout: { kind: "unknown", reason: repo.reason },
+      checkout: { kind: "unknown", reason: inspection.reason },
       defaultBranch: null,
       defaultBranchRelation: null,
-      isWorktree: false,
       hasUncommittedChanges: false,
-      operation: { kind: "none" },
+      isWorktree: false,
+      operation: NO_ACTIVE_GIT_OP,
       originDefaultBranch: null,
     };
   }
-  const repoKind = repo.kind;
 
+  const refreshPromise = remoteFetchCoalescer.sync(
+    command.path,
+    gitOpts,
+    command.remoteRefresh === "blocking",
+  );
   if (command.remoteRefresh === "blocking") {
-    await refreshRemoteBranches(command.path, gitProcessOptions, "blocking");
+    await refreshPromise;
   } else {
-    void refreshRemoteBranches(
-      command.path,
-      gitProcessOptions,
-      "background",
-    ).catch(() => undefined);
+    void refreshPromise.catch(() => undefined);
   }
 
-  const [checkout, defaultRefs, state, isWorktree] = await Promise.all([
-    getCheckoutRef(command.path, gitProcessOptions),
-    readDefaultBranchRefs(command.path, gitProcessOptions),
-    repoKind === "work-tree"
-      ? readWorkspaceGitState(command.path, gitProcessOptions)
-      : { hasUncommittedChanges: false, operation: NO_GIT_OPERATION },
-    repoKind === "work-tree"
-      ? detectLinkedWorktree(command.path, gitProcessOptions)
-      : false,
+  const hasWorkTree = inspection.kind === "work-tree";
+  const [checkout, branchDefaults, status, linkedWorktree] = await Promise.all([
+    getCheckoutRef(command.path, gitOpts),
+    readDefaultBranchRefs(command.path, gitOpts),
+    hasWorkTree
+      ? readWorkspaceGitState(command.path, gitOpts)
+      : Promise.resolve({
+          hasUncommittedChanges: false,
+          operation: NO_ACTIVE_GIT_OP,
+        }),
+    hasWorkTree
+      ? detectLinkedWorktree(command.path, gitOpts)
+      : Promise.resolve(false),
   ]);
-  const defaultBranch = defaultRefs.defaultBranch;
-  const originDefaultBranch = defaultRefs.originDefaultBranch;
+
+  const dirty =
+    status.hasUncommittedChanges &&
+    !(await repoDisablesReadonlyFilters(command.path));
+
   return {
     checkout,
-    defaultBranch: defaultBranch ?? null,
-    defaultBranchRelation: defaultRefs.defaultBranchRelation ?? null,
-    isWorktree,
-    hasUncommittedChanges:
-      state.hasUncommittedChanges && !(await readsWithFiltersOff(command.path)),
-    operation: state.operation,
-    originDefaultBranch: originDefaultBranch ?? null,
+    defaultBranch: branchDefaults.defaultBranch ?? null,
+    defaultBranchRelation: branchDefaults.defaultBranchRelation ?? null,
+    hasUncommittedChanges: dirty,
+    isWorktree: linkedWorktree,
+    operation: status.operation,
+    originDefaultBranch: branchDefaults.originDefaultBranch ?? null,
   };
 }

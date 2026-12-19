@@ -61,6 +61,7 @@ import { queueChildThreadStuckNotice, queueChildThreadTurnNotificationBestEffort
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
+import { hostingRequest, publishThreadSite, threadSite } from "./thread-site.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
 import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
 import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
@@ -175,6 +176,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (body.action === "stop") await stopSharing(deps, id);
     else await shareClicked(deps, id, body.action);
     return context.json(null);
+  });
+  // The Share menu's "The site" (docs/scopes/hosting-offering.md#share-menu).
+  app.get("/api/v1/cloudroom/threads/:id/site", async context => context.json(await threadSite(deps, context.req.param("id"))));
+  app.post("/api/v1/cloudroom/threads/:id/site", async context => {
+    const input = z.object({ name: z.string().min(1).max(63), update: z.boolean() }).strict().parse(await context.req.json());
+    return context.json(await publishThreadSite(deps, context.req.param("id"), input));
   });
   // The relay's signal that the account's Cloud threads changed, or the connect plugin after its tunnel came up or went
   // down (#237). The relay strips this header from visitors' requests; a forged one only makes the app list, every 5 s.
@@ -717,10 +724,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   for (const product of ["hosting", "storage"] as const) app.post(`/api/v1/cloudroom/account/${product}`, async (context) => {
     const body = z.object({ action: z.string().min(1).max(40), thread: z.string().max(100).optional() }).passthrough().parse(await context.req.json());
     const { thread, ...forward } = body;
-    const reply = await cloudroom(deps).sandboxes.hosting(forward, product).catch((error: unknown) => {
-      const status = error instanceof CloudroomError ? error.status : null;
-      throw new ApiError(status === 401 || status === 402 || status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_hosting", error instanceof Error ? error.message : String(error));
-    }) as Record<string, unknown>;
+    const reply = await hostingRequest<Record<string, unknown>>(deps, forward, product);
     if (body.action === "deploy-commit" && thread) {
       const site = reply.site as { slug?: unknown; url?: unknown } | undefined;
       if (typeof site?.slug === "string" && typeof site?.url === "string") {

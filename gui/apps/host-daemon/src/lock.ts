@@ -1,33 +1,37 @@
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import { isFsErrorWithCode } from "./fs-errors.js";
+import { safeRemoveSyncInsideRoot } from "./safe-fs-remove.js";
 
 export const DAEMON_LOCK_FILE_NAME = "daemon.lock";
 
-const DAEMON_LOCK_STALE_MS = 10_000;
-const DAEMON_LOCK_RETRY_INTERVAL_MS = 1_000;
-const DAEMON_LOCK_ACQUIRE_RETRIES = 13;
-const DAEMON_LOCK_REACQUIRE_MAX_CYCLES = 20;
+const DEFAULT_STALE_MS = 10_000;
+const DEFAULT_RETRY_INTERVAL_MS = 1_000;
+const DEFAULT_ACQUIRE_RETRIES = 13;
+const MAX_REACQUIRE_CYCLES = 20;
 
-interface DaemonLockLogger {
+interface LockLogger {
   warn(fields: Record<string, unknown>, message: string): void;
   error(fields: Record<string, unknown>, message: string): void;
 }
 
-interface AcquireDaemonLockOptions {
-  staleMs?: number;
-  retries?: number;
-  retryIntervalMs?: number;
-  logger?: DaemonLockLogger;
-  onLockLost?: (error: unknown) => void;
+export interface AcquireDaemonLockOptions {
+  readonly staleMs?: number;
+  readonly retries?: number;
+  readonly retryIntervalMs?: number;
+  readonly logger?: LockLogger;
+  readonly onLockLost?: (error: unknown) => void;
 }
 
-const consoleLockLogger: DaemonLockLogger = {
-  warn: (fields, message) => console.warn(message, fields),
-  error: (fields, message) => console.error(message, fields),
+const FALLBACK_LOGGER: LockLogger = {
+  warn(fields, message) {
+    console.warn(message, fields);
+  },
+  error(fields, message) {
+    console.error(message, fields);
+  },
 };
 
 export async function acquireDaemonLock(
@@ -35,120 +39,125 @@ export async function acquireDaemonLock(
   options: AcquireDaemonLockOptions = {},
 ): Promise<() => Promise<void>> {
   await fs.mkdir(dataDir, { recursive: true });
+  const lockFilePath = path.join(dataDir, DAEMON_LOCK_FILE_NAME);
+  await fs.writeFile(lockFilePath, "", { encoding: "utf8", flag: "a" });
 
-  const lockPath = path.join(dataDir, DAEMON_LOCK_FILE_NAME);
-  await fs.writeFile(lockPath, "", { encoding: "utf8", flag: "a" });
-
-  const lockDirPath = `${lockPath}.lock`;
-  const staleMs = options.staleMs ?? DAEMON_LOCK_STALE_MS;
-  const retryIntervalMs =
-    options.retryIntervalMs ?? DAEMON_LOCK_RETRY_INTERVAL_MS;
-  const retries = options.retries ?? DAEMON_LOCK_ACQUIRE_RETRIES;
-  const logger = options.logger ?? consoleLockLogger;
+  const lockDirPath = `${lockFilePath}.lock`;
+  const staleMs = options.staleMs ?? DEFAULT_STALE_MS;
+  const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+  const maxRetries = options.retries ?? DEFAULT_ACQUIRE_RETRIES;
+  const logger = options.logger ?? FALLBACK_LOGGER;
   const onLockLost = options.onLockLost ?? (() => process.exit(1));
 
-  let released = false;
-  let reacquiring = false;
-  let holdsLock = false;
-  let release: (() => Promise<void>) | null = null;
+  type LockPhase = "held" | "reacquiring" | "released";
+  let phase: LockPhase = "held";
+  let activeRelease: (() => Promise<void>) | null = null;
 
-  function handleCompromised(error: Error): void {
-    if (released || reacquiring) {
-      return;
-    }
-    reacquiring = true;
-    holdsLock = false;
-    logger.warn(
-      { err: error },
-      "Daemon lock compromised; re-acquiring without restarting the daemon",
-    );
-    void (async () => {
-      try {
-        for (let cycle = 1; !released; cycle += 1) {
-          try {
-            const reacquiredRelease = await lockDaemonLockFile();
-            if (released) {
-              await reacquiredRelease().catch(() => undefined);
-              return;
-            }
-            release = reacquiredRelease;
-            holdsLock = true;
-            logger.warn({}, "Daemon lock re-acquired after compromise");
-            return;
-          } catch (acquireError) {
-            if (released) {
-              return;
-            }
-            if (isFsErrorWithCode(acquireError, "ELOCKED")) {
-              logger.error(
-                { err: acquireError },
-                "Daemon lock is held by another live daemon; yielding the data dir",
-              );
-              onLockLost(acquireError);
-              return;
-            }
-            if (cycle >= DAEMON_LOCK_REACQUIRE_MAX_CYCLES) {
-              logger.error(
-                { err: acquireError, cycle },
-                "Daemon lock could not be re-acquired after repeated attempts; yielding the data dir",
-              );
-              onLockLost(acquireError);
-              return;
-            }
-            logger.error(
-              { err: acquireError, cycle },
-              "Re-acquiring the compromised daemon lock failed; retrying",
-            );
-            await sleep(retryIntervalMs, undefined, { ref: false });
-          }
-        }
-      } finally {
-        reacquiring = false;
-      }
-    })();
-  }
-
-  function lockDaemonLockFile(): Promise<() => Promise<void>> {
-    return lockfile.lock(lockPath, {
+  const acquireLockDir = (): Promise<() => Promise<void>> =>
+    lockfile.lock(lockFilePath, {
       realpath: false,
       stale: staleMs,
       retries: {
-        retries,
+        retries: maxRetries,
         factor: 1,
         minTimeout: retryIntervalMs,
         maxTimeout: retryIntervalMs,
       },
       lockfilePath: lockDirPath,
-      onCompromised: handleCompromised,
+      onCompromised: beginRecovery,
     });
-  }
 
-  release = await lockDaemonLockFile();
-  holdsLock = true;
-
-  const onExit = () => {
-    if (!holdsLock) {
-      return;
-    }
-    try {
-      fsSync.rmSync(lockDirPath, { recursive: true, force: true });
-    } catch {}
-  };
-  process.once("exit", onExit);
-
-  return async () => {
-    if (released) {
-      return;
-    }
-    released = true;
-    process.removeListener("exit", onExit);
-    try {
-      await release?.();
-    } catch (error) {
-      if (!isFsErrorWithCode(error, "ERELEASED")) {
-        throw error;
+  async function runRecoveryLoop(): Promise<void> {
+    for (let attempt = 1; phase === "reacquiring"; attempt += 1) {
+      try {
+        const nextRelease = await acquireLockDir();
+        if (phase !== "reacquiring") {
+          await nextRelease().catch(() => undefined);
+          return;
+        }
+        activeRelease = nextRelease;
+        phase = "held";
+        logger.warn({}, "Daemon lock re-acquired after compromise");
+        return;
+      } catch (err) {
+        if (phase !== "reacquiring") {
+          return;
+        }
+        if (isFsErrorWithCode(err, "ELOCKED")) {
+          logger.error(
+            { err },
+            "Daemon lock is held by another live daemon; yielding the data dir",
+          );
+          onLockLost(err);
+          return;
+        }
+        if (attempt >= MAX_REACQUIRE_CYCLES) {
+          logger.error(
+            { err, cycle: attempt },
+            "Daemon lock could not be re-acquired after repeated attempts; yielding the data dir",
+          );
+          onLockLost(err);
+          return;
+        }
+        logger.error(
+          { err, cycle: attempt },
+          "Re-acquiring the compromised daemon lock failed; retrying",
+        );
+        await delay(retryIntervalMs, undefined, { ref: false });
       }
     }
-    holdsLock = false;
+  }
+
+  function beginRecovery(compromiseError: Error): void {
+    if (phase !== "held") {
+      return;
+    }
+    // The original lock was compromised; never call the stale release handle
+    // (which would either fail or contend with a new holder) until re-acquired.
+    activeRelease = null;
+    phase = "reacquiring";
+    logger.warn(
+      { err: compromiseError },
+      "Daemon lock compromised; re-acquiring without restarting the daemon",
+    );
+    void runRecoveryLoop();
+  }
+
+  activeRelease = await acquireLockDir();
+
+  const cleanupOnProcessExit = (): void => {
+    if (phase !== "held") {
+      return;
+    }
+    try {
+      safeRemoveSyncInsideRoot({
+        rootDir: dataDir,
+        targetPath: lockDirPath,
+        force: true,
+      });
+    } catch {
+      // Best-effort exit cleanup.
+    }
+  };
+  process.once("exit", cleanupOnProcessExit);
+
+  return async () => {
+    if (phase === "released") {
+      return;
+    }
+    phase = "released";
+    process.removeListener("exit", cleanupOnProcessExit);
+    const releaseFn = activeRelease;
+    activeRelease = null;
+    if (!releaseFn) {
+      return;
+    }
+    try {
+      await releaseFn();
+    } catch (err) {
+      if (!isFsErrorWithCode(err, "ERELEASED")) {
+        throw err;
+      }
+    }
   };
 }

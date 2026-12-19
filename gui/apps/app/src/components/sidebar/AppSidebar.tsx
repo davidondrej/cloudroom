@@ -315,8 +315,7 @@ function useDirectorThreadWarmup(
         isDirector ? { gcTime: RECENT_THREAD_GC_TIME } : undefined,
       ).catch(() => {});
       void prefetchThreadTimeline(queryClient, id, {
-        gcTime: RECENT_THREAD_GC_TIME,
-        ...(isDirector ? { refresh: true } : {}),
+        ...(isDirector ? { gcTime: RECENT_THREAD_GC_TIME, refresh: true } : {}),
       }).catch(() => {});
     };
     const onPointerOver = (event: PointerEvent) => {

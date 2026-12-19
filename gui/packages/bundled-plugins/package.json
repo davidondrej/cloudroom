@@ -41,6 +41,7 @@
     "room-plugin-push-notifications": "workspace:*",
     "room-plugin-snippets": "workspace:*",
     "room-plugin-streamer-mode": "workspace:*",
+    "room-plugin-sites": "workspace:*",
     "room-plugin-swarm": "workspace:*",
     "room-plugin-scheduled-send": "workspace:*",
     "room-plugin-secrets": "workspace:*",

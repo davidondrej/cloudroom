@@ -1,8 +1,9 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename, relative, resolve } from "node:path";
 import type { Command } from "commander";
+import { collectFiles, type LocalFile } from "@cloudroom/config/site-files";
 import { action } from "../action.js";
-import { callAccount, collectFiles, type LocalFile } from "./hosting.js";
+import { callAccount } from "./hosting.js";
 
 // `room-cli decide` for Local threads and loops (docs/scopes/decide.md). The website picks the model and words each row.
 // core/src/decide.rs is the same command for Cloud: keep their limits and output alike.
@@ -21,7 +22,7 @@ export function registerDecideCommand(program: Command, getUrl: () => string): v
       for (const path of paths) {
         const full = resolve(path), info = await stat(full);
         if (info.isDirectory()) await collectFiles(cwd, full, files);
-        else if (!/^\.env(\.|$)/.test(basename(full))) files.push({ rel: relative(cwd, full), full, size: info.size, contentType: "" });
+        else if (!/^\.env(\.|$)/.test(basename(full))) files.push({ rel: relative(cwd, full), full, size: info.size, changedAt: info.mtimeMs, contentType: "" });
       }
       // Outside this folder, show the full path: a Local loop runs in the app's own folder, where "../../x" says nothing.
       for (const file of files) if (file.rel.startsWith("..")) file.rel = file.full;

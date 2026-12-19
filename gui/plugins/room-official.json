@@ -118,6 +118,10 @@
     "category": "security",
     "screenshots": []
   },
+  "sites": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
   "swarm": {
     "category": "agents-and-providers",
     "screenshots": []

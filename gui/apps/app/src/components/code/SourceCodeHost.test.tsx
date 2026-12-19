@@ -26,8 +26,8 @@ vi.mock("./RoomSourceCode", async () => {
       roomSourceCode.lastProps = props;
       return React.createElement(
         "div",
-        { "data-testid": "bb-source-code" },
-        "bb source",
+        { "data-testid": "room-source-code" },
+        "room source",
       );
     },
   };
@@ -63,7 +63,7 @@ afterEach(() => {
 });
 
 describe("SourceCodeHost", () => {
-  it("keeps BB's renderer chunk unloaded when a replacement never delegates", async () => {
+  it("keeps Cloudroom's renderer chunk unloaded when a replacement never delegates", async () => {
     registerSourceCodeRenderer((props) => {
       received.push(props);
       return <div data-testid="plugin-source">plugin source</div>;
@@ -78,7 +78,7 @@ describe("SourceCodeHost", () => {
     expect(roomSourceCode.loaded).toBe(false);
   });
 
-  it("hands the replacement resolved semantic props, not BB's host-only inputs", async () => {
+  it("hands the replacement resolved semantic props, not Cloudroom's host-only inputs", async () => {
     registerSourceCodeRenderer((props) => {
       received.push(props);
       return <div data-testid="plugin-source">plugin source</div>;
@@ -107,7 +107,7 @@ describe("SourceCodeHost", () => {
     expect(Object.keys(props ?? {})).not.toContain("scrollToHighlightedLines");
   });
 
-  it("loads BB's renderer only when the replacement delegates", async () => {
+  it("loads Cloudroom's renderer only when the replacement delegates", async () => {
     registerSourceCodeRenderer(({ path, Original }) =>
       path.endsWith(".md") ? <div>plugin source</div> : <Original />,
     );
@@ -121,13 +121,13 @@ describe("SourceCodeHost", () => {
       />,
     );
 
-    expect(await screen.findByTestId("bb-source-code")).toBeDefined();
+    expect(await screen.findByTestId("room-source-code")).toBeDefined();
     expect(roomSourceCode.loaded).toBe(true);
     expect(roomSourceCode.lastProps?.cacheKey).toBe("rev-2:src/app.ts");
     expect(roomSourceCode.lastProps?.scrollToHighlightedLines).toBe(true);
   });
 
-  it("falls back to BB's renderer when the replacement crashes", async () => {
+  it("falls back to Cloudroom's renderer when the replacement crashes", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     registerSourceCodeRenderer(() => {
@@ -136,20 +136,20 @@ describe("SourceCodeHost", () => {
 
     render(<SourceCodeHost content={CONTENT} path="src/app.ts" />);
 
-    expect(await screen.findByTestId("bb-source-code")).toBeDefined();
+    expect(await screen.findByTestId("room-source-code")).toBeDefined();
   });
 
-  it("resolves presentation defaults for BB's renderer", async () => {
+  it("resolves presentation defaults for Cloudroom's renderer", async () => {
     render(<SourceCodeHost content={CONTENT} path="src/app.ts" />);
 
-    await screen.findByTestId("bb-source-code");
+    await screen.findByTestId("room-source-code");
     expect(roomSourceCode.lastProps?.overflow).toBe("scroll");
     expect(roomSourceCode.lastProps?.highlightedLines).toBeNull();
   });
 });
 
 describe("experimental_SourceCode", () => {
-  it("shares the replacement with BB's own surfaces", async () => {
+  it("shares the replacement with Cloudroom's own surfaces", async () => {
     registerSourceCodeRenderer((props) => {
       received.push(props);
       return <div data-testid="plugin-source">plugin source</div>;
@@ -165,7 +165,7 @@ describe("experimental_SourceCode", () => {
 });
 
 describe("SourceCodeHost experimental_Original alias", () => {
-  it("delegates to BB's renderer through the alias and warns once across renders", async () => {
+  it("delegates to Cloudroom's renderer through the alias and warns once across renders", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     let renders = 0;
     registerSourceCodeRenderer(({ experimental_Original: LegacyOriginal }) => {
@@ -180,7 +180,7 @@ describe("SourceCodeHost experimental_Original alias", () => {
     const { rerender } = render(
       <SourceCodeHost content={CONTENT} path="src/app.ts" />,
     );
-    expect(await screen.findByTestId("bb-source-code")).toBeDefined();
+    expect(await screen.findByTestId("room-source-code")).toBeDefined();
     expect(roomSourceCode.lastProps?.overflow).toBe("scroll");
 
     rerender(
@@ -203,7 +203,7 @@ describe("SourceCodeHost experimental_Original alias", () => {
 
     render(<SourceCodeHost content={CONTENT} path="src/app.ts" />);
 
-    expect(await screen.findByTestId("bb-source-code")).toBeDefined();
+    expect(await screen.findByTestId("room-source-code")).toBeDefined();
     expect(warn).not.toHaveBeenCalled();
   });
 });

@@ -3,7 +3,7 @@ import { atom, useSetAtom } from "jotai";
 import { experimental_streamedQuery, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE, deriveProjectNameFromPath, isKnownModel, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
-import type { CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
+import type { CloudEnvironmentSummary, CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
 import type { ProjectSelectorSuggestions } from "@/components/pickers/ProjectSelector";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
@@ -266,6 +266,18 @@ export function useCloudroomAccount(enabled = true, staleTime?: number) {
 export function useThreadCreditBurn(threadId: string, enabled: boolean) {
   return useQuery({ enabled, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, staleTime: Infinity,
     select: (status: CloudroomStatus) => status.burning?.[threadId] ?? null }).data ?? null;
+}
+
+/** The account, if it can have sites or stored files: a paid plan `hosts` sites, and bought credits are enough to store
+ *  files (docs/scopes/storage-offering.md). Null when it can't, undefined while that isn't known. Only reads what the app's other users of the account loaded. */
+export function useStoringAccount() {
+  return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
+    select: ({ account, plan, planUsage }: CloudroomStatus) => {
+      if (!account) return { can: null };
+      const hosts = Boolean(plan && plan !== "free");
+      if (hosts || (planUsage?.extraCreditsTotal ?? 0) > 0) return { can: { id: account.id, hosts } };
+      return { can: plan ? null : undefined };
+    } }).data?.can;
 }
 
 /** Who ended this computer's sign-in, which locks its Cloud threads (docs/scopes/sandboxes.md). Null for Local threads,
@@ -639,6 +651,22 @@ export function useProjectSuggestions(enabled = true): ProjectSelectorSuggestion
 export function useCloudProjectBranches(projectId: string, enabled: boolean) {
   const accountId = useCloudroomAccount(enabled).data?.account?.id;
   return useQuery({ queryKey: ["cloudroom-project-branches", accountId, projectId], queryFn: ({ signal }) => sdk.cloudroom.projectBranches(projectId, signal), enabled, retry: false, staleTime: 5 * 60_000 });
+}
+
+const NO_ENVIRONMENTS: CloudEnvironmentSummary[] = [];
+
+/** The account's named Cloud environments, and the one the website starts `repository` (`owner/name`) in when none is
+ *  picked: a repo rule wins over an owner rule, as in its `pickMatchedEnvironment` (docs/scopes/cloud-environments.md). */
+export function useCloudEnvironments(repository: string | null, enabled: boolean) {
+  const { data } = useQuery({ queryKey: ["cloudroom-environment", "default"], queryFn: ({ signal }) => sdk.cloudroom.environment(signal), enabled, retry: false, staleTime: 60_000 });
+  const environments = data?.environments ?? NO_ENVIRONMENTS;
+  const repo = repository?.toLowerCase();
+  const owner = repo?.split("/")[0];
+  const matched = repo
+    ? environments.find((item) => item.matchRepos.some((rule) => rule.toLowerCase() === repo)) ??
+      environments.find((item) => item.matchOrgs.some((rule) => rule.toLowerCase() === owner)) ?? null
+    : null;
+  return { environments, matched };
 }
 
 /** The running import. Setup, Settings, and the sidebar show the same count. */

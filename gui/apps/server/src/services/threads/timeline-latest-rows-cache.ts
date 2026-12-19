@@ -1,7 +1,9 @@
 import type { TimelineRow } from "@cloudroom/server-contract";
+import { estimateTimelinePayloadBytes } from "./timeline-cache.js";
 
 const DEFAULT_MAX_ENTRIES = 64;
 const DEFAULT_RING_SIZE = 4;
+const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 
 interface TimelineLatestRows {
   maxSeq: number;
@@ -19,21 +21,36 @@ interface TimelineLatestRowsCache {
   readonly size: number;
 }
 
+interface TimelineLatestRowsRingItem {
+  bytes: number;
+  value: TimelineLatestRows;
+}
+
 interface TimelineLatestRowsCacheEntry {
-  ring: TimelineLatestRows[];
+  bytes: number;
+  ring: TimelineLatestRowsRingItem[];
   threadId: string;
 }
 
 export function createTimelineLatestRowsCache(
-  options: { maxEntries?: number; ringSize?: number } = {},
+  options: { maxEntries?: number; ringSize?: number; maxBytes?: number } = {},
 ): TimelineLatestRowsCache {
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
   const ringSize = options.ringSize ?? DEFAULT_RING_SIZE;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   const entries = new Map<string, TimelineLatestRowsCacheEntry>();
+  let totalBytes = 0;
 
   function touch(paramsKey: string, entry: TimelineLatestRowsCacheEntry): void {
     entries.delete(paramsKey);
     entries.set(paramsKey, entry);
+  }
+
+  function removeEntry(paramsKey: string): void {
+    const existing = entries.get(paramsKey);
+    if (existing === undefined) return;
+    entries.delete(paramsKey);
+    totalBytes = Math.max(0, totalBytes - existing.bytes);
   }
 
   return {
@@ -43,37 +60,56 @@ export function createTimelineLatestRowsCache(
         return undefined;
       }
       touch(paramsKey, entry);
-      return entry.ring.find((value) => value.maxSeq === maxSeq);
+      return entry.ring.find((item) => item.value.maxSeq === maxSeq)?.value;
     },
     invalidateThread(threadId) {
       for (const [paramsKey, entry] of entries) {
         if (entry.threadId === threadId) {
-          entries.delete(paramsKey);
+          removeEntry(paramsKey);
         }
       }
     },
     set(threadId, paramsKey, value) {
+      const itemBytes = estimateTimelinePayloadBytes(value.rows);
+      if (itemBytes > maxBytes) {
+        return;
+      }
       const cached = entries.get(paramsKey);
-      const entry =
-        cached?.threadId === threadId ? cached : { ring: [], threadId };
+      let entry: TimelineLatestRowsCacheEntry;
+      if (cached?.threadId === threadId) {
+        entry = cached;
+      } else {
+        if (cached !== undefined) removeEntry(paramsKey);
+        entry = { bytes: 0, ring: [], threadId };
+      }
       const ring = entry.ring;
       const existingIndex = ring.findIndex(
-        (entry) => entry.maxSeq === value.maxSeq,
+        (item) => item.value.maxSeq === value.maxSeq,
       );
       if (existingIndex !== -1) {
-        ring.splice(existingIndex, 1);
+        const [removed] = ring.splice(existingIndex, 1);
+        if (removed !== undefined) {
+          entry.bytes = Math.max(0, entry.bytes - removed.bytes);
+          totalBytes = Math.max(0, totalBytes - removed.bytes);
+        }
       }
-      ring.push(value);
+      ring.push({ bytes: itemBytes, value });
+      entry.bytes += itemBytes;
+      totalBytes += itemBytes;
       while (ring.length > ringSize) {
-        ring.shift();
+        const shifted = ring.shift();
+        if (shifted !== undefined) {
+          entry.bytes = Math.max(0, entry.bytes - shifted.bytes);
+          totalBytes = Math.max(0, totalBytes - shifted.bytes);
+        }
       }
       touch(paramsKey, entry);
-      while (entries.size > maxEntries) {
+      while (entries.size > maxEntries || totalBytes > maxBytes) {
         const oldest = entries.keys().next().value;
         if (oldest === undefined) {
           break;
         }
-        entries.delete(oldest);
+        removeEntry(oldest);
       }
     },
     get size() {

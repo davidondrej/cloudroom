@@ -299,7 +299,8 @@ export class CloudThreadEvents {
             direction: "outbound",
             requestId: requestNumber(requestId),
             source: "tell",
-            initiator: "user",
+            // Cloudroom itself says how a sandbox resize went (web/lib/sandbox-resize.ts).
+            initiator: requestId.startsWith("resize_") ? "system" : "user",
             senderThreadId: null,
             input: promptInput(prompt),
             target: { kind: "new-turn" },

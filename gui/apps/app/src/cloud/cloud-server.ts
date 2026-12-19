@@ -1284,10 +1284,10 @@ class CloudServer {
       service_tier: optional(body.serviceTier),
       target: optional(body.cloudTarget),
       base_branch: optional(body.baseBranch),
-      ...(hasAttachments ? { defer_prompt: true } : {}),
+      // With attachments the prompt follows in a send below, which counts the Mac-off message; counting here too doubled it.
+      ...(hasAttachments ? { defer_prompt: true } : { surface }),
       environment_id: optional(body.cloudEnvironmentId),
       ...(body.pinned === true ? { pinned: true } : {}),
-      surface,
     }).catch((failure: unknown) => {
       if (!(failure instanceof CloudError)) throw failure;
       return failure.code === "no_cloud_thread"

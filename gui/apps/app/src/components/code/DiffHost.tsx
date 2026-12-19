@@ -1,84 +1,78 @@
-import { Suspense, lazy, useMemo, type ReactNode } from "react";
+import { lazy, useMemo, type ReactNode } from "react";
 import type { ExperimentalDiffFullFileContents } from "@cloudroom/plugin-sdk";
-import { PluginReplacementSlot } from "@/components/plugin/PluginReplacementSlot";
-import { deprecatedOriginalAlias } from "@/lib/plugin-sdk-deprecated-aliases";
 import {
   buildFileDiffPatchText,
   type ParsedGitDiffFile,
 } from "@/components/diff/patch-utils";
-import { useDiffRendererReplacement } from "./codeRendererProvider";
 import {
   DEFAULT_CODE_OVERFLOW,
   DEFAULT_DIFF_VIEW,
   type DiffPresentation,
 } from "./code-rendering";
+import { CodeReplacementFrame } from "./CodeReplacementFrame";
+import { useDiffRendererReplacement } from "./codeRendererProvider";
 
-const DIFF_RENDERER_SLOT_KIND = "diffRenderer";
-
-const RoomDiff = lazy(() => import("./RoomDiff"));
+const LazyRoomDiff = lazy(() => import("./RoomDiff"));
 
 interface DiffHostProps extends Partial<DiffPresentation> {
-  file: ParsedGitDiffFile;
-  patchText?: string;
-  fullFileContents: ExperimentalDiffFullFileContents | null;
   className?: string;
   fallback?: ReactNode;
+  file: ParsedGitDiffFile;
+  fullFileContents: ExperimentalDiffFullFileContents | null;
   onSelectionAddToChat?: (text: string) => void;
+  patchText?: string;
 }
 
-export function DiffHost({
-  file,
-  patchText,
-  fullFileContents,
-  view = DEFAULT_DIFF_VIEW,
-  overflow = DEFAULT_CODE_OVERFLOW,
-  showLineNumbers = true,
-  className,
-  fallback = null,
-  onSelectionAddToChat,
-}: DiffHostProps) {
-  const replacement = useDiffRendererReplacement();
-  const isReplaced = replacement.kind === "plugin";
-  const semanticPatch = useMemo(
-    () => (isReplaced ? (patchText ?? buildFileDiffPatchText(file)) : ""),
-    [file, isReplaced, patchText],
-  );
+export function DiffHost(props: DiffHostProps) {
+  const {
+    className,
+    fallback = null,
+    file,
+    fullFileContents,
+    onSelectionAddToChat,
+    overflow = DEFAULT_CODE_OVERFLOW,
+    patchText,
+    showLineNumbers = true,
+    view = DEFAULT_DIFF_VIEW,
+  } = props;
 
-  const original = (
-    <Suspense fallback={fallback}>
-      <RoomDiff
-        file={file}
-        patchText={patchText}
-        fullFileContents={fullFileContents}
-        view={view}
-        overflow={overflow}
-        showLineNumbers={showLineNumbers}
-        className={className}
-        onSelectionAddToChat={onSelectionAddToChat}
-      />
-    </Suspense>
+  const replacement = useDiffRendererReplacement();
+  const activePlugin = replacement.kind === "plugin";
+
+  const serializedPatch = useMemo(
+    () => (activePlugin ? (patchText ?? buildFileDiffPatchText(file)) : ""),
+    [activePlugin, file, patchText],
   );
 
   return (
-    <PluginReplacementSlot
-      replacement={replacement}
-      original={original}
-      slotKind={DIFF_RENDERER_SLOT_KIND}
-    >
-      {(slot, BoundOriginal) => (
-        <div className={className}>
-          <slot.component
-            patch={semanticPatch}
-            path={file.name}
-            view={view}
-            overflow={overflow}
-            showLineNumbers={showLineNumbers}
-            experimental_fullFileContents={fullFileContents}
-            Original={BoundOriginal}
-            experimental_Original={deprecatedOriginalAlias(BoundOriginal)}
-          />
-        </div>
+    <CodeReplacementFrame
+      builtIn={
+        <LazyRoomDiff
+          className={className}
+          file={file}
+          fullFileContents={fullFileContents}
+          onSelectionAddToChat={onSelectionAddToChat}
+          overflow={overflow}
+          patchText={patchText}
+          showLineNumbers={showLineNumbers}
+          view={view}
+        />
+      }
+      className={className}
+      fallback={fallback}
+      renderPlugin={(slot, delegates) => (
+        <slot.component
+          {...delegates}
+          experimental_fullFileContents={fullFileContents}
+          overflow={overflow}
+          patch={serializedPatch}
+          path={file.name}
+          showLineNumbers={showLineNumbers}
+          view={view}
+        />
       )}
-    </PluginReplacementSlot>
+      replacement={replacement}
+      slotKind="diffRenderer"
+    />
   );
 }

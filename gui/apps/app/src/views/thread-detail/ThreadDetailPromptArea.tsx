@@ -7,6 +7,7 @@ import { TeleportLocalNotice, TeleportNotice } from "@/components/thread/Telepor
 import { TeleportCheckCard } from "@/components/thread/TeleportCheckCard";
 import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
 import { TryCloudCard } from "@/components/thread/TryCloudCard";
+import { SitesCard } from "@/components/thread/SitesCard";
 import { SkillSuggestionCard } from "@/components/thread/SkillSuggestionCard";
 import { BuildNextCard } from "@/components/thread/BuildNextCard";
 import { StarCard } from "@/components/StarPrompt";
@@ -2742,6 +2743,7 @@ export function ThreadDetailPromptArea({
   const slotCards = shouldHideComposer ? null : (
     <>
       {!isCloud && !teleporting && canTeleport && <TryCloudCard threadId={thread.id} active={thread.status === "active"} attached={cardsOnInput} onMove={startTeleport} />}
+      <SitesCard threadId={thread.id} idle={runtimeDisplayStatus === "idle" && !isStopRequested} attached={cardsOnInput} />
       <SkillSuggestionCard threadId={thread.id} idle={runtimeDisplayStatus === "idle" && !isStopRequested && currentPromptDraft.text.trim() === ""} turnKey={thread.updatedAt} attached={cardsOnInput}
         onUse={(prompt) => { setBottomComposerText(prompt, []); void handleSend(); }} />
       <BuildNextCard working={runtimeDisplayStatus === "active" && !isStopRequested && !pendingInteractionNode} attached={cardsOnInput} />

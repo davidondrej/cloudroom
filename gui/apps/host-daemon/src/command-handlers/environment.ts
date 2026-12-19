@@ -1,62 +1,131 @@
 import {
+  WORKSPACE_PROVISIONING_STEP_KEYS,
   threadScope,
   type ProvisioningTranscriptEntry,
-  WORKSPACE_PROVISIONING_STEP_KEYS,
 } from "@cloudroom/domain";
-import type {
-  EnvironmentProvisionCommand,
-  HostDaemonCommandResult,
-} from "@cloudroom/host-daemon-contract";
-import type { ProvisionWorkspaceArgs } from "@cloudroom/host-workspace";
+import type { HostDaemonCommandResult } from "@cloudroom/host-daemon-contract";
+import type { HostWorkspace } from "@cloudroom/host-workspace";
 import {
+  ExpectedCommandDispatchError,
   busyWorkspaceMessage,
   type CommandDispatchOptions,
   type CommandOf,
-  ExpectedCommandDispatchError,
 } from "../command-dispatch-support.js";
 
-type ProvisionProgressCallback = (entry: ProvisioningTranscriptEntry) => void;
-interface ProvisionProgressEmitter {
-  flush: () => void;
-  onProgress: ProvisionProgressCallback;
-}
-type BuildOnProgressArgs = {
-  command: CommandOf<"environment.attach">;
-  options: CommandDispatchOptions;
-};
+const TRANSCRIPT_FLUSH_DELAY_MS = 1_000;
 
-const PROVISION_PROGRESS_BATCH_MS = 1_000;
+class ProvisioningTranscriptStream {
+  private readonly buffer: ProvisioningTranscriptEntry[] = [];
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private emittedAny = false;
+
+  constructor(
+    private readonly environmentId: string,
+    private readonly initiator: CommandOf<"environment.attach">["initiator"],
+    private readonly eventSink: CommandDispatchOptions["eventSink"],
+  ) {}
+
+  get hasEmitted(): boolean {
+    return this.emittedAny;
+  }
+
+  readonly append = (entry: ProvisioningTranscriptEntry): void => {
+    this.emittedAny = true;
+    if (this.initiator === null) return;
+    this.buffer.push(entry);
+    if (this.timer === null) {
+      this.timer = setTimeout(
+        () => this.drainBuffer(),
+        TRANSCRIPT_FLUSH_DELAY_MS,
+      );
+    }
+  };
+
+  async appendWorkspaceSummary(
+    workspace: HostWorkspace,
+    branchName: string | null,
+  ): Promise<void> {
+    this.append({
+      type: "step",
+      key: WORKSPACE_PROVISIONING_STEP_KEYS.workspacePath,
+      text: `Using workspace: ${workspace.path}`,
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    if (!workspace.isGitRepo || !branchName) return;
+
+    const headSha = await workspace.getHeadSha().catch(() => null);
+    const shortSuffix = headSha ? ` (${headSha.slice(0, 7)})` : "";
+    this.append({
+      type: "step",
+      key: WORKSPACE_PROVISIONING_STEP_KEYS.workspaceBranch,
+      text: `Using branch: ${branchName}${shortSuffix}`,
+      status: "completed",
+      startedAt: Date.now(),
+      metadata: headSha ? { branchName, sha: headSha } : { branchName },
+    });
+  }
+
+  async finish(): Promise<void> {
+    this.drainBuffer();
+    if (this.initiator !== null) {
+      await this.eventSink.flush();
+    }
+  }
+
+  private drainBuffer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.initiator === null || this.buffer.length === 0) return;
+    const entries = this.buffer.splice(0);
+    this.eventSink.emit({
+      threadId: this.initiator.threadId,
+      event: {
+        type: "system/thread-provisioning",
+        threadId: this.initiator.threadId,
+        scope: threadScope(),
+        provisioningId: this.initiator.provisioningId,
+        status: "active",
+        environmentId: this.environmentId,
+        entries,
+      },
+    });
+  }
+}
 
 export async function provisionEnvironment(
   command: CommandOf<"environment.attach">,
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"environment.attach">> {
-  // A failed worktree move frees its folder, and its retry reuses the environment ID with a new folder. Drop the old
-  // folder's runtime, like requireWorkspaceEnvironment, so setup runs in the new one (#2216). A busy one stays (#912).
-  const cached = await options.runtimeManager.getOrAwait(command.environmentId);
-  if (
-    cached !== undefined &&
-    cached.path !== command.path &&
-    !(await options.runtimeManager.forgetIdleEnvironment(command.environmentId))
-  )
-    throw new ExpectedCommandDispatchError(
-      "workspace_type_mismatch",
-      busyWorkspaceMessage(cached.path),
+  // When an environment ID is retried at a different folder, drop the old idle
+  // folder's runtime so setup runs in the new one (#2216). A busy runtime stays (#912).
+  const prior = await options.runtimeManager.getOrAwait(command.environmentId);
+  if (prior !== undefined && prior.path !== command.path) {
+    const released = await options.runtimeManager.forgetIdleEnvironment(
+      command.environmentId,
     );
-  const alreadyExists =
-    options.runtimeManager.get(command.environmentId) != null;
+    if (!released) {
+      throw new ExpectedCommandDispatchError(
+        "workspace_type_mismatch",
+        busyWorkspaceMessage(prior.path),
+      );
+    }
+  }
 
-  const progress = buildOnProgress({ command, options });
-  let streamedAnyStep = false;
-  const onProgress: ProvisionProgressCallback = (entry) => {
-    streamedAnyStep = true;
-    progress.onProgress(entry);
-  };
+  const alreadyLoaded =
+    options.runtimeManager.get(command.environmentId) !== undefined;
+  const transcript = new ProvisioningTranscriptStream(
+    command.environmentId,
+    command.initiator,
+    options.eventSink,
+  );
 
   try {
     const entry = await options.runtimeManager.ensureEnvironment({
       environmentId: command.environmentId,
-      provision: toProvisionWorkspaceOptions(command, onProgress),
+      provision: { path: command.path, onProgress: transcript.append },
       setupScriptTimeoutMs: command.setupScriptTimeoutMs,
       setupContributedEnv: command.contributedEnv,
       hookBaseBranch: command.hookBaseBranch ?? null,
@@ -66,43 +135,13 @@ export async function provisionEnvironment(
         : {}),
     });
 
-    const [branchName, resolvedDefaultBranch] = await Promise.all([
-      entry.workspace.getCurrentBranch(),
-      entry.workspace.isGitRepo
-        ? entry.workspace.getDefaultBranch()
-        : Promise.resolve(null),
-    ]);
+    const branchName = await entry.workspace.getCurrentBranch();
     const defaultBranch = entry.workspace.isGitRepo
-      ? (resolvedDefaultBranch ?? branchName)
+      ? ((await entry.workspace.getDefaultBranch()) ?? branchName)
       : null;
 
-    if (!alreadyExists || !streamedAnyStep) {
-      onProgress({
-        type: "step",
-        key: WORKSPACE_PROVISIONING_STEP_KEYS.workspacePath,
-        text: `Using workspace: ${entry.workspace.path}`,
-        status: "completed",
-        startedAt: Date.now(),
-      });
-      if (entry.workspace.isGitRepo && branchName) {
-        let branchText = `Using branch: ${branchName}`;
-        const metadata: { branchName: string; sha?: string } = { branchName };
-        try {
-          const sha = await entry.workspace.getHeadSha();
-          if (sha) {
-            branchText = `Using branch: ${branchName} (${sha.slice(0, 7)})`;
-            metadata.sha = sha;
-          }
-        } catch {}
-        onProgress({
-          type: "step",
-          key: WORKSPACE_PROVISIONING_STEP_KEYS.workspaceBranch,
-          text: branchText,
-          status: "completed",
-          startedAt: Date.now(),
-          metadata,
-        });
-      }
+    if (!alreadyLoaded || !transcript.hasEmitted) {
+      await transcript.appendWorkspaceSummary(entry.workspace, branchName);
     }
 
     return {
@@ -113,10 +152,7 @@ export async function provisionEnvironment(
       defaultBranch,
     };
   } finally {
-    progress.flush();
-    if (command.initiator) {
-      await options.eventSink.flush();
-    }
+    await transcript.finish();
   }
 }
 
@@ -127,67 +163,4 @@ export function cancelEnvironmentProvision(
   return options.runtimeManager.cancelEnvironmentProvision({
     environmentId: command.environmentId,
   });
-}
-
-function buildOnProgress(args: BuildOnProgressArgs): ProvisionProgressEmitter {
-  const { command, options } = args;
-  const initiator = command.initiator;
-  const eventSink = options.eventSink;
-  if (!initiator) {
-    return {
-      flush: () => undefined,
-      onProgress: () => undefined,
-    };
-  }
-  const threadId = initiator.threadId;
-  const pendingEntries: ProvisioningTranscriptEntry[] = [];
-  let flushTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const flush = () => {
-    if (flushTimer !== null) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-    if (pendingEntries.length === 0) {
-      return;
-    }
-    const entries = pendingEntries.splice(0, pendingEntries.length);
-    eventSink.emit({
-      threadId,
-      event: {
-        type: "system/thread-provisioning",
-        threadId,
-        scope: threadScope(),
-        provisioningId: initiator.provisioningId,
-        status: "active",
-        environmentId: command.environmentId,
-        entries,
-      },
-    });
-  };
-
-  const scheduleFlush = () => {
-    if (flushTimer !== null) {
-      return;
-    }
-    flushTimer = setTimeout(flush, PROVISION_PROGRESS_BATCH_MS);
-  };
-
-  return {
-    flush,
-    onProgress: (entry) => {
-      pendingEntries.push(entry);
-      scheduleFlush();
-    },
-  };
-}
-
-function toProvisionWorkspaceOptions(
-  command: EnvironmentProvisionCommand,
-  onProgress?: ProvisionProgressCallback,
-): ProvisionWorkspaceArgs {
-  return {
-    path: command.path,
-    onProgress,
-  };
 }

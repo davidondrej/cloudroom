@@ -8,7 +8,7 @@ import { createLastKnownCache } from "@/lib/last-known-cache";
 // environments preview it while their own list loads, so `/` feels instant.
 const commandCatalogCache = createLastKnownCache({
   prefix: "room.command-catalog",
-  version: "1",
+  version: "2",
   schema: commandListResponseSchema,
   maxEntries: 32,
 });
@@ -22,6 +22,9 @@ export function commandCatalogCacheKey(
 
 // Parsed once per key: the menu reads this on every render until a fetch lands.
 const parsed = new Map<string, CommandListResponse | null>();
+// Keys refreshed during this app session. Older localStorage entries still
+// preview immediately, but focus triggers one background refresh to update them.
+const freshThisSession = new Set<string>();
 
 export function readCachedCommandCatalog(
   key: string,
@@ -30,15 +33,25 @@ export function readCachedCommandCatalog(
   return parsed.get(key) ?? null;
 }
 
+export function hasFreshCommandCatalog(key: string): boolean {
+  return freshThisSession.has(key);
+}
+
+export function markCommandCatalogsStale(): void {
+  freshThisSession.clear();
+}
+
 export function writeCachedCommandCatalog(
   key: string,
   value: CommandListResponse,
 ): void {
   parsed.set(key, value);
+  freshThisSession.add(key);
   commandCatalogCache.write(key, value);
 }
 
 export function clearCachedCommandCatalogs(): void {
   parsed.clear();
+  freshThisSession.clear();
   commandCatalogCache.clear();
 }

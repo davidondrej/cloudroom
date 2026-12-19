@@ -1,71 +1,64 @@
-import { Suspense, lazy, type ReactNode } from "react";
-import { PluginReplacementSlot } from "@/components/plugin/PluginReplacementSlot";
-import { deprecatedOriginalAlias } from "@/lib/plugin-sdk-deprecated-aliases";
-import { useSourceCodeRendererReplacement } from "./codeRendererProvider";
+import { lazy, type ReactNode } from "react";
 import {
   DEFAULT_CODE_OVERFLOW,
   type RoomSourceCodeProps,
 } from "./code-rendering";
+import { CodeReplacementFrame } from "./CodeReplacementFrame";
+import { useSourceCodeRendererReplacement } from "./codeRendererProvider";
 
-const SOURCE_CODE_RENDERER_SLOT_KIND = "sourceCodeRenderer";
-
-const RoomSourceCode = lazy(() => import("./RoomSourceCode"));
+const LazyRoomSourceCode = lazy(() => import("./RoomSourceCode"));
 
 interface SourceCodeHostProps extends Omit<
   RoomSourceCodeProps,
-  "overflow" | "highlightedLines"
+  "highlightedLines" | "overflow"
 > {
-  overflow?: RoomSourceCodeProps["overflow"];
-  highlightedLines?: RoomSourceCodeProps["highlightedLines"];
   fallback?: ReactNode;
+  highlightedLines?: RoomSourceCodeProps["highlightedLines"];
+  overflow?: RoomSourceCodeProps["overflow"];
 }
 
-export function SourceCodeHost({
-  content,
-  path,
-  cacheKey,
-  overflow = DEFAULT_CODE_OVERFLOW,
-  highlightedLines = null,
-  className,
-  fallback = null,
-  scrollToHighlightedLines,
-  onSelectionAddToChat,
-}: SourceCodeHostProps) {
+export function SourceCodeHost(props: SourceCodeHostProps) {
+  const {
+    cacheKey,
+    className,
+    content,
+    fallback = null,
+    highlightedLines = null,
+    onSelectionAddToChat,
+    overflow = DEFAULT_CODE_OVERFLOW,
+    path,
+    scrollToHighlightedLines,
+  } = props;
+
   const replacement = useSourceCodeRendererReplacement();
 
-  const original = (
-    <Suspense fallback={fallback}>
-      <RoomSourceCode
-        content={content}
-        path={path}
-        cacheKey={cacheKey}
-        overflow={overflow}
-        highlightedLines={highlightedLines}
-        className={className}
-        scrollToHighlightedLines={scrollToHighlightedLines}
-        onSelectionAddToChat={onSelectionAddToChat}
-      />
-    </Suspense>
-  );
-
   return (
-    <PluginReplacementSlot
-      replacement={replacement}
-      original={original}
-      slotKind={SOURCE_CODE_RENDERER_SLOT_KIND}
-    >
-      {(slot, BoundOriginal) => (
-        <div className={className}>
-          <slot.component
-            content={content}
-            path={path}
-            overflow={overflow}
-            highlightedLines={highlightedLines}
-            Original={BoundOriginal}
-            experimental_Original={deprecatedOriginalAlias(BoundOriginal)}
-          />
-        </div>
+    <CodeReplacementFrame
+      builtIn={
+        <LazyRoomSourceCode
+          cacheKey={cacheKey}
+          className={className}
+          content={content}
+          highlightedLines={highlightedLines}
+          onSelectionAddToChat={onSelectionAddToChat}
+          overflow={overflow}
+          path={path}
+          scrollToHighlightedLines={scrollToHighlightedLines}
+        />
+      }
+      className={className}
+      fallback={fallback}
+      renderPlugin={(slot, delegates) => (
+        <slot.component
+          {...delegates}
+          content={content}
+          highlightedLines={highlightedLines}
+          overflow={overflow}
+          path={path}
+        />
       )}
-    </PluginReplacementSlot>
+      replacement={replacement}
+      slotKind="sourceCodeRenderer"
+    />
   );
 }

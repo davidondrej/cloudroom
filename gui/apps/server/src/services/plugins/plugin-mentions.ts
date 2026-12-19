@@ -93,7 +93,7 @@ export const isCommandRules = (part: PromptInput): boolean =>
 /**
  * Cloudroom's own slash commands (`/swarm`): the rules their plugin holds, as hidden text.
  * They go first, so no harness runs the typed `/swarm` as a command of its own.
- * A message is one when it has the command's chip, or starts with it as typed text.
+ * A message is one when it has the command's chip, or contains it as a standalone typed `/command`.
  * A skill or the user's own command of the same name, picked as a chip, stays theirs.
  */
 export async function resolvePluginCommandInputs(
@@ -107,11 +107,15 @@ export async function resolvePluginCommandInputs(
   const chips = texts.flatMap((part) =>
     part.type === "text" ? part.mentions.map(({ resource }) => resource) : [],
   );
-  const first = texts[0];
-  const typed =
-    first?.type === "text"
-      ? /^\s*\/([a-z][a-z0-9-]*)(?=\s|$)/u.exec(first.text)?.[1]
-      : undefined;
+  const typed = new Set<string>();
+  for (const part of texts) {
+    if (part.type !== "text") continue;
+    for (const match of part.text.matchAll(
+      /(?:^|\s)\/([a-z][a-z0-9-]*)(?=\s|$)/gu,
+    )) {
+      if (match[1]) typed.add(match[1]);
+    }
+  }
   const rules: PromptInput[] = [];
   for (const command of CLOUDROOM_COMMANDS) {
     const named = chips.filter(
@@ -119,7 +123,7 @@ export async function resolvePluginCommandInputs(
     );
     const used = named.length
       ? named.some(isCloudroomCommand)
-      : typed === command.name;
+      : typed.has(command.name);
     if (!used) continue;
     const outcome = await resolvePluginMention({
       pluginId: command.pluginId,

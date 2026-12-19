@@ -1,0 +1,96 @@
+import { useSyncExternalStore } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { HostedSite, ThreadSite } from "@cloudroom/sdk";
+import { appToast } from "@/components/ui/app-toast";
+import { useStoringAccount } from "@/hooks/queries/cloudroom-queries";
+import { showMutationErrorToast } from "@/lib/mutation-errors";
+import { inNativeApp } from "@/lib/native-app";
+import { sdk } from "@/lib/sdk";
+
+const SITES = ["cloudroom-hosted-sites"];
+const threadSiteKey = (threadId: string) => ["cloudroom-thread-site", threadId];
+/** `publish` also updates a site that is online. */
+type SiteAction = "publish" | "public" | "private" | "delete";
+
+/** The first of these that is online. One with 0 bytes never finished its first upload. */
+const findOnline = (slugs: string[], sites: HostedSite[]) =>
+  slugs.flatMap((slug) => sites.find((site) => site.slug === slug && site.deployBytes > 0) ?? [])[0];
+
+/** Whether the Share menu knows of a site from this chat that is online. Asks nothing. */
+export const useSharedSite = (threadId: string) => Boolean(useQuery<ThreadSite>({ queryKey: threadSiteKey(threadId), enabled: false }).data?.online.length);
+
+/** What a mutation with this key is doing right now: its variables. `isPending` and `useIsMutating` stay stuck when it
+ *  ends while its chat is hidden, and a chat that was closed and opened again would forget it. */
+export function useRunning<T>(mutationKey: string[]): T | undefined {
+  const mutations = useQueryClient().getMutationCache();
+  return useSyncExternalStore((changed) => mutations.subscribe(changed), () => mutations.find({ mutationKey, status: "pending" })?.state.variables as T | undefined);
+}
+
+/** The site a thread built, where it is online, and what the Share menu does with it
+ *  (docs/scopes/hosting-offering.md#share-menu). Hosting needs a paid plan and the native app may not show a price, so
+ *  `found` stays false there. Only an open menu asks the website. `preload` runs when the pointer reaches the Share
+ *  button, so the menu opens complete. */
+export function useThreadSite(threadId: string, { open, isOpen, close, copy }: { open: boolean; isOpen: () => boolean; close: () => void; copy: (url: string) => void }) {
+  const client = useQueryClient();
+  const canHost = Boolean(useStoringAccount()?.hosts) && !inNativeApp();
+  const builtQuery = { queryKey: threadSiteKey(threadId), queryFn: ({ signal }: { signal: AbortSignal }) => sdk.cloudroom.threadSite(threadId, signal), staleTime: 5_000 };
+  const sitesQuery = { queryKey: SITES, queryFn: async () => (await sdk.cloudroom.hosting({ action: "list" }) as { sites: HostedSite[] }).sites };
+  const built = useQuery({ ...builtQuery, enabled: canHost && open }).data;
+  const sites = useQuery({ ...sitesQuery, enabled: canHost && open && Boolean(built?.folder || built?.online.length) }).data;
+  // Until the website answers, the address this thread published to, so a site that is online never starts at Publish.
+  const last = sites ? undefined : built?.online[0];
+  const online: (Pick<HostedSite, "slug" | "url"> & Partial<HostedSite>) | undefined =
+    built && sites ? findOnline(built.online, sites) : last ? { slug: last, url: `https://${last}.cloudroom.page` } : undefined;
+  const save = (slug: string, site?: HostedSite) => client.setQueryData<HostedSite[]>(SITES, (all = []) => [...(site ? [site] : []), ...all.filter((other) => other.slug !== slug)]);
+
+  /** Publishes the site, or asks the agent to when it needs a build first. */
+  const publish = async () => {
+    const { names = [], online: slugs = [], ready = false } = built ?? {};
+    const mine = await client.fetchQuery({ ...sitesQuery, staleTime: 30_000 });
+    const live = findOnline(slugs, mine);
+    // Never the name of another site of theirs, which publishing would replace. The last one is this project's alone.
+    const name = live?.slug ?? names.find((free) => !findOnline([free], mine)) ?? names.at(-1) ?? "";
+    if (!ready) {
+      await sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", mentions: [], text: live
+        ? `Update the live site ${live.url}: build it if it needs a build, then run \`room-cli deploy <folder> --name ${name}\`.`
+        : `Put this site online for anyone with the link: build it if it needs a build, then run \`room-cli deploy <folder> --name ${name} --public\`. Then give me the link.` }] });
+      return "asked";
+    }
+    const site = await sdk.cloudroom.publishThreadSite(threadId, { name, update: Boolean(live) });
+    save(site.slug, site);
+    client.setQueryData<ThreadSite>(threadSiteKey(threadId), (now) => now && { ...now, online: [site.slug, ...now.online] });
+    return live ? "updated" : site;
+  };
+  const mutationKey = ["cloudroom-share-site", threadId];
+  const run = useMutation({
+    mutationKey,
+    meta: { showErrorToast: false },
+    mutationFn: async (action: SiteAction) => {
+      if (action === "publish") return publish();
+      const { slug } = online!;
+      const { site } = await sdk.cloudroom.hosting(action === "delete" ? { action, slug } : { action: "set-visibility", slug, visibility: action }) as { site?: HostedSite };
+      save(slug, site);
+      return null;
+    },
+    onSuccess: (done) => {
+      if (done === "asked") close();
+      else if (done === "updated") { if (!isOpen()) appToast.success("Site updated"); }
+      else if (done) copy(done.url);
+    },
+    onError: (error, action) => {
+      if (!isOpen()) showMutationErrorToast({ error, fallbackMessage: `The site could not be ${action === "publish" ? "published" : action === "delete" ? "deleted" : "changed"}` });
+    },
+  });
+
+  return {
+    found: canHost && Boolean(built?.folder || online),
+    hasFolder: Boolean(built?.folder),
+    ready: Boolean(built?.ready),
+    online,
+    run: (action: SiteAction) => run.mutate(action),
+    doing: useRunning<SiteAction>(mutationKey),
+    error: run.error,
+    clearError: () => { if (run.isError) run.reset(); },
+    preload: () => { if (canHost) void client.prefetchQuery(builtQuery); },
+  };
+}

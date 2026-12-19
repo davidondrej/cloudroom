@@ -237,6 +237,14 @@ export function usePluginList(args: { enabled: boolean }) {
   });
 }
 
+/** The list the app loads as it starts and reloads on every plugin change. Never fetches it. */
+export function useLoadedPlugins(): InstalledPlugin[] | undefined {
+  return useQuery({
+    ...pluginListQueryOptions({ enabled: true }),
+    enabled: false,
+  }).data;
+}
+
 export function pluginSettingsViewQueryOptions(
   pluginId: string,
   options: { enabled: boolean },

@@ -278,7 +278,8 @@ export function createRoomAppProcessLaunch(
   });
   if (args.runtime.kind === "direct") {
     return {
-      args: [args.bridgePath],
+      // room-runtime is an idle supervisor after launch; keep its V8 nursery tiny.
+      args: ["--max-semi-space-size=1", args.bridgePath],
       env,
       executablePath: args.runtime.executablePath,
     };

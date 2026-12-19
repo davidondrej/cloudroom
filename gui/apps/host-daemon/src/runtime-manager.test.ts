@@ -22,6 +22,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   RuntimeManager,
+  type ProviderMaintenanceProviderTarget,
   SkillCatalogConflictError,
 } from "./runtime-manager.js";
 
@@ -1316,6 +1317,53 @@ describe("RuntimeManager", () => {
       expect(runtime.shutdown).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(runtime.shutdown).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases one provider's maintenance bridge after its own short idle window", async () => {
+    vi.useFakeTimers();
+    try {
+      const dataDir = await makeTempDir("bb-provider-maintenance-bridge-idle-");
+      const runtime = {
+        ...createFakeRuntime(),
+        shutdownProvider: vi.fn(async () => undefined),
+      };
+      const manager = new RuntimeManager({
+        createRuntime: () => runtime,
+        providerMaintenanceIdleTimeoutMs: 60_000,
+        providerMaintenanceProviderIdleTimeoutMs: 100,
+      });
+      const provider = {
+        providerId: "codex",
+        bridgeLaunch: {
+          pluginId: "codex",
+          dataDir,
+          source: { kind: "artifact" as const, digest: "a".repeat(64), artifactPath: "/x/host.js" },
+          capabilities: {
+            providerInstallation: false,
+            supportsServiceTier: false,
+            permissionModes: [],
+            supportsThreadArchive: false,
+            supportsThreadRename: false,
+            fork: { kind: "unsupported" },
+          },
+          providerOptions: {},
+          envPassthrough: [],
+        },
+      } as unknown as ProviderMaintenanceProviderTarget;
+
+      await manager.withProviderMaintenanceRuntime({ dataDir, provider }, async () => undefined);
+      await vi.advanceTimersByTimeAsync(60);
+      // A second probe inside the window keeps the bridge and restarts its timer.
+      await manager.withProviderMaintenanceRuntime({ dataDir, provider }, async () => undefined);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(runtime.shutdownProvider).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runtime.shutdownProvider).toHaveBeenCalledOnce();
+      expect(runtime.shutdownProvider).toHaveBeenCalledWith(provider);
+      expect(runtime.shutdown).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

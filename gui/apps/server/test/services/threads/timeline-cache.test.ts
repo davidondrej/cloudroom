@@ -4,6 +4,7 @@ import type { ThreadTimelinePageRequest } from "../../../src/services/threads/ti
 import {
   buildThreadTimelineCacheKey,
   createThreadTimelineCache,
+  estimateTimelinePayloadBytes,
   type ThreadTimelineCacheKeyArgs,
 } from "../../../src/services/threads/timeline-cache.js";
 
@@ -92,6 +93,21 @@ describe("createThreadTimelineCache", () => {
 
     expect(build).toHaveBeenCalledTimes(2);
     expect(cache.size).toBe(0);
+  });
+
+  it("evicts the oldest entries past the byte budget and skips one that alone exceeds it", () => {
+    const one = estimateTimelinePayloadBytes(makeResponse(3));
+    const cache = createThreadTimelineCache({ maxBytes: one * 2 + 1 });
+    const build = vi.fn(() => makeResponse(3));
+
+    cache.getOrBuild("thr_x", "a", build);
+    cache.getOrBuild("thr_x", "b", build);
+    cache.getOrBuild("thr_x", "c", build);
+    expect(cache.size).toBe(2);
+
+    const tiny = createThreadTimelineCache({ maxBytes: one - 1 });
+    tiny.getOrBuild("thr_x", "a", build);
+    expect(tiny.size).toBe(0);
   });
 
   it("evicts least-recently-used entries beyond maxEntries", () => {

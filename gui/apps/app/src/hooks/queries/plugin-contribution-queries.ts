@@ -150,7 +150,10 @@ export function usePluginMentionSearch(
     ],
     queryFn: ({ signal }) => fetchPluginMentionSearch(args, signal),
     enabled: options.enabled,
-    staleTime: 15_000,
+    // Keep non-empty matches cached briefly, but don't pin empty results from a
+    // warming plugin or transient search failure for 15 seconds.
+    staleTime: (query) =>
+      query.state.data?.some((group) => group.items.length > 0) ? 15_000 : 0,
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[1] === args.trigger ? previous : undefined,
   });

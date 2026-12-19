@@ -108,9 +108,10 @@ export default async function plugin(room: RoomPluginApi) {
 
   // Team rules and a repo's own rules reach threads in the team's repos only, Local and Cloud; personal work never gets
   // them (ADR 0277, David 2026-10-22).
-  room.agents.contributeInstructions(({ projectId }) => {
+  // A named Cloud environment's thread gets none of the team's (#5059).
+  room.agents.contributeInstructions(({ threadId, projectId }) => {
     const org = state?.org;
-    if (!org) return null;
+    if (!org || state?.excluded.includes(threadId)) return null;
     if (!repos.has(projectId) && !asked.has(projectId)) { asked.add(projectId); void loadProjects(); }
     const repo = inOrg(projectId);
     if (!repo) return null;
@@ -126,13 +127,14 @@ export default async function plugin(room: RoomPluginApi) {
   room.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     if (!state?.org || thread.executionTarget !== "cloud" || thread.parentThreadId || thread.archivedAt) return;
     const repo = inOrg(thread.projectId);
-    if (!repo || checked.has(thread.id) || state.mine.some((row) => row.thread === thread.id)) return;
+    if (!repo || checked.has(thread.id) || state.excluded.includes(thread.id) || state.mine.some((row) => row.thread === thread.id)) return;
     checked.add(thread.id);
     try {
-      const { shared } = z.object({ shared: z.boolean() }).parse(await website({
+      const { shared, eligible } = z.object({ shared: z.boolean(), eligible: z.boolean().default(true) }).parse(await website({
         action: "check", thread: thread.id, repo, title: thread.title ?? "", first: thread.titleFallback ?? "", reply: (lastAssistantText ?? "").slice(0, 2000),
       }));
-      state.mine.push({ thread: thread.id, shared, locked: false });
+      if (eligible) state.mine.push({ thread: thread.id, shared, locked: false });
+      else { state.excluded.push(thread.id); state.mine = state.mine.filter((row) => row.thread !== thread.id); }
       publish();
     } catch (failure) {
       checked.delete(thread.id);
@@ -176,7 +178,7 @@ export default async function plugin(room: RoomPluginApi) {
       const org = state?.org, adminsSee = org?.admins_see_locked ?? true;
       if (!org || org.member_view === "none") return { eligible: false, shared: false, adminsSee };
       const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
-      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && inOrg(thread.projectId));
+      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && inOrg(thread.projectId) && !state?.excluded.includes(threadId));
       // Whether teammates see it: shared, or with "all team threads" unless its owner locked it.
       const row = state?.mine.find((item) => item.thread === threadId);
       return { eligible, shared: eligible && Boolean(row) && (org.member_view === "all" ? !row?.locked : Boolean(row?.shared)), adminsSee };

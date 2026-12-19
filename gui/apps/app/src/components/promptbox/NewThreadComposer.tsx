@@ -5,6 +5,7 @@ import { antigravityCloudState, useAntigravityCloud } from "@/lib/antigravity-cl
 import { CONNECT_AGENT_IDS, ConnectAgentsButton } from "@/components/ConnectAgentsButton";
 import { PromptDraftContextsContext } from "@/components/promptbox/editor/prompt-context-chip";
 import {
+  useCloudEnvironments,
   useCloudroomConnection,
   cloudHarness,
   cloudCanRunHarness,
@@ -29,7 +30,7 @@ import { CloudClaudeStrip, useCloudClaudeMissing } from "./banner/CloudClaudeStr
 import { CloudCapacityCard, CloudLimitCard, CloudQueueCard, FreePlanTip } from "@/components/CloudQueue";
 import { OneClickScans } from "@/components/ActivationChecklist";
 import { TryCloudHint } from "@/components/promptbox/TryCloudHint";
-import { CloudBranchPicker, CloudEnvPicker } from "./CloudBranchPicker";
+import { CloudBranchPicker } from "./CloudBranchPicker";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
@@ -659,7 +660,8 @@ export function NewThreadComposer({
     projectId: string | null;
     branch: string | null;
   }>({ projectId: null, branch: null });
-  const [cloudEnvironmentId, setCloudEnvironmentId] = useState<string | null>(null);
+  // Undefined until picked. Null is Default, picked over the environment the repo matches.
+  const [pickedCloudEnvironmentId, setPickedCloudEnvironmentId] = useState<string | null>();
   useEffect(() => {
     const selectCloud = () => {
       setExecutionTarget("cloud");
@@ -789,6 +791,16 @@ export function NewThreadComposer({
     cloudBranchPickerShown && cloudBranch.projectId === projectId
       ? cloudBranch.branch
       : null;
+  const { environments: cloudEnvironments, matched: matchedCloudEnvironment } =
+    useCloudEnvironments(parseGithubRemote(projectGitRemoteUrl), isPaneVisible && !cloudLocked);
+  const cloudEnvironment =
+    pickedCloudEnvironmentId === null
+      ? null
+      : (cloudEnvironments.find((item) => item.id === pickedCloudEnvironmentId) ??
+        matchedCloudEnvironment);
+  // The thread starts in the environment the button names, so Default is sent only over a match.
+  const cloudEnvironmentId =
+    cloudEnvironment?.id ?? (matchedCloudEnvironment ? "default" : null);
   const environmentProvidersByHostId = useMemo(
     () =>
       new Map(
@@ -2202,10 +2214,14 @@ export function NewThreadComposer({
                 selected: executionTarget === "cloud" && !landsOnVps,
                 unavailableReason: isLocalOnlyModel ? "Local models run on this computer" : null,
                 ...(cloudLocked ? { note: CLOUD_LOCKED_REASON } : {}),
-                onSelect: () => {
+                // A fork stays in its source thread's environment, so it has none to pick.
+                ...(locks.baseBranch ? {} : { environments: cloudEnvironments, environment: cloudEnvironment }),
+                onSelect: (environmentId) => {
                   if (isLocalOnlyModel) return;
                   selectCloudTarget();
                   if (!cloudLocked) {
+                    // Plain Cloud with no match to override stays unpicked, so the next project still gets its own.
+                    if (environmentId !== undefined) setPickedCloudEnvironmentId(environmentId ?? (matchedCloudEnvironment ? null : undefined));
                     if (vpsConnected) pickCloudTarget("cloud");
                     else setCloudTarget("cloud");
                   }
@@ -2220,6 +2236,7 @@ export function NewThreadComposer({
                           : `${vps.data.name?.split(".")[0] ?? "VPS"} · ${vpsSummary(vps.data)}`,
                         onSelect: () => {
                           selectCloudTarget();
+                          setPickedCloudEnvironmentId(undefined);
                           pickCloudTarget("vps");
                         },
                       },
@@ -2254,32 +2271,22 @@ export function NewThreadComposer({
             environmentProviderInputsSlot,
             machineProviderInputsSlot: machineProviderInputs.control,
             cloudInputsSlot:
-              executionTarget === "cloud" ? (
-                <>
-                  {cloudBranchPickerShown && !locks.baseBranch && projectId !== null ? (
-                    <CloudBranchPicker
-                      gitlab={gitlabProject}
-                      projectId={projectId}
-                      hostId={primaryHostId}
-                      fromRemote={
-                        gitlabProject || !primaryHostId ||
-                        !findLocalPathProjectSourceForHost(
-                          projectSources,
-                          primaryHostId,
-                        )
-                      }
-                      value={cloudBaseBranch}
-                      onChange={(branch) => setCloudBranch({ projectId, branch })}
-                      disabled={environmentLocked}
-                    />
-                  ) : null}
-                  <CloudEnvPicker
-                    enabled={executionTarget === "cloud"}
-                    value={cloudEnvironmentId}
-                    onChange={setCloudEnvironmentId}
-                    disabled={environmentLocked}
-                  />
-                </>
+              cloudBranchPickerShown && !locks.baseBranch && projectId !== null ? (
+                <CloudBranchPicker
+                  gitlab={gitlabProject}
+                  projectId={projectId}
+                  hostId={primaryHostId}
+                  fromRemote={
+                    gitlabProject || !primaryHostId ||
+                    !findLocalPathProjectSourceForHost(
+                      projectSources,
+                      primaryHostId,
+                    )
+                  }
+                  value={cloudBaseBranch}
+                  onChange={(branch) => setCloudBranch({ projectId, branch })}
+                  disabled={environmentLocked}
+                />
               ) : null,
             footer: cloudQueue ? (
               <CloudQueueCard
@@ -2512,7 +2519,9 @@ export function NewThreadComposer({
       cloudBranchPickerShown,
       gitlabProject,
       cloudBaseBranch,
-      cloudEnvironmentId,
+      cloudEnvironment,
+      cloudEnvironments,
+      matchedCloudEnvironment,
       vps.data,
       vpsBusy,
       vpsConnected,

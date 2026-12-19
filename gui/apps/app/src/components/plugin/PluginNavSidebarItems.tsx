@@ -74,9 +74,10 @@ import { useSidebarReorderDnd } from "@/components/sidebar/useSidebarReorderDnd"
 import type { SidebarSortableDragBindings } from "@/components/sidebar/sortableMotion";
 import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import { useLoadedPlugins } from "@/hooks/queries/plugin-settings-queries";
 import { useSetPluginEnabled } from "./useSetPluginEnabled";
 import { appQueryClient } from "@/lib/app-query-client";
+import { SITES_ROW, SITES_ROW_KEY, useSitesOffer } from "@/lib/sites-offer";
 import {
   pluginNavPanelOrderAtom,
   pluginNavVisiblePanelKeysAtom,
@@ -128,6 +129,16 @@ export interface BuiltInSidebarNavEntry {
 
 type SidebarNavRow = PluginSidebarNavRow | BuiltInSidebarNavEntry;
 
+/** Sites & files, while its plugin is off or still loading. */
+const SITES_OFFER_ROW: PluginSidebarNavRow = {
+  kind: "plugin",
+  pluginId: SITES_ROW.pluginId,
+  id: SITES_ROW.id,
+  title: SITES_ROW.title,
+  chrome: SITES_ROW,
+  panel: null,
+};
+
 function isPluginSidebarNavRow(row: SidebarNavRow): row is PluginSidebarNavRow {
   return row.kind === "plugin";
 }
@@ -141,6 +152,12 @@ export function PluginNavSidebarItems(props: {
   splitEnabled?: boolean;
 }) {
   const entries = usePluginNavPanelChrome();
+  const offer = useSitesOffer();
+  const sitesRow = entries.find(
+    ({ chrome }) => chrome.pluginId === SITES_ROW.pluginId,
+  );
+  // The row shows at the click. The plugin's own row replaces it once loaded.
+  const showSitesRow = offer.turningOn !== null && sitesRow === undefined;
   const rows = useMemo<SidebarNavRow[]>(
     () => [
       ...(props.builtInEntries ?? []),
@@ -156,8 +173,9 @@ export function PluginNavSidebarItems(props: {
         chrome,
         panel,
       })),
+      ...(showSitesRow ? [SITES_OFFER_ROW] : []),
     ],
-    [entries, props.builtInEntries],
+    [entries, props.builtInEntries, showSitesRow],
   );
   const leadingOrderKeys = useMemo(
     () =>
@@ -169,6 +187,11 @@ export function PluginNavSidebarItems(props: {
   return (
     <PluginNavSidebarItemList
       rows={rows}
+      offer={offer}
+      offered={
+        offer.listed && offer.turningOn === null && sitesRow === undefined
+      }
+      sitesLoaded={sitesRow != null && sitesRow.panel !== null}
       leadingOrderKeys={leadingOrderKeys}
       splitEnabled={props.splitEnabled ?? false}
       {...(props.compactCustomizeMode === undefined
@@ -187,31 +210,37 @@ export function PluginNavSidebarItems(props: {
 function PluginNavSidebarItemList({
   compactCustomizeMode,
   leadingOrderKeys,
+  offer,
+  offered,
   onCompactCustomizeModeChange,
   onNavigate,
   rows,
+  sitesLoaded,
   splitEnabled = false,
 }: {
   compactCustomizeMode?: boolean;
   leadingOrderKeys: readonly string[];
+  offer: ReturnType<typeof useSitesOffer>;
+  /** Sites & files is off, and the account has something in it: list it, unticked. */
+  offered: boolean;
   onCompactCustomizeModeChange?: (isCustomizing: boolean) => void;
   onNavigate?: () => void;
   rows: readonly SidebarNavRow[];
+  sitesLoaded: boolean;
   splitEnabled?: boolean;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
   const setEnabled = useSetPluginEnabled();
-  // Read the shared plugin list cache populated by the sidebar/app without firing an extra fetch.
-  const pluginListQuery = usePluginList({ enabled: false });
+  const plugins = useLoadedPlugins();
   const alwaysEnabledPluginIds = useMemo(
     () =>
       new Set(
-        (pluginListQuery.data?.plugins ?? [])
+        (plugins ?? [])
           .filter((plugin) => plugin.alwaysEnabled)
           .map((plugin) => plugin.id),
       ),
-    [pluginListQuery.data?.plugins],
+    [plugins],
   );
   const isCompactViewport = useIsCompactViewport();
   const splitActions = usePaneContentSplitActions();
@@ -302,9 +331,13 @@ function PluginNavSidebarItemList({
     [newLeadingKeys, newVisibleKeys, rows, seededPreferences],
   );
   const hidden = useMemo(
-    () =>
-      ordered.filter((row) => !visibleKeys.includes(getPluginNavPanelKey(row))),
-    [ordered, visibleKeys],
+    () => [
+      ...ordered.filter(
+        (row) => !visibleKeys.includes(getPluginNavPanelKey(row)),
+      ),
+      ...(offered ? [SITES_OFFER_ROW] : []),
+    ],
+    [offered, ordered, visibleKeys],
   );
 
   const orderedKeys = useMemo(
@@ -386,10 +419,18 @@ function PluginNavSidebarItemList({
   );
 
   const reorderDisabled = ordered.length < 2;
-  const openCustomize = useCallback(
-    () => setIsCustomizeOpen(true),
-    [setIsCustomizeOpen],
-  );
+  const { check, setTurningOn, turningOn, turnOn } = offer;
+  const openCustomize = useCallback(() => {
+    check();
+    setIsCustomizeOpen(true);
+  }, [check, setIsCustomizeOpen]);
+  useEffect(() => {
+    if (turningOn === null || !sitesLoaded) return;
+    setTurningOn(null);
+    if (turningOn !== "page") return;
+    onNavigate?.();
+    void navigate(getPluginPanelRoutePath(SITES_ROW));
+  }, [navigate, onNavigate, setTurningOn, sitesLoaded, turningOn]);
   const rowProps = {
     onNavigate,
     pathname: location.pathname,
@@ -404,6 +445,10 @@ function PluginNavSidebarItemList({
     (row: SidebarNavRow, event: SidebarNavActivationModifiers) => {
       if (!isPluginSidebarNavRow(row)) {
         row.onActivate(event);
+        return;
+      }
+      if (row === SITES_OFFER_ROW) {
+        void turnOn("page");
         return;
       }
       if (event.metaKey || event.ctrlKey) {
@@ -428,7 +473,7 @@ function PluginNavSidebarItemList({
         }),
       );
     },
-    [navigate, onNavigate, splitActions, splitEnabled],
+    [navigate, onNavigate, splitActions, splitEnabled, turnOn],
   );
 
   useEffect(() => {
@@ -452,7 +497,7 @@ function PluginNavSidebarItemList({
       >
         <SidebarNavigationInlineCustomizeMode
           variant={isCompactViewport ? "compact" : "card"}
-          rows={ordered}
+          rows={offered ? [...ordered, SITES_OFFER_ROW] : ordered}
           visibleKeys={visibleKeys}
           onActivate={handleActivate}
           onDone={() => {
@@ -461,7 +506,10 @@ function PluginNavSidebarItemList({
           }}
           onExit={() => setIsCustomizeOpen(false)}
           onDragEnd={handleCustomizeDragEnd}
-          onVisibleChange={setPanelVisible}
+          onVisibleChange={(key, isVisible) => {
+            if (offered && key === SITES_ROW_KEY) void turnOn("row");
+            else setPanelVisible(key, isVisible);
+          }}
         />
       </div>
     );

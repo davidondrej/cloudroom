@@ -20,7 +20,7 @@ import {
   type AcpFileChangeVerb,
 } from "./presentation.js";
 import {
-  classifyAcpToolCall as classifyAcpToolCallOperation,
+  classifyAcpToolCall as classifyOperation,
   extractAcpToolCallPaths,
   resolveAcpToolCallPath,
   type AcpToolCallOperation,
@@ -38,115 +38,18 @@ export interface AcpInjectedTool {
   presentation?: DeltaPresentation;
 }
 
-const ROOM_TOOL_SERVER = "room";
-
-export function isInjectedToolCandidate(
-  event: AcpToolCallUpdateEvent,
-): boolean {
-  if (event.kind !== undefined && event.kind !== "other") {
-    return false;
-  }
-  return classifyAcpToolCallOperation(event).kind === "generic";
+export interface AcpCommandResult {
+  exitCode?: number;
+  output?: string;
 }
-
-const INLINE_IMAGE_DATA_URL_PATTERN =
-  /data:image\/[a-z0-9.+-]+(?:;[^,]*)?;base64,[a-z0-9+/_=-]+/giu;
 
 export const ACP_TOOL_PAYLOAD_MAX_CHARS = 64 * 1024;
 
-function scrubInlineImageDataUrls(text: string): string {
-  return text.replace(INLINE_IMAGE_DATA_URL_PATTERN, "[image]");
-}
-
-function scrubToolPayloadStrings(value: unknown): unknown {
-  if (typeof value === "string") {
-    return scrubInlineImageDataUrls(value);
-  }
-  if (Array.isArray(value)) {
-    return value.map(scrubToolPayloadStrings);
-  }
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [
-        key,
-        scrubToolPayloadStrings(entry),
-      ]),
-    );
-  }
-  return value;
-}
-
-function truncatedPayloadText(text: string): string {
-  if (text.length <= ACP_TOOL_PAYLOAD_MAX_CHARS) {
-    return text;
-  }
-  const removed = text.length - ACP_TOOL_PAYLOAD_MAX_CHARS;
-  return `${text.slice(0, ACP_TOOL_PAYLOAD_MAX_CHARS)}\n…[${removed.toLocaleString("en-US")} more characters truncated]`;
-}
-
-export function boundAcpToolPayload(value: unknown): unknown {
-  if (value === undefined) {
-    return undefined;
-  }
-  const scrubbed = scrubToolPayloadStrings(value);
-  const serialized = JSON.stringify(scrubbed);
-  if (serialized === undefined) {
-    return undefined;
-  }
-  if (serialized.length <= ACP_TOOL_PAYLOAD_MAX_CHARS) {
-    return scrubbed;
-  }
-  return truncatedPayloadText(
-    typeof scrubbed === "string" ? scrubbed : extractResultText(scrubbed),
-  );
-}
-
-function boundAcpToolArgs(value: unknown): Record<string, unknown> | undefined {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const bounded = boundAcpToolPayload(value);
-  if (typeof bounded === "string") {
-    return { truncated: bounded };
-  }
-  return bounded !== null &&
-    typeof bounded === "object" &&
-    !Array.isArray(bounded)
-    ? (bounded as Record<string, unknown>)
-    : undefined;
-}
-
-function extractAcpToolCallContentText(
-  event: AcpToolCallUpdateEvent,
-): string | undefined {
-  const chunks: string[] = [];
-  for (const entry of event.content ?? []) {
-    if (entry.type !== "content") {
-      continue;
-    }
-    const text = extractAcpContentText(entry.content);
-    if (text) {
-      chunks.push(text);
-    }
-  }
-  return chunks.length > 0 ? chunks.join("\n") : undefined;
-}
-
-export function extractAcpToolCallOutputText(
-  event: AcpToolCallUpdateEvent,
-): string | undefined {
-  const contentText = extractAcpToolCallContentText(event);
-  if (contentText !== undefined) {
-    return contentText;
-  }
-  if (event.rawOutput === undefined) {
-    return undefined;
-  }
-  const rawOutputText = scrubInlineImageDataUrls(
-    extractResultText(event.rawOutput),
-  ).trim();
-  return rawOutputText.length > 0 ? rawOutputText : undefined;
-}
+const INJECTED_SERVER_NAME = "room";
+const BASE64_IMAGE_DATA_URI =
+  /data:image\/[a-z0-9.+-]+(?:;[^,]*)?;base64,[a-z0-9+/_=-]+/giu;
+const SINGLE_TICKED_SPAN = /^[^`]*`([^`\n]+)`[^`]*$/;
+const HTTP_URL_MATCH = /https?:\/\/[^\s`'"<>]+/g;
 
 export const commandRawOutputSchema = z
   .object({
@@ -159,169 +62,246 @@ export const commandRawOutputSchema = z
     timed_out: z.boolean().optional(),
   })
   .passthrough();
-type CommandRawOutput = z.infer<typeof commandRawOutputSchema>;
 
-export interface AcpCommandResult {
-  exitCode?: number;
-  output?: string;
+type ParsedCommandRawOutput = z.infer<typeof commandRawOutputSchema>;
+
+const nonBlankOptionalString = z
+  .string()
+  .optional()
+  .transform((v) => (v !== undefined && v.trim().length > 0 ? v : undefined));
+
+const searchInputSchema = z
+  .object({
+    pattern: nonBlankOptionalString,
+    query: nonBlankOptionalString,
+    regex: nonBlankOptionalString,
+    glob: nonBlankOptionalString,
+    globPattern: nonBlankOptionalString,
+    path: nonBlankOptionalString,
+    directory: nonBlankOptionalString,
+  })
+  .passthrough();
+
+const fetchInputSchema = z
+  .object({
+    url: nonBlankOptionalString,
+    uri: nonBlankOptionalString,
+  })
+  .passthrough();
+
+const thinkInputSchema = z
+  .object({
+    thought: nonBlankOptionalString,
+    thinking: nonBlankOptionalString,
+  })
+  .passthrough();
+
+function stripInlineImageUris(text: string): string {
+  return text.replace(BASE64_IMAGE_DATA_URI, "[image]");
 }
 
-function emptyToUndefined(value: string | undefined): string | undefined {
-  return value === undefined || value.length === 0 ? undefined : value;
+function scrubNestedPayload(input: unknown): unknown {
+  if (typeof input === "string") {
+    return stripInlineImageUris(input);
+  }
+  if (Array.isArray(input)) {
+    return input.map(scrubNestedPayload);
+  }
+  if (input !== null && typeof input === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(input)) {
+      out[key] = scrubNestedPayload(val);
+    }
+    return out;
+  }
+  return input;
 }
 
-function joinStreams(stdout: string, stderr: string): string | undefined {
-  if (stdout.length === 0 && stderr.length === 0) {
+function truncateOverBudget(text: string): string {
+  if (text.length <= ACP_TOOL_PAYLOAD_MAX_CHARS) {
+    return text;
+  }
+  const omitted = text.length - ACP_TOOL_PAYLOAD_MAX_CHARS;
+  return `${text.slice(0, ACP_TOOL_PAYLOAD_MAX_CHARS)}\n…[${omitted.toLocaleString("en-US")} more characters truncated]`;
+}
+
+export function boundAcpToolPayload(value: unknown): unknown {
+  if (value === undefined) {
     return undefined;
   }
-  if (stdout.length === 0 || stderr.length === 0) {
-    return stdout.length > 0 ? stdout : stderr;
+  const clean = scrubNestedPayload(value);
+  const encoded = JSON.stringify(clean);
+  if (encoded === undefined) {
+    return undefined;
+  }
+  if (encoded.length <= ACP_TOOL_PAYLOAD_MAX_CHARS) {
+    return clean;
+  }
+  const textForm = typeof clean === "string" ? clean : extractResultText(clean);
+  return truncateOverBudget(textForm);
+}
+
+function boundToolArgsObject(
+  value: unknown,
+): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const bounded = boundAcpToolPayload(value);
+  if (typeof bounded === "string") {
+    return { truncated: bounded };
+  }
+  if (
+    bounded !== null &&
+    typeof bounded === "object" &&
+    !Array.isArray(bounded)
+  ) {
+    return bounded as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function readContentBlocksText(
+  event: AcpToolCallUpdateEvent,
+): string | undefined {
+  if (!event.content) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  for (const item of event.content) {
+    if (item.type === "content") {
+      const text = extractAcpContentText(item.content);
+      if (text) {
+        parts.push(text);
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
+export function extractAcpToolCallOutputText(
+  event: AcpToolCallUpdateEvent,
+): string | undefined {
+  const fromBlocks = readContentBlocksText(event);
+  if (fromBlocks !== undefined) {
+    return fromBlocks;
+  }
+  if (event.rawOutput === undefined) {
+    return undefined;
+  }
+  const fallback = stripInlineImageUris(
+    extractResultText(event.rawOutput),
+  ).trim();
+  return fallback.length > 0 ? fallback : undefined;
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return value && value.length > 0 ? value : undefined;
+}
+
+function mergeStdStreams(stdout: string, stderr: string): string | undefined {
+  if (!stdout && !stderr) {
+    return undefined;
+  }
+  if (!stdout) {
+    return stderr;
+  }
+  if (!stderr) {
+    return stdout;
   }
   return stdout.endsWith("\n") ? `${stdout}${stderr}` : `${stdout}\n${stderr}`;
 }
 
-function acpCommandOutputSoFar(
+function resolveCommandOutputText(
   event: AcpToolCallUpdateEvent,
-  raw: CommandRawOutput | undefined,
-): { reported: boolean; output: string | undefined } {
-  const content = extractAcpToolCallContentText(event);
-  if (content !== undefined) {
-    return { reported: true, output: content };
+  raw: ParsedCommandRawOutput | undefined,
+): { found: boolean; text: string | undefined } {
+  const fromBlocks = readContentBlocksText(event);
+  if (fromBlocks !== undefined) {
+    return { found: true, text: fromBlocks };
   }
   if (typeof event.rawOutput === "string") {
     return {
-      reported: true,
-      output: emptyToUndefined(
-        scrubInlineImageDataUrls(event.rawOutput).trim(),
-      ),
+      found: true,
+      text: nonEmpty(stripInlineImageUris(event.rawOutput).trim()),
     };
   }
-  if (raw === undefined) {
-    return { reported: false, output: undefined };
+  if (!raw) {
+    return { found: false, text: undefined };
   }
   if (raw.stdout !== undefined || raw.stderr !== undefined) {
     return {
-      reported: true,
-      output: joinStreams(raw.stdout ?? "", raw.stderr ?? ""),
+      found: true,
+      text: mergeStdStreams(raw.stdout ?? "", raw.stderr ?? ""),
     };
   }
   if (raw.output_for_prompt !== undefined) {
-    return { reported: true, output: emptyToUndefined(raw.output_for_prompt) };
+    return { found: true, text: nonEmpty(raw.output_for_prompt) };
   }
-  return { reported: false, output: undefined };
+  return { found: false, text: undefined };
 }
 
 export function extractAcpStreamedCommandOutput(
   event: AcpToolCallUpdateEvent,
 ): string | undefined {
-  const parsed = commandRawOutputSchema.safeParse(event.rawOutput);
-  const { output } = acpCommandOutputSoFar(
+  const checked = commandRawOutputSchema.safeParse(event.rawOutput);
+  const resolved = resolveCommandOutputText(
     event,
-    parsed.success ? parsed.data : undefined,
+    checked.success ? checked.data : undefined,
   );
-  return output === undefined ? undefined : scrubInlineImageDataUrls(output);
+  return resolved.text !== undefined
+    ? stripInlineImageUris(resolved.text)
+    : undefined;
 }
 
 export function extractAcpCommandResult(
   event: AcpToolCallUpdateEvent,
 ): AcpCommandResult {
-  const parsed = commandRawOutputSchema.safeParse(event.rawOutput);
-  const raw = parsed.success ? parsed.data : undefined;
+  const checked = commandRawOutputSchema.safeParse(event.rawOutput);
+  const raw = checked.success ? checked.data : undefined;
   const exitCode = raw?.exitCode ?? raw?.exit_code ?? undefined;
-  const reported = acpCommandOutputSoFar(event, raw);
-  let output = reported.reported
-    ? reported.output
+  const resolved = resolveCommandOutputText(event, raw);
+  let output = resolved.found
+    ? resolved.text
     : extractAcpToolCallOutputText(event);
-  const notes = [
-    ...(raw?.timed_out === true ? ["[timed out]"] : []),
-    ...(raw?.signal ? [`[signal ${raw.signal}]`] : []),
-  ];
-  if (notes.length > 0) {
-    const body = output ?? "";
-    output = `${body}${body.length > 0 && !body.endsWith("\n") ? "\n" : ""}${notes.join(" ")}`;
+
+  const annotations: string[] = [];
+  if (raw?.timed_out === true) {
+    annotations.push("[timed out]");
   }
-  return {
-    ...(exitCode === undefined ? {} : { exitCode }),
-    ...(output === undefined
-      ? {}
-      : { output: scrubInlineImageDataUrls(output) }),
-  };
+  if (raw?.signal) {
+    annotations.push(`[signal ${raw.signal}]`);
+  }
+  if (annotations.length > 0) {
+    const prefix = output ?? "";
+    const sep = prefix.length > 0 && !prefix.endsWith("\n") ? "\n" : "";
+    output = `${prefix}${sep}${annotations.join(" ")}`;
+  }
+
+  const result: AcpCommandResult = {};
+  if (exitCode !== undefined) {
+    result.exitCode = exitCode;
+  }
+  if (output !== undefined) {
+    result.output = stripInlineImageUris(output);
+  }
+  return result;
 }
 
-const optionalNonBlank = z
-  .string()
-  .optional()
-  .transform((value) =>
-    value !== undefined && value.trim().length > 0 ? value : undefined,
-  );
-
-const searchRawInputSchema = z
-  .object({
-    pattern: optionalNonBlank,
-    query: optionalNonBlank,
-    regex: optionalNonBlank,
-    glob: optionalNonBlank,
-    globPattern: optionalNonBlank,
-    path: optionalNonBlank,
-    directory: optionalNonBlank,
-  })
-  .passthrough();
-
-const fetchRawInputSchema = z
-  .object({ url: optionalNonBlank, uri: optionalNonBlank })
-  .passthrough();
-
-const thinkRawInputSchema = z
-  .object({ thought: optionalNonBlank, thinking: optionalNonBlank })
-  .passthrough();
-
-const SINGLE_TICKED_TOKEN_PATTERN = /^[^`]*`([^`\n]+)`[^`]*$/;
-const URL_PATTERN = /https?:\/\/[^\s`'"<>]+/g;
-
-function tickedTokenFromTitle(title: string | undefined): string | undefined {
-  if (title === undefined) {
-    return undefined;
-  }
-  const match = SINGLE_TICKED_TOKEN_PATTERN.exec(title);
-  const token = match?.[1]?.trim();
-  return token !== undefined && token.length > 0 ? token : undefined;
-}
-
-function urlFromTitle(title: string | undefined): string | undefined {
-  if (title === undefined) {
-    return undefined;
-  }
-  const urls = title.match(URL_PATTERN);
-  return urls !== null && urls.length === 1 ? urls[0] : undefined;
-}
-
-function looksLikePath(token: string): boolean {
-  return (
-    token.startsWith("/") || token.startsWith("~") || token.startsWith(".")
-  );
-}
-
-function fileChangeVerb(
-  changes: readonly DeltaFileChange[],
-  fallback: AcpFileChangeVerb,
-): AcpFileChangeVerb {
-  if (changes.length === 0) {
-    return fallback;
-  }
-  if (changes.every((change) => change.kind === "add")) {
-    return "add";
-  }
-  if (changes.every((change) => change.kind === "delete")) {
-    return "delete";
-  }
-  return "update";
-}
-
-function buildAcpFileChanges(
+export function isInjectedToolCandidate(
   event: AcpToolCallUpdateEvent,
-  operation: Extract<AcpToolCallOperation, { kind: "file_change" }>,
+): boolean {
+  if (event.kind !== undefined && event.kind !== "other") {
+    return false;
+  }
+  return classifyOperation(event).kind === "generic";
+}
+
+function summarizeFileChanges(
+  event: AcpToolCallUpdateEvent,
+  op: Extract<AcpToolCallOperation, { kind: "file_change" }>,
   options: AcpToolCallPathOptions | undefined,
-): DeltaFileChange[] {
+): AcpClassifiedToolCall {
   const changes: DeltaFileChange[] = [];
   for (const entry of event.content ?? []) {
     if (entry.type !== "diff") {
@@ -331,124 +311,84 @@ function buildAcpFileChanges(
     changes.push({
       path: resolveAcpToolCallPath(entry.path, options),
       kind: oldText === undefined ? "add" : "update",
-      ...(oldText === undefined ? {} : { oldText }),
+      ...(oldText !== undefined ? { oldText } : {}),
       newText: entry.newText,
     });
   }
-  if (changes.length > 0) {
-    return changes;
+  if (changes.length === 0 && op.paths[0] !== undefined) {
+    changes.push({ path: op.paths[0], kind: op.changeKind });
   }
-  const [path] = operation.paths;
-  return path === undefined ? [] : [{ path, kind: operation.changeKind }];
-}
-
-function fileChangeItem(
-  changes: DeltaFileChange[],
-  fallbackVerb: AcpFileChangeVerb,
-): AcpClassifiedToolCall {
+  let verb: AcpFileChangeVerb = op.changeKind;
+  if (changes.length > 0) {
+    if (changes.every((c) => c.kind === "add")) {
+      verb = "add";
+    } else if (changes.every((c) => c.kind === "delete")) {
+      verb = "delete";
+    } else {
+      verb = "update";
+    }
+  }
   return {
     item: { type: "fileChange", changes },
     presentation: fileChangePresentation({
-      verb: fileChangeVerb(changes, fallbackVerb),
-      paths: changes.map((change) => change.path),
+      verb,
+      paths: changes.map((c) => c.path),
     }),
   };
 }
 
-function fileReadItem(
-  event: AcpToolCallUpdateEvent,
+function extractSingleTickedPath(
   title: string | undefined,
-  options: AcpToolCallPathOptions | undefined,
-): AcpClassifiedToolCall | null {
-  const ticked = tickedTokenFromTitle(title);
-  const path =
-    extractAcpToolCallPaths(event, options)[0] ??
-    (ticked !== undefined && looksLikePath(ticked) ? ticked : undefined);
-  if (path === undefined) {
-    return null;
+): string | undefined {
+  if (!title) {
+    return undefined;
   }
-  return {
-    item: { type: "fileRead", path },
-    presentation: fileReadPresentation(path),
-  };
+  const match = SINGLE_TICKED_SPAN.exec(title);
+  const candidate = match?.[1]?.trim();
+  if (
+    candidate &&
+    (candidate.startsWith("/") ||
+      candidate.startsWith("~") ||
+      candidate.startsWith("."))
+  ) {
+    return candidate;
+  }
+  return undefined;
 }
 
-function searchItem(
-  event: AcpToolCallUpdateEvent,
-): AcpClassifiedToolCall | null {
-  const parsed = searchRawInputSchema.safeParse(event.rawInput);
-  if (!parsed.success) {
-    return null;
+function extractSingleUrl(title: string | undefined): string | undefined {
+  if (!title) {
+    return undefined;
   }
-  const input = parsed.data;
-  const glob = input.glob ?? input.globPattern;
-  const contentQuery = input.pattern ?? input.query ?? input.regex;
-  const mode = contentQuery !== undefined ? "content" : "path";
-  const query = contentQuery ?? glob;
-  if (query === undefined) {
-    return null;
-  }
-  const root = input.path ?? input.directory;
-  return {
-    item: {
-      type: "search",
-      mode,
-      query,
-      ...(root === undefined ? {} : { path: root }),
-    },
-    presentation: searchPresentation({ mode, query }),
-  };
+  const matches = title.match(HTTP_URL_MATCH);
+  return matches && matches.length === 1 ? matches[0] : undefined;
 }
 
-function webFetchItem(
-  event: AcpToolCallUpdateEvent,
-  title: string | undefined,
-): AcpClassifiedToolCall | null {
-  const parsed = fetchRawInputSchema.safeParse(event.rawInput);
-  const url =
-    (parsed.success ? (parsed.data.url ?? parsed.data.uri) : undefined) ??
-    urlFromTitle(title);
-  if (url === undefined) {
-    return null;
-  }
-  return {
-    item: { type: "webFetch", url, pattern: null },
-    presentation: webFetchPresentation(url),
-  };
-}
-
-function reasoningItem(event: AcpToolCallUpdateEvent): AcpClassifiedToolCall {
-  const parsed = thinkRawInputSchema.safeParse(event.rawInput);
-  const thought =
-    extractAcpToolCallOutputText(event) ??
-    (parsed.success
-      ? (parsed.data.thought ?? parsed.data.thinking)
-      : undefined);
-  return {
-    item: {
-      type: "reasoning",
-      summary: [],
-      content: thought === undefined ? [] : [thought],
-    },
-    presentation: REASONING_PRESENTATION,
-  };
-}
-
-function genericToolFields(
+function buildToolFields(
   event: AcpToolCallUpdateEvent,
 ): Pick<
   Extract<DeltaItemShape, { type: "tool" }>,
   "args" | "result" | "error"
 > {
-  const args = boundAcpToolArgs(event.rawInput);
+  const fields: Pick<
+    Extract<DeltaItemShape, { type: "tool" }>,
+    "args" | "result" | "error"
+  > = {};
+  const args = boundToolArgsObject(event.rawInput);
+  if (args !== undefined) {
+    fields.args = args;
+  }
   const result = boundAcpToolPayload(event.rawOutput);
-  const error =
-    event.status === "failed" ? extractAcpToolCallOutputText(event) : undefined;
-  return {
-    ...(args === undefined ? {} : { args }),
-    ...(result === undefined ? {} : { result }),
-    ...(error === undefined ? {} : { error }),
-  };
+  if (result !== undefined) {
+    fields.result = result;
+  }
+  if (event.status === "failed") {
+    const error = extractAcpToolCallOutputText(event);
+    if (error !== undefined) {
+      fields.error = error;
+    }
+  }
+  return fields;
 }
 
 export function genericToolItem(
@@ -460,24 +400,9 @@ export function genericToolItem(
     item: {
       type: "tool",
       tool: name ?? event.rawKind ?? event.kind ?? "tool",
-      ...genericToolFields(event),
+      ...buildToolFields(event),
     },
     presentation: toolKindPresentation({ kind: event.kind, name, title }),
-  };
-}
-
-function roomToolItem(
-  event: AcpToolCallUpdateEvent,
-  injected: AcpInjectedTool,
-): AcpClassifiedToolCall {
-  return {
-    item: {
-      type: "tool",
-      tool: injected.name,
-      server: ROOM_TOOL_SERVER,
-      ...genericToolFields(event),
-    },
-    presentation: injected.presentation ?? toolPresentation(injected.name),
   };
 }
 
@@ -487,9 +412,18 @@ export function classifyAcpToolCall(
   options?: AcpToolCallPathOptions,
 ): AcpClassifiedToolCall {
   if (injected !== undefined && isInjectedToolCandidate(event)) {
-    return roomToolItem(event, injected);
+    return {
+      item: {
+        type: "tool",
+        tool: injected.name,
+        server: INJECTED_SERVER_NAME,
+        ...buildToolFields(event),
+      },
+      presentation: injected.presentation ?? toolPresentation(injected.name),
+    };
   }
-  const operation = classifyAcpToolCallOperation(event, options);
+
+  const operation = classifyOperation(event, options);
   if (operation.kind === "command") {
     const cwd = toOptionalString(options?.cwd);
     if (cwd !== undefined) {
@@ -500,28 +434,77 @@ export function classifyAcpToolCall(
     }
   }
   if (operation.kind === "file_change") {
-    const changes = buildAcpFileChanges(event, operation, options);
-    return fileChangeItem(changes, operation.changeKind);
+    return summarizeFileChanges(event, operation, options);
   }
+
   const title = toOptionalString(event.title);
-  switch (event.kind) {
-    case "read":
-      return (
-        fileReadItem(event, title, options) ?? genericToolItem(event, title)
-      );
-    case "search":
-      return searchItem(event) ?? genericToolItem(event, title);
-    case "fetch":
-      return webFetchItem(event, title) ?? genericToolItem(event, title);
-    case "think":
-      return reasoningItem(event);
-    case "execute":
-    case "edit":
-    case "delete":
-    case "move":
-    case "switch_mode":
-    case "other":
-    case undefined:
-      return genericToolItem(event, title);
+  if (event.kind === "read") {
+    const targetPath =
+      extractAcpToolCallPaths(event, options)[0] ??
+      extractSingleTickedPath(title);
+    if (targetPath !== undefined) {
+      return {
+        item: { type: "fileRead", path: targetPath },
+        presentation: fileReadPresentation(targetPath),
+      };
+    }
+    return genericToolItem(event, title);
   }
+
+  if (event.kind === "search") {
+    const parsed = searchInputSchema.safeParse(event.rawInput);
+    if (parsed.success) {
+      const data = parsed.data;
+      const contentTerm = data.pattern ?? data.query ?? data.regex;
+      const pathTerm = data.glob ?? data.globPattern;
+      const query = contentTerm ?? pathTerm;
+      if (query !== undefined) {
+        const mode = contentTerm !== undefined ? "content" : "path";
+        const root = data.path ?? data.directory;
+        return {
+          item: {
+            type: "search",
+            mode,
+            query,
+            ...(root !== undefined ? { path: root } : {}),
+          },
+          presentation: searchPresentation({ mode, query }),
+        };
+      }
+    }
+    return genericToolItem(event, title);
+  }
+
+  if (event.kind === "fetch") {
+    const parsed = fetchInputSchema.safeParse(event.rawInput);
+    const url =
+      (parsed.success ? (parsed.data.url ?? parsed.data.uri) : undefined) ??
+      extractSingleUrl(title);
+    if (url !== undefined) {
+      return {
+        item: { type: "webFetch", url, pattern: null },
+        presentation: webFetchPresentation(url),
+      };
+    }
+    return genericToolItem(event, title);
+  }
+
+  if (event.kind === "think") {
+    const parsed = thinkInputSchema.safeParse(event.rawInput);
+    const thought =
+      extractAcpToolCallOutputText(event) ??
+      (parsed.success
+        ? (parsed.data.thought ?? parsed.data.thinking)
+        : undefined);
+    return {
+      item: {
+        type: "reasoning",
+        summary: [],
+        content: thought !== undefined ? [thought] : [],
+      },
+      presentation: REASONING_PRESENTATION,
+    };
+  }
+
+  return genericToolItem(event, title);
 }

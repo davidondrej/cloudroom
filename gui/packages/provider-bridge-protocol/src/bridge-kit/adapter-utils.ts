@@ -284,7 +284,11 @@ export function extractResultText(content: unknown): string {
     if (unwrapped.success) {
       return extractResultText(unwrapped.data.content);
     }
-    return JSON.stringify(content);
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return "[unserializable result]";
+    }
   }
 
   return "";

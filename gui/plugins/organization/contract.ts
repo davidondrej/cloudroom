@@ -13,6 +13,8 @@ export const stateSchema = z.object({
   invites: z.array(z.object({ orgId: z.string(), name: z.string() })),
   mine: z.array(z.object({ thread: z.string(), shared: z.boolean(), locked: z.boolean().default(false) })),
   taken: z.array(z.string()),
+  // Threads in a named Cloud environment: never the team's, so no sharing check or lock button (#5059). Older websites send none.
+  excluded: z.array(z.string()).default([]),
   recheck_ms: z.number().int().positive(),
 });
 export type OrgState = z.infer<typeof stateSchema>;

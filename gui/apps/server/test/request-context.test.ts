@@ -71,4 +71,22 @@ describe("request context", () => {
     await expect(surfaceFor(undefined)).resolves.toBe("api");
     await expect(surfaceFor("tv")).resolves.toBe("api");
   });
+
+  it("prefers the native app surface header, ignoring values that are not native", async () => {
+    const app = new Hono();
+    app.get("/", (context) =>
+      context.json({ surface: resolveRequestAppSurface(context) }),
+    );
+    const surfaceFor = async (native: string): Promise<unknown> => {
+      const response = await app.request("/", {
+        headers: { "x-room-app-surface": "mobile", "x-room-native-app-surface": native },
+      });
+      return ((await response.json()) as { surface: string }).surface;
+    };
+
+    await expect(surfaceFor("ios_app")).resolves.toBe("ios_app");
+    await expect(surfaceFor(" android_app ")).resolves.toBe("android_app");
+    await expect(surfaceFor("desktop")).resolves.toBe("mobile");
+    await expect(surfaceFor("tv")).resolves.toBe("mobile");
+  });
 });

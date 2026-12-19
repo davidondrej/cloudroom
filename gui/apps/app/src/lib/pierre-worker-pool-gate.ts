@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect } from "react";
 export interface PierreWorkerPoolGate {
   ready: boolean;
   pool: WorkerPoolManager | undefined;
-  request: () => void;
+  request: () => (() => void) | void;
 }
 
 export const PierreWorkerPoolGateContext =
@@ -13,9 +13,7 @@ export const PierreWorkerPoolGateContext =
 export function useRequirePierreWorkerPool(): boolean {
   const gate = useContext(PierreWorkerPoolGateContext);
   const request = gate?.request;
-  useEffect(() => {
-    request?.();
-  }, [request]);
+  useEffect(() => request?.(), [request]);
   return gate === null ? true : gate.ready;
 }
 

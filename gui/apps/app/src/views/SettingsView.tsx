@@ -6,7 +6,7 @@ import { CodexContextWindowSection } from "@/components/settings/CodexContextWin
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { COMPUTER_TITLE } from "@cloudroom/domain";
+import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import {
   Link,
   Navigate,
@@ -1062,22 +1062,77 @@ export function PrivacySettingsSection({
   return (
     <SettingsSection title="Privacy & diagnostics">
       <div className="space-y-5">
-        <SettingsWithControl
-          label="Share usage data and setup errors"
-          description={
-            (telemetryAllowed
-              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), hourly app responsiveness numbers (window freezes including hidden counts, script/layout totals, fixed feature-area cause buckets, peak live-update bursts, memory use, thread open times, and desktop hardware vs. software graphics mode plus Linux display server type), hourly CPU summaries for Cloudroom’s desktop interface only (average, peak, time at or above 10% and time measured), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, Director counts (pings, actions by type, clicks, mode changes, and a daily settings summary — never lessons, prompts, or thread names), background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), Pi sign-in attempts, cancellations, results and model loading problems (fixed codes only), agent CLI install and auto-update outcomes (public agent name, versions, exit/failure code, timing, and scrubbed error output — custom agents are masked with no error text), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), a cause label for failed or silent turns (Cloudroom, provider, setup or unknown) and the stage and provider error code of Local and Cloud failures when available, scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, elapsed time, attempt number, public model and recognized local engine for Local Hermes failures, or, when Cloudroom's background process is replaced during a Local turn, what restarted (computer, app, or that process), how long it was gone, its connection's close code, and, if it died, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs (with recent renderer/GPU memory, renderer count, app uptime, and free and total memory when a window or helper crashes), setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, which sidebar suggestions to import chats or sign in to an agent you see, click, close, or finish, and which upgrade offers, pop-ups, failed renewal warnings, billing buttons, and Uncensored unlock/confirmation choices you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. You can manage emails separately in Settings on the web.`
-              : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server.") +
-            " Cloud servers separately record why cached skills and instructions needed a refresh, download speeds, install times, overlapping installs, and bandwidth use during startup. Our servers also record the model, surface (Local or Cloud), cost, token counts, and response times of Cloudroom and Uncensored model calls. Short agent replies matching refusal wording are checked via TypeSafe Jev (zero data retention, never stored) so Cloudroom can offer switching to another agent; for Loops, this is off by default in Settings → Agents → Limits. When computer access is on, Cloudroom sends a code based on a local random value to list your computer once. The code differs by account and works independently of usage reporting. When an agent runs room-cli decide, the files it checks go to AI models that keep nothing, also with this off. Files you store with room-cli storage or publish with room-cli deploy are uploaded to us whatever this switch says. Even when usage sharing is off, your browser sends the Compute CLI code to check and approve sign-in. The terminal sends a verification value to finish or cancel it. The CLI saves the code and a hash of that value locally so another terminal can send them to cancel sign-in. The CLI sends its browser-issued key and ID to activate it after saving and to revoke it on logout or replacement. If revocation is unconfirmed, it keeps a private copy and retries on the next login or logout. See cloudroom.dev/privacy."
-          }
-        >
-          <Switch
-            checked={telemetryAllowed && telemetryEnabled}
-            disabled={disabled || !telemetryAllowed}
-            onCheckedChange={onTelemetryEnabledChange}
-            aria-label="Share usage data and setup errors"
-          />
-        </SettingsWithControl>
+        <div className="space-y-1.5">
+          <SettingsWithControl
+            label="Share usage data and setup errors"
+            description={
+              telemetryAllowed
+                ? "Send usage counts, performance data, and error reports without your prompts or code."
+                : "An environment variable disables sharing on this server. No usage data or setup errors are sent."
+            }
+          >
+            <Switch
+              checked={telemetryAllowed && telemetryEnabled}
+              disabled={disabled || !telemetryAllowed}
+              onCheckedChange={onTelemetryEnabledChange}
+              aria-label="Share usage data and setup errors"
+            />
+          </SettingsWithControl>
+
+          <details className="group text-xs text-subtle-foreground">
+            <summary className="flex w-fit cursor-pointer list-none items-center gap-1 hover:text-foreground [&::-webkit-details-marker]:hidden">
+              <Icon
+                name="ChevronRight"
+                className="size-3.5 transition-transform group-open:rotate-90"
+                aria-hidden
+              />
+              What’s shared?
+            </summary>
+            <div className="mt-2 space-y-2 pl-4.5 leading-relaxed [overflow-wrap:anywhere]">
+              <p>
+                <strong className="font-medium text-foreground">Usage.</strong>{" "}
+                When sharing is on, Cloudroom counts threads, messages, tokens,
+                and feature use.
+                Reports include your agent and public model, clicks on offers,
+                and short, letters-only settings searches that find no matches.
+                Custom model names are hidden.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
+                Reports include setup details, response times, memory and CPU
+                use, and error and crash logs with sensitive details removed.
+                When you sign in, Cloudroom links reports to your account.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">How to opt out.</strong>{" "}
+                Turn off the switch above to stop reports immediately. You can
+                also set <code>CLOUDROOM_TELEMETRY=false</code>,{" "}
+                <code>ROOM_TELEMETRY=false</code>, or <code>DO_NOT_TRACK=1</code>.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">Separate services.</strong>{" "}
+                This switch doesn’t affect data sent for Cloud operations,
+                model billing, computer access, Compute CLI sign-in, shared
+                threads, or files you upload with room-cli storage or deploy.
+                Short replies that look like refusals, and files checked by
+                room-cli decide, go to AI models that keep nothing. On the
+                logged-in web dashboard, we record which pages, tabs, and
+                buttons you click and how far you scroll, never typed text,
+                prompts, or credentials.
+              </p>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 hover:text-foreground hover:underline"
+                onClick={() =>
+                  openUrlInExternalBrowser("https://cloudroom.dev/privacy")
+                }
+              >
+                Read the privacy policy
+                <Icon name="ExternalLink" className="size-3" aria-hidden />
+              </button>
+            </div>
+          </details>
+        </div>
 
         <SettingsWithControl
           label="Send agent feedback"

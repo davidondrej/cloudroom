@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsPromises,
   readFileSync,
   renameSync,
   rmSync,
@@ -313,7 +314,10 @@ async function startThread(args?: StartThreadArgs): Promise<{
     result.providerThreadId,
     args?.permissionMode ?? "full",
   );
-  return { bbThreadId: roomThreadId, providerThreadId: result.providerThreadId };
+  return {
+    bbThreadId: roomThreadId,
+    providerThreadId: result.providerThreadId,
+  };
 }
 
 async function stopThread(providerThreadId: string): Promise<void> {
@@ -395,10 +399,15 @@ function contextWindowDeltasFor(
 }
 
 function sendModelList(
-  args: AgentLaunchArgs & { modelLines?: string; fresh?: boolean } = {},
+  args: AgentLaunchArgs & {
+    cwd?: string;
+    modelLines?: string;
+    fresh?: boolean;
+  } = {},
 ): number {
-  const { modelLines, fresh, ...launch } = args;
+  const { cwd, modelLines, fresh, ...launch } = args;
   return sendRequest("model/list", {
+    ...(cwd !== undefined ? { cwd } : {}),
     ...(fresh ? { fresh: true } : {}),
     providerOptions: {
       ...(launch.dialectId ? { acpDialect: launch.dialectId } : {}),
@@ -1383,10 +1392,12 @@ describe("acp bridge", () => {
     await new Promise((resolveTick) => realSetTimeout(resolveTick, 400));
     const fresh = sendModelList({ envVars, fresh: true });
     await waitForResponse(older);
-    // While the fresh one still runs, the older list must not answer the next read.
+    // While the fresh one still runs, the older list must not answer the next read;
+    // with single-flight dedup the next read joins the in-flight fresh discovery.
     expect(findResponse(fresh)).toBeUndefined();
     await waitForResponse(sendModelList({ envVars }));
-    expect(launches()).toBe(3);
+    expect(findResponse(fresh)).toBeDefined();
+    expect(launches()).toBe(2);
     await waitForResponse(fresh);
   });
 
@@ -1638,14 +1649,20 @@ describe("acp bridge", () => {
 
   it("fails model/list as not installed when an ACP-native agent's CLI is missing", async () => {
     const response = await waitForResponse(
-      sendModelList({ agent: { command: "/nonexistent/acp-native-agent", args: [] } }),
+      sendModelList({
+        agent: { command: "/nonexistent/acp-native-agent", args: [] },
+      }),
     );
     expect(response.error?.message).toMatch(
       /spawn \/nonexistent\/acp-native-agent ENOENT/,
     );
   });
 
-  it.each<{ name: string; envVars: Record<string, string>; modelLines?: string }>([
+  it.each<{
+    name: string;
+    envVars: Record<string, string>;
+    modelLines?: string;
+  }>([
     {
       name: "Cursor's failing auth error",
       envVars: {
@@ -1664,48 +1681,70 @@ describe("acp bridge", () => {
       name: "a signed-out ACP-native agent (agy)",
       envVars: { FAKE_ACP_AUTH_METHODS: "oauth-personal" },
     },
-  ])("fails model/list as auth required on $name", async ({ envVars, modelLines }) => {
-    const authId = sendModelList({ envVars, modelLines });
+  ])(
+    "fails model/list as auth required on $name",
+    async ({ envVars, modelLines }) => {
+      const authId = sendModelList({ envVars, modelLines });
 
-    const response = await waitForResponse(authId);
-    expect(response.error?.message).toBe("ACP agent is not authenticated.");
-    expect(response.error?.data).toMatchObject({
-      recovery: {
-        kind: "authRequired",
-        message: "ACP agent is not authenticated.",
-        retryable: false,
-      },
-    });
-  });
+      const response = await waitForResponse(authId);
+      expect(response.error?.message).toBe("ACP agent is not authenticated.");
+      expect(response.error?.data).toMatchObject({
+        recovery: {
+          kind: "authRequired",
+          message: "ACP agent is not authenticated.",
+          retryable: false,
+        },
+      });
+    },
+  );
 
-  const grokList = (lines: string) => `Default model: x\n\nAvailable models:\n${lines}`;
-  it.each<{ name: string; dialectId?: string; primary: string[]; lines: string; expected: [string, boolean][] }>([
+  const grokList = (lines: string) =>
+    `Default model: x\n\nAvailable models:\n${lines}`;
+  it.each<{
+    name: string;
+    dialectId?: string;
+    primary: string[];
+    lines: string;
+    expected: [string, boolean][];
+  }>([
     {
       name: "Grok's CLI default leads the picker when the curated list predates it (#3335)",
       dialectId: "grok",
       primary: ["grok-4.5", "grok-composer-2.5-fast"],
       lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
-      expected: [["grok-4.7", true], ["grok-4.5", false], ["grok-composer-2.5-fast", false]],
+      expected: [
+        ["grok-4.7", true],
+        ["grok-4.5", false],
+        ["grok-composer-2.5-fast", false],
+      ],
     },
     {
       name: "Grok with no curated match keeps the full list, CLI default first",
       dialectId: "grok",
       primary: ["renamed-away"],
       lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
-      expected: [["grok-4.7", true], ["grok-4.5", false], ["grok-composer-2.5-fast", false]],
+      expected: [
+        ["grok-4.7", true],
+        ["grok-4.5", false],
+        ["grok-composer-2.5-fast", false],
+      ],
     },
     {
       name: "Grok marking a -fast variant of a grouped family behaves as before",
       dialectId: "grok",
       primary: ["grok-4.5"],
-      lines: "  - grok-4.5\n  - grok-composer-2.5\n  * grok-composer-2.5-fast (default)",
+      lines:
+        "  - grok-4.5\n  - grok-composer-2.5\n  * grok-composer-2.5-fast (default)",
       expected: [["grok-4.5", true]],
     },
     {
       name: "a non-Grok CLI ignores the (default) marker",
       primary: ["grok-4.5", "grok-composer-2.5-fast"],
       lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
-      expected: [["grok-4.5", true], ["grok-composer-2.5-fast", false]],
+      expected: [
+        ["grok-4.5", true],
+        ["grok-composer-2.5-fast", false],
+      ],
     },
   ])("model/list: $name", async ({ dialectId, primary, lines, expected }) => {
     const response = await waitForResponse(
@@ -1715,12 +1754,16 @@ describe("acp bridge", () => {
         modelLines: grokList(lines),
       }),
     );
-    const { models } = response.result as { models: { id: string; isDefault: boolean }[] };
+    const { models } = response.result as {
+      models: { id: string; isDefault: boolean }[];
+    };
     expect(models.map((m) => [m.id, m.isDefault])).toEqual(expected);
   });
 
   it("fails Cursor's empty model/list as cli_outdated, so the picker shows its update steps (#3177)", async () => {
-    const response = await waitForResponse(sendModelList({ dialectId: "cursor" }));
+    const response = await waitForResponse(
+      sendModelList({ dialectId: "cursor" }),
+    );
     expect(response.error?.message).toContain("Run `cursor-agent update`");
     expect(response.error?.data).toEqual({ reason: "cli_outdated" });
   });
@@ -2356,7 +2399,10 @@ describe("acp bridge", () => {
 
   it("tags the missing session after a rejected model it can't restore, so the host reopens it (#3315)", async () => {
     const envVars = { FAKE_ACP_MODEL_CONFIG: "1" };
-    const { providerThreadId } = await startThread({ envVars, model: "fake/default" });
+    const { providerThreadId } = await startThread({
+      envVars,
+      model: "fake/default",
+    });
     const turn = (model: string) =>
       sendTurnRequest("turn/start", providerThreadId, {
         input: [{ type: "text", text: "hi", mentions: [] }],
@@ -2836,47 +2882,104 @@ describe("acp bridge", () => {
     },
   );
 
-  const compactionLimit = "The compaction request cannot be reduced further without losing the latest exchange or checkpoint";
+  const compactionLimit =
+    "The compaction request cannot be reduced further without losing the latest exchange or checkpoint";
   it.each([
     { dialectId: "opencode", message: compactionLimit, hint: true },
-    { dialectId: "opencode", message: "Internal error: Session too large to compact - context exceeds model limit even after stripping media", hint: true },
+    {
+      dialectId: "opencode",
+      message:
+        "Internal error: Session too large to compact - context exceeds model limit even after stripping media",
+      hint: true,
+    },
     { dialectId: undefined, message: compactionLimit, hint: false },
-    { dialectId: "opencode", message: "Input file is too large to compact", hint: false },
-  ])("hints a new thread only for OpenCode's compaction limit error (#2780): %o", async ({ dialectId, message, hint }) => {
-    const envVars = { FAKE_ACP_CLOSED_STREAM_FILE: join(workspaceDir, "closed"), FAKE_ACP_CLOSED_STREAM_ERROR: JSON.stringify({ code: -32603, message }) };
-    const { providerThreadId } = await startThread({ envVars, ...(dialectId ? { dialectId } : {}) });
-    for (const [index, text] of ["one", "two"].entries()) {
-      sendTurnRequest("turn/start", providerThreadId, { input: [{ type: "text", text, mentions: [] }] });
+    {
+      dialectId: "opencode",
+      message: "Input file is too large to compact",
+      hint: false,
+    },
+  ])(
+    "hints a new thread only for OpenCode's compaction limit error (#2780): %o",
+    async ({ dialectId, message, hint }) => {
+      const envVars = {
+        FAKE_ACP_CLOSED_STREAM_FILE: join(workspaceDir, "closed"),
+        FAKE_ACP_CLOSED_STREAM_ERROR: JSON.stringify({ code: -32603, message }),
+      };
+      const { providerThreadId } = await startThread({
+        envVars,
+        ...(dialectId ? { dialectId } : {}),
+      });
+      for (const [index, text] of ["one", "two"].entries()) {
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text, mentions: [] }],
+        });
+        await waitFor(() => threadEventsOfType("turn/completed")[index], text);
+      }
+      expect(notifications("error")[0]?.params).toMatchObject({
+        message: hint
+          ? expect.stringMatching(
+              /^This chat is too long.*child\)\. (?:The compaction request cannot|Internal error: Session too large)/,
+            )
+          : message,
+      });
+    },
+  );
+
+  it("tells the user to send continue after Antigravity's rejected-token 401, which then completes (#2383)", async () => {
+    const message =
+      "UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.";
+    const requestLog = join(workspaceDir, "requests.jsonl");
+    const envVars = {
+      FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({ code: -32603, message }),
+      FAKE_ACP_REQUEST_LOG: requestLog,
+    };
+    const { providerThreadId } = await startThread({
+      envVars,
+      dialectId: "antigravity",
+    });
+    for (const [index, text] of ["work", "continue"].entries()) {
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text, mentions: [] }],
+      });
       await waitFor(() => threadEventsOfType("turn/completed")[index], text);
     }
     expect(notifications("error")[0]?.params).toMatchObject({
-      message: hint ? expect.stringMatching(/^This chat is too long.*child\)\. (?:The compaction request cannot|Internal error: Session too large)/) : message,
+      message: `${message} Antigravity rejected its sign-in token during this turn. Send "continue" once; if it fails again, sign in to Antigravity again.`,
     });
-  });
-
-  it("tells the user to send continue after Antigravity's rejected-token 401, which then completes (#2383)", async () => {
-    const message = "UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.";
-    const requestLog = join(workspaceDir, "requests.jsonl");
-    const envVars = { FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({ code: -32603, message }), FAKE_ACP_REQUEST_LOG: requestLog };
-    const { providerThreadId } = await startThread({ envVars, dialectId: "antigravity" });
-    for (const [index, text] of ["work", "continue"].entries()) {
-      sendTurnRequest("turn/start", providerThreadId, { input: [{ type: "text", text, mentions: [] }] });
-      await waitFor(() => threadEventsOfType("turn/completed")[index], text);
-    }
-    expect(notifications("error")[0]?.params).toMatchObject({ message: `${message} Antigravity rejected its sign-in token during this turn. Send "continue" once; if it fails again, sign in to Antigravity again.` });
-    expect(threadEventsOfType("turn/completed").map((event) => event.status)).toEqual(["failed", "completed"]);
+    expect(
+      threadEventsOfType("turn/completed").map((event) => event.status),
+    ).toEqual(["failed", "completed"]);
     expect(agentMessageTexts()).toContain("echo:continue");
     const requests = loggedAcpRequests(requestLog);
-    expect(requests.filter((request) => request.method === "session/new")).toHaveLength(1);
-    const prompts = requests.filter((request) => request.method === "session/prompt");
-    expect(prompts.map((request) => request.params?.sessionId)).toEqual([providerThreadId, providerThreadId]);
+    expect(
+      requests.filter((request) => request.method === "session/new"),
+    ).toHaveLength(1);
+    const prompts = requests.filter(
+      (request) => request.method === "session/prompt",
+    );
+    expect(prompts.map((request) => request.params?.sessionId)).toEqual([
+      providerThreadId,
+      providerThreadId,
+    ]);
 
     // A 503 that quotes an earlier 401 is not the token's rejection.
     const quoted = `UNAVAILABLE (code 503): retry after ${message}`;
-    const other = await startThread({ envVars: { FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({ code: -32603, message: quoted }) }, dialectId: "antigravity" });
-    sendTurnRequest("turn/start", other.providerThreadId, { input: [{ type: "text", text: "work", mentions: [] }] });
+    const other = await startThread({
+      envVars: {
+        FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({
+          code: -32603,
+          message: quoted,
+        }),
+      },
+      dialectId: "antigravity",
+    });
+    sendTurnRequest("turn/start", other.providerThreadId, {
+      input: [{ type: "text", text: "work", mentions: [] }],
+    });
     await waitFor(() => notifications("error")[1], "second error");
-    expect(notifications("error")[1]?.params).toMatchObject({ message: quoted });
+    expect(notifications("error")[1]?.params).toMatchObject({
+      message: quoted,
+    });
   });
 
   const firstReplyHint =
@@ -4048,35 +4151,44 @@ describe("acp bridge", () => {
         ],
       }),
     );
-    const secondDone = await waitFor(
-      () => {
-        const list = threadEventsOfType("turn/completed");
-        return list.length > beforeSecond ? list.at(-1) : undefined;
-      },
-      "second turn/completed event",
-    );
+    const secondDone = await waitFor(() => {
+      const list = threadEventsOfType("turn/completed");
+      return list.length > beforeSecond ? list.at(-1) : undefined;
+    }, "second turn/completed event");
     expect(secondDone).toMatchObject({ status: "completed" });
   });
 
   it.each([
     { again: "", status: "failed", reply: "" },
     { again: "again:pong", status: "completed", reply: "pong" },
-  ])("resends a message Google's account check refused once, then fails as a plain error: %o", async ({ again, status, reply }) => {
-    const { providerThreadId } = await startThread({ dialectId: "antigravity" });
-    await waitForResponse(
-      sendTurnRequest("turn/start", providerThreadId, {
-        input: [{ type: "text", text: `reply:\n⚠ Verification Required\n${again}`, mentions: [] }],
-      }),
-    );
+  ])(
+    "resends a message Google's account check refused once, then fails as a plain error: %o",
+    async ({ again, status, reply }) => {
+      const { providerThreadId } = await startThread({
+        dialectId: "antigravity",
+      });
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [
+            {
+              type: "text",
+              text: `reply:\n⚠ Verification Required\n${again}`,
+              mentions: [],
+            },
+          ],
+        }),
+      );
 
-    expect(await waitForTurnCompleted()).toMatchObject({ status });
-    expect(agentMessageTexts().join("")).toBe(reply);
-    expect(threadEventsOfType("turn/input/accepted")).toHaveLength(1);
-    const errors = threadEventsOfType("provider/error");
-    expect(errors).toHaveLength(status === "failed" ? 1 : 0);
-    if (errors[0]) expect(errors[0]).toMatchObject({ detail: "Verification Required" });
-    if (errors[0]) expect(errors[0]).not.toHaveProperty("errorInfo");
-  });
+      expect(await waitForTurnCompleted()).toMatchObject({ status });
+      expect(agentMessageTexts().join("")).toBe(reply);
+      expect(threadEventsOfType("turn/input/accepted")).toHaveLength(1);
+      const errors = threadEventsOfType("provider/error");
+      expect(errors).toHaveLength(status === "failed" ? 1 : 0);
+      if (errors[0])
+        expect(errors[0]).toMatchObject({ detail: "Verification Required" });
+      if (errors[0]) expect(errors[0]).not.toHaveProperty("errorInfo");
+    },
+  );
 
   it.each([{ providerId: "acp-omp" }, { providerId: undefined }])(
     "fails an omp turn whose whole reply is its relayed 429, blocked until its retry-after if the provider is known (#3217): %o",
@@ -4135,8 +4247,12 @@ describe("acp bridge", () => {
   });
 
   it("fails an omp turn whose whole reply is a relayed Codex usage-limit error (#3320)", async () => {
-    const limit = "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
-    const { providerThreadId } = await startThread({ dialectId: "omp", providerId: "acp-omp" });
+    const limit =
+      "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
+    const { providerThreadId } = await startThread({
+      dialectId: "omp",
+      providerId: "acp-omp",
+    });
     await waitForResponse(
       sendTurnRequest("turn/start", providerThreadId, {
         input: [{ type: "text", text: `reply:${limit}`, mentions: [] }],
@@ -4152,8 +4268,12 @@ describe("acp bridge", () => {
   });
 
   it("completes an omp reply that only quotes a Codex usage-limit error (#3320)", async () => {
-    const reply = "Codex error event: The usage limit has been reached (code=usage_limit_reached)\nis what omp shows.";
-    const { providerThreadId } = await startThread({ dialectId: "omp", providerId: "acp-omp" });
+    const reply =
+      "Codex error event: The usage limit has been reached (code=usage_limit_reached)\nis what omp shows.";
+    const { providerThreadId } = await startThread({
+      dialectId: "omp",
+      providerId: "acp-omp",
+    });
     await waitForResponse(
       sendTurnRequest("turn/start", providerThreadId, {
         input: [{ type: "text", text: `reply:${reply}`, mentions: [] }],
@@ -4610,7 +4730,10 @@ describe("acp bridge", () => {
       await wake(chunk("leftover"));
       await settle(() => count("provider/unhandled") === 1);
       await vi.advanceTimersByTimeAsync(2_000);
-      await wake(call("tool_call_update", "old", "completed"), chunk("woke up"));
+      await wake(
+        call("tool_call_update", "old", "completed"),
+        chunk("woke up"),
+      );
       await settle(() => agentMessageTexts().includes("woke up"));
       expect(turns()).toEqual([2, 1]);
 
@@ -5284,27 +5407,64 @@ describe("acp bridge", () => {
   });
 
   it("emits cumulative Antigravity token usage from session/prompt results", async () => {
-    const usage = { inputTokens: 1000, outputTokens: 35, cachedReadTokens: 200, cachedWriteTokens: 0, thoughtTokens: 5, totalTokens: 1235 };
+    const usage = {
+      inputTokens: 1000,
+      outputTokens: 35,
+      cachedReadTokens: 200,
+      cachedWriteTokens: 0,
+      thoughtTokens: 5,
+      totalTokens: 1235,
+    };
     const { providerThreadId } = await startThread({
       dialectId: "antigravity",
       envVars: { FAKE_ACP_PROMPT_USAGE: JSON.stringify(usage) },
     });
     for (const [idx, text] of (["first", "second"] as const).entries()) {
-      await waitForResponse(sendTurnRequest("turn/start", providerThreadId, { input: [{ type: "text", text, mentions: [] }] }));
-      await waitFor(() => (threadEventsOfType("turn/completed").length >= idx + 1 ? true : undefined), "turn/completed");
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text, mentions: [] }],
+        }),
+      );
+      await waitFor(
+        () =>
+          threadEventsOfType("turn/completed").length >= idx + 1
+            ? true
+            : undefined,
+        "turn/completed",
+      );
     }
     const events = threadEventsOfType("thread/tokenUsage/updated");
     expect(events).toHaveLength(2);
     expect(events[0]).toMatchObject({
       tokenUsage: {
-        last: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 35, totalTokens: 1235 },
-        total: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 35, totalTokens: 1235 },
+        last: {
+          inputTokens: 1200,
+          cachedInputTokens: 200,
+          outputTokens: 35,
+          totalTokens: 1235,
+        },
+        total: {
+          inputTokens: 1200,
+          cachedInputTokens: 200,
+          outputTokens: 35,
+          totalTokens: 1235,
+        },
       },
     });
     expect(events[1]).toMatchObject({
       tokenUsage: {
-        last: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 35, totalTokens: 1235 },
-        total: { inputTokens: 2400, cachedInputTokens: 400, outputTokens: 70, totalTokens: 2470 },
+        last: {
+          inputTokens: 1200,
+          cachedInputTokens: 200,
+          outputTokens: 35,
+          totalTokens: 1235,
+        },
+        total: {
+          inputTokens: 2400,
+          cachedInputTokens: 400,
+          outputTokens: 70,
+          totalTokens: 2470,
+        },
       },
     });
   });
@@ -5665,5 +5825,645 @@ describe("acp bridge", () => {
       code: -32602,
       message: expect.stringContaining("acpLaunchSpec"),
     });
+  });
+
+  it("resends a busy-rejected first prompt with the system instruction block", async () => {
+    const promptLog = join(workspaceDir, "busy-first-prompt.log");
+    const { providerThreadId } = await startThread({
+      dialectId: "omp",
+      instructions: "Always answer in one word.",
+      envVars: {
+        FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({
+          code: -32603,
+          message: "Agent is already processing a prompt",
+        }),
+        FAKE_ACP_PROMPT_LOG: promptLog,
+      },
+    });
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "hi", mentions: [] }],
+    });
+    await waitForResponse(turnId);
+    await waitForTurnCompleted();
+
+    const prompts = loggedPrompts(promptLog);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain(
+      "<system_instructions>\nAlways answer in one word.\n</system_instructions>",
+    );
+    expect(prompts[1]).toContain(
+      "<system_instructions>\nAlways answer in one word.\n</system_instructions>",
+    );
+    expect(agentMessageTexts()).toContain(
+      "echo:<system_instructions>\nAlways answer in one word.\n</system_instructions>\nhi",
+    );
+  });
+
+  it("emits no file-change delta when fs/write_text_file completes after thread/stop", async () => {
+    const targetPath = join(workspaceDir, "late-write.txt");
+    const realWriteFile = fsPromises.writeFile.bind(fsPromises);
+    let signalWriteStarted!: () => void;
+    const writeStarted = new Promise<void>((resolveWrite) => {
+      signalWriteStarted = resolveWrite;
+    });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolveGate) => {
+      releaseWrite = resolveGate;
+    });
+    const writeSpy = vi
+      .spyOn(fsPromises, "writeFile")
+      .mockImplementation(async (file, data, options) => {
+        if (file === targetPath) {
+          signalWriteStarted();
+          await writeGate;
+        }
+        return realWriteFile(file, data, options);
+      });
+
+    try {
+      const { bbThreadId, providerThreadId } = await startThread({
+        permissionMode: "accept-edits",
+        permissionEscalation: "ask",
+        envVars: { FAKE_ACP_WRITE_PATH: targetPath },
+      });
+      const turnId = sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "write-file", mentions: [] }],
+      });
+      await waitForResponse(turnId);
+      await writeStarted;
+
+      await stopThread(providerThreadId);
+      startedProviderThreadIds.pop();
+      const deltaCountAtStop = messagesForThread(bbThreadId).filter(
+        (message) => message.method === THREAD_DELTA_NOTIFICATION_METHOD,
+      ).length;
+
+      releaseWrite();
+      await new Promise((resolveTick) => realSetTimeout(resolveTick, 100));
+
+      const lateDeltas = messagesForThread(bbThreadId)
+        .filter(
+          (message) => message.method === THREAD_DELTA_NOTIFICATION_METHOD,
+        )
+        .slice(deltaCountAtStop);
+      expect(lateDeltas).toEqual([]);
+    } finally {
+      releaseWrite();
+      writeSpy.mockRestore();
+    }
+  });
+
+  it("refuses a dynamic tool call carrying thread A's token and thread B's threadId", async () => {
+    const dynamicTools: DynamicTool[] = [
+      {
+        name: "update_environment_directory",
+        description: "Move this thread to another environment directory.",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+        },
+      },
+    ];
+    const readBridgeEnv = async (providerThreadId: string) => {
+      const beforeCount = agentMessageTexts().length;
+      const turnId = sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "echo-mcp-server-config", mentions: [] }],
+      });
+      await waitForResponse(turnId);
+      await waitFor(
+        () =>
+          agentMessageTexts()
+            .slice(beforeCount)
+            .find((text) => text.startsWith("mcp-server-config:")),
+        "mcp-server-config reply",
+      );
+      const configText = agentMessageTexts()
+        .slice(beforeCount)
+        .find((text) => text.startsWith("mcp-server-config:"))!;
+      const [config] = JSON.parse(
+        configText.slice("mcp-server-config:".length),
+      ) as { env: { name: string; value: string }[] }[];
+      const env = new Map(
+        (config?.env ?? []).map(({ name, value }) => [name, value]),
+      );
+      return {
+        host: env.get("ROOM_ACP_DYNAMIC_TOOL_HOST")!,
+        port: Number(env.get("ROOM_ACP_DYNAMIC_TOOL_PORT")),
+        threadId: env.get("ROOM_ACP_DYNAMIC_TOOL_THREAD_ID")!,
+        token: env.get("ROOM_ACP_DYNAMIC_TOOL_TOKEN")!,
+      };
+    };
+
+    const threadA = await startThread({ dynamicTools });
+    const threadB = await startThread({ dynamicTools });
+    const cfgA = await readBridgeEnv(threadA.providerThreadId);
+    const cfgB = await readBridgeEnv(threadB.providerThreadId);
+
+    expect(cfgA.token).not.toBe(cfgB.token);
+
+    const abort = new AbortController();
+    const crossCall = callDynamicToolBridge({
+      callId: "cross-thread-tool-call",
+      host: cfgA.host,
+      port: cfgA.port,
+      threadId: threadB.bbThreadId,
+      token: cfgA.token,
+      tool: "update_environment_directory",
+      toolArguments: { path: "/tmp/cross-thread" },
+      signal: abort.signal,
+    });
+    const outcome = await Promise.race([
+      crossCall,
+      waitFor(
+        () =>
+          output.messages.find(
+            (message) =>
+              message.method === "item/tool/call" &&
+              (message.params as { callId?: unknown } | undefined)?.callId ===
+                "cross-thread-tool-call",
+          ),
+        "unexpected forwarded cross-thread call",
+        1_000,
+      )
+        .then(() => {
+          abort.abort();
+          return { forwarded: true as const };
+        })
+        .catch(() => ({ timedOut: true as const })),
+    ]);
+
+    expect(outcome).toMatchObject({ ok: false });
+    expect(
+      output.messages.some(
+        (message) =>
+          message.method === "item/tool/call" &&
+          (message.params as { callId?: unknown } | undefined)?.callId ===
+            "cross-thread-tool-call",
+      ),
+    ).toBe(false);
+
+    // Thread B's own token still works.
+    const ownCall = callDynamicToolBridge({
+      callId: "own-thread-tool-call",
+      host: cfgB.host,
+      port: cfgB.port,
+      threadId: threadB.bbThreadId,
+      token: cfgB.token,
+      tool: "update_environment_directory",
+      toolArguments: { path: "/tmp/own-thread" },
+    });
+    const forwarded = await waitFor(
+      () =>
+        output.messages.find(
+          (message) =>
+            message.method === "item/tool/call" &&
+            (message.params as { callId?: unknown } | undefined)?.callId ===
+              "own-thread-tool-call",
+        ),
+      "own-thread dynamic tool call",
+    );
+    handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: forwarded.id,
+        result: {
+          success: true,
+          contentItems: [{ type: "inputText", text: "ok" }],
+        },
+      }),
+    );
+    await expect(ownCall).resolves.toMatchObject({ ok: true, content: "ok" });
+  });
+
+  it("leaves exactly one live agent process when two starts overlap for one thread", async () => {
+    const launchLog = join(workspaceDir, "overlap-start-launches.txt");
+    const threadId = "thread-overlapping-starts";
+    const startParams = (delayMs: number) => ({
+      threadId,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        providerOptions: {
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: {
+              FAKE_ACP_LAUNCH_LOG: launchLog,
+              FAKE_ACP_SESSION_NEW_DELAY_MS: String(delayMs),
+            },
+          }),
+        },
+      }),
+    });
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const loggedPids = (): number[] =>
+      existsSync(launchLog)
+        ? readFileSync(launchLog, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => Number(line.replace(/^launch\s+/, "")))
+            .filter((pid) => Number.isInteger(pid) && pid > 0)
+        : [];
+
+    const firstId = sendRequest("thread/start", startParams(300));
+    const secondId = sendRequest("thread/start", startParams(50));
+    try {
+      const [first, second] = await Promise.all([
+        waitForResponse(firstId),
+        waitForResponse(secondId),
+      ]);
+      const winner = second.error === undefined ? second : first;
+      const loser = winner === second ? first : second;
+      expect(winner.error).toBeUndefined();
+      expect(loser.error).toBeDefined();
+      const winnerProviderThreadId = providerThreadIdOf(winner);
+      startedProviderThreadIds.push(winnerProviderThreadId);
+      roomThreadIdByProviderThreadId.set(winnerProviderThreadId, threadId);
+
+      // Give any superseded child process a moment to finish exiting.
+      await waitFor(
+        () => {
+          const alive = loggedPids().filter(isAlive);
+          return alive.length === 1 ? alive : undefined;
+        },
+        "exactly one live agent process",
+        2_000,
+      );
+      expect(loggedPids().filter(isAlive)).toHaveLength(1);
+    } finally {
+      for (const pid of loggedPids()) {
+        if (isAlive(pid)) {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // already exited
+          }
+        }
+      }
+    }
+  });
+
+  it("shares one agent spawn for two concurrent identical model/list calls and returns equal results", async () => {
+    const launchLog = join(workspaceDir, "concurrent-model-list.txt");
+    const envVars = {
+      FAKE_ACP_MODEL_CONFIG: "1",
+      FAKE_ACP_LAUNCH_LOG: launchLog,
+      FAKE_ACP_SESSION_NEW_DELAY_MS: "250",
+    };
+    const launches = () =>
+      existsSync(launchLog)
+        ? readFileSync(launchLog, "utf8").trim().split("\n").filter(Boolean)
+            .length
+        : 0;
+
+    const firstId = sendModelList({ envVars });
+    const secondId = sendModelList({ envVars });
+    const [first, second] = await Promise.all([
+      waitForResponse(firstId),
+      waitForResponse(secondId),
+    ]);
+
+    expect(first.error).toBeUndefined();
+    expect(second.error).toBeUndefined();
+    expect(first.result).toEqual(second.result);
+    expect(launches()).toBe(1);
+  });
+
+  it("caches model/list per cwd so alternating two cwds inside the TTL starts the agent twice, not four times", async () => {
+    const cwdA = join(workspaceDir, "project-a");
+    const cwdB = join(workspaceDir, "project-b");
+    mkdirSync(cwdA, { recursive: true });
+    mkdirSync(cwdB, { recursive: true });
+    const launchLog = join(workspaceDir, "alternating-cwd-launches.txt");
+    const envVars = {
+      FAKE_ACP_MODEL_CONFIG: "1",
+      FAKE_ACP_LAUNCH_LOG: launchLog,
+    };
+    const launches = () =>
+      existsSync(launchLog)
+        ? readFileSync(launchLog, "utf8").trim().split("\n").filter(Boolean)
+            .length
+        : 0;
+
+    for (const cwd of [cwdA, cwdB, cwdA, cwdB]) {
+      const response = await waitForResponse(sendModelList({ cwd, envVars }));
+      expect(response.error).toBeUndefined();
+    }
+    expect(launches()).toBe(2);
+  });
+
+  it("never joins or reuses a pre-fresh run on fresh: true and caches nothing from the pre-fresh run", async () => {
+    const modelsFile = join(workspaceDir, "fresh-single-flight-models.txt");
+    const launchLog = join(workspaceDir, "fresh-single-flight-launches.txt");
+    writeFileSync(modelsFile, "fake/default,fake/old");
+    const envVars = {
+      FAKE_ACP_MODEL_CONFIG: "1",
+      FAKE_ACP_MODELS_FILE: modelsFile,
+      FAKE_ACP_LAUNCH_LOG: launchLog,
+      FAKE_ACP_SESSION_NEW_DELAY_MS: "600",
+    };
+    const launches = () =>
+      existsSync(launchLog)
+        ? readFileSync(launchLog, "utf8").trim().split("\n").filter(Boolean)
+            .length
+        : 0;
+
+    const olderId = sendModelList({ envVars });
+    await waitFor(
+      () => (launches() === 1 ? true : undefined),
+      "pre-fresh discovery launch",
+    );
+
+    writeFileSync(modelsFile, "fake/default,fake/new");
+    const freshId = sendModelList({ envVars, fresh: true });
+    const olderResponse = await waitForResponse(olderId);
+    expect(JSON.stringify(olderResponse.result)).toContain('"fake/old"');
+    expect(findResponse(freshId)).toBeUndefined();
+
+    // A non-fresh read after older settles must not get older's stale list, and joins fresh.
+    const afterOlderId = sendModelList({ envVars });
+    const [freshResponse, afterOlderResponse] = await Promise.all([
+      waitForResponse(freshId),
+      waitForResponse(afterOlderId),
+    ]);
+    expect(JSON.stringify(freshResponse.result)).toContain('"fake/new"');
+    expect(JSON.stringify(freshResponse.result)).not.toContain('"fake/old"');
+    expect(afterOlderResponse.result).toEqual(freshResponse.result);
+    expect(launches()).toBe(2);
+
+    // A later fresh: true also skips the warm cache.
+    writeFileSync(modelsFile, "fake/default,fake/newest");
+    const secondFresh = await waitForResponse(
+      sendModelList({ envVars, fresh: true }),
+    );
+    expect(JSON.stringify(secondFresh.result)).toContain('"fake/newest"');
+    expect(launches()).toBe(3);
+  });
+
+  it("deduplicates concurrent CLI list-command runs and keeps the last-known-good catalog past 60 s and fresh: true", async () => {
+    const launchLog = join(workspaceDir, "cli-catalog-launches.txt");
+    const modeFile = join(workspaceDir, "cli-catalog-mode.txt");
+    const scriptPath = join(workspaceDir, "fake-list-cli.mjs");
+    writeFileSync(modeFile, "ok");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { appendFileSync, readFileSync } from "node:fs";',
+        `appendFileSync(${JSON.stringify(launchLog)}, "run\\n");`,
+        "await new Promise((r) => setTimeout(r, 150));",
+        `const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();`,
+        'if (mode === "fail") { process.stderr.write("transient outage\\n"); process.exit(1); }',
+        'process.stdout.write("cli-fast - CLI Fast\\ncli-pro - CLI Pro\\n");',
+      ].join("\n"),
+    );
+    const runs = () =>
+      existsSync(launchLog)
+        ? readFileSync(launchLog, "utf8").trim().split("\n").filter(Boolean)
+            .length
+        : 0;
+    const listArgs = {
+      agent: { command: process.execPath, args: [scriptPath] },
+      modelListArgs: ["--list-models"],
+    };
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(2_000_000);
+      const [first, second] = await Promise.all([
+        waitForResponse(sendModelList(listArgs)),
+        waitForResponse(sendModelList(listArgs)),
+      ]);
+      expect(first.error).toBeUndefined();
+      expect(first.result).toEqual(second.result);
+      expect(runs()).toBe(1);
+
+      // Advance past 60 s and send fresh: true when CLI fails: last-known-good catalog still serves as fallback.
+      vi.setSystemTime(2_180_000);
+      writeFileSync(modeFile, "fail");
+      const fallback = await waitForResponse(
+        sendModelList({ ...listArgs, fresh: true }),
+      );
+      expect(fallback.error).toBeUndefined();
+      expect(fallback.result).toEqual(first.result);
+      expect(runs()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answers fs/read_text_file during session startup instead of hanging", async () => {
+    const targetFile = join(workspaceDir, "startup-read.txt");
+    writeFileSync(targetFile, "startup-content\n");
+    const scriptPath = join(workspaceDir, "startup-reader-agent.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { createInterface } from "node:readline";',
+        "const rl = createInterface({ input: process.stdin, terminal: false });",
+        "let pendingNewId = null;",
+        "const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        '  if (msg.method === "initialize") {',
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });",
+        '  } else if (msg.method === "session/new") {',
+        "    pendingNewId = msg.id;",
+        `    send({ jsonrpc: '2.0', id: 99, method: 'fs/read_text_file', params: { sessionId: 'boot', path: ${JSON.stringify(targetFile)} } });`,
+        "  } else if (msg.id === 99 && pendingNewId !== null) {",
+        "    const ok = msg.result?.content === 'startup-content\\n';",
+        "    send(ok ? { jsonrpc: '2.0', id: pendingNewId, result: { sessionId: 'boot-sess-1' } } : { jsonrpc: '2.0', id: pendingNewId, error: { code: -32000, message: 'read failed' } });",
+        "    pendingNewId = null;",
+        "  }",
+        "});",
+      ].join("\n"),
+    );
+
+    const { providerThreadId } = await startThread({
+      permissionMode: "accept-edits",
+      permissionEscalation: "ask",
+      agent: { command: process.execPath, args: [scriptPath] },
+    });
+    expect(providerThreadId).toBe("boot-sess-1");
+  });
+
+  it("preserves the retryable session when a recovery agent exits during session/load", async () => {
+    const stateFile = join(workspaceDir, "recovery-crash-count.txt");
+    writeFileSync(stateFile, "0");
+    const scriptPath = join(workspaceDir, "recovery-crash-agent.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        'import { createInterface } from "node:readline";',
+        `const count = Number(readFileSync(${JSON.stringify(stateFile)}, "utf8")) + 1;`,
+        `writeFileSync(${JSON.stringify(stateFile)}, String(count));`,
+        "const rl = createInterface({ input: process.stdin, terminal: false });",
+        "const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');",
+        "let promptCount = 0;",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        '  if (msg.method === "initialize") {',
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });",
+        '  } else if (msg.method === "session/new") {',
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-crash-rec' } });",
+        '  } else if (msg.method === "session/load") {',
+        "    if (count === 2) process.exit(1);",
+        "    send({ jsonrpc: '2.0', id: msg.id, result: {} });",
+        '  } else if (msg.method === "session/prompt") {',
+        "    promptCount += 1;",
+        "    if (count === 1 && promptCount === 1) {",
+        "      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'Internal error', data: { details: 'WritableIterable is closed' } } });",
+        "      return;",
+        "    }",
+        "    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered:' + count } } } });",
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });",
+        "  }",
+        "});",
+      ].join("\n"),
+    );
+
+    const { providerThreadId } = await startThread({
+      agent: { command: process.execPath, args: [scriptPath] },
+    });
+
+    // Launch 1 fails prompt 1 with WritableIterable is closed -> marks providerStreamClosed.
+    const firstTurn = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "one", mentions: [] }],
+    });
+    await waitForResponse(firstTurn);
+    await waitForTurnCompleted();
+
+    // Launch 2 crashes on session/load -> must fail with retryable message and keep session armed for retry.
+    const secondTurn = await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "two", mentions: [] }],
+      }),
+    );
+    expect(secondTurn.error?.message).toContain("Your message was not sent");
+
+    // Launch 3 succeeds on session/load (not "No active ACP session").
+    const thirdTurn = await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "three", mentions: [] }],
+      }),
+    );
+    expect(thirdTurn.error).toBeUndefined();
+    await waitFor(
+      () => (agentMessageTexts().includes("recovered:3") ? true : undefined),
+      "recovered:3 reply",
+    );
+  });
+
+  it("lets a later model/list joiner succeed within its own budget after the first caller times out", async () => {
+    const readyFile = join(workspaceDir, "joiner-ready.txt");
+    const releaseFile = join(workspaceDir, "joiner-release.txt");
+    const launchLog = join(workspaceDir, "joiner-launches.txt");
+    const scriptPath = join(workspaceDir, "gated-discovery-agent.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
+        'import { createInterface } from "node:readline";',
+        `appendFileSync(${JSON.stringify(launchLog)}, "launch\\n");`,
+        "const rl = createInterface({ input: process.stdin, terminal: false });",
+        "const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        '  if (msg.method === "initialize") {',
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });",
+        '  } else if (msg.method === "session/new") {',
+        `    writeFileSync(${JSON.stringify(readyFile)}, "ready");`,
+        `    const poll = setInterval(() => { if (!existsSync(${JSON.stringify(releaseFile)})) return; clearInterval(poll); send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1', models: { currentModelId: 'fake/a', availableModels: [{ modelId: 'fake/a', name: 'Fake A' }] } } }); }, 10);`,
+        "  }",
+        "});",
+      ].join("\n"),
+    );
+
+    const listArgs = {
+      agent: { command: process.execPath, args: [scriptPath] },
+    };
+
+    vi.useFakeTimers();
+    let firstId: number;
+    let secondId: number;
+    try {
+      firstId = sendModelList(listArgs);
+      await waitForFileWithRealTimer(readyFile);
+
+      // Joiner arrives 10 s later with its own 29.5 s budget (until t = 39.5 s).
+      await vi.advanceTimersByTimeAsync(10_000);
+      secondId = sendModelList(listArgs);
+
+      // At t = 29.5 s, the first caller hits its deadline, while the joiner keeps the shared run alive.
+      await vi.advanceTimersByTimeAsync(19_500);
+      expect(findResponse(firstId)?.error).toMatchObject({
+        data: { reason: "command_timeout" },
+      });
+      expect(findResponse(secondId)).toBeUndefined();
+
+      writeFileSync(releaseFile, "go");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const secondResponse = await waitForResponse(secondId!);
+    expect(secondResponse.error).toBeUndefined();
+    expect(secondResponse.result).toMatchObject({
+      models: [{ id: "fake/a", displayName: "Fake A" }],
+    });
+    expect(
+      readFileSync(launchLog, "utf8").trim().split("\n").filter(Boolean),
+    ).toHaveLength(1);
+  });
+
+  it("rejects a stale dynamic tool token after the session stops", async () => {
+    const dynamicTools: DynamicTool[] = [
+      {
+        name: "update_environment_directory",
+        description: "Move this thread to another environment directory.",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+        },
+      },
+    ];
+    const started = await startThread({ dynamicTools });
+    const turnId = sendTurnRequest("turn/start", started.providerThreadId, {
+      input: [{ type: "text", text: "echo-mcp-server-config", mentions: [] }],
+    });
+    await waitForResponse(turnId);
+    await waitForTurnCompleted();
+
+    const configText = agentMessageTexts().find((text) =>
+      text.startsWith("mcp-server-config:"),
+    )!;
+    const [config] = JSON.parse(
+      configText.slice("mcp-server-config:".length),
+    ) as { env: { name: string; value: string }[] }[];
+    const env = new Map(
+      (config?.env ?? []).map(({ name, value }) => [name, value]),
+    );
+
+    await stopThread(started.providerThreadId);
+    startedProviderThreadIds.pop();
+
+    const staleCall = await callDynamicToolBridge({
+      callId: "stale-after-stop",
+      host: env.get("ROOM_ACP_DYNAMIC_TOOL_HOST")!,
+      port: Number(env.get("ROOM_ACP_DYNAMIC_TOOL_PORT")),
+      threadId: started.bbThreadId,
+      token: env.get("ROOM_ACP_DYNAMIC_TOOL_TOKEN")!,
+      tool: "update_environment_directory",
+      toolArguments: { path: "/tmp/stale" },
+    });
+    expect(staleCall).toMatchObject({ ok: false });
   });
 });

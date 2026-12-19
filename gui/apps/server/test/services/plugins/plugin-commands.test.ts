@@ -42,11 +42,15 @@ describe("resolvePluginCommandInputs", () => {
     const rules = { type: "text", text, mentions: [], visibility: "agent-only" };
     expect(await resolvePluginCommandInputs([chip()])).toEqual([rules]);
     expect(await resolvePluginCommandInputs([chip({ harness: "cloudroom" })])).toEqual([rules]);
-    // Typed by hand, with no chip.
+    // Typed by hand, with no chip (start or mid-sentence). Paths and quoted/backticked text stay plain.
     const typed = (text: string): PromptInput => ({ type: "text", text, mentions: [] });
     expect(await resolvePluginCommandInputs([typed("/swarm fix the tests")])).toEqual([rules]);
-    expect(await resolvePluginCommandInputs([typed("run /swarm now")])).toEqual([]);
+    expect(await resolvePluginCommandInputs([typed("run /swarm now")])).toEqual([rules]);
+    expect(await resolvePluginCommandInputs([typed("run /swarm")])).toEqual([rules]);
     expect(await resolvePluginCommandInputs([typed("/swarms")])).toEqual([]);
+    expect(await resolvePluginCommandInputs([typed("gui/plugins/swarm/rules.ts")])).toEqual([]);
+    expect(await resolvePluginCommandInputs([typed('rename to "/swarm"')])).toEqual([]);
+    expect(await resolvePluginCommandInputs([typed("fix `/swarm` bug")])).toEqual([]);
     // A retry already carries them. A failed message never hands them to the next one.
     expect(await resolvePluginCommandInputs([rules as PromptInput, chip()])).toEqual([]);
     const seed: PromptInput = { type: "text", text: "seed", mentions: [], visibility: "agent-only" };

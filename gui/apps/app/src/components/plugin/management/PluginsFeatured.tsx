@@ -31,7 +31,7 @@ type Glyph =
   | "swap"
   | "archive"
   | "mask"
-  | "merge";
+  | "globe";
 
 /** Director card's periodic purple border comet (David, 2026-12-03): fires 5s after opening Plugins, then every 60s. */
 const DIRECTOR_ORBIT_CSS = `@property --director-orbit-angle {
@@ -124,11 +124,12 @@ const OURS: {
       </>
     ),
   },
+  // Takes RepoSync's place (David, 2026-12-19).
   {
-    id: "repo-sync",
-    text: "Cloud work lands\u00a0on\u00a0main.",
-    glyph: "merge",
-    inks: [RED, TEAL],
+    id: "sites",
+    text: "Your sites and big\u00a0files.",
+    glyph: "globe",
+    inks: [BLUE, TEAL],
   },
 ];
 
@@ -263,18 +264,20 @@ function Drawing({
           />
         </>
       );
-    case "merge":
-      // RepoSync's GitMerge icon.
+    case "globe":
+      // The plugin's Globe icon.
       return (
         <>
-          <path
-            d="M30 26V74M70 32C70 56 30 46 30 66"
+          <circle cx={50} cy={50} r={38} {...line} strokeWidth={9} />
+          <ellipse
+            cx={50}
+            cy={50}
+            rx={16}
+            ry={38}
             {...line}
-            strokeWidth={10}
+            strokeWidth={8}
           />
-          <circle cx={30} cy={18} r={8} {...shape} />
-          <circle cx={30} cy={82} r={8} {...shape} />
-          <circle cx={70} cy={24} r={8} {...shape} />
+          <path d="M14 38H86M14 62H86" {...line} strokeWidth={8} />
         </>
       );
     case "target":

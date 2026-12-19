@@ -20,10 +20,16 @@ export type AcpToolCallOperation =
     }
   | { kind: "generic" };
 
-const acpRawInputCommandSchema = z
-  .object({ command: z.string() })
-  .passthrough();
-const acpRawInputPathSchema = z
+export interface AcpToolCallPathOptions {
+  cwd?: string | undefined;
+}
+
+export interface AcpToolCallOperationOptions extends AcpToolCallPathOptions {
+  commandTitleInCodeTicks?: boolean | undefined;
+}
+
+const rawCommandFieldSchema = z.object({ command: z.string() }).passthrough();
+const rawPathFieldsSchema = z
   .object({
     path: z.string().optional(),
     filePath: z.string().optional(),
@@ -32,138 +38,139 @@ const acpRawInputPathSchema = z
   })
   .passthrough();
 
-export interface AcpToolCallPathOptions {
-  cwd?: string | undefined;
-}
-
-export interface AcpToolCallOperationOptions extends AcpToolCallPathOptions {
-  // The agent's dialect wraps a command it names only in the title in Markdown
-  // code ticks. Any other title, and every rawInput.command, is used as sent.
-  commandTitleInCodeTicks?: boolean | undefined;
+function hasText(candidate: string | undefined): candidate is string {
+  return typeof candidate === "string" && candidate.trim().length > 0;
 }
 
 export function resolveAcpToolCallPath(
-  value: string,
+  rawPath: string,
   options: AcpToolCallPathOptions | undefined,
 ): string {
-  const cwd = options?.cwd;
-  if (cwd === undefined || path.isAbsolute(value) || value.startsWith("~")) {
-    return value;
+  const baseDir = options?.cwd;
+  if (!baseDir || path.isAbsolute(rawPath) || rawPath.startsWith("~")) {
+    return rawPath;
   }
-  return path.resolve(cwd, value);
+  return path.resolve(baseDir, rawPath);
 }
 
-function stripCodeTicks(title: string): string {
-  const trimmed = title.trim();
-  return trimmed.length > 2 &&
+function unwrapSingleBacktickPair(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length > 2 &&
     trimmed.startsWith("`") &&
     trimmed.endsWith("`") &&
-    !trimmed.slice(1, -1).includes("`")
-    ? trimmed.slice(1, -1)
-    : title;
+    trimmed.indexOf("`", 1) === trimmed.length - 1
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return raw;
 }
 
 export function extractAcpCommand(
-  event: Pick<AcpToolCallOperationInput, "rawInput" | "title">,
-  commandTitleInCodeTicks = false,
+  input: Pick<AcpToolCallOperationInput, "rawInput" | "title">,
+  stripTitleTicks = false,
 ): string | undefined {
-  const parsed = acpRawInputCommandSchema.safeParse(event.rawInput);
-  if (parsed.success && parsed.data.command.trim().length > 0) {
+  const parsed = rawCommandFieldSchema.safeParse(input.rawInput);
+  if (parsed.success && hasText(parsed.data.command)) {
     return parsed.data.command;
   }
-  const title = toOptionalString(event.title);
-  return title !== undefined && commandTitleInCodeTicks
-    ? stripCodeTicks(title)
-    : title;
-}
-
-function isNonBlank(value: string | undefined): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+  const title = toOptionalString(input.title);
+  if (title === undefined) {
+    return undefined;
+  }
+  return stripTitleTicks ? unwrapSingleBacktickPair(title) : title;
 }
 
 export function extractAcpToolCallPaths(
-  event: Pick<AcpToolCallOperationInput, "content" | "locations" | "rawInput">,
+  input: Pick<AcpToolCallOperationInput, "content" | "locations" | "rawInput">,
   options?: AcpToolCallPathOptions,
 ): string[] {
-  const paths: string[] = [];
-  for (const entry of event.content ?? []) {
-    if (entry.type === "diff" && isNonBlank(entry.path)) {
-      paths.push(resolveAcpToolCallPath(entry.path, options));
+  const collected: string[] = [];
+  if (input.content) {
+    for (const block of input.content) {
+      if (block.type === "diff" && hasText(block.path)) {
+        collected.push(resolveAcpToolCallPath(block.path, options));
+      }
     }
   }
-  for (const location of event.locations ?? []) {
-    if (isNonBlank(location.path)) {
-      paths.push(resolveAcpToolCallPath(location.path, options));
+  if (input.locations) {
+    for (const loc of input.locations) {
+      if (hasText(loc.path)) {
+        collected.push(resolveAcpToolCallPath(loc.path, options));
+      }
     }
   }
-  if (paths.length > 0) {
-    return paths;
+  if (collected.length > 0) {
+    return collected;
   }
-  const parsed = acpRawInputPathSchema.safeParse(event.rawInput);
+  const parsed = rawPathFieldsSchema.safeParse(input.rawInput);
   if (!parsed.success) {
     return [];
   }
-  const rawInputPath = [
-    parsed.data.path,
-    parsed.data.filePath,
-    parsed.data.file_path,
-    parsed.data.target_file,
-  ].find(isNonBlank);
-  return rawInputPath === undefined
-    ? []
-    : [resolveAcpToolCallPath(rawInputPath, options)];
+  const fields = parsed.data;
+  const fallback = [
+    fields.path,
+    fields.filePath,
+    fields.file_path,
+    fields.target_file,
+  ].find(hasText);
+  return fallback ? [resolveAcpToolCallPath(fallback, options)] : [];
 }
 
 export function classifyAcpToolCall(
-  event: AcpToolCallOperationInput,
+  input: AcpToolCallOperationInput,
   options?: AcpToolCallOperationOptions,
 ): AcpToolCallOperation {
-  if (event.kind === "execute") {
+  if (input.kind === "execute") {
     const command = extractAcpCommand(
-      event,
+      input,
       options?.commandTitleInCodeTicks === true,
     );
-    if (command) {
+    if (command !== undefined) {
       return { kind: "command", command };
     }
   }
-  const paths = extractAcpToolCallPaths(event, options);
-  const hasDiff = (event.content ?? []).some((entry) => entry.type === "diff");
-  if (hasDiff || event.kind === "edit") {
+  const paths = extractAcpToolCallPaths(input, options);
+  const containsDiff =
+    input.content?.some((entry) => entry.type === "diff") ?? false;
+  if (containsDiff || input.kind === "edit") {
     return { kind: "file_change", changeKind: "update", paths };
   }
-  if (event.kind === "delete") {
+  if (input.kind === "delete") {
     return { kind: "file_change", changeKind: "delete", paths };
   }
   return { kind: "generic" };
 }
 
+function normalizeScopePath(raw: string): string {
+  const normalized = path.normalize(raw);
+  if (normalized.length > 1 && normalized.endsWith(path.sep)) {
+    return normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
 export function resolveAcpFileChangeWriteScope(
   paths: readonly string[],
 ): string | null {
-  const normalized = paths.filter(isNonBlank).map((entry) => {
-    const value = path.normalize(entry);
-    return value.length > 1 && value.endsWith(path.sep)
-      ? value.slice(0, -1)
-      : value;
-  });
-  const [first, ...rest] = normalized;
-  if (first === undefined) {
+  const clean = paths.filter(hasText).map(normalizeScopePath);
+  if (clean.length === 0) {
     return null;
   }
-  let candidate = first;
-  for (const entry of rest) {
-    if (entry.length < candidate.length) {
-      candidate = entry;
+  let shortest = clean[0]!;
+  for (let i = 1; i < clean.length; i += 1) {
+    const current = clean[i]!;
+    if (current.length < shortest.length) {
+      shortest = current;
     }
   }
-  const prefix = candidate.endsWith(path.sep)
-    ? candidate
-    : candidate + path.sep;
-  for (const entry of normalized) {
-    if (entry !== candidate && !entry.startsWith(prefix)) {
+  const dirPrefix = shortest.endsWith(path.sep)
+    ? shortest
+    : `${shortest}${path.sep}`;
+  for (const entry of clean) {
+    if (entry !== shortest && !entry.startsWith(dirPrefix)) {
       return null;
     }
   }
-  return candidate;
+  return shortest;
 }

@@ -100,7 +100,10 @@ function owningTurn(db: DbQueryConnection, threadId: string, turnId: string): st
 
 const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (completed:|was interrupted\.|failed or)/;
 
-function childNotice(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
+/** Who sent a prompt that no thread sent: the user, or Cloudroom itself. */
+function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
+  // How a sandbox resize went (web/lib/sandbox-resize.ts).
+  if (request.id.startsWith("resize_")) return { initiator: "system" };
   const match = request.id.startsWith("notice_") && typeof text === "string" ? CHILD_NOTICE.exec(text) : null;
   if (!match) return { initiator: "user" };
   const [, title, titledId, untitledId, state] = match;
@@ -150,7 +153,7 @@ function promptRequestedEvent(db: DbQueryConnection, saved: Binding, request: Co
   const sender = typeof stored.sender_thread_id === "string" ? stored.sender_thread_id : null;
   return threadEventSchema.parse({
     type: "client/turn/requested", scope: threadScope(), threadId: saved.threadId,
-    direction: "outbound", requestId: roomRequestId(request.id), source: initial ? "spawn" : "tell", ...(sender ? { initiator: "agent" } : childNotice(db, saved, request, stored.text)), senderThreadId: sender,
+    direction: "outbound", requestId: roomRequestId(request.id), source: initial ? "spawn" : "tell", ...(sender ? { initiator: "agent" } : noticeSender(db, saved, request, stored.text)), senderThreadId: sender,
     input: hidden ? input.map((block: Record<string, unknown>) => ({ ...block, visibility: "agent-only" })) : input,
     target: steeredTurnId ? { kind: "steer", expectedTurnId: steeredTurnId } : { kind: initial ? "thread-start" : "new-turn" },
     request: { method: initial ? "thread/start" : "turn/start", params: {} },
