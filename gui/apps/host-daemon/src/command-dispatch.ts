@@ -70,6 +70,7 @@ import {
   inspectProjectPath,
   resolveProjectCloneDefaultPath,
 } from "./command-handlers/project.js";
+import { runHostScript } from "./command-handlers/run-script.js";
 import { captureTeleport } from "./command-handlers/teleport.js";
 import {
   deleteThreadStorage,
@@ -822,6 +823,8 @@ async function dispatchOnlineRpcInternal(
       return listHostPaths(command);
     case "host.mkdir":
       return mkdirHostPath(command);
+    case "host.run_script":
+      return runHostScript(command, options);
     case "claude.setup_token":
       return claudeSetupToken(command, options);
     case "host.move_path":

@@ -769,9 +769,9 @@ describe("Cloudroom Official plugin detail routing", () => {
       screen.getAllByRole("button", { name: "Install GitHub" }).at(-1)!,
     );
     expect(
-      await screen.findByRole("heading", { name: "Install GitHub?" }),
+      await screen.findByRole("heading", { name: "Install plugin GitHub" }),
     ).toBeTruthy();
-    expect(screen.getByTestId("full-trust-warning")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
   });
 
   it("opens a listing over Browse and restores row focus across the real app routes", async () => {

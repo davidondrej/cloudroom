@@ -74,6 +74,12 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
   useThreadTimeline: () => ({ data: undefined }),
 }));
 
+// An account that can't store files: it keeps the plain download button.
+vi.mock("@/hooks/queries/cloudroom-queries", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useStoringAccount: () => null,
+}));
+
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemProviders: () => ({ data: undefined }),
 }));

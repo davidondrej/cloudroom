@@ -1,5 +1,9 @@
 import type { PromptInput } from "@cloudroom/domain";
-import { CLOUDROOM_COMMANDS, isCloudroomCommand } from "@cloudroom/server-contract";
+import {
+  CLOUDROOM_COMMANDS,
+  findStandaloneSlashCommands,
+  isCloudroomCommand,
+} from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { resolvePluginMention } from "./plugin-agent-contributions.js";
 
@@ -110,10 +114,8 @@ export async function resolvePluginCommandInputs(
   const typed = new Set<string>();
   for (const part of texts) {
     if (part.type !== "text") continue;
-    for (const match of part.text.matchAll(
-      /(?:^|\s)\/([a-z][a-z0-9-]*)(?=\s|$)/gu,
-    )) {
-      if (match[1]) typed.add(match[1]);
+    for (const command of findStandaloneSlashCommands(part.text)) {
+      typed.add(command.name);
     }
   }
   const rules: PromptInput[] = [];

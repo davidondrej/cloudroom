@@ -10,11 +10,9 @@ import {
   RED,
   TEAL,
   YELLOW,
+  type PrintArt,
 } from "../PluginPrint";
-import {
-  addPluginInitialFromEntry,
-  type AddPluginInitial,
-} from "./AddPluginDialog";
+import type { AddPluginInitial } from "./AddPluginDialog";
 import { usePluginEnabledToggle } from "./InstalledPluginsTab";
 import type { PluginListRow } from "./plugin-browse-discovery";
 
@@ -321,13 +319,11 @@ const INK_BLOOM_CSS = `@property --bloom {
 function Print({
   glyph,
   inks: [first, second],
-  number,
   label,
 }: {
   glyph: Glyph;
   inks: [string, string];
-  number: number;
-  label?: ReactNode;
+  label: ReactNode;
 }) {
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0">
@@ -359,7 +355,7 @@ function Print({
         className="absolute right-3 top-3 font-mono text-[9px] font-bold tracking-[0.18em]"
         style={{ color: first }}
       >
-        {label ?? `N°${String(number).padStart(2, "0")}`}
+        {label}
       </span>
       <div
         className="absolute inset-0 opacity-70 mix-blend-multiply"
@@ -402,9 +398,26 @@ function Control({
     <ResourceInstallControl
       accessibleLabel={`Install ${row.title}`}
       className="h-7 border-[#1b1a17]/50 bg-transparent px-2.5 text-xs text-[#1b1a17] hover:bg-[#1b1a17]/10 hover:text-[#1b1a17]"
-      onAction={() => onInstall(addPluginInitialFromEntry(entry))}
+      onAction={() => onInstall(entry)}
     />
   );
+}
+
+const cardLabel = ({ label }: { label?: ReactNode }, number: number) =>
+  label ?? `N°${String(number).padStart(2, "0")}`;
+
+/** The print on a plugin's card, for the popup that installs it. Null for a plugin without a card. */
+export function cardArt(pluginId: string): PrintArt | null {
+  const index = OURS.findIndex((spec) => spec.id === pluginId);
+  const spec = OURS[index];
+  if (spec === undefined) return null;
+  return {
+    inks: spec.inks,
+    label: cardLabel(spec, index + 1),
+    draw: (ink, knockout) => (
+      <Drawing glyph={spec.glyph} ink={ink} knockout={knockout} />
+    ),
+  };
 }
 
 /** The plugins with a card, so the list under the cards can leave them out. */
@@ -421,7 +434,7 @@ export function PluginsFeatured({
 }: { rows: readonly PluginListRow[] } & Actions) {
   const ours = OURS.flatMap((spec, index) => {
     const row = rows.find((candidate) => candidate.pluginId === spec.id);
-    return row ? [{ ...spec, row, number: index + 1 }] : [];
+    return row ? [{ ...spec, row, label: cardLabel(spec, index + 1) }] : [];
   });
   if (ours.length === 0) return null;
   const hasDirector = ours.some(({ row }) => row.pluginId === "director");
@@ -430,7 +443,7 @@ export function PluginsFeatured({
       <style>{INK_BLOOM_CSS}</style>
       {hasDirector ? <style>{DIRECTOR_ORBIT_CSS}</style> : null}
       <div className="grid grid-cols-2 gap-2.5 @3xl:grid-cols-4">
-        {ours.map(({ row, text, glyph, inks, number, label }) => {
+        {ours.map(({ row, text, glyph, inks, label }) => {
           const isDirector = row.pluginId === "director";
           const card = (
             <div
@@ -443,7 +456,7 @@ export function PluginsFeatured({
               }`}
               style={{ background: PAPER }}
             >
-              <Print glyph={glyph} inks={inks} number={number} label={label} />
+              <Print glyph={glyph} inks={inks} label={label} />
               <button
                 type="button"
                 aria-label={`Open ${row.title} details`}

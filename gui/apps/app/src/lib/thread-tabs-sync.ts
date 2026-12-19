@@ -8,7 +8,7 @@ import {
 import { appToast } from "@/components/ui/app-toast";
 import {
   getCachedThreadTabs,
-  invalidateCachedThreadTabs,
+  reloadCachedThreadTabs,
   setCachedThreadTabs,
 } from "@/hooks/cache-owners/thread-tabs-cache-owner";
 import { RoomHttpError, sdk } from "./sdk";
@@ -260,7 +260,7 @@ function enqueueThreadTabsWrite(
     .finally(() => {
       adjustPendingWriteCount(queryClient, threadId, -1);
       if (didFail) {
-        invalidateCachedThreadTabs(queryClient, threadId);
+        reloadCachedThreadTabs(queryClient, threadId);
       }
       if (queue.get(threadId) === next) {
         queue.delete(threadId);

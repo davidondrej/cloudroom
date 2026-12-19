@@ -722,6 +722,14 @@ export interface CloudroomArea {
   threadSite(threadId: string, signal?: AbortSignal): Promise<ThreadSite>;
   /** Puts it on cloudroom.page as `name`, replacing a site of the account's with that name. A new one is for anyone with the link; `update` keeps who can open it. */
   publishThreadSite(threadId: string, input: { name: string; update: boolean }): Promise<HostedSite>;
+  /** What the thread has online, and what its localhost page's publish is doing. Never calls the website. */
+  threadPublish(threadId: string, signal?: AbortSignal): Promise<ThreadPublish>;
+  /** Builds the thread's localhost page (`url`) and puts it on cloudroom.page as `slug`. `threadPublish` tells how it goes. Without `public`, the address keeps who can open it. */
+  publishPage(threadId: string, input: { url: string; slug: string; public?: boolean }): Promise<ThreadPublish>;
+  /** How saving a thread's file to cloud storage goes, and its size for the price. Never calls the website or wakes a sandbox. */
+  threadFileSave(threadId: string, path: string, signal?: AbortSignal): Promise<ThreadFileSave>;
+  /** Saves a thread's file to the account's cloud storage. `threadFileSave` tells how it goes. */
+  saveThreadFile(threadId: string, path: string): Promise<ThreadFileSave>;
   /** Copies a shared thread into a new Local thread that starts by reading it. */
   continueShare(link: string): Promise<{ threadId: string; projectId: string }>;
   /** The signed-in Cloudroom account, for Cloudroom Connect. `blocked` says why this Mac can't use Connect. */
@@ -805,6 +813,32 @@ export interface HostedSite {
   /** 0 until its first upload finishes. */
   deployBytes: number;
   updatedAt: string;
+}
+
+/** A thread's site, for the built-in browser's Publish button. */
+export interface ThreadPublish {
+  /** Set while the page is being published. */
+  step: "building" | "uploading" | null;
+  /** Why the last publish failed. `output` is the end of a failed build's log, `folder` the app that needs a build. */
+  error: { code: string; message: string; output?: string; folder?: string } | null;
+  /** `local`: it calls a server on the user's computer, which its visitors can't reach. */
+  site: Pick<HostedSite, "slug" | "url" | "visibility" | "status"> & { updatedAt: number; local: boolean } | null;
+  /** A message was sent since the site's code, so an update may be due. */
+  behind: boolean;
+  /** What the card's form starts with: what the running or failed publish was asked for, else an address to offer. */
+  form: { slug: string; public?: boolean };
+}
+
+/** A thread's file and its copy in cloud storage, for the file preview's Save card. */
+export interface ThreadFileSave {
+  /** In bytes. Null while the file can't be read, like in a sleeping sandbox. */
+  size: number | null;
+  /** 0 to 100 while it uploads. */
+  percent: number | null;
+  /** Its name in storage once saved, until the file changes. */
+  key: string | null;
+  /** Why the last try failed. */
+  error: string | null;
 }
 
 export interface RoomImportResult {
@@ -994,6 +1028,10 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     stopSharingThread: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) })),
     threadSite: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { signal })) as Promise<ThreadSite>,
     publishThreadSite: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<HostedSite>,
+    threadPublish: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { signal })) as Promise<ThreadPublish>,
+    publishPage: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<ThreadPublish>,
+    threadFileSave: (threadId, path, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file?${new URLSearchParams({ path })}`, { signal })) as Promise<ThreadFileSave>,
+    saveThreadFile: (threadId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<ThreadFileSave>,
     continueShare: (link) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/shares/continue`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link }) })) as Promise<{ threadId: string; projectId: string }>,
     connectAccount: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`)) as Promise<{ accountId: string | null; blocked?: string }>,
     connectRegister: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<CloudroomConnectRegistration>,

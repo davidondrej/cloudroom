@@ -79,6 +79,7 @@ const AGENTS: Record<string, { login: Exclude<SandboxLogin, "mcp" | "github">; s
   "acp-openclaw": { login: "openclaw" },
   "acp-agent-zero": { login: "agent-zero" },
   "acp-omp": { login: "omp" },
+  "acp-a0lite": { login: "a0lite" },
   "acp-cursor": { login: "cursor", signOut: { command: ["cursor-agent", "--disable-auto-update", "logout"], signedIn: async () => (await macCursorLogin()) !== null } },
 };
 

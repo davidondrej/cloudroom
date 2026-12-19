@@ -141,7 +141,7 @@ export default definePluginApp((app) => {
         description: "Run a team of agents on this task.",
         disabled: ({ draft }) =>
           draft.mentions.some(isSwarm) ||
-          /(?:^|\s)\/swarm(?=\s|$)/u.test(draft.text),
+          /^\s*\/swarm(?=\s|$)/u.test(draft.text),
         run: ({ composer }) => {
           composer.replace(({ text, mentions }) => ({
             text: `/swarm ${text}`,

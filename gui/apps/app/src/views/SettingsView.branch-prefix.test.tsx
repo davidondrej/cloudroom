@@ -36,7 +36,7 @@ function renderSection(overrides?: {
         onRewriteLocalhostLinksChange={vi.fn()}
         onRichTextEditingChange={vi.fn()}
         onSteerActiveThreadOnEnterChange={vi.fn()}
-        openLinksInAppBrowser={false}
+        openLinksInAppBrowser="localhost"
         rewriteLocalhostLinks={false}
         richTextEditing={false}
         steerActiveThreadOnEnter={false}

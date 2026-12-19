@@ -10,9 +10,16 @@ import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import type { ProviderModelCatalogScope } from "@cloudroom/domain";
 import type { QueryClient } from "@tanstack/react-query";
-import { hostsQueryKey, systemProvidersQueryKey } from "./queries/query-keys";
+import {
+  hostsQueryKey,
+  systemConfigQueryKey,
+  systemProvidersQueryKey,
+} from "./queries/query-keys";
 import { getProjectScopedStorageKey } from "@/lib/project-scoped-storage";
-import { useThreadCreationOptions } from "./useThreadCreationOptions";
+import {
+  selectPreferredReadyProvider,
+  useThreadCreationOptions,
+} from "./useThreadCreationOptions";
 import {
   providerListCacheKey,
   writeCachedProviderList,
@@ -25,6 +32,11 @@ const PROJECT_PROVIDER_ID = "project-provider";
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
+    cloudroom: {
+      status: vi.fn(),
+      claudeAuth: vi.fn(),
+      codexAuth: vi.fn(),
+    },
     system: {
       executionOptions: vi.fn(),
       providerStates: vi.fn(),
@@ -1531,5 +1543,142 @@ describe("useThreadCreationOptions", () => {
         environmentId: "env-remote",
       });
     });
+  });
+
+  it("falls back to Codex when Claude is not ready, else Cloudroom Agent", async () => {
+    const visible = (id: string | null | undefined) => id ?? "";
+    expect(
+      selectPreferredReadyProvider({
+        providers: [
+          { providerId: "claude-code", status: "unauthenticated" },
+          { providerId: "codex", status: "ready" },
+          { providerId: "cloudroom-agent", status: "ready" },
+        ],
+        visibleProvider: visible,
+      }),
+    ).toBe("codex");
+    expect(
+      selectPreferredReadyProvider({
+        providers: [
+          { providerId: "claude-code", status: "not_installed" },
+          { providerId: "codex", status: "unauthenticated" },
+          { providerId: "cloudroom-agent", status: "unauthenticated" },
+        ],
+        visibleProvider: visible,
+      }),
+    ).toBe("cloudroom-agent");
+
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "codex", displayName: "Codex" }),
+        makeProviderInfo({ id: "cloudroom-agent", displayName: "Cloudroom Agent" }),
+      ],
+    });
+    vi.mocked(sdk.system.providerStates).mockResolvedValue({
+      providers: [
+        { ...readyProviderStates("claude-code").providers[0]!, status: "unauthenticated" },
+        { ...readyProviderStates("codex").providers[0]!, status: "unauthenticated" },
+        { ...readyProviderStates("cloudroom-agent").providers[0]!, status: "ready" },
+      ],
+    });
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("cloudroom-agent");
+      expect(result.current.executionInputSources.providerId).toBe(
+        "client-preference",
+      );
+    });
+  });
+
+  it("preserves generalSettings.defaultProviderId instead of overriding it with the fallback", async () => {
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "codex", displayName: "Codex" }),
+      ],
+    });
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    queryClient.setQueryData(systemConfigQueryKey(), {
+      primaryHostId: "host-1",
+      generalSettings: {
+        defaultProviderId: "claude-code",
+        hiddenProviderIds: [],
+      },
+    });
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("claude-code");
+    });
+    expect(sdk.system.providerStates).not.toHaveBeenCalled();
+  });
+
+  it("uses Cloud auth instead of local providerStates when resolving default for Cloud target", async () => {
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "codex", displayName: "Codex" }),
+        makeProviderInfo({ id: "cloudroom-agent", displayName: "Cloudroom Agent" }),
+      ],
+    });
+    vi.mocked(sdk.cloudroom.status).mockResolvedValue({
+      ready: true,
+      selfHosted: false,
+      signingIn: false,
+      account: { id: "acct_1", email: "user@example.com" },
+    } as Awaited<ReturnType<typeof sdk.cloudroom.status>>);
+    vi.mocked(sdk.cloudroom.claudeAuth).mockResolvedValue({
+      state: "missing",
+      email: null,
+      plan: null,
+      message: null,
+      login_id: null,
+      verification_url: null,
+      user_code: null,
+    });
+    vi.mocked(sdk.cloudroom.codexAuth).mockResolvedValue({
+      state: "connected",
+      email: null,
+      plan: null,
+      message: null,
+      login_id: null,
+      verification_url: null,
+      user_code: null,
+    });
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          cloud: true,
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("codex");
+      expect(result.current.executionInputSources.providerId).toBe(
+        "client-preference",
+      );
+    });
+    expect(sdk.system.providerStates).not.toHaveBeenCalled();
   });
 });

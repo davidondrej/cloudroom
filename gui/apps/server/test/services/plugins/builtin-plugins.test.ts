@@ -326,6 +326,7 @@ describe("builtin plugin reconciliation", () => {
       ["pdf-preview", "FileText"],
       ["environment-project-checkout", "Laptop"],
       ["environment-personal-workspace", "Folder"],
+      ["provider-a0lite", "./icons/a0lite.svg"],
       ["provider-acp", "./icons/acp.svg"],
       ["provider-claude-code", "./icons/claude-code.svg"],
       ["provider-codex", "./icons/codex.svg"],

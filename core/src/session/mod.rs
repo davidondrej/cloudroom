@@ -1484,6 +1484,7 @@ impl Manager {
             runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS.contains(&reasoning),
+            runtime::Kind::A0Lite => runtime::A0LITE_REASONING_LEVELS.contains(&reasoning),
         };
         if !supported {
             return Err(Error::Conflict("invalid reasoning effort"));

@@ -863,6 +863,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           environmentId={browserDeckEnvironmentId}
           canShowNativeBrowserView={canShowNativeBrowserView}
           canHandleBrowserCommands={canHandleBrowserCommands}
+          canPublish
           onNativeFocus={onNativeFocus}
           threadId={browserDeckThreadId}
           onUpdate={updateBrowserTab}
@@ -1684,10 +1685,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     );
   const openBrowserTabAndReveal = useCallback(
     (url?: string) => {
-      openBrowserTab(url);
+      // A link clicked again goes back to its tab.
+      const href = url && URL.canParse(url) ? new URL(url).href : null;
+      const shown = browserTabs.find((tab) => tab.url === href);
+      if (shown) activateTab(shown.id);
+      else openBrowserTab(url);
       openCompactDrawer();
     },
-    [openBrowserTab, openCompactDrawer],
+    [activateTab, browserTabs, openBrowserTab, openCompactDrawer],
   );
   const handleOpenUrlByPreference = useCallback(
     (url: string) =>

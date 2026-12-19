@@ -68,7 +68,7 @@ export const cloudroomStatusSchema = z.object({
 });
 
 // Uncensored and Cloudroom run on Core's Pi (ADR 20261206-131201, docs/scopes/cloudroom-agent.md).
-const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp" };
+const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", "acp-a0lite": "a0lite" };
 
 export function cloudHarness(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined) {
   const id = harness === undefined ? undefined : (CORE_HARNESS_IDS[harness] ?? harness);
@@ -90,7 +90,7 @@ export function canCloudChangeModelInSession(
   return providerId === "claude-code" || providerId === "acp-hermes-agent";
 }
 
-const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp"]);
+const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", "a0lite"]);
 export function cloudCanRunHarness(harness: string): boolean {
   return CLOUD_HARNESS_IDS.has(CORE_HARNESS_IDS[harness] ?? harness);
 }
@@ -100,7 +100,7 @@ export function cloudCatalogKnown(status: z.infer<typeof cloudroomStatusSchema> 
   return status?.ready === true && status.harnesses !== null;
 }
 
-const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp" };
+const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", a0lite: "A0 Lite" };
 export function cloudHarnessOption(coreId: string) {
   const label = HARNESS_NAMES[coreId];
   if (!label) return null;
@@ -121,7 +121,7 @@ export function cloudUltraFastSupported(status: z.infer<typeof cloudroomStatusSc
 }
 
 // ACP harnesses whose Core runtime switches effort per turn even before `/api/v1/cloudroom` loads.
-const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent"]);
+const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent", "acp-a0lite"]);
 
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);
@@ -198,12 +198,27 @@ export function cloudOpenCodeCatalog(
   return models && models.length > 0 ? models : null;
 }
 
+const CLOUD_LOCAL_OPENCODE_PROVIDERS = new Set(["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "mlx", "localai", "local"]);
+
+function isLocalOpenCodeModelId(model: string): boolean {
+  const slash = model.indexOf("/");
+  return slash > 0 && CLOUD_LOCAL_OPENCODE_PROVIDERS.has(model.slice(0, slash).trim().toLowerCase());
+}
+
 export function cloudOpenCodeModelIssue(
   catalog: readonly { model: string }[] | null,
   model: string | undefined,
+  checkLocalWithoutCatalog = false,
 ): { alternatives: string[]; message: string } | null {
-  if (!model || model === "default" || !catalog || catalog.length === 0) return null;
-  if (catalog.some((item) => item.model === model)) return null;
+  if (!model || model === "default") return null;
+  if (catalog && catalog.length > 0 && catalog.some((item) => item.model === model)) return null;
+  if ((!catalog || catalog.length === 0) && checkLocalWithoutCatalog && isLocalOpenCodeModelId(model)) {
+    return {
+      alternatives: [],
+      message: `${model} runs on your computer and can't be reached from Cloud. Switch to Local or pick a Cloud model.`,
+    };
+  }
+  if (!catalog || catalog.length === 0) return null;
   const slash = model.indexOf("/");
   const suffix = slash > 0 ? model.slice(slash + 1) : "";
   const alternatives = suffix
@@ -278,6 +293,13 @@ export function useStoringAccount() {
       if (hosts || (planUsage?.extraCreditsTotal ?? 0) > 0) return { can: { id: account.id, hosts } };
       return { can: plan ? null : undefined };
     } }).data?.can;
+}
+
+export const threadPublishKey = (threadId: string) => ["cloudroom-thread-publish", threadId];
+/** What a thread has online, and its page's publish while one runs (docs/scopes/hosting-offering.md#publish-button). */
+export function useThreadPublish(threadId: string, enabled = true) {
+  return useQuery({ queryKey: threadPublishKey(threadId), enabled, queryFn: ({ signal }) => sdk.cloudroom.threadPublish(threadId, signal),
+    refetchInterval: (query) => query.state.data?.step ? 700 : false });
 }
 
 /** Who ended this computer's sign-in, which locks its Cloud threads (docs/scopes/sandboxes.md). Null for Local threads,

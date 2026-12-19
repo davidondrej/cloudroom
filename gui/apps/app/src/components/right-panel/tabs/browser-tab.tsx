@@ -70,6 +70,7 @@ export {
   buildBrowserTabIdSet,
   selectActiveBrowserTab,
 };
+import { PublishSite } from "./PublishSite";
 import {
   LAUNCHER_ROW_BASE_CLASS,
   LAUNCHER_ROW_ICON_CLASS,
@@ -86,6 +87,9 @@ export interface BrowserFindMatches {
   activeMatchOrdinal: number;
   matches: number;
 }
+
+/** The longest a card or dialog waits for the page's picture before the page goes without one. */
+const STILL_WAIT_MS = 150;
 
 const ZERO_BOUNDS: RoomDesktopBrowserViewBounds = {
   x: 0,
@@ -351,6 +355,7 @@ function BrowserToolbar({
   onOpenExternal,
   locationShortcut,
   reloadShortcut,
+  publish,
   pluginActions,
 }: {
   addressDraft: string;
@@ -368,6 +373,7 @@ function BrowserToolbar({
   onOpenExternal: () => void;
   locationShortcut: AppShortcutPresentation | null;
   reloadShortcut: AppShortcutPresentation | null;
+  publish: ReactNode;
   pluginActions: ReactNode;
 }) {
   const isLoading = state?.isLoading ?? false;
@@ -380,7 +386,7 @@ function BrowserToolbar({
       role="region"
       aria-label="Browser navigation"
       tabIndex={-1}
-      className="relative h-11 shrink-0 overflow-hidden bg-sidebar focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring max-md:pointer-coarse:h-[52px]"
+      className="@container/browser-bar relative h-11 shrink-0 overflow-hidden bg-sidebar focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring max-md:pointer-coarse:h-[52px]"
     >
       <div
         data-testid="browser-tab-nav-controls"
@@ -405,13 +411,13 @@ function BrowserToolbar({
           onClick={onReloadOrStop}
         />
         <form onSubmit={onSubmit} className="min-w-0 flex-1">
-          <div className="flex h-8 items-center gap-2 rounded-full border border-border/70 bg-background/70 px-3 max-md:pointer-coarse:h-10">
+          <div className="flex h-8 items-center gap-2 rounded-full border border-foreground/22 bg-background/70 px-3 max-md:pointer-coarse:h-10">
             {security === "secure" ? (
               <Icon
                 name="Lock"
                 className={cn(
                   COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
-                  "text-success",
+                  "text-foreground",
                 )}
                 aria-label="Secure connection"
               />
@@ -457,6 +463,7 @@ function BrowserToolbar({
             />
           </div>
         </form>
+        {publish}
         {pluginActions}
         <BrowserChromeIconButton
           icon="ExternalLink"
@@ -547,6 +554,7 @@ export function BrowserTabContent({
   onAddressFocusRequestConsumed,
   canShowNativeBrowserView,
   canHandleBrowserCommands = canShowNativeBrowserView,
+  canPublish = false,
   onNativeFocus,
   visibilityCoordinator,
   environmentId,
@@ -560,6 +568,7 @@ export function BrowserTabContent({
   onAddressFocusRequestConsumed?: (request: BrowserAddressFocusRequest) => void;
   canShowNativeBrowserView: boolean;
   canHandleBrowserCommands?: boolean;
+  canPublish?: boolean;
   onNativeFocus?: () => void;
   visibilityCoordinator: BrowserViewVisibilityCoordinator | null;
   environmentId: string | null;
@@ -617,6 +626,7 @@ export function BrowserTabContent({
   const pageError = state?.errorText ?? null;
   const hasLoadError = pageError !== null && hasPage;
   const dimmingOpen = useIsBrowserDimmingModalOpen();
+  const [isStillShown, setIsStillShown] = useState(false);
   const supportsUnfocusedShow =
     desktopBrowser?.focus !== undefined &&
     desktopBrowser.onFocus !== undefined &&
@@ -746,6 +756,31 @@ export function BrowserTabContent({
     visibilityCoordinator,
   ]);
 
+  // Nothing can be drawn over the native view, so under a card or dialog a picture of the page takes its place.
+  useEffect(() => {
+    if (!dimmingOpen) {
+      // The page is back on top before its picture goes.
+      const timer = setTimeout(() => setSnapshotUrl(null), STILL_WAIT_MS);
+      return () => clearTimeout(timer);
+    }
+    let isOpen = true;
+    const capture = desktopBrowser?.captureStill;
+    const timer = setTimeout(
+      () => setIsStillShown(true),
+      capture ? STILL_WAIT_MS : 0,
+    );
+    void capture?.(tabId)
+      .then((still) => {
+        if (isOpen && still !== null) setSnapshotUrl(still);
+      })
+      .catch(() => undefined);
+    return () => {
+      isOpen = false;
+      clearTimeout(timer);
+      setIsStillShown(false);
+    };
+  }, [desktopBrowser, dimmingOpen, tabId]);
+
   // Keep native bounds synced with layout
   useEffect(() => {
     const el = viewportRef.current;
@@ -768,16 +803,16 @@ export function BrowserTabContent({
   }, [desktopBrowser, syncBoundsIfChanged]);
 
   const isPaneHidden = useOptionalPaneContext()?.isHidden ?? false;
-  const isViewVisible =
+  const isPageShown =
     !isPaneHidden &&
     canShowNativeBrowserView &&
     (canHandleBrowserCommands || supportsUnfocusedShow) &&
     hasPage &&
     !hasLoadError &&
-    isAttached &&
-    !dimmingOpen;
+    isAttached;
+  const isViewVisible = isPageShown && !(dimmingOpen && isStillShown);
 
-  useNativeBrowserViewShown(isViewVisible);
+  useNativeBrowserViewShown(isPageShown);
 
   useLayoutEffect(() => {
     if (!visibilityCoordinator) return;
@@ -968,6 +1003,15 @@ export function BrowserTabContent({
         onOpenExternal={handleOpenExternal}
         locationShortcut={locationShortcut}
         reloadShortcut={reloadShortcut}
+        publish={
+          canPublish && isLocalOnlyUrl(currentUrl) ? (
+            <PublishSite
+              threadId={threadId}
+              url={currentUrl}
+              visible={!isPaneHidden && canShowNativeBrowserView}
+            />
+          ) : null
+        }
         pluginActions={
           <PluginBrowserToolbarActions
             threadId={threadId}
@@ -1053,6 +1097,8 @@ export function BrowserTabContent({
             src={snapshotUrl}
             alt=""
             draggable={false}
+            decoding="sync"
+            onLoad={() => setIsStillShown(dimmingOpen)}
             className="absolute inset-0 size-full"
           />
         ) : null}
@@ -1069,6 +1115,7 @@ export function BrowserTabDeck({
   environmentId,
   canShowNativeBrowserView,
   canHandleBrowserCommands = canShowNativeBrowserView,
+  canPublish,
   onNativeFocus,
   threadId,
   onUpdate,
@@ -1080,6 +1127,8 @@ export function BrowserTabDeck({
   environmentId: string | null;
   canShowNativeBrowserView: boolean;
   canHandleBrowserCommands?: boolean;
+  /** Its thread is a real one, so its localhost pages get the Publish button. */
+  canPublish?: boolean;
   onNativeFocus?: () => void;
   threadId: string;
   onUpdate: (args: UpdateBrowserTabArgs) => void;
@@ -1144,6 +1193,7 @@ export function BrowserTabDeck({
         onAddressFocusRequestConsumed={onAddressFocusRequestConsumed}
         canShowNativeBrowserView={canShowNativeBrowserView}
         canHandleBrowserCommands={canHandleBrowserCommands}
+        canPublish={canPublish}
         onNativeFocus={onNativeFocus}
         visibilityCoordinator={coordinator}
         environmentId={environmentId}

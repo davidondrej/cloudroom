@@ -87,7 +87,7 @@ fn cursor_plan_limit(message: &str) -> bool {
 pub(crate) fn capabilities(kind: Kind) -> Value {
     // Agent Zero can't take a prompt right after a cancel, so its follow-ups queue instead of steering.
     json!({"resume":true,"interrupt":true,"system_notice":false,"interactive_dialogs":false,
-        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Omp),"rewind":true,"attachments":true,
+        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Omp | Kind::A0Lite),"rewind":true,"attachments":true,
         "service_tier":kind.fast(),"subagents":false,"usage":kind != Kind::Cursor,"command_guard":false})
 }
 
@@ -213,7 +213,10 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             )
             .await?;
     }
-    let inline = if matches!(handle.kind, Kind::Antigravity | Kind::Hermes | Kind::Omp) {
+    let inline = if matches!(
+        handle.kind,
+        Kind::Antigravity | Kind::Hermes | Kind::Omp | Kind::A0Lite
+    ) {
         images(handle, input).await?
     } else {
         Vec::new()

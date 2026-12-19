@@ -99,11 +99,11 @@ export function PanelEdgeResizeHandle({
         isConversationCollapsed ? "cursor-default" : "cursor-col-resize",
         matchesSplitDividers
           ? [
-              "bg-border-seam hover:bg-ring/40",
+              "bg-border-seam hover:bg-foreground/40",
               interactive
                 ? "w-px opacity-100"
                 : "pointer-events-none w-0 opacity-0",
-              resizing && "bg-ring/40",
+              resizing && "bg-foreground/40",
             ]
           : [
               "bg-transparent",

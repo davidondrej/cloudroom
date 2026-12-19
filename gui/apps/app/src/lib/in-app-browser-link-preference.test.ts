@@ -27,14 +27,14 @@ describe("resolveUrlOpenTarget", () => {
     expect(
       resolveUrlOpenTarget({
         desktopBrowserAvailable: true,
-        openLinksInAppBrowser: true,
+        openLinksInAppBrowser: "all",
         url: "https://example.com/docs",
       }),
     ).toBe("in-app-browser");
     expect(
       resolveUrlOpenTarget({
         desktopBrowserAvailable: true,
-        openLinksInAppBrowser: true,
+        openLinksInAppBrowser: "all",
         url: "http://example.com",
       }),
     ).toBe("in-app-browser");
@@ -44,7 +44,7 @@ describe("resolveUrlOpenTarget", () => {
     expect(
       resolveUrlOpenTarget({
         desktopBrowserAvailable: true,
-        openLinksInAppBrowser: false,
+        openLinksInAppBrowser: "none",
         url: "https://example.com/docs",
       }),
     ).toBe("external-browser");
@@ -54,7 +54,7 @@ describe("resolveUrlOpenTarget", () => {
     expect(
       resolveUrlOpenTarget({
         desktopBrowserAvailable: false,
-        openLinksInAppBrowser: true,
+        openLinksInAppBrowser: "all",
         url: "https://example.com/docs",
       }),
     ).toBe("external-browser");
@@ -70,7 +70,7 @@ describe("resolveUrlOpenTarget", () => {
       expect(
         resolveUrlOpenTarget({
           desktopBrowserAvailable: true,
-          openLinksInAppBrowser: true,
+          openLinksInAppBrowser: "all",
           url,
         }),
       ).toBe("unhandled");
@@ -88,7 +88,7 @@ describe("openUrlByPreference", () => {
         desktopBrowserAvailable: true,
         openExternalBrowser: (url) => openedExternally.push(url),
         openInAppBrowser: (url) => openedInApp.push(url),
-        openLinksInAppBrowser: true,
+        openLinksInAppBrowser: "all",
         url: "https://example.com/docs",
       }),
     ).toBe(true);
@@ -106,7 +106,7 @@ describe("openUrlByPreference", () => {
         desktopBrowserAvailable: true,
         openExternalBrowser: (url) => openedExternally.push(url),
         openInAppBrowser: (url) => openedInApp.push(url),
-        openLinksInAppBrowser: false,
+        openLinksInAppBrowser: "none",
         url: "https://example.com/docs",
       }),
     ).toBe(true);
@@ -124,7 +124,7 @@ describe("openUrlByPreference", () => {
         desktopBrowserAvailable: true,
         openExternalBrowser: (url) => openedExternally.push(url),
         openInAppBrowser: (url) => openedInApp.push(url),
-        openLinksInAppBrowser: true,
+        openLinksInAppBrowser: "all",
         url: "file:///Users/me/app.ts",
       }),
     ).toBe(false);

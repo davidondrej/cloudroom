@@ -338,7 +338,6 @@ describe("app theme preview", () => {
     for (const token of [
       "border",
       "border-hairline",
-      "border-seam",
       "sidebar-border",
       "input",
     ]) {
@@ -346,6 +345,8 @@ describe("app theme preview", () => {
         `--${token}: color-mix(in oklab, var(--primary)`,
       );
     }
+    // Dividers between panes are neutral gray.
+    expect(defaultCss).toContain("--border-seam: color-mix(in oklab, var(--ink)");
     expect(defaultCss).toContain(
       "--input: color-mix(in oklab, var(--primary) 80%, var(--canvas))",
     );

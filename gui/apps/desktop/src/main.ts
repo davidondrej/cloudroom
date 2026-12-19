@@ -285,6 +285,7 @@ import {
   ROOM_DESKTOP_BROWSER_TARGET_CHANNEL,
   ROOM_DESKTOP_BROWSER_GET_CONTROL_CHANNEL,
   ROOM_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL,
+  ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
   ROOM_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL,
   ROOM_DESKTOP_BROWSER_IMPORT_COOKIES_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_FULL_DISK_ACCESS_SETTINGS_CHANNEL,
@@ -3883,6 +3884,19 @@ async function runDesktopApp(): Promise<void> {
             event.sender.id,
             parsed.data.tabId,
           ) ?? null)
+        : null;
+    },
+  );
+  ipcMain.handle(
+    ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
+    (event, payload: unknown) => {
+      const parsed = roomDesktopBrowserTabRefSchema.safeParse(payload);
+      const hostWindow = BrowserWindow.fromWebContents(event.sender);
+      return parsed.success && hostWindow && isPrivilegedAppSender(event)
+        ? (desktopBrowserViewManager?.captureStill({
+            hostWindow,
+            tabId: parsed.data.tabId,
+          }) ?? null)
         : null;
     },
   );

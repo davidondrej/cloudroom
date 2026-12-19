@@ -41,6 +41,7 @@ import {
   FollowUpPromptBox,
   type FollowUpComposerProps,
 } from "@/components/promptbox/FollowUpPromptBox";
+import { useLocalThreadAuthGate } from "@/components/promptbox/banner/CloudClaudeStrip";
 import {
   useComposerHostDraftNotifier,
   type PluginComposerHost,
@@ -818,9 +819,23 @@ function EmbeddedThreadChatWithComposer({
   } = useUncensoredSubmitGate(
     isCloud ? activeCloudProviderId : (pendingSwitch?.providerId ?? selectedProviderId),
   );
+  const localEnvironmentId = threadQuery.data?.environmentId ?? null;
+  const { blockedReason: localAuthBlockedReason, header: localAuthHeader } =
+    useLocalThreadAuthGate({
+      active: !isCloud,
+      providerId: pendingSwitch?.providerId ?? selectedProviderId,
+      environmentId: localEnvironmentId,
+      hostId:
+        localEnvironmentId === null ? executionOptionsRouting.hostId : undefined,
+      canSwitchProvider:
+        !isCloud && !providerSwitchDisabledReason && !isHarnessSwitchPending,
+      offeredProviderIds: providerOptions.map((option) => option.value),
+      onSelectProviderModel: handleSelectModel,
+    });
   // Reads the stored draft, not this render's copy: a voice message can send after the chat closes.
   // Resolves true once the message is sent or queued.
   const handleSubmit = useCallback(async (): Promise<boolean> => {
+    if (localAuthBlockedReason !== null) return false;
     const submittedDraft = promptDraft.getCurrent();
     const submittedInput = promptDraftToInput(submittedDraft);
     if (runCopyCommand(submittedDraft)) return false;
@@ -853,6 +868,7 @@ function EmbeddedThreadChatWithComposer({
     checkUncensoredBeforeSubmit,
     defaultSendOrQueueInput,
     displayStatus,
+    localAuthBlockedReason,
     promptDraft,
     runCopyCommand,
     dismissBottomAttachmentFailures,
@@ -880,7 +896,7 @@ function EmbeddedThreadChatWithComposer({
     submitModeKind: submitMode.kind,
   });
   const handleModifierSubmit = useCallback(() => {
-    if (!canSubmitModifierShortcut) {
+    if (!canSubmitModifierShortcut || localAuthBlockedReason !== null) {
       return;
     }
 
@@ -932,6 +948,7 @@ function EmbeddedThreadChatWithComposer({
     currentPromptDraft,
     currentPromptDraftInput,
     executionRequestFields,
+    localAuthBlockedReason,
     promptDraft,
     queuedMessages,
     sendQueuedMessageById,
@@ -1527,6 +1544,8 @@ function EmbeddedThreadChatWithComposer({
         )}
         <PromptDraftContextsContext.Provider value={currentPromptDraft.contexts}>
         <FollowUpPromptBox
+          header={localAuthHeader}
+          submitBlockedReason={localAuthBlockedReason}
           threadProviderId={
             isCloud ||
             (canPickLocalModel &&

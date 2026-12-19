@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 212
+
+Save files straight to cloud storage (2026-12-19)
+
+### Changes
+
+- On paid plans, a file's preview gets a Save button that downloads it or keeps it in your cloud storage.
+- Localhost links open in the built-in browser, where paid plans get a Publish button that puts your app online.
+- On Windows, if Claude Code is missing, one button in the chat installs it and signs you in.
+- A0 Lite, a small terminal agent, runs in Local and Cloud threads, and OpenCode brings your sign-ins and models to Cloud more reliably.
+- Security fixes.
+
 ## 211
 
 Publish a website from its chat (2026-12-19)

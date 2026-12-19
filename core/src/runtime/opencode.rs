@@ -211,7 +211,11 @@ pub(crate) async fn list_models(
     let (stdout, _) = tokio::time::timeout(std::time::Duration::from_secs(30), probe)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "OpenCode model list timed out"))?
-        .map_err(|_| io::Error::other("OpenCode model list unavailable"))?;
+        .map_err(|err| {
+            // Fixed category only, never raw agent stderr (#819).
+            eprintln!("OpenCode model list failed ({:?})", err.kind());
+            io::Error::other("OpenCode model list unavailable")
+        })?;
     let models = parse_models(&String::from_utf8_lossy(&stdout));
     if models.is_empty() {
         return Err(io::Error::other("OpenCode model list is empty"));
@@ -249,7 +253,7 @@ fn parse_models(stdout: &str) -> Vec<Model> {
 /// This session starts in the project, so its config can hide a model the account-wide Cloud list shows (#1236).
 const PROJECT_HINT: &str = "Project opencode.json may hide providers.";
 
-fn unavailable_model_message(requested: &str, offered: &[&str]) -> String {
+fn unavailable_model_message(requested: &str, offered: &[&str], project_config: bool) -> String {
     // A Cloud switch adds 189 characters before the cause. The desktop client reads only the first 500 (#1236).
     const LIMIT: usize = 500 - 189;
     let guidance = |setup: &str| {
@@ -258,7 +262,12 @@ fn unavailable_model_message(requested: &str, offered: &[&str]) -> String {
         } else {
             ""
         };
-        format!(" here.{context} {PROJECT_HINT} {setup}")
+        let project = if project_config {
+            format!(" {PROJECT_HINT}")
+        } else {
+            String::new()
+        };
+        format!(" here.{context}{project} {setup}")
     };
     fn describe<'a>(
         requested: &str,
@@ -334,11 +343,26 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
     let (id, mut session) = cursor::open(handle, "OpenCode").await?;
     let requested = handle.profile.model.as_str();
     if requested != "default" && cursor::option_value(&session, "model") != Some(requested) {
-        let available = choices(&session, "model");
-        if !available.contains(&requested) {
-            return Err(invalid(unavailable_model_message(requested, &available)));
+        let prefixed = (!requested.contains('/')).then(|| format!("opencode/{requested}"));
+        let resolved = {
+            let available = choices(&session, "model");
+            if available.contains(&requested) {
+                requested
+            } else if let Some(candidate) = prefixed.as_deref().filter(|c| available.contains(c)) {
+                candidate
+            } else {
+                let has_project_config = handle.repository.join("opencode.json").is_file()
+                    || handle.repository.join("opencode.jsonc").is_file();
+                return Err(invalid(unavailable_model_message(
+                    requested,
+                    &available,
+                    has_project_config,
+                )));
+            }
+        };
+        if cursor::option_value(&session, "model") != Some(resolved) {
+            session = set(handle, &id, "model", resolved).await?;
         }
-        session = set(handle, &id, "model", requested).await?;
     }
     // Like Local threads, a model without this effort keeps OpenCode's default (ADR 0133).
     let offered = choices(&session, "effort");
@@ -428,11 +452,17 @@ fn unavailable_model_help_fits_the_desktop_switch_error() {
     let long = format!("{}/deepseek-v4-pro", "🚀".repeat(59));
     let other = "deepseek/deepseek-v4-pro";
     let check = |requested: &str, offered: &[&str], expected: &str| {
-        let message = unavailable_model_message(requested, offered);
+        let message = unavailable_model_message(requested, offered, true);
         assert!(189 + message.encode_utf16().count() <= 500, "{message}");
         assert!(message.contains(expected) && message.contains("Project opencode.json"));
         assert!(message.contains("opencode auth login"));
         assert!(message.contains("Settings → Cloud environment"));
+        let without_project = unavailable_model_message(requested, offered, false);
+        assert!(
+            189 + without_project.encode_utf16().count() <= 500,
+            "{without_project}"
+        );
+        assert!(!without_project.contains("Project opencode.json"));
     };
     check(model, &[&long, other], other);
     check(
@@ -441,6 +471,7 @@ fn unavailable_model_help_fits_the_desktop_switch_error() {
         "google",
     );
     check(&long, &[], "…");
+    assert!(unavailable_model_message(model, &[other], false).contains(other));
 }
 
 #[test]
@@ -453,15 +484,16 @@ fn unavailable_model_counts_only_alternatives_that_fit() {
         "a/m", "a/m", "a/n", "b/m", "c/m", "d/m", "e/m", "f/m", "g/m",
     ]);
     assert!(
-        unavailable_model_message("gone/m", &offered)
+        unavailable_model_message("gone/m", &offered, true)
             .ends_with(". Same model via a/m, b/m, c/m, d/m.")
     );
     assert!(
-        unavailable_model_message("gone/x", &offered)
+        unavailable_model_message("gone/x", &offered, true)
             .ends_with(". Try models on a, b, c, d, e, f.")
     );
     assert!(
-        unavailable_model_message("gone/m", &[&long[0], "a/n"]).ends_with(". Try models on a.")
+        unavailable_model_message("gone/m", &[&long[0], "a/n"], true)
+            .ends_with(". Try models on a.")
     );
 }
 
@@ -470,8 +502,12 @@ fn unavailable_model_suggests_only_ids_a_start_accepts() {
     let too_long = format!("{}/m", "界".repeat(85)); // 257 bytes, 87 UTF-16 units
     let limit = format!("{}ab/m", "界".repeat(84));
     assert!(
-        unavailable_model_message("gone/m", &[&too_long, "bad\x7f/m", "/m", "   /m", &limit])
-            .ends_with(&format!(". Same model via {limit}."))
+        unavailable_model_message(
+            "gone/m",
+            &[&too_long, "bad\x7f/m", "/m", "   /m", &limit],
+            true
+        )
+        .ends_with(&format!(". Same model via {limit}."))
     );
     let bad_model = format!("bad/{}", "界".repeat(85));
     assert!(
@@ -486,13 +522,17 @@ fn unavailable_model_suggests_only_ids_a_start_accepts() {
                 "empty/   ",
                 "/",
                 "p/n"
-            ]
+            ],
+            true
         )
         .ends_with(". Try models on p.")
     );
-    assert!(unavailable_model_message("gone/", &["empty/", "p/n"]).ends_with(". Try models on p."));
     assert!(
-        unavailable_model_message("gone/x", &["/m", "   /m", "empty/", "/"])
+        unavailable_model_message("gone/", &["empty/", "p/n"], true)
+            .ends_with(". Try models on p.")
+    );
+    assert!(
+        unavailable_model_message("gone/x", &["/m", "   /m", "empty/", "/"], true)
             .ends_with("Settings → Cloud environment.")
     );
     assert!(
@@ -501,7 +541,8 @@ fn unavailable_model_suggests_only_ids_a_start_accepts() {
             &[
                 "/deepseek/deepseek-v4-pro",
                 "openrouter/deepseek/deepseek-v4-pro"
-            ]
+            ],
+            true
         )
         .ends_with(". Same model via openrouter/deepseek/deepseek-v4-pro.")
     );

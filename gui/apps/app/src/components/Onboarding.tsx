@@ -7,7 +7,7 @@ import { useNavigate } from "react-router";
 import { deriveProjectNameFromPath } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { ClaudeConnectionButton, useClaudeConnection, useInstallPercent } from "@/components/ClaudeConnection";
+import { cancelPendingClaudeSignIn, ClaudeConnectionButton, useClaudeConnection, useInstallPercent } from "@/components/ClaudeConnection";
 import { openCodexConnection } from "@/components/CodexConnectionPanel";
 import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
 import { onboardingOpenAtom } from "@/lib/popups";
@@ -46,7 +46,7 @@ const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false,
 const STEPS = ["Sign in", "Connect an agent", "Connect GitHub", "Import your work"];
 const STEP_IDS = ["account", "agent", "github", "project"] as const;
 type SetupStepId = (typeof STEP_IDS)[number];
-type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "omp" | "auto" | "repos" | "mac";
+type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "auto" | "repos" | "mac";
 const agentDetail = (id: string) => id.replace(/^acp-/, "").replace(/-agent$/, "") as SetupDetail;
 function track(step: SetupStepId, action: "viewed" | "started" | "done" | "skipped" | "closed" | "detected", detail: SetupDetail | null = null, agents?: SetupDetail[]) {
   void fetchWithAppSurface("/api/v1/cloudroom/setup-step", {
@@ -97,7 +97,7 @@ export function useSetupProgress() {
   const agents = { claude: claude.data?.state === "connected", codex: codex.data?.state === "connected", other, otherName: other && provider?.displayName };
   const gitlab = useGitlabConnection(Boolean(accountId) && ready);
   const done = [Boolean(accountId) || ownCore, agents.claude || agents.codex || other !== null, github.data?.state === "connected" || Boolean(gitlab.state?.login && !gitlab.state.expired) || ownCore];
-  return { account, ownCore, ready, offline, agents, codex, github, gitlab, done, complete: done.every(Boolean), checking: account.isPending };
+  return { account, ownCore, ready, offline, agents, claude, codex, github, gitlab, done, complete: done.every(Boolean), checking: account.isPending };
 }
 
 export function Onboarding() {
@@ -158,7 +158,12 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
   const first = done.findIndex((isDone) => !isDone);
   const [picked, setPicked] = useState<number | null>(null);
   const step = picked ?? (first === -1 ? 3 : first);
-  const skip = () => { track(STEP_IDS[step] ?? "project", "closed"); close(); };
+  const cancelPendingClaude = () => {
+    if (progress.claude.data?.state === "waiting" && !progress.claude.data.verification_url) {
+      cancelPendingClaudeSignIn(progress.claude.data.login_id);
+    }
+  };
+  const skip = () => { cancelPendingClaude(); track(STEP_IDS[step] ?? "project", "closed"); close(); };
   const next = () => setPicked(nextStep(done, step));
   const finishAgentStep = () => setPicked(nextStep(done, 1));
   const agentDoneTracked = useRef(false);
@@ -252,6 +257,7 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
                     type="button"
                     disabled={!reachable}
                     onClick={() => {
+                      if (step === 1 && index !== 1) cancelPendingClaude();
                       if (step === 1 && index > 1) void saveShownChoices();
                       setPicked(index);
                     }}
@@ -556,7 +562,7 @@ function OwnCoreDone({ next }: { next: () => void }) {
 
 type Choices = { macAccess: boolean; copyLogins: boolean };
 function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onChoiceShown }: { progress: ReturnType<typeof useSetupProgress>; onDone: (detail: SetupDetail) => void; stamped: boolean; left: number | null; choices: Choices; setChoices: (choices: Choices) => void; onChoiceShown: (kind: "mac" | "logins") => void }) {
-  const { account, agents, codex, ready, offline } = progress;
+  const { account, agents, claude, codex, ready, offline } = progress;
   const defaultAgent = useSystemConfig().data?.generalSettings.defaultProviderId;
   const { localHostId } = useHostDaemon();
   const here = useThisComputer();
@@ -626,8 +632,9 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   });
   const finish = useMutation({
     mutationFn: async () => {
-      // If the user picked another agent while Codex was still installing, cancel the pending sign-in so it never opens a stray tab later.
+      // If the user picked another agent while Codex or Claude was still installing/starting, cancel the pending sign-in so it never opens a stray tab later.
       if (codex.data?.installing_since != null) void sdk.cloudroom.cancelCodexLogin(codex.data.login_id ?? "mac").catch(() => {});
+      if (claude.data?.state === "waiting" && !claude.data.verification_url) cancelPendingClaudeSignIn(claude.data.login_id);
       return saveChoices();
     },
     onSuccess: () => {

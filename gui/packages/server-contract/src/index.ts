@@ -2,6 +2,7 @@ export * from "./api-client.js";
 export * from "./api-types.js";
 export * from "./api/thread-tabs.js";
 export * from "./common.js";
+export * from "./described-plugin.js";
 export * from "./errors.js";
 export * from "./public-api.js";
 export * from "./thread-timeline.js";

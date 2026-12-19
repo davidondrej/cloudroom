@@ -135,7 +135,10 @@ import {
   FAVICON_COLOR_VALUES,
   getFaviconGlyphHref,
 } from "@/lib/favicon-color-preference";
-import { useOpenLinksInAppBrowserPreference } from "@/lib/in-app-browser-link-preference";
+import {
+  useOpenLinksInAppBrowserPreference,
+  type OpenLinksInAppBrowser,
+} from "@/lib/in-app-browser-link-preference";
 import { useRewriteLocalhostLinksPreference } from "@/lib/localhost-link-rewrite-preference";
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
 import {
@@ -222,11 +225,11 @@ interface GeneralSettingsSectionProps {
   onCollapseFinishedTurnsChange: (enabled: boolean) => void;
   onManagedBranchPrefixChange: (prefix: string) => Promise<void> | void;
   onNavigateToThreadAfterCreateChange: (enabled: boolean) => void;
-  onOpenLinksInAppBrowserChange: (enabled: boolean) => void;
+  onOpenLinksInAppBrowserChange: (links: OpenLinksInAppBrowser) => void;
   onRewriteLocalhostLinksChange: (enabled: boolean) => void;
   onRichTextEditingChange: (enabled: boolean) => void;
   onSteerActiveThreadOnEnterChange: (enabled: boolean) => void;
-  openLinksInAppBrowser: boolean;
+  openLinksInAppBrowser: OpenLinksInAppBrowser;
   rewriteLocalhostLinks: boolean;
   richTextEditing: boolean;
   steerActiveThreadOnEnter: boolean;
@@ -643,6 +646,14 @@ export function LocalOpenTargetSettingsSection({
 }
 
 const IN_APP_BROWSER_LINK_SETTING_LABEL = "Open links in the in-app browser";
+const IN_APP_BROWSER_LINK_OPTIONS: {
+  value: OpenLinksInAppBrowser;
+  label: string;
+}[] = [
+  { value: "localhost", label: "Localhost links" },
+  { value: "all", label: "All links" },
+  { value: "none", label: "Never" },
+];
 const REWRITE_LOCALHOST_LINKS_SETTING_LABEL = "Rewrite localhost links";
 const NAVIGATE_TO_THREAD_AFTER_CREATE_SETTING_LABEL =
   "Navigate to threads on creation";
@@ -1007,12 +1018,14 @@ export function GeneralSettingsSection({
           {desktopBrowserAvailable ? (
             <SettingsWithControl
               label={IN_APP_BROWSER_LINK_SETTING_LABEL}
-              description="Open web links inside Cloudroom."
+              description="Other links open in your default browser."
             >
-              <Switch
-                checked={openLinksInAppBrowser}
-                onCheckedChange={onOpenLinksInAppBrowserChange}
-                aria-label={IN_APP_BROWSER_LINK_SETTING_LABEL}
+              <SettingsDropdown
+                label={IN_APP_BROWSER_LINK_SETTING_LABEL}
+                triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+                options={IN_APP_BROWSER_LINK_OPTIONS}
+                selected={openLinksInAppBrowser}
+                onSelect={onOpenLinksInAppBrowserChange}
               />
             </SettingsWithControl>
           ) : null}
@@ -1113,7 +1126,7 @@ export function PrivacySettingsSection({
                 <strong className="font-medium text-foreground">Separate services.</strong>{" "}
                 This switch doesn’t affect data sent for Cloud operations,
                 model billing, computer access, Compute CLI sign-in, shared
-                threads, or files you upload with room-cli storage or deploy.
+                threads, or the sites and files you publish or upload.
                 Short replies that look like refusals, and files checked by
                 room-cli decide, go to AI models that keep nothing. On the
                 logged-in web dashboard, we record which pages, tabs, and

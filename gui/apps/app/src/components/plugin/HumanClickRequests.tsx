@@ -4,6 +4,7 @@
 // This only prints that.
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { DescribedPlugin, DetailRow } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
@@ -16,16 +17,16 @@ import {
 import { appToast } from "@/components/ui/app-toast.js";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import { humanClickRequestsQueryKey } from "@/hooks/queries/query-keys";
-import { PluginRequestPrint, type PluginRequest } from "./PluginPrint";
+import { PluginPrint, PluginPrintDialog } from "./PluginPrint";
 
 interface ClickRequest {
   id: string;
   action: string;
   title: string;
   verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
-  rows: { label: string; value: string }[];
+  rows: DetailRow[];
   /** Plugin installs and updates only. */
-  plugin?: PluginRequest;
+  plugin?: DescribedPlugin;
   askedBy: string | null;
   response: { status: number; body: unknown } | null;
 }
@@ -188,38 +189,31 @@ export function HumanClickRequests() {
   };
   if (shown.plugin !== undefined) {
     return (
-      <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent
-          hideCloseButton
-          data-testid="human-click-request"
-          // Focus lands on the popup, not a button: a key pressed mid-typing must not answer it unread.
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            if (event.currentTarget instanceof HTMLElement)
-              event.currentTarget.focus();
-          }}
-          className="max-w-[424px] gap-0 border-0 bg-transparent shadow-none outline-none focus-visible:outline-none md:p-0"
-        >
-          <PluginRequestPrint
-            key={shown.id}
-            plugin={shown.plugin}
-            verb={shown.verb}
-            pendingVerb={PENDING_VERB[shown.verb]}
-            pending={answer.isPending && answer.variables.approve}
-            answering={answer.isPending}
-            armed={armedId === shown.id}
-            details={[
-              {
-                label: "asked by",
-                value: shown.askedBy ?? "an agent or room-cli",
-              },
-              ...shown.rows,
-            ]}
-            onApprove={approve}
-            onDecline={decline}
-          />
-        </DialogContent>
-      </Dialog>
+      <PluginPrintDialog
+        open
+        onOpenChange={onOpenChange}
+        testId="human-click-request"
+      >
+        <PluginPrint
+          key={shown.id}
+          plugin={shown.plugin}
+          verb={shown.verb}
+          pendingVerb={PENDING_VERB[shown.verb]}
+          pending={answer.isPending && answer.variables.approve}
+          answering={answer.isPending}
+          armed={armedId === shown.id}
+          declineLabel="Decline"
+          details={[
+            {
+              label: "asked by",
+              value: shown.askedBy ?? "an agent or room-cli",
+            },
+            ...shown.rows,
+          ]}
+          onApprove={approve}
+          onDecline={decline}
+        />
+      </PluginPrintDialog>
     );
   }
   return (

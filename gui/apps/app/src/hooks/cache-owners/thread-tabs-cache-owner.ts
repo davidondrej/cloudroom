@@ -19,9 +19,10 @@ export function setCachedThreadTabs(
   queryClient.setQueryData(threadTabsQueryKey(threadId), response);
 }
 
-export function invalidateCachedThreadTabs(
+/** A save was refused, so the cached list is outdated: it goes, or it would close the tab the user just opened. */
+export function reloadCachedThreadTabs(
   queryClient: QueryClient,
   threadId: string,
 ): void {
-  queryClient.invalidateQueries({ queryKey: threadTabsQueryKey(threadId) });
+  void queryClient.resetQueries({ queryKey: threadTabsQueryKey(threadId) });
 }

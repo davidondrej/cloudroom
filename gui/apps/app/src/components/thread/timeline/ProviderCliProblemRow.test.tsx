@@ -1,16 +1,21 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { HostPlatform } from "@cloudroom/domain";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ProviderCliProblemRow,
+  canAutoInstallProviderCli,
   providerCliProblem,
 } from "./ProviderCliProblemRow.js";
 
 const state = vi.hoisted(() => ({
   threadStatus: "error",
+  hostPlatform: "darwin" as HostPlatform | null | undefined,
+  hostsLoading: false,
+  claudeAuthState: "missing" as string | undefined,
   cli: {
     isLoading: false,
     data: undefined as Record<string, unknown> | undefined,
@@ -19,6 +24,7 @@ const state = vi.hoisted(() => ({
 }));
 const mocks = vi.hoisted(() => ({
   autoStart: vi.fn(),
+  startInstall: vi.fn(),
   invalidate: vi.fn(() => Promise.resolve()),
   retry: vi.fn(() => Promise.resolve({})),
 }));
@@ -31,6 +37,15 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
 vi.mock("@/hooks/queries/environment-queries", () => ({
   useEnvironment: () => ({ data: { hostId: "host_1" }, isLoading: false }),
 }));
+vi.mock("@/hooks/queries/host-queries", () => ({
+  useHosts: () => ({
+    isLoading: state.hostsLoading,
+    data:
+      state.hostPlatform === undefined
+        ? undefined
+        : [{ id: "host_1", platform: state.hostPlatform }],
+  }),
+}));
 vi.mock("@/hooks/queries/system-queries", () => ({
   useHostProviderCliStatus: () => state.cli,
 }));
@@ -39,7 +54,15 @@ vi.mock("@/hooks/cache-owners/provider-cli-status-cache-owner", () => ({
   invalidateHostProviderCliStatus: mocks.invalidate,
 }));
 vi.mock("@/components/ClaudeConnection", () => ({
+  ClaudeInlineSignIn: ({ onContinue }: { onContinue?: () => void }) => (
+    <button type="button" onClick={onContinue}>
+      Sign in with Claude
+    </button>
+  ),
   InstallProgress: () => null,
+  useClaudeConnection: () => ({
+    data: state.claudeAuthState ? { state: state.claudeAuthState } : undefined,
+  }),
   useTicking: () => 0,
 }));
 vi.mock("@/components/provider-cli/provider-cli-install-store", () => ({
@@ -55,7 +78,7 @@ vi.mock("@/components/provider-cli/provider-cli-install", async (load) => ({
     failuresByJobKey: new Map(),
     runningJob: null,
     runningJobKey: null,
-    startInstall: vi.fn(),
+    startInstall: mocks.startInstall,
   }),
 }));
 vi.mock("@/lib/sdk", () => ({ sdk: { threads: { retry: mocks.retry } } }));
@@ -149,6 +172,9 @@ describe("ProviderCliProblemRow for a too-old CLI", () => {
     vi.clearAllMocks();
     mocks.invalidate.mockImplementation(() => Promise.resolve());
     state.threadStatus = "error";
+    state.hostPlatform = "darwin";
+    state.hostsLoading = false;
+    state.claudeAuthState = "missing";
     state.cli = { isLoading: false, data: claudeStatus(true) };
     state.busyJobKeys = new Set();
   });
@@ -202,5 +228,103 @@ describe("ProviderCliProblemRow for a too-old CLI", () => {
       screen.getByText("Claude Code couldn't be updated automatically"),
     ).toBeTruthy();
     expect(screen.getByText(`${OUTDATED} Then click Retry.`)).toBeTruthy();
+  });
+});
+
+const MISSING_CLAUDE =
+  "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), then restart Cloudroom.";
+
+function missingClaudeStatus() {
+  return {
+    "claude-code": {
+      displayName: "Claude Code",
+      executableName: "claude",
+      executablePath: null,
+      installed: false,
+      installSource: null,
+      currentVersion: null,
+      latestVersion: "2.1.317",
+      minimumSupportedVersion: "2.1.280",
+      needsUpdate: false,
+      versionUnsupported: false,
+      installAction: { kind: "install", label: "Install", command: "irm https://claude.ai/install.ps1 | iex" },
+    },
+  };
+}
+
+describe("ProviderCliProblemRow Windows fail-closed Claude install guard", () => {
+  afterEach(cleanup);
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.invalidate.mockImplementation(() => Promise.resolve());
+    state.threadStatus = "error";
+    state.hostsLoading = false;
+    state.claudeAuthState = "missing";
+    state.cli = { isLoading: false, data: missingClaudeStatus() };
+    state.busyJobKeys = new Set();
+  });
+
+  it("only allows auto-install for missing Claude on confirmed non-Windows platforms", () => {
+    expect(canAutoInstallProviderCli("claude-code", "install", "win32")).toBe(false);
+    expect(canAutoInstallProviderCli("claude-code", "install", "unknown")).toBe(false);
+    expect(canAutoInstallProviderCli("claude-code", "install", undefined)).toBe(false);
+    expect(canAutoInstallProviderCli("claude-code", "install", "darwin")).toBe(true);
+    expect(canAutoInstallProviderCli("claude-code", "install", "linux")).toBe(true);
+    expect(canAutoInstallProviderCli("claude-code", "install", "wsl")).toBe(true);
+    expect(canAutoInstallProviderCli("claude-code", "update", "win32")).toBe(true);
+  });
+
+  it("never auto-installs Claude on Windows and requires clicking Install & Connect", async () => {
+    state.hostPlatform = "win32";
+    const missingRow = () => (
+      <ProviderCliProblemRow
+        threadId="thr_1"
+        problem={providerCliProblem(MISSING_CLAUDE)!}
+        detail={MISSING_CLAUDE}
+      />
+    );
+    const view = render(missingRow(), { wrapper: Wrapper });
+    await act(async () => {});
+
+    expect(mocks.autoStart).not.toHaveBeenCalled();
+    const button = screen.getByRole("button", { name: "Install & Connect" });
+    fireEvent.click(button);
+    expect(mocks.startInstall).toHaveBeenCalledTimes(1);
+
+    // After install finishes while still signed out, show inline sign-in instead of retrying into auth error.
+    state.cli = { isLoading: false, data: claudeStatus(false) };
+    view.rerender(missingRow());
+    await act(async () => {});
+    expect(mocks.retry).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Sign in with Claude" })).toBeTruthy();
+  });
+
+  it("fails closed when host platform is unknown or still loading", async () => {
+    state.hostPlatform = "unknown";
+    render(
+      <ProviderCliProblemRow
+        threadId="thr_1"
+        problem={providerCliProblem(MISSING_CLAUDE)!}
+        detail={MISSING_CLAUDE}
+      />,
+      { wrapper: Wrapper },
+    );
+    await act(async () => {});
+    expect(mocks.autoStart).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Install & Connect" })).toBeTruthy();
+  });
+
+  it("keeps auto-installing missing Claude on confirmed macOS hosts", async () => {
+    state.hostPlatform = "darwin";
+    render(
+      <ProviderCliProblemRow
+        threadId="thr_1"
+        problem={providerCliProblem(MISSING_CLAUDE)!}
+        detail={MISSING_CLAUDE}
+      />,
+      { wrapper: Wrapper },
+    );
+    await act(async () => {});
+    expect(mocks.autoStart).toHaveBeenCalledTimes(1);
   });
 });

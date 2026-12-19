@@ -4900,6 +4900,72 @@ describe("PromptBoxInternal command typeahead submit", () => {
 
     expect(onSubmit).not.toHaveBeenCalled();
   });
+
+  it("auto-chips /swarm on Space only outside quotes, code, and blockquotes", async () => {
+    const swarmSuggestion: ProviderCommandSuggestion = {
+      kind: "command",
+      name: "swarm",
+      source: "command",
+      origin: "builtin",
+      description: "Run a team of agents on one task",
+      argumentHint: "<task>",
+      pluginId: "swarm",
+    };
+
+    for (const ignored of [
+      'Explain "run /swarm',
+      "Explain `run /swarm",
+      "```\n/swarm",
+      "> /swarm",
+    ]) {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await openCommandMenu(promptBoxRef, ignored, "swarm");
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions ?? []).toEqual([]);
+      cleanup();
+    }
+
+    // Inside a Tiptap blockquote node.
+    {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await focusPromptEnd(promptBoxRef);
+      const editor = getPromptEditorElement();
+      await act(async () => {
+        fireEvent.paste(editor, {
+          clipboardData: {
+            getData: (type: string) =>
+              type === "text/html" ? "<blockquote><p>/swarm</p></blockquote>" : "/swarm",
+            files: [],
+            items: [],
+            types: ["text/html", "text/plain"],
+          },
+        });
+      });
+      await act(async () => {});
+      await act(async () => {
+        fireEvent.keyDown(editor, { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions ?? []).toEqual([]);
+      cleanup();
+    }
+
+    for (const intentional of ["/swarm", "run /swarm", "don't skip /swarm"]) {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await openCommandMenu(promptBoxRef, intentional, "swarm");
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions).toMatchObject([
+        { resource: { kind: "command", name: "swarm", origin: "builtin" } },
+      ]);
+      cleanup();
+    }
+  });
 });
 
 describe("PromptBoxInternal reasoning commands", () => {

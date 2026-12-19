@@ -903,6 +903,14 @@
     "room-plugin-pdf-preview#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
+    // It bundles the A0 Lite plugin Core also uses.
+    "room-plugin-provider-a0lite#topo": {
+      "dependsOn": ["^topo"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/../core/src/runtime/a0lite.py"]
+    },
+    "room-plugin-provider-a0lite#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
     "room-plugin-provider-acp#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },

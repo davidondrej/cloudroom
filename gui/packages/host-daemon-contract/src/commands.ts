@@ -681,6 +681,16 @@ const environmentHookRunCommandSchema = z
   })
   .strict();
 
+const hostRunScriptCommandSchema = z
+  .object({
+    type: z.literal("host.run_script"),
+    /** One of the server's own Node scripts, never text from a request. It must run no project code: it runs outside
+     *  every sandbox, and sandboxed agents can write projects. */
+    script: z.string().min(1),
+    timeoutMs: z.number().int().positive().max(MAX_NODE_TIMER_DELAY_MS),
+  })
+  .strict();
+
 const environmentHookCancelCommandSchema = z
   .object({
     type: z.literal("environment.hook.cancel"),
@@ -1249,6 +1259,8 @@ const pathListResultSchema = z.object({
 
 const hostPathMutationResultSchema = z.object({ ok: z.literal(true) }).strict();
 
+const hostRunScriptResultSchema = z.object({ stdout: z.string() }).strict();
+
 const pluginHostCallResultSchema = z
   .object({ output: jsonValueSchema })
   .strict();
@@ -1802,6 +1814,15 @@ export const hostDaemonCommandRegistry = {
     type: "host.pick_folder",
     schema: hostPickFolderCommandSchema,
     resultSchema: pickFolderResponseSchema,
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "host.run_script": defineHostDaemonCommandDescriptor({
+    type: "host.run_script",
+    schema: hostRunScriptCommandSchema,
+    resultSchema: hostRunScriptResultSchema,
     transport: "onlineRpc",
     retryable: false,
     flushEventsBeforeResult: false,

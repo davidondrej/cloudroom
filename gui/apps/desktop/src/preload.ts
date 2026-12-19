@@ -75,6 +75,7 @@ import {
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_WITHOUT_FOCUS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
   ROOM_DESKTOP_BROWSER_STATE_CHANNEL,
+  ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL,
   ROOM_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL,
@@ -341,6 +342,9 @@ const roomBrowserApi: RoomDesktopBrowserApi = {
   },
   onSnapshot(listener): RoomDesktopBrowserUnsubscribe {
     return addListener(browserSnapshotListeners, listener);
+  },
+  async captureStill(tabId) {
+    return z.string().nullable().parse(await ipcRenderer.invoke(ROOM_DESKTOP_BROWSER_STILL_CHANNEL, { tabId }));
   },
   findInPage(request): void {
     ipcRenderer.send(ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL, request);

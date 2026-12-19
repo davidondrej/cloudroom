@@ -22,13 +22,19 @@ import {
   pluginIdSchema,
 } from "@cloudroom/domain";
 import {
-  CURATED_PLUGIN_MARKETPLACE_NAME,
+  catalogPluginRows,
+  describedPlugin,
+  detailRows as rows,
+  listedPluginSource,
   pluginCatalogInstallRequestSchema,
   pluginInstallRequestSchema,
   registrySkillInstallRequestSchema,
+  shortVersion,
+  type DescribedPlugin,
+  type DetailRow,
   type PluginCatalogInstallPlan,
-  type PluginCatalogResolvedSource,
   type PluginSourceSelection,
+  type PluginWords,
 } from "@cloudroom/server-contract";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -75,30 +81,11 @@ const TOO_MANY_MESSAGE =
 type Status = "waiting" | "running" | "done" | "declined" | "expired";
 type ClickRequestAction = HumanClickAction | "teleport-local";
 
-interface Row {
-  label: string;
-  value: string;
-}
-
-/**
- * What the popup says first about a plugin. The name, description and icon are its author's own words.
- * The rest is worked out here, and `rows` stays the full account.
- */
-interface DescribedPlugin {
-  name: string;
-  what: string | null;
-  icon: string | null;
-  iconUrl: string | null;
-  source: string;
-  /** null: the user already installed it. A local folder says false, so its own description can't claim a review. */
-  reviewed: boolean | null;
-}
-
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
   verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
-  rows: Row[];
+  rows: DetailRow[];
   /** Plugin installs and updates only. */
   plugin?: DescribedPlugin;
   /** The checked request a click runs, never the asker's raw path or body. */
@@ -174,71 +161,8 @@ export function assertHumanClick(context: HumanClickReader): void {
   }
 }
 
-const rows = (pairs: Array<[string, string | undefined | null]>): Row[] =>
-  pairs.flatMap(([label, value]) => (value ? [{ label, value }] : []));
-
-function sourceRows(source: PluginCatalogResolvedSource): Row[] {
-  return source.kind === "npm"
-    ? rows([
-        ["npm package", source.package],
-        ["version", source.resolvedVersion ?? source.range ?? source.tag],
-        ["registry", source.registry],
-        ["not resolved", source.unresolvedReason],
-      ])
-    : rows([
-        ["repository", source.url],
-        ["subdirectory", source.subdir],
-        ["ref", source.ref ?? source.range],
-        ["tag", source.resolvedTag],
-        ["commit", source.resolvedCommit],
-        ["not resolved", source.unresolvedReason],
-      ]);
-}
-
-interface AuthorWords {
-  name: string;
-  description?: string | null;
-  icon?: string | null;
-  iconUrl?: string | null;
-}
-
-/** An author's text on one line, without hidden characters or ones that reorder it. */
-function authorText(value: string, max: number): string {
-  const text = [
-    ...value
-      .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\s]+/gu, " ")
-      .trim(),
-  ];
-  return text.length > max
-    ? `${text
-        .slice(0, max - 1)
-        .join("")
-        .trimEnd()}…`
-    : text.join("");
-}
-
-function describedPlugin(
-  words: AuthorWords,
-  source: string,
-  reviewed: boolean | null,
-): DescribedPlugin {
-  const description = authorText(words.description ?? "", 400);
-  return {
-    name: authorText(words.name, 60) || "Unnamed plugin",
-    // The popup has room for one sentence.
-    what: (/^.+?\.(?=\s|$)/u.exec(description)?.[0] ?? description) || null,
-    icon: words.icon ?? null,
-    iconUrl: words.iconUrl ?? null,
-    source,
-    reviewed,
-  };
-}
-
-const shortVersion = (version: string): string =>
-  /^[0-9a-f]{12,}$/iu.test(version) ? version.slice(0, 7) : version;
-
 /** What a folder's manifest says. A folder that is no plugin keeps its folder name: the install then says what is wrong. */
-async function folderWords(folder: string): Promise<AuthorWords> {
+async function folderWords(folder: string): Promise<PluginWords> {
   try {
     const manifest = await readPluginManifest(folder);
     const { compactIcon } = await loadPluginBrandingAssets(
@@ -318,25 +242,9 @@ async function catalogPlugin(
     // Only a one-color icon can be printed.
     iconUrl: listing?.iconTinted ? listing.iconUrl : null,
   };
-  if (plan.kind === "bundled") {
-    return describedPlugin(words, "bundled with Cloudroom", true);
-  }
-  const { resolvedSource } = plan;
-  const version =
-    resolvedSource.kind === "git"
-      ? resolvedSource.resolvedCommit
-      : resolvedSource.resolvedVersion;
-  return describedPlugin(
-    words,
-    [
-      `by ${authorText(plan.author.name, 40)}`,
-      ...(version === undefined ? [] : [shortVersion(version)]),
-      ...(plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME
-        ? []
-        : [authorText(plan.marketplaceDisplayName, 40)]),
-    ].join(" · "),
-    false,
-  );
+  return plan.kind === "bundled"
+    ? describedPlugin(words, "bundled with Cloudroom", true)
+    : describedPlugin(words, listedPluginSource(plan), false);
 }
 
 interface HumanClickServices {
@@ -460,13 +368,7 @@ async function describe(
       return {
         title: "Install this plugin?",
         verb: "Install",
-        rows: rows([
-          ["plugin", plan.displayName],
-          ["catalog entry", plan.entryId],
-          ["marketplace", "bundled with Cloudroom"],
-          ["reviewed", "by Cloudroom"],
-          ["source", plan.source],
-        ]),
+        rows: catalogPluginRows(plan),
         plugin: await catalogPlugin(plan, catalog),
         path,
         body: input.data,
@@ -477,28 +379,10 @@ async function describe(
     if (unresolved !== undefined) {
       throw new Error(`the listed source could not be resolved: ${unresolved}`);
     }
-    // Only bundled plugins are reviewed. Anyone can publish to Cloudroom's own catalog (room-cli plugin publish).
     return {
       title: "Install this plugin?",
       verb: "Install",
-      rows: [
-        ...rows([
-          ["plugin", plan.displayName],
-          ["catalog entry", plan.entryId],
-          [
-            "marketplace",
-            `${plan.marketplaceDisplayName} (${plan.marketplace})`,
-          ],
-          [
-            "reviewed",
-            plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME
-              ? "no: anyone can list a plugin in this catalog"
-              : "no: a third-party marketplace",
-          ],
-          ["author", plan.author.name],
-        ]),
-        ...sourceRows(plan.resolvedSource),
-      ],
+      rows: catalogPluginRows(plan),
       plugin: await catalogPlugin(plan, catalog),
       path,
       // The marketplace and the exact commit or version shown here are the ones installed: a change is refused.

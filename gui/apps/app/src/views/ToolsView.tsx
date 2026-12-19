@@ -24,10 +24,7 @@ import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
 } from "@/components/dialogs/ConfirmDeleteDialog";
-import {
-  AddPluginDialog,
-  addPluginInitialFromEntry,
-} from "@/components/plugin/management/AddPluginDialog";
+import { AddPluginDialog } from "@/components/plugin/management/AddPluginDialog";
 import {
   ResourceListState,
   useResourceRouteLabel,
@@ -407,7 +404,7 @@ function PluginListing({ pluginId }: { pluginId: string }) {
           {/* Once installed, the Plugins page redirects to the plugin's page in Settings. */}
           <AddPluginDialog
             open={installOpen}
-            initial={addPluginInitialFromEntry(entry)}
+            initial={entry}
             onOpenChange={setInstallOpen}
           />
         </ScrollableResourcePage>

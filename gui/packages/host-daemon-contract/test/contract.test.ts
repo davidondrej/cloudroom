@@ -254,6 +254,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
     truncated: false,
   },
   "host.mkdir": { ok: true },
+  "host.run_script": { stdout: '{"ok":true}\n' },
   "claude.setup_token": { state: "running", url: null, token: null, screen: [] },
   "host.move_path": { ok: true },
   "host.remove_path": { ok: true },

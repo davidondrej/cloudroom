@@ -11,7 +11,9 @@ import type {
   StandardSchemaV1InferOutput,
 } from "@cloudroom/plugin-sdk";
 
-const RESULT_MAX_BYTES = 8 * 1024 * 1024;
+const MAX_HOST_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const DEFAULT_WATCH_DEBOUNCE_MS = 75;
+const DEFAULT_WATCH_MAX_WAIT_MS = 500;
 
 type HostMethodName<Contract extends PluginRpcContract> = keyof Contract &
   string;
@@ -63,37 +65,159 @@ export interface ExperimentalHostEntryHarness<
   experimental_dispose(): Promise<void>;
 }
 
-async function validate<Schema extends StandardSchemaV1>(
+interface HostHarnessState<
+  Contract extends PluginRpcContract,
+  Signals extends ExperimentalHostSignals,
+> {
+  readonly entry: ExperimentalHostEntry<Contract, Signals>;
+  readonly options: ExperimentalCreateHostEntryHarnessOptions;
+  readonly paths: { readonly dataDir: string; readonly tempDir: string };
+  readonly lifecycle: AbortController;
+  readonly inFlightCalls: Set<AbortController>;
+  readonly signals: Array<{ signal: string; payload: unknown }>;
+  readonly watchers: Set<ExperimentalHostWatchSubscription>;
+  readonly leases: Set<ExperimentalHostWorkerLease>;
+  disposeTask: Promise<void> | null;
+}
+
+async function parseStandardSchema<Schema extends StandardSchemaV1>(
   schema: Schema,
   value: unknown,
 ): Promise<StandardSchemaV1InferOutput<Schema>> {
-  const result = await schema["~standard"].validate(value);
-  if (result.issues !== undefined) {
-    throw new Error(result.issues.map((issue) => issue.message).join("; "));
+  const outcome = await schema["~standard"].validate(value);
+  if (outcome.issues !== undefined) {
+    throw new Error(outcome.issues.map((issue) => issue.message).join("; "));
   }
-  return result.value;
+  return outcome.value;
 }
 
-function normalizeJson<Value>(value: Value, label: string): Value {
-  let serialized: string | undefined;
+function roundTripTransportValue<Value>(value: Value, label: string): Value {
+  let encoded: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    encoded = JSON.stringify(value);
   } catch {
-    serialized = undefined;
+    encoded = undefined;
   }
-  if (serialized === undefined) {
+  if (encoded === undefined) {
     throw new Error(`${label} is not JSON-serializable`);
   }
-  if (Buffer.byteLength(serialized) > RESULT_MAX_BYTES) {
-    throw new Error(`${label} exceeds ${RESULT_MAX_BYTES} bytes`);
+  if (Buffer.byteLength(encoded) > MAX_HOST_PAYLOAD_BYTES) {
+    throw new Error(`${label} exceeds ${MAX_HOST_PAYLOAD_BYTES} bytes`);
   }
-  return JSON.parse(serialized) as Value;
+  return JSON.parse(encoded) as Value;
+}
+
+async function validateThroughWire<Schema extends StandardSchemaV1>(
+  schema: Schema,
+  value: unknown,
+  label: string,
+): Promise<StandardSchemaV1InferOutput<Schema>> {
+  const beforeWire = await parseStandardSchema(schema, value);
+  const acrossWire = roundTripTransportValue(beforeWire, label);
+  return parseStandardSchema(schema, acrossWire);
+}
+
+function bindCallAbortController(
+  lifecycleSignal: AbortSignal,
+  callerSignal: AbortSignal | undefined,
+): { controller: AbortController; detach: () => void } {
+  const controller = new AbortController();
+  const triggerAbort = (): void => controller.abort();
+  lifecycleSignal.addEventListener("abort", triggerAbort, { once: true });
+  callerSignal?.addEventListener("abort", triggerAbort, { once: true });
+  if (lifecycleSignal.aborted || callerSignal?.aborted === true) {
+    controller.abort();
+  }
+  return {
+    controller,
+    detach() {
+      lifecycleSignal.removeEventListener("abort", triggerAbort);
+      callerSignal?.removeEventListener("abort", triggerAbort);
+    },
+  };
+}
+
+function createHostCallContext<
+  Contract extends PluginRpcContract,
+  Signals extends ExperimentalHostSignals,
+>(
+  state: HostHarnessState<Contract, Signals>,
+  callSignal: AbortSignal,
+  isCallActive: () => boolean,
+) {
+  return {
+    signal: callSignal,
+    lifecycle: { signal: state.lifecycle.signal },
+    experimental_paths: state.paths,
+    async experimental_emitSignal<SignalName extends HostSignalName<Signals>>(
+      signalName: SignalName,
+      payload: StandardSchemaV1InferInput<Signals[SignalName]["payload"]>,
+    ) {
+      const descriptor = state.entry.experimental_signals?.[signalName];
+      if (descriptor === undefined) {
+        throw new Error(`unknown host signal "${String(signalName)}"`);
+      }
+      const delivered = await validateThroughWire(
+        descriptor.payload,
+        payload,
+        `host signal ${String(signalName)}`,
+      );
+      state.signals.push({ signal: String(signalName), payload: delivered });
+    },
+    async experimental_watch(
+      watchOptions: ExperimentalHostWatchOptions,
+      listener: ExperimentalHostWatchListener,
+    ) {
+      if (state.lifecycle.signal.aborted) {
+        throw new Error("host entry harness is disposed");
+      }
+      const resolved: ExperimentalHostWatchOptions = {
+        rootPath: watchOptions.rootPath,
+        ignoredPaths: watchOptions.ignoredPaths ?? [],
+        debounceMs: watchOptions.debounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS,
+        maxWaitMs: watchOptions.maxWaitMs ?? DEFAULT_WATCH_MAX_WAIT_MS,
+      };
+      const inner = await (state.options.experimental_watch?.(
+        resolved,
+        listener,
+      ) ?? { dispose: async () => undefined });
+      let closed = false;
+      const handle: ExperimentalHostWatchSubscription = {
+        async dispose() {
+          if (closed) return;
+          closed = true;
+          state.watchers.delete(handle);
+          await inner.dispose();
+        },
+      };
+      state.watchers.add(handle);
+      return handle;
+    },
+    experimental_retainWorker(): ExperimentalHostWorkerLease {
+      if (
+        !isCallActive() ||
+        callSignal.aborted ||
+        state.lifecycle.signal.aborted
+      ) {
+        throw new Error("host call context is no longer active");
+      }
+      let released = false;
+      const lease: ExperimentalHostWorkerLease = {
+        async dispose() {
+          if (released) return;
+          released = true;
+          state.leases.delete(lease);
+        },
+      };
+      state.leases.add(lease);
+      return lease;
+    },
+  };
 }
 
 /**
- * Test one host entry in-process with the same validation, JSON transport,
- * cancellation, lifecycle, and output-size boundaries as the daemon worker.
- * Process crashes remain an integration concern for PluginHostManager tests.
+ * In-process harness for testing a plugin host entry across daemon-equivalent
+ * schema validation, JSON transport, abort propagation, and disposal checks.
  */
 export function experimental_createHostEntryHarness<
   Contract extends PluginRpcContract,
@@ -102,156 +226,91 @@ export function experimental_createHostEntryHarness<
   entry: ExperimentalHostEntry<Contract, Signals>,
   harnessOptions: ExperimentalCreateHostEntryHarnessOptions = {},
 ): ExperimentalHostEntryHarness<Contract, Signals> {
-  const lifecycleController = new AbortController();
-  const activeCalls = new Set<AbortController>();
-  const capturedSignals: Array<{ signal: string; payload: unknown }> = [];
-  const watchSubscriptions = new Set<ExperimentalHostWatchSubscription>();
-  const retainedWorkerLeases = new Set<ExperimentalHostWorkerLease>();
-  const paths = harnessOptions.experimental_paths ?? {
-    dataDir: "/test/plugin-data",
-    tempDir: "/test/plugin-temp",
+  const state: HostHarnessState<Contract, Signals> = {
+    entry,
+    options: harnessOptions,
+    paths: harnessOptions.experimental_paths ?? {
+      dataDir: "/test/plugin-data",
+      tempDir: "/test/plugin-temp",
+    },
+    lifecycle: new AbortController(),
+    inFlightCalls: new Set(),
+    signals: [],
+    watchers: new Set(),
+    leases: new Set(),
+    disposeTask: null,
   };
-  let disposePromise: Promise<void> | null = null;
 
   return {
     get experimental_lifecycleSignal() {
-      return lifecycleController.signal;
+      return state.lifecycle.signal;
     },
 
     async experimental_call(methodName, input, options = {}) {
-      if (disposePromise !== null) {
+      if (state.disposeTask !== null) {
         throw new Error("host entry harness is disposed");
       }
-      const method = entry.contract[methodName];
-      const handler = entry.handlers[methodName];
-      if (method === undefined || handler === undefined) {
+      const methodContract = state.entry.contract[methodName];
+      const handler = state.entry.handlers[methodName];
+      if (methodContract === undefined || handler === undefined) {
         throw new Error(`unknown host method "${String(methodName)}"`);
       }
 
-      const controller = new AbortController();
-      activeCalls.add(controller);
-      const abort = (): void => controller.abort();
-      lifecycleController.signal.addEventListener("abort", abort, {
-        once: true,
-      });
-      options.signal?.addEventListener("abort", abort, { once: true });
-      if (
-        lifecycleController.signal.aborted ||
-        options.signal?.aborted === true
-      ) {
-        controller.abort();
-      }
-
-      let contextOpen = true;
+      const { controller, detach } = bindCallAbortController(
+        state.lifecycle.signal,
+        options.signal,
+      );
+      state.inFlightCalls.add(controller);
+      let open = true;
       try {
-        const serverInput = await validate(method.input, input);
-        const workerInput = await validate(
-          method.input,
-          normalizeJson(serverInput, `host input for ${methodName}`),
+        const wireInput = await validateThroughWire(
+          methodContract.input,
+          input,
+          `host input for ${methodName}`,
         );
-        const rawOutput = await handler(workerInput, {
-          signal: controller.signal,
-          lifecycle: { signal: lifecycleController.signal },
-          experimental_paths: paths,
-          async experimental_emitSignal(signalName, payload) {
-            const descriptor = entry.experimental_signals?.[signalName];
-            if (descriptor === undefined) {
-              throw new Error(`unknown host signal "${String(signalName)}"`);
-            }
-            const workerPayload = await validate(descriptor.payload, payload);
-            const serverPayload = await validate(
-              descriptor.payload,
-              normalizeJson(workerPayload, `host signal ${String(signalName)}`),
-            );
-            capturedSignals.push({
-              signal: String(signalName),
-              payload: serverPayload,
-            });
-          },
-          async experimental_watch(watchOptions, listener) {
-            if (lifecycleController.signal.aborted) {
-              throw new Error("host entry harness is disposed");
-            }
-            const resolvedWatchOptions: ExperimentalHostWatchOptions = {
-              rootPath: watchOptions.rootPath,
-              ignoredPaths: watchOptions.ignoredPaths ?? [],
-              debounceMs: watchOptions.debounceMs ?? 75,
-              maxWaitMs: watchOptions.maxWaitMs ?? 500,
-            };
-            const underlying = await (harnessOptions.experimental_watch?.(
-              resolvedWatchOptions,
-              listener,
-            ) ?? { dispose: async () => undefined });
-            let disposed = false;
-            const subscription: ExperimentalHostWatchSubscription = {
-              async dispose() {
-                if (disposed) return;
-                disposed = true;
-                watchSubscriptions.delete(subscription);
-                await underlying.dispose();
-              },
-            };
-            watchSubscriptions.add(subscription);
-            return subscription;
-          },
-          experimental_retainWorker() {
-            if (
-              !contextOpen ||
-              controller.signal.aborted ||
-              lifecycleController.signal.aborted
-            ) {
-              throw new Error("host call context is no longer active");
-            }
-            let disposed = false;
-            const lease: ExperimentalHostWorkerLease = {
-              async dispose() {
-                if (disposed) return;
-                disposed = true;
-                retainedWorkerLeases.delete(lease);
-              },
-            };
-            retainedWorkerLeases.add(lease);
-            return lease;
-          },
-        });
-        const workerOutput = await validate(method.output, rawOutput);
-        return await validate(
-          method.output,
-          normalizeJson(workerOutput, `host output for ${methodName}`),
+        const context = createHostCallContext(
+          state,
+          controller.signal,
+          () => open,
+        );
+        const rawOutput = await handler(wireInput, context);
+        return await validateThroughWire(
+          methodContract.output,
+          rawOutput,
+          `host output for ${methodName}`,
         );
       } finally {
-        // Retaining a worker must be an explicit decision made by an active
-        // handler, not by work that escaped the request.
-        contextOpen = false;
-        activeCalls.delete(controller);
-        lifecycleController.signal.removeEventListener("abort", abort);
-        options.signal?.removeEventListener("abort", abort);
+        open = false;
+        state.inFlightCalls.delete(controller);
+        detach();
       }
     },
 
     experimental_getSignals() {
-      return capturedSignals as ExperimentalHostHarnessSignal<Signals>[];
+      return state.signals as ExperimentalHostHarnessSignal<Signals>[];
     },
 
     experimental_getRetainedWorkerLeaseCount() {
-      return retainedWorkerLeases.size;
+      return state.leases.size;
     },
 
     experimental_dispose() {
-      disposePromise ??= (async () => {
-        lifecycleController.abort();
-        for (const call of activeCalls) call.abort();
-        activeCalls.clear();
-        await Promise.all(
-          [...watchSubscriptions].map((subscription) => subscription.dispose()),
-        );
-        try {
-          await entry.dispose?.();
-        } finally {
-          retainedWorkerLeases.clear();
-        }
-      })();
-      return disposePromise;
+      if (state.disposeTask === null) {
+        state.disposeTask = (async () => {
+          state.lifecycle.abort();
+          for (const active of state.inFlightCalls) active.abort();
+          state.inFlightCalls.clear();
+          await Promise.all(
+            [...state.watchers].map((watcher) => watcher.dispose()),
+          );
+          try {
+            await state.entry.dispose?.();
+          } finally {
+            state.leases.clear();
+          }
+        })();
+      }
+      return state.disposeTask;
     },
   };
 }

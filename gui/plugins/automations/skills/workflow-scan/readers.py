@@ -164,11 +164,27 @@ def max_readers():
         return None
 
 
+def verify_cloud_reader(provider):
+    """Fail fast before spawning Cloud readers when the chosen agent has no Cloud login (never silently switch plans)."""
+    sub = {"claude-code": "claude", "codex": "codex"}.get(provider)
+    if not sub:
+        return
+    try:
+        state = room("cloud", sub, "status").get("state")
+    except (subprocess.CalledProcessError, ValueError, AttributeError):
+        return
+    if state in ("missing", "expired", "error", "waiting"):
+        name = "Claude Code" if provider == "claude-code" else "Codex"
+        detail = "sign-in is still in progress" if state == "waiting" else "is not connected in Cloud"
+        sys.exit(f"{name} {detail}. Finish connecting {name} in Settings → Agents (or use a connected Cloud provider), then run again.")
+
+
 def spawn(d, provider, model):
     started = os.path.exists(os.path.join(d, "readers.json"))
     state = load(d) if started else {"provider": provider, "model": model, "readers": {}, "all": [],
                                      "prompt": os.environ.get("SCAN_READER_PROMPT"), "title": os.environ.get("SCAN_TITLE"),
                                      "reasoning": os.environ.get("SCAN_READER_REASONING"), "wave": on_vps()}
+    verify_cloud_reader(state["provider"])
     paths = sorted(glob.glob(os.path.join(d, "slices", "slice-*.txt")))
     cap = max_readers()
     if cap is not None and len(paths) > cap:  # the lead skipped --max-readers: start none rather than spend Free's threads

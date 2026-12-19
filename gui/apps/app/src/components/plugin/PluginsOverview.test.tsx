@@ -372,9 +372,9 @@ describe("PluginsOverview", () => {
       await screen.findByRole("button", { name: "Install GitHub" }),
     );
     expect(
-      await screen.findByRole("heading", { name: "Install GitHub?" }),
+      await screen.findByRole("heading", { name: "Install plugin GitHub" }),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Install GitHub" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
 
     expect((await screen.findByTestId("location-path")).textContent).toBe(
       "/settings/plugins/github",

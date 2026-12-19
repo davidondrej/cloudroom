@@ -248,7 +248,7 @@ function SplitDivider({
       }
       aria-orientation={isRow ? "vertical" : "horizontal"}
       className={cn(
-        "group pointer-events-auto relative z-[25] shrink-0 bg-border-seam transition-colors hover:bg-ring/40 data-[dragging]:bg-ring/40",
+        "group pointer-events-auto relative z-[25] shrink-0 bg-border-seam transition-colors hover:bg-foreground/40 data-[dragging]:bg-foreground/40",
         MACOS_APP_REGION_NO_DRAG_CLASS,
         hidden && "invisible pointer-events-none",
         isRow ? "w-px cursor-col-resize" : "h-px cursor-row-resize",

@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, sync::mpsc};
+mod a0lite;
 mod agent_zero;
 pub(crate) mod antigravity;
 pub(crate) mod auth;
@@ -78,6 +79,8 @@ pub enum Kind {
     #[serde(rename = "agent-zero")]
     AgentZero,
     Omp,
+    #[serde(rename = "a0lite")]
+    A0Lite,
 }
 impl Kind {
     /// A harness as Core or the app names it: `cursor` or `acp-cursor`, `hermes` or `acp-hermes-agent`.
@@ -241,6 +244,7 @@ pub const PI_REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "
 pub fn pi_reasoning_accepted(level: &str) -> bool {
     level == "max" || PI_REASONING_LEVELS.contains(&level)
 }
+pub use a0lite::REASONING_LEVELS as A0LITE_REASONING_LEVELS;
 pub use agent_zero::REASONING_LEVELS as AGENT_ZERO_REASONING_LEVELS;
 pub use claude::keep_sessions as keep_claude_sessions;
 pub use devin::REASONING_LEVELS as DEVIN_REASONING_LEVELS;
@@ -854,6 +858,16 @@ impl Handle {
                 None,
                 None,
             ),
+            Kind::A0Lite => (
+                a0lite::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(
+                    &profile,
+                    resume.as_ref(),
+                    a0lite::A0LITE,
+                )),
+                None,
+                None,
+            ),
             Kind::OpenClaw => (
                 openclaw::command(config, &profile)?,
                 Box::new(cursor::Protocol::new(
@@ -1040,6 +1054,7 @@ impl Handle {
                 | Kind::OpenClaw
                 | Kind::AgentZero
                 | Kind::Omp
+                | Kind::A0Lite
         ) {
             return cursor::capabilities(self.kind);
         }
@@ -1065,6 +1080,7 @@ impl Handle {
             Kind::OpenClaw => openclaw::start(&startup).await,
             Kind::AgentZero => agent_zero::start(&startup).await,
             Kind::Omp => omp::start(&startup).await,
+            Kind::A0Lite => a0lite::start(&startup).await,
         }
     }
     /// Starts a `spawn_fork` harness and returns the side chat's new native ID.
@@ -1076,7 +1092,7 @@ impl Handle {
         startup.rpc_timeout = self.rpc_timeout * STARTUP_RPC_MULTIPLIER;
         codex::start(&startup, Some(fork)).await
     }
-    /// Pi confirms the turn's thinking level; fx and Antigravity switch their effort before the prompt.
+    /// Pi confirms the turn's thinking level; fx, Antigravity, and A0 Lite switch their effort before the prompt.
     /// Codex sends effort with turn/start.
     pub async fn prepare_turn(&self) -> io::Result<()> {
         if self.kind == Kind::OpenClaw {
@@ -1090,6 +1106,9 @@ impl Handle {
         }
         if self.kind == Kind::Antigravity {
             return antigravity::prepare_turn(self).await;
+        }
+        if self.kind == Kind::A0Lite {
+            return a0lite::prepare_turn(self).await;
         }
         if self.kind == Kind::Pi
             && let Some(reasoning) = &self.reasoning
@@ -1120,7 +1139,8 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
-            | Kind::Omp => cursor::send(self, request, input)
+            | Kind::Omp
+            | Kind::A0Lite => cursor::send(self, request, input)
                 .await
                 .map(|()| Vec::new()),
             Kind::Fx => fx::send(self, request, input).await.map(|()| Vec::new()),
@@ -1147,7 +1167,8 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
-            | Kind::Omp => cursor::steer(self, request, text).await,
+            | Kind::Omp
+            | Kind::A0Lite => cursor::steer(self, request, text).await,
             Kind::Fx => fx::steer(self, request, text).await,
         }
     }
@@ -1156,7 +1177,7 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
-            Kind::Antigravity | Kind::Omp => cursor::compact(self).await,
+            Kind::Antigravity | Kind::Omp | Kind::A0Lite => cursor::compact(self).await,
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -1198,7 +1219,8 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
-            | Kind::Omp => Err(io::Error::new(
+            | Kind::Omp
+            | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP rewind is not supported",
             )),
@@ -1328,7 +1350,8 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
-            | Kind::Omp => Ok(None),
+            | Kind::Omp
+            | Kind::A0Lite => Ok(None),
         }
     }
     pub async fn interrupt(&self, request: &str) -> io::Result<()> {
@@ -1353,7 +1376,8 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
-            | Kind::Omp => cursor::interrupt(self, state).await,
+            | Kind::Omp
+            | Kind::A0Lite => cursor::interrupt(self, state).await,
         }
     }
     pub async fn system_message(&self, text: &str) -> io::Result<()> {
@@ -1371,7 +1395,8 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
-            | Kind::Omp => Err(io::Error::new(
+            | Kind::Omp
+            | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP context-only notices are unavailable",
             )),
@@ -1425,6 +1450,7 @@ pub fn check_resume_history(
         Kind::OpenClaw => return openclaw::validate(profile, saved, identity),
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
         Kind::Omp => return omp::validate(profile, saved, identity),
+        Kind::A0Lite => return a0lite::validate(profile, saved, identity),
         _ => {}
     }
     let file = files::open(
@@ -1478,6 +1504,9 @@ pub fn recover_records(
             agent_zero::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
         Kind::Omp => omp::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        Kind::A0Lite => {
+            a0lite::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
+        }
         Kind::Codex => codex::recover(
             profile,
             saved,
@@ -1550,7 +1579,8 @@ pub fn checkpoint(
         | Kind::Antigravity
         | Kind::OpenClaw
         | Kind::AgentZero
-        | Kind::Omp => Err(io::Error::other("ACP stream has no native records")),
+        | Kind::Omp
+        | Kind::A0Lite => Err(io::Error::other("ACP stream has no native records")),
     }
 }
 

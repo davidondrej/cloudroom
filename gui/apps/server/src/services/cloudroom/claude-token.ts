@@ -87,13 +87,15 @@ const isSignInUrl = (value: string) => {
 
 const SETUP_TOKEN_TIMEOUT_MS = 5 * 60_000;
 const PRE_LINK_TIMEOUT_MS = 45_000;
+const INSTALL_STALE_MS = 20_000;
+const FINISHED_ERROR_TTL_MS = 2 * 60_000;
 const NO_LINK_ERROR = "Claude Code did not produce a sign-in link within 45 seconds. Try again, or use an API key.";
 
 /** For telemetry: `linkMs` is when Claude printed its sign-in link (null: it never did), `seenAt` the last time a screen
  *  read this sign-in's status, so a timeout tells "the user left" from "the user watched it hang". */
-interface TokenRun { id: string; url: string | null; error: string | null; done: boolean; stop: () => void; submitCode: (code: string) => Promise<void>; started: number; linkMs: number | null; seenAt: number | null }
+interface TokenRun { id: string; url: string | null; error: string | null; done: boolean; finishedAt: number | null; stop: () => void; submitCode: (code: string) => Promise<void>; started: number; linkMs: number | null; seenAt: number | null }
 let tokenRun: TokenRun | null = null;
-const newRun = (id: string, stop: () => void, submitCode: (code: string) => Promise<void>): TokenRun => ({ id, url: null, error: null, done: false, stop, submitCode, started: Date.now(), linkMs: null, seenAt: null });
+const newRun = (id: string, stop: () => void, submitCode: (code: string) => Promise<void>): TokenRun => ({ id, url: null, error: null, done: false, finishedAt: null, stop, submitCode, started: Date.now(), linkMs: null, seenAt: null });
 
 /** Keeps Claude's sign-in link once it is a real one, and when it first appeared. */
 function sawLink(run: TokenRun, url: string | null | undefined, onFirstLink?: () => void): boolean {
@@ -139,7 +141,7 @@ function runSetupToken(id: string, save: (token: string) => Promise<unknown>, de
   });
   const finish = (error: string | null) => {
     if (run.done) return;
-    Object.assign(run, { done: true, error });
+    Object.assign(run, { done: true, error, finishedAt: Date.now() });
     // Omit screen output after a code paste so PTY-echoed codes never enter telemetry.
     try { reportSetupToken(error, pasted ? "" : output, binary, run); } catch { /* telemetry never blocks sign-in */ }
     clearTimeout(timer);
@@ -201,7 +203,7 @@ export function runDaemonSetupToken(id: string, binary: string, save: (token: st
   let next: NodeJS.Timeout | undefined;
   const finish = (error: string | null) => {
     if (run.done) return;
-    Object.assign(run, { done: true, error });
+    Object.assign(run, { done: true, error, finishedAt: Date.now() });
     if (report) try { reportSetupToken(error, pasted ? "" : screen.join("\n"), binary, run); } catch { /* telemetry never blocks sign-in */ }
     clearTimeout(timer);
     clearTimeout(linkTimer);
@@ -282,7 +284,7 @@ async function startClaudeToken(id: string, save: (token: string) => Promise<unk
 
 export const ACCOUNT_CHANGED = "The Cloudroom account changed during Claude sign-in. Sign in again.";
 
-interface InstallWait { id: string; since: number; error: string | null }
+interface InstallWait { id: string; since: number; seenAt: number; error: string | null }
 let installWait: InstallWait | null = null;
 
 /**
@@ -292,17 +294,29 @@ let installWait: InstallWait | null = null;
  */
 export async function connectClaude(id: string, save: (token: string) => Promise<unknown>, deps: AppDeps): Promise<void> {
   if (installWait?.error) installWait = null;
-  if (claudeBinary()) return startClaudeToken(id, save, deps);
-  if (installWait) return;
+  if (claudeBinary()) {
+    installWait = null;
+    return startClaudeToken(id, save, deps);
+  }
+  if (installWait) {
+    installWait.seenAt = Date.now();
+    return;
+  }
   const install = installClaude();
   if (desktopClaude()) {
     void install.catch((error: unknown) => deps.logger.warn({ error }, "Claude Code could not be installed in the background"));
     return startClaudeToken(id, save, deps);
   }
-  const wait: InstallWait = { id, since: Date.now(), error: null };
+  const now = Date.now();
+  const wait: InstallWait = { id, since: now, seenAt: now, error: null };
   installWait = wait;
   void install.then(() => {
     if (installWait !== wait) return;
+    // No screen is still watching after a slow install: skip starting an orphaned setup-token run (#3061).
+    if (Date.now() - wait.seenAt > INSTALL_STALE_MS) {
+      installWait = null;
+      return;
+    }
     if (!tokenRun || tokenRun.done) tokenRun = runSetupToken(id, save, deps);
     installWait = null;
   }).catch((error: unknown) => {
@@ -339,10 +353,13 @@ export function cancelClaudeToken(): boolean {
 }
 
 /** Shows an install or a running sign-in as `waiting`, with the sign-in link once there is one. A failed install stays until the user
- *  retries, cancels, or connects another way (such as an API key); a failed sign-in is reported once, then forgotten. */
+ *  retries, cancels, or connects another way (such as an API key); a failed sign-in stays readable briefly so concurrent pollers don't erase it. */
 export function withClaudeTokenRun<T extends { state: string; message: string | null; login_id: string | null; verification_url: string | null }>(status: T): T {
   const wait = installWait;
-  if (wait && !wait.error) return { ...status, state: "waiting", message: null, login_id: wait.id, verification_url: null, installing_since: wait.since };
+  if (wait && !wait.error) {
+    wait.seenAt = Date.now();
+    return { ...status, state: "waiting", message: null, login_id: wait.id, verification_url: null, installing_since: wait.since };
+  }
   if (wait) {
     if (status.state !== "connected") return { ...status, state: "error", message: wait.error };
     installWait = null;
@@ -353,6 +370,9 @@ export function withClaudeTokenRun<T extends { state: string; message: string | 
     run.seenAt = Date.now();
     return { ...status, state: "waiting", message: null, login_id: run.id, verification_url: run.url };
   }
-  tokenRun = null;
-  return run.error ? { ...status, state: "error", message: run.error } : status;
+  if (!run.error || status.state === "connected" || (run.finishedAt !== null && Date.now() - run.finishedAt > FINISHED_ERROR_TTL_MS)) {
+    tokenRun = null;
+    return status;
+  }
+  return { ...status, state: "error", message: run.error };
 }

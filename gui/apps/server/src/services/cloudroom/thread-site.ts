@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { glob, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { collectFiles, IGNORED_DIRS, mimeFor, uploadAll, type LocalFile } from "@cloudroom/config/site-files";
+import { collectFiles, IGNORED_DIRS, listSiteFiles, mimeFor, uploadAll, type ListedFile, type LocalFile } from "@cloudroom/config/site-files";
 import { getEnvironment, getProject } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type { HostedSite, ThreadSite } from "@cloudroom/sdk";
@@ -14,18 +14,18 @@ import { isColocatedPrimaryHost } from "../hosts/local-file-stream.js";
 import { requirePublicThread } from "../lib/entity-lookup.js";
 import { CloudroomError } from "./client.js";
 import { cloudroom } from "./commands.js";
-import { savedSites, saveSite } from "./hosting-tab.js";
+import { followSites, savedSites, saveSite } from "./hosting-tab.js";
 import { isCloudThread } from "./protocol.js";
 
 const BUILDS = ["dist", "build", "out"];
 /** Where a build lands, in the project or one of its packages. Node's glob and bash read it alike. */
 const BUILT_PAGES = `{,*/,apps/*/,packages/*/}{${BUILDS.join(",")}}/index.html`;
 /** All a folder without a build may hold to go online in one click, so notes, data and keys beside the page never do. */
-const WEB_FILE = /\.(html?|css|m?js|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp4|webm|mp3)$/i;
+export const WEB_FILE = /\.(html?|css|m?js|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp4|webm|mp3)$/i;
 const isBuild = (folder: string) => BUILDS.includes(basename(folder));
 
 type SiteFile = { path: string; size: number; contentType: string };
-type Upload = { path: string; uploadUrl: string; contentType: string };
+export type Upload = { path: string; uploadUrl: string; contentType: string };
 /** A thread's folder, on this computer or in its Cloud sandbox. */
 interface Folder {
   /** The newest page, and whether its source changed after that build. */
@@ -36,6 +36,8 @@ interface Folder {
 
 function localFolder(root: string, pages: string[]): Folder {
   const list = async (folder: string) => { const files: LocalFile[] = []; await collectFiles(join(root, folder), join(root, folder), files); return files; };
+  /** Each folder's last listing. Only these files upload, each checked to still be the file listed (site-files.ts). */
+  const listed = new Map<string, Map<string, ListedFile>>();
   return {
     async newest() {
       let page = "", builtAt = 0;
@@ -48,12 +50,23 @@ function localFolder(root: string, pages: string[]): Folder {
       const stale = isBuild(build) && (await list(dirname(build))).some((file) => file.changedAt > builtAt && !file.rel.startsWith(`${basename(build)}/`) && !file.rel.endsWith(".log"));
       return { page, builtAt, stale };
     },
-    files: async (folder) => (await list(folder)).map(({ rel, size, contentType }) => ({ path: rel, size, contentType })),
-    upload: (folder, uploads) => uploadAll(uploads.map((upload) => ({ ...upload, full: join(root, folder, upload.path) }))),
+    async files(folder) {
+      const files = await listSiteFiles(root, folder);
+      listed.set(folder, new Map(files.map((file) => [file.rel, file])));
+      return files.map(({ rel, size, contentType }) => ({ path: rel, size, contentType }));
+    },
+    async upload(folder, uploads) {
+      const files = listed.get(folder);
+      await uploadAll(uploads.map(({ path, uploadUrl, contentType }) => {
+        const file = files?.get(path);
+        if (!file) throw new Error(`${path} was not listed, so it was not uploaded`);
+        return { uploadUrl, contentType, file };
+      }));
+    },
   };
 }
 
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+export const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 function cloudFolder(run: (script: string, stdin?: Buffer) => Promise<Buffer>, pages: string[]): Folder {
   const ignored = [...IGNORED_DIRS].map((name) => `-name ${name}`).join(" -o ");
   return {
@@ -78,14 +91,19 @@ case $name in ${BUILDS.join("|")}) find "$from" \\( ${ignored} -o -path "$from/$
   };
 }
 
-function folderOf(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>): Folder | null {
+/** `root` is a folder on this computer. A Cloud thread's is always its checkout. */
+export function folderAt(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>, root: string): Folder {
   // A projectless thread's folder holds only what it made, so a page right inside a subfolder is its site too.
   const pages = ["index.html", BUILT_PAGES, ...(thread.projectId === PERSONAL_PROJECT_ID ? ["*/index.html"] : [])];
-  if (isCloudThread(thread)) return cloudFolder((script, stdin) => cloudroom(deps).runInCheckout(thread.id, script, stdin), pages);
+  return isCloudThread(thread) ? cloudFolder((script, stdin) => cloudroom(deps).runInCheckout(thread.id, script, stdin), pages) : localFolder(root, pages);
+}
+
+function folderOf(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>): Folder | null {
+  if (isCloudThread(thread)) return folderAt(deps, thread, "");
   const environment = thread.environmentId ? getEnvironment(deps.db, thread.environmentId) : null;
   // Looking inside the home folder's own folders makes macOS ask for access to them.
   if (!environment?.path || environment.path === homedir() || !isColocatedPrimaryHost(deps, environment.hostId)) return null;
-  return localFolder(environment.path, pages);
+  return folderAt(deps, thread, environment.path);
 }
 
 async function findSite(folder: Folder | null) {
@@ -97,7 +115,7 @@ async function findSite(folder: Folder | null) {
 }
 
 /** What to call a new site: its project (or thread) and package, and a spare when someone has that name. */
-function siteNames(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>, folder: string): [string, string] {
+export function siteNames(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>, folder: string): [string, string] {
   const personal = thread.projectId === PERSONAL_PROJECT_ID, home = isBuild(folder) ? dirname(folder) : folder;
   const words = [personal ? null : getProject(deps.db, thread.projectId)?.name, home === "." ? null : basename(home)].filter(Boolean).join(" ") || thread.title || thread.titleFallback || "";
   const name = words.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/^-|-$/g, "") || "site";
@@ -106,10 +124,13 @@ function siteNames(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>
 
 /** A hosting or storage request to the website as this account. */
 export async function hostingRequest<T>(deps: AppDeps, body: Record<string, unknown>, product: "hosting" | "storage" = "hosting"): Promise<T> {
-  return cloudroom(deps).sandboxes.hosting(body, product).catch((error: unknown) => {
+  const follow = product === "hosting" ? followSites(deps.db, body) : null;
+  const reply = await cloudroom(deps).sandboxes.hosting(body, product).catch((error: unknown) => {
     const status = error instanceof CloudroomError ? error.status : null;
     throw new ApiError(status === 401 || status === 402 || status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_hosting", error instanceof Error ? error.message : String(error));
-  }) as Promise<T>;
+  });
+  follow?.(reply);
+  return reply as T;
 }
 
 /** Read each time the Share menu opens, so it stays quick: no website call, and a sleeping sandbox stays asleep. */
@@ -125,8 +146,11 @@ export async function publishThreadSite(deps: AppDeps, threadId: string, { name,
   const thread = requirePublicThread(deps.db, threadId);
   if (isCloudThread(thread)) await cloudroom(deps).threadClient(threadId); // Wakes a sandbox that fell asleep with the menu open.
   const folder = folderOf(deps, thread), site = await findSite(folder);
-  if (!folder || !site?.ready) throw new ApiError(409, "site_not_built", "This site needs a build first. Ask the agent to publish it.");
+  const notBuilt = () => new ApiError(409, "site_not_built", "This site needs a build first. Ask the agent to publish it.");
+  if (!folder || !site?.ready) throw notBuilt();
   const files = await folder.files(site.folder);
+  // The list that goes online is checked again: a file can arrive after the check above.
+  if (!isBuild(site.folder) && !files.every((file) => WEB_FILE.test(file.path))) throw notBuilt();
   const start = (slug: string) => hostingRequest<{ siteId: string; deployId: string; uploads: Upload[] }>(deps, { action: "deploy-init", slug, files });
   const deploy = await start(name).catch((error: unknown) => {
     // Someone else's name, or one the website keeps for itself, like "docs".
@@ -135,6 +159,6 @@ export async function publishThreadSite(deps: AppDeps, threadId: string, { name,
   });
   await folder.upload(site.folder, deploy.uploads);
   const { site: online } = await hostingRequest<{ site: HostedSite }>(deps, { action: "deploy-commit", siteId: deploy.siteId, deployId: deploy.deployId, public: !update });
-  saveSite(deps.db, threadId, online.slug, site.folder);
+  saveSite(deps.db, threadId, online, { folder: site.folder });
   return online;
 }

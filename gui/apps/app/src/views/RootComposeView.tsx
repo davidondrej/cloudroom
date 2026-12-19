@@ -2039,6 +2039,9 @@ function RootComposeSurface({
     getPromptText: getFirstAgentPromptText,
     setPromptText: setFirstAgentPromptText,
     clearPromptIfUnchanged: clearFirstAgentPromptIfUnchanged,
+    selectionKey: selectedProviderId
+      ? `${projectId ?? ""}\0${selectedProviderId}\0${parsedEnvironment?.type ?? ""}:${parsedEnvironment?.type === "provider" ? parsedEnvironment.environmentProviderId : parsedEnvironment?.type === "reuse" ? (parsedEnvironment.environmentId ?? "") : ""}`
+      : undefined,
   });
 
   if (!projects && sidebarNavigationError) {

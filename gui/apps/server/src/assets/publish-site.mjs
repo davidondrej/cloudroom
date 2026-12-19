@@ -1,0 +1,170 @@
+// Finds the site behind a localhost page, for the browser's Publish button (docs/scopes/hosting-offering.md).
+// publish-site.ts runs it where the project lives: on the user's computer (`host.run_script`) or in a Cloud sandbox
+// (`runOnVm`). Only in a Cloud sandbox (`INPUT.build`) does it run the project's build. On the user's computer it runs
+// no project code: sandboxed agents can write the project, and this runs outside every sandbox (docs/scopes/security.md).
+// Node built-ins only. It gets `const INPUT = {…}` as its first line and prints one line of JSON.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, relative, sep } from "node:path";
+
+const SKIP = new Set(["node_modules", "coverage"]);
+const NEXT_CONFIGS = ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"];
+const VITE_CONFIGS = ["vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"];
+const LOCKFILES = { "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "bun.lock": "bun", "bun.lockb": "bun", "package-lock.json": "npm" };
+/** Where builds put a site. On the user's computer, only a build already there goes online. */
+const BUILD_FOLDERS = ["dist", "build", "out", ".output"];
+/** Files no build reads: logs, caches (`.eslintcache`), Git's own (`.gitignore`), and Finder's `.DS_Store`. */
+const NOT_SOURCES = /\.log$|^\.\w*cache$|^\.git|^\.DS_Store$/i;
+/** Windows' own PowerShell: a bare name runs a `powershell.exe` from the current folder first, which is the project's. */
+const POWERSHELL = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+/** A call to a server on this computer, which works here but not for visitors. */
+const LOCAL_SERVER = /https?:\/\/(?:localhost|127\.0\.0\.1):\d+/;
+/** `native` gives a folder's true letter case, which paths from Windows processes often lack. */
+const real = (dir) => realpathSync.native(dir);
+
+function answer(value) {
+  const line = JSON.stringify(value);
+  // Kept in Cloud, where a proxy can drop a long request and lose only the answer.
+  if (INPUT.answerFile) writeFileSync(INPUT.answerFile, line);
+  process.stdout.write(`${line}\n`, () => process.exit(0));
+  return new Promise(() => {});
+}
+const fail = (code, details = {}) => answer({ ok: false, code, ...details });
+const text = (file) => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
+const configText = (dir, names) => names.map((name) => text(join(dir, name))).join("");
+const packageJson = (dir) => { try { return JSON.parse(text(join(dir, "package.json"))); } catch { return null; } };
+const isApp = (dir) => Boolean(packageJson(dir)?.scripts?.build) || existsSync(join(dir, "index.html"));
+const entries = (dir) => readdirSync(dir, { withFileTypes: true }).filter((entry) => !SKIP.has(entry.name) && (!entry.name.startsWith(".") || entry.name === ".output"));
+const folders = (dir) => entries(dir).filter((entry) => entry.isDirectory()).map((entry) => join(dir, entry.name));
+
+function ask(command, args) {
+  return spawnSync(command, args, { encoding: "utf8", timeout: 15_000, windowsHide: true }).stdout ?? "";
+}
+
+/** The folder of the server behind the page, so a repo with several apps publishes the one on screen. */
+function servedFolder(port) {
+  if (process.platform === "win32") {
+    // Windows keeps a process's folder private, but a dev server's own script path names its project.
+    const owner = `(Get-NetTCPConnection -State Listen -LocalPort ${Number(port)} -ErrorAction Stop | Select-Object -First 1).OwningProcess`;
+    const line = ask(POWERSHELL, ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=$(${owner})").CommandLine`]);
+    return /([A-Za-z]:[^":*?<>|]*?)[\\/]node_modules[\\/]/.exec(line)?.[1] ?? null;
+  }
+  if (process.platform === "linux") return listenerFolder(port);
+  const pid = ask("/usr/sbin/lsof", ["-nP", "-t", "-sTCP:LISTEN", `-iTCP:${Number(port)}`]).trim().split("\n")[0];
+  return pid ? /^n(.+)$/m.exec(ask("/usr/sbin/lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"]))?.[1] ?? null : null;
+}
+
+/** Linux, sandboxes included, where lsof is often missing. */
+function listenerFolder(port) {
+  const local = `:${Number(port).toString(16).toUpperCase().padStart(4, "0")}`;
+  const sockets = ["/proc/net/tcp", "/proc/net/tcp6"].flatMap((file) => text(file).split("\n"))
+    .map((line) => line.trim().split(/\s+/)).filter((row) => row[1]?.endsWith(local) && row[3] === "0A").map((row) => `socket:[${row[9]}]`);
+  const link = (path) => { try { return readlinkSync(path); } catch { return null; } };
+  for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    let fds = [];
+    try { fds = readdirSync(`/proc/${pid}/fd`); } catch { /* another user's process */ }
+    if (fds.some((fd) => sockets.includes(link(`/proc/${pid}/fd/${fd}`)))) return link(`/proc/${pid}/cwd`);
+  }
+  return null;
+}
+
+const holds = (root, dir) => dir === root || dir.startsWith(root + sep);
+
+/** The app to publish: the closest one from the page's own folder up to its root, or the only one a level down. A page
+ *  can run from the thread's folder or, when that is a worktree, from the project's own. */
+async function findApp(roots, port) {
+  let served = servedFolder(port);
+  if (served && existsSync(served)) served = real(served);
+  const root = roots.find((dir) => served && holds(dir, served)) ?? roots[0];
+  if (served && !holds(root, served) && isApp(served)) await fail("other_folder", { folder: served });
+  for (let dir = served && holds(root, served) ? served : root; holds(root, dir); dir = dirname(dir)) if (isApp(dir)) return { root, app: dir };
+  // Looking inside the home folder's own folders makes macOS ask for access to them.
+  const nested = root === real(homedir()) ? [] : folders(root).filter(isApp);
+  return nested.length === 1 ? { root, app: nested[0] } : await fail("needs_server");
+}
+
+function packageManager(root, app) {
+  for (let dir = app; ; dir = dirname(dir)) {
+    for (const [file, name] of Object.entries(LOCKFILES)) if (existsSync(join(dir, file))) return name;
+    if (dir === root || dir === dirname(dir)) return "npm";
+  }
+}
+
+async function runBuild(root, app) {
+  const env = { ...process.env, NO_COLOR: "1" };
+  // The build picks its own mode. A dev server's `development` would put a slow debug build online.
+  for (const name of ["NODE_ENV", "ELECTRON_RUN_AS_NODE", "FORCE_COLOR"]) delete env[name];
+  const child = spawn(`${packageManager(root, app)} run build`, { cwd: app, env, shell: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (chunk) => { output = (output + chunk).slice(-6000); });
+  const code = await new Promise((done) => { child.once("error", () => done(1)); child.once("close", done); });
+  // eslint-disable-next-line no-control-regex
+  if (code !== 0) await fail("build_failed", { output: output.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "").trim() });
+}
+
+/** Where the build put the site: the closest index.html it wrote. Source files keep their old times, so they never match. */
+function builtFolder(app, since) {
+  for (let level = folders(app), depth = 0; level.length > 0 && depth < 4; depth++, level = level.flatMap(folders)) {
+    const fresh = level.find((dir) => (statSync(join(dir, "index.html"), { throwIfNoEntry: false })?.mtimeMs ?? 0) >= since);
+    if (fresh) return fresh;
+  }
+  // A cached build writes nothing new.
+  return ["dist", "build", "out"].map((name) => join(app, name)).find((dir) => existsSync(join(dir, "index.html"))) ?? null;
+}
+
+/** A Local thread's site as its last build left it: the closest index.html in a build folder, unless something it may be
+ *  built from changed after it. Those are the files of its repository (a monorepo's packages and root configs too),
+ *  or of the app alone outside one. Times only hint: a deleted source file goes unseen. */
+function freshBuild(root, app) {
+  let level = BUILD_FOLDERS.map((name) => join(app, name)).filter((dir) => lstatSync(dir, { throwIfNoEntry: false })?.isDirectory());
+  let page = null;
+  for (let depth = 0; level.length > 0 && depth < 4 && !page; depth++, level = level.flatMap(folders)) {
+    for (const dir of level) {
+      const at = lstatSync(join(dir, "index.html"), { throwIfNoEntry: false });
+      if (at?.isFile() && at.mtimeMs > (page?.at ?? -Infinity)) page = { dir, at: at.mtimeMs };
+    }
+  }
+  if (!page) return null;
+  let sources = app;
+  for (let dir = app; holds(root, dir) && sources === app; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) sources = dir;
+    if (dir === root) break;
+  }
+  // Looking inside the home folder's own folders makes macOS ask for access to them.
+  if (sources === real(homedir())) sources = app;
+  if (sources === real(homedir())) return null;
+  // Hidden files count, like `.env` and `.postcssrc`: a build reads them. Build output, dependencies, logs, caches and
+  // hidden folders don't: Git, editors, agents and tools write those all the time. Nor does a folder this account can't
+  // read (a container's data).
+  const list = (dir) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
+  const newer = (dir) => list(dir).some((entry) => {
+    if (entry.isDirectory()) return !SKIP.has(entry.name) && !entry.name.startsWith(".") && !BUILD_FOLDERS.includes(entry.name) && newer(join(dir, entry.name));
+    return entry.isFile() && !NOT_SOURCES.test(entry.name) && (lstatSync(join(dir, entry.name), { throwIfNoEntry: false })?.mtimeMs ?? 0) > page.at;
+  });
+  return newer(sources) ? null : page.dir;
+}
+
+const callsLocalServer = (dir) => entries(dir).some((entry) => {
+  const path = join(dir, entry.name);
+  return entry.isDirectory() ? callsLocalServer(path) : entry.isFile() && /\.(?:html|m?js)$/.test(path) && statSync(path).size < 8_000_000 && LOCAL_SERVER.test(text(path));
+});
+
+async function build() {
+  const { root, app } = await findApp(INPUT.folders.filter((dir) => existsSync(dir)).map(real), INPUT.port);
+  const built = Boolean(packageJson(app)?.scripts?.build);
+  let dir = app;
+  if (built) {
+    // Known before a build that can take minutes: only an exported Next.js app is static files.
+    const next = configText(app, NEXT_CONFIGS);
+    if ((next || packageJson(app).dependencies?.next) && !/\boutput\s*:\s*["'`]export["'`]/.test(next)) await fail("needs_server");
+    if (INPUT.build) {
+      const since = Date.now() - 2000;
+      await runBuild(root, app);
+      dir = builtFolder(app, since) ?? await fail("needs_server");
+    } else dir = freshBuild(root, app) ?? await fail("needs_build", { folder: app });
+  }
+  await answer({ ok: true, root, folder: relative(root, dir).replaceAll("\\", "/") || ".", built, local: /\bproxy\s*:/.test(configText(app, VITE_CONFIGS)) || callsLocalServer(dir) });
+}
+
+await build().catch((error) => fail("failed", { message: String(error?.message ?? error) }));

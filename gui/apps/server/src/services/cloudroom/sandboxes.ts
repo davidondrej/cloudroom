@@ -95,7 +95,7 @@ export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "threa
 export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "restore_retry" | "teleport_local">;
 type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string; environment_id?: string | null };
 /** Logins the website keeps for every sandbox of an account (ADR 0145). */
-export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero" | "omp";
+export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero" | "omp" | "a0lite";
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
 export type SandboxProject = { id: string; repository: string | null; folder: string };
 const RECHECK_MS = 60_000;
@@ -521,15 +521,37 @@ function contentDigest(tar: Buffer): string {
   return hash.digest("hex");
 }
 
+/** OpenCode's data folders on this computer. Respects explicit XDG_DATA_HOME without falling through to ~/.local/share. */
+function opencodeDataDirs(): string[] {
+  const xdg = process.env.XDG_DATA_HOME?.trim();
+  if (xdg) return [join(xdg, "opencode")];
+  const dirs: string[] = [];
+  const add = (dir: string) => { if (!dirs.includes(dir)) dirs.push(dir); };
+  if (process.platform === "win32" && process.env.LOCALAPPDATA?.trim()) add(join(process.env.LOCALAPPDATA.trim(), "opencode"));
+  add(join(homedir(), ".local", "share", "opencode"));
+  return dirs;
+}
+
 /** OpenCode 1 keeps its logins in auth.json. OpenCode 2 keeps them in its database and exports them as a JSON array,
  *  kept byte for byte so a sandbox's unchanged export matches it (ADR 0172). */
 export async function macOpencodeLogin(): Promise<string | null> {
   const binary = findCliExecutable("opencode");
   const version = (await macHarnessVersions()).opencode;
-  const dataHome = process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share");
-  const value = binary && version && !version.startsWith("1.")
-    ? (await execPortableFile(binary, ["auth", "export", "--standalone"], { timeoutMs: 20_000, maxBuffer: 1024 * 1024 }).catch(() => null))?.stdout ?? null
-    : await readFile(join(dataHome, "opencode", "auth.json"), "utf8").catch(() => null);
+  const exportV2 = async () =>
+    binary
+      ? (await execPortableFile(binary, ["auth", "export", "--standalone"], { timeoutMs: 20_000, maxBuffer: 1024 * 1024 }).catch(() => null))?.stdout ?? null
+      : null;
+  let value: string | null = null;
+  if (binary && version && !version.startsWith("1.")) {
+    value = await exportV2();
+  } else {
+    for (const dir of opencodeDataDirs()) {
+      value = await readFile(join(dir, "auth.json"), "utf8").catch(() => null);
+      if (value) break;
+    }
+    // If version detection timed out or missed OpenCode 2, still try exporting when no v1 auth.json exists.
+    if (!value && binary && !version) value = await exportV2();
+  }
   try { const parsed: unknown = value && JSON.parse(value); return parsed && (!Array.isArray(parsed) || parsed.length) ? value : null; } catch { return null; }
 }
 
@@ -580,17 +602,89 @@ function parseJsonc(text: string): unknown {
   return JSON.parse(clean);
 }
 
-function opencodeConfigPaths(): string[] {
-  const base = join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "opencode");
-  const paths = [join(base, "opencode.json"), join(base, "opencode.jsonc")];
+async function opencodeConfigPaths(): Promise<string[]> {
+  const paths: string[] = [];
+  const addDir = (dir: string) => {
+    for (const file of [join(dir, "opencode.json"), join(dir, "opencode.jsonc")]) {
+      if (!paths.includes(file)) paths.push(file);
+    }
+  };
+  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+  let base = join(xdg || join(homedir(), ".config"), "opencode");
+  if (!xdg && process.platform === "win32") {
+    // Pick the first existing Windows config directory rather than merging unrelated profiles.
+    const candidates = [
+      base,
+      ...(process.env.APPDATA?.trim() ? [join(process.env.APPDATA.trim(), "opencode")] : []),
+      ...(process.env.LOCALAPPDATA?.trim() ? [join(process.env.LOCALAPPDATA.trim(), "opencode")] : []),
+    ];
+    for (const dir of candidates) {
+      const hasConfig = await Promise.all([join(dir, "opencode.json"), join(dir, "opencode.jsonc")].map(file => access(file).then(() => true, () => false)));
+      if (hasConfig.some(Boolean)) { base = dir; break; }
+    }
+  }
+  addDir(base);
   // Match OpenCode's own precedence: base config -> OPENCODE_CONFIG -> OPENCODE_CONFIG_DIR.
   const customFile = process.env.OPENCODE_CONFIG?.trim();
-  if (customFile) paths.push(customFile);
+  if (customFile && !paths.includes(customFile)) paths.push(customFile);
   const customDir = process.env.OPENCODE_CONFIG_DIR?.trim();
-  if (customDir && customDir !== base) {
-    paths.push(join(customDir, "opencode.json"), join(customDir, "opencode.jsonc"));
-  }
+  if (customDir && customDir !== base) addDir(customDir);
   return paths;
+}
+
+const OPENCODE_LOCAL_PROVIDERS = new Set(["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "mlx", "localai", "local"]);
+
+/** True when a URL targets loopback, Docker host, .local, or an RFC1918/link-local LAN address unreachable from Cloud. */
+function isLocalOrLanUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("$")) return false;
+  try {
+    const host = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "::" ||
+      host === "host.docker.internal" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^(fc|fd|fe[89ab])[0-9a-f]{2}:/i.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function opencodeEntryUrls(obj: Record<string, unknown>): string[] {
+  const options = record(obj.options);
+  const apiObj = record(obj.api);
+  return [options.baseURL, options.baseUrl, options.url, obj.api, apiObj.url, apiObj.baseURL, apiObj.baseUrl, obj.baseURL, obj.baseUrl, obj.url]
+    .filter((v): v is string => typeof v === "string" && v.trim() !== "");
+}
+
+function opencodeProviderUrls(entry: Record<string, unknown>): string[] {
+  const urls = opencodeEntryUrls(entry);
+  for (const model of Object.values(record(entry.models))) {
+    urls.push(...opencodeEntryUrls(record(model)));
+  }
+  return urls;
+}
+
+function isLocalOpencodeProvider(name: string, entry: unknown): boolean {
+  const obj = record(entry);
+  const urls = opencodeProviderUrls(obj);
+  if (urls.some(isLocalOrLanUrl)) return true;
+  if (urls.length === 0 && OPENCODE_LOCAL_PROVIDERS.has(name.trim().toLowerCase())) return true;
+  return false;
+}
+
+function stripLocalOpencodeProviders(entries: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(entries).filter(([name, entry]) => !isLocalOpencodeProvider(name, entry)));
 }
 
 function mergeProviderEntries(target: Record<string, unknown>, incoming: Record<string, unknown>): void {
@@ -603,12 +697,12 @@ function mergeProviderEntries(target: Record<string, unknown>, incoming: Record<
   }
 }
 
-/** What Cloud gets for OpenCode: its login, plus the custom providers in its global opencode.json(c) (feedback #547).
- *  Reads both `provider` (v1) and `providers` (v2). The rest of those files belongs to this computer. */
+/** What Cloud gets for OpenCode: its login, plus the cloud-reachable custom providers in its global opencode.json(c)
+ *  (feedback #547). Reads both `provider` (v1) and `providers` (v2). Localhost/LAN providers stay on this computer. */
 export async function macOpencodeCloudLogin(): Promise<string | null> {
   const [auth, texts] = await Promise.all([
     macOpencodeLogin(),
-    Promise.all(opencodeConfigPaths().map(file => readFile(file, "utf8").catch(() => null))),
+    opencodeConfigPaths().then(paths => Promise.all(paths.map(file => readFile(file, "utf8").catch(() => null)))),
   ]);
   const provider: Record<string, unknown> = {};
   const providers: Record<string, unknown> = {};
@@ -620,9 +714,11 @@ export async function macOpencodeCloudLogin(): Promise<string | null> {
     mergeProviderEntries(provider, record(obj.provider));
     mergeProviderEntries(providers, record(obj.providers));
   }
+  const cloudProvider = stripLocalOpencodeProviders(provider);
+  const cloudProviders = stripLocalOpencodeProviders(providers);
   const picked: Record<string, Record<string, unknown>> = {};
-  if (Object.keys(provider).length) picked.provider = provider;
-  if (Object.keys(providers).length) picked.providers = providers;
+  if (Object.keys(cloudProvider).length) picked.provider = cloudProvider;
+  if (Object.keys(cloudProviders).length) picked.providers = cloudProviders;
   if (!Object.keys(picked).length) return auth;
   const config = JSON.stringify(picked);
   return JSON.stringify(auth ? { auth, config } : { config });
@@ -688,6 +784,14 @@ export async function macAgentZeroLogin(): Promise<string | null> {
   if (!host) return null;
   const cookies = Array.isArray(sessions[host]) ? sessions[host] : undefined;
   return JSON.stringify({ host, ...(cookies ? { cookies } : {}) });
+}
+
+/** This computer's A0 Lite settings and API keys, or null before a provider was chosen. The refresh token of a ChatGPT
+ *  sign-in stays here: used in Cloud, it would sign this computer out. */
+export async function macA0liteLogin(): Promise<string | null> {
+  const home = join(process.env.A0LITE_HOME || join(homedir(), ".a0lite"), "config", ".a0lite");
+  const [config, env] = await Promise.all(["config.json", ".env"].map(name => readFile(join(home, name), "utf8").catch(() => "")));
+  return config?.trim() ? JSON.stringify({ config, env: env?.replace(/(CODEX_REFRESH_TOKEN=).*/g, "$1none") }) : null;
 }
 
 /** This computer's Devin CLI login file, or null when Devin is signed out here. */
@@ -2353,6 +2457,7 @@ export class SandboxDirectory {
     this.warmEvery = WARM_RECHECK_MS;
     this.invalidateAutomations();
     this.copiedAt = 0;
+    this.activeCopy = null;
     this.pulledAt = 0;
     cloudClaude = null;
     this.configAt = 0;
@@ -2631,6 +2736,15 @@ export class SandboxDirectory {
   async copyMacHermes(thread: string): Promise<void> {
     const value = await macHermesLogin();
     if (value) await this.saveLogin("hermes", value, undefined, true, false, { thread });
+  }
+
+  /** This computer's OpenCode login and cloud-reachable providers, saved and written into one thread's awake sandbox.
+   *  Binds the signed-in account before reading local credentials so an account switch never uploads to the next account. */
+  async copyMacOpencode(thread: string): Promise<void> {
+    const signal = this.session.signal;
+    const only = await this.bind(signal);
+    const value = await macOpencodeCloudLogin();
+    if (value && !signal.aborted) await this.saveLogin("opencode", value, only, true, false, { thread });
   }
 
   /** The account's Codex accounts, which only the website renews (codex-accounts.ts). Sent to `account` or nowhere. */
@@ -2948,7 +3062,7 @@ export class SandboxDirectory {
   /** Which logins the website holds for this account's sandboxes. */
   async logins(only?: AccountRequest): Promise<Record<SandboxLogin, boolean>> {
     // Missing names mean an older website that cannot hold that login yet.
-    return z.object({ claude: z.boolean(), codex: z.boolean(), pi: z.boolean(), github: z.boolean(), cursor: z.boolean().default(false), opencode: z.boolean().default(false), mcp: z.boolean().default(false), hermes: z.boolean().default(false), devin: z.boolean().default(false), kimi: z.boolean().default(false), antigravity: z.boolean().default(false), openclaw: z.boolean().default(false), "agent-zero": z.boolean().default(false), omp: z.boolean().default(false) }).parse(await this.call({ action: "status" }, "logins", only));
+    return z.object({ claude: z.boolean(), codex: z.boolean(), pi: z.boolean(), github: z.boolean(), cursor: z.boolean().default(false), opencode: z.boolean().default(false), mcp: z.boolean().default(false), hermes: z.boolean().default(false), devin: z.boolean().default(false), kimi: z.boolean().default(false), antigravity: z.boolean().default(false), openclaw: z.boolean().default(false), "agent-zero": z.boolean().default(false), omp: z.boolean().default(false), a0lite: z.boolean().default(false) }).parse(await this.call({ action: "status" }, "logins", only));
   }
 
   /** Who the account's GitHub login belongs to, or null when GitHub or an older website can't tell. */
@@ -3003,14 +3117,22 @@ export class SandboxDirectory {
   }
 
   private copiedAt = 0;
+  private activeCopy: Promise<void> | null = null;
   get loginsCopied(): boolean { return this.copiedAt > 0; }
   /** Copies this Mac's Codex, Pi, opencode, Hermes, Devin, Kimi Code, OpenClaw, Agent Zero, and Cursor logins when the user allowed it (ADRs 0128, 0130).
-   *  At most once a minute, unless the user just clicked Connect. */
+   *  At most once a minute, unless the user just clicked Connect. Callers joining an in-flight copy wait for it so a first wake never races ahead of slow exports like OpenCode 2. */
   copyMacLogins(force = false): Promise<void> {
+    if (!force && this.activeCopy) return this.activeCopy;
     if (!force && Date.now() - this.copiedAt < RECHECK_MS) return Promise.resolve();
-    this.copiedAt = Date.now();
     const signal = this.session.signal;
-    return this.withLogins(async () => this.uploadMacLogins(await this.bind(signal)));
+    const run = this.withLogins(async () => {
+      // A finished copy counts even when one login failed, or every wake would wait for the next full copy again.
+      try { await this.uploadMacLogins(await this.bind(signal)); } finally { if (!signal.aborted) this.copiedAt = Date.now(); }
+    }).finally(() => {
+      if (this.activeCopy === run) this.activeCopy = null;
+    });
+    this.activeCopy = run;
+    return run;
   }
 
   /** Sends this Mac's Codex login again, even unchanged: Cloud's copy may have died while this one still works.
@@ -3034,7 +3156,7 @@ export class SandboxDirectory {
     const files = [["codex", codexAuthPath()], ["pi", join(piHome, "auth.json")]] as const;
     // One failed login never stops the others; all failures are reported together.
     const failed: string[] = [];
-    const save = (name: "codex" | "pi" | "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "omp" | "cursor", value: string) => this.putLogin(name, value, only).catch((error: unknown) => { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); });
+    const save = (name: "codex" | "pi" | "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "cursor", value: string) => this.putLogin(name, value, only).catch((error: unknown) => { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); });
     for (const [name, path] of files) {
       if (skip.has(name)) continue;
       const value = await readFile(path, "utf8").catch(() => null);
@@ -3042,7 +3164,7 @@ export class SandboxDirectory {
       try { JSON.parse(value); } catch { continue; }
       await save(name, value);
     }
-    const copy = async (name: "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "omp" | "cursor", read: () => Promise<string | null>) => {
+    const copy = async (name: "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "cursor", read: () => Promise<string | null>) => {
       if (skip.has(name)) return;
       const value = await read().catch((error: unknown) => { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); return null; });
       if (value) await save(name, value);
@@ -3054,6 +3176,7 @@ export class SandboxDirectory {
     await copy("openclaw", macOpenclawLogin);
     await copy("agent-zero", macAgentZeroLogin);
     await copy("omp", macOmpLogin);
+    await copy("a0lite", macA0liteLogin);
     await copy("cursor", macCursorLogin);
     if (failed.length) throw new CloudroomError(`Some logins could not be copied to cloud sandboxes. ${failed.join("; ")}`);
   }

@@ -73,7 +73,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Default thread followup behavior", "queue steer enter follow up message"],
   ]),
   ...entries("general", "Links", [
-    ["Open links in the in-app browser", "web url"],
+    ["Open links in the in-app browser", "web url localhost"],
     ["Rewrite localhost links", "port preview url"],
   ]),
   ...entries("general", "Git", [

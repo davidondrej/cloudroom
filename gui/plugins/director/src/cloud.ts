@@ -33,6 +33,7 @@ export const CLOUD_DIRECTOR_PROVIDERS = new Set([
   "acp-antigravity",
   "acp-openclaw",
   "acp-agent-zero",
+  "acp-a0lite",
 ]);
 
 export interface CloudStatusLike {
@@ -53,7 +54,12 @@ export function outOfCredits(status: CloudStatusLike | null): boolean {
 }
 
 /** True when this account can run the Director in Cloud right now. Any missing requirement silently falls back to Local. */
-export function canRunDirectorInCloud(status: CloudStatusLike | null | undefined, providerId: string): boolean {
+export function canRunDirectorInCloud(
+  status: CloudStatusLike | null | undefined,
+  providerId: string,
+  cloudAuthOk = true,
+): boolean {
+  if (!cloudAuthOk) return false;
   if (!status || !status.account?.id || status.ready !== true) return false;
   if (status.signedOut || status.selfHosted || status.cloudPaused) return false;
   if (status.cloudLimit || status.cloudQueue || status.cloudCapacity) return false;

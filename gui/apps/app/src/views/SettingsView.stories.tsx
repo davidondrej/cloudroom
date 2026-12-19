@@ -1,6 +1,7 @@
 import { CliSkillsSettingsSectionContent } from "@/components/settings/CliSkillsSettingsSection";
 import { useEffect, useRef, useState } from "react";
 import { Route, Routes, useNavigate } from "react-router";
+import type { OpenLinksInAppBrowser } from "@/lib/in-app-browser-link-preference";
 import {
   defaultAppTheme,
   type AppTheme,
@@ -109,7 +110,8 @@ function useSettingsStoryState() {
   const [collapseFinishedTurns, setCollapseFinishedTurns] = useState(true);
   const [navigateToThreadAfterCreate, setNavigateToThreadAfterCreate] =
     useState(false);
-  const [openLinksInAppBrowser, setOpenLinksInAppBrowser] = useState(false);
+  const [openLinksInAppBrowser, setOpenLinksInAppBrowser] =
+    useState<OpenLinksInAppBrowser>("localhost");
   const [rewriteLocalhostLinks, setRewriteLocalhostLinks] = useState(true);
   const [richTextEditing, setRichTextEditing] = useState(false);
   const [steerActiveThreadOnEnter, setSteerActiveThreadOnEnter] =

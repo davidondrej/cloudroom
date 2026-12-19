@@ -8,7 +8,10 @@ import type { ProviderCliInstallLogDialogState } from "@/components/dialogs/Prov
 import type { ProviderCliInstallTarget } from "@/components/provider-cli/provider-cli-install";
 import { appToast } from "@/components/ui/app-toast";
 import { invalidateSystemExecutionOptions } from "@/hooks/cache-owners/system-cache-effects";
-import { hostProviderCliStatusQueryKey } from "@/hooks/queries/query-keys";
+import {
+  allSystemProviderStatesQueryKeyPrefix,
+  hostProviderCliStatusQueryKey,
+} from "@/hooks/queries/query-keys";
 import { sdk } from "@/lib/sdk";
 
 type ProviderCliInstallCompletedEvent = Extract<
@@ -157,6 +160,10 @@ function settleInstalledJob(hostId: string, jobKey: string): void {
     return;
   }
   void invalidateSystemExecutionOptions({ queryClient, hostId });
+  void queryClient.invalidateQueries({
+    queryKey: allSystemProviderStatesQueryKeyPrefix(),
+  });
+  void queryClient.invalidateQueries({ queryKey: ["claude-connection"] });
   let timer: ReturnType<typeof setTimeout> | undefined;
   void Promise.race([
     queryClient.invalidateQueries(

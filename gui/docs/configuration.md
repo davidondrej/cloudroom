@@ -444,7 +444,7 @@ CLI is on PATH and can be launched as `grok agent stdio`, and
 Devin's `devin` CLI is on PATH, `acp-droid` when Factory's `droid` CLI is on PATH
 (launched as `droid exec --output-format acp`), `acp-kilo` when Kilo Code's `kilo` CLI is on PATH
 (launched as `kilo acp`), `acp-cline` when the `cline` CLI is on PATH (launched as
-`cline --acp`), `acp-kimi` when Kimi Code's `kimi` CLI is on PATH (launched as `kimi acp`), and `acp-agent-zero` when Agent Zero's `a0` CLI is on PATH (launched as `a0 acp`; it bridges to your Agent Zero server). `acp-cursor` is always listed.
+`cline --acp`), `acp-kimi` when Kimi Code's `kimi` CLI is on PATH (launched as `kimi acp`), and `acp-agent-zero` when Agent Zero's `a0` CLI is on PATH (launched as `a0 acp`; it bridges to your Agent Zero server). `acp-a0lite` (A0 Lite) has its own plugin, `provider-a0lite`. `acp-cursor` is always listed.
 
 Add your own agent through the ACP providers plugin's `customAgents` setting,
 which holds a JSON array. In the app it is the multi-line editor on the
@@ -585,6 +585,7 @@ table lists what the shipped plugins declare and resolve.
 | omp          | The active `~/.omp/.../agent` roots and supported Pi, Agents, Claude, Codex, and OpenCode roots          | `.omp/skills` and the supported compatibility roots from the repository root to the current directory        |
 | Grok Build   | `$GROK_HOME/skills` or `~/.grok/skills`, plus `~/.agents/skills`, `~/.claude/skills`, `~/.cursor/skills` | The same four roots from the repository root to the current directory                                        |
 | Hermes Agent | `$HERMES_HOME/skills` or `~/.hermes/skills`                                                              | None                                                                                                         |
+| A0 Lite      | `~/.a0lite/config/.a0lite/skills`, `~/.agents/skills`                                                    | `.a0lite/skills` and `.agents/skills` from the repository root to the current directory                      |
 
 OpenCode also uses `$OPENCODE_CONFIG_DIR/skills` when that variable exists.
 Pi and omp use `$PI_CODING_AGENT_DIR` when that variable exists. omp also uses

@@ -1,6 +1,6 @@
 {
   "name": "@cloudroom/plugin-sdk",
-  "version": "0.6.60",
+  "version": "0.6.61",
   "homepage": "https://github.com/davidondrej/cloudroom#readme",
   "bugs": {
     "url": "https://github.com/davidondrej/cloudroom/issues"

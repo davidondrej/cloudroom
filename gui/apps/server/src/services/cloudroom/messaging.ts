@@ -63,6 +63,7 @@ import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefuse
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { cloudThreadStatus } from "./thread-status.js";
 import { binding, command, commands, initialPromptCommand, isFailedStart, queuedPrompts, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
+import { copyLogins } from "./sync.js";
 
 export interface MessagingHooks {
   start: () => void;
@@ -109,7 +110,7 @@ export class CloudMessaging {
     const project = this.rt.host.getProject(request.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
     if (!isCloudProvider(request.providerId) || (!fork && (request.originKind || request.sourceThreadId)) || request.sendAt || request.pluginSubmission || (request.environment.type !== "project-default" && !codeFrom)) {
-      throw new ApiError(400, "cloudroom_unsupported", "Cloud supports new Codex, Pi, Cursor, fx, opencode, Hermes Agent, Devin, Droid, Kimi Code, Antigravity, OpenClaw, Agent Zero and Claude Code threads in a cloud folder. Forks, scheduling and native machine targets are not supported.");
+      throw new ApiError(400, "cloudroom_unsupported", "Cloud supports new Codex, Pi, Cursor, fx, opencode, Hermes Agent, Devin, Droid, Kimi Code, Antigravity, OpenClaw, Agent Zero, omp, A0 Lite and Claude Code threads in a cloud folder. Forks, scheduling and native machine targets are not supported.");
     }
     if (request.permissionMode && request.permissionMode !== "full") throw new ApiError(400, "cloudroom_unsupported", "Cloud uses the full permission mode; restricted modes are not supported.");
     if (request.startedOnBehalfOf || request.sourceSeqEnd !== undefined) throw new ApiError(400, "cloudroom_unsupported", "Cloud continuation and delegated starts are not enabled.");
@@ -518,7 +519,7 @@ export class CloudMessaging {
     });
     // The sandbox may still run the agent, so this says the stop is saved, never that it stopped.
     const pending = () => new ApiError(503, "cloudroom_stop_pending", "Couldn't reach this thread's cloud sandbox, so its agent may still be running. Stop is saved and goes out once the sandbox is reachable; messages it hadn't received yet won't be sent.");
-    try { await this.rt.client(saved, wake, undefined, true); }
+    try { await this.rt.client(saved, wake, undefined, true, action !== "stop"); }
     catch (error) {
       if (error instanceof SandboxAsleep) return this.hooks.asleep(threadId);
       // The website refused the wake before starting the sandbox (out of credits, a plan limit, Free's daily budget), so
@@ -618,6 +619,10 @@ export class CloudMessaging {
     if (!isCloudProvider(harness)) throw new ApiError(400, "cloudroom_harness", "Unsupported cloud harness.");
     await this.rt.requireOwnThread(saved);
     const sandbox = sandboxThread(saved.coreUrl);
+    const opencodeAuthFailure = /opencode auth login|OpenCode can't use|unavailable in Cloud|Authentication required|Invalid credential|API key has expired/i.test(saved.error ?? "");
+    if (harness === "acp-opencode" && sandbox && opencodeAuthFailure && await copyLogins(this.rt.host.deps) === true && !(await this.auth.devProdSyncBlocked())) {
+      await this.rt.sandboxes.copyMacOpencode(threadId).catch((error) => this.rt.host.warn("OpenCode's login could not be copied to the cloud sandbox", error, { threadId }));
+    }
     const check = (caps: Capabilities) => validateReasoning(harness, coreModel(harness, saved.model, caps).model, saved.reasoning, caps);
     const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
     if (known && harnessProfile(known, harness)) { try { check(known); } catch (e) { if (!(e instanceof ApiError)) throw e; check(await this.rt.liveCapabilities(saved)); } } else check(await this.rt.liveCapabilities(saved));

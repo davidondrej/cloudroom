@@ -497,12 +497,12 @@ export class CloudRuntime implements SyncHost {
     if (saved.accountId) (await this.threadOwnerCheck())(saved.accountId);
   }
 
-  async coreConnection(saved?: Binding, wakeFor: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false): Promise<{ url: string; token: string; gateToken?: string }> {
+  async coreConnection(saved?: Binding, wakeFor: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false, syncLogins = true): Promise<{ url: string; token: string; gateToken?: string }> {
     if (saved) await this.requireOwnThread(saved);
     const sandbox = saved ? sandboxThread(saved.coreUrl) : null;
     if (sandbox) {
       const wakes = () => typeof wakeFor === "function" ? wakeFor() : wakeFor;
-      if (wakes()) await this.hooks.beforeWake?.();
+      if (syncLogins && wakes()) await this.hooks.beforeWake?.();
       const wake = wakes();
       const thread = this.host.getThread(sandbox);
       const project = this.sandboxProject(thread?.projectId), parent = thread?.parentThreadId ?? undefined;
@@ -528,8 +528,8 @@ export class CloudRuntime implements SyncHost {
 
   /** A thread's Core. Sandbox threads wake only when `wake` is true, for work that must be sent; a function is asked
    *  again right before the wake, since an offline Stop (#553) can cancel the work while logins sync. */
-  async client(saved?: Binding, wake: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false): Promise<CloudroomClient> {
-    return new CloudroomClient(await this.coreConnection(saved, wake, trigger, fresh));
+  async client(saved?: Binding, wake: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false, syncLogins = true): Promise<CloudroomClient> {
+    return new CloudroomClient(await this.coreConnection(saved, wake, trigger, fresh, syncLogins));
   }
 
   async threadClient(threadId: string, wake = true, trigger?: SandboxWakeTrigger): Promise<CloudroomClient> {

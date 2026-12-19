@@ -179,6 +179,10 @@ The server keeps each chat (an 8-character ID); resume uses `session/resume` and
 
 `src/runtime/omp.rs` runs Oh My Pi (`omp acp`) over the shared ACP protocol. The API harness ID is `omp` and the desktop provider ID is `acp-omp`. In Cloud sandboxes, `/usr/local/bin/omp` links to the on-demand launcher (`OMP_INSTALL` in `web/lib/sandbox-logins.ts`), which downloads the pinned, SHA-256-verified Linux binary on first use and imports staged credentials before exposing it. Sessions live in `~/.omp/agent/sessions` and resume via `session/resume`. Core applies `model` and `thinking` config options, supports `/compact`, and fails standalone relayed `429` or Codex `usage_limit_reached` replies.
 
+## A0 Lite
+
+`src/runtime/a0lite.rs` runs A0 Lite (`a0lite acp`) over the shared ACP protocol. The API harness ID is `a0lite` and the desktop provider ID is `acp-a0lite`. Its ACP mode lacks models, effort, images, tool output and session loading, and it retries a rate limit forever in silence. `a0lite.py`, our A0 Lite plugin, adds all of that: Core writes it to A0 Lite's plugin folder at each start, and the desktop app does the same for Local threads. It builds on A0 Lite's internals, so test it before raising the pin (`A0LITE_INSTALL` in `web/lib/sandbox-logins.ts`). Chats live in `~/.a0lite/chats/<id>`.
+
 ## Queue, completion and recovery
 
 There is one durable Cloudroom queue. Pi's memory-only steering/follow-up queue is not used for that backlog. RPC acknowledgement means acceptance, not completion. Pi requests settle only after its full run, including internal retries and compaction; an additional state check guards premature settled signals. Handled extension commands with no agent run are reconciled separately. Interrupt intent is correlated to the active request even when Pi aborts inside a tool without emitting a new assistant message. Interrupt clears Pi's internal continuations first, but preserves Cloudroom's durable future requests.

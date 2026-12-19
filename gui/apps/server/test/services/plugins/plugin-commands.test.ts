@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { setPluginAgentContributions } from "../../../src/services/plugins/plugin-agent-contributions.js";
 import { resolvePluginCommandInputs } from "../../../src/services/plugins/plugin-mentions.js";
 import { getLeadingAgentOnlyInput } from "../../../src/services/threads/deferred-first-turn-context.js";
+import { appendPluginMentionContext } from "../../../src/services/threads/thread-send.js";
 
 const RULES = "You lead a swarm.";
 const chip = (over: Record<string, unknown> = {}): PromptInput => ({
@@ -42,15 +43,35 @@ describe("resolvePluginCommandInputs", () => {
     const rules = { type: "text", text, mentions: [], visibility: "agent-only" };
     expect(await resolvePluginCommandInputs([chip()])).toEqual([rules]);
     expect(await resolvePluginCommandInputs([chip({ harness: "cloudroom" })])).toEqual([rules]);
-    // Typed by hand, with no chip (start or mid-sentence). Paths and quoted/backticked text stay plain.
+    // Typed by hand: intentional start, mid-sentence, contractions, and text after a reply.
     const typed = (text: string): PromptInput => ({ type: "text", text, mentions: [] });
-    expect(await resolvePluginCommandInputs([typed("/swarm fix the tests")])).toEqual([rules]);
-    expect(await resolvePluginCommandInputs([typed("run /swarm now")])).toEqual([rules]);
-    expect(await resolvePluginCommandInputs([typed("run /swarm")])).toEqual([rules]);
-    expect(await resolvePluginCommandInputs([typed("/swarms")])).toEqual([]);
-    expect(await resolvePluginCommandInputs([typed("gui/plugins/swarm/rules.ts")])).toEqual([]);
-    expect(await resolvePluginCommandInputs([typed('rename to "/swarm"')])).toEqual([]);
-    expect(await resolvePluginCommandInputs([typed("fix `/swarm` bug")])).toEqual([]);
+    for (const intentional of [
+      "/swarm fix the tests",
+      "run /swarm now",
+      "run /swarm",
+      "don't skip /swarm fix it",
+      '<context message="#12">\nold text\n</context>\nrun /swarm fix it',
+      "```\ncode\n```\nrun /swarm fix it",
+    ]) {
+      const prepared = await appendPluginMentionContext({ input: [typed(intentional)] });
+      expect(prepared.input[0]).toEqual(rules);
+    }
+    // Ignored: suffixes, paths, quotes, inline/fenced code, blockquotes, and reply context.
+    for (const ignored of [
+      "/swarms",
+      "gui/plugins/swarm/rules.ts",
+      'Explain "run /swarm now"',
+      "Explain 'run /swarm now'",
+      "Explain \u201crun /swarm now\u201d",
+      "Explain `run /swarm now`",
+      "```\n/swarm fix it\n```",
+      "~~~\nrun /swarm now\n~~~",
+      "> /swarm fix it\nWhy did that fail?",
+      '<context message="#12">\n/swarm fix it\n</context>\nWhy did that fail?',
+    ]) {
+      const prepared = await appendPluginMentionContext({ input: [typed(ignored)] });
+      expect(prepared.input).toEqual([typed(ignored)]);
+    }
     // A retry already carries them. A failed message never hands them to the next one.
     expect(await resolvePluginCommandInputs([rules as PromptInput, chip()])).toEqual([]);
     const seed: PromptInput = { type: "text", text: "seed", mentions: [], visibility: "agent-only" };

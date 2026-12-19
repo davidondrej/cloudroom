@@ -34,10 +34,7 @@ import {
   usePluginList,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
-import {
-  addPluginInitialFromEntry,
-  type AddPluginInitial,
-} from "./AddPluginDialog";
+import type { AddPluginInitial } from "./AddPluginDialog";
 import { usePluginEnabledToggle } from "./InstalledPluginsTab";
 import { PluginRowSignalView } from "./PluginRowSignal";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
@@ -903,9 +900,7 @@ function PluginRow({
           <ResourceInstallControl
             accessibleLabel={`Install ${row.title}`}
             className="h-7 px-2.5 text-xs"
-            onAction={() =>
-              row.entry && onInstall(addPluginInitialFromEntry(row.entry))
-            }
+            onAction={() => row.entry && onInstall(row.entry)}
           />
         ) : null}
       </div>

@@ -191,7 +191,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     harness.deps.db.insert(cloudroomCommands).values({ id: "edit-queued", threadId: thread.id, command: "edit", input: JSON.stringify({ target_request_id: harness.deps.db.select().from(cloudroomCommands).all().find(item => item.id.endsWith("_over-limit"))!.id, expected_revision: 1, text: "Not now, edited" }), createdAt: Date.now() + 1 }).run();
     // A delivery is preparing to wake the sandbox for the message, copying logins first, when Stop lands. Every login is
     // skipped, so no real one is read.
-    const allLogins = new Set(["codex", "pi", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "omp", "cursor", "github"]);
+    const allLogins = new Set(["codex", "pi", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "omp", "a0lite", "cursor", "github"]);
     let releaseLogins: (() => void) | null = null;
     service.sandboxes.skipLogins = () => releaseLogins ? Promise.resolve(allLogins) : new Promise(resolve => { releaseLogins = () => resolve(allLogins); });
     await setCopyLogins(harness.deps, true);
@@ -647,7 +647,7 @@ it("a login copy started under one Cloudroom account never finishes under the ne
     expect(cloudClaudeEnvironment()).toEqual([]);
     // Mac → cloud: a copy A started stops at the switch, so B gets nothing from it.
     signedIn = a; switchOn = "save codex";
-    directory.skipLogins = async () => new Set(["claude", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "omp", "cursor", "github"]);
+    directory.skipLogins = async () => new Set(["claude", "opencode", "hermes", "devin", "kimi", "openclaw", "agent-zero", "omp", "a0lite", "cursor", "github"]);
     await expect(directory.copyMacLogins(true)).rejects.toThrow("account changed");
     expect(toB).toEqual([]);
     // A → B → A between two account reads: A's login is never sent as B.

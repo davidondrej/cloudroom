@@ -227,6 +227,11 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     alwaysEnabled: true,
   },
   {
+    name: "provider-a0lite",
+    pluginId: "provider-a0lite",
+    defaultEnabled: true,
+  },
+  {
     name: "computer-use",
     pluginId: "computer-use",
     defaultEnabled: true,

@@ -422,7 +422,10 @@ export function reasoningLevels(harness: string, model: string, capabilities: Ca
   }
   const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
   if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
-  return profile?.models ? profile.models.find((item) => item.model === resolved)?.reasoning_levels : profile?.reasoning_levels;
+  if (!profile?.models) return profile?.reasoning_levels;
+  const match = profile.models.find((item) => item.model === resolved)
+    ?? (harness === "acp-opencode" && !resolved.includes("/") ? profile.models.find((item) => item.model === `opencode/${resolved}`) : undefined);
+  return match?.reasoning_levels;
 }
 
 /** The model's own catalog row takes no effort, such as Claude's Haiku (#1059). */

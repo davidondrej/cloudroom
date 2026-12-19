@@ -420,16 +420,18 @@ it("switches a Cloud thread whose start failed (a missing login) to another agen
   const service = cloudroom(harness.deps);
   const starts: { harness: string; model: string; reasoning?: string; provider?: string }[] = [];
   const prompts: { text: string; reasoning?: string }[] = [];
+  let claudeState = "missing";
   let promptSent!: () => void;
   const prompted = new Promise<void>((resolve) => { promptSent = resolve; });
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url === "/v1/health") return json({});
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, harnesses: [
+    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, claude_auth: true, harnesses: [
       { id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["high", "max"] }] },
       { id: "claude-code", model: "claude-opus-5-5", models: [{ model: "claude-opus-5-5", reasoning_levels: ["medium", "high"] }] },
     ] });
     if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.url === "/v1/accounts/claude") return json({ state: claudeState, email: null, plan: null, message: null, login_id: null, verification_url: null, user_code: null });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     let text = "";
     for await (const chunk of req) text += chunk;
@@ -455,6 +457,12 @@ it("switches a Cloud thread whose start failed (a missing login) to another agen
     await expect.poll(() => service.threadStatus(saved.threadId)).toMatchObject({ failedStart: true, sessionId: null });
     expect(getThread(harness.deps.db, saved.threadId)?.status).toBe("error");
 
+    // Cloud has no Claude login: the switch is refused up front instead of starting a doomed Claude Code session.
+    const refused = await request(`/threads/${saved.threadId}`, { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high", resend: true }, "PATCH");
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "claude_auth_required" });
+    expect(getThread(harness.deps.db, saved.threadId)?.providerId).toBe("codex");
+    claudeState = "connected";
     const switched = await request(`/threads/${saved.threadId}`, { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high", resend: true }, "PATCH");
     expect(switched.status, await switched.clone().text()).toBe(200);
     // The failed first message goes again; the Director's failover resend adds no hidden "continue" after it.

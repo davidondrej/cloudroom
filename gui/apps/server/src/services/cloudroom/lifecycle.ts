@@ -27,6 +27,7 @@ export interface LifecycleHooks {
   currentReasoning: (threadId: string, saved: Binding) => string;
   keyFields: (source: string | undefined) => Promise<{ key_source?: string; no_env?: true }>;
   copyPiSetup: (client: CloudroomClient, sandbox: boolean) => Promise<void>;
+  requireCloudClaude?: () => Promise<void>;
 }
 
 /** Manages Cloud thread lifecycle: archive, restore, delete, forks, side chats, harness switch, and project move. */
@@ -523,8 +524,8 @@ export class CloudLifecycle {
     try {
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
-      if (!isCloudProvider(target.providerId))
-        throw unsupportedCloudProvider(target.providerId);
+      if (!isCloudProvider(target.providerId)) throw unsupportedCloudProvider(target.providerId);
+      if (target.providerId === "claude-code" && thread.providerId !== "claude-code") await this.hooks.requireCloudClaude?.();
       const sandbox = sandboxThread(saved.coreUrl);
       const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
       const current = this.hooks.currentReasoning(thread.id, saved);
@@ -603,8 +604,8 @@ export class CloudLifecycle {
       if (!saved?.sessionId) throw new ApiError(409, "cloudroom_not_started", "Wait for the cloud agent to start, then switch.");
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
-      if (!isCloudProvider(target.providerId))
-        throw unsupportedCloudProvider(target.providerId);
+      if (!isCloudProvider(target.providerId)) throw unsupportedCloudProvider(target.providerId);
+      if (target.providerId === "claude-code" && thread.providerId !== "claude-code") await this.hooks.requireCloudClaude?.();
       const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl), sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
       const dependentsPromise = sharedSandbox ? (onStep?.("dependents"), this.requireNoSessionDependents(saved, sandbox)) : null;

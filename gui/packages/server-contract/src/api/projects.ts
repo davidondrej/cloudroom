@@ -319,6 +319,104 @@ export function isCloudroomCommand(resource: {
   );
 }
 
+const QUOTE_CLOSE: Record<string, string> = { '"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019" };
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+/** Standalone `/command` spans in plain text, skipping `<context>` replies, code, `>` blockquotes, and quoted strings. */
+export function findStandaloneSlashCommands(
+  text: string,
+): Array<{ name: string; start: number; end: number }> {
+  const found: Array<{ name: string; start: number; end: number }> = [];
+  let i = 0;
+  let lineStart = true;
+  let quote: string | null = null;
+
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n") {
+      lineStart = true;
+      quote = null;
+      i += 1;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < text.length && text[i + 1] !== "\n") {
+        i += 2;
+        continue;
+      }
+      const apostrophe = quote === "'" && WORD_CHAR.test(text[i - 1] ?? "") && WORD_CHAR.test(text[i + 1] ?? "");
+      if (ch === quote && !apostrophe) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "<") {
+      const open = /^<context(?:\s[^>]*)?>/iu.exec(text.slice(i));
+      if (open) {
+        const after = i + open[0].length;
+        const close = /<\/context\s*>/iu.exec(text.slice(after));
+        i = close ? after + close.index + close[0].length : text.length;
+        lineStart = false;
+        continue;
+      }
+    }
+    if (lineStart) {
+      if (ch === " " || ch === "\t") { i += 1; continue; }
+      if (ch === ">") {
+        const nl = text.indexOf("\n", i);
+        i = nl === -1 ? text.length : nl;
+        continue;
+      }
+      const fence = (ch === "`" || ch === "~") ? /^(`{3,}|~{3,})/.exec(text.slice(i)) : null;
+      const nl = fence ? text.indexOf("\n", i) : -1;
+      if (fence && (ch !== "`" || !text.slice(i + fence[0].length, nl === -1 ? text.length : nl).includes("`"))) {
+        if (nl === -1) break;
+        const closer = new RegExp(`^[ \\t]*${ch}{${fence[0].length},}[ \\t\\r]*$`);
+        for (i = nl + 1; i < text.length;) {
+          const end = text.indexOf("\n", i);
+          const line = text.slice(i, end === -1 ? text.length : end);
+          i = end === -1 ? text.length : end + 1;
+          if (closer.test(line)) break;
+        }
+        continue;
+      }
+      lineStart = false;
+    }
+    if (ch === "`") {
+      let ticks = 1;
+      while (text[i + ticks] === "`") ticks += 1;
+      let pos = i + ticks;
+      let closed = -1;
+      while ((pos = text.indexOf("`", pos)) !== -1) {
+        let run = 1;
+        while (text[pos + run] === "`") run += 1;
+        if (run === ticks) { closed = pos + run; break; }
+        pos += run;
+      }
+      if (closed !== -1) { i = closed; continue; }
+      const blank = /\r?\n\r?\n/.exec(text.slice(i + ticks));
+      i = blank ? i + ticks + blank.index + blank[0].length : text.length;
+      lineStart = blank !== null;
+      continue;
+    }
+    const closeQuote = QUOTE_CLOSE[ch];
+    if (closeQuote !== undefined && (ch !== "'" || !WORD_CHAR.test(text[i - 1] ?? ""))) {
+      quote = closeQuote;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && (i === 0 || /\s/u.test(text[i - 1]!))) {
+      const cmd = /^\/([a-z][a-z0-9-]*)(?=\s|$)/u.exec(text.slice(i));
+      if (cmd) {
+        found.push({ name: cmd[1]!, start: i, end: i + cmd[0].length });
+        i += cmd[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return found;
+}
+
 export const PROVIDER_COMMAND_SECTIONS = [
   "agent-command",
   "skill",

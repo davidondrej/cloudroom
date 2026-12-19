@@ -162,4 +162,113 @@ describe("director save RPC", () => {
     expect(directorState(graduated.config, graduated.learned)).toBe("autonomous");
     expect(graduated.config).toMatchObject({ ping: true, mode: "autonomous", autonomous: true });
   });
+
+  it("never uploads or locks the unresolved Claude default before an agent is resolved", async () => {
+    const pushed: Record<string, unknown>[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "director",
+      sdk: {
+        cloudroom: {
+          status: async () => ({ ready: true, account: { id: "acct_new" } }) as never,
+          claudeAuth: async () => ({ state: "missing" }) as never,
+          director: async (input: Record<string, unknown>) => {
+            if (input.action === "sync") pushed.push(input);
+            return { ...LEARNED, threadId: null, config: null, state: {}, configUpdatedAt: null };
+          },
+        } as never,
+        projects: { list: async () => [] as never },
+        system: {
+          providerStates: async () => ({ providers: [] }) as never,
+          config: async () => ({ generalSettings: { hiddenProviderIds: [] } }) as never,
+          executionOptions: async () => ({ models: [], providers: [] }) as never,
+        } as never,
+        threads: { get: async () => null as never, list: async () => [] as never } as never,
+      },
+    });
+    disposers.push(() => harness.dispose());
+    await bb.storage.kv.set("look", 3);
+    await directorPlugin(bb);
+
+    await harness.callRpc("save", { ping: true });
+    expect(pushed.filter((p) => "config" in p)).toEqual([]);
+    expect(await bb.storage.kv.get("agentSet")).toBeUndefined();
+    await expect(harness.callRpc("open", null)).rejects.toThrow(/Sign in to an agent harness first/);
+    expect(pushed.filter((p) => "config" in p)).toEqual([]);
+    expect(await bb.storage.kv.get("agentSet")).toBeUndefined();
+  });
+
+  it("reads remote Cloud settings when Cloud Claude is disconnected and scopes Claude auth cache to account", async () => {
+    const spawned: Record<string, unknown>[] = [];
+    let claudeState = "missing";
+    let accountId = "acct_a";
+    let claudeAuthCalls = 0;
+    let remoteConfig: Record<string, unknown> = {
+      ping: false,
+      agent: { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high" },
+    };
+    let remoteUpdatedAt = 1_000;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "director",
+      sdk: {
+        cloudroom: {
+          status: async () => ({ ready: true, account: { id: accountId } }) as never,
+          claudeAuth: async () => {
+            claudeAuthCalls += 1;
+            return { state: claudeState } as never;
+          },
+          director: async (input: Record<string, unknown>) => {
+            if (input.action === "sync" && input.config && typeof input.config === "object") {
+              remoteConfig = input.config as Record<string, unknown>;
+              remoteUpdatedAt = typeof input.configUpdatedAt === "number" ? input.configUpdatedAt : Date.now();
+            }
+            return {
+              ...LEARNED,
+              threadId: null,
+              config: remoteConfig,
+              configUpdatedAt: remoteUpdatedAt,
+            };
+          },
+        } as never,
+        projects: { list: async () => [] as never },
+        system: { executionOptions: async () => ({ models: [], providers: [] }) as never } as never,
+        threads: {
+          get: async () => null as never,
+          list: async () => [] as never,
+          archive: async () => undefined as never,
+          spawn: async (input: Record<string, unknown>) => {
+            spawned.push(input);
+            return { id: `thr_dir_${spawned.length}`, latestAttentionAt: 1 } as never;
+          },
+        } as never,
+      },
+    });
+    disposers.push(() => harness.dispose());
+    await bb.storage.kv.set("look", 3);
+    await bb.storage.kv.set("agentSet", true);
+    await bb.storage.kv.set("config", { ...DEFAULTS, ping: true, learning: false });
+    await directorPlugin(bb);
+
+    await harness.callRpc("open", null);
+    const view = (await harness.callRpc("get", null)) as { config: Config };
+    expect(view.config.ping).toBe(false);
+    expect(view.config.agent.providerId).toBe("codex");
+    expect(spawned[0]?.executionTarget).toBe("cloud");
+    expect(spawned[0]?.providerId).toBe("codex");
+
+    // Switching local Director back to Claude while Cloud Claude is missing falls back to Local.
+    await harness.callRpc("save", { agent: { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" } });
+    await harness.callRpc("open", null);
+    expect(spawned[1]?.executionTarget).toBe("local");
+    expect(spawned[1]?.providerId).toBe("claude-code");
+    const callsOnAcctA = claudeAuthCalls;
+    expect(callsOnAcctA).toBeGreaterThan(0);
+
+    // Switching to another account must not reuse the previous account's cached missing Claude status.
+    accountId = "acct_b";
+    claudeState = "connected";
+    await harness.callRpc("open", null);
+    expect(claudeAuthCalls).toBeGreaterThan(callsOnAcctA);
+    expect(spawned[2]?.executionTarget).toBe("cloud");
+    expect(spawned[2]?.providerId).toBe("claude-code");
+  });
 });

@@ -299,17 +299,9 @@ describe("BrowsePluginsTab", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Install Memory" }),
     );
-    expect(onInstall).toHaveBeenCalledWith({
-      entryId: "memory",
-      pluginId: "memory",
-      marketplace: "room-official",
-      publisherLabel: "Cloudroom Official",
-      displayName: "Memory",
-      icon: "Brain",
-      iconUrl: null,
-      iconTinted: false,
-      source: "builtin:memory",
-    });
+    expect(onInstall).toHaveBeenCalledWith(
+      expect.objectContaining(MEMORY_ENTRY),
+    );
     expect(onOpenPlugin).not.toHaveBeenCalled();
 
     const open = screen.getByRole("button", { name: "Open Memory details" });

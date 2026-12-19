@@ -47,8 +47,8 @@ Cheap readers review GitHub repos in the cloud.
      "$py" -B "$s/../workflow-scan/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    On Codex, use `codex gpt-6.1-terra`.
-   On another agent (Antigravity, Cursor, Uncensored, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
-   Else use Codex's.
+   On another agent (Antigravity, Cursor, Uncensored, Cloudroom, ...), use Claude Code's readers only if `room-cli cloud claude status --json` reports `connected` or `limited`.
+   Else use Codex's if `room-cli cloud codex status --json` reports `connected` or `limited`.
    A Codex reader uses only a model that `room-cli provider models codex` lists.
    Cloud refuses other Codex models.
    A refused reader still uses one of the plan's new Cloud threads.

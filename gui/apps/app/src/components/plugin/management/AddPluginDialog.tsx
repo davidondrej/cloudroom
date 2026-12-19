@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
-  CURATED_PLUGIN_MARKETPLACE_NAME,
+  authorText,
+  catalogPluginRows,
+  describedPlugin,
+  listedPluginSource,
   type InstalledPlugin,
-  type PluginCatalogInstallPlan,
-  type PluginCatalogResolvedSource,
 } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -18,6 +19,10 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { appToast } from "@/components/ui/app-toast.js";
+import {
+  PluginPrint,
+  PluginPrintDialog,
+} from "@/components/plugin/PluginPrint";
 import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
 import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import {
@@ -29,49 +34,31 @@ import {
   installCatalogPlugin,
   installPlugin,
   useCatalogInstallPlan,
+  type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
-import { CatalogEntryIcon, FullTrustWarning } from "./plugin-ui";
+import { cardArt } from "./PluginsFeatured";
+import { FullTrustWarning } from "./plugin-ui";
 
-export type AddPluginInitial = {
-  entryId: string;
-  marketplace: string;
-  pluginId: string;
-  publisherLabel: string;
-  displayName: string;
-  icon: string | null;
-  iconUrl: string | null;
-  iconTinted: boolean;
-  source: string;
-};
-
-export function addPluginInitialFromEntry(entry: {
-  entryId: string;
-  marketplace: string;
-  pluginId: string;
-  publisherLabel: string;
-  displayName: string;
-  icon: string | null;
-  iconUrl: string | null;
-  iconTinted: boolean;
-  source: string;
-}): AddPluginInitial {
-  return {
-    entryId: entry.entryId,
-    marketplace: entry.marketplace,
-    pluginId: entry.pluginId,
-    publisherLabel: entry.publisherLabel,
-    displayName: entry.displayName,
-    icon: entry.icon,
-    iconUrl: entry.iconUrl,
-    iconTinted: entry.iconTinted,
-    source: entry.source,
-  };
-}
+/** The catalog plugin to install. */
+export type AddPluginInitial = Pick<
+  PluginCatalogSearchEntry,
+  | "entryId"
+  | "marketplace"
+  | "pluginId"
+  | "displayName"
+  | "description"
+  | "author"
+  | "icon"
+  | "iconUrl"
+  | "iconTinted"
+  | "source"
+>;
 
 interface AddPluginDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onInstalled?: (plugin: InstalledPlugin) => void;
+  /** Without one, the popup asks for a source. */
   initial?: AddPluginInitial | null;
 }
 
@@ -79,20 +66,27 @@ export function AddPluginDialog({
   open,
   onOpenChange,
   onInstalled,
-  initial,
+  initial = null,
 }: AddPluginDialogProps) {
-  return (
+  const content = open ? (
+    <AddPluginDialogContent
+      initial={initial}
+      onOpenChange={onOpenChange}
+      onInstalled={onInstalled}
+    />
+  ) : null;
+  return initial === null ? (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        {open ? (
-          <AddPluginDialogContent
-            initial={initial ?? null}
-            onOpenChange={onOpenChange}
-            onInstalled={onInstalled}
-          />
-        ) : null}
-      </DialogContent>
+      <DialogContent className="sm:max-w-md">{content}</DialogContent>
     </Dialog>
+  ) : (
+    <PluginPrintDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      testId="install-plugin-print"
+    >
+      {content}
+    </PluginPrintDialog>
   );
 }
 
@@ -112,149 +106,6 @@ function buildRequest(
   }
   const trimmed = sourceText.trim();
   return trimmed.length === 0 ? null : { kind: "direct", source: trimmed };
-}
-
-function resolvedSourceRows(
-  source: PluginCatalogResolvedSource,
-): { label: string; value: string; href?: string }[] {
-  if (source.kind === "npm") {
-    return [
-      {
-        label: "npm package",
-        value: `${source.package}@${source.range ?? source.tag ?? "latest"}`,
-      },
-      ...(source.registry === undefined
-        ? []
-        : [{ label: "registry", value: source.registry }]),
-      ...(source.resolvedVersion === undefined
-        ? []
-        : [{ label: "resolves to version", value: source.resolvedVersion }]),
-      ...(source.unresolvedReason === undefined
-        ? []
-        : [{ label: "not resolved", value: source.unresolvedReason }]),
-    ];
-  }
-  return [
-    { label: "repository", value: source.url, href: source.url },
-    ...(source.subdir === undefined
-      ? []
-      : [{ label: "subdirectory", value: source.subdir }]),
-    ...(source.ref === undefined ? [] : [{ label: "ref", value: source.ref }]),
-    ...(source.range === undefined
-      ? []
-      : [
-          {
-            label: "semver range",
-            value:
-              source.tagPrefix === undefined
-                ? source.range
-                : `${source.range} (tags ${source.tagPrefix}vX.Y.Z)`,
-          },
-        ]),
-    ...(source.resolvedTag === undefined
-      ? []
-      : [{ label: "resolves to tag", value: source.resolvedTag }]),
-    ...(source.resolvedCommit === undefined
-      ? []
-      : [{ label: "resolves to commit", value: source.resolvedCommit }]),
-    ...(source.unresolvedReason === undefined
-      ? []
-      : [{ label: "not resolved", value: source.unresolvedReason }]),
-  ];
-}
-
-function ListedSourceDisclosure({
-  plan,
-  pending,
-  error,
-}: {
-  plan: PluginCatalogInstallPlan | undefined;
-  pending: boolean;
-  error: unknown;
-}) {
-  if (pending) {
-    return (
-      <p className="text-2xs text-subtle-foreground" role="status">
-        Resolving the listed source…
-      </p>
-    );
-  }
-  if (error !== null && error !== undefined) {
-    return (
-      <p className="text-2xs text-warning-text" role="status">
-        Could not resolve this listing&rsquo;s source:{" "}
-        {pluginAdminErrorMessage(error)}
-      </p>
-    );
-  }
-  if (plan === undefined || plan.kind !== "marketplace" || plan.official) {
-    return null;
-  }
-  const author =
-    plan.author.url === null ? null : (
-      <a
-        href={plan.author.url}
-        target="_blank"
-        rel="noreferrer"
-        className="underline underline-offset-2"
-      >
-        {plan.author.name}
-      </a>
-    );
-  return (
-    <div className="space-y-1.5 rounded-md border border-border bg-muted/30 px-3 py-2">
-      <p className="text-2xs text-subtle-foreground">
-        {plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME ? (
-          <>
-            Listed in{" "}
-            <span className="text-foreground">
-              {plan.marketplaceDisplayName}
-            </span>
-            , where anyone can list a plugin. Cloudroom does not review it.
-          </>
-        ) : (
-          <>
-            Listed by{" "}
-            <span className="text-foreground">
-              {plan.marketplaceDisplayName}
-            </span>
-            , a third-party marketplace that Cloudroom does not review.
-          </>
-        )}
-      </p>
-      <dl className="space-y-0.5">
-        <div className="flex gap-2">
-          <dt className="w-28 shrink-0 text-2xs text-subtle-foreground">
-            author
-          </dt>
-          <dd className="min-w-0 break-all font-mono text-2xs text-foreground">
-            {author ?? plan.author.name}
-          </dd>
-        </div>
-        {resolvedSourceRows(plan.resolvedSource).map((row) => (
-          <div key={row.label} className="flex gap-2">
-            <dt className="w-28 shrink-0 text-2xs text-subtle-foreground">
-              {row.label}
-            </dt>
-            <dd className="min-w-0 break-all font-mono text-2xs text-foreground">
-              {row.href === undefined ? (
-                row.value
-              ) : (
-                <a
-                  href={row.href}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="underline underline-offset-2 hover:text-foreground"
-                >
-                  {row.value}
-                </a>
-              )}
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
 }
 
 function AddPluginDialogContent({
@@ -315,59 +166,82 @@ function AddPluginDialogContent({
     },
   });
 
+  if (initial !== null) {
+    const listing = plan?.kind === "marketplace" ? plan : null;
+    const author =
+      initial.author?.name ?? (listed ? "an unknown author" : "Cloudroom");
+    const by = `by ${authorText(author, 40)}`;
+    const unresolved = planQuery.error
+      ? pluginAdminErrorMessage(planQuery.error)
+      : listing?.resolvedSource.unresolvedReason;
+    return (
+      <PluginPrint
+        plugin={describedPlugin(
+          {
+            name: initial.displayName,
+            description: initial.description,
+            icon: initial.icon,
+            // Only a one-color icon can be printed.
+            iconUrl: initial.iconTinted ? initial.iconUrl : null,
+          },
+          listing !== null
+            ? listedPluginSource(listing)
+            : listed && planQuery.isFetching
+              ? `${by} · checking the version…`
+              : by,
+          listed ? false : null,
+        )}
+        // Another marketplace can use the ID of one of our plugins, but not its drawing.
+        art={listed ? null : cardArt(initial.pluginId)}
+        verb="Install"
+        pendingVerb="Installing"
+        pending={install.isPending}
+        blocked={listed && (planQuery.isFetching || plan === undefined)}
+        declineLabel="Cancel"
+        error={
+          install.error !== null
+            ? pluginAdminErrorMessage(install.error)
+            : unresolved === undefined
+              ? null
+              : `Could not find the version to install: ${unresolved}`
+        }
+        details={
+          listed
+            ? listing === null
+              ? [{ label: "source", value: initial.source }]
+              : catalogPluginRows(listing)
+            : catalogPluginRows({ kind: "bundled", ...initial })
+        }
+        onApprove={() => {
+          if (request !== null) install.mutate(request);
+        }}
+        onDecline={() => onOpenChange(false)}
+      />
+    );
+  }
+
   return (
     <>
       <DialogHeader>
-        <DialogTitle>
-          {initial !== null ? `Install ${initial.displayName}?` : "Add plugin"}
-        </DialogTitle>
+        <DialogTitle>Add plugin</DialogTitle>
         <DialogDescription>
-          {initial === null
-            ? "Install from npm, a Git repository, or a local path."
-            : listed
-              ? "Install this plugin from the source its marketplace lists."
-              : "Install this plugin, bundled with Cloudroom."}
+          Install from npm, a Git repository, or a local path.
         </DialogDescription>
       </DialogHeader>
       <div className="space-y-3">
-        {initial !== null ? (
-          <div className="space-y-1.5 rounded-md border border-border bg-muted/30 px-3 py-2">
-            <div className="flex items-center gap-2.5">
-              <CatalogEntryIcon entry={initial} className="size-6" />
-              <span className="text-sm font-medium text-foreground">
-                {initial.displayName}
-              </span>
-              <span className="ml-auto font-mono text-xs text-subtle-foreground">
-                {initial.entryId}
-              </span>
-            </div>
-            <p className="overflow-x-auto whitespace-nowrap font-mono text-2xs text-subtle-foreground">
-              {initial.source}
-            </p>
-          </div>
-        ) : (
-          <div>
-            <Input
-              value={sourceText}
-              autoFocus
-              placeholder="https://github.com/owner/room-plugin-name"
-              aria-label="Plugin source"
-              className="h-8 font-mono text-xs"
-              onChange={(event) => setSourceText(event.target.value)}
-            />
-            <p className="mt-1.5 text-2xs text-subtle-foreground">
-              GitHub repository URL · npm:package[@version] · ./local/path
-            </p>
-          </div>
-        )}
-
-        {listed ? (
-          <ListedSourceDisclosure
-            plan={plan}
-            pending={planQuery.isFetching}
-            error={planQuery.error}
+        <div>
+          <Input
+            value={sourceText}
+            autoFocus
+            placeholder="https://github.com/owner/room-plugin-name"
+            aria-label="Plugin source"
+            className="h-8 font-mono text-xs"
+            onChange={(event) => setSourceText(event.target.value)}
           />
-        ) : null}
+          <p className="mt-1.5 text-2xs text-subtle-foreground">
+            GitHub repository URL · npm:package[@version] · ./local/path
+          </p>
+        </div>
 
         {install.isError ? (
           <p
@@ -400,22 +274,20 @@ function AddPluginDialogContent({
         </Button>
         <Button
           type="button"
-          disabled={
-            request === null ||
-            install.isPending ||
-            (listed && (planQuery.isFetching || plan === undefined))
-          }
+          disabled={request === null || install.isPending}
           aria-busy={install.isPending}
           onClick={() => {
             if (request !== null) install.mutate(request);
           }}
         >
           {install.isPending ? (
-            <Icon name="Spinner" className="animate-spin" />
-          ) : null}
-          {install.isPending
-            ? `Installing ${initial?.displayName ?? "plugin"}…`
-            : `Install ${initial?.displayName ?? "plugin"}`}
+            <>
+              <Icon name="Spinner" className="animate-spin" />
+              Installing plugin…
+            </>
+          ) : (
+            "Install plugin"
+          )}
         </Button>
       </DialogFooter>
     </>

@@ -10,6 +10,8 @@ import {
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
 import {
+  getDocumentFileFormat,
+  getMediaFilePreviewType,
   isCsvFilePreview,
   isHtmlFilePreviewPath,
   isMarkdownFilePreview,
@@ -58,6 +60,7 @@ import {
   type FilePreviewViewMode,
   type TextFilePreviewKind,
 } from "./file-preview-renderers";
+import { SaveFile, type SaveTarget } from "./SaveFile";
 import { useDocumentFilePreview } from "./useDocumentFilePreview";
 
 export { buildCsvPreviewData, getCsvTruncationNote };
@@ -71,6 +74,19 @@ const VIEW_MODE_BTN_CLASS =
 const HTML_IFRAME_SANDBOX = "allow-scripts" as const;
 // Server HTML preview routes reject bodies above 5 MiB (HTTP 413); reserve 3 bytes for a stripped UTF-8 BOM.
 const HTML_PREVIEW_MAX_BYTES = 5 * 1024 * 1024 - 3;
+
+const DOCUMENT_PATH = /\.(?:csv|html?|markdown|md|pdf|rtf|srt|txt|vtt)$/i;
+
+/** Source code keeps the plain download icon: it lives in Git, and "Save" beside it reads as saving an edit. */
+function isSourceCode(state: FilePreviewState, path: string): boolean {
+  // Any other type that opens is text, shown as code.
+  return (
+    state.kind !== "error" &&
+    !DOCUMENT_PATH.test(path) &&
+    getMediaFilePreviewType(path) === null &&
+    getDocumentFileFormat(path) === null
+  );
+}
 
 export function exceedsHtmlPreviewLimit(content: string): boolean {
   if (content.length * 3 <= HTML_PREVIEW_MAX_BYTES) return false;
@@ -157,6 +173,7 @@ function FilePreviewHeader({
   onOpenInEditor,
   onRevealInFinder,
   onDownload,
+  saveTarget,
   onRefresh,
   isRefreshing,
   statusLabel,
@@ -174,6 +191,7 @@ function FilePreviewHeader({
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
   onDownload?: (path: string) => void;
+  saveTarget?: SaveTarget;
   onRefresh?: () => void;
   isRefreshing: boolean;
   statusLabel: WorkspaceFilePreviewStatusLabel | null;
@@ -322,7 +340,7 @@ function FilePreviewHeader({
               </>
             ) : null}
 
-            {onDownload ? (
+            {onDownload && !saveTarget ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -347,6 +365,14 @@ function FilePreviewHeader({
               <RevealButton onClick={() => onRevealInFinder(copyPath)} />
             ) : null}
           </div>
+
+          {onDownload && saveTarget ? (
+            <SaveFile
+              key={saveTarget.path}
+              {...saveTarget}
+              onDownload={() => onDownload(path)}
+            />
+          ) : null}
 
           {showWrapToggle || toggleKind !== null ? (
             <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -429,6 +455,8 @@ export interface FilePreviewProps {
   onRevealInFinder?: (path: string) => void;
   onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
+  /** Lets the file go to cloud storage too. Set for accounts that can store files. */
+  saveTarget?: SaveTarget;
   onRefresh?: () => void;
   isRefreshing?: boolean;
   markdownLinkRouting?: MarkdownLinkRouting;
@@ -446,6 +474,7 @@ export function FilePreview({
   onRevealInFinder,
   onOpenInBrowser,
   onDownload,
+  saveTarget,
   onRefresh,
   isRefreshing = false,
   markdownLinkRouting,
@@ -538,6 +567,11 @@ export function FilePreview({
           onOpenInEditor={onOpenInEditor}
           onRevealInFinder={onRevealInFinder}
           onDownload={onDownload}
+          saveTarget={
+            state.kind === "not-found" || isSourceCode(state, path)
+              ? undefined
+              : saveTarget
+          }
           onRefresh={handleRefresh}
           isRefreshing={isRefreshing}
           statusLabel={statusLabel}
@@ -789,6 +823,7 @@ export function SecondaryPanelFilePreview({
   onRevealInFinder,
   onOpenInBrowser,
   onDownload,
+  saveTarget,
   onRefresh,
   statusLabel = null,
 }: {
@@ -806,6 +841,7 @@ export function SecondaryPanelFilePreview({
   onRevealInFinder?: (path: string) => void;
   onOpenInBrowser?: (path: string) => void;
   onDownload?: (path: string) => void;
+  saveTarget?: SaveTarget;
   onRefresh?: () => void;
   statusLabel?: WorkspaceFilePreviewStatusLabel | null;
 }) {
@@ -839,6 +875,7 @@ export function SecondaryPanelFilePreview({
       onRevealInFinder={onRevealInFinder}
       onOpenInBrowser={onOpenInBrowser}
       onDownload={onDownload}
+      saveTarget={saveTarget}
       onRefresh={onRefresh}
       isRefreshing={isRefreshing}
       markdownLinkRouting={

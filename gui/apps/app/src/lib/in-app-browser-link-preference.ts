@@ -1,15 +1,18 @@
 import { useAtom } from "jotai";
-import { createBooleanPreferenceAtom } from "./browser-storage";
+import { atomWithStorage } from "jotai/utils";
+import { createLocalStorageSyncStorage } from "./browser-storage";
+import { isLocalOnlyUrl } from "./loopback-hostname";
 
 const OPEN_LINKS_IN_APP_BROWSER_STORAGE_KEY = "room.openLinksInAppBrowser";
 
-const OPEN_LINKS_IN_APP_BROWSER_DEFAULT = false;
+/** Which web links open in the built-in browser. Localhost ones by default: there, a site is one click from being published. */
+export type OpenLinksInAppBrowser = "localhost" | "all" | "none";
 
 type UrlOpenTarget = "in-app-browser" | "external-browser" | "unhandled";
 
 interface ResolveUrlOpenTargetArgs {
   desktopBrowserAvailable: boolean;
-  openLinksInAppBrowser: boolean;
+  openLinksInAppBrowser: OpenLinksInAppBrowser;
   url: string;
 }
 
@@ -32,7 +35,11 @@ export function resolveUrlOpenTarget({
   if (!isHttpOrHttpsUrl(url)) {
     return "unhandled";
   }
-  if (desktopBrowserAvailable && openLinksInAppBrowser) {
+  if (
+    desktopBrowserAvailable &&
+    (openLinksInAppBrowser === "all" ||
+      (openLinksInAppBrowser === "localhost" && isLocalOnlyUrl(url)))
+  ) {
     return "in-app-browser";
   }
   return "external-browser";
@@ -63,10 +70,23 @@ export function openUrlByPreference({
   }
 }
 
-const openLinksInAppBrowserPreferenceAtom = createBooleanPreferenceAtom(
-  OPEN_LINKS_IN_APP_BROWSER_STORAGE_KEY,
-  OPEN_LINKS_IN_APP_BROWSER_DEFAULT,
-);
+const openLinksInAppBrowserPreferenceAtom =
+  atomWithStorage<OpenLinksInAppBrowser>(
+    OPEN_LINKS_IN_APP_BROWSER_STORAGE_KEY,
+    "localhost",
+    createLocalStorageSyncStorage<OpenLinksInAppBrowser>({
+      parse: (stored, initial) => {
+        // It was a switch until 2026-12-19. A choice made then still counts.
+        if (stored === "true") return "all";
+        if (stored === "false") return "none";
+        return stored === "localhost" || stored === "all" || stored === "none"
+          ? stored
+          : initial;
+      },
+      serialize: (value) => value,
+    }),
+    { getOnInit: true },
+  );
 
 export function useOpenLinksInAppBrowserPreference() {
   return useAtom(openLinksInAppBrowserPreferenceAtom);

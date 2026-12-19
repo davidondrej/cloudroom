@@ -417,6 +417,7 @@ const hostDaemonOnlineRpcResponseSuccessSchema = z.discriminatedUnion(
     onlineRpcResponseSuccessSchemaFor("host.list_files"),
     onlineRpcResponseSuccessSchemaFor("host.list_paths"),
     onlineRpcResponseSuccessSchemaFor("host.mkdir"),
+    onlineRpcResponseSuccessSchemaFor("host.run_script"),
     onlineRpcResponseSuccessSchemaFor("claude.setup_token"),
     onlineRpcResponseSuccessSchemaFor("host.move_path"),
     onlineRpcResponseSuccessSchemaFor("host.remove_path"),

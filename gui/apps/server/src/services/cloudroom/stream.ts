@@ -18,7 +18,7 @@ import {
 import { codexOutage } from "./openai-status.js";
 import { connectionFailure, connectionOrReplayFailed, continuedFrom, sessionNotFound, young } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
-import { openHostedBrowserTab } from "./hosting-tab.js";
+import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, bindings, commands, saveBinding, saveStatus, statusOf, unstartedTurn, type Binding } from "./store.js";
 import { saveCloudImages } from "./teleport-local.js";
@@ -513,8 +513,8 @@ export class CloudStream {
       const deployed = z.object({ slug: z.string().min(1) }).safeParse(record.data);
       if (deployed.success) {
         void this.rt.sandboxes.hosting({ action: "list" }).then((reply) => {
-          const site = z.object({ sites: z.array(z.object({ slug: z.string(), url: z.string() })) }).parse(reply).sites.find((s) => s.slug === deployed.data.slug);
-          if (site) show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, site.slug, site.url));
+          const site = z.object({ sites: z.array(hostedSiteSchema) }).parse(reply).sites.find((s) => s.slug === deployed.data.slug);
+          if (site) show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, site));
         }).catch((error: unknown) => this.rt.host.warn("A deployed site's tab could not be opened", error, { threadId: saved.threadId }));
       }
     }

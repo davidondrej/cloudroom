@@ -1,5 +1,12 @@
+import { useQuery } from "@tanstack/react-query";
 import { cloudModelOptions } from "@/cloud/cloud-api";
-import { cloudHarness, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
+import { useClaudeConnection } from "@/components/ClaudeConnection";
+import {
+  cloudHarness,
+  useCloudroomAccount,
+  useCloudroomConnection,
+} from "@/hooks/queries/cloudroom-queries";
+import { sdk } from "@/lib/sdk";
 import {
   antigravityCloudModels,
   antigravityCloudState,
@@ -89,6 +96,7 @@ export { formatModelLabel, resolvePermissionModeSelection };
 
 const EMPTY_PROVIDERS: ProviderInfo[] = [];
 const EMPTY_COMPOSER_ACTIONS: ProviderComposerAction[] = [];
+const NO_HIDDEN_PROVIDER_IDS: readonly string[] = [];
 
 const DEFAULT_SUPPORTED_PERMISSION_MODES: readonly PermissionMode[] = ["full"];
 
@@ -201,7 +209,37 @@ const NO_MODEL_LOAD_ERROR: SystemExecutionOptionsModelLoadError | null = null;
 
 type InitialReadyProviderResolution =
   | { status: "unresolved" }
-  | { status: "resolved"; providerId: string | null };
+  | { status: "resolved"; target: "cloud" | "local"; providerId: string | null };
+
+/** Fallback order when no provider is saved (ADR 20261219-112000):
+ *  Claude (if ready) -> Codex (if ready) -> Cloudroom Agent (if visible/available) -> other ready non-uncensored. */
+export function selectPreferredReadyProvider({
+  providers,
+  visibleProvider,
+}: {
+  providers: readonly { providerId: string; status: string }[];
+  visibleProvider: (id: string | null | undefined) => string;
+}): string | undefined {
+  const ready = providers.filter(
+    (provider) =>
+      provider.status === "ready" &&
+      provider.providerId !== "uncensored" &&
+      visibleProvider(provider.providerId) !== "",
+  );
+  if (ready.some((provider) => provider.providerId === "claude-code")) {
+    return "claude-code";
+  }
+  if (ready.some((provider) => provider.providerId === "codex")) {
+    return "codex";
+  }
+  if (
+    visibleProvider("cloudroom-agent") !== "" &&
+    providers.some((provider) => provider.providerId === "cloudroom-agent")
+  ) {
+    return "cloudroom-agent";
+  }
+  return ready[0]?.providerId;
+}
 
 const LEGACY_MANAGED_WORKTREE_VALUE = /^host:[^:]+:worktree$/;
 const LEGACY_HOST_LOCAL_VALUE = /^host:[^:]+:local$/;
@@ -353,13 +391,17 @@ export function useThreadCreationOptions(
 
   const systemConfig = useSystemConfig();
   const hiddenProviderIds = usesStoredCreateSelections
-    ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? [])
-    : [];
+    ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? NO_HIDDEN_PROVIDER_IDS)
+    : NO_HIDDEN_PROVIDER_IDS;
   const visibleProvider = (id: string | null | undefined) =>
     id && !notOffered(id) && !hiddenProviderIds.includes(id) ? id : "";
+  const savedDefaultProviderId = usesStoredCreateSelections
+    ? visibleProvider(systemConfig.data?.generalSettings.defaultProviderId)
+    : "";
   const selectedProviderIdBeforeReadyFallback = usesStoredCreateSelections
     ? visibleProvider(storedProviderId) ||
-      visibleProvider(renderedThreadSelections.selectedProviderId)
+      visibleProvider(renderedThreadSelections.selectedProviderId) ||
+      savedDefaultProviderId
     : renderedThreadSelections.selectedProviderId;
   const rawPermissionMode = usesStoredCreateSelections
     ? storedPermissionMode || renderedThreadSelections.permissionMode
@@ -374,6 +416,7 @@ export function useThreadCreationOptions(
     selectedProviderIdBeforeReadyFallback,
   );
   const executionOptionsQueryEnabled = enabled;
+  const cloudTarget = options?.cloud === true;
   const executionOptionsRouting = resolveProviderRouting
     ? resolveProviderRouting(
         rawEnvironmentSelectionValue,
@@ -388,58 +431,105 @@ export function useThreadCreationOptions(
           : { modelCatalogScope: knownModelCatalogScope }),
         scope,
       });
+  const providerStatesRouting = executionOptionsRouting.environmentId
+    ? { environmentId: executionOptionsRouting.environmentId }
+    : executionOptionsRouting.hostId
+      ? { hostId: executionOptionsRouting.hostId }
+      : {};
   const canResolveReadyProvider =
     executionOptionsQueryEnabled &&
     scope === "new-thread" &&
     preferReadyProviderWhenUnset &&
     selectedProviderIdBeforeReadyFallback.length === 0;
+  const readyTarget = cloudTarget ? "cloud" : "local";
+  const hasLatchedReadyProvider =
+    initialReadyProvider.status === "resolved" &&
+    initialReadyProvider.target === readyTarget;
   const shouldResolveReadyProvider =
-    canResolveReadyProvider && initialReadyProvider.status === "unresolved";
+    canResolveReadyProvider && !hasLatchedReadyProvider;
+  const shouldResolveLocalReady = shouldResolveReadyProvider && !cloudTarget;
+  const shouldResolveCloudReady = shouldResolveReadyProvider && cloudTarget;
   const providerStatesQuery = useSystemProviderStates({
-    enabled: shouldResolveReadyProvider,
-    ...executionOptionsRouting,
+    enabled: shouldResolveLocalReady,
+    ...providerStatesRouting,
     poll: false,
   });
+  const cloudAccountForReady = useCloudroomAccount(shouldResolveCloudReady);
+  const cloudAccountId = cloudAccountForReady.data?.account?.id;
+  const cloudSignedIn = Boolean(
+    cloudAccountForReady.data?.ready &&
+      (cloudAccountId || cloudAccountForReady.data?.selfHosted),
+  );
+  const cloudClaudeReadyQuery = useClaudeConnection(
+    { target: "cloud" },
+    shouldResolveCloudReady && cloudSignedIn,
+    true,
+  );
+  const cloudCodexReadyQuery = useQuery({
+    queryKey: ["cloudroom-codex-auth", cloudAccountId],
+    enabled:
+      shouldResolveCloudReady &&
+      cloudSignedIn &&
+      cloudClaudeReadyQuery.isSuccess &&
+      cloudClaudeReadyQuery.data?.state !== "connected",
+    queryFn: ({ signal }) => sdk.cloudroom.codexAuth(signal),
+    retry: false,
+  });
   // Uncensored writes a placeholder token so its Pi bridge boots before sign-in;
-  // never auto-select it without passing UncensoredGateDialog. Prefer the user's
-  // own connected agents (Claude, Codex, Pi, etc.) before falling back to Cloudroom Agent.
-  const readyProviders = shouldResolveReadyProvider
-    ? (providerStatesQuery.data?.providers.filter(
-        (provider) =>
-          provider.status === "ready" &&
-          provider.providerId !== "uncensored" &&
-          visibleProvider(provider.providerId) !== "",
-      ) ?? [])
-    : [];
-  const queriedReadyProviderId = (
-    readyProviders.find((provider) => provider.providerId !== "cloudroom-agent") ??
-    readyProviders[0]
-  )?.providerId;
-  const readyProviderId =
-    initialReadyProvider.status === "resolved"
-      ? (initialReadyProvider.providerId ?? undefined)
-      : queriedReadyProviderId;
+  // never auto-select it without passing UncensoredGateDialog.
+  // Claude (ready) -> Codex (ready) -> Cloudroom Agent (ADR 20261219-112000).
+  const localQueriedReadyProviderId = shouldResolveLocalReady
+    ? selectPreferredReadyProvider({
+        providers: providerStatesQuery.data?.providers ?? [],
+        visibleProvider,
+      })
+    : undefined;
+  const cloudReadySettled =
+    shouldResolveCloudReady &&
+    cloudAccountForReady.isSuccess &&
+    (!cloudSignedIn ||
+      cloudClaudeReadyQuery.data?.state === "connected" ||
+      (cloudClaudeReadyQuery.isSuccess && cloudCodexReadyQuery.isSuccess));
+  const cloudQueriedReadyProviderId = cloudReadySettled
+    ? cloudClaudeReadyQuery.data?.state === "connected" &&
+      visibleProvider("claude-code") !== ""
+      ? "claude-code"
+      : cloudCodexReadyQuery.data?.state === "connected" &&
+          visibleProvider("codex") !== ""
+        ? "codex"
+        : visibleProvider("cloudroom-agent") || undefined
+    : undefined;
+  const queriedReadyProviderId = cloudTarget
+    ? cloudQueriedReadyProviderId
+    : localQueriedReadyProviderId;
+  const readyQuerySucceeded = cloudTarget
+    ? cloudReadySettled
+    : shouldResolveLocalReady && providerStatesQuery.isSuccess;
+  const readyProviderId = hasLatchedReadyProvider
+    ? (initialReadyProvider.providerId ?? undefined)
+    : queriedReadyProviderId;
   useEffect(() => {
-    if (!shouldResolveReadyProvider || providerStatesQuery.isPending) {
+    if (!shouldResolveReadyProvider || !readyQuerySucceeded) {
       return;
     }
     setInitialReadyProvider((current) =>
-      current.status === "resolved"
+      current.status === "resolved" && current.target === readyTarget
         ? current
         : {
             status: "resolved",
+            target: readyTarget,
             providerId: queriedReadyProviderId ?? null,
           },
     );
   }, [
-    providerStatesQuery.isPending,
     queriedReadyProviderId,
+    readyQuerySucceeded,
+    readyTarget,
     shouldResolveReadyProvider,
   ]);
   const rawSelectedProviderId =
     selectedProviderIdBeforeReadyFallback || readyProviderId || "";
   const executionOptionsProviderId = rawSelectedProviderId || undefined;
-  const cloudTarget = options?.cloud === true;
   const cloudCatalogProviderId =
     cloudTarget &&
     (rawSelectedProviderId === "acp-antigravity" ||
@@ -509,12 +599,20 @@ export function useThreadCreationOptions(
     ) {
       return rawSelectedProviderId;
     }
+    if (
+      canResolveReadyProvider &&
+      !hiddenProviderIds.includes("cloudroom-agent") &&
+      !notOffered("cloudroom-agent") &&
+      providers.some((provider) => provider.id === "cloudroom-agent")
+    ) {
+      return "cloudroom-agent";
+    }
     return (
       providers.find((provider) => provider.id !== "uncensored")?.id ??
       providers[0]?.id ??
       ""
     );
-  }, [providers, rawSelectedProviderId]);
+  }, [canResolveReadyProvider, hiddenProviderIds, providers, rawSelectedProviderId]);
 
   // A self-hosted Core runs its configured Pi provider and model, so it comes first. The PC's Pi models stay listed:
   // copying logins (ADR 0130) can make them work there too. Without the PC's levels for it, the Core's Pi levels are
@@ -751,8 +849,9 @@ export function useThreadCreationOptions(
     usesLocalThreadSelections && threadResetKey !== resetKey;
   const effectiveInitialProviderSource: ExecutionInputFieldSource | undefined =
     canResolveReadyProvider &&
-    readyProviderId !== undefined &&
-    effectiveProviderId === readyProviderId
+    effectiveProviderId.length > 0 &&
+    ((readyProviderId !== undefined && effectiveProviderId === readyProviderId) ||
+      effectiveProviderId === "cloudroom-agent")
       ? "client-preference"
       : undefined;
   const executionInputSources = useMemo(

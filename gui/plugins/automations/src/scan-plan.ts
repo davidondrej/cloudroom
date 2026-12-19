@@ -77,8 +77,9 @@ export async function readCheapScanPlan(sdk: PlanSdk): Promise<CheapScanPlan | n
     sdk.cloudroom.claudeAuth().catch(() => null),
     sdk.cloudroom.codexAuth().catch(() => null),
   ]);
-  const providerId: "claude-code" | "codex" =
-    !isConnected(claude) && isConnected(codex) ? "codex" : "claude-code";
+  const providerId: "claude-code" | "codex" | null =
+    isConnected(claude) ? "claude-code" : isConnected(codex) ? "codex" : null;
+  if (!providerId) return null;
 
   let plan: string | null = null;
 

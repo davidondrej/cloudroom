@@ -29,6 +29,7 @@
     "room-plugin-machine-ssh": "workspace:*",
     "room-plugin-monaco-editor": "workspace:*",
     "room-plugin-pdf-preview": "workspace:*",
+    "room-plugin-provider-a0lite": "workspace:*",
     "room-plugin-provider-acp": "workspace:*",
     "room-plugin-provider-claude-code": "workspace:*",
     "room-plugin-provider-cloudroom-agent": "workspace:*",

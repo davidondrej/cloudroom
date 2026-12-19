@@ -477,6 +477,13 @@ async function probeAcpCli(
       missing: false,
     };
   }
+  // A0 Lite's installer also takes the name `a0` when it is free. That is another agent, not Agent Zero.
+  if (
+    name === "a0" &&
+    (await readFile(executable, "latin1").catch(() => "")).includes("a0lite")
+  ) {
+    return { version: null, missing: true };
+  }
   const { version, failedOutput } = await probeCliVersion(command);
   return {
     version,

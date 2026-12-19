@@ -14,7 +14,9 @@ import { piSetupEventSchema, threadGoalSetRequestSchema, updateThreadRequestSche
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
-import { openHostedBrowserTab } from "./hosting-tab.js";
+import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
+import { publishSchema, publishState, startPublish } from "./publish-site.js";
+import { savePathSchema, saveState, startSave } from "./save-file.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
@@ -182,6 +184,19 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/threads/:id/site", async context => {
     const input = z.object({ name: z.string().min(1).max(63), update: z.boolean() }).strict().parse(await context.req.json());
     return context.json(await publishThreadSite(deps, context.req.param("id"), input));
+  });
+  // The built-in browser's Publish button (docs/scopes/hosting-offering.md#publish-button).
+  app.get("/api/v1/cloudroom/threads/:id/publish", context => context.json(publishState(deps, context.req.param("id"))));
+  app.post("/api/v1/cloudroom/threads/:id/publish", async context => {
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
+    return context.json(startPublish(deps, context.req.param("id"), publishSchema.parse(await context.req.json())));
+  });
+  // The file preview's Save card (docs/scopes/storage-offering.md#save-card).
+  app.get("/api/v1/cloudroom/threads/:id/save-file", async context => context.json(await saveState(deps, context.req.param("id"), savePathSchema.parse(context.req.query("path")))));
+  app.post("/api/v1/cloudroom/threads/:id/save-file", async context => {
+    const { path } = z.object({ path: savePathSchema }).strict().parse(await context.req.json());
+    return context.json(startSave(deps, context.req.param("id"), path));
   });
   // The relay's signal that the account's Cloud threads changed, or the connect plugin after its tunnel came up or went
   // down (#237). The relay strips this header from visitors' requests; a forged one only makes the app list, every 5 s.
@@ -726,9 +741,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { thread, ...forward } = body;
     const reply = await hostingRequest<Record<string, unknown>>(deps, forward, product);
     if (body.action === "deploy-commit" && thread) {
-      const site = reply.site as { slug?: unknown; url?: unknown } | undefined;
-      if (typeof site?.slug === "string" && typeof site?.url === "string") {
-        try { openHostedBrowserTab(deps.db, (id, revealTabId) => deps.hub.notifyThread(id, ["tabs-changed"], { revealTabId }), thread, site.slug, site.url); } catch { /* best-effort */ }
+      const site = hostedSiteSchema.safeParse(reply.site);
+      if (site.success) {
+        try { openHostedBrowserTab(deps.db, (id, revealTabId) => deps.hub.notifyThread(id, ["tabs-changed"], { revealTabId }), thread, site.data); } catch { /* best-effort */ }
       }
     }
     return context.json(reply);
@@ -940,7 +955,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       if (action === "complete" && hasActiveClaudeTokenRun()) {
         const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
         if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
-        await submitClaudeTokenCode(String("code" in input ? input.code : ""));
+        const code = String("code" in input ? input.code : "");
+        const state = String("state" in input ? input.state : "");
+        await submitClaudeTokenCode(code.includes("#") || !state ? code : `${code}#${state}`);
         return context.json(await claudeStatus());
       }
       return context.json(await cloudroom(deps).claudeAuth(action, input.requestId, "code" in input ? String(input.code) : undefined, "state" in input ? String(input.state) : undefined));

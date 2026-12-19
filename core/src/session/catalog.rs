@@ -665,7 +665,8 @@ impl Manager {
                 | runtime::Kind::Antigravity
                 | runtime::Kind::OpenClaw
                 | runtime::Kind::AgentZero
-                | runtime::Kind::Omp => {
+                | runtime::Kind::Omp
+                | runtime::Kind::A0Lite => {
                     let capabilities = runtime::cursor::capabilities(*kind);
                     for (key, value) in capabilities.as_object().unwrap() {
                         harness[key] = value.clone();
@@ -680,19 +681,23 @@ impl Manager {
                         runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS,
                         runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS,
                         runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS,
+                        runtime::Kind::A0Lite => runtime::A0LITE_REASONING_LEVELS,
                         _ => runtime::PI_REASONING_LEVELS,
                     });
                     // Cursor and OpenCode open images from the attached path; fx gets them inline.
                     harness["attachments"] = json!({"images":true,"files":true});
                     harness["provider_selection"] = json!(false);
-                    // fx, Antigravity, and Hermes switch effort per turn; the others keep the launch level.
+                    // fx, Antigravity, Hermes, and A0 Lite switch effort per turn; the others keep the launch level.
                     if *kind == runtime::Kind::Fx {
                         harness["reasoning_levels"] =
                             json!([runtime::PI_REASONING_LEVELS, &["max"]].concat());
                     }
                     if matches!(
                         *kind,
-                        runtime::Kind::Fx | runtime::Kind::Antigravity | runtime::Kind::Hermes
+                        runtime::Kind::Fx
+                            | runtime::Kind::Antigravity
+                            | runtime::Kind::Hermes
+                            | runtime::Kind::A0Lite
                     ) {
                         harness["prompt_reasoning"] = json!(true);
                     }

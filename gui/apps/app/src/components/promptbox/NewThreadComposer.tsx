@@ -26,7 +26,11 @@ import { fetchWithAppSurface } from "@/lib/app-surface";
 import { withLocalStorage } from "@/lib/browser-storage";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
-import { CloudClaudeStrip, useCloudClaudeMissing } from "./banner/CloudClaudeStrip";
+import {
+  CloudClaudeStrip,
+  CloudroomSignInStrip,
+  useClaudeSendGate,
+} from "./banner/CloudClaudeStrip";
 import { CloudCapacityCard, CloudLimitCard, CloudQueueCard, FreePlanTip } from "@/components/CloudQueue";
 import { OneClickScans } from "@/components/ActivationChecklist";
 import { TryCloudHint } from "@/components/promptbox/TryCloudHint";
@@ -1176,15 +1180,39 @@ export function NewThreadComposer({
   const agyState = agyCloud ? antigravityCloudState(cloudConnection, agyLogin) : "ready";
   const agyNeedsLogin = agyState !== "ready";
   const cloudAgentMissing = cloudKnown && !cloudHarness(cloudConnection.data, selectedProviderId);
-  // Most first Cloud prompts that failed were Claude Code with no Claude login anywhere: the strip in the composer says so first.
-  const claudeMissing = useCloudClaudeMissing(isPaneVisible && executionTarget === "cloud" && !vps.isLoading && !vps.isError && !landsOnVps && !cloudQueue && !cloudAgentMissing && selectedProviderId === "claude-code");
+  // Block Claude sends before dispatch when Claude Code isn't installed or connected on the active target.
+  const claudeGateActive =
+    isPaneVisible &&
+    selectedProviderId === "claude-code" &&
+    (executionTarget === "cloud"
+      ? !vps.isLoading &&
+        !vps.isError &&
+        !landsOnVps &&
+        !cloudQueue &&
+        !cloudAgentMissing
+      : true);
+  const claudeGate = useClaudeSendGate({
+    active: claudeGateActive,
+    target: executionTarget,
+    hostId:
+      executionTarget === "local" ? executionOptionsRouting.hostId : undefined,
+    environmentId:
+      executionTarget === "local"
+        ? executionOptionsRouting.environmentId
+        : undefined,
+  });
+  const claudeMissing = claudeGate.blocked;
+  const cloudroomSignedOut =
+    isPaneVisible &&
+    selectedProviderId === "cloudroom-agent" &&
+    cloudLocked;
   const cloudChoiceReason: CloudChoiceReason | null = cloudLocked
     ? "signed_out"
     : storedExecutionTarget === "cloud" && executionTarget === "local"
       ? "agent_unsupported"
       : cloudAgentMissing
         ? "agent_not_in_cloud"
-        : claudeMissing
+        : executionTarget === "cloud" && claudeMissing
           ? "claude_not_connected"
           : cloudQueue
             ? cloudQueue.regionBlocked ? "region" : "queue"
@@ -1201,10 +1229,11 @@ export function NewThreadComposer({
   }, [cloudChoiceAction, cloudChoiceReason]);
   const cloudFiltered = cloudKnown && !cliSelectsModel(selectedProviderId) && cloudLevels.length > 0;
   const availableReasoningOptions = cloudFiltered ? reasoningOptions.filter((option) => cloudLevels.includes(option.value)) : reasoningOptions;
-  const cloudOpenCodeModelsRef =
-    executionTarget === "cloud" && selectedProviderId === "acp-opencode"
-      ? cloudOpenCodeCatalog(cloudConnection.data)
-      : null;
+  const isCloudOpenCode =
+    executionTarget === "cloud" && selectedProviderId === "acp-opencode";
+  const cloudOpenCodeModelsRef = isCloudOpenCode
+    ? cloudOpenCodeCatalog(cloudConnection.data)
+    : null;
   const partitionedCloudModels = useMemo(
     () =>
       partitionCloudOpenCodeModelOptions(
@@ -1216,8 +1245,11 @@ export function NewThreadComposer({
   const effectiveModelOptions = partitionedCloudModels?.primary ?? modelOptions;
   const effectiveMoreModelOptions = partitionedCloudModels?.more ?? moreModelOptions;
   const cloudOpenCodeIssue = useMemo(
-    () => cloudOpenCodeModelIssue(cloudOpenCodeModelsRef, selectedThreadModel),
-    [cloudOpenCodeModelsRef, selectedThreadModel],
+    () =>
+      isCloudOpenCode
+        ? cloudOpenCodeModelIssue(cloudOpenCodeModelsRef, selectedThreadModel, true)
+        : null,
+    [isCloudOpenCode, cloudOpenCodeModelsRef, selectedThreadModel],
   );
 
   const promptDraft = usePromptDraftStorage(draftStorage);
@@ -1943,7 +1975,9 @@ export function NewThreadComposer({
         ?? (agyState === "signed_out" ? "Connect Antigravity to send in Cloud"
         : agyState === "checking" ? "Checking Antigravity…"
         : agyState === "unavailable" ? "Couldn't check Antigravity"
-        : claudeMissing ? "Connect Claude Code to send in Cloud"
+        : claudeGate.reason ? claudeGate.reason
+        : claudeGate.checking ? "Checking Claude Code…"
+        : cloudroomSignedOut ? "Sign in to use Cloudroom Agent"
         : cloudQueue ? (cloudQueue.regionBlocked ? "Cloud isn't available in your region yet" : "You're in the cloud queue")
         // Until the project list loads, the pick may be a removed project, even one the saved copy of the list
         // still shows: it would fail as "Project not found", then quietly turn into no project (#1347).
@@ -1958,7 +1992,8 @@ export function NewThreadComposer({
             : promptInput.length === 0
               ? "Type a message first"
               : null))
-    : localSubmitDisabledReason;
+    : (claudeGate.reason ??
+        (cloudroomSignedOut ? "Sign in to use Cloudroom Agent" : localSubmitDisabledReason));
   const seededMachine =
     seed?.executionTarget !== undefined || seed?.environment !== undefined;
   // A Local pick counts only when Cloud could have taken the thread.
@@ -2124,9 +2159,19 @@ export function NewThreadComposer({
     snapshotDraftBeforeOptionChange,
   );
   const codexOffered = providerOptions.some((option) => option.value === "codex");
+  const cloudroomOffered = providerOptions.some((option) => option.value === "cloudroom-agent");
+  const claudeOffered = providerOptions.some((option) => option.value === "claude-code");
   const switchToCodex = useCallback(() => {
-    reportCloudChoice("switched_agent", "claude_not_connected");
+    if (executionTarget === "cloud") {
+      reportCloudChoice("switched_agent", "claude_not_connected");
+    }
     handleProviderChange("codex");
+  }, [executionTarget, handleProviderChange]);
+  const switchToCloudroom = useCallback(() => {
+    handleProviderChange("cloudroom-agent");
+  }, [handleProviderChange]);
+  const switchToClaude = useCallback(() => {
+    handleProviderChange("claude-code");
   }, [handleProviderChange]);
   const handleModelChange = useDraftPreservingOptionChange(
     selectedModel,
@@ -2387,7 +2432,30 @@ export function NewThreadComposer({
               ),
             header: claudeMissing ? (
               <>
-                <CloudClaudeStrip onSwitchToCodex={codexOffered && !locks.provider ? switchToCodex : null} />
+                <CloudClaudeStrip
+                  target={executionTarget}
+                  hostId={
+                    executionTarget === "local"
+                      ? executionOptionsRouting.hostId
+                      : undefined
+                  }
+                  environmentId={
+                    executionTarget === "local"
+                      ? executionOptionsRouting.environmentId
+                      : undefined
+                  }
+                  needsInstall={claudeGate.needsInstall}
+                  onSwitchToCodex={codexOffered && !locks.provider ? switchToCodex : null}
+                  onSwitchToCloudroom={cloudroomOffered && !locks.provider ? switchToCloudroom : null}
+                />
+                {options.header}
+              </>
+            ) : cloudroomSignedOut ? (
+              <>
+                <CloudroomSignInStrip
+                  onSwitchToCodex={codexOffered && !locks.provider ? switchToCodex : null}
+                  onSwitchToClaude={claudeOffered && !locks.provider ? switchToClaude : null}
+                />
                 {options.header}
               </>
             ) : options.header,
@@ -2505,8 +2573,14 @@ export function NewThreadComposer({
       submitDisabledReason,
       cloudBlockedReason, agyNeedsLogin, agyState,
       claudeMissing,
+      claudeGate.needsInstall,
+      cloudroomSignedOut,
       codexOffered,
+      cloudroomOffered,
+      claudeOffered,
       switchToCodex,
+      switchToCloudroom,
+      switchToClaude,
       cloudQueue,
       cloudCapacity,
       cloudLimit,

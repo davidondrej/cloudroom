@@ -1,13 +1,19 @@
 import { useSyncExternalStore } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { HostedSite, ThreadSite } from "@cloudroom/sdk";
 import { appToast } from "@/components/ui/app-toast";
-import { useStoringAccount } from "@/hooks/queries/cloudroom-queries";
+import { useStoringAccount, useThreadPublish } from "@/hooks/queries/cloudroom-queries";
 import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { inNativeApp } from "@/lib/native-app";
 import { sdk } from "@/lib/sdk";
 
 const SITES = ["cloudroom-hosted-sites"];
+/** The account's sites, from the website. */
+export const hostedSitesQuery = { queryKey: SITES, queryFn: async () => (await sdk.cloudroom.hosting({ action: "list" }) as { sites: HostedSite[] }).sites };
+/** A site changed in the Share menu or in the browser's Publish card, so the other one reads it again. */
+export function refreshSites(client: QueryClient): void {
+  for (const queryKey of [SITES, ["cloudroom-thread-site"], ["cloudroom-thread-publish"]]) void client.invalidateQueries({ queryKey });
+}
 const threadSiteKey = (threadId: string) => ["cloudroom-thread-site", threadId];
 /** `publish` also updates a site that is online. */
 type SiteAction = "publish" | "public" | "private" | "delete";
@@ -16,8 +22,12 @@ type SiteAction = "publish" | "public" | "private" | "delete";
 const findOnline = (slugs: string[], sites: HostedSite[]) =>
   slugs.flatMap((slug) => sites.find((site) => site.slug === slug && site.deployBytes > 0) ?? [])[0];
 
-/** Whether the Share menu knows of a site from this chat that is online. Asks nothing. */
-export const useSharedSite = (threadId: string) => Boolean(useQuery<ThreadSite>({ queryKey: threadSiteKey(threadId), enabled: false }).data?.online.length);
+/** Whether the Share menu or the browser's Publish button knows of a site from this chat that is online. Asks nothing. */
+export function useSharedSite(threadId: string): boolean {
+  const shared = useQuery<ThreadSite>({ queryKey: threadSiteKey(threadId), enabled: false }).data?.online.length;
+  const published = useThreadPublish(threadId, false).data?.site;
+  return Boolean(shared || published);
+}
 
 /** What a mutation with this key is doing right now: its variables. `isPending` and `useIsMutating` stay stuck when it
  *  ends while its chat is hidden, and a chat that was closed and opened again would forget it. */
@@ -34,9 +44,8 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
   const client = useQueryClient();
   const canHost = Boolean(useStoringAccount()?.hosts) && !inNativeApp();
   const builtQuery = { queryKey: threadSiteKey(threadId), queryFn: ({ signal }: { signal: AbortSignal }) => sdk.cloudroom.threadSite(threadId, signal), staleTime: 5_000 };
-  const sitesQuery = { queryKey: SITES, queryFn: async () => (await sdk.cloudroom.hosting({ action: "list" }) as { sites: HostedSite[] }).sites };
   const built = useQuery({ ...builtQuery, enabled: canHost && open }).data;
-  const sites = useQuery({ ...sitesQuery, enabled: canHost && open && Boolean(built?.folder || built?.online.length) }).data;
+  const sites = useQuery({ ...hostedSitesQuery, enabled: canHost && open && Boolean(built?.folder || built?.online.length) }).data;
   // Until the website answers, the address this thread published to, so a site that is online never starts at Publish.
   const last = sites ? undefined : built?.online[0];
   const online: (Pick<HostedSite, "slug" | "url"> & Partial<HostedSite>) | undefined =
@@ -46,7 +55,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
   /** Publishes the site, or asks the agent to when it needs a build first. */
   const publish = async () => {
     const { names = [], online: slugs = [], ready = false } = built ?? {};
-    const mine = await client.fetchQuery({ ...sitesQuery, staleTime: 30_000 });
+    const mine = await client.fetchQuery({ ...hostedSitesQuery, staleTime: 30_000 });
     const live = findOnline(slugs, mine);
     // Never the name of another site of theirs, which publishing would replace. The last one is this project's alone.
     const name = live?.slug ?? names.find((free) => !findOnline([free], mine)) ?? names.at(-1) ?? "";
@@ -73,6 +82,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
       return null;
     },
     onSuccess: (done) => {
+      void client.invalidateQueries({ queryKey: ["cloudroom-thread-publish"] });
       if (done === "asked") close();
       else if (done === "updated") { if (!isOpen()) appToast.success("Site updated"); }
       else if (done) copy(done.url);

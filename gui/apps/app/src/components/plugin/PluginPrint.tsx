@@ -1,5 +1,11 @@
-import { useState, type ReactNode } from "react";
-import { DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
+import { useState, type ComponentProps, type ReactNode } from "react";
+import type { DescribedPlugin, DetailRow } from "@cloudroom/server-contract";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PluginCompactIconMask } from "./PluginIcon";
@@ -31,7 +37,7 @@ const inksFor = (name: string) =>
   ]!;
 
 const DOTS_FADE =
-  "radial-gradient(circle at 80% 58%, black 0%, black 20%, transparent 47%)";
+  "radial-gradient(circle at 80% var(--dots-y), black 0%, black 20%, transparent var(--dots-end))";
 
 /** An install reports no progress, so its drawing is printed again and again until it is done. */
 const PRINTING_CSS = `
@@ -44,32 +50,46 @@ const PRINTING_CSS = `
   [data-print-head] { animation: print-head 2.4s linear infinite; }
 }`;
 
-/** What the server says about a plugin an agent asked for (`DescribedPlugin` in human-click.ts). */
-export interface PluginRequest {
-  name: string;
-  what: string | null;
-  icon: string | null;
-  iconUrl: string | null;
-  source: string;
-  reviewed: boolean | null;
+/** The drawing of a card on the Plugins page, for a plugin that has one (PluginsFeatured.tsx). */
+export interface PrintArt {
+  inks: readonly [string, string];
+  /** Printed in the corner, like "N°06". */
+  label: ReactNode;
+  /** The drawing in one ink, on a 100 x 100 canvas. */
+  draw: (ink: string, knockout: string) => ReactNode;
 }
 
-/** One pass of the press: the plugin's icon in one ink. */
+/** One pass of the press: the plugin's drawing, or else its icon, in one ink. On a phone it is small, under the text. */
 function Plate({
   plugin,
+  art,
   ink,
+  knockout = ink,
   opacity,
   shift = "none",
 }: {
-  plugin: PluginRequest;
+  plugin: DescribedPlugin;
+  art: PrintArt | null;
   ink: string;
+  knockout?: string;
   opacity?: number;
   shift?: string;
 }) {
+  const style = { color: ink, opacity, transform: shift };
+  if (art !== null)
+    return (
+      <svg
+        viewBox="0 0 100 100"
+        className="absolute -right-2 -bottom-2.5 size-[150px] mix-blend-multiply @md:-right-3 @md:-bottom-[18px] @md:size-[250px]"
+        style={style}
+      >
+        {art.draw(ink, knockout)}
+      </svg>
+    );
   return (
     <span
-      className="absolute -right-4 -bottom-3.5 size-[212px] mix-blend-multiply [&_*]:[stroke-width:2.15]"
-      style={{ color: ink, opacity, transform: shift }}
+      className="absolute -right-2.5 -bottom-2.5 size-[140px] mix-blend-multiply @md:-right-4 @md:-bottom-4 @md:size-[232px] [&_*]:[stroke-width:2.15]"
+      style={style}
     >
       {plugin.iconUrl === null ? (
         <Icon
@@ -86,14 +106,17 @@ function Plate({
 
 function Drawing({
   plugin,
+  art,
   update,
   pending,
 }: {
-  plugin: PluginRequest;
+  plugin: DescribedPlugin;
+  art: PrintArt | null;
   update: boolean;
   pending: boolean;
 }) {
-  const [first, second] = inksFor(plugin.name);
+  const [first, second] = art?.inks ?? inksFor(plugin.name);
+  const plate = { plugin, art };
   return (
     <div
       aria-hidden
@@ -102,7 +125,7 @@ function Drawing({
       {pending ? (
         <>
           <style>{PRINTING_CSS}</style>
-          <Plate plugin={plugin} ink={BLACK} opacity={0.1} />
+          <Plate {...plate} ink={BLACK} opacity={0.1} />
           <div data-print-head className="absolute inset-0">
             <div
               className="ml-auto h-[1.5px] w-1/2"
@@ -118,7 +141,7 @@ function Drawing({
         data-print-sheet={pending ? "" : undefined}
       >
         <div
-          className="absolute inset-0"
+          className="absolute inset-0 [--dots-end:36%] [--dots-y:86%] @md:[--dots-end:47%] @md:[--dots-y:58%]"
           style={{
             backgroundImage: `radial-gradient(${second} 1.5px, transparent 1.95px)`,
             backgroundSize: "7px 7px",
@@ -129,15 +152,27 @@ function Drawing({
         {/* An update prints the new version over a faded old one. */}
         {update ? (
           <Plate
-            plugin={plugin}
+            {...plate}
             ink={BLACK}
             opacity={0.12}
-            shift="translate(-15px, -19px)"
+            shift="translate(-6.5%, -8%)"
           />
         ) : null}
-        <Plate plugin={plugin} ink={second} shift="translate(7px, 6px)" />
-        <Plate plugin={plugin} ink={first} />
+        <Plate
+          {...plate}
+          ink={second}
+          shift={art === null ? "translate(3.4%, 3%)" : "translate(4.4%, 3.8%)"}
+        />
+        <Plate {...plate} ink={first} knockout={PAPER} />
       </div>
+      {art === null ? null : (
+        <span
+          className="absolute top-6 right-6 font-mono text-[11px] leading-[14px] font-bold tracking-[0.18em]"
+          style={{ color: first }}
+        >
+          {art.label}
+        </span>
+      )}
     </div>
   );
 }
@@ -145,42 +180,77 @@ function Drawing({
 const FOCUS =
   "outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1b1a17]";
 
+/** The popup around a print, which is its whole surface. */
+export function PluginPrintDialog({
+  testId,
+  children,
+  ...props
+}: ComponentProps<typeof Dialog> & { testId?: string }) {
+  return (
+    <Dialog {...props}>
+      <DialogContent
+        hideCloseButton
+        data-testid={testId}
+        // Focus lands on the popup, not a button: a key pressed mid-typing must not answer it unread.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          if (event.currentTarget instanceof HTMLElement)
+            event.currentTarget.focus();
+        }}
+        className="max-w-[464px] gap-0 border-0 bg-transparent shadow-none outline-none focus-visible:outline-none md:p-0"
+      >
+        {children}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /**
- * The popup for a plugin an agent wants to install or update (David, 2026-12-18): a print of the plugin's own icon,
- * with "Install plugin" and its name as the headline. The line on top says where it comes from; a click on it opens
- * everything the server knows (`details`).
+ * What the popup shows before a plugin is installed or updated, for an agent's request (David, 2026-12-18) and for a
+ * click on Install (David, 2026-12-19): a print of the plugin's own drawing or icon, with "Install plugin" and its name
+ * as the headline. The line on top says where it comes from; a click on it opens the full account (`details`).
  */
-export function PluginRequestPrint({
+export function PluginPrint({
   plugin,
+  art = null,
   verb,
   pendingVerb,
   pending,
-  answering,
-  armed,
+  answering = pending,
+  armed = true,
+  blocked = false,
+  declineLabel,
+  error = null,
   details,
   onApprove,
   onDecline,
 }: {
-  plugin: PluginRequest;
+  plugin: DescribedPlugin;
+  art?: PrintArt | null;
   verb: string;
   pendingVerb: string;
   /** The install runs. */
   pending: boolean;
-  /** Install or Decline was clicked: both are off until the server answers. */
-  answering: boolean;
-  armed: boolean;
-  details: readonly { label: string; value: string }[];
+  /** Either button was clicked: both are off until the server answers. */
+  answering?: boolean;
+  /** False for a moment after the popup shows up on its own, so a click meant for the page can't approve it. */
+  armed?: boolean;
+  /** There is no exact version to install yet. */
+  blocked?: boolean;
+  declineLabel: string;
+  error?: string | null;
+  details: readonly DetailRow[];
   onApprove: () => void;
   onDecline: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [first] = inksFor(plugin.name);
+  const [first] = art?.inks ?? inksFor(plugin.name);
   const fact = (text: ReactNode) => (
     <p className="text-[12px] leading-[1.4] opacity-60">{text}</p>
   );
   return (
     <div
-      className="max-h-[calc(100dvh-2rem)] w-full overflow-x-hidden overflow-y-auto rounded-2xl shadow-[0_14px_34px_-10px_rgb(0_0_0/0.7),0_3px_8px_-2px_rgb(0_0_0/0.45)]"
+      className="@container max-h-[calc(100dvh-2rem)] w-full overflow-x-hidden overflow-y-auto rounded-2xl shadow-[0_14px_34px_-10px_rgb(0_0_0/0.7),0_3px_8px_-2px_rgb(0_0_0/0.45)]"
       style={{ background: PAPER, color: BLACK }}
     >
       <div className="relative isolate">
@@ -192,10 +262,11 @@ export function PluginRequestPrint({
         <div className="relative">
           <Drawing
             plugin={plugin}
+            art={art}
             update={verb === "Update"}
             pending={pending}
           />
-          <div className="relative z-20 flex min-h-[254px] flex-col items-start p-6">
+          <div className="relative z-20 flex min-h-[280px] flex-col items-start p-6">
             <button
               type="button"
               aria-expanded={open}
@@ -216,18 +287,18 @@ export function PluginRequestPrint({
                 )}
               />
             </button>
-            <DialogTitle className="mt-2.5 max-w-[212px] text-[25px] leading-[1.06] font-bold tracking-[-0.035em] [overflow-wrap:anywhere]">
+            <DialogTitle className="mt-2.5 text-[27px] leading-[1.06] font-bold tracking-[-0.035em] [overflow-wrap:anywhere] @md:max-w-[212px]">
               <span
                 className="block whitespace-nowrap"
                 style={{ color: `color-mix(in oklab, ${first} 92%, black)` }}
               >
                 {pending ? pendingVerb : verb} plugin
-              </span>
+              </span>{" "}
               {plugin.name}
             </DialogTitle>
             <DialogDescription
               asChild
-              className="mt-3 max-w-[200px] space-y-1.5 text-current"
+              className="mt-3 space-y-1.5 text-current @md:max-w-[196px]"
             >
               <div>
                 {plugin.what === null ? null : (
@@ -247,16 +318,17 @@ export function PluginRequestPrint({
                 </div>
               </div>
             </DialogDescription>
-            <div className="mt-auto flex items-center gap-4 pt-5">
+            <div className="mt-auto flex items-center gap-4 pt-14 @md:pt-5">
               <button
                 type="button"
-                disabled={answering || !armed}
+                disabled={answering || !armed || blocked}
                 onClick={onApprove}
                 className={cn(
                   "h-9 cursor-pointer rounded-md border px-4 text-[14px] font-semibold transition-opacity",
                   pending
                     ? "cursor-default border-[#1b1a17]/35"
                     : "border-transparent bg-[#1b1a17] text-[#eee6d4] hover:opacity-85",
+                  blocked && "cursor-default opacity-40 hover:opacity-40",
                   FOCUS,
                 )}
               >
@@ -272,19 +344,42 @@ export function PluginRequestPrint({
                     FOCUS,
                   )}
                 >
-                  Decline
+                  {declineLabel}
                 </button>
               )}
             </div>
           </div>
         </div>
+        {error === null ? null : (
+          <p
+            role="alert"
+            className="relative z-20 mx-6 max-h-40 overflow-y-auto border-t border-dashed border-[#1b1a17]/30 py-4 text-[12px] leading-[1.45] [overflow-wrap:anywhere] whitespace-pre-wrap"
+            style={{ color: `color-mix(in oklab, ${RED} 72%, black)` }}
+          >
+            {error}
+          </p>
+        )}
         {open ? (
           <dl className="relative z-20 mx-6 space-y-1 border-t border-dashed border-[#1b1a17]/30 py-4 font-mono text-[11px] leading-4">
             {details.map((row) => (
               <div key={row.label} className="flex gap-3">
                 <dt className="w-24 shrink-0 opacity-55">{row.label}</dt>
                 <dd className="min-w-0 [overflow-wrap:anywhere]">
-                  {row.value}
+                  {row.value.startsWith("https://") ? (
+                    <a
+                      href={row.value}
+                      target="_blank"
+                      rel="noreferrer"
+                      className={cn(
+                        "rounded-sm underline underline-offset-2",
+                        FOCUS,
+                      )}
+                    >
+                      {row.value}
+                    </a>
+                  ) : (
+                    row.value
+                  )}
                 </dd>
               </div>
             ))}

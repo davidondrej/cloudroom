@@ -263,8 +263,23 @@ export function useStartFirstAgent() {
                 .then((states) => states.providers)
                 .catch(() => [])
             : [];
+        const localClaudeReady = localProviders.some(
+          (provider) =>
+            provider.providerId === "claude-code" && provider.status === "ready",
+        );
+        const localCodexReady = localProviders.some(
+          (provider) =>
+            provider.providerId === "codex" && provider.status === "ready",
+        );
         const providerId =
-          pickFirstAgentProvider(agents, defaultProviderId) ??
+          pickFirstAgentProvider(
+            {
+              claude: agents.claude || localClaudeReady,
+              codex: agents.codex || localCodexReady,
+              other: agents.other,
+            },
+            defaultProviderId,
+          ) ??
           (localProviders.some(
             (provider) =>
               provider.providerId === CLOUDROOM_AGENT_ID &&
@@ -436,12 +451,15 @@ export function useFirstAgentCountdown({
   getPromptText,
   setPromptText,
   clearPromptIfUnchanged,
+  selectionKey,
 }: {
   promptText: string;
   /** The box's text right now: `promptText` can lag an edit by a moment. */
   getPromptText: () => string;
   setPromptText: (text: string) => void;
   clearPromptIfUnchanged: (expectedText: string) => void;
+  /** Cancels the countdown if the user changes agent or project before it fires. */
+  selectionKey?: string;
 }) {
   const [launch, setLaunch] = useAtom(firstAgentLaunchAtom);
   const store = useStore();
@@ -451,6 +469,7 @@ export function useFirstAgentCountdown({
   const filledLaunchIdRef = useRef<string | null>(null);
   const sawFilledRef = useRef(false);
   const settledLaunchIdRef = useRef<string | null>(null);
+  const initialSelectionKeyRef = useRef<string | undefined>(undefined);
   const mountedRef = useRef(false);
 
   // Fill the composer with the first prompt once when a new count-off begins (never clobbering typed text).
@@ -458,6 +477,7 @@ export function useFirstAgentCountdown({
     if (!launch) {
       filledLaunchIdRef.current = null;
       sawFilledRef.current = false;
+      initialSelectionKeyRef.current = undefined;
       setSending(false);
       return;
     }
@@ -465,6 +485,7 @@ export function useFirstAgentCountdown({
     filledLaunchIdRef.current = launch.id;
     sawFilledRef.current = false;
     settledLaunchIdRef.current = null;
+    initialSelectionKeyRef.current = selectionKey;
     setSending(false);
     if (promptText.trim().length === 0) {
       setPromptText(FIRST_AGENT_PROMPT);
@@ -473,7 +494,23 @@ export function useFirstAgentCountdown({
       setLaunch(null);
       reportFirstAgentStep("skipped", "cancelled");
     }
-  }, [launch, promptText, setLaunch, setPromptText]);
+  }, [launch, promptText, selectionKey, setLaunch, setPromptText]);
+
+  // Cancel if the user switches agent or project during the countdown, so Send honors their new pick.
+  // Wait for the first non-empty selectionKey before latching, so async initial load never cancels.
+  useEffect(() => {
+    if (!launch || sending || filledLaunchIdRef.current !== launch.id) return;
+    if (selectionKey === undefined) return;
+    if (initialSelectionKeyRef.current === undefined) {
+      initialSelectionKeyRef.current = selectionKey;
+      return;
+    }
+    if (selectionKey !== initialSelectionKeyRef.current) {
+      settledLaunchIdRef.current = launch.id;
+      setLaunch(null);
+      reportFirstAgentStep("skipped", "cancelled");
+    }
+  }, [launch, selectionKey, sending, setLaunch]);
 
   // If the user edits or clears the prefilled prompt, cancel the timer and keep their edits.
   useEffect(() => {

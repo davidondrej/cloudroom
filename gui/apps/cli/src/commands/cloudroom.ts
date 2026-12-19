@@ -380,6 +380,11 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     await createCliRoomSdk(getUrl()).cloudroom.checkPreviews();
     if (!outputJson(options, { ok: true })) console.log("Checking now. Run room-cli cloud status in a few seconds for the result.");
   }));
+  const claude = group.command("claude").description("Check Claude Code authentication in Cloud");
+  claude.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    const result = await createCliRoomSdk(getUrl()).cloudroom.claudeAuth();
+    if (!outputJson(options, result)) console.log(`${result.state}${result.message ? `\n${result.message}` : ""}`);
+  }));
   const codex = group.command("codex").description("Connect Codex on your cloud VM");
   codex.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexAuth();

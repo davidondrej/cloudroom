@@ -13,6 +13,7 @@ import {
   useAgentFileEdit,
 } from "@/components/right-panel/tabs/agent-file-edit";
 import { SecondaryPanelFilePreview } from "@/components/right-panel/tabs/file-preview";
+import { useSaveTarget } from "@/components/right-panel/tabs/SaveFile";
 import {
   buildMarkdownFileImageRouting,
   buildMarkdownLeaseImageRouting,
@@ -148,6 +149,10 @@ export function WorkspaceFilePreviewTabContent({
     envProjectId !== undefined
       ? buildProjectFileContentUrl(envProjectId, activePath, { environmentId })
       : null;
+  const saveTarget = useSaveTarget(
+    source?.kind === "working-tree" ? threadId : null,
+    copyPath,
+  );
   const activeEdit = useAgentFileEdit(threadId, activePath);
   const fileQuery = useEnvironmentFilePreview(
     environmentId,
@@ -252,6 +257,7 @@ export function WorkspaceFilePreviewTabContent({
         onDownload={
           downloadUrl ? () => downloadFrom(downloadUrl, activePath) : undefined
         }
+        saveTarget={saveTarget}
         statusLabel={statusLabel}
       />
     </AgentFileEditContext.Provider>
@@ -369,6 +375,7 @@ export function HostFilePreviewTabContent({
   const q = useThreadHostFilePreview(threadId, environmentId, activePath, {
     enabled: isPanelOpen,
   });
+  const saveTarget = useSaveTarget(threadId, activePath);
   const routing = useMemo(
     () =>
       buildMarkdownFileImageRouting({
@@ -403,6 +410,7 @@ export function HostFilePreviewTabContent({
             activePath,
           ))
       }
+      saveTarget={saveTarget}
       statusLabel={null}
     />
   );
@@ -475,6 +483,7 @@ export function ThreadStorageFilePreviewTabContent({
   const q = useThreadStorageFilePreview(threadId, activePath, {
     enabled: isPanelOpen,
   });
+  const saveTarget = useSaveTarget(threadId, copyPath);
   const rawUrl = buildThreadStorageRawContentUrl(threadId, activePath);
   const routing = useMemo(
     () =>
@@ -501,6 +510,7 @@ export function ThreadStorageFilePreviewTabContent({
       onRevealInFinder={onRevealInFinder}
       onOpenInBrowser={onOpenInBrowser}
       onDownload={() => downloadFrom(rawUrl, activePath)}
+      saveTarget={saveTarget}
       statusLabel={null}
     />
   );

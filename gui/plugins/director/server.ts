@@ -425,7 +425,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     room.realtime.publish(CHANGED, { at: Date.now() });
   }
 
-  const cloudConfig = () => configForCloud(config, DEFAULTS);
+  const cloudConfig = () => {
+    const out = configForCloud(config, DEFAULTS);
+    // Never upload the unresolved Claude Code default to Postgres, or its echo locks `agentSet`.
+    if (needsAgent) delete out.agent;
+    return out;
+  };
   // What the Director learned, plus synced Cloud Director state, lives with the Cloudroom account (docs/scopes/director.md).
   let saved = savedSchema.nullable().catch(null).parse((await kv.get<unknown>("learned")) ?? null);
   let remoteSnapshot: RemoteDirector | null = null;
@@ -437,6 +442,36 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** Off, Learning or Autonomous, from what is already in memory: signed out, the last saved meter. The logs and usage tracking share it. */
   const modeOf = (c: Config = config) =>
     directorState(c, !c.learning ? null : signedIn === null || saved?.account === signedIn ? saved : { reviewed: 0, goal: DEFAULT_GOAL });
+  const CLOUD_AUTH_CACHE_MS = 60_000;
+  const CLOUD_AUTH_WAITING_MS = 5_000;
+  let cloudClaudeAuth: { account: string; at: number; ok: boolean; ttl: number } | null = null;
+  let cloudClaudeAuthInFlight: { account: string; promise: Promise<void> } | null = null;
+  async function refreshCloudAuth(status: CloudStatusLike | null): Promise<void> {
+    const owner = status?.account?.id ?? null;
+    if (!owner || status?.ready !== true) {
+      cloudClaudeAuth = null;
+      return;
+    }
+    if (cloudClaudeAuth !== null && cloudClaudeAuth.account !== owner) cloudClaudeAuth = null;
+    if ((state.activeAgent ?? config.agent).providerId !== "claude-code") return;
+    if (cloudClaudeAuth !== null && Date.now() - cloudClaudeAuth.at < cloudClaudeAuth.ttl) return;
+    if (cloudClaudeAuthInFlight?.account === owner) return cloudClaudeAuthInFlight.promise;
+    const req = (async () => {
+      const res = await room.sdk.cloudroom.claudeAuth?.().catch(() => null);
+      if (signedIn !== owner) return;
+      if (!res || res.state === "unavailable") {
+        if (cloudClaudeAuth?.account === owner) cloudClaudeAuth = null;
+        return;
+      }
+      const ok = res.state === "connected";
+      const ttl = res.state === "waiting" ? CLOUD_AUTH_WAITING_MS : CLOUD_AUTH_CACHE_MS;
+      cloudClaudeAuth = { account: owner, at: Date.now(), ok, ttl };
+    })().finally(() => {
+      if (cloudClaudeAuthInFlight?.promise === req) cloudClaudeAuthInFlight = null;
+    });
+    cloudClaudeAuthInFlight = { account: owner, promise: req };
+    return req;
+  }
   const cloudStatus = async (): Promise<CloudStatusLike | null> => {
     const status = await room.sdk.cloudroom.status().catch(() => null);
     signedIn = status?.account?.id ?? null;
@@ -451,6 +486,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         await kv.set("upskill", upskill);
       });
     }
+    await refreshCloudAuth(status);
     return status;
   };
   const account = async () => (await cloudStatus())?.account?.id ?? null;
@@ -468,10 +504,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const base: Config = { ...config };
       if (!("mode" in remote.config)) delete base.mode;
       config = mergeConfig(base, remote.config);
-      if (agentKey(base.agent) !== agentKey(config.agent)) switchingFrom = base.agent;
-      needsAgent = false;
+      if (agentKey(base.agent) !== agentKey(config.agent)) {
+        switchingFrom = base.agent;
+        cloudClaudeAuth = null;
+      }
+      const remoteHasAgent = "agent" in remote.config && remote.config.agent != null;
+      if (remoteHasAgent) needsAgent = false;
       await saveConfig(remote.configUpdatedAt);
-      await kv.set("agentSet", true);
+      if (remoteHasAgent) await kv.set("agentSet", true);
     }
     // Merge newer runtime state (e.g. pings fired by website cron while this computer was off).
     const statePatch: Partial<State> = {};
@@ -908,8 +948,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     typeof payload === "function" ? payload(targetThreadId, hadError) : payload;
   /** The last text (or builder) sent to the Cloud Director. If that turn fails before the agent starts, Local gets it. */
   let cloudSent: { threadId: string; text: MessagePayload; at: number } | null = null;
-  const cloudAvailable = (status: CloudStatusLike | null) =>
-    Date.now() >= cloudFailedUntil && canRunDirectorInCloud(status, effectiveAgent().providerId);
+  const cloudAvailable = (status: CloudStatusLike | null) => {
+    const providerId = effectiveAgent().providerId;
+    const owner = status?.account?.id ?? null;
+    const cached = owner !== null && cloudClaudeAuth?.account === owner ? cloudClaudeAuth : null;
+    const authOk = providerId !== "claude-code" || (cached?.ok ?? true);
+    return Date.now() >= cloudFailedUntil && canRunDirectorInCloud(status, providerId, authOk);
+  };
 
   /** Sync settings and adopt an existing Cloud Director from another Mac (David, 2026-12-01).
    *  Never archives a working Local Director early: `say()` spawns the new Cloud Director and keeps the Local
@@ -918,7 +963,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     prefetched?: { status?: CloudStatusLike | null; live?: Awaited<ReturnType<typeof director>> },
   ): Promise<void> {
     const status = prefetched && "status" in prefetched ? (prefetched.status ?? null) : await cloudStatus();
-    if (!cloudAvailable(status)) return;
+    // Read remote account settings even when Cloud Claude is disconnected, so a remote `ping: false` or agent change still applies.
+    if (!canRunDirectorInCloud(status, effectiveAgent().providerId)) return;
     const owner = status!.account!.id;
     const live = prefetched && "live" in prefetched ? (prefetched.live ?? null) : await director();
     const needsSync = !cloudSchemaReady || cloudMigratedAccount !== owner || (live !== null && live.executionTarget !== "cloud");
@@ -937,6 +983,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       return;
     }
+
+    // Wait until a real agent is resolved and Cloud execution is allowed before uploading local config to Postgres.
+    if (needsAgent || !cloudAvailable(status)) return;
 
     // Upload saved local settings without overwriting newer settings from another computer.
     const synced = await pushToCloud({
@@ -1268,6 +1317,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       if (!picked || !needsAgent || state.threadId !== null) return;
       needsAgent = false;
+      cloudClaudeAuth = null;
       config = { ...config, agent: picked };
       await saveConfig();
       await kv.set("agentSet", true);
@@ -1782,7 +1832,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           delete nextLimited[agentKey(next.agent)];
           agentStatePatch = { ...agentStatePatch, limitedAgents: nextLimited };
         }
-        if (pickedAgent) needsAgent = false;
+        if (pickedAgent) {
+          needsAgent = false;
+          cloudClaudeAuth = null;
+        }
         const sooner = Date.now() + next.minutes * 60_000;
         const turnedOn = next.ping && !config.ping;
         const compactChanged = next.autoCompact !== config.autoCompact || next.autoCompactPercent !== config.autoCompactPercent;
@@ -1812,13 +1865,16 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           ...(agentStatePatch.activeAgent !== undefined ? { activeAgent: agentStatePatch.activeAgent } : {}),
           ...(agentStatePatch.limitedAgents !== undefined ? { limitedAgents: agentStatePatch.limitedAgents } : {}),
         };
-        void pushToCloud({
-          config: cloudConfig(),
-          configUpdatedAt,
-          pingEnabled: config.ping,
-          nextPingAt: nextAt,
-          ...(Object.keys(cloudStatePatch).length > 0 ? { state: cloudStatePatch } : {}),
-        });
+        // Avoid uploading full config while `needsAgent` is true, so we never overwrite another computer's agent or lock the default.
+        if (!needsAgent) {
+          void pushToCloud({
+            config: cloudConfig(),
+            configUpdatedAt,
+            pingEnabled: config.ping,
+            nextPingAt: nextAt,
+            ...(Object.keys(cloudStatePatch).length > 0 ? { state: cloudStatePatch } : {}),
+          });
+        }
         // Starting the summary can take a Cloud wake, so the settings don't wait for it.
         if (state.pendingAgentSync && state.handover?.step === "summarize") runInTurn(async () => flushPendingAgentSync(await director()));
         // Turning auto-compact on or lowering the threshold compacts right away if the Director is already over it.
@@ -2920,7 +2976,6 @@ Settings:
       }
       const cloud = thread.executionTarget === "cloud" && thread.id === state.threadId;
       const sent = cloudSent?.threadId === thread.id ? cloudSent : null;
-      if (sent) cloudSent = null;
       const pending = state.pendingAgentSync;
       const migration = cloud && state.migratingFromThreadId;
       const handledByTurn = !failure && config.fallbacks.length > 0 && isRateLimitErrorInfo(event.errorInfo);
@@ -2930,6 +2985,15 @@ Settings:
       const canReplay = sent && !stop && (local || pending) &&
         await room.sdk.threads.events.list({ threadId: thread.id, types: ["item/started"], order: "desc", limit: "1" })
           .then(rows => (rows[0]?.createdAt ?? 0) < sent.at, () => false);
+      // A fresh Cloud Claude failure with no Local thread replays only if Local Claude is ready, so it never spawns a
+      // doomed Local thread. The cooldown and a queued agent switch still apply.
+      if (local && thread.providerId === "claude-code") cloudClaudeAuth = null;
+      let replay = canReplay;
+      if (replay && local && !migration && !state.fallbackThreadId && effectiveAgent().providerId === "claude-code") {
+        const states = await room.sdk.system.providerStates({ providerId: "claude-code", signal: AbortSignal.timeout(5_000) }).catch(() => null);
+        replay = states?.providers?.some((p) => p.providerId === "claude-code" && p.status === "ready") === true;
+      }
+      if (sent) cloudSent = null;
       if (local) {
         cloudFailedUntil = Date.now() + CLOUD_FALLBACK_COOLDOWN_MS;
         if (migration) {
@@ -2956,7 +3020,7 @@ Settings:
       } else if (!pending) {
         await adoptThreadAgent(live);
       }
-      if (canReplay && sent && !(failure === "credits" && effectiveAgent().providerId === "uncensored")) await say(sent.text);
+      if (replay && sent && !(failure === "credits" && effectiveAgent().providerId === "uncensored")) await say(sent.text);
     });
   });
 

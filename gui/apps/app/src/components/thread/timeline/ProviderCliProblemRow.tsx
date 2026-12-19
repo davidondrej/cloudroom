@@ -1,9 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { HostPlatform } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { InstallProgress, useTicking } from "@/components/ClaudeConnection";
+import {
+  ClaudeInlineSignIn,
+  InstallProgress,
+  useClaudeConnection,
+  useTicking,
+} from "@/components/ClaudeConnection";
 import {
   autoUpdateProgress,
   buildProviderCliIssue,
@@ -13,6 +19,7 @@ import {
 import { autoStartProviderCliInstall, providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
 import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { useHosts } from "@/hooks/queries/host-queries";
 import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
@@ -46,6 +53,22 @@ export function providerCliProblem(detail: string | null): ProviderCliProblem | 
   return { kind: "outdated", name, provider: outdated };
 }
 
+const CONFIRMED_NON_WINDOWS_PLATFORMS = new Set<HostPlatform>([
+  "darwin",
+  "linux",
+  "wsl",
+]);
+
+/** Windows and unknown/loading hosts require an explicit Install & Connect click for missing Claude CLI. */
+export function canAutoInstallProviderCli(
+  provider: string,
+  actionKind: string,
+  platform: HostPlatform | null | undefined,
+): boolean {
+  if (provider !== "claude-code" || actionKind !== "install") return true;
+  return platform != null && CONFIRMED_NON_WINDOWS_PLATFORMS.has(platform);
+}
+
 export function ProviderCliProblemRow({
   threadId,
   problem: { kind, name: fallbackName, provider, installUrl },
@@ -61,6 +84,8 @@ export function ProviderCliProblemRow({
   const here = useThisComputer();
   const environment = useEnvironment(thread.data?.environmentId);
   const hostId = environment.data?.hostId ?? null;
+  const hosts = useHosts({ enabled: hostId !== null });
+  const hostPlatform = hosts.data?.find((entry) => entry.id === hostId)?.platform;
   const cliStatus = useHostProviderCliStatus({ hostId });
   const queryClient = useQueryClient();
   const failed = thread.data?.status === "error";
@@ -97,29 +122,65 @@ export function ProviderCliProblemRow({
   });
   const { mutate: retryNow } = retry;
   const retryAfterInstall = useRef(false);
-  // Install or update by itself, then retry (ADR 20261111-123959). Before paint, so the row never flashes its fallback
-  // first.
+  const [explicitClaudeInstall, setExplicitClaudeInstall] = useState(false);
+  const autoInstallAllowed =
+    !issue ||
+    !hasProviderCliAction(issue) ||
+    canAutoInstallProviderCli(provider, issue.action.kind, hostPlatform);
+  const requiresExplicitClaudeInstall =
+    provider === "claude-code" &&
+    issue !== null &&
+    hasProviderCliAction(issue) &&
+    issue.action.kind === "install" &&
+    !autoInstallAllowed;
+  const claudeTarget = {
+    target: "local" as const,
+    ...(thread.data?.environmentId
+      ? { environmentId: thread.data.environmentId }
+      : { hostId }),
+  };
+  const claudeAuth = useClaudeConnection(
+    claudeTarget,
+    provider === "claude-code" && ok && explicitClaudeInstall,
+    false,
+    true,
+  );
+  // Install or update by itself on confirmed non-Windows hosts, then retry (ADR 20261111-123959, 20261219-112000).
   useLayoutEffect(() => {
-    if (!hostId || !issue || ok || !hasProviderCliAction(issue)) return;
+    if (!hostId || !issue || ok || !hasProviderCliAction(issue) || !autoInstallAllowed) return;
     retryAfterInstall.current = true;
     autoStartProviderCliInstall({ hostId, issue });
-  }, [hostId, issue, ok]);
+  }, [hostId, issue, ok, autoInstallAllowed]);
   // Only a thread still in error retries, so a Stop is never overridden.
+  // For explicit Windows Claude installs, auto-retry only if already connected; otherwise ClaudeInlineSignIn owns onContinue.
   useEffect(() => {
-    if (ok && retryAfterInstall.current) {
+    if (!ok || !retryAfterInstall.current) return;
+    if (explicitClaudeInstall) {
+      if (claudeAuth.data === undefined) return;
       retryAfterInstall.current = false;
-      if (failed) retryNow();
+      if (claudeAuth.data.state === "connected" && failed) retryNow();
+      return;
     }
-  }, [ok, failed, retryNow]);
+    retryAfterInstall.current = false;
+    if (failed) retryNow();
+  }, [ok, failed, retryNow, explicitClaudeInstall, claudeAuth.data]);
 
+  const waitingForHostPlatform =
+    provider === "claude-code" &&
+    issue !== null &&
+    hasProviderCliAction(issue) &&
+    issue.action.kind === "install" &&
+    hosts.isLoading;
   // A setup step, not an error: only `stuck` (nothing is installing and nothing will) shows a warning and buttons.
   const state = ok
     ? "ready"
     : installing || (outdated && status !== undefined && autoUpdateProgress(status) !== null)
       ? "setup"
-      : environment.isLoading || cliStatus.isLoading || !trusted
+      : environment.isLoading || cliStatus.isLoading || !trusted || waitingForHostPlatform
         ? "checking"
-        : "stuck";
+        : requiresExplicitClaudeInstall
+          ? "prompt"
+          : "stuck";
   const title = {
     ready: `${name} is ready`,
     setup:
@@ -127,6 +188,7 @@ export function ProviderCliProblemRow({
         ? `Waiting for another ${outdated ? "update" : "install"} to finish…`
         : `${outdated ? "Updating" : "Setting up"} ${name} on ${here}…`,
     checking: `Checking ${name} on ${here}…`,
+    prompt: `${name} isn't installed on ${here}`,
     stuck: `${name} couldn't be ${outdated ? "updated" : "installed"} automatically`,
   }[state];
 
@@ -134,10 +196,18 @@ export function ProviderCliProblemRow({
     <div className={cn("flex flex-col gap-2.5 py-1", className)}>
       <p className="flex items-center gap-2.5 text-base font-semibold text-foreground">
         <Icon
-          name={state === "ready" ? "CircleCheck" : state === "stuck" ? "AlertCircle" : "Spinner"}
+          name={
+            state === "ready"
+              ? "CircleCheck"
+              : state === "stuck" || state === "prompt"
+                ? "AlertCircle"
+                : "Spinner"
+          }
           className={cn(
             "size-[18px] shrink-0",
-            state === "stuck" ? "text-attention" : "text-muted-foreground",
+            (state === "stuck" || state === "prompt")
+              ? "text-attention"
+              : "text-muted-foreground",
             (state === "setup" || state === "checking") && "animate-spin",
           )}
           aria-hidden
@@ -178,22 +248,41 @@ export function ProviderCliProblemRow({
       {state === "stuck" && outdated && !(issue && hasProviderCliAction(issue)) && detail && (
         <p className="pl-7 text-sm text-muted-foreground">{detail} Then click Retry.</p>
       )}
-      {(state === "stuck" || state === "ready") && !retry.isPending && (
+      {state === "ready" &&
+        explicitClaudeInstall &&
+        claudeAuth.data?.state !== "connected" && (
+          <div className="pl-7">
+            <ClaudeInlineSignIn
+              target={claudeTarget}
+              fresh
+              onContinue={failed ? () => retryNow() : undefined}
+            />
+          </div>
+        )}
+      {(state === "stuck" || state === "prompt" || state === "ready") && !retry.isPending && (
         <div className="flex flex-wrap items-center gap-2 pl-7 empty:hidden">
-          {state === "stuck" && hostId && issue && hasProviderCliAction(issue) && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                retryAfterInstall.current = true;
-                startInstall({ hostId, issue });
-              }}
-            >
-              <Icon name="Download" className="size-3.5" aria-hidden />
-              {outdated ? "Update" : "Install"} {name} CLI
-            </Button>
-          )}
-          {failed && (
+          {(state === "stuck" || state === "prompt") &&
+            hostId &&
+            issue &&
+            hasProviderCliAction(issue) && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  retryAfterInstall.current = true;
+                  if (requiresExplicitClaudeInstall) {
+                    setExplicitClaudeInstall(true);
+                  }
+                  startInstall({ hostId, issue });
+                }}
+              >
+                <Icon name="Download" className="size-3.5" aria-hidden />
+                {requiresExplicitClaudeInstall
+                  ? "Install & Connect"
+                  : `${outdated ? "Update" : "Install"} ${name} CLI`}
+              </Button>
+            )}
+          {failed && !(state === "ready" && explicitClaudeInstall && claudeAuth.data?.state !== "connected") && (
             <Button type="button" size="sm" variant="outline" onClick={() => retryNow()}>
               <Icon name="RotateCcw" className="size-3.5" aria-hidden />
               Retry

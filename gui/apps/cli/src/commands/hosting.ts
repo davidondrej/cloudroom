@@ -1,10 +1,10 @@
 import { createWriteStream } from "node:fs";
-import { rm, stat } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { lstat, rm, stat } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Command } from "commander";
-import { collectFiles, mimeFor, uploadAll, uploadToR2, type LocalFile } from "@cloudroom/config/site-files";
+import { listSiteFiles, mimeFor, openNamedFile, uploadAll, uploadToR2 } from "@cloudroom/config/site-files";
 import { action } from "../action.js";
 import { cliFetch } from "../client.js";
 import { outputJson, type JsonOutputOptions } from "./helpers.js";
@@ -28,21 +28,21 @@ async function isDir(p: string): Promise<boolean> {
   return stat(p).then((s) => s.isDirectory(), () => false);
 }
 
-async function isFile(p: string): Promise<boolean> {
-  return stat(p).then((s) => s.isFile(), () => false);
-}
-
-async function resolveDeployDir(dirArg?: string): Promise<string> {
+/** What to deploy: a folder you name, followed as named, or one picked here, which must be a real folder in this one.
+ *  A link there could be an agent's, pointing at files it may not read. */
+async function resolveDeployDir(dirArg?: string): Promise<{ root: string; folder: string }> {
   if (dirArg) {
     const abs = resolve(dirArg);
     if (!(await isDir(abs))) throw new Error(`Directory not found: ${dirArg}`);
-    return abs;
+    return { root: abs, folder: "." };
   }
-  for (const candidate of ["dist", "build", "out"]) {
-    const abs = resolve(candidate);
-    if (await isDir(abs)) return abs;
-  }
-  if (await isFile(resolve("index.html"))) return resolve(".");
+  const here = async (name: string) => {
+    const found = await lstat(resolve(name)).catch(() => null);
+    if (found?.isSymbolicLink()) throw new Error(`${name} is a link. Pass the folder to deploy: room-cli deploy <dir>.`);
+    return found;
+  };
+  for (const folder of ["dist", "build", "out"]) if ((await here(folder))?.isDirectory()) return { root: process.cwd(), folder };
+  if ((await here("index.html"))?.isFile()) return { root: process.cwd(), folder: "." };
   throw new Error("No build folder found (checked dist/, build/, out/, and ./index.html). Pass a directory: room-cli deploy <dir>.");
 }
 
@@ -55,10 +55,9 @@ export function registerDeployCommands(program: Command, getUrl: () => string): 
     .option("--public", "Publish publicly instead of private (only when asked)")
     .option("--json", "Print JSON")
     .action(action(async (dir: string | undefined, opts: JsonOutputOptions & { name?: string; slug?: string; public?: boolean }) => {
-      const root = await resolveDeployDir(dir);
-      const files: LocalFile[] = [];
-      await collectFiles(root, root, files);
-      if (!files.length) throw new Error(`No deployable files found in ${root}`);
+      const { root, folder } = await resolveDeployDir(dir);
+      const files = await listSiteFiles(root, folder);
+      if (!files.length) throw new Error(`No deployable files found in ${join(root, folder)}`);
 
       const init = await callHosting<{ siteId: string; deployId: string; uploads: { path: string; uploadUrl: string; contentType: string }[] }>(
         getUrl(),
@@ -69,11 +68,11 @@ export function registerDeployCommands(program: Command, getUrl: () => string): 
           files: files.map((f) => ({ path: f.rel, size: f.size, contentType: f.contentType })),
         },
       );
-      const byPath = new Map(files.map((f) => [f.rel, f.full]));
+      const byPath = new Map(files.map((f) => [f.rel, f]));
       await uploadAll(init.uploads.map((u) => {
-        const full = byPath.get(u.path);
-        if (!full) throw new Error(`Missing local file: ${u.path}`);
-        return { uploadUrl: u.uploadUrl, full, contentType: u.contentType };
+        const file = byPath.get(u.path);
+        if (!file) throw new Error(`Missing local file: ${u.path}`);
+        return { uploadUrl: u.uploadUrl, file, contentType: u.contentType };
       }));
       const commit = await callHosting<{ site: SiteSummary; files: number }>(getUrl(), {
         action: "deploy-commit",
@@ -133,11 +132,17 @@ export function registerStorageCommands(program: Command, getUrl: () => string):
   const SITE = ["--site <slug>", "Use a hosted website's public files instead"] as const;
 
   add("put <file>", "Upload a file", async (file, opts) => {
-    const full = resolve(file), info = await stat(full);
-    if (!info.isFile()) throw new Error(`Not a file: ${file}`);
-    const init = await call("init", opts, { key: opts.key ?? basename(full), size: info.size, contentType: mimeFor(full), replace: opts.replace });
-    await uploadToR2(init.uploadUrl, full, init.contentType);
-    return call("commit", opts, { key: init.key });
+    // Opened once: the size sent here and the bytes uploaded come from this same file.
+    const source = await openNamedFile(resolve(file));
+    let key: string;
+    try {
+      const init = await call("init", opts, { key: opts.key ?? source.name, size: source.size, contentType: mimeFor(source.name), replace: opts.replace });
+      await uploadToR2(init.uploadUrl, source, init.contentType);
+      key = init.key;
+    } finally {
+      await source.handle.close();
+    }
+    return call("commit", opts, { key });
   }).option("--key <name>", "Name to store it under, like clients/acme/cut-1.mp4").option("--replace", "Replace the stored file with this name").option(...SITE);
   add("get <key>", "Download a file", async (key, opts) => {
     const link = await call("link", opts, { key }), out = resolve(opts.out ?? basename(key)), res = await fetch(link.url);

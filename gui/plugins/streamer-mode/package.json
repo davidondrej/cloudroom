@@ -3,13 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Hide API keys, emails, IP addresses, and your own list of words on screen while you record or share your screen.",
+  "description": "Hides API keys, emails and IP addresses while you record or share your screen. Add your own words to hide, too.",
   "engines": {
     "room": ">=0.0"
   },
   "room": {
     "name": "Streamer mode",
-    "description": "Hide API keys, emails, IP addresses, and your own list of words on screen while you record or share your screen.",
+    "description": "Hides API keys, emails and IP addresses while you record or share your screen. Add your own words to hide, too.",
     "branding": {
       "icon": "./icons/mask.svg"
     },

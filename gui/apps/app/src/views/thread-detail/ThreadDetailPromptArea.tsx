@@ -427,6 +427,7 @@ async function runWhileFollowUpShortcutSending(
 }
 
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
+import { useLocalThreadAuthGate } from "@/components/promptbox/banner/CloudClaudeStrip";
 import { useCloudroomThread, useSetCloudReasoning, useCloudroomThreadWorkspace, useCloudroomConnection, useRetryCloudStart, useTeleportThread, useTeleportLocal, useTeleportDirection, createCloudroomRequestId, clearCloudroomRequestId, cloudReasoningLevels, resolveCloudFollowUpReasoningOptions, cloudOpenCodeCatalog, partitionCloudOpenCodeModelOptions, cloudServiceTierSupported, cloudUltraFastSupported, cloudFeatureSupported, cloudCanRunHarness, cloudHarness, canCloudChangeModelInSession } from "@/hooks/queries/cloudroom-queries";
 import { reasoningLevelSchema, reconcileReasoningLevel } from "@cloudroom/domain";
 import { useCopyCommand } from "@/hooks/useCopyCommand";
@@ -1250,6 +1251,19 @@ export function ThreadDetailPromptArea({
     setGate: setUncensoredGate,
   } = useUncensoredSubmitGate(pendingSwitch?.providerId ?? thread.providerId);
 
+  const { blockedReason: localAuthBlockedReason, header: localAuthHeader } =
+    useLocalThreadAuthGate({
+      active: !isCloud && !shouldHideComposer,
+      providerId: pendingSwitch?.providerId ?? thread.providerId,
+      environmentId: thread.environmentId,
+      hostId:
+        thread.environmentId === null ? executionOptionsRouting.hostId : undefined,
+      canSwitchProvider:
+        !isCloud && !moving && !providerSwitchDisabledReason && !isHarnessSwitchPending,
+      offeredProviderIds: providerOptions.map((option) => option.value),
+      onSelectProviderModel: handleSelectModel,
+    });
+
   const sendCloudDraft = useCallback(async (steer: boolean): Promise<boolean> => {
     const submittedDraft = promptDraft.getCurrent();
     const draftEdits = withDraftEdits(thread.id, promptDraftToInput(submittedDraft));
@@ -1300,6 +1314,7 @@ export function ThreadDetailPromptArea({
   // Resolves true once the message is sent or queued.
   const handleSend = useCallback(async (): Promise<boolean> => {
     if (isCloud) return sendCloudDraft(false);
+    if (localAuthBlockedReason !== null) return false;
     const submittedDraft = promptDraft.getCurrent();
     const draftEdits = withDraftEdits(thread.id, promptDraftToInput(submittedDraft));
     const submittedInput = draftEdits.input;
@@ -1360,6 +1375,7 @@ export function ThreadDetailPromptArea({
   }, [
     checkUncensoredBeforeSubmit,
     isCloud,
+    localAuthBlockedReason,
     sendCloudDraft,
     createQueuedMessage,
     finalizeLocalFollowUpRequest,
@@ -1375,6 +1391,7 @@ export function ThreadDetailPromptArea({
   const handlePullRequestFix = useCallback(
     async (text: string) => {
       if (isCloud && (!cloudModel || movingToLocal)) return;
+      if (!isCloud && localAuthBlockedReason !== null) return;
       const input: PromptInput[] = [{ type: "text", text, mentions: [] }];
       const isQueuingMessage = shouldQueueFollowUpMessage(runtimeDisplayStatus);
       const resolvedCloudServiceTier =
@@ -1432,6 +1449,7 @@ export function ThreadDetailPromptArea({
       finalizeLocalFollowUpRequest,
       followUpExecutionSelection,
       isCloud,
+      localAuthBlockedReason,
       movingToLocal,
       runtimeDisplayStatus,
       sendMessage,
@@ -1469,6 +1487,7 @@ export function ThreadDetailPromptArea({
       pullRequestMergeMethod,
     ]);
   const handleHardQueue = useCallback(async () => {
+    if (localAuthBlockedReason !== null) return;
     const submittedDraft = currentPromptDraft;
     const draftEdits = withDraftEdits(thread.id, currentPromptDraftInput);
     const request = finalizeLocalFollowUpRequest(
@@ -1499,6 +1518,7 @@ export function ThreadDetailPromptArea({
     currentPromptDraftInput,
     finalizeLocalFollowUpRequest,
     followUpExecutionSelection,
+    localAuthBlockedReason,
     promptDraft,
     dismissBottomAttachmentFailures,
     thread.id,
@@ -1510,6 +1530,9 @@ export function ThreadDetailPromptArea({
     ) => {
       if (moving) {
         throw new Error("Wait for Teleport to finish.");
+      }
+      if (localAuthBlockedReason !== null) {
+        throw new Error(localAuthBlockedReason);
       }
       if (isDefaultExecutionOptionsLoading) {
         throw new Error("This thread's execution settings are still loading.");
@@ -1560,6 +1583,7 @@ export function ThreadDetailPromptArea({
       finalizeLocalFollowUpRequest,
       followUpExecutionSelection,
       isDefaultExecutionOptionsLoading,
+      localAuthBlockedReason,
       moving,
       promptDraft,
       sendMessage,
@@ -1572,7 +1596,7 @@ export function ThreadDetailPromptArea({
   }, [submitProgrammatically]);
 
   const handleModifierSubmit = useCallback(async () => {
-    if (!canSubmitModifierShortcut) {
+    if (!canSubmitModifierShortcut || localAuthBlockedReason !== null) {
       return;
     }
     if (isCloud && currentPromptDraftInput.length > 0) {
@@ -1641,6 +1665,7 @@ export function ThreadDetailPromptArea({
     finalizeLocalFollowUpRequest,
     followUpExecutionSelection,
     isCloud,
+    localAuthBlockedReason,
     promptDraft,
     queuedMessagesRef,
     sendCloudDraft,
@@ -2769,6 +2794,8 @@ export function ThreadDetailPromptArea({
   const bottomContent = (
     <FollowUpPromptBox
       id={THREAD_DETAIL_COMPOSER_TEXTAREA_ID}
+      header={localAuthHeader}
+      submitBlockedReason={localAuthBlockedReason}
       threadProviderId={isCloud || (modelCatalogIsVerified && selectedProviderId === thread.providerId) ? thread.providerId : undefined}
       cloudShortcutModels={isCloud ? (shortcutHarness?.idle_set_model ? shortcutHarness.models?.map(({ model }) => model) ?? [] : []) : undefined}
       attachments={bottomAttachmentsConfig}

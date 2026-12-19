@@ -5,6 +5,7 @@ import type { DbConnection, DbTransaction } from "@cloudroom/db";
 import type { PromptInput, ReasoningLevel, Thread } from "@cloudroom/domain";
 import type { CreateThreadRequest, EditMessageRequest, ForkThreadRequest, SendMessageRequest } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
+import { ApiError } from "../../errors.js";
 import { CloudAccountAuth } from "./account-auth.js";
 import { CloudChildren } from "./children.js";
 import type { CloudroomClient, VmRun } from "./client.js";
@@ -125,6 +126,15 @@ class CloudroomService {
       currentReasoning: (threadId, saved) => this.queueEngine.currentReasoning(threadId, saved),
       keyFields: (source) => this.messaging.keyFields(source),
       copyPiSetup: (client, sandbox) => this.auth.copyPiSetup(client, sandbox),
+      requireCloudClaude: async () => {
+        const state = await Promise.race([
+          this.auth.claudeAuth().then((status) => status.state, () => "unavailable"),
+          new Promise<string>((resolve) => setTimeout(() => resolve("unavailable"), 5_000).unref()),
+        ]);
+        if (state === "missing" || state === "expired" || state === "error" || state === "waiting") {
+          throw new ApiError(409, "claude_auth_required", "Connect your Claude subscription to use Claude Code in Cloud.");
+        }
+      },
     });
     this.queueEngine = new CloudQueue(this.rt, {
       deliver: (threadId) => this.delivery.deliver(threadId),
