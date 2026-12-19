@@ -488,11 +488,6 @@ function normalizeMentionProviderTriggers(
       `mention provider "${providerId}" triggers must be an array`,
     );
   }
-  if (triggers.length === 0) {
-    throw new Error(
-      `mention provider "${providerId}" triggers must include at least one trigger`,
-    );
-  }
   const seen = new Set<PluginMentionTrigger>();
   const normalized: PluginMentionTrigger[] = [];
   for (const trigger of triggers) {

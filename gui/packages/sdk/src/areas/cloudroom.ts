@@ -29,6 +29,8 @@ export interface CloudroomStatus {
   account: { id: string; email: string } | null;
   /** True only when the saved connection confirms no signed-in Cloudroom account (#872). */
   signedOut?: boolean;
+  /** The website, not the user, ended that sign-in (say, a password reset). */
+  signedOutByWebsite?: boolean;
   /** Connected to a core the user hosts, by URL and token, without a Cloudroom account. */
   selfHosted?: boolean;
   projectId: string | null;

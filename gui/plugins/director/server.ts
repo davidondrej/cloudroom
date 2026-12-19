@@ -434,9 +434,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   let reconcilingThreadId = false;
   /** The signed-in account as last seen, so the Director's instructions (built synchronously) can follow it. */
   let signedIn: string | null = null;
-  /** Off, Learning or Autonomous, from what is already in memory. The logs and usage tracking share it. */
+  /** Off, Learning or Autonomous, from what is already in memory: signed out, the last saved meter. The logs and usage tracking share it. */
   const modeOf = (c: Config = config) =>
-    directorState(c, !c.learning || signedIn === null ? null : saved?.account === signedIn ? saved : { reviewed: 0, goal: DEFAULT_GOAL });
+    directorState(c, !c.learning ? null : signedIn === null || saved?.account === signedIn ? saved : { reviewed: 0, goal: DEFAULT_GOAL });
   const cloudStatus = async (): Promise<CloudStatusLike | null> => {
     const status = await room.sdk.cloudroom.status().catch(() => null);
     signedIn = status?.account?.id ?? null;
@@ -1488,7 +1488,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const compactedAt = await maybeAutoCompact(live);
         if (compactedAt !== null) return soon(`Auto-compacting context (${compactedAt}%)`);
         // Until the user answers a proposal, it asks about nothing else.
-        const known = await learned(), teaching = !isAutonomous(config, known);
+        const known = await learned(), teaching = !isAutonomous(config, known ?? saved);
+        // Lessons are saved with the account, so Learning waits for a sign-in instead of acting alone.
+        if (known === null && teaching) return done("waiting", "Sign in to Cloudroom to keep learning", {}, cloudMode);
         if (waiting(known, live)) {
           const waitText = state.subject?.threadId ? `Waiting for your answer on "${state.subject.title}"` : "Waiting for your answer";
           return done("waiting", waitText, {}, cloudMode);
@@ -1695,7 +1697,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         });
     }
     return {
-      config,
+      config: known === null ? { ...config, mode: isAutonomous(config, saved) ? "autonomous" : "learning" } : config,
       threadId: live?.id ?? null,
       nextAt: state.nextAt,
       last: state.last,

@@ -46,6 +46,7 @@ import { useOptionalIsSidebarShowing } from "@/components/ui/sidebar.js";
 import { useEnvironmentDiffFiles } from "@/hooks/queries/environment-queries";
 import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
 import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { useSlowRenderSpan } from "@/lib/perf";
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
   type CodeOverflowMode,
@@ -154,6 +155,7 @@ export interface ThreadSecondaryPanelProps {
 }
 
 export function ThreadSecondaryPanel(p: ThreadSecondaryPanelProps) {
+  useSlowRenderSpan("right_panel");
   const {
     activeTab,
     canUseGitUi,

@@ -14,6 +14,12 @@ describe("Cloud plugin mentions", () => {
     expect(payload.content[2]).toEqual({ type: "text", text: "[Attached image URL: https://example.com/b.png]", mentions: [], visibility: "agent-only" });
   });
 
+  it("sends Cloudroom's /swarm chip as typed text, and still refuses the user's own command chip", () => {
+    const swarm = (origin: string) => promptPayload([{ type: "text", text: "/swarm fix it", mentions: [{ start: 0, end: 6, resource: { kind: "command", trigger: "/", name: "swarm", source: "command", origin, label: "swarm", argumentHint: "<task>" } }] }] as never, "codex", false, 64 * 1024);
+    expect(swarm("builtin").text).toBe("/swarm fix it");
+    expect(() => swarm("project")).toThrow("Cloud supports");
+  });
+
   it("still rejects visible remote images", () => {
     expect(() => promptPayload([{ type: "text", text: "hi", mentions: [] }, { type: "image", url: "https://example.com/b.png" }], "codex", true, 64 * 1024)).toThrow("uploaded files");
   });

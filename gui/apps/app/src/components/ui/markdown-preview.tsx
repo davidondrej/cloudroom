@@ -821,7 +821,7 @@ function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
               className={cn(
                 "size-3.5 transition-[width,height] duration-200 ease-out group-hover/codeblock:size-4 pointer-coarse:size-4",
                 copied &&
-                  "text-foreground animate-in fade-in-0 zoom-in-75 duration-150",
+                  "text-[color-mix(in_oklab,var(--success)_72%,var(--ink))] dark:text-success animate-in fade-in-0 zoom-in-75 duration-150",
               )}
             />
           </button>

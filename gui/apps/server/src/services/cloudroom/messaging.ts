@@ -22,6 +22,7 @@ import { authRequiredMessages, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
 import { appendStartProgress, isCloudProvider, isPi, projectFollowUp, projectInitialPrompt, retractStillQueuedPrompts, type StartStep } from "./events.js";
+import { cloudForkOf, releaseForkThread } from "./fork.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
 import {
@@ -56,6 +57,7 @@ import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
 import { retryHermes } from "./hermes-retry.js";
 import { clearContext, compact, setGoal, type CloudGoal } from "./session-controls.js";
+import { requireSignedIn } from "./signed-out.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
@@ -406,6 +408,7 @@ export class CloudMessaging {
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud thread has no core binding; native execution is blocked");
     await this.rt.requireOwnThread(saved);
+    await requireSignedIn(this.rt, saved);
     if (isFailedStart(this.rt.host.db, thread.id, saved)) {
       throw new ApiError(409, "cloudroom_start_failed", "Retry the rejected cloud start before sending more messages. Your original prompt is saved.");
     }
@@ -625,8 +628,11 @@ export class CloudMessaging {
     const current = binding(this.rt.host.db, threadId);
     const currentInitial = initialPromptCommand(this.rt.host.db, threadId);
     if (!current || !currentInitial || !isFailedStart(this.rt.host.db, threadId, current)) return;
-    // The user's Retry re-checks a missing VPS container once, as the Reconnect button does.
+    // The user's Retry re-checks a missing VPS container or archived fork source once, as the Reconnect button does.
     if (sandbox) this.rt.sandboxes.retryNow(sandbox);
+    const forkSource = !current.sessionId ? cloudForkOf(currentInitial.input)?.source_thread_id : undefined;
+    const forkSandbox = forkSource ? sandboxThread(binding(this.rt.host.db, forkSource)?.coreUrl ?? "") ?? forkSource : undefined;
+    if (forkSandbox) this.rt.sandboxes.retryNow(forkSandbox);
     this.rt.resetStartClocks(threadId);
     this.rt.host.db.transaction((tx) => {
       if (!current.sessionId) {
@@ -664,6 +670,7 @@ export class CloudMessaging {
       saveStatus(tx, threadId, "error");
       appendStartProgress(tx, threadId, [{ key: "error", text: message, status: "failed" }], "failed");
     });
+    releaseForkThread(this.rt, threadId);
     this.rt.notify(threadId, ["system/thread-provisioning"]);
     void this.children.noticeCloudParent(threadId, "not_started", "start", message).catch((error: unknown) => this.rt.host.warn("A child report could not be sent", error, { threadId }));
     // A Local parent hears it too, say a Codex usage limit (#2513).

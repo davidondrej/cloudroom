@@ -25,6 +25,7 @@ export interface PromptKeyContext {
     | "selectNext"
     | "selectPrevious"
     | "applySelected"
+    | "pickTyped"
     | "dismiss"
   >;
   history: PromptHistory;
@@ -72,14 +73,17 @@ const typeaheadKeys: PromptKeyHandler = (context) => {
     typeahead.selectPrevious();
   } else if ((event.key === "Enter" || event.key === "Tab") && hasRows) {
     const picked = typeahead.applySelected();
-    // A built-in command such as /compact has no arguments, so Enter also sends it.
+    // A built-in command such as /compact has no arguments, so Enter also sends it. `/swarm <task>` waits for its task.
     if (
       event.key === "Enter" &&
       picked?.kind === "command" &&
-      picked.origin === "builtin"
+      picked.origin === "builtin" &&
+      picked.argumentHint === null
     ) {
       context.submitAfterRender();
     }
+  } else if (event.key === " " && !hasModifier(event) && typeahead.pickTyped()) {
+    // The pick adds its own space.
   } else if (event.key === "Escape") {
     typeahead.dismiss();
   } else {

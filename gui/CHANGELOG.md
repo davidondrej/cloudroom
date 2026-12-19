@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 210
+
+One message starts an agent swarm (2026-12-19)
+
+### Changes
+
+- Type /swarm and a task, and your chat leads a team of agents that split the work, check each other, and report back.
+- Pick the model Cloudroom's own agent runs on, like Claude Opus 5.5, GPT-6.3 Astra, or Gemini 4 Neon, or leave it on Auto.
+- New threads can always start on your own computer: set Starting machine to Local in Settings → Agents → Defaults.
+- Archiving a Cloud thread right after you fork it no longer leaves the fork stuck.
+- Security fixes.
+
 ## 209
 
 Cloud threads wait for your computer (2026-12-18)

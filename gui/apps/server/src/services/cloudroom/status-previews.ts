@@ -11,6 +11,7 @@ import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, 
 import type { CloudRuntime } from "./runtime.js";
 import { type SandboxTrigger } from "./sandboxes.js";
 import { reportMacHelperDown, reportMacHelperProblem } from "./setup-telemetry.js";
+import { endedByWebsite } from "./signed-out.js";
 import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
@@ -298,7 +299,7 @@ export class CloudStatusPreviews {
         queue_reorder: capabilities.queue_reorder, error: null, usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
       };
     } catch (error) {
-      return { ready: false, account, signedOut, selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
+      return { ready: false, account, signedOut, signedOutByWebsite: signedOut && endedByWebsite(this.rt), selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
     }
   }
 }

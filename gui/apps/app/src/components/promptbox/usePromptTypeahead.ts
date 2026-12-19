@@ -12,6 +12,7 @@ import {
   type TypeaheadTrigger,
 } from "@cloudroom/client-core";
 import type { PromptMentionResource } from "@cloudroom/domain";
+import { CLOUDROOM_COMMANDS } from "@cloudroom/server-contract";
 import type { Transaction } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
 import { recordFeatureUse } from "@/lib/feature-usage";
@@ -734,6 +735,16 @@ export function usePromptTypeahead({
       if (item) apply(item);
       return item;
     },
+    /** A space after the full name of a Cloudroom command (`/swarm`) picks the menu's row for it: ours, or the user's own. */
+    pickTyped: () => {
+      const item = CLOUDROOM_COMMANDS.some(({ name }) => name === commandQuery)
+        ? commands.all.find(
+            (row) => row.kind === "command" && row.name === commandQuery,
+          )
+        : undefined;
+      if (item) apply(item);
+      return item !== undefined;
+    },
   };
 }
 
@@ -757,6 +768,7 @@ export interface TypeaheadBridge {
   selectNext: () => void;
   selectPrevious: () => void;
   applySelected: () => TypeaheadSuggestion | undefined;
+  pickTyped: () => boolean;
   onEditorFocus: () => void;
   /** @internal Connects the mounted island's latest handlers. */
   connect: (handlers: TypeaheadBridgeTarget | null) => void;
@@ -788,6 +800,7 @@ export function createTypeaheadBridge(): TypeaheadBridge {
     selectNext: () => target?.typeahead.selectNext(),
     selectPrevious: () => target?.typeahead.selectPrevious(),
     applySelected: () => target?.typeahead.applySelected(),
+    pickTyped: () => target?.typeahead.pickTyped() ?? false,
     onEditorFocus: () => {
       if (target?.onEditorFocus) {
         target.onEditorFocus();

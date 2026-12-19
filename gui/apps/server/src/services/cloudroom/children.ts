@@ -592,7 +592,7 @@ export class CloudChildren {
   async agentFork(parent: Binding, client: CloudroomClient, record: SessionRecord): Promise<void> {
     const parentThread = this.rt.host.getThread(parent.threadId);
     if (!parentThread || parentThread.archivedAt || parentThread.deletedAt) return;
-    const input = z.object({ id: z.string().min(1).max(80), prompt: z.string().min(1), machine: z.enum(["local", "cloud"]).optional(), provider: z.string().optional(), model: z.string().optional(), reasoning: z.string().optional(), title: z.string().optional() }).parse(record.data);
+    const input = z.object({ id: z.string().min(1).max(80), prompt: z.string().min(1), machine: z.enum(["local", "cloud"]).optional(), provider: z.string().optional(), model: z.string().optional(), reasoning: z.string().optional(), title: z.string().optional(), unattended: z.literal(true).optional() }).parse(record.data);
     const requestId = `fork_${createHash("sha256").update(`${parent.threadId}:${input.id}`).digest("hex").slice(0, 40)}`;
     const forks = await this.rt.records(AGENT_FORKS, z.string());
     let fork = forks[requestId] ?? this.rt.host.db.select().from(cloudroomThreads).where(eq(cloudroomThreads.startRequestId, requestId)).get()?.threadId ?? null;
@@ -639,7 +639,8 @@ export class CloudChildren {
     }
     const first = command(this.rt.host.db, `first_${fork}`);
     if (first && held(fork)) {
-      this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(first.input), awaiting_core: undefined }) }).where(eq(cloudroomCommands.id, first.id)).run();
+      // An unattended loop's fork: its first message says so, and it shows no computer pick until the user writes (#5005).
+      this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(first.input), awaiting_core: undefined, ...(input.unattended ? { unattended: true } : {}) }) }).where(eq(cloudroomCommands.id, first.id)).run();
       void this.hooks.deliver(fork).catch(() => {});
     }
   }

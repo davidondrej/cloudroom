@@ -13,7 +13,7 @@ const PUBLIC_MODEL_VENDORS = new Set([
   "kilo", "kilo-auto", "cline", "openclaw", "agent-zero", "stepfun", "bytedance", "bytedance-seed",
   "xiaomi", "ai21", "nousresearch", "nous", "allenai", "inflection", "inception", "arcee-ai",
   "featherless", "chutes", "nebius", "novita", "deepinfra", "baseten", "replicate", "cloudflare",
-  "synthetic", "venice", "uncensored",
+  "synthetic", "venice", "uncensored", "cloudroom",
 ]);
 const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "opusplan"]);
 /** Built-in models that don't match PUBLIC_MODEL_FAMILY, raw and as `modelName` shows them in `token_usage`. */

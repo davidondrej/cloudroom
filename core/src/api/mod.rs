@@ -1444,7 +1444,7 @@ async fn prompt(
     {
         input["sent"] = json!(crate::observability::now_ms());
     }
-    person(&headers, &mut input);
+    marks(&headers, &mut input);
     // An accepted retry must not depend on the model catalog still being available.
     if !manager.known_request(&id, &body.request_id) {
         manager.check_plan_only(&id, &input).await?;
@@ -1464,11 +1464,18 @@ async fn prompt(
     Ok(accepted(&manager, &id, receipt))
 }
 
-/// The app's mark on a first message the user typed in a thread they made, such as a fork, whose request ID stays
-/// `first_<thread>` (#5005). A header, as older Cores refuse unknown body fields. Only token holders reach this route.
-fn person(headers: &HeaderMap, input: &mut Value) {
-    if headers.get("x-cloudroom-person").is_some_and(|v| v == "1") {
-        input["person"] = json!(true);
+/// The marks on a thread's first message (#5005): `person`, the app's on one the user typed in a thread they made,
+/// such as a fork, whose request ID stays `first_<thread>`; `unattended`, the website's or app's on a child, launch or
+/// fork an unattended loop's agent asked for (thread.rs). Headers, as older Cores refuse unknown body fields. Only token
+/// holders reach these routes.
+fn marks(headers: &HeaderMap, input: &mut Value) {
+    for mark in ["person", "unattended"] {
+        if headers
+            .get(format!("x-cloudroom-{mark}"))
+            .is_some_and(|v| v == "1")
+        {
+            input[mark] = json!(true);
+        }
     }
 }
 
@@ -1679,7 +1686,7 @@ async fn rewind(
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     let mut input = json!({});
-    person(&headers, &mut input);
+    marks(&headers, &mut input);
     if let Some(before) = body.before {
         input["before"] = json!(before);
     }

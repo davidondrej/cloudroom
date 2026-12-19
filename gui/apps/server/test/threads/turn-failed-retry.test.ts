@@ -28,6 +28,7 @@ import {
   setPluginHookProvider,
   type PluginHookRegistration,
 } from "../../src/services/plugins/plugin-hook-registry.js";
+import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-thread-events.js";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
@@ -2950,6 +2951,49 @@ describe("retrying a failed turn", () => {
       expect(
         sessionMayHoldHistory(harness.db, nativeFork, "codex-fresh-session"),
       ).toBe(false);
+    });
+  });
+});
+
+describe("a failed /swarm message", () => {
+  afterEach(() => setPluginAgentContributions(undefined));
+
+  it("never hands its hidden rules to the next message", async () => {
+    await withTestHarness(async (harness) => {
+      setPluginAgentContributions({
+        listSkillRootContributions: () => [],
+        listAgentTools: () => [],
+        listInstructionContributions: () => [],
+        findAgentTool: () => undefined,
+        resolveMention: async () => ({ ok: true, context: "You lead a swarm.", images: [] }),
+      } as never);
+      const { environment, thread } = seedFailableThread(harness, "host-swarm-rules");
+      failThread(harness, thread.id);
+      await sendThreadMessage(harness.deps, {
+        environment,
+        payload: {
+          input: textInput("/swarm fix it"),
+          mode: "start",
+          model: "default",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread: requireThread(harness, thread.id),
+        trigger: "user",
+      });
+      const submit = await waitForQueuedCommand(
+        harness,
+        ({ command }) => command.type === "turn.submit" && command.threadId === thread.id,
+      );
+      await reportQueuedCommandError(harness, submit, {
+        errorCode: "provider_error",
+        errorMessage: "not logged in",
+      });
+      failThread(harness, thread.id);
+
+      expect(lastTurnRequest(harness, thread.id).input.map((part) => part.visibility)).toEqual(["agent-only", undefined]);
+      expect(resolveDeferredFirstTurnContext(harness.db, requireThread(harness, thread.id))).toBeNull();
     });
   });
 });

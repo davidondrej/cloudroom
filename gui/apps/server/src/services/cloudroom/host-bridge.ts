@@ -55,7 +55,7 @@ import { deriveTitleFallback, shouldGenerateThreadTitle } from "../threads/title
 import { messagesFromRows, threadMessageRows, type ThreadMessage } from "../threads/thread-transcript.js";
 import { toListedThreadQueuedMessages, toThreadQueuedMessage } from "../threads/thread-queued-messages.js";
 import { resolvePluginProviderEnv } from "../plugins/plugin-agent-contributions.js";
-import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
+import { withPluginContext } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, hashedRequestId } from "./protocol.js";
 import { binding, type Command } from "./store.js";
 
@@ -473,10 +473,7 @@ export class CloudHostBridge {
     ].filter(Boolean).join("\n\n") || undefined;
   }
 
-  async resolvePluginMentions(input: PromptInput[]): Promise<PromptInput[]> {
-    const context = await resolvePluginMentionContextInputs(input);
-    return context.length ? [...input, ...context] : input;
-  }
+  resolvePluginMentions(input: PromptInput[]): Promise<PromptInput[]> { return withPluginContext(input); }
 
   prepareInstructionInput(prompt: { text: string; content?: unknown }, customInstructions: string, limit: number) {
     return prepareCloudInstructionInput(prompt, customInstructions, limit);

@@ -185,6 +185,11 @@ export function prepareCustomInstructionInput(
   const input = takes
     ? appendCustomInstructions(original.input, dueCustomInstructions(db, context, fresh))
     : original.input;
+  return withInstructionInput(original, input);
+}
+
+/** Keep the flattened input and the last queued message in sync. */
+export function withInstructionInput(original: Input, input: PromptInput[]): Input {
   const groups = original.inputGroups;
   if (input === original.input) {
     return { input, ...(groups === undefined ? {} : { inputGroups: groups }) };

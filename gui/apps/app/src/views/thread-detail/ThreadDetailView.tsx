@@ -14,7 +14,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { moveThreadDetailBootstrap } from "@/hooks/cache-owners/thread-detail-cache-owner";
 import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
-import { useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
+import { useCloudLock, useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
 import { useNavigate } from "react-router";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import { findPane, replacePaneContent } from "@/lib/split-layout";
@@ -620,6 +620,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     staleTime: 5_000,
   });
   const environment = environmentQuery.data;
+  const lock = useCloudLock(thread?.executionTarget);
   const isCloudGit = !thread?.environmentId && thread?.executionTarget === "cloud";
   const gitEnvironmentId = isCloudGit
     ? cloudGitEnvironmentId(thread.id)
@@ -1129,7 +1130,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   // Feedback #116: users could not find how to report bugs. Fill this composer when empty, else a new thread.
   const reportBug = useCallback(() => {
     void fetchWithAppSurface("/api/v1/cloudroom/bug-report-clicked", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
-    if (isPromptDraftEmpty(selectionPromptDraft.getCurrent())) {
+    if (!lock && isPromptDraftEmpty(selectionPromptDraft.getCurrent())) {
       selectionPromptDraft.setDraft({ text: REPORT_BUG_PROMPT, mentions: [], attachments: [] });
       setComposerFocusRequestNonce((nonce) => nonce + 1);
       return;
@@ -1137,7 +1138,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     void navigate(getRootComposeRoutePath(), {
       state: { focusPrompt: true, initialPrompt: REPORT_BUG_PROMPT, replaceInitialPrompt: true },
     });
-  }, [navigate, selectionPromptDraft]);
+  }, [lock, navigate, selectionPromptDraft]);
   // Mobile PWA header is tight; show only the bug icon so the title keeps its room.
   const [sentMessageEditSession, setSentMessageEditSession] =
     useState<SentMessageEditSession | null>(null);
@@ -2975,7 +2976,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   ];
   // On a phone it would cover the messages. Each message has its own side chat button there.
   const startSideChat =
-    isSideChatThread || renderSecondaryPanelAsDrawer
+    isSideChatThread || renderSecondaryPanelAsDrawer || lock
       ? undefined
       : sideChatAction?.onSelect;
   const timelineHeader = (
@@ -3014,7 +3015,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
               Report a bug
             </Button>
           )}
-          <ThreadShareButton threadId={thread.id} />
+          {lock ? null : <ThreadShareButton threadId={thread.id} />}
         </>
       }
       threadId={thread.id}
@@ -3306,6 +3307,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             isSecondaryPanelOpen={isSecondaryPanelOpen}
             isConversationCollapsed={isConversationCollapsed}
             isBoundedPane={isBoundedPane}
+            lock={lock}
             onToggleSecondaryPanel={toggleSecondaryPanel}
             onToggleConversationCollapse={toggleConversationCollapse}
             renderHostedPanel={(panel) => (

@@ -195,14 +195,13 @@ type ModelNavRow =
   | { kind: "more-toggle" };
 
 const FLASH_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
-const QWEN4 = "uncensored/qwen4-35b-a3b-abliterated";
+const CLOUDROOM_AUTO = "cloudroom/cloudroom-agent";
 const FLASH_1214_NEW_UNTIL = Date.parse("2026-12-21T22:00:00Z");
 
 const UNCENSORED_ROLE_TAGS: Record<string, string> = {
   [FLASH_1214]: "Daily",
   "uncensored/kimi-k3-1-pro-abliterated": "Deep cyber",
   "uncensored/amazon-ergo-abliterated": "Cyber",
-  [QWEN4]: "Cheap",
 };
 
 function uncensoredMetaTag(
@@ -743,9 +742,9 @@ export function ModelReasoningPicker({
       getLabel: (option) =>
         stripModelBrandPrefix(option.label, activeBrandPrefix),
       getAliases: (option) =>
-        option.routeProviderId
-          ? [option.routeProviderId, option.value]
-          : [option.value],
+        [option.routeProviderId, option.modelInfo?.creator, option.value].filter(
+          (part): part is string => Boolean(part),
+        ),
     });
   }, [
     activeBrandPrefix,
@@ -761,6 +760,7 @@ export function ModelReasoningPicker({
   const modelPicks = useAtomValue(modelPicksAtom)[activeProviderId];
   const mostUsed = useMemo(() => mostUsedModels(modelPicks), [modelPicks]);
   const uncensored = activeProviderId === "uncensored";
+  const cloudroom = activeProviderId === "cloudroom-agent";
   const [flashIsNew, setFlashIsNew] = useState(() => Date.now() < FLASH_1214_NEW_UNTIL);
   useEffect(() => {
     if (!open || !uncensored || !flashIsNew) return;
@@ -768,6 +768,7 @@ export function ModelReasoningPicker({
     return () => clearTimeout(timer);
   }, [open, uncensored, flashIsNew]);
   const newModelId = uncensored && flashIsNew ? FLASH_1214 : null;
+  const pinnedModelId = uncensored ? FLASH_1214 : cloudroom ? CLOUDROOM_AUTO : null;
   const navRows = useMemo(() => {
     const rows = buildModelNavRows({
       modelOptions: filteredModelOptions,
@@ -776,13 +777,12 @@ export function ModelReasoningPicker({
       showMoreModels,
       mostUsed,
     });
-    if (!uncensored || isSearching) return rows;
-    // Pin DeepSeek 1214 (default) first and keep Qwen4 last.
+    if (!pinnedModelId || isSearching) return rows;
+    // Pin the harness's default model first (DeepSeek 1214 for Uncensored, Auto for Cloudroom).
     const rank = (row: ModelNavRow) => {
       if (row.kind === "more-toggle") return 0;
       if (!row.option.value) return -2;
-      if (row.option.value === FLASH_1214) return -1;
-      if (row.option.value === QWEN4) return 2;
+      if (row.option.value === pinnedModelId) return -1;
       return 0;
     };
     return rows.sort((a, b) => rank(a) - rank(b));
@@ -792,7 +792,7 @@ export function ModelReasoningPicker({
     filteredMoreModelOptions,
     isSearching,
     showMoreModels,
-    uncensored,
+    pinnedModelId,
   ]);
 
   const highlightedIndex =
@@ -1684,6 +1684,8 @@ export function ModelReasoningPicker({
                                   option.label,
                                   activeBrandPrefix,
                                 )}
+                                lab={cloudroom ? option.modelInfo?.creator : undefined}
+                                emphasizeLabel={cloudroom}
                                 qualifier={option.routeProviderId}
                                 parameterCount={
                                   uncensored
@@ -1695,7 +1697,7 @@ export function ModelReasoningPicker({
                                     : option.parameterCount
                                 }
                                 isNew={option.value === newModelId}
-                                modelInfo={option.modelInfo}
+                                modelInfo={cloudroom ? undefined : option.modelInfo}
                                 local={option.localOnly === true}
                                 selected={isSelected}
                                 disabled={modelRowDisabled}
@@ -1932,6 +1934,8 @@ function ResetBrowseStateOnContentUnmount({
 
 function MenuRowButton({
   label,
+  lab,
+  emphasizeLabel = false,
   isNew = false,
   qualifier,
   parameterCount,
@@ -1946,6 +1950,9 @@ function MenuRowButton({
   local = false,
 }: {
   label: string;
+  /** Lowercase lab shown faintly after the model name (Cloudroom Design #3). */
+  lab?: string;
+  emphasizeLabel?: boolean;
   isNew?: boolean;
   qualifier?: string;
   parameterCount?: string;
@@ -1989,8 +1996,19 @@ function MenuRowButton({
         isActive && "bg-state-active text-foreground",
         disabled && "cursor-not-allowed opacity-60",
         isCompactViewport
-          ? cn(COMPACT_ROW_CLASS_NAME, selected && "bg-foreground/5 font-medium")
-          : cn("rounded-lg", selected ? "text-foreground" : "text-muted-foreground"),
+          ? cn(
+              COMPACT_ROW_CLASS_NAME,
+              emphasizeLabel && "font-medium text-foreground",
+              selected && "bg-foreground/5 font-medium",
+            )
+          : cn(
+              "rounded-lg",
+              emphasizeLabel
+                ? "font-medium text-foreground"
+                : selected
+                  ? "text-foreground"
+                  : "text-muted-foreground",
+            ),
       )}
       {...hoverProps}
     >
@@ -1998,7 +2016,7 @@ function MenuRowButton({
         className="flex min-w-0 items-center gap-1.5"
         title={
           (disabled ? disabledTitle : undefined) ??
-          [label, qualifier, parameterCount].filter(Boolean).join(" · ")
+          [label, lab, qualifier, parameterCount].filter(Boolean).join(" · ")
         }
       >
         <span className="truncate">
@@ -2009,6 +2027,11 @@ function MenuRowButton({
             />
           ) : null}
           {base}
+          {lab ? (
+            <span className="ml-1.5 inline-block font-normal text-subtle-foreground/65">
+              {lab}
+            </span>
+          ) : null}
           {tag && !(isNew && isCompactViewport) ? (
             // A box of its own, so Streamer mode doesn't read the name and the tag as one word.
             <span className="ml-1.5 inline-block text-subtle-foreground">{tag}</span>

@@ -690,6 +690,10 @@ async fn launch(
     if input.pin {
         body["pin"] = json!(true);
     }
+    // A thread an unattended loop started shows no computer pick until the user messages it (#5005).
+    if m.unattended_loop(session) {
+        body["unattended"] = json!(true);
+    }
     if let Some(project) = input.project {
         body["project"] = json!(project);
     }
@@ -776,6 +780,10 @@ async fn own_child(
         let mut body = json!({"request_id":key,"session":parent,"prompt":input.prompt,"title":title,"harness":input.provider,"model":input.model,"reasoning":reasoning,"service_tier":input.service_tier});
         if input.pin {
             body["pin"] = json!(true);
+        }
+        // Saved with the start, so the worker's repeats send the same mark (#5005).
+        if m.unattended_loop(parent) {
+            body["unattended"] = json!(true);
         }
         if let Some(project) = input.project {
             body["project"] = json!(project);
@@ -1042,6 +1050,9 @@ async fn fork(
     pi_model(&m, &parent, harness, input.model.as_deref())?;
     let key = request_key(input.request_id)?;
     let mut data = json!({"id":format!("fork_{key}"),"prompt":input.prompt});
+    if m.unattended_loop(&parent) {
+        data["unattended"] = json!(true);
+    }
     for (name, value) in [
         ("provider", input.provider),
         ("model", input.model),
@@ -3609,6 +3620,43 @@ mod tests {
         assert!(shown(&m), "a reopen may undo its refusal");
         assert_eq!(spawn("n2908").await.unwrap().0["id"], "thr_named");
         assert!(told("start_n2908_1").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A child an unattended loop's agent spawns takes the loop's mark to the website; a person's thread's doesn't (#5005).
+    #[tokio::test]
+    async fn an_unattended_loops_child_start_is_marked() {
+        use super::{SpawnBody, own_child};
+        use axum::{Json, Router, routing::post};
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        // The website names the child after the mark it got.
+        let child = |Json(body): Json<serde_json::Value>| async move {
+            let id = if body["unattended"] == true {
+                "thr_left"
+            } else {
+                "thr_kid"
+            };
+            Json(json!({"id":id,"started":true}))
+        };
+        tokio::spawn(
+            async move { axum::serve(site, Router::new().route("/child", post(child))).await },
+        );
+        let dir = std::env::temp_dir().join(format!("cloudroom-5005-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = manager(&dir, Some(url));
+        for parent in ["cr_auto_l", "cr_person"] {
+            let start =
+                json!({"request_id":parent,"command":"start","state":"completed","input":{}});
+            m.note(parent, "receipt", start).unwrap();
+        }
+        m.watch_child_starts(&m.local.lock().unwrap());
+        for (parent, child) in [("cr_auto_l", "thr_left"), ("cr_person", "thr_kid")] {
+            let input: SpawnBody = serde_json::from_value(json!({"prompt":"go"})).unwrap();
+            let started = own_child(&m, parent, "r".into(), None, input).await;
+            assert_eq!(started.unwrap().0["id"], child, "{parent}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

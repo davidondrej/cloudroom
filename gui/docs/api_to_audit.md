@@ -1,5 +1,9 @@
 # APIs To Audit
 
+## Mention providers without a trigger
+
+From SDK 0.6.60, `room.ui.registerMentionProvider({ triggers: [] })` registers a provider that is never searched or listed: the host only calls `resolve`. The Swarm plugin holds `/swarm`'s rules this way ([swarm scope](../../docs/scopes/swarm.md)). Before stabilizing, decide whether plugin slash commands get a registration of their own.
+
 ## Loop template connections
 
 `sdk.cloudroom.automations({ action: "experimental_agents" })` lists provider IDs with a saved Cloud login. `experimental_template: true` rechecks the chosen login before saving a project template or repairing a paused loop. A saved login can still expire.

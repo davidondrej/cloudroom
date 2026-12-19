@@ -35,6 +35,7 @@ export interface SyncHost {
   adopted(threadId: string, awake: boolean): void;
   resendLabel(threadId: string, change: string): void;
   inArchiveOrder?: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
+  archiveDeferred?: (threadId: string) => boolean;
   archiveRequest?: (threadId: string, liveThreadIds?: string[], websiteHasIt?: boolean) => void;
 }
 
@@ -146,6 +147,7 @@ export class CloudSync {
   private readonly keeping = new Map<string, string>();
   private flushingDeletes: Promise<void> | null = null;
   private flushingArchives: Promise<void> | null = null;
+  private reflushArchives = false;
   private tag = "";
   private pinBackfillUnsupported = false;
   private archiveBackfillUnsupported = false;
@@ -927,6 +929,7 @@ export class CloudSync {
       for (let tries = 1; ; tries++) {
         if (this.stopped) return;
         if (!stillWanted()) { await this.finishArchive(account, threadId, false); return; }
+        if (!fromProjectDelete && this.host.archiveDeferred?.(threadId)) return;
         try {
           await this.host.sandboxes.archive(threadId);
           await this.finishArchive(account, threadId, !fromProjectDelete && stillWanted());
@@ -958,7 +961,24 @@ export class CloudSync {
     if (this.flushingArchives) return;
     this.flushingArchives = this.flushPendingArchives(account, state)
       .catch((error: unknown) => this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Pending Cloud thread archives could not be flushed"))
-      .finally(() => { this.flushingArchives = null; });
+      .finally(() => {
+        this.flushingArchives = null;
+        if (this.reflushArchives && !this.stopped) {
+          this.reflushArchives = false;
+          void this.flushPendingArchive();
+        }
+      });
+  }
+
+  /** Flushes a deferred sandbox archive once its blocker (e.g. a pending Cloud fork) finishes. */
+  async flushPendingArchive(threadId?: string): Promise<void> {
+    const account = (await this.host.sandboxes.account().catch(() => null))?.userId;
+    const state = account ? await this.state() : null;
+    if (!account || !state || this.stopped) return;
+    const pending = pendingFor(state.pendingArchivesByAccount, account);
+    if (threadId ? !pending.includes(threadId) : !pending.length) return;
+    if (this.flushingArchives) { this.reflushArchives = true; return; }
+    this.kickPendingArchives(account, state);
   }
 
   /** Drains queued sandbox archives sequentially (5 s apart so sleeping boxes never wake in a burst), under `inArchiveOrder`. */
@@ -984,6 +1004,7 @@ export class CloudSync {
           if (dropPending(state.pendingArchivesByAccount, account, threadId)) await this.save();
           return;
         }
+        if (this.host.archiveDeferred?.(threadId)) return;
         this.archiving.add(threadId);
         sent += 1;
         try {

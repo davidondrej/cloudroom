@@ -1,4 +1,5 @@
 import type { PromptInput } from "@cloudroom/domain";
+import { CLOUDROOM_COMMANDS, isCloudroomCommand } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { resolvePluginMention } from "./plugin-agent-contributions.js";
 
@@ -78,4 +79,73 @@ export async function resolvePluginMentionContextInputs(
     }
   }
   return resolvedParts;
+}
+
+/** Leads a command's rules, so a failed message's rules are never carried to the next one. */
+const rulesHead = (name: string) =>
+  `[Cloudroom] The user sent /${name}. Rules for this message:\n\n`;
+
+export const isCommandRules = (part: PromptInput): boolean =>
+  part.type === "text" &&
+  part.visibility === "agent-only" &&
+  CLOUDROOM_COMMANDS.some(({ name }) => part.text.startsWith(rulesHead(name)));
+
+/**
+ * Cloudroom's own slash commands (`/swarm`): the rules their plugin holds, as hidden text.
+ * They go first, so no harness runs the typed `/swarm` as a command of its own.
+ * A message is one when it has the command's chip, or starts with it as typed text.
+ * A skill or the user's own command of the same name, picked as a chip, stays theirs.
+ */
+export async function resolvePluginCommandInputs(
+  input: readonly PromptInput[],
+): Promise<PromptInput[]> {
+  // A retry already carries the rules.
+  if (input.some(isCommandRules)) return [];
+  const texts = input.filter(
+    (part) => part.type === "text" && part.visibility !== "agent-only",
+  );
+  const chips = texts.flatMap((part) =>
+    part.type === "text" ? part.mentions.map(({ resource }) => resource) : [],
+  );
+  const first = texts[0];
+  const typed =
+    first?.type === "text"
+      ? /^\s*\/([a-z][a-z0-9-]*)(?=\s|$)/u.exec(first.text)?.[1]
+      : undefined;
+  const rules: PromptInput[] = [];
+  for (const command of CLOUDROOM_COMMANDS) {
+    const named = chips.filter(
+      (chip) => chip.kind === "command" && chip.name === command.name,
+    );
+    const used = named.length
+      ? named.some(isCloudroomCommand)
+      : typed === command.name;
+    if (!used) continue;
+    const outcome = await resolvePluginMention({
+      pluginId: command.pluginId,
+      itemId: `command:${command.name}`,
+    });
+    // Plugin off: the message goes as typed.
+    if (!outcome.ok) continue;
+    rules.push({
+      type: "text",
+      text: rulesHead(command.name) + outcome.context,
+      mentions: [],
+      visibility: "agent-only",
+    });
+  }
+  return rules;
+}
+
+/** A message with its plugins' hidden text: a command's rules first, mention context last. */
+export async function withPluginContext(
+  input: PromptInput[],
+): Promise<PromptInput[]> {
+  const [rules, context] = await Promise.all([
+    resolvePluginCommandInputs(input),
+    resolvePluginMentionContextInputs(input),
+  ]);
+  return rules.length + context.length
+    ? [...rules, ...input, ...context]
+    : input;
 }

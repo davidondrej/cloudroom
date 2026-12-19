@@ -62,7 +62,7 @@ import {
   type SandboxWakeTrigger,
 } from "./sandboxes.js";
 import { CloudSecrets } from "./secrets.js";
-import { binding, command, coreInUse, saveBinding, saveSlowStartTold, type Binding } from "./store.js";
+import { binding, command, coreInUse, hasPendingForkFrom, saveBinding, saveSlowStartTold, type Binding } from "./store.js";
 import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 
 /** Unified per-thread ephemeral runtime state. */
@@ -131,6 +131,8 @@ export interface ThreadState {
   undo?: string;
   /** Restores sent from here, by sandbox: when the website took each, `Infinity` until it does. */
   restore?: { at: number };
+  /** Active Cloud fork reads copying from this thread's sandbox; defers archiving it on the website until done. */
+  forkReads?: number;
 }
 
 export interface RuntimeHooks {
@@ -790,6 +792,8 @@ export class CloudRuntime implements SyncHost {
     }
     this.notify(threadId);
   }
+
+  archiveDeferred(threadId: string): boolean { return (this.peek(threadId)?.forkReads ?? 0) > 0 || hasPendingForkFrom(this.host.db, threadId); }
 
   // Status patches one sidebar row. Queue and list refreshes go out only when the queue really changed.
   notify(threadId: string, eventTypes: ThreadEventType[] = [], stateChanged = true): void {

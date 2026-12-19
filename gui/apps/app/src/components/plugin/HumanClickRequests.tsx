@@ -16,7 +16,7 @@ import {
 import { appToast } from "@/components/ui/app-toast.js";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import { humanClickRequestsQueryKey } from "@/hooks/queries/query-keys";
-import { FullTrustWarning } from "./management/plugin-ui";
+import { PluginRequestPrint, type PluginRequest } from "./PluginPrint";
 
 interface ClickRequest {
   id: string;
@@ -24,6 +24,8 @@ interface ClickRequest {
   title: string;
   verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
   rows: { label: string; value: string }[];
+  /** Plugin installs and updates only. */
+  plugin?: PluginRequest;
   askedBy: string | null;
   response: { status: number; body: unknown } | null;
 }
@@ -179,15 +181,49 @@ export function HumanClickRequests() {
 
   if (request === undefined) return null;
   const shown = request;
+  const approve = () => answer.mutate({ request: shown, approve: true });
+  const decline = () => answer.mutate({ request: shown, approve: false });
+  const onOpenChange = (open: boolean) => {
+    if (!open && !answer.isPending) decline();
+  };
+  if (shown.plugin !== undefined) {
+    return (
+      <Dialog open onOpenChange={onOpenChange}>
+        <DialogContent
+          hideCloseButton
+          data-testid="human-click-request"
+          // Focus lands on the popup, not a button: a key pressed mid-typing must not answer it unread.
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            if (event.currentTarget instanceof HTMLElement)
+              event.currentTarget.focus();
+          }}
+          className="max-w-[424px] gap-0 border-0 bg-transparent shadow-none outline-none focus-visible:outline-none md:p-0"
+        >
+          <PluginRequestPrint
+            key={shown.id}
+            plugin={shown.plugin}
+            verb={shown.verb}
+            pendingVerb={PENDING_VERB[shown.verb]}
+            pending={answer.isPending && answer.variables.approve}
+            answering={answer.isPending}
+            armed={armedId === shown.id}
+            details={[
+              {
+                label: "asked by",
+                value: shown.askedBy ?? "an agent or room-cli",
+              },
+              ...shown.rows,
+            ]}
+            onApprove={approve}
+            onDecline={decline}
+          />
+        </DialogContent>
+      </Dialog>
+    );
+  }
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open && !answer.isPending) {
-          answer.mutate({ request: shown, approve: false });
-        }
-      }}
-    >
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" data-testid="human-click-request">
         <DialogHeader>
           <DialogTitle>{shown.title}</DialogTitle>
@@ -228,20 +264,18 @@ export function HumanClickRequests() {
             plugins and skills, and saves any listed Cloud environment config.
             Only apply setups from people you trust.
           </p>
-        ) : (
-          <FullTrustWarning />
-        )}
+        ) : null}
         <DialogFooter>
           <Button
             variant="outline"
             disabled={answer.isPending}
-            onClick={() => answer.mutate({ request: shown, approve: false })}
+            onClick={decline}
           >
             Decline
           </Button>
           <Button
             disabled={answer.isPending || armedId !== shown.id}
-            onClick={() => answer.mutate({ request: shown, approve: true })}
+            onClick={approve}
           >
             {answer.isPending && answer.variables?.approve
               ? `${PENDING_VERB[shown.verb]}…`

@@ -487,6 +487,18 @@ impl Session {
             .and_then(|r| r.input["parent_thread"].as_str())
     }
 
+    /// An unattended loop's agent, or one in a thread it started, asked for this child, launch or fork: its first
+    /// message carries the `unattended` mark (api `marks`), or it continues such a session or a loop's (#5005).
+    fn loop_started(&self) -> bool {
+        self.receipts
+            .values()
+            .any(|r| r.input["unattended"] == true)
+            || self
+                .continued
+                .as_ref()
+                .is_some_and(|c| c["unattended"] == true)
+    }
+
     fn resume(&self) -> Option<runtime::Resume> {
         Some(runtime::Resume {
             id: self.native_id.clone()?,
@@ -1057,35 +1069,10 @@ impl Manager {
         }
     }
 
-    /// Whether `session_id` is running an unattended loop turn, or belongs to a loop session that has never
-    /// received an interactive app prompt.
+    /// Whether `session_id` is running an unattended loop turn, or belongs to a loop session, or a child, launch or fork
+    /// one started (`loop_started`), that has never received an interactive app prompt.
     pub(crate) fn unattended_loop(&self, session_id: &str) -> bool {
-        let local = self.local.lock().unwrap();
-        let mut current = Some(session_id);
-        for _ in 0..8 {
-            let Some(id) = current else { return false };
-            let Some(session) = local.sessions.get(id) else {
-                return false;
-            };
-            if session
-                .current_request
-                .as_deref()
-                .is_some_and(tokens::loop_run)
-            {
-                return true;
-            }
-            if session.current_request.as_deref().is_some_and(user_request) {
-                return false;
-            }
-            if id.starts_with("cr_auto_")
-                && session.last_app_prompt.is_none()
-                && !session.had_user_prompt
-            {
-                return true;
-            }
-            current = session.parent_session.as_deref();
-        }
-        false
+        unattended(&self.local.lock().unwrap(), session_id)
     }
 
     /// Positive gate for unlock and Mac-access cards: true only when this session (or an in-sandbox
@@ -1339,6 +1326,7 @@ impl Manager {
                 "restart",
                 "background",
                 "person",
+                "unattended",
             ] {
                 fields.remove(key);
             }
@@ -1836,7 +1824,10 @@ impl Manager {
                 s.reasoning.clone(),
                 s.workspace.clone(),
                 s.last_app_prompt.clone(),
-                s.had_user_prompt,
+                (
+                    s.had_user_prompt,
+                    from.starts_with("cr_auto_") || s.loop_started(),
+                ),
                 s.continued.clone(),
             );
             local.append(&from, "continuing", json!({"session":id}), None)?;
@@ -1848,7 +1839,7 @@ impl Manager {
             old_reasoning,
             old_workspace,
             last_app_prompt,
-            had_user_prompt,
+            (had_user_prompt, unattended),
             earlier,
         ) = old;
         let harness = harness.unwrap_or(old_harness);
@@ -1918,7 +1909,10 @@ impl Manager {
         if let Some((full, _)) = &history {
             prompt::save_history(&self.config.state_dir, &id, full);
         }
-        let continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt,"had_user_prompt":had_user_prompt});
+        let mut continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt,"had_user_prompt":had_user_prompt});
+        if unattended {
+            continued["unattended"] = json!(true);
+        }
         self.note(&id, "continued", continued)?;
         if let (Some(path), Some((_, tail))) = (&path, &history) {
             let what = if harness == old_harness {
@@ -5366,6 +5360,37 @@ fn random_request() -> String {
         "core_{}",
         thread::random_key().unwrap_or_else(|_| now_ms().to_string())
     )
+}
+
+/// `Manager::unattended_loop` under the caller's lock. A loop turn running in the session or an in-sandbox parent always
+/// counts. Then the nearest one with its own say decides: one a person prompted is attended, an unprompted loop or thread
+/// one started (`cr_auto_`, `loop_started`) unattended; an unmarked shared child from before #5005 goes by its parent.
+fn unattended(local: &Local, session_id: &str) -> bool {
+    let mut chain = Vec::new();
+    let mut current = Some(session_id);
+    while let Some(id) = current.filter(|_| chain.len() < 8) {
+        let Some(session) = local.sessions.get(id) else {
+            break;
+        };
+        chain.push((id, session));
+        current = session.parent_session.as_deref();
+    }
+    let running = |s: &Session| s.current_request.as_deref().is_some_and(tokens::loop_run);
+    if chain.iter().any(|(_, s)| running(s)) {
+        return true;
+    }
+    for (id, session) in chain {
+        if session.current_request.as_deref().is_some_and(user_request)
+            || session.had_user_prompt
+            || session.last_app_prompt.is_some()
+        {
+            return false;
+        }
+        if id.starts_with("cr_auto_") || session.loop_started() {
+            return true;
+        }
+    }
+    false
 }
 
 /// A prompt the user sent from an app (`app_…`, or an older app's UUID) or the phone, not Core's own (notices,

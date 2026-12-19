@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+vi.mock("electron", () => ({ app: {} }));
+import { detectDesktopGraphicsEnv } from "../src/desktop-crash-report.js";
 import {
   hasLinuxWindowArgument,
   LINUX_FRAMELESS_WINDOW_ARGUMENT,
@@ -45,5 +47,31 @@ describe.each([
         }),
       ).toBe(false);
     }
+  });
+});
+
+describe("detectDesktopGraphicsEnv", () => {
+  it("detects hardware vs software compositing and Linux display server only on Linux", () => {
+    expect(
+      detectDesktopGraphicsEnv(
+        { gpu_compositing: "enabled" },
+        "linux",
+        { XDG_SESSION_TYPE: "wayland" },
+      ),
+    ).toEqual({ gpuMode: "hardware", displayServer: "wayland" });
+    expect(
+      detectDesktopGraphicsEnv(
+        { gpu_compositing: "disabled_software" },
+        "linux",
+        { DISPLAY: ":0" },
+      ),
+    ).toEqual({ gpuMode: "software", displayServer: "x11" });
+    expect(
+      detectDesktopGraphicsEnv(
+        { gpu_compositing: "enabled_force" },
+        "win32",
+        { XDG_SESSION_TYPE: "wayland" },
+      ),
+    ).toEqual({ gpuMode: "hardware" });
   });
 });

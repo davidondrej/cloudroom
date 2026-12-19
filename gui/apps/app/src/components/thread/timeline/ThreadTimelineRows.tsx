@@ -12,6 +12,7 @@ import {
 } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { useComposedRefs } from "@/hooks/useComposedRefs";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router";
 import { TimelineImageGallery } from "./TimelineImageGallery";
@@ -2607,6 +2608,7 @@ function ThreadTimelineRowsComponent(props: ThreadTimelineRowsProps) {
 }
 
 function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
+  useSlowRenderSpan("timeline_rows");
   const getViewRows = useTimelineViewRowsCache(props.threadId);
   const [windowingMeasurements] = useState(() => new Map<string, number>());
   const rows = useMemo(

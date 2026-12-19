@@ -2,6 +2,16 @@ import type { ReactNode } from "react";
 import { ResourceInstallControl } from "@cloudroom/shared-ui/resource-list";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
+  BLUE,
+  ORANGE,
+  PAPER,
+  PAPER_GRAIN,
+  PINK,
+  RED,
+  TEAL,
+  YELLOW,
+} from "../PluginPrint";
+import {
   addPluginInitialFromEntry,
   type AddPluginInitial,
 } from "./AddPluginDialog";
@@ -22,14 +32,6 @@ type Glyph =
   | "archive"
   | "mask"
   | "merge";
-
-const PAPER = "#eee6d4";
-const BLUE = "#2f4bff";
-const PINK = "#ff4f9a";
-const TEAL = "#00957f";
-const YELLOW = "#ffc21a";
-const RED = "#ef3b2d";
-const ORANGE = "#ff5a1f";
 
 /** Director card's periodic purple border comet (David, 2026-12-03): fires 5s after opening Plugins, then every 60s. */
 const DIRECTOR_ORBIT_CSS = `@property --director-orbit-angle {
@@ -310,7 +312,6 @@ const INK_BLOOM_CSS = `@property --bloom {
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-art] { transform: scale(1.16) rotate(-7deg); }
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-plate] { transform: translate(3px, 2px); }
 }`;
-const PAPER_GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.2  0 0 0 0 0.15  0 0 0 0 0.1  0 0 0 0.5 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")`;
 
 /** The print behind a card's text: halftone dots in the second ink, the drawing in both inks with the second pass a
  *  little off register (multiply makes the overlap the dark third tone), its number or label, and paper grain on top. */

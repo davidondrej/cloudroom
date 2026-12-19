@@ -3,15 +3,30 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { join } from "node:path";
 import { experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
 import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/bridge.js";
+import {
+  AUTO_MODEL_ID,
+  DEFAULT_BASE_URL,
+  FALLBACK_MODEL_INFO,
+  FALLBACK_PI_MODELS,
+  PI_PROVIDER,
+  parseModelInfo,
+  parsePiModels,
+  type LabModelInfo,
+  type PiModelDef,
+} from "./catalog.js";
 
-// Cloudroom Agent is Pi with one model, the one Cloudroom hosts (docs/scopes/cloudroom-agent.md). It runs the Pi
-// provider's own bridge, in a Pi home of its own: it never reads or changes the user's Pi logins, models, or settings,
-// and it offers nothing but our model. The server sends a fresh token with every command (server.ts); it lands in a
-// private file that Pi reads for each model call. A token lasts 7 days and ends with its sign-in.
+// Cloudroom runs Pi in its own isolated home directory (docs/scopes/cloudroom-agent.md): it never reads or changes
+// the user's Pi logins, models, or settings, and offers only Cloudroom's curated models. The server sends a fresh
+// token with every command (server.ts) stored in auth.json; live model refreshes pull /api/inference/v1/models.
 
-const PI_PROVIDER = "cloudroom";
+const CATALOG_REFRESH_MS = 60_000;
+const CATALOG_TIMEOUT_MS = 3_000;
 let home: string | null = null;
 let written = "";
+let activeBaseUrl = DEFAULT_BASE_URL;
+let catalogFetchedAt = 0;
+let catalogGen = 0;
+let refreshing: Promise<void> | null = null;
 
 function readText(path: string): string | null {
   try {
@@ -21,8 +36,7 @@ function readText(path: string): string | null {
   }
 }
 
-/** Writes a file only its owner can read, whole or not at all. Every environment's bridge shares this folder, so each
- *  write has a temp file of its own. */
+/** Writes a file only its owner can read, whole or not at all. Every environment's bridge shares this folder. */
 function writePrivate(path: string, text: string): void {
   if (readText(path) === text) return;
   const temp = `${path}.${process.pid}.${randomUUID()}.new`;
@@ -34,7 +48,6 @@ function writePrivate(path: string, text: string): void {
         renameSync(temp, path);
         return;
       } catch (error) {
-        // Windows refuses a rename while another process has the file open: wait for it, up to half a second.
         const code = (error as NodeJS.ErrnoException).code ?? "";
         if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code) || tries >= 20) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
@@ -45,75 +58,164 @@ function writePrivate(path: string, text: string): void {
   }
 }
 
-const tokenPath = (dir: string) => join(dir, "token");
-/** Pi runs this for every model call and sends what it prints as the key. It runs in bash, on Windows too (Git Bash),
- *  which takes forward slashes there. */
-function readToken(dir: string): string {
-  const path = tokenPath(dir);
-  const posix = process.platform === "win32" ? path.replaceAll("\\", "/") : path;
-  return `!cat '${posix.replaceAll("'", `'\\''`)}'`;
+const authPath = (dir: string) => join(dir, "auth.json");
+const legacyTokenPath = (dir: string) => join(dir, "token");
+
+/** Pi expands `$VAR` and runs leading `!cmd` in auth.json keys; escape so every token resolves literally without a shell. */
+function escapeConfigLiteral(value: string): string {
+  return value.replaceAll("$", () => "$$").replace(/^!/, "$!");
 }
 
-type Model = { id: string } & Record<string, unknown>;
-type Grant = { token: string; baseUrl: string; model: Model };
+function formatAuth(token: string): string {
+  return JSON.stringify({ [PI_PROVIDER]: { type: "api_key", key: escapeConfigLiteral(token) } }, null, 2);
+}
 
-/** What Pi is told before the first token arrives, so the model lists at once. The website's own answer replaces it. */
-const FIRST: Omit<Grant, "token"> = {
-  baseUrl: "https://www.cloudroom.dev/api/inference",
-  model: { id: "cloudroom-agent", name: "Cloudroom", reasoning: true, input: ["text", "image"], contextWindow: 256_000, maxTokens: 16_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat: { allowEmptySignature: true } },
+function hasStoredAuth(text: string | null): boolean {
+  if (!text) return false;
+  try {
+    const entry = (JSON.parse(text) as Record<string, { type?: unknown; key?: unknown } | undefined>)[PI_PROVIDER];
+    return entry?.type === "api_key" && typeof entry.key === "string" && entry.key.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+type CatalogConfig = { baseUrl: string; models: PiModelDef[]; modelInfo?: Record<string, LabModelInfo> };
+type Grant = CatalogConfig & { token: string };
+
+const FIRST: CatalogConfig = {
+  baseUrl: DEFAULT_BASE_URL,
+  models: FALLBACK_PI_MODELS,
+  modelInfo: FALLBACK_MODEL_INFO,
 };
+
+function savedModelsConfig(text: string): { config: CatalogConfig | null; needsUpgrade: boolean } {
+  try {
+    const provider = (JSON.parse(text) as { providers?: Record<string, { baseUrl?: unknown; models?: unknown; apiKey?: unknown }> }).providers?.[PI_PROVIDER];
+    const models = parsePiModels(provider?.models);
+    const baseUrl = typeof provider?.baseUrl === "string" && /^https?:\/\//.test(provider.baseUrl) ? provider.baseUrl : null;
+    const isOldSingle = Boolean(models && models.length === 1 && models[0]?.id === AUTO_MODEL_ID);
+    const config = baseUrl && models ? { baseUrl, models } : null;
+    return { config, needsUpgrade: provider?.apiKey !== undefined || isOldSingle };
+  } catch {
+    return { config: null, needsUpgrade: true };
+  }
+}
 
 function grantOf(line: string): Grant | null {
   if (!line.includes('"cloudroomAgent"')) return null;
   try {
-    const grant = (JSON.parse(line) as { params?: { options?: { providerOptions?: { cloudroomAgent?: Partial<Grant> } } } }).params?.options?.providerOptions?.cloudroomAgent;
-    return typeof grant?.token === "string" && typeof grant.baseUrl === "string" && typeof grant.model?.id === "string" ? (grant as Grant) : null;
+    const raw = (JSON.parse(line) as { params?: { options?: { providerOptions?: { cloudroomAgent?: Record<string, unknown> } } } })
+      .params?.options?.providerOptions?.cloudroomAgent;
+    if (!raw || typeof raw.token !== "string" || !raw.token || typeof raw.baseUrl !== "string") return null;
+    const models = parsePiModels(raw.models) ?? (raw.model && typeof (raw.model as { id?: unknown }).id === "string" ? [raw.model as PiModelDef] : null);
+    if (!models) return null;
+    const modelInfo = parseModelInfo(raw.modelInfo);
+    return { token: raw.token, baseUrl: raw.baseUrl, models, ...(modelInfo ? { modelInfo } : {}) };
   } catch {
     return null;
   }
 }
 
-/** Tells Pi where the model is, when that changed. Pi restarts its model list when the file does. */
-function describe(dir: string, { baseUrl, model }: Omit<Grant, "token">): void {
-  const models = JSON.stringify({ providers: { [PI_PROVIDER]: { name: "Cloudroom", baseUrl, api: "anthropic-messages", apiKey: readToken(dir), models: [model] } } }, null, 2);
-  if (models === written) return;
-  writePrivate(join(dir, "models.json"), models);
-  writePrivate(join(dir, "settings.json"), JSON.stringify({ defaultProvider: PI_PROVIDER, defaultModel: model.id, enabledModels: [`${PI_PROVIDER}/${model.id}`], quietStartup: true }, null, 2));
-  written = models;
+/** Tells Pi where the models live, when that changed. Pi restarts its model list when models.json changes. */
+function describe(dir: string, { baseUrl, models, modelInfo }: CatalogConfig): void {
+  if (modelInfo) writePrivate(join(dir, "model-meta.json"), JSON.stringify({ modelInfo }, null, 2));
+  const payload = JSON.stringify({ providers: { [PI_PROVIDER]: { name: "Cloudroom", baseUrl, api: "anthropic-messages", models } } }, null, 2);
+  if (payload === written) return;
+  writePrivate(join(dir, "models.json"), payload);
+  writePrivate(
+    join(dir, "settings.json"),
+    JSON.stringify({
+      defaultProvider: PI_PROVIDER,
+      defaultModel: models.find((m) => m.id === AUTO_MODEL_ID)?.id ?? models[0]!.id,
+      enabledModels: models.map((m) => `${PI_PROVIDER}/${m.id}`),
+      quietStartup: true,
+    }, null, 2),
+  );
+  written = payload;
+}
+
+function isModelList(line: string): boolean {
+  if (!line.includes('"model/list"')) return false;
+  try {
+    return (JSON.parse(line) as { method?: unknown }).method === "model/list";
+  } catch {
+    return false;
+  }
+}
+
+function refreshCatalog(dir: string): Promise<void> {
+  if (Date.now() - catalogFetchedAt < CATALOG_REFRESH_MS) return Promise.resolve();
+  if (refreshing) return refreshing;
+  const gen = catalogGen;
+  const baseUrl = activeBaseUrl;
+  refreshing = (async () => {
+    try {
+      const res = await fetch(`${baseUrl.replace(/\/$/, "")}/v1/models`, { signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS) });
+      if (!res.ok) return;
+      const body = (await res.json()) as { baseUrl?: unknown; models?: unknown; modelInfo?: unknown };
+      const models = parsePiModels(body.models);
+      if (!models || gen !== catalogGen) return;
+      const nextBaseUrl = typeof body.baseUrl === "string" && /^https?:\/\//.test(body.baseUrl) ? body.baseUrl : baseUrl;
+      const modelInfo = parseModelInfo(body.modelInfo);
+      describe(dir, { baseUrl: nextBaseUrl, models, ...(modelInfo ? { modelInfo } : {}) });
+      catalogFetchedAt = Date.now();
+    } catch {
+      // Keep existing models.json when offline or unreachable.
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
 }
 
 export const experimental_providerBridge = experimental_defineProviderBridge({
   ...piProviderBridgeDefinition,
   start: (context) => {
-    // On the deny-read list (privateDataPaths), so sandboxed agents can't read the token. The list also makes this folder
-    // before any sandbox that hides it starts; it is made here for when this provider starts first. A new Pi-based
-    // provider adds its id to that list.
     const dir = (home = join(context.dataDir, "pi-home"));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    // Pi and the bridge both read their home from here.
     process.env.PI_CODING_AGENT_DIR = dir;
     process.env.PI_SKIP_VERSION_CHECK = "1";
     process.env.ROOM_PI_DISABLE_LOCAL_MODELS = "1";
     written = readText(join(dir, "models.json")) ?? "";
-    try {
-      // "wx": another bridge may have written a real token meanwhile.
-      if (!existsSync(tokenPath(dir))) writeFileSync(tokenPath(dir), "not-signed-in-yet", { mode: 0o600, flag: "wx" });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const authFile = authPath(dir);
+    if (!existsSync(authFile)) {
+      const seed = readText(legacyTokenPath(dir))?.trim() || "not-signed-in-yet";
+      try {
+        writeFileSync(authFile, formatAuth(seed), { mode: 0o600, flag: "wx" });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
     }
-    if (written === "") describe(dir, FIRST);
+    if (!hasStoredAuth(readText(authFile))) {
+      const seed = readText(legacyTokenPath(dir))?.trim() || "not-signed-in-yet";
+      writePrivate(authFile, formatAuth(seed));
+    }
+    const saved = written ? savedModelsConfig(written) : { config: null, needsUpgrade: true };
+    activeBaseUrl = saved.config?.baseUrl ?? FIRST.baseUrl;
+    if (written === "" || saved.needsUpgrade) {
+      describe(dir, { ...FIRST, baseUrl: activeBaseUrl });
+    } else if (!(readText(join(dir, "model-meta.json")) ?? "").includes('"modelInfo"')) {
+      writePrivate(join(dir, "model-meta.json"), JSON.stringify({ modelInfo: FIRST.modelInfo }, null, 2));
+    }
     piProviderBridgeDefinition.start?.(context);
   },
   handleLine: (line) => {
     const grant = grantOf(line);
     if (grant && home !== null) {
       try {
-        writePrivate(tokenPath(home), grant.token);
+        catalogGen++;
+        activeBaseUrl = grant.baseUrl;
+        catalogFetchedAt = Date.now();
+        writePrivate(authPath(home), formatAuth(grant.token));
         describe(home, grant);
+        if (existsSync(legacyTokenPath(home))) rmSync(legacyTokenPath(home), { force: true });
       } catch (error) {
-        // A throw here would end the bridge, and every thread on it.
         process.stderr.write(`Cloudroom couldn't save its settings: ${error instanceof Error ? error.message : String(error)}\n`);
       }
+    } else if (isModelList(line) && home !== null) {
+      void refreshCatalog(home).finally(() => piProviderBridgeDefinition.handleLine(line));
+      return;
     }
     piProviderBridgeDefinition.handleLine(line);
   },

@@ -4,14 +4,14 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
 
-const ORDER = ["credits", "star", "install"] as const;
+const ORDER = ["credits", "room_cli", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
 type Detail = "starred" | "opened" | "already" | "migrated";
 export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
 const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
@@ -28,6 +28,8 @@ const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | "strike"
 export const onboardingOpenAtom = atom(false);
 /** True while setup is open, so a pop-up waits for it to close. */
 export const useOnboardingOpen = () => useAtomValue(onboardingOpenAtom);
+/** Opens the room-cli pop-up at any time, from Get started. */
+export const openRoomCliAtom = atom(null, (_get, set) => set(openAtom, "room_cli"));
 
 const send = async (body: { popup: Popup | "star_card" | "cloud_card"; event: "shown" | "closed"; detail?: Detail }) => {
   const response = await fetchWithAppSurface(PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -60,7 +62,7 @@ async function saveClosed(item: Unsaved) {
 
 export const closeStarCard = (detail?: "starred" | "opened") => void saveClosed({ popup: "star_card", ...(detail ? { detail } : {}) });
 
-function usePopupState() {
+export function usePopupState() {
   return useQuery<State | null>({
     queryKey: KEY, retry: false,
     queryFn: async ({ signal }) => {
@@ -128,12 +130,15 @@ export function useChecklistHides() {
   return [hides, save] as const;
 }
 
-/** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), riding on the shared pop-up query. */
+/** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), riding on the shared pop-up query. It counts toward
+ *  one pop-up a day, except right after someone buys a plan: then it shows at once. */
 export function usePlanLoopsPopup() {
-  const offer = usePopupState().data?.planLoops ?? null;
+  const state = usePopupState().data;
+  const waits = state?.planLoops?.mode !== "new-paid" && Date.now() - (state?.shownAt ?? 0) < DAY;
+  const offer = waits ? null : state?.planLoops ?? null;
   const client = useQueryClient();
   const save = useCallback(async (event: "enabled" | "skipped") => {
-    client.setQueryData<State | null>(KEY, (current) => current && { ...current, planLoops: null });
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, planLoops: null, shownAt: Date.now() });
     try {
       const response = await fetchWithAppSurface(PLAN_LOOPS_PATH, {
         method: "POST",
@@ -198,7 +203,8 @@ export function usePopup(id: Popup, eligible: boolean | null) {
   const [open, setOpen] = useAtom(openAtom);
   useEffect(() => { setStatus((current) => ({ ...current, [id]: eligible })); }, [eligible, id, setStatus]);
   useEffect(() => () => setStatus((current) => ({ ...current, [id]: false })), [id, setStatus]);
-  const first = state ? ORDER.find((popup) => !state.closed.includes(popup) && statuses[popup] !== false) : undefined;
+  // Phones don't load every pop-up. One that isn't loaded never holds up the others.
+  const first = state ? ORDER.find((popup) => popup in statuses && !state.closed.includes(popup) && statuses[popup] !== false) : undefined;
   const ready = first === id && statuses[id] === true;
   useEffect(() => {
     if (!ready || open !== null || !state || (state.shownAt !== null && Date.now() - state.shownAt < DAY)) return;
@@ -211,7 +217,7 @@ export function usePopup(id: Popup, eligible: boolean | null) {
   const close = (detail?: Detail) => {
     setOpen(null);
     client.setQueryData<State | null>(KEY, (current) => current && { ...current, closed: [...new Set([...current.closed, id])] });
-    void saveClosed({ popup: id, ...(detail ? { detail } : {}) });
+    if (!state?.closed.includes(id)) void saveClosed({ popup: id, ...(detail ? { detail } : {}) });
   };
   return { open: open === id, close };
 }

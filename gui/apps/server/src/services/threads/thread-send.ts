@@ -67,7 +67,10 @@ import {
   throwThreadNotWritable,
 } from "../lib/lifecycle-api-errors.js";
 import { validatePromptAttachmentReferences } from "../projects/attachments.js";
-import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
+import {
+  resolvePluginCommandInputs,
+  resolvePluginMentionContextInputs,
+} from "../plugins/plugin-mentions.js";
 import { clearThreadContext } from "./thread-context-clear.js";
 import { withThreadSendGuard } from "./thread-context-mutation-guard.js";
 import { pendingImport } from "./thread-fork-history.js";
@@ -375,27 +378,22 @@ export function appendPluginMentionContext(
 export async function appendPluginMentionContext(
   prompt: PromptWithGroups,
 ): Promise<PromptWithGroups> {
-  const pluginMentionContext = await resolvePluginMentionContextInputs(
-    prompt.input,
-  );
-  if (pluginMentionContext.length === 0) {
-    return prompt;
-  }
-  const inputGroups = prompt.inputGroups;
+  // A plugin command's rules lead the message; mention context follows it.
+  const [rules, context] = await Promise.all([
+    resolvePluginCommandInputs(prompt.input),
+    resolvePluginMentionContextInputs(prompt.input),
+  ]);
+  if (rules.length + context.length === 0) return prompt;
+  const groups = prompt.inputGroups;
   return {
-    input: [...prompt.input, ...pluginMentionContext],
-    ...(inputGroups !== undefined
+    input: [...rules, ...prompt.input, ...context],
+    ...(groups !== undefined
       ? {
-          inputGroups:
-            inputGroups.length > 0
-              ? [
-                  ...inputGroups.slice(0, -1),
-                  [
-                    ...inputGroups[inputGroups.length - 1]!,
-                    ...pluginMentionContext,
-                  ],
-                ]
-              : inputGroups,
+          inputGroups: groups.map((group, index) => [
+            ...(index === 0 ? rules : []),
+            ...group,
+            ...(index === groups.length - 1 ? context : []),
+          ]),
         }
       : {}),
   };

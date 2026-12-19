@@ -2941,4 +2941,95 @@ mod tests {
         }
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
+
+    // A child, launch or fork an unattended loop started (the `unattended` mark on its first message) shows no computer
+    // pick until a person messages it; a continued session keeps the mark. Unmarked ones still ask (#232, #5005).
+    #[tokio::test]
+    async fn loop_started_threads_stay_unattended_until_a_person_prompts() {
+        let config = pick_config();
+        let m = super::Manager::open(config.clone()).unwrap();
+        let receipt = |m: &super::Manager, sid: &str, request: &str, command: &str, input| {
+            let data = serde_json::json!({"request_id":request,"command":command,"state":"accepted","input":input});
+            m.note(sid, "receipt", data).unwrap();
+        };
+        for (sid, request, command, mark) in [
+            ("cr_sub_m", "sub_m_p", "prompt", true),
+            ("cr_fork_m", "fork_thr_m", "rewind", true),
+            ("cr_sub_human", "sub_h_p", "prompt", false),
+        ] {
+            receipt(&m, sid, sid, "start", serde_json::json!({}));
+            receipt(
+                &m,
+                sid,
+                request,
+                command,
+                serde_json::json!({"unattended":mark}),
+            );
+            assert_eq!(m.unattended_loop(sid), mark, "{sid}");
+        }
+        receipt(
+            &m,
+            "cr_sub_m",
+            "app_0123456789ab_1",
+            "prompt",
+            serde_json::json!({}),
+        );
+        assert!(!m.unattended_loop("cr_sub_m"));
+        m.note(
+            "cr_moved",
+            "continued",
+            serde_json::json!({"from":"cr_fork_m","unattended":true}),
+        )
+        .unwrap();
+        assert!(m.unattended_loop("cr_moved"));
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    // A shared child goes by its own messages first: the user steering it makes it askable under an unprompted launch,
+    // one marked at its start stays unattended when only its parent hears from the user, one from before #5005 goes by
+    // its parent, and a loop turn running in the parent always wins (#5005).
+    #[tokio::test]
+    async fn shared_children_go_by_their_own_messages_first() {
+        let config = pick_config();
+        let m = super::Manager::open(config.clone()).unwrap();
+        let note =
+            |sid: &str, kind: &str, data: serde_json::Value| m.note(sid, kind, data).unwrap();
+        let receipt = |sid: &str, request: &str, command: &str, input| {
+            let data = serde_json::json!({"request_id":request,"command":command,"state":"accepted","input":input});
+            note(sid, "receipt", data);
+        };
+        let user = |sid: &str| {
+            receipt(
+                sid,
+                &format!("app_0123456789ab_{sid}"),
+                "prompt",
+                serde_json::json!({}),
+            )
+        };
+        receipt("cr_launch_l", "cr_launch_l", "start", serde_json::json!({}));
+        receipt(
+            "cr_launch_l",
+            "launch_l_p",
+            "prompt",
+            serde_json::json!({"unattended":true}),
+        );
+        for (child, mark) in [
+            ("cr_child_steered", true),
+            ("cr_child_quiet", true),
+            ("cr_child_old", false),
+        ] {
+            let start = serde_json::json!({"parent_session":"cr_launch_l","unattended":mark});
+            receipt(child, &child.replace("cr_", ""), "start", start);
+        }
+        user("cr_child_steered");
+        let unattended =
+            || ["cr_child_steered", "cr_child_quiet", "cr_child_old"].map(|c| m.unattended_loop(c));
+        assert_eq!(unattended(), [false, true, true]);
+        user("cr_launch_l");
+        assert_eq!(unattended(), [false, true, false]);
+        let run = serde_json::json!({"state":"running","request_id":"auto_0123456789abcdef0123456789abcdef_1"});
+        note("cr_launch_l", "state", run);
+        assert_eq!(unattended(), [true, true, true]);
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
 }

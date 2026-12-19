@@ -9,7 +9,7 @@ import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./cli
 import type { CloudChildren } from "./children.js";
 // oxfmt-ignore
 import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, normalizeCloudProvider, projectInitialPrompt, unsupportedCloudProvider, type CloudProvider } from "./events.js";
-import { cloudForkOf, cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
+import { cloudForkOf, cloudForkPoint, FORK_HARNESSES, localForkPoint, releaseForkThread } from "./fork.js";
 import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
 import { assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
@@ -65,6 +65,7 @@ export class CloudLifecycle {
 
   archive(threadId: string): void {
     this.rt.resetStartClocks(threadId);
+    releaseForkThread(this.rt, threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
     const sandbox = sandboxThread(saved.coreUrl);
@@ -211,6 +212,7 @@ export class CloudLifecycle {
   /** Delete: the website erases the thread's own sandbox, snapshots, saved copy, and chat history. Children share it. */
   remove(threadId: string): void {
     this.rt.resetStartClocks(threadId);
+    releaseForkThread(this.rt, threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
     this.rt.sandboxes.cancelTransferWake(threadId);

@@ -33,6 +33,7 @@ import {
   startMacCodexLogin,
 } from "./sandboxes.js";
 import { cliPlace, reportAgentConnect } from "./setup-telemetry.js";
+import { markEndedByWebsite } from "./signed-out.js";
 import { binding, bindings, stampBindings } from "./store.js";
 import { cloudSkills, copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCloudSkills, setCopyMacLogin, skillInCloud, stopSync, withCloudSkillChange } from "./sync.js";
 
@@ -139,7 +140,8 @@ export class CloudAccountAuth {
         ...(account && existing?.account?.id === account.id && existing.url === connection?.url ? { onboarding: existing.onboarding } : {}),
       });
       // Again once the new account is saved, so a request the old one sent during the save can't fill its state (#1940).
-      if (previousAccount) this.rt.sandboxes.reset();
+      // After a sign-out too, or waits from wakes that failed meanwhile hold its messages for up to 5 minutes.
+      if (previousAccount || !existing?.sandboxToken) this.rt.sandboxes.reset();
       if (signal?.aborted) {
         if (existing) await this.rt.saveConnection(existing); else await rm(this.rt.connectionPath, { force: true });
         if (existing?.token || existing?.sandboxToken) this.hooks.start();
@@ -165,6 +167,7 @@ export class CloudAccountAuth {
       if (saved) {
         const { token: _token, gateToken: _gateToken, sandboxToken, ...binding } = saved;
         await this.rt.saveConnection(binding);
+        await markEndedByWebsite(this.rt, refused !== undefined);
         // A refused token is already gone from the website.
         if (!refused && sandboxToken && saved.account) {
           revokeDesktopToken({ website: saved.websiteUrl ?? HOSTED_WEBSITE, userId: saved.account.id, token: sandboxToken });

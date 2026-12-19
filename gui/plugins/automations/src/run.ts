@@ -437,7 +437,7 @@ export function isProjectGoneError(error: unknown): boolean {
   return projectGoneErrorSchema.safeParse(error).success;
 }
 
-/** The header names the loop, so the chat shows it as a "Loop run" divider (LoopRunMarker.tsx). Keep the prefix:
+/** The header names the loop, so the chat shows it as a quiet "Loop" line (LoopRunMarker.tsx). Keep the prefix:
  *  the server finds loop runs by it. */
 function renderAutomationDueMessage(args: {
   automationId: string;

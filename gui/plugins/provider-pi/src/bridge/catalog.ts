@@ -47,6 +47,7 @@ const DEEPSEEK_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
 const RETIRED_MODELS: Readonly<Record<string, string>> = {
   "uncensored/deepseek-v4-1-flash-1017-uncensored": DEEPSEEK_1214,
   "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated": DEEPSEEK_1214,
+  "uncensored/qwen4-35b-a3b-abliterated": DEEPSEEK_1214,
 };
 export const currentPiModel = (model: string): string => RETIRED_MODELS[model] ?? model;
 

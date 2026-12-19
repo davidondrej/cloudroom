@@ -51,6 +51,9 @@ impl Manager {
         if let Some(project) = session.project_id() {
             input["project_id"] = json!(project);
         }
+        if unattended(local, parent) {
+            input["unattended"] = json!(true);
+        }
         if let Some(existing) = local.sessions.get(&id) {
             Self::retry(existing, &start_id, "start", &input)?
                 .ok_or(Error::Conflict("child identity conflict"))?;
@@ -1125,6 +1128,10 @@ impl Manager {
             }
             if spawn.pin {
                 input["pin"] = json!(true);
+            }
+            // A child of an unattended loop, or of a thread one started, stays so until the user messages it (#5005).
+            if unattended(&local, parent) {
+                input["unattended"] = json!(true);
             }
             if let Some(existing) = local.sessions.get(&id) {
                 return Self::retry(existing, &start_id, "start", &input)?

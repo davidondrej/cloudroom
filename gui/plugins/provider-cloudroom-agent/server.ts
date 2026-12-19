@@ -1,23 +1,46 @@
 import type { RoomPluginApi, JsonValue } from "@cloudroom/plugin-sdk";
+import { AUTO_MODEL_ID, FALLBACK_SPECS, PI_PROVIDER, parseModelInfo, parsePiModels, type LabModelInfo } from "./src/catalog.js";
 
-// Cloudroom Agent (docs/scopes/cloudroom-agent.md): Pi, on a model Cloudroom hosts and sells for Cloud Credits. This
-// side registers the agent and keeps a token that can only buy inference. The token rides to the computer that runs
-// the thread with every command, and src/host.ts hands it to Pi there.
+// Cloudroom (docs/scopes/cloudroom-agent.md): Pi on curated frontier models through Cloudroom's AI Gateway proxy,
+// paid with Cloud Credits. Keeps a 7-day scoped token in memory and passes it to src/host.ts with every command.
 
 export const PROVIDER_ID = "cloudroom-agent";
-/** Often, so a sign-in or an account change counts at once. The app's server answers from memory and asks the website
- *  once a day (apps/server/src/services/cloudroom/sandboxes.ts). */
+/** Often, so a sign-in or an account change counts at once. The server answers from memory and asks the website daily. */
 const CHECK_MS = 5_000;
 
-type Grant = { token: string; expiresAt: number; baseUrl: string; model: { id: string } & Record<string, JsonValue> };
+type ModelDef = { id: string } & Record<string, JsonValue>;
+type Grant = {
+  token: string;
+  expiresAt: number;
+  baseUrl: string;
+  model: ModelDef;
+  models?: ModelDef[];
+  modelInfo?: Record<string, LabModelInfo>;
+};
 
 function parseGrant(value: unknown): Grant {
   const grant = value as Partial<Grant> | null;
-  if (typeof grant?.token !== "string" || typeof grant.expiresAt !== "number" || typeof grant.baseUrl !== "string" || typeof grant.model?.id !== "string") {
+  const models = parsePiModels(grant?.models) as ModelDef[] | null;
+  const single = grant?.model && typeof grant.model.id === "string" ? grant.model : models?.[0];
+  if (typeof grant?.token !== "string" || typeof grant.expiresAt !== "number" || typeof grant.baseUrl !== "string" || !single) {
     throw new Error("Cloudroom sent no token.");
   }
-  return { token: grant.token, expiresAt: grant.expiresAt, baseUrl: grant.baseUrl, model: grant.model };
+  const modelInfo = parseModelInfo(grant.modelInfo);
+  return {
+    token: grant.token,
+    expiresAt: grant.expiresAt,
+    baseUrl: grant.baseUrl,
+    model: single,
+    ...(models ? { models } : {}),
+    ...(modelInfo ? { modelInfo } : {}),
+  };
 }
+
+const EFFORTS = [
+  { reasoningEffort: "low" as const, description: "Fast" },
+  { reasoningEffort: "medium" as const, description: "Balanced" },
+  { reasoningEffort: "high" as const, description: "Thorough" },
+];
 
 export default function plugin(room: RoomPluginApi): void {
   let grant: Grant | null = null;
@@ -52,21 +75,17 @@ export default function plugin(room: RoomPluginApi): void {
     experimental_modelDiscoveryRestart: true,
     maintenance: { health: true, usage: false, installation: true },
     env: { passthrough: ["ROOM_PI_BRIDGE_COMMAND", "ROOM_PI_BRIDGE_ARGS", "ROOM_BUNDLED_PI_CLI"] },
-    // The same on every folder of a computer: Cloudroom Agent has one model, and no project can add more.
     models: {
       scope: "host",
-      fallback: [{
-        id: "cloudroom/cloudroom-agent",
-        displayName: "Cloudroom",
-        description: "A mix of frontier models",
-        supportedReasoningEfforts: [
-          { reasoningEffort: "low", description: "Fast" },
-          { reasoningEffort: "medium", description: "Balanced" },
-          { reasoningEffort: "high", description: "Thorough" },
-        ],
+      fallback: FALLBACK_SPECS.map(([id, displayName, lab]) => ({
+        id: `${PI_PROVIDER}/${id}`,
+        displayName,
+        description: id === AUTO_MODEL_ID ? "A mix of frontier models" : `${displayName} via Cloudroom`,
+        ...(lab ? { modelInfo: { creator: lab } } : {}),
+        supportedReasoningEfforts: EFFORTS,
         defaultReasoningEffort: "medium",
-        isDefault: true,
-      }],
+        isDefault: id === AUTO_MODEL_ID,
+      })),
     },
     capabilities: {
       supportsServiceTier: false,

@@ -5,6 +5,7 @@ import { getInstalledPlugin, getPluginKvValue, getPluginSafeMode, threads } from
 import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
+import { noteKnowsRoomCli } from "../system/agent-starts.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
 import { POPUPS, type CornerAnswer, type CornerCard, type Popup, type PopupDetail } from "../system/telemetry.js";
 import { cloudroom, importedThreadIds } from "./commands.js";
@@ -279,6 +280,8 @@ export async function recordPopup(deps: AppDeps, popup: Popup, event: "shown" | 
     : await saveLocal(deps, popup, event, detail);
   // A refused show means another device got there first: read the account again instead of guessing.
   if (cache?.key === cacheKey(deps, account?.userId ?? null)) cache = ok ? { ...cache, value: applyPopupEvent(cache.value, popup, event, detail, Date.now()) } : null;
+  // Seen once is enough here: the account keeps only its last 12 corner showings, this one among them.
+  if (ok && popup === "room_cli") noteKnowsRoomCli(deps.db);
   if (ok) deps.telemetry.capture({ name: "popup", properties: { popup, action: detail ?? (event === "shown" ? "viewed" : "closed") } });
   return ok;
 }
@@ -296,7 +299,7 @@ export async function recordPlanLoops(deps: AppDeps, event: "enabled" | "skipped
   const account = await cloudroom(deps).sandboxes.account();
   if (!account) return false;
   const { ok } = z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ plan_loops: event }));
-  if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null };
+  if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null, shownAt: Date.now() };
   return ok;
 }
 

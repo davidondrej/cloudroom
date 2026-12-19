@@ -16,6 +16,15 @@ type PerfMetric =
   | "thread_scroll_jump"
   | "thread_scroll_event";
 
+export type UiFreezeCause =
+  | "thread_open"
+  | "timeline"
+  | "sidebar"
+  | "composer"
+  | "ws"
+  | "panel"
+  | "other";
+
 interface PerfEntry {
   metric: PerfMetric;
   ms: number;
@@ -35,6 +44,10 @@ interface PerfEntry {
   forcedStyleMs?: number;
   jankMs?: number;
   pluginCss?: number;
+  hidden?: boolean;
+  scriptMs?: number;
+  layoutMs?: number;
+  cause?: UiFreezeCause;
 }
 
 interface PendingThreadOpen {
@@ -80,6 +93,7 @@ let hasOpenedThread = false;
 let lastOpenedThreadId: string | null = null;
 let threadNavigation: { startedAt: number; threadId: string } | null = null;
 let newThreadNavigationStartedAt: number | null = null;
+let activeThreadOpenStartedAt: number | null = null;
 let lastEditorCreate: { at: number; ms: number } | null = null;
 let healthWsMsgs = 0;
 let healthFreezeCount = 0;
@@ -267,6 +281,7 @@ function startThreadOpen(threadId: string, warm: boolean): PendingThreadOpen {
   const navigationStart = savedNavigationStart(threadId, now);
   if (navigationStart !== null) {
     threadNavigation = null;
+    activeThreadOpenStartedAt = navigationStart;
     return {
       metric: "thread_open",
       reported: false,
@@ -276,6 +291,7 @@ function startThreadOpen(threadId: string, warm: boolean): PendingThreadOpen {
     };
   }
   if (lastInputAt !== null && now - lastInputAt <= INPUT_TO_OPEN_WINDOW_MS) {
+    activeThreadOpenStartedAt = lastInputAt;
     return {
       metric: "thread_open",
       reported: false,
@@ -285,8 +301,10 @@ function startThreadOpen(threadId: string, warm: boolean): PendingThreadOpen {
     };
   }
   if (isFirstOpen && lastInputAt === null) {
+    activeThreadOpenStartedAt = 0;
     return { metric: "app_ready", reported: false, startedAt: 0, threadId, warm };
   }
+  activeThreadOpenStartedAt = now;
   return { metric: "thread_open", reported: false, startedAt: now, threadId, warm };
 }
 
@@ -312,19 +330,80 @@ interface LongFrame extends PerformanceEntry {
 const lastPathPart = (value: string) =>
   value.split("/").pop()?.split("?")[0] ?? "";
 
-function spansDuring(startTime: number, endTime: number): string | null {
-  const hits = slowSpans
+function overlappingSpans(startTime: number, endTime: number): SlowSpan[] {
+  return slowSpans
     .filter((s) => s.startedAt >= startTime - 5 && s.endedAt <= endTime + 5)
-    .sort((a, b) => b.ms - a.ms)
+    .sort((a, b) => b.ms - a.ms);
+}
+
+function spansDuring(spans: readonly SlowSpan[]): string | null {
+  const hits = spans
     .slice(0, 3)
     .map((s) => `${s.name} ${Math.round(s.ms)}ms`);
   return hits.length > 0 ? `spans: ${hits.join(", ")}` : null;
 }
 
+export function classifyFreezeCause(
+  spans: readonly { name: string }[],
+  openActive: boolean,
+  wsMsgs: number,
+): UiFreezeCause {
+  if (openActive) return "thread_open";
+  const top = spans[0]?.name;
+  if (
+    top === "timeline_rows" ||
+    top === "markdown" ||
+    top === "thread_detail" ||
+    top === "split_area"
+  ) {
+    return "timeline";
+  }
+  if (top === "sidebar") return "sidebar";
+  if (
+    top === "prompt_editor" ||
+    top === "composer_sync" ||
+    top === "composer_focus"
+  ) {
+    return "composer";
+  }
+  if (top?.startsWith("ws:")) return "ws";
+  if (top === "right_panel") return "panel";
+  if (wsMsgs >= 30) return "ws";
+  return "other";
+}
+
+function scriptDurationMsOf(entry: PerformanceEntry): number | undefined {
+  if (!("scripts" in entry)) return undefined;
+  let total = 0;
+  for (const s of (entry as LongFrame).scripts) {
+    if (typeof s.duration === "number" && Number.isFinite(s.duration)) {
+      total += s.duration;
+    }
+  }
+  return Math.max(0, Math.min(3_600_000, Math.round(total)));
+}
+
+function layoutDurationMsOf(entry: PerformanceEntry): number | undefined {
+  if (!("scripts" in entry)) return undefined;
+  const frame = entry as LongFrame;
+  if (frame.styleAndLayoutStart <= 0) return 0;
+  return Math.max(
+    0,
+    Math.min(
+      3_600_000,
+      Math.round(frame.startTime + frame.duration - frame.styleAndLayoutStart),
+    ),
+  );
+}
+
 // Names what froze the UI, e.g. "MessagePort.onmessage Bp@Split-x.js:180895 240ms | layout 30ms | /projects/:id".
-function describeFreeze(entry: PerformanceEntry): string {
+function describeFreeze(
+  entry: PerformanceEntry,
+  overlapping: readonly SlowSpan[],
+  layoutMs: number | undefined,
+): string {
   const route = location.pathname.replace(/\/[a-z]+_[\w-]+/g, "/:id");
-  const spans = spansDuring(entry.startTime, entry.startTime + entry.duration);
+  const spans = spansDuring(overlapping);
   if (!("scripts" in entry)) {
     return [...(spans ? [spans] : []), route]
       .join(" | ")
@@ -340,14 +419,10 @@ function describeFreeze(entry: PerformanceEntry): string {
         : "";
       return `${lastPathPart(s.invoker)}${where} ${Math.round(s.duration)}ms`;
     });
-  const styleLayoutMs =
-    frame.styleAndLayoutStart > 0
-      ? frame.startTime + frame.duration - frame.styleAndLayoutStart
-      : 0;
   return [
     ...scripts,
     ...(spans ? [spans] : []),
-    `style+layout ${Math.round(styleLayoutMs)}ms`,
+    `style+layout ${layoutMs ?? 0}ms`,
     route,
   ]
     .join(" | ")
@@ -362,7 +437,7 @@ function forcedStyleMsOf(entry: PerformanceEntry): number | undefined {
       total += s.forcedStyleAndLayoutDuration;
     }
   }
-  return Math.round(total);
+  return Math.max(0, Math.min(3_600_000, Math.round(total)));
 }
 
 // Prefer long animation frames: they name the script behind a freeze. Fall back to long tasks (Safari has neither).
@@ -383,13 +458,35 @@ function watchFreezes(): void {
       if (entry.duration > healthMaxFreezeMs) {
         healthMaxFreezeMs = entry.duration;
       }
+      const snapshot = readPerfSnapshot();
+      const overlapping = overlappingSpans(
+        entry.startTime,
+        entry.startTime + entry.duration,
+      );
+      const hidden =
+        typeof document !== "undefined" &&
+        document.visibilityState !== "visible";
+      const scriptMs = scriptDurationMsOf(entry);
+      const layoutMs = layoutDurationMsOf(entry);
       const forcedStyleMs = forcedStyleMsOf(entry);
+      const openActive =
+        activeThreadOpenStartedAt !== null &&
+        entry.startTime - activeThreadOpenStartedAt <= NAVIGATION_TO_OPEN_MAX_MS;
+      const cause = classifyFreezeCause(
+        overlapping,
+        openActive,
+        snapshot.wsMsgs ?? 0,
+      );
       recordPerf({
         metric: "ui_freeze",
         ms: entry.duration,
-        detail: describeFreeze(entry),
+        detail: describeFreeze(entry, overlapping, layoutMs),
+        hidden,
+        cause,
+        ...(scriptMs !== undefined ? { scriptMs } : {}),
+        ...(layoutMs !== undefined ? { layoutMs } : {}),
         ...(forcedStyleMs !== undefined ? { forcedStyleMs } : {}),
-        ...readPerfSnapshot(),
+        ...snapshot,
       });
     }
   }).observe({ buffered: true, type });
@@ -479,6 +576,9 @@ export function useThreadOpenTiming(
         : undefined;
     lastOpenedThreadId = threadId;
     afterNextPaint(() => {
+      if (activeThreadOpenStartedAt === open.startedAt) {
+        activeThreadOpenStartedAt = null;
+      }
       const editorMs =
         lastEditorCreate !== null && lastEditorCreate.at >= open.startedAt
           ? Math.round(lastEditorCreate.ms)

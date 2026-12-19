@@ -13,7 +13,7 @@ import {
   type Thread,
 } from "@cloudroom/domain";
 import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
-import type { SendMessageRequest } from "@cloudroom/server-contract";
+import { isCloudroomCommand, type SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, isPi, type CloudProvider, type StartStep } from "./events.js";
@@ -346,6 +346,8 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
         if (resource.kind === "plugin") continue;
         // `/context` stays plain text; Claude Code runs it as its own command.
         if (harness === "claude-code" && resource.kind === "command" && resource.source === "command" && resource.origin === "builtin" && resource.name === "context") continue;
+        // Cloudroom's own command (`/swarm`) stays as typed: its plugin's rules already lead the message.
+        if (isCloudroomCommand(resource)) continue;
         if (resource.kind !== "command" || resource.source !== "skill") throw new ApiError(400, "cloudroom_unsupported", "Cloud supports skill, thread, project, folder, and plugin tags, but other mentions and commands are not enabled.");
         if (!resource.name || /\s/.test(resource.name) || start >= end || end > part.text.length || part.text.slice(start, end) !== `/${resource.name}`) throw new ApiError(400, "invalid_request", "The selected skill tag is invalid. Remove it and select the skill again.");
         skills.push({ name: resource.name, chunk, start, end });

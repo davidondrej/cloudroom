@@ -29,7 +29,7 @@ import {
   ThreadArchiveQuickAction,
 } from "@/components/thread/ThreadActionsMenu";
 import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
-import { useTeleportDirection, useThreadCreditBurn } from "@/hooks/queries/cloudroom-queries";
+import { useCloudLock, useTeleportDirection, useThreadCreditBurn } from "@/hooks/queries/cloudroom-queries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { usePrefetchThreadOnHover } from "@/hooks/queries/thread-queries";
@@ -806,6 +806,7 @@ function ThreadRowComponent({
   const flagged = waiting !== null || needsYou;
   // A Local thread shown while the Mac is off: read-only, so no actions, menus or renames.
   const macOnly = macIsOff() && thread.executionTarget !== "cloud";
+  const locked = useCloudLock(thread.executionTarget) !== null;
   const trailingIndicatorResolution = resolveThreadTrailingIndicatorStatus(
     trailingIndicatorState,
     pluginThreadRowStatus,
@@ -969,11 +970,11 @@ function ThreadRowComponent({
     </Tooltip>
   ) : (
     <Icon
-      name={showCloudIcon ? "Cloud" : "Laptop"}
+      name={locked ? "Lock" : showCloudIcon ? "Cloud" : "Laptop"}
       aria-label={thread.executionTarget === "cloud" ? "Cloud thread" : "Local thread"}
       className={cn(
         "pointer-events-none size-3.5 shrink-0",
-        showCloudIcon ? "cloud-icon-sidebar" : "text-muted-foreground opacity-50",
+        locked ? "text-muted-foreground" : showCloudIcon ? "cloud-icon-sidebar" : "text-muted-foreground opacity-50",
       )}
     />
   );
@@ -1059,7 +1060,7 @@ function ThreadRowComponent({
         className={cn(
           "flex min-w-0 flex-1 items-center gap-1.5",
           // Greyed out, but taps still reach the row link beneath (opacity makes this span paint above it).
-          macOnly && "pointer-events-none opacity-50",
+          (macOnly || locked) && "pointer-events-none opacity-50",
           !shortcut &&
             !flagged &&
             (parentOptions && hasChildren

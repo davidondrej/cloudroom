@@ -11,6 +11,7 @@ import {
   type Thread,
 } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
+import { isCommandRules } from "../plugins/plugin-mentions.js";
 import { parseStoredTurnRequestEvent } from "./thread-events.js";
 import {
   latestSessionResetSequence,
@@ -40,14 +41,14 @@ export interface GroupedPrompt {
   inputGroups: PromptInput[][];
 }
 
+/** Without a command's rules (`/swarm`): those belong to their own message, and its send adds them again. */
 export function getLeadingAgentOnlyInput(input: PromptInput[]): PromptInput[] {
   const visibleInputIndex = input.findIndex(
     (item) => item.visibility !== "agent-only",
   );
-  return input.slice(
-    0,
-    visibleInputIndex === -1 ? input.length : visibleInputIndex,
-  );
+  return input
+    .slice(0, visibleInputIndex === -1 ? input.length : visibleInputIndex)
+    .filter((item) => !isCommandRules(item));
 }
 
 /** Agent-only input the next turn must carry: the newest of a spawn/retry seed and a harness switch seed, then a failed

@@ -5,6 +5,7 @@
 // server checks the request and says what it would do, the app shows that, and
 // a click there runs it.
 import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
 import {
   createHumanClickVerifier,
@@ -15,20 +16,35 @@ import {
   type HumanClickAction,
 } from "@cloudroom/config/human-click";
 import { getThread } from "@cloudroom/db";
-import { pluginIdSchema } from "@cloudroom/domain";
+import {
+  derivePluginId,
+  PLUGIN_ICON_MAX_BYTES,
+  pluginIdSchema,
+} from "@cloudroom/domain";
 import {
   CURATED_PLUGIN_MARKETPLACE_NAME,
   pluginCatalogInstallRequestSchema,
   pluginInstallRequestSchema,
   registrySkillInstallRequestSchema,
+  type PluginCatalogInstallPlan,
   type PluginCatalogResolvedSource,
+  type PluginSourceSelection,
 } from "@cloudroom/server-contract";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { ApiError } from "./errors.js";
 import { getGateAuthKind } from "./request-context.js";
 import type { PluginCatalogService } from "./services/plugin-catalog/plugin-catalog-service.js";
-import type { PluginService } from "./services/plugins/plugin-service.js";
+import { loadPluginBrandingAssets } from "./services/plugins/app-bundle.js";
+import {
+  normalizePluginSubdirectory,
+  parsePluginSource,
+} from "./services/plugins/install-sources.js";
+import { readPluginManifest } from "./services/plugins/manifest.js";
+import {
+  compactPath,
+  type PluginService,
+} from "./services/plugins/plugin-service.js";
 import { packageRefForSource } from "./services/skills/registry-parse.js";
 import { resolveRegistrySkillById } from "./services/skills/registry-proxy.js";
 import { describeSetupApply, MAX_SETUP_BUNDLE_BYTES } from "./services/cloudroom/setup-bundle.js";
@@ -64,11 +80,27 @@ interface Row {
   value: string;
 }
 
+/**
+ * What the popup says first about a plugin. The name, description and icon are its author's own words.
+ * The rest is worked out here, and `rows` stays the full account.
+ */
+interface DescribedPlugin {
+  name: string;
+  what: string | null;
+  icon: string | null;
+  iconUrl: string | null;
+  source: string;
+  /** null: the user already installed it. A local folder says false, so its own description can't claim a review. */
+  reviewed: boolean | null;
+}
+
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
   verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
   rows: Row[];
+  /** Plugin installs and updates only. */
+  plugin?: DescribedPlugin;
   /** The checked request a click runs, never the asker's raw path or body. */
   path: string;
   body: unknown;
@@ -163,8 +195,152 @@ function sourceRows(source: PluginCatalogResolvedSource): Row[] {
       ]);
 }
 
+interface AuthorWords {
+  name: string;
+  description?: string | null;
+  icon?: string | null;
+  iconUrl?: string | null;
+}
+
+/** An author's text on one line, without hidden characters or ones that reorder it. */
+function authorText(value: string, max: number): string {
+  const text = [
+    ...value
+      .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\s]+/gu, " ")
+      .trim(),
+  ];
+  return text.length > max
+    ? `${text
+        .slice(0, max - 1)
+        .join("")
+        .trimEnd()}…`
+    : text.join("");
+}
+
+function describedPlugin(
+  words: AuthorWords,
+  source: string,
+  reviewed: boolean | null,
+): DescribedPlugin {
+  const description = authorText(words.description ?? "", 400);
+  return {
+    name: authorText(words.name, 60) || "Unnamed plugin",
+    // The popup has room for one sentence.
+    what: (/^.+?\.(?=\s|$)/u.exec(description)?.[0] ?? description) || null,
+    icon: words.icon ?? null,
+    iconUrl: words.iconUrl ?? null,
+    source,
+    reviewed,
+  };
+}
+
+const shortVersion = (version: string): string =>
+  /^[0-9a-f]{12,}$/iu.test(version) ? version.slice(0, 7) : version;
+
+/** What a folder's manifest says. A folder that is no plugin keeps its folder name: the install then says what is wrong. */
+async function folderWords(folder: string): Promise<AuthorWords> {
+  try {
+    const manifest = await readPluginManifest(folder);
+    const { compactIcon } = await loadPluginBrandingAssets(
+      manifest.id,
+      manifest,
+    );
+    return {
+      name: manifest.name,
+      description: manifest.description,
+      icon: manifest.branding.icon ?? null,
+      // Not installed yet, so no address serves its icon: the picture itself goes along.
+      iconUrl:
+        compactIcon !== null &&
+        compactIcon.bytes.byteLength <= PLUGIN_ICON_MAX_BYTES
+          ? `data:image/svg+xml;base64,${Buffer.from(compactIcon.bytes).toString("base64")}`
+          : null,
+    };
+  } catch {
+    return { name: basename(folder) };
+  }
+}
+
+/** A plugin installed straight from a folder, a repository, or npm. Only a folder can be read before the click. */
+async function directPlugin(
+  source: string,
+  selection: PluginSourceSelection | undefined,
+): Promise<DescribedPlugin> {
+  const parsed = parsePluginSource(source);
+  const entry = selection?.kind === "entry" ? selection.name : null;
+  const subdirectory =
+    selection?.kind === "subdirectory"
+      ? normalizePluginSubdirectory(selection.path)
+      : null;
+  if (parsed.kind === "path") {
+    const folder =
+      subdirectory === null ? parsed.path : join(parsed.path, subdirectory);
+    return describedPlugin(
+      entry === null ? await folderWords(folder) : { name: entry },
+      compactPath(folder),
+      false,
+    );
+  }
+  if (parsed.kind === "git") {
+    const picked = subdirectory === null ? "" : `#${subdirectory}`;
+    return describedPlugin(
+      { name: entry ?? basename(subdirectory ?? parsed.cachePath) },
+      source.replace(/^git:/u, "").replace(/^https:\/\//iu, "") + picked,
+      false,
+    );
+  }
+  return describedPlugin(
+    {
+      name: parsed.kind === "npm" ? derivePluginId(parsed.name) : parsed.name,
+    },
+    source,
+    parsed.kind === "builtin",
+  );
+}
+
+/** A catalog plugin. The plan has no description or icon, so they come from its listing. */
+async function catalogPlugin(
+  plan: PluginCatalogInstallPlan,
+  catalog: HumanClickServices["catalog"],
+): Promise<DescribedPlugin> {
+  const listings = await catalog.search(plan.entryId).catch(() => []);
+  const listing = listings.find(
+    (entry) =>
+      entry.pluginId === plan.pluginId &&
+      (plan.kind === "bundled"
+        ? entry.official
+        : entry.marketplace === plan.marketplace),
+  );
+  const words = {
+    name: plan.displayName,
+    description: listing?.description,
+    icon: listing?.icon,
+    // Only a one-color icon can be printed.
+    iconUrl: listing?.iconTinted ? listing.iconUrl : null,
+  };
+  if (plan.kind === "bundled") {
+    return describedPlugin(words, "bundled with Cloudroom", true);
+  }
+  const { resolvedSource } = plan;
+  const version =
+    resolvedSource.kind === "git"
+      ? resolvedSource.resolvedCommit
+      : resolvedSource.resolvedVersion;
+  return describedPlugin(
+    words,
+    [
+      `by ${authorText(plan.author.name, 40)}`,
+      ...(version === undefined ? [] : [shortVersion(version)]),
+      ...(plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME
+        ? []
+        : [authorText(plan.marketplaceDisplayName, 40)]),
+    ].join(" · "),
+    false,
+  );
+}
+
 interface HumanClickServices {
-  catalog: Pick<PluginCatalogService, "installPlan">;
+  catalog: Pick<PluginCatalogService, "installPlan" | "search">;
   plugins: Pick<PluginService, "list" | "listUpdateResults">;
 }
 
@@ -244,6 +420,11 @@ async function describe(
         ["installed", update?.installed.display ?? plugin.version],
         ["new version", update?.candidate?.display ?? "latest compatible"],
       ]),
+      plugin: describedPlugin(
+        { ...plugin, name: plugin.name ?? plugin.id },
+        `${shortVersion(update?.installed.version ?? plugin.version)} → ${shortVersion(update?.candidate?.version ?? "latest")}`,
+        null,
+      ),
       path: `/api/v1/plugins/${plugin.id}/update`,
       body: {},
     };
@@ -286,6 +467,7 @@ async function describe(
           ["reviewed", "by Cloudroom"],
           ["source", plan.source],
         ]),
+        plugin: await catalogPlugin(plan, catalog),
         path,
         body: input.data,
       };
@@ -317,6 +499,7 @@ async function describe(
         ]),
         ...sourceRows(plan.resolvedSource),
       ],
+      plugin: await catalogPlugin(plan, catalog),
       path,
       // The marketplace and the exact commit or version shown here are the ones installed: a change is refused.
       body: {
@@ -340,6 +523,7 @@ async function describe(
       ],
       ["plugin", selection?.kind === "entry" ? selection.name : null],
     ]),
+    plugin: await directPlugin(input.data.source, selection),
     path,
     body: input.data,
   };

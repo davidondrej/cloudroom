@@ -15,10 +15,13 @@ function save(db: DbConnection, value: "yes" | "no"): void {
   db.insert(appSettingsValues).values({ key: KEY, ...row }).onConflictDoUpdate({ target: appSettingsValues.key, set: row }).run();
 }
 
-/** An agent or a script started this thread with room-cli, linked to a parent or not. Saved for good, so deleting or
- *  moving the thread doesn't undo it. */
+/** An agent started a thread here, or this person saw the pop-up. Saved for good, so deleting or moving the thread
+ *  doesn't undo it. */
+export const noteKnowsRoomCli = (db: DbConnection): void => save(db, "yes");
+
+/** An agent or a script started this thread with room-cli, linked to a parent or not. */
 export function noteRoomCliStart(db: DbConnection, thread: { visibility: string }): void {
-  if (thread.visibility === "visible") save(db, "yes");
+  if (thread.visibility === "visible") noteKnowsRoomCli(db);
 }
 
 const own = (imported: string[]) =>

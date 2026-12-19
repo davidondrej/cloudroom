@@ -1888,6 +1888,7 @@ export interface PluginMentionProviderRegistration {
   /**
    * Composer trigger characters this provider should answer. Omit to use the
    * default `@` mention trigger. Valid triggers are `@`, `#`, `$`, `!`, and `~`.
+   * An empty list is never searched: the provider only resolves.
    */
   triggers?: readonly PluginMentionTrigger[];
   /**

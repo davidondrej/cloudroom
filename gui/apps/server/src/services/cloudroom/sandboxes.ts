@@ -250,7 +250,7 @@ const parseRestoreProgress = (raw: unknown): CloudRestoreProgress | null => {
 const WAIT_CODES = new Set(["sandbox_restarting", "sandbox_restoring", "sandbox_repairing", "sandbox_full", OUTAGE_CHOICE, CLOUD_PAUSED]);
 const TRANSIENT_WAITS = new Set(["sandbox_restarting", "sandbox_repairing", "sandbox_full"]);
 /** The website no longer has this sign-in's token: it was signed out there, or the password was reset. */
-const SIGNED_OUT = "desktop_signed_out";
+export const SIGNED_OUT = "desktop_signed_out";
 export const startRefused = (error: unknown): error is CloudroomError & { code: string } => error instanceof CloudroomError && [USAGE_LIMIT, AGENT_LIMIT, THREAD_LIMIT, CONCURRENT_LIMIT, CAPACITY_LIMIT, CLOUD_QUEUE, CLOUD_REGION].includes(error.code ?? "");
 // The Mac's skills and global instructions that sandboxes receive, one way (docs/scopes/sandboxes.md).
 const SKILL_ROOTS = [".agents/skills", ".claude/skills", ".codex/skills", ".pi/agent/skills", ".cloudroom/skills"];
@@ -1388,7 +1388,7 @@ export class SandboxDirectory {
     const session = this.session.signal, baseCancel = only?.signal ?? session;
     const cancel = abort ? AbortSignal.any([baseCancel, abort]) : baseCancel;
     const account = await this.account();
-    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", 401);
+    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", 401, SIGNED_OUT);
     // Checked and sent with the same read, so an A → B → A switch can't send A's request as B.
     if (only) check(only, account);
     cancelled(cancel);
@@ -2378,7 +2378,7 @@ export class SandboxDirectory {
     this.recheckedAt.delete(thread);
     if (this.awakeIssue) this.awakeNext = 0;
     const refusal = this.backoff.get(thread)?.refusal;
-    if (refusal === null || refusal?.code === VPS_MISSING) this.backoff.delete(thread);
+    if (refusal === null || refusal?.code === VPS_MISSING || refusal?.code === "sandbox_archived") this.backoff.delete(thread);
   }
   private drop(thread: string): void {
     this.cancelTransferWake(thread, true);

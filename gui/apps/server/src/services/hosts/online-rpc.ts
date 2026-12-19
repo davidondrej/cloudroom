@@ -1,3 +1,5 @@
+import { localBurnCoach } from "../cloudroom/commands.js";
+import { takesInstructions, withInstructionInput } from "../threads/custom-instructions.js";
 import { hostCommandMayWake } from "./wake-policy.js";
 import { isHostCleanupAllowed } from "./cleanup-context.js";
 import { assertMachineLifecycleAdmission } from "../machines/lifecycle.js";
@@ -445,14 +447,27 @@ function requestHostOnlineRpcResponse(
     if (args.signal?.aborted) {
       return Promise.reject(new HostOnlineRpcCancelledError());
     }
+    // Check after any host wait, so queued child reports share one cooldown.
+    // Only the outgoing Local prompt gets the note. Keep the saved message unchanged.
+    let { command, onSent } = args;
+    if (command.type === "thread.start" || command.type === "turn.submit") {
+      const coach = localBurnCoach(deps.db, command.threadId);
+      if (coach && takesInstructions(command.input)) {
+        const input = withInstructionInput(command, [
+          ...command.input,
+          { type: "text", text: `\n${coach.note}`, mentions: [], visibility: "agent-only" },
+        ]);
+        command = { ...command, ...input };
+        onSent = (sessionId) => {
+          coach.sent();
+          args.onSent?.(sessionId);
+        };
+      }
+    }
     return deps.hub.requestHostOnlineRpc({
       hostId: args.hostId,
-      message: {
-        type: "host-rpc.request",
-        requestId,
-        command: args.command,
-      },
-      ...(args.onSent ? { onSent: args.onSent } : {}),
+      message: { type: "host-rpc.request", requestId, command },
+      ...(onSent ? { onSent } : {}),
       ...(args.signal ? { signal: args.signal } : {}),
       timeoutMs: args.timeoutMs,
     });

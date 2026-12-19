@@ -187,7 +187,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { buildBackendCrashLogs, captureBackendLogStart, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
+import { buildBackendCrashLogs, captureBackendLogStart, detectDesktopGraphicsEnv, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -3941,10 +3941,14 @@ async function runDesktopApp(): Promise<void> {
     if (!isLoopbackHostname(url.hostname)) return;
     const cpu = metrics.reduce((sum, m) => sum + m.cpu.percentCPUUsage, 0);
     if (!Number.isFinite(cpu) || cpu < 0) return;
+    let graphicsEnv = {};
+    try {
+      graphicsEnv = detectDesktopGraphicsEnv(app.getGPUFeatureStatus());
+    } catch {}
     void localServerFetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", [APP_SURFACE_HEADER_NAME]: APP_SURFACE_DESKTOP },
-      body: JSON.stringify({ desktopCpuPct: Math.min(cpu, 100), elapsedMs }),
+      body: JSON.stringify({ desktopCpuPct: Math.min(cpu, 100), elapsedMs, ...graphicsEnv }),
       redirect: "error",
       signal: AbortSignal.timeout(5_000),
     }).catch(() => {});

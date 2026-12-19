@@ -268,6 +268,14 @@ export function useThreadCreditBurn(threadId: string, enabled: boolean) {
     select: (status: CloudroomStatus) => status.burning?.[threadId] ?? null }).data ?? null;
 }
 
+/** Who ended this computer's sign-in, which locks its Cloud threads (docs/scopes/sandboxes.md). Null for Local threads,
+ *  while signed in, and when unsure, so an outage never locks one. Reads the cache, like `useThreadCreditBurn`. */
+export function useCloudLock(executionTarget: string | undefined): "website" | "user" | null {
+  const endedBy = useQuery({ queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, staleTime: Infinity,
+    select: (status: CloudroomStatus) => !status.signedOut || status.selfHosted ? null : status.signedOutByWebsite ? "website" : "user" }).data ?? null;
+  return executionTarget === "cloud" ? endedBy : null;
+}
+
 /** Opens a sign-in link in the system browser. `unopened` is the link when it didn't open, so the screen can offer it
  *  to copy (#4251). Each sign-in has its own link, and only the latest one counts. */
 export function useSignInLinkOpener() {

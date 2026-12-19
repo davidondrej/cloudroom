@@ -343,6 +343,7 @@ describe("builtin plugin reconciliation", () => {
       ["side-chat", "SideChat"],
       ["organization", "UserRound"],
       ["shared-projects", "UserRoundPlus"],
+      ["swarm", "GridView"],
       ["time-in-cloudroom", "Clock"],
       ["wallpaper", "Image"],
       ["workflows", "Workflow"],

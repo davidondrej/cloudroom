@@ -8,6 +8,7 @@ import type { AppDeps } from "../../types.js";
 import { CloudAccountAuth } from "./account-auth.js";
 import { CloudChildren } from "./children.js";
 import type { CloudroomClient, VmRun } from "./client.js";
+import { burnCoachNote } from "./delivery-notes.js";
 import { CloudDelivery } from "./delivery.js";
 import { CloudHostBridge, importedThreadIds, type CloudHostDeps } from "./host-bridge.js";
 import { CloudLifecycle } from "./lifecycle.js";
@@ -49,6 +50,11 @@ export function cloudroom(deps: CloudHostDeps): CloudroomService {
   let service = services.get(deps.db);
   if (!service) { service = new CloudroomService(deps); services.set(deps.db, service); }
   return service;
+}
+
+/** The usage poll keys Cloud children by their top parent, even when it runs locally. */
+export function localBurnCoach(db: DbConnection, threadId: string) {
+  return services.get(db)?.localBurnCoach(threadId);
 }
 
 /** Where a cloud thread runs, for usage events: its own sandbox or the older shared VM. */
@@ -147,6 +153,8 @@ class CloudroomService {
     this.rt.hooks.measureDisk = (threadId, client) => this.stream.measureDisk(threadId, client);
     this.rt.hooks.restore = (threadId, retry) => this.lifecycle.restore(threadId, retry);
   }
+
+  localBurnCoach(threadId: string) { return burnCoachNote(this.rt, threadId); }
 
   get teleportRecovery() { return this.host.hooks.teleportRecovery; }
   set teleportRecovery(fn) { this.host.hooks.teleportRecovery = fn; }

@@ -239,8 +239,8 @@ export type TelemetryEvent =
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
   /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
-  /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers only. */
-  | { name: "ui_health"; properties: UiHealthSample }
+  /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers and fixed tags only. */
+  | { name: "ui_health"; properties: UiHealthSample & UiHealthEnv }
   | { name: "desktop_cpu"; properties: { avg_pct: number; peak_pct: number; high_s: number; sampled_s: number } }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
@@ -258,7 +258,7 @@ export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
 export const GHOST_ACTIONS = ["viewed", "clicked", "closed", "done", "held_out"] as const;
-export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
+export const POPUPS = ["credits", "room_cli", "star", "install", "star_card", "cloud_card"] as const;
 export type Popup = (typeof POPUPS)[number];
 export const POPUP_DETAILS = ["starred", "opened", "already", "migrated"] as const;
 export type PopupDetail = (typeof POPUP_DETAILS)[number];
@@ -279,11 +279,19 @@ export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
 export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
 export type FeatureUsageExecution = (typeof FEATURE_USAGE_EXECUTIONS)[number];
 /** `ui_health` keeps the hour's highest value of these, and adds up the rest. */
-const UI_HEALTH_PEAKS: readonly string[] = ["max_freeze_ms", "heap_mb", "dom_nodes", "thread_open_max_ms"];
+const UI_HEALTH_PEAKS: readonly string[] = ["max_freeze_ms", "heap_mb", "dom_nodes", "thread_open_max_ms", "max_freeze_ws_msgs"];
 export type UiHealthKey =
-  | "minutes" | "freezes" | "freezes_1s" | "freeze_ms" | "jank_ms" | "page_loads" | "thread_opens" | "thread_open_ms"
-  | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms";
+  | "minutes" | "freezes" | "freezes_1s" | "freezes_1s_hidden" | "freeze_ms" | "jank_ms"
+  | "freeze_script_ms" | "freeze_layout_ms" | "freeze_forced_style_ms"
+  | "freeze_cause_thread_open" | "freeze_cause_timeline" | "freeze_cause_sidebar"
+  | "freeze_cause_composer" | "freeze_cause_ws" | "freeze_cause_panel" | "freeze_cause_other"
+  | "page_loads" | "thread_opens" | "thread_open_ms"
+  | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms" | "max_freeze_ws_msgs";
 export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
+export type UiHealthEnv = {
+  gpu_mode?: "hardware" | "software";
+  display_server?: "wayland" | "x11" | "other";
+};
 const PLANS = ["free", "pro", "super", "ultra"];
 
 export type PluginTelemetryProperties = Record<string, TelemetryValue>;
@@ -381,7 +389,7 @@ export interface TelemetryService {
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
   recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
   recordUiHealth(sample: UiHealthSample): void;
-  recordDesktopCpu(percent: number, elapsedMs: number): void;
+  recordDesktopCpu(percent: number, elapsedMs: number, env?: UiHealthEnv): void;
   /** Sends the hour's usage and performance summaries now. */
   flushHourly(): void;
   flush(): Promise<void>;
@@ -461,6 +469,7 @@ export async function createTelemetryService(
   const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
   const emptyCpu = () => ({ percentMs: 0, peak: 0, highMs: 0, sampledMs: 0 });
   let cpu = emptyCpu();
+  let desktopEnv: UiHealthEnv = {};
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -519,7 +528,10 @@ export async function createTelemetryService(
     for (const [execution, counts] of pending) send("feature_usage", { execution, ...counts });
     const health = [...uiHealth.entries()];
     uiHealth.clear();
-    for (const [surface, totals] of health) telemetryAppSurfaceStorage.run(surface, () => send("ui_health", totals));
+    for (const [surface, totals] of health) {
+      const props = surface === "desktop" ? { ...totals, ...desktopEnv } : totals;
+      telemetryAppSurfaceStorage.run(surface, () => send("ui_health", props));
+    }
     if (cpu.sampledMs > 0) {
       runWithTelemetryAppSurface("desktop", () => send("desktop_cpu", {
         avg_pct: Math.round(cpu.percentMs / cpu.sampledMs * 10) / 10,
@@ -534,12 +546,15 @@ export async function createTelemetryService(
   return {
     flush,
     flushHourly,
-    recordDesktopCpu(percent, elapsedMs): void {
+    recordDesktopCpu(percent, elapsedMs, env): void {
       if (!telemetryEnabled) return;
       cpu.percentMs += percent * elapsedMs;
       cpu.peak = Math.max(cpu.peak, percent);
       if (percent >= 10) cpu.highMs += elapsedMs;
       cpu.sampledMs += elapsedMs;
+      if (env && (env.gpu_mode || env.display_server)) {
+        desktopEnv = { ...desktopEnv, ...env };
+      }
     },
     recordUiHealth(sample): void {
       if (!telemetryEnabled) return;
@@ -572,6 +587,7 @@ export async function createTelemetryService(
         featureCounts.clear();
         uiHealth.clear();
         cpu = emptyCpu();
+        desktopEnv = {};
       }
     },
     setPlanSource(source): void {

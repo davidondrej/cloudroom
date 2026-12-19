@@ -215,7 +215,7 @@ function assetPayload(asset: PluginBrandingAssetSnapshot) {
   };
 }
 
-function compactPath(path: string): string {
+export function compactPath(path: string): string {
   const home = homedir();
   return path === home
     ? "~"
@@ -317,6 +317,7 @@ function capabilitySummary(
     });
   }
   for (const provider of loadedPlugin?.handle.mentionProviders ?? []) {
+    if (provider.triggers.length === 0) continue;
     out.push({
       kind: "thread-integration",
       id: `mention:${provider.id}`,

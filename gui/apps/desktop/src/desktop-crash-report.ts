@@ -341,6 +341,40 @@ export function startProcessMetricsLog(
   return () => clearInterval(timer);
 }
 
+export interface DesktopGraphicsEnv {
+  gpuMode?: "hardware" | "software";
+  displayServer?: "wayland" | "x11" | "other";
+}
+
+export function detectDesktopGraphicsEnv(
+  gpuStatus: { gpu_compositing?: string } | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): DesktopGraphicsEnv {
+  const compositing = gpuStatus?.gpu_compositing;
+  const gpuMode: DesktopGraphicsEnv["gpuMode"] =
+    typeof compositing === "string"
+      ? compositing.startsWith("enabled")
+        ? "hardware"
+        : "software"
+      : undefined;
+  let displayServer: DesktopGraphicsEnv["displayServer"];
+  if (platform === "linux") {
+    const session = env.XDG_SESSION_TYPE?.trim().toLowerCase();
+    if (session === "wayland" || (!session && Boolean(env.WAYLAND_DISPLAY))) {
+      displayServer = "wayland";
+    } else if (session === "x11" || (!session && Boolean(env.DISPLAY))) {
+      displayServer = "x11";
+    } else {
+      displayServer = "other";
+    }
+  }
+  return {
+    ...(gpuMode ? { gpuMode } : {}),
+    ...(displayServer ? { displayServer } : {}),
+  };
+}
+
 const TELEMETRY_OFF_VALUES = new Set(["0", "false", "no", "n", "off"]);
 
 function isTelemetryEnvOptedOut(env: NodeJS.ProcessEnv = process.env): boolean {

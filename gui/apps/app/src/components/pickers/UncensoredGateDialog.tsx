@@ -55,14 +55,6 @@ function DeepSeekLogo(props: GlyphProps) {
   );
 }
 
-function QwenLogo(props: GlyphProps) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden {...props}>
-      <path d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z" />
-    </svg>
-  );
-}
-
 const SONAR_ARCS = Array.from({ length: 12 }, (_, i) => ({
   r: 24 + i * 20,
   opacity: 0.27 * (1 - i / 12),
@@ -213,40 +205,62 @@ export function UncensoredGateDialog({
         className={
           isFlagshipPaywall
             ? "block w-[min(820px,calc(100vw-2rem))] max-w-none gap-0 overflow-hidden border-0 bg-[#111112] p-0 text-[#ececee] antialiased shadow-[0_0_0_1px_rgba(255,255,255,0.12),0_60px_140px_-30px_#000,0_30px_60px_-24px_rgba(0,0,0,0.8)] sm:rounded-[18px] md:h-[520px] md:w-[820px]"
-            : "sm:max-w-[420px]"
+            : gate?.kind === "confirm"
+              ? "sm:max-w-[440px]"
+              : "sm:max-w-[420px]"
         }
       >
         {gate?.kind === "confirm" ? (
           <>
-            <DialogHeader className="gap-2">
+            <DialogHeader className="gap-1.5">
               <div className="flex items-center gap-2.5">
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-destructive/15 text-destructive-text">
-                  <Icon name="AlertTriangle" className="size-4" aria-hidden />
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-recessed text-foreground">
+                  <UncensoredHornedIcon className="size-[18px]" />
                 </div>
-                <DialogTitle>Uncensored models</DialogTitle>
+                <DialogTitle>Enable Uncensored</DialogTitle>
               </div>
-              <DialogDescription className="sr-only">
-                No guardrails or content filters. You are responsible for every prompt and output.
+              <DialogDescription className="text-[13px] leading-relaxed">
+                Models won&apos;t refuse prompts. Cloudroom checks requests for abuse.
               </DialogDescription>
-              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive-text">
-                ⚠️ No guardrails or content filters. You are responsible for every prompt and output.
-              </div>
             </DialogHeader>
-            <div className="flex flex-col gap-2 py-0.5 text-sm">
-              <label className="flex cursor-pointer items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5">
+            <div className="flex flex-col gap-2 py-0.5 text-[13px]">
+              <div className="rounded-md border border-border/60 bg-surface-recessed/70 px-3 py-2.5 leading-snug">
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-start gap-2">
+                    <Icon name="Check" className="mt-0.5 size-3.5 shrink-0 text-emerald-400" aria-hidden />
+                    <span className="text-foreground">Coding &amp; automation with zero false refusals</span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Icon name="Check" className="mt-0.5 size-3.5 shrink-0 text-emerald-400" aria-hidden />
+                    <span className="text-foreground">Authorized pentesting, red-teaming &amp; exploit PoCs</span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Icon name="Check" className="mt-0.5 size-3.5 shrink-0 text-emerald-400" aria-hidden />
+                    <span className="text-foreground">Reverse engineering, CTFs &amp; unfiltered research</span>
+                  </div>
+                </div>
+                <div className="my-2.5 border-t border-border/60" />
+                <div className="flex items-start gap-2">
+                  <Icon name="X" className="mt-0.5 size-3.5 shrink-0 text-destructive-text" aria-hidden />
+                  <span className="text-muted-foreground">
+                    CSAM, NSFW, drug/weapon recipes, spam, crypto&nbsp;mining, unauthorized attacks
+                  </span>
+                </div>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5 text-sm">
                 <Checkbox
                   checked={over18}
                   onCheckedChange={(v) => setOver18(v === true)}
                 />
-                <span>I am 18 or older.</span>
+                <span>I am 18 or older</span>
               </label>
-              <label className="flex cursor-pointer items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5">
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5 text-sm">
                 <Checkbox
                   checked={lawful}
                   onCheckedChange={(v) => setLawful(v === true)}
                 />
                 <span>
-                  Lawful use only: defensive security, like pen testing and hardening my own code (
+                  I&apos;ll follow the{" "}
                   <a
                     href="https://www.cloudroom.dev/terms"
                     target="_blank"
@@ -254,8 +268,8 @@ export function UncensoredGateDialog({
                     className="underline underline-offset-2"
                   >
                     Terms
-                  </a>
-                  ).
+                  </a>{" "}
+                  (bans have no refund)
                 </span>
               </label>
               {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
@@ -275,11 +289,10 @@ export function UncensoredGateDialog({
                 </Button>
                 <Button
                   type="button"
-                  variant="destructive"
                   onClick={() => void handleAccept()}
                   disabled={!over18 || !lawful || busy}
                 >
-                  {busy ? "Enabling..." : "I understand, enable"}
+                  {busy ? "Enabling..." : "Enable Uncensored"}
                 </Button>
               </div>
             </DialogFooter>
@@ -479,10 +492,9 @@ export function UncensoredGateDialog({
                   boxShadow: "inset 0 2px 8px rgba(0,0,0,0.7),inset 0 0 0 1px rgba(255,255,255,0.055)",
                 }}
               >
-                <QwenLogo className="size-4 shrink-0 text-[#8f7fc4]" />
-                <h4 className="m-0 text-[13.5px] font-[590] tracking-[-0.012em] text-[#b9aedb]">Qwen4 35B</h4>
+                <h4 className="m-0 text-[13.5px] font-[590] tracking-[-0.012em] text-[#b9aedb]">GLM 5.3</h4>
                 <span className="text-[12.5px] text-[#8f86ae]">Abliterated</span>
-                <small className="ml-auto text-[12.5px] text-[#8b8a97]">+ GLM 5.3</small>
+                <small className="ml-auto text-[12.5px] text-[#8b8a97]">+ GLM 5.3 Flash</small>
               </article>
             </section>
             <DialogClose

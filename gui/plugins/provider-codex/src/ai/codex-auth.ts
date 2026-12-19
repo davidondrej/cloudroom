@@ -9,9 +9,10 @@ import {
 import { resolveCodexHome } from "../codex-home.js";
 import { AiServiceFailure } from "./failure.js";
 
-const CODEX_AUTH_FILE_NAME = "auth.json";
-const CHATGPT_AUTH_CLAIM_PATH = "https://api.openai.com/auth";
-const CHATGPT_PROFILE_CLAIM_PATH = "https://api.openai.com/profile";
+const AUTH_FILENAME = "auth.json";
+const OPENAI_AUTH_CLAIM = "https://api.openai.com/auth";
+const OPENAI_PROFILE_CLAIM = "https://api.openai.com/profile";
+const SIGN_IN_HINT = "Connect Codex in Settings → Agents → Harness.";
 
 export interface CodexChatGptAuthCredentials {
   type: "chatgpt";
@@ -19,7 +20,7 @@ export interface CodexChatGptAuthCredentials {
   accountId: string;
   accountEmail: string | null;
   expired: boolean;
-  /** A refresh token is saved, so Codex renews an expired access token on its next request. Never used here. */
+  /** True when a refresh token exists so Codex CLI can renew on its next call; never refreshed here. */
   canRenew: boolean;
   isFedrampAccount: boolean;
 }
@@ -46,17 +47,6 @@ export type CodexAuthFile =
   | { state: "unusable"; authPath: string; reason: CodexAuthUnusableReason }
   | { state: "ok"; authPath: string; credentials: CodexAuthCredentials };
 
-type ClassifiedAuthJson =
-  | { state: "unusable"; reason: CodexAuthUnusableReason }
-  | { state: "ok"; credentials: CodexAuthCredentials };
-
-function codexAuthPath(): string {
-  return path.join(
-    resolveCodexHome(os.homedir(), process.env),
-    CODEX_AUTH_FILE_NAME,
-  );
-}
-
 export function toJsonObject(value: JsonValue | undefined): JsonObject | null {
   if (
     value === undefined ||
@@ -69,86 +59,84 @@ export function toJsonObject(value: JsonValue | undefined): JsonObject | null {
   return value;
 }
 
-function nonEmptyString(value: JsonValue | undefined): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
 export function parseJsonValue(raw: string): JsonValue {
   return jsonValueSchema.parse(JSON.parse(raw));
 }
 
-function decodeJwtPayload(token: string): JsonObject | null {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) {
-    return null;
-  }
+function asNonEmptyString(value: JsonValue | undefined): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function decodeJwtPayload(jwt: string): JsonObject | null {
+  const segments = jwt.split(".");
+  if (segments.length !== 3 || !segments[1]) return null;
   try {
-    const decoded = Buffer.from(parts[1], "base64url").toString("utf8");
-    return toJsonObject(parseJsonValue(decoded));
+    const json = Buffer.from(segments[1], "base64url").toString("utf8");
+    return toJsonObject(parseJsonValue(json));
   } catch {
     return null;
   }
 }
 
-function chatGptClaims(token: string): JsonObject | null {
-  return toJsonObject(decodeJwtPayload(token)?.[CHATGPT_AUTH_CLAIM_PATH]);
+function readEmailFromJwt(jwt: string): string | null {
+  const payload = decodeJwtPayload(jwt);
+  if (!payload) return null;
+  const profile = toJsonObject(payload[OPENAI_PROFILE_CLAIM]);
+  return asNonEmptyString(payload.email) ?? asNonEmptyString(profile?.email);
 }
 
-function accountEmail(token: string): string | null {
-  const payload = decodeJwtPayload(token);
-  const profile = toJsonObject(payload?.[CHATGPT_PROFILE_CLAIM_PATH]);
-  return nonEmptyString(payload?.email) ?? nonEmptyString(profile?.email);
-}
-
-function tokenExpired(token: string): boolean {
-  const exp = decodeJwtPayload(token)?.exp;
+function isJwtExpired(jwt: string): boolean {
+  const exp = decodeJwtPayload(jwt)?.exp;
   return typeof exp === "number" && Date.now() >= exp * 1000;
 }
 
-function errnoCode(error: unknown): string | null {
-  return error instanceof Error &&
-    "code" in error &&
-    typeof error.code === "string"
-    ? error.code
-    : null;
+function readAuthClaims(jwt: string): JsonObject | null {
+  return toJsonObject(decodeJwtPayload(jwt)?.[OPENAI_AUTH_CLAIM]);
 }
 
-function toError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
-}
+function inspectAuthPayload(
+  value: JsonValue,
+):
+  | { state: "unusable"; reason: CodexAuthUnusableReason }
+  | { state: "ok"; credentials: CodexAuthCredentials } {
+  const root = toJsonObject(value);
+  if (!root) return { state: "unusable", reason: "not_object" };
 
-function classifyAuthJson(value: JsonValue): ClassifiedAuthJson {
-  const parsed = toJsonObject(value);
-  if (parsed === null) {
-    return { state: "unusable", reason: "not_object" };
-  }
-  const authMode = nonEmptyString(parsed.auth_mode);
-  const apiKey = nonEmptyString(parsed.OPENAI_API_KEY);
-  if (
-    authMode === "apikey" ||
-    authMode === "apiKey" ||
-    (authMode === null && apiKey !== null)
-  ) {
+  const mode = asNonEmptyString(root.auth_mode);
+  const apiKey = asNonEmptyString(root.OPENAI_API_KEY);
+  const wantsApiKey =
+    mode === "apikey" ||
+    mode === "apiKey" ||
+    (mode === null && apiKey !== null);
+
+  if (wantsApiKey) {
     return apiKey === null
       ? { state: "unusable", reason: "api_key" }
       : { state: "ok", credentials: { type: "apiKey", apiKey } };
   }
-  const tokens = toJsonObject(parsed.tokens);
-  const accessToken = nonEmptyString(tokens?.access_token);
-  if (tokens === null || accessToken === null) {
+
+  const tokens = toJsonObject(root.tokens);
+  const accessToken = asNonEmptyString(tokens?.access_token);
+  if (!tokens || !accessToken) {
     return { state: "unusable", reason: "access_token" };
   }
-  const claims = chatGptClaims(accessToken);
-  const idToken = nonEmptyString(tokens.id_token);
-  const idTokenClaims =
-    idToken === null ? toJsonObject(tokens.id_token) : chatGptClaims(idToken);
+
+  const accessClaims = readAuthClaims(accessToken);
+  const idTokenStr = asNonEmptyString(tokens.id_token);
+  const idClaims =
+    idTokenStr === null
+      ? toJsonObject(tokens.id_token)
+      : readAuthClaims(idTokenStr);
+
   const accountId =
-    nonEmptyString(tokens.account_id) ??
-    nonEmptyString(claims?.chatgpt_account_id) ??
-    nonEmptyString(idTokenClaims?.chatgpt_account_id);
-  if (accountId === null) {
+    asNonEmptyString(tokens.account_id) ??
+    asNonEmptyString(accessClaims?.chatgpt_account_id) ??
+    asNonEmptyString(idClaims?.chatgpt_account_id);
+
+  if (!accountId) {
     return { state: "unusable", reason: "account_id" };
   }
+
   return {
     state: "ok",
     credentials: {
@@ -156,75 +144,91 @@ function classifyAuthJson(value: JsonValue): ClassifiedAuthJson {
       accessToken,
       accountId,
       accountEmail:
-        accountEmail(accessToken) ??
-        (idToken === null ? null : accountEmail(idToken)),
-      expired: tokenExpired(accessToken),
-      canRenew: nonEmptyString(tokens.refresh_token) !== null,
+        readEmailFromJwt(accessToken) ??
+        (idTokenStr ? readEmailFromJwt(idTokenStr) : null),
+      expired: isJwtExpired(accessToken),
+      canRenew: asNonEmptyString(tokens.refresh_token) !== null,
       isFedrampAccount:
-        claims?.chatgpt_account_is_fedramp === true ||
-        idTokenClaims?.chatgpt_account_is_fedramp === true,
+        accessClaims?.chatgpt_account_is_fedramp === true ||
+        idClaims?.chatgpt_account_is_fedramp === true,
     },
   };
 }
 
 export async function readCodexAuthFile(): Promise<CodexAuthFile> {
-  const authPath = codexAuthPath();
+  const authPath = path.join(
+    resolveCodexHome(os.homedir(), process.env),
+    AUTH_FILENAME,
+  );
   let raw: string;
   try {
     raw = await fs.readFile(authPath, "utf8");
-  } catch (error) {
-    return errnoCode(error) === "ENOENT"
-      ? { state: "missing", authPath }
-      : { state: "unreadable", authPath, error: toError(error) };
+  } catch (err) {
+    const code =
+      err instanceof Error && "code" in err && typeof err.code === "string"
+        ? err.code
+        : null;
+    if (code === "ENOENT") return { state: "missing", authPath };
+    return {
+      state: "unreadable",
+      authPath,
+      error: err instanceof Error ? err : new Error(String(err)),
+    };
   }
-  let value: JsonValue;
+
+  let parsed: JsonValue;
   try {
-    value = parseJsonValue(raw);
-  } catch (error) {
-    return { state: "malformed", authPath, error: toError(error) };
+    parsed = parseJsonValue(raw);
+  } catch (err) {
+    return {
+      state: "malformed",
+      authPath,
+      error: err instanceof Error ? err : new Error(String(err)),
+    };
   }
-  return { ...classifyAuthJson(value), authPath };
+
+  return { ...inspectAuthPayload(parsed), authPath };
 }
 
-const CODEX_SIGN_IN_HINT = "Connect Codex in Settings → Agents → Harness.";
-
-const UNUSABLE_AUTH_MESSAGES: Record<
-  CodexAuthUnusableReason,
-  (authPath: string) => string
-> = {
-  not_object: (authPath) =>
-    `Codex auth file at ${authPath} is not valid JSON. ${CODEX_SIGN_IN_HINT}`,
-  api_key: (authPath) =>
-    `Codex auth file at ${authPath} does not contain a usable API key. ${CODEX_SIGN_IN_HINT}`,
-  access_token: (authPath) =>
-    `Codex auth file at ${authPath} does not contain a usable access token. ${CODEX_SIGN_IN_HINT}`,
-  account_id: () =>
-    `Codex auth tokens do not include a ChatGPT account id. ${CODEX_SIGN_IN_HINT}`,
-};
+function formatUnusableAuthMessage(
+  reason: CodexAuthUnusableReason,
+  authPath: string,
+): string {
+  switch (reason) {
+    case "not_object":
+      return `Codex auth file at ${authPath} is not valid JSON. ${SIGN_IN_HINT}`;
+    case "api_key":
+      return `Codex auth file at ${authPath} does not contain a usable API key. ${SIGN_IN_HINT}`;
+    case "access_token":
+      return `Codex auth file at ${authPath} does not contain a usable access token. ${SIGN_IN_HINT}`;
+    case "account_id":
+      return `Codex auth tokens do not include a ChatGPT account id. ${SIGN_IN_HINT}`;
+  }
+}
 
 export async function readCodexAuthCredentials(): Promise<CodexAuthCredentials> {
-  const auth = await readCodexAuthFile();
-  switch (auth.state) {
+  const loaded = await readCodexAuthFile();
+  switch (loaded.state) {
     case "ok":
-      return auth.credentials;
+      return loaded.credentials;
     case "missing":
     case "unreadable":
       throw new AiServiceFailure(
         "auth_required",
         "codex_auth_missing",
-        `Codex auth file not found at ${auth.authPath}. ${CODEX_SIGN_IN_HINT}`,
+        `Codex auth file not found at ${loaded.authPath}. ${SIGN_IN_HINT}`,
       );
     case "malformed":
       throw new AiServiceFailure(
         "auth_required",
         "codex_auth_invalid",
-        UNUSABLE_AUTH_MESSAGES.not_object(auth.authPath),
+        formatUnusableAuthMessage("not_object", loaded.authPath),
       );
     case "unusable":
       throw new AiServiceFailure(
         "auth_required",
         "codex_auth_invalid",
-        UNUSABLE_AUTH_MESSAGES[auth.reason](auth.authPath),
+        formatUnusableAuthMessage(loaded.reason, loaded.authPath),
       );
   }
 }

@@ -13,6 +13,7 @@ import type {
 } from "@cloudroom/server-contract";
 import type { PromptTextMention, ThreadOriginKind } from "@cloudroom/domain";
 import { fileNameFromPath } from "@cloudroom/thread-view";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   MarkdownPreview,
@@ -911,6 +912,7 @@ function AssistantConversationMessage({
 export function ConversationMessageContent(
   props: ConversationMessageContentProps,
 ) {
+  useSlowRenderSpan("markdown");
   const {
     attachments,
     onOpenLocalFileLink,

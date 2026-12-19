@@ -18,6 +18,7 @@ const STARTING_MACHINE_OPTIONS: ReadonlyArray<{
   value: StartingMachine;
 }> = [
   { label: "Cloud", value: "cloud" },
+  { label: "Local", value: "local" },
   { label: "Last used", value: "last" },
 ];
 

@@ -25,17 +25,23 @@ function creditsNote(rt: CloudRuntime, threadId: string, coreUrl: string, capabi
 
 /** Dynamic Burn Coach note when this Cloud thread family is running hot/bursting (rides on the 10-min usage poll,
  *  zero extra website calls; 60-min cooldown or 2x escalation). */
-function burnCoachNote(rt: CloudRuntime, threadId: string, coreUrl: string): { note: string; credits: number; at: number } | null {
-  const sandbox = sandboxThread(coreUrl);
-  if (!sandbox || !rt.sandboxes.knownInCloud(sandbox)) return null;
-  const burn = rt.sandboxes.burnCoach(sandbox);
+export function burnCoachNote(rt: CloudRuntime, threadId: string, sandbox?: string): { note: string; sent: () => void } | null {
+  const family = sandbox ?? threadId;
+  const burn = rt.sandboxes.burnCoach(family);
   if (!burn) return null;
   const now = Date.now(), entry = rt.state(threadId);
   const due = entry.burnToldAt === 0 || now - entry.burnToldAt >= 60 * 60_000 || (entry.burnToldCredits > 0 && burn.credits >= entry.burnToldCredits * 2);
   if (!due) return null;
   const kids = burn.subagents > 0 ? ` across ${burn.subagents.toLocaleString("en-US")} subagent${burn.subagents === 1 ? "" : "s"}` : "";
   const top = burn.programs?.length ? ` (top CPU: ${burn.programs.slice(0, 3).join(", ")})` : "";
-  return { credits: burn.credits, at: now, note: `<cloudroom_custom_instructions>\n[Cloud Credits — Burn Guard] This thread family burned ~${burn.credits.toLocaleString("en-US")} credits in the last hour${kids}${top}. Batch remaining work into fewer workers, use --shared-sandbox for read-only work, and run full builds once in the parent. Run \`room-cli usage ${sandbox}\` for details.\n</cloudroom_custom_instructions>` };
+  const sent = () => {
+    entry.burnToldAt = now;
+    entry.burnToldCredits = burn.credits;
+  };
+  const advice = sandbox
+    ? "Batch remaining work into fewer workers, use --shared-sandbox for read-only work, and run full builds once in the parent."
+    : "Use fewer Cloud workers. Check for duplicate builds and background jobs before starting more.";
+  return { sent, note: `<cloudroom_custom_instructions>\n[Cloud Credits — Burn Guard] This thread family burned ~${burn.credits.toLocaleString("en-US")} credits in the last hour${kids}${top}. ${advice} Run \`room-cli usage ${family}\` for details.\n</cloudroom_custom_instructions>` };
 }
 
 /** The agent-only text after a prompt: its workspace hint if it fits, then the Cloud Credits and Burn Guard notes if
@@ -51,12 +57,11 @@ export function promptContext(rt: CloudRuntime, threadId: string, coreUrl: strin
     rt.state(threadId).creditsTold = credits.level;
     context = withCredits;
   }
-  const coach = burnCoachNote(rt, threadId, coreUrl);
+  const sandbox = sandboxThread(coreUrl);
+  const coach = sandbox && rt.sandboxes.knownInCloud(sandbox) ? burnCoachNote(rt, threadId, sandbox) : null;
   const withCoach = coach && [context, coach.note].filter(Boolean).join("\n\n");
   if (coach && withCoach && fits(withCoach)) {
-    const entry = rt.state(threadId);
-    entry.burnToldAt = coach.at;
-    entry.burnToldCredits = coach.credits;
+    coach.sent();
     context = withCoach;
   }
   return context;

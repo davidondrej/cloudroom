@@ -21,6 +21,7 @@ import { MoveToApplicationsPrompt } from "./MoveToApplicationsPrompt";
 import { PartnerCard } from "./PartnerCard";
 import { PlanLoops } from "./PlanLoops";
 import { ProviderCliInstallLogDialogHost } from "./provider-cli/provider-cli-install";
+import { RoomCliPopup } from "./RoomCliPopup";
 import { ProviderLoginListener } from "./settings/ProviderLoginButton";
 import { SharedThreadOpener } from "./SharedThreadOpener";
 import { StarPrompt } from "./StarPrompt";
@@ -70,6 +71,7 @@ export function AppOverlays() {
           </OptionalLazy>
           <MoveToApplicationsPrompt />
           <PlanLoops />
+          <RoomCliPopup />
           <StarPrompt />
           <SharedThreadOpener />
         </>

@@ -15,14 +15,14 @@ export function qualifiesForPostScanAutonomous(keptCount: number, totalCount: nu
 export type DirectorModeSetting = "learning" | "autonomous";
 export type DirectorState = "off" | DirectorModeSetting;
 
-/** Effective autonomy: honors explicit `mode` when set; falls back to `autonomous || reviewed >= goal` for pre-mode configs (ADR 20261205-123329). */
+/** Effective autonomy: honors explicit `mode` when set, also while signed out (`learned` is null); falls back to `autonomous || reviewed >= goal` for pre-mode configs (ADR 20261205-123329). */
 export function isAutonomous(
   config: { learning?: boolean; autonomous?: boolean; mode?: DirectorModeSetting },
   learned: { reviewed: number; goal: number } | null,
 ): boolean {
-  if (config.learning === false || learned === null) return true;
+  if (config.learning === false) return true;
   if (config.mode !== undefined) return config.mode === "autonomous";
-  return config.autonomous === true || learned.reviewed >= learned.goal;
+  return learned === null || config.autonomous === true || learned.reviewed >= learned.goal;
 }
 
 /** Unified 3-state Director mode: Off (paused), Learning (running, asks first), or Autonomous (running, acts alone). */

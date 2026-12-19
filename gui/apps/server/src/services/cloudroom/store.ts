@@ -203,6 +203,22 @@ export function coreInUse(db: DbQueryConnection, coreUrl: string): boolean {
     .where(and(eq(cloudroomThreads.coreUrl, coreUrl), counts, isNull(threads.archivedAt), isNull(threads.deletedAt))).get());
 }
 
+/** Whether an unstarted Cloud fork still needs this sandbox to copy its source conversation and code. */
+export function hasPendingForkFrom(db: DbQueryConnection, sandboxId: string): boolean {
+  const coreUrl = SANDBOX_PREFIX + sandboxId;
+  return Boolean(db.select({ id: threads.id }).from(threads)
+    .innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+    .innerJoin(cloudroomCommands, eq(cloudroomCommands.id, sql`'first_' || ${threads.id}`))
+    .where(and(
+      eq(threads.originKind, "fork"),
+      isNull(threads.archivedAt),
+      isNull(threads.deletedAt),
+      isNull(cloudroomThreads.sessionId),
+      eq(cloudroomCommands.state, "sending"),
+      sql`exists (select 1 from ${cloudroomThreads} src where src.thread_id = ${threads.sourceThreadId} and src.core_url = ${coreUrl})`,
+    )).get());
+}
+
 /** Unstamped cloud threads belong to the signed-in account. Before another account signs in, they are stamped with the old one. */
 export function stampBindings(db: DbQueryConnection, accountId: string): void {
   db.update(cloudroomThreads).set({ accountId }).where(isNull(cloudroomThreads.accountId)).run();

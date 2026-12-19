@@ -57,7 +57,7 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-config.js";
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
-import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
+import { withPluginContext } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
 import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
@@ -1091,11 +1091,9 @@ class Teleport {
         );
       state.queuedIds = rows.map((row) => row.id);
       state.queuedDisplay = await Promise.all(
-        rows.map(async (row) => {
-          const input = JSON.parse(row.content) as PromptInput[];
-          const context = await resolvePluginMentionContextInputs(input);
-          return context.length ? [...input, ...context] : input;
-        }),
+        rows.map((row) =>
+          withPluginContext(JSON.parse(row.content) as PromptInput[]),
+        ),
       );
       state.queued = rows.map((row, index) => {
         const prompt = promptPayload(

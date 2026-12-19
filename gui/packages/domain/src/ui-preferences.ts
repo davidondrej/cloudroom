@@ -327,9 +327,9 @@ export const uiPreferenceDefinitions = {
     "Show the bar of subagents (child threads) under a thread's title.",
   ),
   "defaults.startingMachine": defineUiPreference(
-    z.enum(["cloud", "last"]),
+    z.enum(["cloud", "local", "last"]),
     "last",
-    "Where new threads start: last for Cloud, except a project where Local was picked in the last 24 hours, or cloud for always Cloud.",
+    "Where new threads start: last for Cloud, except a project where Local was picked in the last 24 hours, cloud for always Cloud, or local for always Local.",
   ),
   "defaults.showUltraEfforts": defineUiPreference(
     z.boolean(),

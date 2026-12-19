@@ -11,7 +11,19 @@ const boundedInt = (max: number) => z.number().int().nonnegative().max(max);
 const desktopCpuSchema = z.strictObject({
   desktopCpuPct: z.number().min(0).max(100),
   elapsedMs: boundedInt(45_000).positive(),
+  gpuMode: z.enum(["hardware", "software"]).optional(),
+  displayServer: z.enum(["wayland", "x11", "other"]).optional(),
 });
+
+const uiFreezeCauseSchema = z.enum([
+  "thread_open",
+  "timeline",
+  "sidebar",
+  "composer",
+  "ws",
+  "panel",
+  "other",
+]);
 
 const uiPerfBatchSchema = z
   .object({
@@ -50,6 +62,10 @@ const uiPerfBatchSchema = z
             forcedStyleMs: boundedInt(3_600_000).optional(),
             jankMs: boundedInt(3_600_000).optional(),
             pluginCss: boundedInt(256).optional(),
+            hidden: z.boolean().optional(),
+            scriptMs: boundedInt(3_600_000).optional(),
+            layoutMs: boundedInt(3_600_000).optional(),
+            cause: uiFreezeCauseSchema.optional(),
           })
           .strict(),
       )
@@ -72,7 +88,16 @@ function uiHealthSample(entry: z.infer<typeof uiPerfBatchSchema>["entries"][numb
         dom_nodes: entry.domNodes ?? 0,
       };
     case "ui_freeze":
-      return entry.ms >= 1_000 ? { freezes_1s: 1 } : null;
+      if (entry.ms < 1_000) return null;
+      return {
+        freezes_1s: 1,
+        ...(entry.hidden ? { freezes_1s_hidden: 1 } : {}),
+        ...(entry.scriptMs !== undefined ? { freeze_script_ms: entry.scriptMs } : {}),
+        ...(entry.layoutMs !== undefined ? { freeze_layout_ms: entry.layoutMs } : {}),
+        ...(entry.forcedStyleMs !== undefined ? { freeze_forced_style_ms: entry.forcedStyleMs } : {}),
+        ...(entry.wsMsgs !== undefined ? { max_freeze_ws_msgs: entry.wsMsgs } : {}),
+        ...(entry.cause ? { [`freeze_cause_${entry.cause}`]: 1 } : {}),
+      };
     case "app_ready":
       return { page_loads: 1 };
     case "thread_open":
@@ -94,7 +119,10 @@ export function registerUiPerfRoutes(app: Hono, deps: AppDeps): void {
     if (surface === "desktop" && input?.desktopCpuPct !== undefined) {
       const sample = desktopCpuSchema.safeParse(input);
       if (!sample.success) return context.json({ message: "Invalid CPU sample" }, 400);
-      deps.telemetry.recordDesktopCpu(sample.data.desktopCpuPct, sample.data.elapsedMs);
+      deps.telemetry.recordDesktopCpu(sample.data.desktopCpuPct, sample.data.elapsedMs, {
+        ...(sample.data.gpuMode ? { gpu_mode: sample.data.gpuMode } : {}),
+        ...(sample.data.displayServer ? { display_server: sample.data.displayServer } : {}),
+      });
       return context.body(null, 204);
     }
     const batch = uiPerfBatchSchema.safeParse(input);

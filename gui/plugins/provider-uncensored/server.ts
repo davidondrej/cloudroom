@@ -299,28 +299,6 @@ export default function plugin(room: RoomPluginApi): void {
           defaultReasoningEffort: "high",
           isDefault: false,
         },
-        {
-          id: "uncensored/qwen4-35b-a3b-abliterated",
-          displayName: "Qwen4 35B A3B Abliterated",
-          parameterCount: "35B",
-          modelInfo: {
-            creator: "Alibaba (Qwen)",
-            parameters: "35B",
-            contextWindow: 256_000,
-            vision: true,
-            zeroDataRetention: true,
-            creditsPer1M: { input: 192, output: 576, cachedInput: 19 },
-          },
-          description: "Fast, low-cost abliterated coding & agent model (256k ctx, vision, ZDR)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "none", description: "Off" },
-            { reasoningEffort: "low", description: "Fast" },
-            { reasoningEffort: "high", description: "Thorough" },
-            { reasoningEffort: "max", description: "Maximum" },
-          ],
-          defaultReasoningEffort: "high",
-          isDefault: false,
-        },
       ],
     },
     capabilities: {

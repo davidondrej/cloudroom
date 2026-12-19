@@ -127,7 +127,6 @@ const FIRST: Omit<Grant, "token"> = {
     "glm-5-3-abliterated": "744B",
     "deepseek-v4-1-flash-1214-uncensored": "552B",
     "glm-5-3-flash-uncensored": "320B",
-    "qwen4-35b-a3b-abliterated": "35B",
   },
   modelInfo: {
     "kimi-k3-1-pro-abliterated": {
@@ -169,14 +168,6 @@ const FIRST: Omit<Grant, "token"> = {
       vision: true,
       zeroDataRetention: true,
       creditsPer1M: { input: 325, output: 1_082, cachedInput: 65 },
-    },
-    "qwen4-35b-a3b-abliterated": {
-      creator: "Alibaba (Qwen)",
-      parameters: "35B",
-      contextWindow: 256_000,
-      vision: true,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 192, output: 576, cachedInput: 19 },
     },
   },
   models: [
@@ -233,17 +224,6 @@ const FIRST: Omit<Grant, "token"> = {
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
-      id: "qwen4-35b-a3b-abliterated",
-      name: "Qwen4 35B A3B Abliterated",
-      reasoning: true,
-      input: ["text", "image"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
   ],

@@ -1,6 +1,6 @@
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAtom, useAtomValue } from "jotai";
+import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import { matchPath, useLocation, useNavigate } from "react-router";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -17,7 +17,7 @@ import { SettingsWithControl } from "@/components/ui/settings-section";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { oneClickScanStateQueryKey } from "@/hooks/queries/query-keys";
 import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
-import { useChecklistHides, useHiddenUntil } from "@/lib/popups";
+import { openRoomCliAtom, useChecklistHides, useHiddenUntil } from "@/lib/popups";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { getPluginConfigurationRoutePath, getRootComposeRoutePath, getSkillsRoutePath, getThreadRoutePath, LEGACY_PROJECT_COMPOSE_ROUTE_PATH } from "@/lib/route-paths";
@@ -27,11 +27,13 @@ import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
 type Step = "cloud" | "skill" | "loop" | "subagents" | "phone";
 type Activation = { steps: Record<Step, boolean>; started: number; completedStarted?: number | null };
 
+/** Also what "Try it" on the room-cli pop-up puts in the box. */
+export const SUBAGENTS_PROMPT = "Start 3 sub-agents. Tell each of them to check a different part of this repo for security vulnerabilities. Report only.";
 const STEPS: { id: Step; title: string; route?: () => string; prompt?: string }[] = [
   { id: "cloud", title: "Start a Cloud agent", prompt: "Check this repo for security issues found this week. Report only, don't change anything." },
   { id: "skill", title: "Enable a skill", route: getSkillsRoutePath },
   { id: "loop", title: "Set up a daily Loop", prompt: "Create a Cloud loop for this repo that runs every weekday at 9am: check for new security issues and only tell me if you find one." },
-  { id: "subagents", title: "Run 3 agents at once", prompt: "Start 3 sub-agents. Tell each of them to check a different part of this repo for security vulnerabilities. Report only." },
+  { id: "subagents", title: "Run 3 agents at once", prompt: SUBAGENTS_PROMPT },
   { id: "phone", title: "Open Cloudroom on your phone", route: () => getPluginConfigurationRoutePath({ pluginId: "connect" }) },
 ];
 const FREE_LOOP_PROMPT = "Create a Local loop for this repo that runs every weekday at 9am: check for new security issues and only tell me if you find one.";
@@ -246,6 +248,7 @@ export function ActivationChecklist() {
   const plan = useCloudroomAccount().data?.plan;
   const paid = Boolean(plan && plan !== "free");
   const [hides, saveHides] = useChecklistHides();
+  const openRoomCli = useSetAtom(openRoomCliAtom);
   const next = data && STEPS.find((step) => !data.steps[step.id]);
   // Keep the new-thread screen uncluttered while one-click scans are shown (or waiting for the plan to show them).
   const scansOnCompose = composing && ((scans.wanted && !scans.failed) || scans.pending);
@@ -271,6 +274,7 @@ export function ActivationChecklist() {
     void navigate(getRootComposeRoutePath(), {
       state: { focusPrompt: true, initialPrompt: local ? FREE_LOOP_PROMPT : step.prompt, replaceInitialPrompt: true, executionTarget: local ? "local" : "cloud" },
     });
+    if (step.id === "subagents") openRoomCli();
   };
   return (
     <section aria-label="Get started" style={corner.style} className={cn(corner.className, "w-[344px] overflow-hidden rounded-[14px] border border-foreground/10 bg-surface-raised-solid shadow-[0_24px_60px_rgba(0,0,0,.45),0_4px_14px_rgba(0,0,0,.25)]")}>

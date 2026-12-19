@@ -32,6 +32,7 @@ import {
   type ReorderProjectResult,
 } from "@cloudroom/db";
 import {
+  CLOUDROOM_COMMANDS,
   projectListIncludeOptionSchema,
   publicApiRoutes,
   typedRoutes,
@@ -972,6 +973,9 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
         includeBuiltinContext: query.provider === "claude-code",
         skillCatalog,
         providerId: query.provider,
+        cloudroomCommands: CLOUDROOM_COMMANDS.filter(
+          (command) => getInstalledPlugin(deps.db, command.pluginId)?.enabled,
+        ),
       }),
     );
   });

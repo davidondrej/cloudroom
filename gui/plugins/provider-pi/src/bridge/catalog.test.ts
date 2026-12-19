@@ -124,7 +124,8 @@ describe("getSupportedThinkingLevels", () => {
   });
 });
 
-it("runs retired Uncensored DeepSeek IDs on 1214", () => {
+it("runs retired Uncensored IDs on DeepSeek 1214", () => {
   expect(currentPiModel("uncensored/deepseek-v4-1-flash-1017-uncensored")).toBe("uncensored/deepseek-v4-1-flash-1214-uncensored");
+  expect(currentPiModel("uncensored/qwen4-35b-a3b-abliterated")).toBe("uncensored/deepseek-v4-1-flash-1214-uncensored");
   expect(currentPiModel("fake-provider/fake-model")).toBe("fake-provider/fake-model");
 });

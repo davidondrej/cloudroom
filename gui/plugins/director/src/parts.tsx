@@ -333,7 +333,7 @@ export function ModePill({ view, save, className = "" }: { view: View; save(chan
       />
       {MODES.map(([value, label]) => {
         const on = current === value;
-        const disabled = value === "learning" && signedOut;
+        const disabled = value === "learning" && signedOut && !on;
         return (
           <button
             key={value}

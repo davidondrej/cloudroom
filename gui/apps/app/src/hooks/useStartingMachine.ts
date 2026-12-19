@@ -3,7 +3,7 @@ import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 import { withLocalStorage } from "@/lib/browser-storage";
 
-export type StartingMachine = "cloud" | "last";
+export type StartingMachine = "cloud" | "local" | "last";
 
 const startingMachineAtom = createSyncedPreferenceAtom(
   "defaults.startingMachine",
@@ -59,7 +59,8 @@ export function startingExecutionTarget(
     const project = projectId ? readSaved(projectKey(projectId)) : null;
     return (project ?? readSaved(LAST_STARTED_KEY)) === "cloud" ? "cloud" : "local";
   }
-  return getDefaultStore().get(startingMachineAtom) === "last" && localSticks(projectId) ? "local" : "cloud";
+  const machine = getDefaultStore().get(startingMachineAtom);
+  return machine !== "last" ? machine : localSticks(projectId) ? "local" : "cloud";
 }
 
 export const SELECT_CLOUD_EVENT = "cloudroom:select-cloud";

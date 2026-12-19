@@ -328,7 +328,8 @@ test("routes commands, preserves caller request IDs, and never treats acceptance
 test("posts edit, cancel, steer, compact, rewind, and freeze commands", async (t) => {
   const bodies: object[] = [];
   const service = await fixture((req, res, body) => {
-    bodies.push({ url: req.url, ...body, ...(req.headers["x-cloudroom-person"] ? { person: req.headers["x-cloudroom-person"] } : {}) });
+    const { "x-cloudroom-person": person, "x-cloudroom-unattended": unattended } = req.headers;
+    bodies.push({ url: req.url, ...body, ...(person ? { person } : {}), ...(unattended ? { unattended } : {}) });
     // Core answers a freeze with 200, not a command's 202 (#1554).
     if (req.url?.endsWith("/freeze"))
       return sendJson(res, { frozen: true }, 200);
@@ -346,6 +347,7 @@ test("posts edit, cancel, steer, compact, rewind, and freeze commands", async (t
   await service.client.rewind("s1", "r1", "turn-1");
   await service.client.freeze("s1", "f1");
   await service.client.rewind("s1", "fork_thr_a", "turn-1", undefined, { request_id: "first_thr_a", text: "typed" }, true, true);
+  await service.client.rewind("s1", "fork_thr_b", "turn-1", undefined, { request_id: "first_thr_b", text: "go" }, true, false, true);
   assert.deepEqual(service.requests, [
     "POST /v1/sessions/s1/edit",
     "POST /v1/sessions/s1/cancel",
@@ -354,12 +356,15 @@ test("posts edit, cancel, steer, compact, rewind, and freeze commands", async (t
     "POST /v1/sessions/s1/rewind",
     "POST /v1/sessions/s1/freeze",
     "POST /v1/sessions/s1/rewind",
+    "POST /v1/sessions/s1/rewind",
   ]);
   assert.equal((bodies[0] as { expected_revision?: number }).expected_revision, 1);
   assert.equal((bodies[2] as { text?: string }).text, "turn left");
   assert.equal((bodies[4] as { before?: string }).before, "turn-1");
   assert.equal((bodies[4] as { person?: string }).person, undefined);
   assert.equal((bodies[6] as { person?: string }).person, "1");
+  // An unattended loop's agent fork: its first message says so, with no person mark (#5005).
+  assert.deepEqual([bodies[6], bodies[7]].map((b) => [(b as { person?: string }).person, (b as { unattended?: string }).unattended]), [["1", undefined], [undefined, "1"]]);
 });
 
 test("rejects invalid requests before network access", async (t) => {

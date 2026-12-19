@@ -1,4 +1,5 @@
 import {
+  isRecord,
   type DeltaPresentation,
   experimental_presentationDetail as presentationDetail,
   experimental_presentationFileName as presentationFileName,
@@ -7,138 +8,133 @@ import {
   experimental_withTitle as withTitle,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 
-const SHELL_WRAPPER_PATTERN =
-  /^(?:\S*\/)?(?:sh|bash|zsh)\s+(?:-lc|-c)\s+([\s\S]+)$/;
+const SHELL_PREFIX_RE = /^(?:\S*\/)?(?:sh|bash|zsh)\s+-l?c\s+([\s\S]+)$/;
 
-function unwrapShellCommand(command: string): string {
-  const trimmed = command.trim();
-  const match = SHELL_WRAPPER_PATTERN.exec(trimmed);
-  if (!match?.[1]) {
-    return trimmed;
+function stripShellWrapper(rawCommand: string): string {
+  const trimmed = rawCommand.trim();
+  const matched = SHELL_PREFIX_RE.exec(trimmed);
+  if (!matched?.[1]) return trimmed;
+
+  const body = matched[1].trim();
+  if (body.length >= 2) {
+    const first = body[0];
+    if ((first === "'" || first === '"') && body[body.length - 1] === first) {
+      return body.slice(1, -1);
+    }
   }
-  const inner = match[1].trim();
-  const quote = inner[0];
-  if (
-    inner.length >= 2 &&
-    (quote === '"' || quote === "'") &&
-    inner[inner.length - 1] === quote
-  ) {
-    return inner.slice(1, -1);
-  }
-  return inner;
+  return body;
 }
 
-export const AGENT_MESSAGE_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Responding", completed: "Responded" },
-  icon: { glyph: "MessageSquare" },
-};
+function makeBase(
+  pending: string,
+  completed: string,
+  glyph: string,
+): DeltaPresentation {
+  return { label: { pending, completed }, icon: { glyph } };
+}
 
-export const PLAN_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Writing plan", completed: "Wrote plan" },
-  icon: { glyph: "ListTodo" },
-};
+export const AGENT_MESSAGE_PRESENTATION: DeltaPresentation = makeBase(
+  "Responding",
+  "Responded",
+  "MessageSquare",
+);
 
-export const IMAGE_VIEW_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Viewing image", completed: "Viewed image" },
-  icon: { glyph: "Eye" },
-};
+export const PLAN_PRESENTATION: DeltaPresentation = makeBase(
+  "Writing plan",
+  "Wrote plan",
+  "ListTodo",
+);
 
-export const IMAGE_GENERATION_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Generating image", completed: "Generated image" },
-  icon: { glyph: "Palette" },
+export const IMAGE_VIEW_PRESENTATION: DeltaPresentation = makeBase(
+  "Viewing image",
+  "Viewed image",
+  "Eye",
+);
+
+export const IMAGE_GENERATION_PRESENTATION: DeltaPresentation = makeBase(
+  "Generating image",
+  "Generated image",
+  "Palette",
+);
+
+/** Shared across threads, so never reveal the underlying command line (#1774). */
+export const BACKGROUND_COMMAND_LABEL = "background command";
+
+export const BACKGROUND_COMMAND_PRESENTATION: DeltaPresentation = {
+  ...makeBase(
+    "Running background command",
+    "Background command finished",
+    "Terminal",
+  ),
+  title: BACKGROUND_COMMAND_LABEL,
 };
 
 export function commandPresentation(command: string): DeltaPresentation {
   return withTitle(
-    {
-      label: { pending: "Running command", completed: "Ran command" },
-      icon: { glyph: "Terminal" },
-    },
-    presentationTitle(unwrapShellCommand(command)),
+    makeBase("Running command", "Ran command", "Terminal"),
+    presentationTitle(stripShellWrapper(command)),
   );
 }
-
-/** Other threads see it, so it never names the command line (#1774). */
-export const BACKGROUND_COMMAND_LABEL = "background command";
-
-export const BACKGROUND_COMMAND_PRESENTATION: DeltaPresentation = {
-  label: {
-    pending: "Running background command",
-    completed: "Background command finished",
-  },
-  icon: { glyph: "Terminal" },
-  title: BACKGROUND_COMMAND_LABEL,
-};
 
 export function fileChangePresentation(
   paths: readonly string[],
 ): DeltaPresentation {
-  const names = [...new Set(paths.map(presentationFileName))];
-  const plural = names.length > 1;
+  const uniqueNames = Array.from(new Set(paths.map(presentationFileName)));
+  const isPlural = uniqueNames.length > 1;
+  const base = makeBase(
+    isPlural ? "Editing files" : "Editing file",
+    isPlural ? "Edited files" : "Edited file",
+    "EditFile",
+  );
   return withTitle(
-    {
-      label: {
-        pending: plural ? "Editing files" : "Editing file",
-        completed: plural ? "Edited files" : "Edited file",
-      },
-      icon: { glyph: "EditFile" },
-    },
-    names.length === 0 ? undefined : presentationTitle(names.join(", ")),
+    base,
+    uniqueNames.length > 0
+      ? presentationTitle(uniqueNames.join(", "))
+      : undefined,
   );
 }
 
-export function imageViewPresentation(path: string): DeltaPresentation {
+export function imageViewPresentation(filePath: string): DeltaPresentation {
   return withTitle(
     IMAGE_VIEW_PRESENTATION,
-    presentationTitle(presentationFileName(path)),
+    presentationTitle(presentationFileName(filePath)),
   );
 }
 
-function formatSleepDuration(durationMs: number): string | undefined {
-  if (!Number.isFinite(durationMs) || durationMs <= 0) {
-    return undefined;
-  }
-  if (durationMs < 1000) {
-    return `${Math.round(durationMs)}ms`;
-  }
-  const totalSeconds = Math.round(durationMs / 1000);
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
-  }
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+function formatDurationLabel(ms: number): string | undefined {
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  if (ms < 1_000) return `${Math.round(ms)}ms`;
+
+  const wholeSecs = Math.round(ms / 1_000);
+  if (wholeSecs < 60) return `${wholeSecs}s`;
+
+  const hrs = Math.floor(wholeSecs / 3_600);
+  const mins = Math.floor((wholeSecs % 3_600) / 60);
+  const secs = wholeSecs % 60;
+  if (hrs > 0) return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
 export function sleepPresentation(
   durationMs: number | null | undefined,
 ): DeltaPresentation {
-  const formatted =
+  const title =
     typeof durationMs === "number"
-      ? formatSleepDuration(durationMs)
+      ? formatDurationLabel(durationMs)
       : undefined;
-  return withTitle(
-    {
-      label: { pending: "Sleeping", completed: "Slept" },
-      icon: { glyph: "Clock" },
-    },
-    formatted,
-  );
+  return withTitle(makeBase("Sleeping", "Slept", "Clock"), title);
 }
 
 export function imageGenerationPresentation(args: {
   path: string | null;
   prompt: string | null;
 }): DeltaPresentation {
-  const title = args.path
-    ? presentationTitle(presentationFileName(args.path))
-    : args.prompt
-      ? presentationTitle(args.prompt)
-      : undefined;
+  let title: string | undefined;
+  if (args.path) {
+    title = presentationTitle(presentationFileName(args.path));
+  } else if (args.prompt) {
+    title = presentationTitle(args.prompt);
+  }
   return withTitle(IMAGE_GENERATION_PRESENTATION, title);
 }
 
@@ -146,47 +142,35 @@ export function planStepsPresentation(args: {
   steps: readonly { step: string; status: string }[];
   explanation: string | null;
 }): DeltaPresentation {
-  const active = args.steps.find((step) => step.status === "active");
-  const headline = active?.step ?? args.explanation ?? undefined;
+  const currentStep = args.steps.find(
+    (entry) => entry.status === "active",
+  )?.step;
+  const summary = currentStep ?? args.explanation ?? undefined;
   return withTitle(
-    {
-      label: { pending: "Updating plan", completed: "Updated plan" },
-      icon: { glyph: "ListTodo" },
-    },
-    headline === undefined ? undefined : presentationTitle(headline),
+    makeBase("Updating plan", "Updated plan", "ListTodo"),
+    summary === undefined ? undefined : presentationTitle(summary),
   );
 }
 
-const NODE_REPL_SERVER = "node_repl";
-
-function nodeReplPresentation(
+function formatNodeReplTool(
   tool: string,
-  args: unknown,
+  rawArgs: unknown,
 ): DeltaPresentation | null {
   if (tool === "js_reset") {
-    return {
-      label: {
-        pending: "Resetting JavaScript session",
-        completed: "Reset JavaScript session",
-      },
-      icon: { glyph: "Code" },
-    };
+    return makeBase(
+      "Resetting JavaScript session",
+      "Reset JavaScript session",
+      "Code",
+    );
   }
-  if (tool !== "js") {
-    return null;
-  }
+  if (tool !== "js") return null;
+
   const title =
-    args !== null &&
-    typeof args === "object" &&
-    "title" in args &&
-    typeof args.title === "string"
-      ? presentationTitle(args.title)
+    isRecord(rawArgs) && typeof rawArgs.title === "string"
+      ? presentationTitle(rawArgs.title)
       : undefined;
   return withTitle(
-    {
-      label: { pending: "Running JavaScript", completed: "Ran JavaScript" },
-      icon: { glyph: "Code" },
-    },
+    makeBase("Running JavaScript", "Ran JavaScript", "Code"),
     title,
   );
 }
@@ -196,11 +180,9 @@ export function mcpToolPresentation(args: {
   tool: string;
   args: unknown;
 }): DeltaPresentation {
-  if (args.server === NODE_REPL_SERVER) {
-    const nodeRepl = nodeReplPresentation(args.tool, args.args);
-    if (nodeRepl !== null) {
-      return nodeRepl;
-    }
+  if (args.server === "node_repl") {
+    const repl = formatNodeReplTool(args.tool, args.args);
+    if (repl !== null) return repl;
   }
   return withTitle(toolPresentation(args.tool), args.server);
 }
@@ -208,35 +190,33 @@ export function mcpToolPresentation(args: {
 export function macOsPermissionPresentation(
   requested: readonly string[],
 ): DeltaPresentation {
-  const presentation: DeltaPresentation = {
-    label: {
-      pending: "Requesting macOS permissions",
-      completed: "Requested macOS permissions",
-    },
-    icon: { glyph: "Lock" },
-  };
-  const detail =
+  const detailText =
     requested.length === 0
       ? "No macOS capability was requested."
       : `Requested: ${requested.join(", ")}. Cloudroom cannot grant macOS permissions; the approval covers the command only.`;
-  return { ...presentation, detail: presentationDetail(detail) };
+  return {
+    ...makeBase(
+      "Requesting macOS permissions",
+      "Requested macOS permissions",
+      "Lock",
+    ),
+    detail: presentationDetail(detailText),
+  };
 }
 
-const COLLAB_AGENT_LABELS: Readonly<
-  Record<string, DeltaPresentation["label"]>
-> = {
-  spawnAgent: { pending: "Spawning agent", completed: "Spawned agent" },
-  wait: { pending: "Waiting for agents", completed: "Waited for agents" },
-  resumeAgent: { pending: "Resuming agent", completed: "Resumed agent" },
-  sendInput: { pending: "Messaging agent", completed: "Messaged agent" },
-  closeAgent: { pending: "Closing agent", completed: "Closed agent" },
-};
+const COLLAB_TOOL_VERBS = new Map<string, DeltaPresentation["label"]>([
+  ["spawnAgent", { pending: "Spawning agent", completed: "Spawned agent" }],
+  ["wait", { pending: "Waiting for agents", completed: "Waited for agents" }],
+  ["resumeAgent", { pending: "Resuming agent", completed: "Resumed agent" }],
+  ["sendInput", { pending: "Messaging agent", completed: "Messaged agent" }],
+  ["closeAgent", { pending: "Closing agent", completed: "Closed agent" }],
+]);
 
 export function collabAgentPresentation(args: {
   tool: string;
   prompt: string | null;
 }): DeltaPresentation {
-  const label = COLLAB_AGENT_LABELS[args.tool] ?? {
+  const label = COLLAB_TOOL_VERBS.get(args.tool) ?? {
     pending: `Running ${args.tool}`,
     completed: `Ran ${args.tool}`,
   };
@@ -248,10 +228,7 @@ export function collabAgentPresentation(args: {
 
 export function subAgentPresentation(agentPath: string): DeltaPresentation {
   return withTitle(
-    {
-      label: { pending: "Running agent", completed: "Agent finished" },
-      icon: { glyph: "UserRound" },
-    },
+    makeBase("Running agent", "Agent finished", "UserRound"),
     presentationTitle(agentPath),
   );
 }

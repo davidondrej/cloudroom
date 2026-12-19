@@ -1931,6 +1931,21 @@ for line in sys.stdin:
         typed = {"request_id": "first_thr_y", "text": "typed"}
         self.service.request("POST", "/v1/sessions/cr_seed/prompts", typed, 202, headers={"X-Cloudroom-Person": "1"})
         self.assertTrue(self.status()["receipts"]["first_thr_y"]["input"]["person"])
+        # The website's or app's mark on a child, launch or fork an unattended loop started.
+        left = {"request_id": "sub_kid_p", "text": "go"}
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", left, 202, headers={"X-Cloudroom-Unattended": "1"})
+        self.assertTrue(self.status()["receipts"]["sub_kid_p"]["input"]["unattended"])
+
+    def test_a_shared_child_of_an_unprompted_loop_thread_is_marked_at_its_start(self):
+        # #5005: it stays unattended until a person writes to it, whoever they write to after.
+        self.seed(); self.start(); self.ready()
+        left = {"request_id": "sub_x_p", "text": "go"}
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", left, 202, headers={"X-Cloudroom-Unattended": "1"})
+        self.wait(lambda: self.status()["receipts"]["sub_x_p"]["state"] == "completed", "agent's first turn")
+        for kid, marked in [("left", True), ("seen", None)]:
+            self.service.request("POST", "/v1/sessions", {"request_id": kid, "parent_session": "cr_seed", "prompt": "hello"}, 202)
+            self.assertEqual(self.service.session(f"cr_child_{kid}")["receipts"][f"child_{kid}"]["input"].get("unattended"), marked)
+            self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id": "app_0123456789ab_1", "text": "hi"}, 202)
 
     def test_rewind_whose_agent_dies_never_blocks_the_thread(self):
         # #4166: the agent dies before answering the fork; the edit ends unknown and the thread is lost, never idle.

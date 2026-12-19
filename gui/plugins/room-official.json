@@ -118,6 +118,10 @@
     "category": "security",
     "screenshots": []
   },
+  "swarm": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
   "secrets": {
     "category": "security",
     "screenshots": []

@@ -290,6 +290,36 @@ export const providerCommandSchema = z.object({
 });
 export type ProviderCommand = z.infer<typeof providerCommandSchema>;
 
+/** Cloudroom's own slash commands. A built-in plugin holds each one's rules (docs/scopes/swarm.md). */
+export const CLOUDROOM_COMMANDS = [
+  {
+    name: "swarm",
+    source: "command",
+    origin: "builtin",
+    description: "Run a team of agents on one task",
+    argumentHint: "<task>",
+    pluginId: "swarm",
+    harness: "cloudroom",
+  },
+] as const satisfies readonly ProviderCommand[];
+
+/** A `/swarm` chip that is Cloudroom's: not a skill, the user's own command, or the harness's own. */
+export function isCloudroomCommand(resource: {
+  kind: string;
+  source?: string;
+  origin?: string;
+  name?: string;
+  harness?: string;
+}): boolean {
+  return (
+    resource.kind === "command" &&
+    resource.source === "command" &&
+    resource.origin === "builtin" &&
+    (resource.harness ?? "cloudroom") === "cloudroom" &&
+    CLOUDROOM_COMMANDS.some((command) => command.name === resource.name)
+  );
+}
+
 export const PROVIDER_COMMAND_SECTIONS = [
   "agent-command",
   "skill",

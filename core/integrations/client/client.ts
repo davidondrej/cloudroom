@@ -145,7 +145,7 @@ export class CloudroomError extends Error {
     this.name = "CloudroomError";
     this.status = status;
     this.code = code;
-    this.retryable = code === "vps_missing"
+    this.retryable = code === "vps_missing" || code === "sandbox_archived"
       ? false
       : code && Object.hasOwn(rejectionMessages, code)
         ? transientRejections.has(code)
@@ -345,9 +345,10 @@ function requestId(value: string): string {
 }
 
 /** The first message of a thread the user made in the app, such as a fork, keeps its `first_` request ID: Core still
- *  counts it as the user's own (#5005). A header, as older Cores refuse unknown body fields. */
-function person(yes: boolean | undefined): Record<string, string> {
-  return yes ? { "X-Cloudroom-Person": "1" } : {};
+ *  counts it as the user's own. One of a fork an unattended loop's agent asked for shows no computer pick until the
+ *  user writes (#5005). Headers, as older Cores refuse unknown body fields. */
+function marks(person: boolean | undefined, unattended?: boolean): Record<string, string> {
+  return { ...(person ? { "X-Cloudroom-Person": "1" } : {}), ...(unattended ? { "X-Cloudroom-Unattended": "1" } : {}) };
 }
 
 function sessionPath(id: string): string {
@@ -743,7 +744,7 @@ export class CloudroomClient {
     id: string,
     prompt: string,
     reasoning?: string,
-    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number; person?: boolean } = {},
+    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number; person?: boolean; unattended?: boolean } = {},
     signal?: AbortSignal,
   ) {
     if ((!prompt.trim() && extra.attachments === undefined) || new TextEncoder().encode(prompt).length > 256 * 1024) {
@@ -764,7 +765,7 @@ export class CloudroomClient {
       sessionId,
       // Another thread's tell: Core notes when it took it (#2633). A header, as older Cores refuse unknown body fields.
       // Only a thread ID, so the header can never fail the send.
-      { ...(extra.sender && /^thr_[\w-]{1,60}$/.test(extra.sender) ? { "X-Cloudroom-Sender": extra.sender } : {}), ...person(extra.person) },
+      { ...(extra.sender && /^thr_[\w-]{1,60}$/.test(extra.sender) ? { "X-Cloudroom-Sender": extra.sender } : {}), ...marks(extra.person, extra.unattended) },
       signal,
     );
   }
@@ -849,7 +850,7 @@ export class CloudroomClient {
   }
 
   /** `fork` also gives a whole-conversation copy its own native identity, with no checkpoint. */
-  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string; auto_compact_window?: number }, fork = false, isPerson = false) {
+  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string; auto_compact_window?: number }, fork = false, isPerson = false, unattended = false) {
     return this.#command(
       `${sessionPath(sessionId)}/rewind`,
       "rewind",
@@ -861,7 +862,7 @@ export class CloudroomClient {
         ...(fork ? { fork: true } : {}),
       },
       sessionId,
-      person(isPerson),
+      marks(isPerson, unattended),
     );
   }
 

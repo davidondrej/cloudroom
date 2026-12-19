@@ -192,6 +192,12 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "organization",
     defaultEnabled: false,
   },
+  // `/swarm` on every harness: on for everyone, and people can turn it off (docs/scopes/swarm.md).
+  {
+    name: "swarm",
+    pluginId: "swarm",
+    defaultEnabled: true,
+  },
   // Shared projects (docs/scopes/shared-projects.md): on for everyone, so "Share project" is in every project's menu.
   {
     name: "shared-projects",
