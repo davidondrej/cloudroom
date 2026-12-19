@@ -15,7 +15,7 @@ const PLUGIN_ID = "provider-acp";
 const DECLARED_ICON_NAMES = Object.keys(
   z
     .object({
-      bb: z.object({
+      room: z.object({
         branding: z.object({
           experimental_icons: z.record(z.string(), z.string()),
         }),
@@ -25,7 +25,7 @@ const DECLARED_ICON_NAMES = Object.keys(
       JSON.parse(
         readFileSync(new URL("./package.json", import.meta.url), "utf8"),
       ),
-    ).bb.branding.experimental_icons,
+    ).room.branding.experimental_icons,
 );
 
 function customAgents(...agents: unknown[]): string {
@@ -76,6 +76,24 @@ async function loadPlugin(options: {
   await acpProvidersPlugin(host.bb);
   return host;
 }
+
+it("returns the Google sign-in link from the primary host", async () => {
+  const waiting = {
+    state: "waiting", login_id: "request", message: null,
+    verification_url: "https://accounts.google.com/o/oauth2/auth?state=fixture",
+  };
+  const host = await loadPlugin({ probe: () => waiting });
+  host.harness.sdk.stub("system.config", () => ({ primaryHostId: "desktop" }));
+  try {
+    const input = { action: "login", requestId: "request" };
+    expect(await host.harness.callRpc("antigravityAccount", input)).toEqual({ ...waiting, host_id: "desktop" });
+    expect(host.harness.experimental_hostRpcCalls).toContainEqual(expect.objectContaining({
+      hostId: "desktop", method: "antigravityLogin", input,
+    }));
+  } finally {
+    await host.harness.dispose();
+  }
+});
 
 describe("the ACP plugin's registrations", () => {
   it("registers every shipped agent, and a configured one beside them", async () => {
