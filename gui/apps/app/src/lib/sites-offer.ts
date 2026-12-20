@@ -79,5 +79,5 @@ export function useSitesOffer() {
   const has = asks && data === true;
   // While the app starts, the last check answers, so the row is there from the first frame.
   const starting = plugins === undefined || account === undefined;
-  return { has, listed: has || (starting && saved?.has === true), check, turnOn, turningOn, setTurningOn };
+  return { asks, has, listed: has || (starting && saved?.has === true), check, turnOn, turningOn, setTurningOn };
 }

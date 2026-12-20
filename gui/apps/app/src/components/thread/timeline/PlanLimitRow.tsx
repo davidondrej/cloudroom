@@ -238,7 +238,7 @@ export function PlanLimitRow({
     try {
       const result = await checkUncensoredGate();
       if (uncensoredGenRef.current !== gen) return;
-      // When the check can't reach the Mac, let the server enforce the gate.
+      // If the check fails (e.g. transient outage), let the server enforce the gate.
       if (result === "ready" || result.kind === "error") {
         switchTo(agent);
         return;

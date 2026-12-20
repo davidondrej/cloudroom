@@ -384,8 +384,7 @@ function activityIntentTitle(
     ],
     decorations,
     "default",
-    // Only the host knows where `~` is.
-    intent.type === "read" && intent.path && !intent.path.startsWith("~")
+    intent.type === "read" && intent.path
       ? { kind: "open-file", path: intent.path, cwd: row.workKind === "command" ? row.cwd : null }
       : null,
   );

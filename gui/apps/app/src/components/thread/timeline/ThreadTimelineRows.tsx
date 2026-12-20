@@ -13,6 +13,7 @@ import {
 import type { CSSProperties, ReactNode } from "react";
 import { useComposedRefs } from "@/hooks/useComposedRefs";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
+import { useIsCloudThread } from "@/hooks/queries/thread-queries";
 import { localPages } from "@/lib/loopback-hostname";
 import { useSlowRenderSpan } from "@/lib/perf";
 import { useQueryClient } from "@tanstack/react-query";
@@ -86,6 +87,7 @@ import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
 import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
+import { GpuOffer } from "./GpuOffer.js";
 import { GoogleVerifyRow, isGoogleVerifyRow } from "./GoogleVerifyRow.js";
 import {
   ProviderCliProblemRow,
@@ -862,17 +864,18 @@ function findLastConversationRowId(
   return lastRowId;
 }
 
-/** The newest reply with links to localhost pages. */
+/** The newest reply with links to localhost pages. Those of a Cloud thread are its sandbox's preview links. */
 function findLocalPages(
   rows: readonly ThreadTimelineViewRow[],
+  cloud: boolean | undefined,
 ): { rowId: string; threadId: string; pages: string[] } | null {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index]!;
     if (row.kind === "turn" && row.children !== null) {
-      const found = findLocalPages(row.children);
+      const found = findLocalPages(row.children, cloud);
       if (found) return found;
     } else if (row.kind === "conversation" && row.role === "assistant") {
-      const pages = localPages(row.text);
+      const pages = localPages(row.text, cloud);
       if (pages.length > 0) return { rowId: row.id, threadId: row.threadId, pages };
     }
   }
@@ -1346,7 +1349,7 @@ function TimelineUnreadDivider({
       data-testid="thread-unread-divider"
     >
       <span className="shrink-0">New</span>
-      <span className="h-px min-w-0 flex-1 bg-border" aria-hidden />
+      <span className="h-px min-w-0 flex-1 bg-timeline-accent" aria-hidden />
     </div>
   );
 }
@@ -2120,6 +2123,27 @@ function TimelineExpandableRowView({
           : undefined
       }
       title={title}
+      titleContent={
+        row.kind === "work" &&
+        row.workKind === "command" &&
+        row.status === "pending" &&
+        row.approvalStatus !== "waiting_for_approval" ? (
+          <>
+            <TimelineTitleView
+              title={title}
+              onTitleAction={onTitleAction}
+              resolveSegmentLinkHref={resolveSegmentLinkHref}
+            />
+            <GpuOffer
+              threadId={row.threadId}
+              itemId={row.callId}
+              command={row.command}
+              startedAt={row.startedAt}
+              className="ml-0.5"
+            />
+          </>
+        ) : undefined
+      }
       summaryClassName={pastRowDimClassName({
         activeLatestBundleId,
         row,
@@ -2699,7 +2723,8 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLastConversationRowId(rows),
     [rows],
   );
-  const newestLocalPages = useMemo(() => findLocalPages(rows), [rows]);
+  const cloud = useIsCloudThread(props.threadId);
+  const newestLocalPages = useMemo(() => findLocalPages(rows, cloud), [rows, cloud]);
   const latestActionableUserMessageId = useMemo(
     () =>
       findLastActionableUserMessageId(

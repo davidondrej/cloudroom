@@ -444,7 +444,7 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .and_then(Value::as_str)
             .is_some_and(|q| !q.is_empty())
         {
-            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.76.7).
+            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.77.1).
             read.remove("since");
         }
         wants_shot = read

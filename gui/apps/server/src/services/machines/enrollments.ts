@@ -1,8 +1,7 @@
 import { isHostCleanupAllowed } from "../hosts/cleanup-context.js";
-import { defaultKeyHasher } from "@better-auth/api-key";
 import { getMachineProvider } from "../plugins/plugin-machine-provider-registry.js";
 import { setTimeout as delay } from "node:timers/promises";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt } from "drizzle-orm";
 import {
   authApiKeys,
   getHost,
@@ -13,6 +12,8 @@ import type { ServerAccessGrant } from "@cloudroom/plugin-sdk";
 import {
   DAEMON_ENROLL_CONFIG_ID,
   DAEMON_HOST_CONFIG_ID,
+  hashMachineAuthKey,
+  metadataHasHostId,
   type MachineAuthService,
 } from "../machine-auth.js";
 import { runSerialized } from "../lib/async-deduper.js";
@@ -78,7 +79,7 @@ export function createMachineEnrollmentService(
           and(
             eq(authApiKeys.configId, DAEMON_HOST_CONFIG_ID),
             eq(authApiKeys.enabled, true),
-            sql`json_extract(${authApiKeys.metadata}, '$.hostId') = ${hostId}`,
+            metadataHasHostId(hostId),
           ),
         )
         .limit(1)
@@ -86,12 +87,12 @@ export function createMachineEnrollmentService(
     );
   }
 
-  async function hasUnusedEnrollmentCredential(
+  function hasUnusedEnrollmentCredential(
     hostId: string,
     credential: string,
     now: number,
-  ): Promise<boolean> {
-    const hashedCredential = await defaultKeyHasher(credential);
+  ): boolean {
+    const hashedCredential = hashMachineAuthKey(credential);
     return (
       deps.db
         .select({ id: authApiKeys.id })
@@ -101,9 +102,9 @@ export function createMachineEnrollmentService(
             eq(authApiKeys.configId, DAEMON_ENROLL_CONFIG_ID),
             eq(authApiKeys.key, hashedCredential),
             eq(authApiKeys.enabled, true),
-            gt(authApiKeys.remaining, 0),
+            eq(authApiKeys.remaining, 1),
             gt(authApiKeys.expiresAt, new Date(now)),
-            sql`json_extract(${authApiKeys.metadata}, '$.hostId') = ${hostId}`,
+            metadataHasHostId(hostId),
           ),
         )
         .limit(1)
@@ -235,11 +236,7 @@ export function createMachineEnrollmentService(
       return null;
     const bootstrap = entry.bootstrap;
     if (
-      !(await hasUnusedEnrollmentCredential(
-        host.id,
-        bootstrap.credential,
-        Date.now(),
-      ))
+      !hasUnusedEnrollmentCredential(host.id, bootstrap.credential, Date.now())
     )
       return null;
     if (pending.get(request.hostId) !== entry) return null;

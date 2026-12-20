@@ -203,6 +203,15 @@ async function resolveCandidates(
 ): Promise<FirstAgentModelCandidate[]> {
   const { providerId, inCloud, cloud, localHostId, agyCatalog } = args;
   if (inCloud) {
+    if (providerId === CLOUDROOM_AGENT_ID) {
+      return [
+        {
+          model: "cloudroom/cloudroom-agent",
+          isDefault: true,
+          reasoningLevels: ["low", "medium", "high"],
+        },
+      ];
+    }
     if (providerId === "acp-antigravity" && !cloud?.selfHosted && agyCatalog) {
       const models = antigravityCloudModels(agyCatalog, PREFERRED_REASONING);
       if (models.length > 0) {
@@ -312,10 +321,11 @@ export function useStartFirstAgent() {
                 : true;
         // Local first: the prompt asks about "my projects and work on this device", and only an agent on this
         // computer can always read it (a Cloud agent can't on Windows). Cloud is for when it isn't ready here.
-        const localIsReady = localProviders.some(
-          (provider) =>
-            provider.providerId === providerId && provider.status === "ready",
-        );
+        const localIsReady =
+          localProviders.some(
+            (provider) =>
+              provider.providerId === providerId && provider.status === "ready",
+          ) && !(providerId === CLOUDROOM_AGENT_ID && cloud?.cloudLimit?.kind === "credits");
         let inCloud =
           !localIsReady &&
           cloud?.ready === true &&

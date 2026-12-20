@@ -57,6 +57,9 @@ function WhoToggle({ value, disabled, onChange }: { value: Who; disabled: boolea
   );
 }
 
+/** The button each chat's site was last changed from, so only its card opens when a publish fails. */
+const startedFrom = new Map<string, "pill" | "browser">();
+
 /**
  * Puts a localhost page online at `<name>.cloudroom.page` (docs/scopes/hosting-offering.md#publish-button): the built-in
  * browser's Publish button or, with `link`, a pill around that link in a reply. `link()` is the reply's own link, and
@@ -67,12 +70,16 @@ export function PublishSite({ threadId, url, pages = [], visible = true, link }:
   const thread = useThread(threadId).data;
   const account = useCloudroomAccount().data;
   // A sandbox's preview link belongs to its Cloud thread, and any other localhost page to a Local one. The native app may show no price.
-  if (!thread || thread.archivedAt !== null || !account || (account.selfHosted && !account.account) || (link && inNativeApp()) || (thread.executionTarget === "cloud") !== isCloudPreviewUrl(url)) return link?.();
-  return <PublishButton key={thread.id} thread={thread} url={url} pages={pages.filter((page) => isCloudPreviewUrl(page) === isCloudPreviewUrl(url))} visible={visible} link={link} signedIn={account.account !== null} free={account.plan === "free"} />;
+  const off = !thread || thread.archivedAt !== null || !account || (account.selfHosted && !account.account) || (link && inNativeApp()) || (thread.executionTarget === "cloud") !== isCloudPreviewUrl(url);
+  // Every reply can build or change the site, so its pages are looked at again after each one.
+  const found = useQuery({ queryKey: ["cloudroom-publishable", threadId, pages, thread?.latestAttentionAt], enabled: !off && pages.length > 0 && thread.runtime.displayStatus === "idle", staleTime: Infinity, placeholderData: (last) => last, queryFn: () => sdk.cloudroom.publishable(threadId, pages) }).data;
+  // Only the page that can go online gets a button. While that isn't known, a page that is alone does: its site may be online.
+  if (off || (link && (found ? found.url !== url : found === false || pages.length > 1))) return link?.();
+  return <PublishButton key={thread.id} thread={thread} url={url} needsBuild={found ? found.needsBuild : undefined} visible={visible} link={link} signedIn={account.account !== null} free={account.plan === "free"} />;
 }
 
-function PublishButton({ thread, url, pages, visible, link, signedIn, free }: { thread: ThreadResponse; url: string; pages: string[]; visible: boolean; link?: (to?: string) => ReactNode; signedIn: boolean; free: boolean }) {
-  const client = useQueryClient();
+function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free }: { thread: ThreadResponse; url: string; needsBuild?: boolean; visible: boolean; link?: (to?: string) => ReactNode; signedIn: boolean; free: boolean }) {
+  const client = useQueryClient(), from = link ? "pill" : "browser";
   const [open, setOpen] = useState(false);
   const shown = open && visible;
   useBrowserDimmingOverlay(shown);
@@ -97,7 +104,7 @@ function PublishButton({ thread, url, pages, visible, link, signedIn, free }: { 
       return sdk.cloudroom.threadPublish(thread.id);
     },
     // A read from before the change would put the old state back.
-    onMutate: () => client.cancelQueries({ queryKey }),
+    onMutate: () => { startedFrom.set(thread.id, from); return client.cancelQueries({ queryKey }); },
     onSuccess: (value, { action }) => {
       client.setQueryData(queryKey, value);
       if (action === "delete") client.setQueryData<HostedSite[]>(hostedSitesQuery.queryKey, (all) => all?.filter((one) => one.slug !== slug));
@@ -107,22 +114,21 @@ function PublishButton({ thread, url, pages, visible, link, signedIn, free }: { 
   });
   const step = state?.step ?? null, failed = state?.error ?? null;
   const main = useRef<HTMLButtonElement>(null);
+  const oneClick = useOneClick({ thread, needsBuild, signedIn, state, publish: change.mutate, openCard: () => setOpen(true) });
+  const [again, setAgain] = useState(false);
   const wasBusy = useRef(false);
   // A publish that fails after its card was closed opens it again.
   useEffect(() => {
-    if (wasBusy.current && step === null) {
+    if (wasBusy.current && step === null && !again && (startedFrom.get(thread.id) ?? from) === from) {
       if (failed) setOpen(true);
       else refreshSites(client);
     }
     wasBusy.current = step !== null;
-  }, [step, failed, client]);
-
-  const oneClick = useOneClick({ thread, url, pages, signedIn, state, publish: change.mutate, openCard: () => setOpen(true) });
-  const [again, setAgain] = useState(false);
+  }, [step, failed, client, again, from, thread.id]);
   if (!state || again) return link?.();
   const { site } = state;
   const publishing = step !== null || oneClick.busy || (change.isPending && change.variables.action === "publish");
-  if (link && !shown && !(site || publishing ? oneClick.mine : oneClick.offered)) return link();
+  if (link && !shown && !site && !publishing && !oneClick.offered) return link();
   const update = () => { if (site) change.mutate({ action: "publish", slug: site.slug }); };
   const online = site !== null && site.status !== "paused" && site.status !== "killed";
   const due = site !== null && state.behind && signedIn && thread.runtime.displayStatus === "idle";
@@ -177,16 +183,12 @@ const message = (id: string, text: string) => ({ id, input: [{ type: "text" as c
 const counted = new Set<string>();
 
 /** The pill's Publish or Update, in one click. A new site goes to a new address and only its user can open it. When that
- *  isn't clear, or a touch screen can't show the price first, it opens the card. `mine`: the pill is for this page. */
-function useOneClick({ thread, url, pages, signedIn, state, publish, openCard }: { thread: ThreadResponse; url: string; pages: string[]; signedIn: boolean; state?: ThreadPublish; publish: (input: Change) => void; openCard: () => void }) {
+ *  isn't clear, or a touch screen can't show the price first, it opens the card. `needsBuild`: known once the page can go online. */
+function useOneClick({ thread, needsBuild, signedIn, state, publish, openCard }: { thread: ThreadResponse; needsBuild?: boolean; signedIn: boolean; state?: ThreadPublish; publish: (input: Change) => void; openCard: () => void }) {
   const client = useQueryClient(), send = useSendThreadMessage(), touch = usePointerCoarse();
   const { id, latestAttentionAt } = thread, idle = thread.runtime.displayStatus === "idle", cloud = thread.executionTarget === "cloud";
   const used = cloud ? "cloud_sandbox" : "local", site = state?.site;
-  // Every reply can build or change the site, so it is looked at again after each one.
-  const found = useQuery({ queryKey: ["cloudroom-publishable", id, pages, latestAttentionAt], enabled: pages.length > 0 && idle, staleTime: Infinity, placeholderData: (last) => last, queryFn: () => sdk.cloudroom.publishable(id, pages) }).data;
-  // Not known yet, or not now: a site that is online keeps its pill only where the reply has no other page.
-  const mine = found ? found.url === url : found !== false && pages.length === 1;
-  const offered = mine && idle && site === null && Boolean(found);
+  const offered = idle && site === null && needsBuild !== undefined;
   useEffect(() => {
     if (!offered || counted.has(id)) return;
     counted.add(id);
@@ -204,12 +206,12 @@ function useOneClick({ thread, url, pages, signedIn, state, publish, openCard }:
         const mine = signedIn && !touch ? await client.fetchQuery({ ...hostedSitesQuery, staleTime: 0 }).catch(() => null) : null;
         if (!mine || mine.some((one) => one.slug === slug && one.deployBytes > 0)) return openCard();
       }
-      if (cloud || !found || !found.needsBuild) return publish({ action: "publish", slug, public: site ? undefined : false });
+      if (cloud || !needsBuild) return publish({ action: "publish", slug, public: site ? undefined : false });
       await send.mutateAsync(message(id, askToPublish(slug, { live: site?.url })));
       setAsked(true);
     },
   });
-  return { mine, offered, busy: start.isPending || asked, start: () => start.mutate() };
+  return { offered, busy: start.isPending || asked, start: () => start.mutate() };
 }
 
 type CardProps = {
@@ -245,11 +247,11 @@ function SignInCard({ main, live }: Pick<CardProps, "main"> & { live: boolean })
 
 function PublishForm({ thread, free, publishing, step, change, state, main, close, sites }: CardProps & { sites: UseQueryResult<HostedSite[]> }) {
   const [typed, setTyped] = useState<string | null>(null);
-  const [picked, setPicked] = useState<boolean>();
+  const [picked, setPicked] = useState<ThreadPublish["form"]>();
   const slug = typed ?? state.form.slug;
   const replaces = sites.data?.find((one) => one.slug === slug && one.deployBytes > 0);
-  // Not picked: a site that is online keeps who can open it.
-  const open = picked ?? state.form.public;
+  // A site that is online keeps who can open it, unless that was picked at its own address.
+  const choice = picked ?? state.form, open = replaces && choice.slug !== slug ? undefined : choice.public;
   const who: Who = (open ?? replaces?.visibility === "public") ? "public" : "private";
   const upgrade = free && who === "public";
   useUpgradePromptViewed(upgrade ? "publish_site" : null);
@@ -274,8 +276,8 @@ function PublishForm({ thread, free, publishing, step, change, state, main, clos
         </label>
         {replaces && !publishing ? <p className="text-[11px] text-muted-foreground">Replaces the site you have at this address.</p> : null}
       </div>
-      <WhoToggle value={who} disabled={publishing} onChange={(next) => setPicked(next === "public")} />
-      <Trouble thread={thread} change={change} error={sites.isError ? { code: "", message: "Your sites could not be checked, so nothing can go online yet." } : slug === state.form.slug ? state.error : null} publishing={publishing} close={close} deploy={`room-cli deploy --name ${slug}${who === "public" ? " --public" : ""}`} onRetry={publish}>
+      <WhoToggle value={who} disabled={publishing} onChange={(next) => setPicked({ slug, public: next === "public" })} />
+      <Trouble thread={thread} change={change} error={sites.isError ? { code: "", message: "Your sites could not be checked, so nothing can go online yet." } : slug === state.form.slug ? state.error : null} publishing={publishing} close={close} deploy={`${who === "private" && replaces?.visibility === "public" ? `room-cli deploy private ${slug} && ` : ""}room-cli deploy --name ${slug}${who === "public" ? " --public" : ""}`} onRetry={publish}>
         {upgrade ? (
           <Button ref={main} type="submit" className={WHITE}>Upgrade to share it</Button>
         ) : (

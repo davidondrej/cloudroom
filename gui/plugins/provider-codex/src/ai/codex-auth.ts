@@ -206,18 +206,36 @@ function formatUnusableAuthMessage(
   }
 }
 
+// Codex reads this key only at the top level of config.toml.
+const KEYRING_STORE =
+  /^\s*(["']?)cli_auth_credentials_store\1\s*=\s*(["'])(keyring|auto)\2/m;
+
+/** config.toml keeps the login in the Keychain, so Codex writes no auth.json
+ *  (#114). Never reads the Keychain: that pops up a macOS password prompt. */
+async function keychainHint(authPath: string): Promise<string | null> {
+  const config = path.join(path.dirname(authPath), "config.toml");
+  const toml = await fs.readFile(config, "utf8").catch(() => "");
+  if (!KEYRING_STORE.test(toml.split(/^\s*\[/m)[0] ?? "")) return null;
+  const store = process.platform === "darwin" ? "Keychain" : "system keyring";
+  return `Codex keeps its login in the ${store}, where Cloudroom can't read it. Set \`cli_auth_credentials_store = "file"\` in ${config}. ${SIGN_IN_HINT}`;
+}
+
 export async function readCodexAuthCredentials(): Promise<CodexAuthCredentials> {
   const loaded = await readCodexAuthFile();
   switch (loaded.state) {
     case "ok":
       return loaded.credentials;
     case "missing":
-    case "unreadable":
+    case "unreadable": {
+      const hint =
+        loaded.state === "missing" ? await keychainHint(loaded.authPath) : null;
       throw new AiServiceFailure(
         "auth_required",
         "codex_auth_missing",
-        `Codex auth file not found at ${loaded.authPath}. ${SIGN_IN_HINT}`,
+        hint ??
+          `Codex auth file not found at ${loaded.authPath}. ${SIGN_IN_HINT}`,
       );
+    }
     case "malformed":
       throw new AiServiceFailure(
         "auth_required",

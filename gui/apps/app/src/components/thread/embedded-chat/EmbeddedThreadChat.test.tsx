@@ -259,6 +259,7 @@ vi.mock("@/hooks/queries/cloudroom-queries", () => ({
     isLoading: false,
   }),
   useCloudroomConnection: () => ({ data: undefined }),
+  useStoringAccount: () => null,
   useRetryCloudStart: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useSetCloudReasoning: () => ({
     mutate: mocks.setCloudReasoningMutate,

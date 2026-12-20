@@ -5,7 +5,9 @@ import { expect, it, vi } from "vitest";
 
 const clearDisk = vi.hoisted(() => vi.fn(async () => ({ freedBytes: 1e9 })));
 vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { clearDisk } } }));
-import { CloudDiskNotice } from "./CloudUsageLimitNotice";
+vi.mock("@/hooks/queries/cloudroom-queries", () => ({ useCloudroomAccount: () => ({}), useStoringAccount: () => undefined }));
+vi.mock("@/hooks/queries/thread-queries", () => ({ useThread: () => ({}) }));
+import { CloudDiskNotice } from "./CloudDiskNotice";
 
 it("asks before clearing while the agent works or after a clear, and a quick second click or a stale ask doesn't answer (#4169)", async () => {
   vi.useFakeTimers({ toFake: ["performance"] });
@@ -15,12 +17,13 @@ it("asks before clearing while the agent works or after a clear, and a quick sec
   vi.spyOn(client, "invalidateQueries").mockImplementation(() => new Promise((done) => { refreshed = done; refreshing.resolve(); }));
   const settle = async () => { await act(async () => { await refreshing.promise; }); refreshing = Promise.withResolvers<void>(); await act(async () => refreshed()); };
   const click = (name: RegExp, ms = 0) => act(async () => { vi.advanceTimersByTime(ms); fireEvent.click(screen.getByRole("button", { name })); });
-  const pill = (paused: boolean) => <QueryClientProvider client={client}><CloudDiskNotice threadId="thr_1" disk={{ paused, reason: "disk_capacity", usedBytes: 45e9, totalBytes: 50e9 }} /></QueryClientProvider>;
-  const show = (paused: boolean) => render(pill(paused));
+  // Both places are always there, and the notice shows in one: a low disk above the composer, a full one in the chat.
+  const notice = (paused: boolean) => <QueryClientProvider client={client}>{[false, true].map((chat) => <CloudDiskNotice key={String(chat)} chat={chat} threadId="thr_1" disk={{ paused, reason: "disk_capacity", usedBytes: 45e9, totalBytes: 50e9 }} />)}</QueryClientProvider>;
+  const show = (paused: boolean) => render(notice(paused));
   const first = show(false);
   await click(/Clear caches/);
-  first.rerender(pill(true)); // low → full → low while the pill stays open: the old ask doesn't count
-  first.rerender(pill(false));
+  first.rerender(notice(true)); // low → full → low while the thread stays open: the old ask doesn't count
+  first.rerender(notice(false));
   await click(/Clear caches/, 600);
   expect(clearDisk).not.toHaveBeenCalled();
   await click(/node_modules/, 70); // a quick second click

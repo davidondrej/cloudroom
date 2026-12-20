@@ -1619,12 +1619,16 @@ function MarkdownRenderedImage({
   const { setExpandedImage } = useContext(RuntimeContext);
   const imageUrl = typeof src === "string" ? src : "";
   const cachedDims = imageUrl ? getImageDimensions(imageUrl) : null;
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(() =>
-    cachedDims !== null ? imageUrl : null,
-  );
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   if (!imageUrl) return null;
 
-  const loading = loadedUrl !== imageUrl && cachedDims === null;
+  const decoded = loadedUrl === imageUrl;
+  const loading = !decoded && cachedDims === null;
+  const reserveCached =
+    !decoded &&
+    cachedDims !== null &&
+    imageAttributes.width === undefined &&
+    imageAttributes.height === undefined;
   const markLoaded = (element: HTMLImageElement | null) => {
     if (element && element.naturalWidth > 0 && element.naturalHeight > 0) {
       rememberImageDimensions(
@@ -1638,8 +1642,16 @@ function MarkdownRenderedImage({
   const img = (
     <img
       {...imageAttributes}
-      width={imageAttributes.width ?? cachedDims?.width}
-      height={imageAttributes.height ?? cachedDims?.height}
+      width={reserveCached ? cachedDims.width : imageAttributes.width}
+      height={reserveCached ? cachedDims.height : imageAttributes.height}
+      style={
+        reserveCached
+          ? {
+              ...imageAttributes.style,
+              aspectRatio: `${cachedDims.width} / ${cachedDims.height}`,
+            }
+          : imageAttributes.style
+      }
       ref={(element) => {
         if (element?.complete && element.naturalWidth > 0) {
           markLoaded(element);
@@ -1652,7 +1664,9 @@ function MarkdownRenderedImage({
       className={
         loading
           ? "absolute inset-0 size-full opacity-0"
-          : "my-2 h-auto w-auto max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
+          : reserveCached
+            ? "my-2 h-auto max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
+            : "my-2 max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
       }
       loading={cachedDims ? undefined : "lazy"}
       data-markdown-image=""

@@ -1,6 +1,14 @@
-import { expect, it, vi } from "vitest";
+import { cloudroomThreads, createThread, events } from "@cloudroom/db";
+import { eq } from "drizzle-orm";
+import { afterEach, expect, it, vi } from "vitest";
+import type { SessionRecord } from "../../src/services/cloudroom/client.js";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { projectRecords } from "../../src/services/cloudroom/events.js";
+import { acceptGpuOffer, gpuOffer } from "../../src/services/cloudroom/gpu-offer.js";
 import { GpuApprovals } from "../../src/services/cloudroom/gpu.js";
 import type { PluginInteractionResult } from "../../src/services/interactions/pending-interactions.js";
+import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
+import { createTestAppHarness, type TestAppHarness } from "../helpers/test-app.js";
 
 // The GPU approval card (docs/scopes/gpus.md). A Cloud agent controls its sandbox, so Core's `gpu_request` record may
 // say anything: only its session ID counts, and the card and the limit the user approves come from the website.
@@ -126,4 +134,63 @@ it("shows a Cloud thread's sandbox resize card from the website and approves the
   expect(shown[1]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: { ...resizeCard.payload, error: "Turn still finishing" } }));
   expect(resizeCalls[1]).toEqual({ decide: { id, approve: true, target_vcpus: 8, target_memory_mib: 16384 } });
   expect(resizeCalls[3]).toEqual({ decide: { id, approve: true, target_vcpus: 8, target_memory_mib: 16384 } });
+});
+
+// The "50x faster on a GPU" chip on a slow command (docs/scopes/gpus.md, "Slow jobs offer a GPU").
+let app: TestAppHarness;
+afterEach(async () => { vi.restoreAllMocks(); await app?.cleanup(); });
+
+/** A busy Claude Code thread, written from the records its sandbox sends. `asked`: what the website gets to judge. */
+async function slowThread() {
+  app = await createTestAppHarness();
+  const { sandboxes } = cloudroom(app.deps), { project } = seedProjectWithSource(app.deps, { hostId: seedHostSession(app.deps).host.id });
+  const { id: threadId } = createThread(app.db, app.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "active" });
+  app.db.insert(cloudroomThreads).values({ threadId, coreUrl: `sandbox:${threadId}`, sessionId: "cr_1", startRequestId: "start", nativeId: "claude", model: "claude-opus-5-5", reasoning: "medium" }).run();
+  vi.spyOn(sandboxes, "currentPlan").mockReturnValue("pro");
+  const asked = vi.spyOn(sandboxes, "gpuOffer").mockResolvedValue({ offer: { label: "50x faster on a GPU", title: "Move it", note: "RTX 4090", start: ["start"], say: "Run this on the GPU instead.", tell: "Use {id}" } });
+  let sequence = 0, turn = "";
+  const record = (kind: string, data: object, native?: object) => projectRecords(app.db, threadId, [{ sequence: ++sequence, timestamp_ms: Date.now(), session_id: "cr_1", kind,
+    data: { harness: "claude-code", request_id: turn, item_id: `${sequence}`, ...data }, ...(native ? { native: JSON.stringify(native) } : {}) } as SessionRecord]);
+  return {
+    threadId, sandboxes, asked,
+    turn() { turn = `turn-${sequence}`; record("receipt", { command: "prompt", state: "accepted", input: { text: "Go" } }); record("state", { state: "starting_turn" }); record("state", { state: "running" }); },
+    say: (text: string) => record("item_completed", { item_type: "text", text }),
+    /** Starts a command, in the background when it has a name. Returns what the chip asks with. */
+    run(command: string, name?: string) {
+      record("item_started", { item_type: "tool_use", tool_name: "Bash", input: { command, ...(name ? { description: name, run_in_background: true } : {}) } });
+      if (!name) return { threadId, itemId: `${turn}:${sequence}`, command };
+      record("native_event", { type: "system" }, { type: "system", subtype: "task_started", task_type: "local_bash", task_id: "job", description: name });
+      return { threadId, itemId: "task:job", command: name };
+    },
+  };
+}
+
+it("judges a slow command by its own turn's words, never by older ones", async () => {
+  const { threadId, turn, say, run, asked } = await slowThread();
+  turn(); say("Done. All 240 frames are rendered.");
+  turn(); expect(await gpuOffer(app.deps, run("python run.py"))).toBeNull();
+  say("Training the classifier."); expect(await gpuOffer(app.deps, run("python main.py"))).toMatchObject({ label: "50x faster on a GPU" });
+  expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "python main.py", said: "Training the classifier." }]]);
+});
+
+it("judges a background job by its real command, not only by the agent's name for it", async () => {
+  const { threadId, turn, say, run, asked } = await slowThread();
+  turn(); say("On it."); const job = run("whisper talk.mp3", "Write down the interview");
+  say("It runs in the background, so I'll write the README."); await gpuOffer(app.deps, job);
+  expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "whisper talk.mp3", said: "On it.\nWrite down the interview" }]]);
+});
+
+it.each(["card", "approved budget"])("stops the GPU and says why when the agent can't be reached (%s)", async (approval) => {
+  const { turn, run, sandboxes } = await slowThread(), card = approval === "card", calls: unknown[] = [];
+  turn(); const job = run("blender -b a.blend -a"); await gpuOffer(app.deps, job);
+  vi.spyOn(sandboxes, "gpu").mockImplementation(async ({ argv, decide }) => {
+    calls.push(argv ?? "approve");
+    return decide ? { status: "starting" } : { output: "", exit_code: 0, next: { argv: ["wait", id] }, ...(card ? { approval: { id, title: "Use a GPU?", payload: { max_credits: 1 } } } : {}) };
+  });
+  vi.spyOn(app.deps.pendingInteractions, "requestPluginInteraction").mockResolvedValue({ outcome: "submitted", value: { approve: true } });
+  vi.spyOn(cloudroom(app.deps), "control").mockRejectedValue(new Error("offline"));
+  const problem = "Your agent couldn't be reached, so the GPU was stopped. Send it a message to go on.", click = acceptGpuOffer(app.deps, job);
+  if (card) await click; else await expect(click).rejects.toThrow(problem);
+  if (card) await vi.waitFor(() => expect(app.db.select().from(events).where(eq(events.type, "system/error")).all().map((row) => JSON.parse(row.data).detail)).toEqual([problem]));
+  expect(calls).toEqual([["start"], ...(card ? ["approve"] : []), ["stop", id]]);
 });

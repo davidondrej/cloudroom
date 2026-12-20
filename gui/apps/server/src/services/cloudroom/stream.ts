@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { reasoningLevelSchema, type Thread, type ThreadEventType } from "@cloudroom/domain";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError, type Session, type SessionRecord } from "./client.js";
@@ -185,18 +186,22 @@ export class CloudStream {
     if (state !== "awake" || tries >= 5) { const s = this.rt.peek(threadId); if (s) s.cutOffTries = undefined; }
   }
 
-  /** The disk pill from Core's own measurement: a full disk shows it, a disk with space clears it. A refusal alone never
-   *  does, because older Cores also refuse uploads as "storage unsafe" while a sandbox stops. */
-  measureDisk(threadId: string, client: CloudroomClient): void {
-    this.rt.storage(client).then((storage) => {
-      if (!storage?.enabled) return;
-      const entry = this.rt.state(threadId);
-      if (storage.level === "normal") entry.disk = undefined;
-      else if (storage.level === "blocked" && storage.reason === "disk_capacity" && storage.workspace_total_bytes !== null && storage.workspace_available_bytes !== null) {
-        entry.disk = { paused: true, reason: "disk_capacity", usedBytes: storage.workspace_total_bytes - storage.workspace_available_bytes, totalBytes: storage.workspace_total_bytes };
-      } else return;
-      this.rt.notify(threadId);
-    }, () => {});
+  /** The disk notice from Core's own measurement: a low or full disk shows it, a disk with space clears it. A refusal alone
+   *  never does, because older Cores also refuse uploads as "storage unsafe" while a sandbox stops. Core measures once a
+   *  second and answers with its last reading, so once files left the disk (`freed`) this waits for the next one: with its
+   *  agent asleep, no record would correct an old one. */
+  async measureDisk(threadId: string, client: CloudroomClient, freed = false): Promise<void> {
+    const read = () => this.rt.storage(client).catch(() => null), until = Date.now() + 6_000;
+    let storage = await read();
+    const old = storage?.sampled_at;
+    while (freed && storage?.sampled_at === old && Date.now() < until) { await sleep(500); storage = await read(); }
+    if (!storage?.enabled) return;
+    const entry = this.rt.state(threadId);
+    if (storage.level === "normal") entry.disk = undefined;
+    else if (storage.reason === "disk_capacity" && storage.workspace_total_bytes !== null && storage.workspace_available_bytes !== null) {
+      entry.disk = { paused: storage.level === "blocked", reason: "disk_capacity", usedBytes: storage.workspace_total_bytes - storage.workspace_available_bytes, totalBytes: storage.workspace_total_bytes };
+    } else return;
+    this.rt.notify(threadId);
   }
 
   /** Records only say paused or not, so each one also reads the disk size for the card's meter. */

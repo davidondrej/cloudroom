@@ -53,6 +53,9 @@ export const UNCENSORED_DEEPSEEK_1214: Agent = {
   reasoningLevel: "high",
 };
 
+const isAndroidApp = () =>
+  (globalThis as { cloudroomNative?: { platform?: string } }).cloudroomNative?.platform === "android";
+
 // Cloud logins belong to the account. Local readiness belongs to the actual execution host.
 export async function readyAgents(
   sdk: Sdk, cloud: boolean, routing: { hostId?: string; environmentId?: string } = {},
@@ -61,10 +64,13 @@ export async function readyAgents(
   if (cloud) {
     const { connected } = await readCloud();
     if (!Array.isArray(connected)) throw new Error("Couldn’t check Cloud logins. Try again.");
-    return new Set(connected);
+    const ready = new Set(connected);
+    if (isAndroidApp()) ready.delete("uncensored");
+    return ready;
   }
   const { providers } = await sdk.system.providerStates({ ...routing, signal: AbortSignal.timeout(10_000) });
   const ready = new Set(providers.filter(p => p.status === "ready").map(p => p.providerId));
+  if (isAndroidApp()) ready.delete("uncensored");
   // Local Uncensored registers a Pi bridge before the user upgrades or confirms the 18+ notice, so verify eligibility.
   if (ready.has("uncensored")) {
     const status = await sdk.cloudroom.uncensored?.().catch(() => null);
@@ -75,7 +81,7 @@ export async function readyAgents(
 
 function usable(ready: ReadonlySet<string>, agent: TemplateAgent, allowUncensored = false) {
   if (!ready.has(agent.providerId) || agent.providerId === "cloudroom-agent") return false;
-  if (agent.providerId === "uncensored") return allowUncensored;
+  if (agent.providerId === "uncensored") return allowUncensored && !isAndroidApp();
   return agent.providerId !== "pi" || /^(?!(?:uncensored|cloudroom)\/)[^/]+\/.+/u.test(agent.model);
 }
 
@@ -91,7 +97,7 @@ export function agentFor(template: Agent, ready: ReadonlySet<string>, defaults: 
     { providerId: "acp-cursor", model: "acp-default" },
     UNCENSORED_DEEPSEEK_1214,
   ];
-  const other = candidates.find(a => ready.has(a.providerId));
+  const other = candidates.find(a => ready.has(a.providerId) && (a.providerId !== "uncensored" || !isAndroidApp()));
   return other ? { ...other, reasoningLevel: other.reasoningLevel ?? "high" } : null;
 }
 

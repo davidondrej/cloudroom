@@ -3,6 +3,7 @@ import type { TimelineWorkflowWorkRow } from "@cloudroom/server-contract";
 import { durationToCompactString } from "@cloudroom/thread-view";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { GpuOffer } from "./GpuOffer";
 import { LiveDurationText } from "./LiveDurationText";
 
 const STATUS_LABEL = {
@@ -55,6 +56,15 @@ export function BackgroundCommandBubble({
       >
         {name}
       </span>
+      {waiting ? (
+        <GpuOffer
+          threadId={row.threadId}
+          itemId={row.itemId}
+          command={rawName}
+          startedAt={row.startedAt}
+          className="-my-0.5"
+        />
+      ) : null}
       <span
         className={cn(
           "mx-1 min-w-6 flex-1",

@@ -46,9 +46,11 @@ function isModelAlias(id: string): boolean {
 function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
   const canonicalId = toCanonicalPiModelId(model.provider, model.id);
   const supportedReasoningEfforts = getPiReasoningEfforts(model);
+  // Uncensored's models have no Medium, and its catalog starts them all on High (web/lib/uncensored-models.ts).
+  const preferredEffort = model.provider === "uncensored" ? "high" : "medium";
   const defaultReasoningEffort =
     supportedReasoningEfforts.find(
-      ({ reasoningEffort }) => reasoningEffort === "medium",
+      ({ reasoningEffort }) => reasoningEffort === preferredEffort,
     )?.reasoningEffort ??
     supportedReasoningEfforts.find(
       ({ reasoningEffort }) => reasoningEffort !== "none",

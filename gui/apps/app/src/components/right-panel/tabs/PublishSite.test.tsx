@@ -19,8 +19,8 @@ const url = "http://localhost:5173/", { hosting, threadPublish, publishPage, pub
 const idle = { step: null, error: null, site: null, behind: false, form: { slug: "acme" } };
 const live = { slug: "acme", url: "https://acme.cloudroom.page", visibility: "public", status: "active", deployBytes: 9 } as const;
 /** The card of a chat with no site yet, whose project has one at `acme`. */
-async function openCard() {
-  threadPublish.mockResolvedValue(idle);
+async function openCard(state: ThreadPublish = idle) {
+  threadPublish.mockResolvedValue(state);
   publishPage.mockResolvedValue({ ...idle, step: "building" });
   render(<PublishSite threadId="thr_1" url={url} visible />, { wrapper: createQueryClientTestHarness().wrapper });
   fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
@@ -49,6 +49,26 @@ it("says when it can't check what is online, and publishes nothing", async () =>
   expect([hosting.mock.calls.length, publishPage.mock.calls]).toEqual([2, []]);
 });
 
+it.each([
+  ["a public site stays public", false, null, "public", null, undefined],
+  ["a private site stays private", true, null, "private", null, undefined],
+  ["a public site stays public, even with the toggle clicked before", true, "Only you", "public", null, undefined],
+  ["a private site stays private, even with the toggle clicked before", false, "Anyone with the link", "private", null, undefined],
+  ["a site changes when picked at its own address", true, null, "public", "Only you", false],
+  ["a new address keeps the choice", true, null, null, null, true],
+])("after a failed publish of another address, %s", async (_, failed, before, visibility, after, sent) => {
+  hosting.mockResolvedValue({ sites: visibility ? [{ ...live, visibility }] : [] });
+  const card = await openCard({ ...idle, error: { code: "down", message: "Down" }, form: { slug: "first", public: failed } });
+  const radio = (name: string) => card.getByRole("radio", { name }), button = () => card.getByRole("button", { name: "Publish" });
+  if (before) fireEvent.click(radio(before));
+  fireEvent.change(card.getByLabelText("Site address"), { target: { value: "acme" } });
+  await waitFor(() => expect(button().getAttribute("aria-disabled")).toBe("false"));
+  if (after) fireEvent.click(radio(after));
+  expect(radio((sent ?? visibility === "public") ? "Anyone with the link" : "Only you").getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(button());
+  await waitFor(() => expect(publishPage.mock.calls).toEqual([["thr_1", { url, slug: "acme", public: sent }]]));
+});
+
 /** A reply with an API, the site twice, and an address in code. `needsBuild` undefined: none of them can be hosted. Null: that can't be told. */
 function renderReply(needsBuild?: boolean | null, sites: unknown[] = [], state: ThreadPublish = idle) {
   const content = "Try `curl http://localhost:3000`. The API is http://localhost:8787, the site is http://localhost:5173. Open http://localhost:5173/ now, or http://localhost:5173/?tab=2.";
@@ -60,16 +80,25 @@ function renderReply(needsBuild?: boolean | null, sites: unknown[] = [], state: 
   return () => screen.findByRole("button", { name: "Publish" });
 }
 
+const pills = () => [...document.querySelectorAll("[data-publish-pill]")].map((pill) => pill.textContent);
+
 it("puts a private site online from a reply's link in one click", async () => {
   fireEvent.click(await renderReply(false)());
   await waitFor(() => expect(publishPage.mock.calls).toEqual([["thr_1", { url: "http://localhost:5173", slug: "acme", public: false }]]));
   expect(publishable.mock.calls).toEqual([["thr_1", ["http://localhost:8787", "http://localhost:5173"]]]);
   // One pill, on the site's first link: not on the API's, nor again where the reply repeats the page.
-  const pills = () => [...document.querySelectorAll("[data-publish-pill]")].map((pill) => pill.textContent);
   await waitFor(() => expect(pills()).toEqual(["localhost:5173Publishing"]));
   threadPublish.mockResolvedValue({ ...idle, site: { ...live, visibility: "private", updatedAt: 1, local: false } });
   await waitFor(() => expect(pills()).toEqual(["acme.cloudroom.pageShare"]), { timeout: 3000 });
   expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["http://localhost:8787/", "https://acme.cloudroom.page", "http://localhost:5173/", "http://localhost:5173/?tab=2"]);
+});
+
+it("opens the site's own card when its publish fails, and leaves the other links alone", async () => {
+  fireEvent.click(await renderReply(false)());
+  await waitFor(() => expect(pills()).toEqual(["localhost:5173Publishing"]));
+  threadPublish.mockResolvedValue({ ...idle, error: { code: "site_upload_failed", message: "The files did not upload." } });
+  await within(await screen.findByRole("dialog", {}, { timeout: 3000 })).findByText("The files did not upload.");
+  expect(pills()).toEqual(["localhost:5173Publish"]);
 });
 
 it("asks the agent when a Local site needs a build, and asks the user before it replaces a site", async () => {

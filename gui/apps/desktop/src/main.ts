@@ -2330,21 +2330,28 @@ function handleBeforeQuit(event: Event): void {
 }
 
 async function finishQuit(): Promise<void> {
-  desktopBrowserBrokerClient?.stop();
-  desktopBrowserBroker?.dispose();
-  stopSystemConfigSync();
-  stopLocalAlertSync();
-  desktopUpdateService?.stop();
-  desktopAutoUpdateService?.stop();
-  idleInstall?.stop();
-  desktopBrowserViewManager?.destroyAll();
-  await desktopWindowFactory?.persistOpenWindows();
-  // The next launch tells these threads how long the quit stopped them. Never holds the quit up for more than 2 s.
-  if (process.platform === "darwin" && currentRuntime?.ownership === "spawned") {
-    const working = runningLocalThreadIds(currentRuntime.serverUrl).then((threads) => noteQuit(quitFile(), threads));
-    await Promise.race([working, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+  try {
+    desktopBrowserBrokerClient?.stop();
+    desktopBrowserBroker?.dispose();
+    stopSystemConfigSync();
+    stopLocalAlertSync();
+    desktopUpdateService?.stop();
+    desktopAutoUpdateService?.stop();
+    idleInstall?.stop();
+    desktopBrowserViewManager?.destroyAll();
+    await desktopWindowFactory?.persistOpenWindows().catch((error: unknown) => {
+      desktopLogger.warn(
+        `Could not save window state during quit: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+    // The next launch tells these threads how long the quit stopped them. Never holds the quit up for more than 2 s.
+    if (process.platform === "darwin" && currentRuntime?.ownership === "spawned") {
+      const working = runningLocalThreadIds(currentRuntime.serverUrl).then((threads) => noteQuit(quitFile(), threads));
+      await Promise.race([working, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+    }
+  } finally {
+    await stopOwnedRuntime();
   }
-  await stopOwnedRuntime();
 }
 
 const quitFile = () => join(app.getPath("userData"), "quit-with-agents.json");
@@ -3343,6 +3350,9 @@ async function runDesktopApp(): Promise<void> {
         };
         const runtimeUrl = currentRuntime?.serverUrl ?? null;
         if (!canQuitNow(runtimeUrl, retry)) event.preventDefault();
+      });
+      browserWindow.on("query-session-end", () => {
+        void desktopWindowFactory?.persistOpenWindows().catch(() => undefined);
       });
       browserWindow.on("session-end", allowQuitWithoutAsking);
     }

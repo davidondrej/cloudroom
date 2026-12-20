@@ -27,11 +27,13 @@ type SiteAction = "publish" | "public" | "private" | "delete";
 const findOnline = (slugs: string[], sites: HostedSite[]) =>
   slugs.flatMap((slug) => sites.find((site) => site.slug === slug && site.deployBytes > 0) ?? [])[0];
 
-/** Whether the Share menu or the browser's Publish button knows of a site from this chat that is online. Asks nothing. */
-export function useSharedSite(threadId: string): boolean {
-  const shared = useQuery<ThreadSite>({ queryKey: threadSiteKey(threadId), enabled: false }).data?.online.length;
-  const published = useThreadPublish(threadId, false).data?.site;
-  return Boolean(shared || published);
+/** Whether the site this chat put online still is. Only the website knows: a Cloud agent's delete never reaches this app.
+ *  `turn` changes after each reply, which can delete it, so each one is asked about once. Null until it answers. */
+export function useLiveSite(threadId: string, turn: number, enabled: boolean): boolean | null {
+  const saved = useThreadPublish(threadId, enabled), slug = saved.data?.site?.slug;
+  const { data: sites, isLoading } = useQuery({ ...hostedSitesQuery, queryKey: [...SITES, turn], enabled: enabled && slug !== undefined, staleTime: Infinity });
+  const site = enabled && slug && sites ? findOnline([slug], sites) : undefined;
+  return saved.isLoading || isLoading ? null : site !== undefined && site.status !== "paused" && site.status !== "killed";
 }
 
 /** What a mutation with this key is doing right now: its variables. `isPending` and `useIsMutating` stay stuck when it
@@ -55,7 +57,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
   const last = sites ? undefined : built?.online[0];
   const online: (Pick<HostedSite, "slug" | "url"> & Partial<HostedSite>) | undefined =
     built && sites ? findOnline(built.online, sites) : last ? { slug: last, url: `https://${last}.cloudroom.page` } : undefined;
-  const save = (slug: string, site?: HostedSite) => client.setQueryData<HostedSite[]>(SITES, (all = []) => [...(site ? [site] : []), ...all.filter((other) => other.slug !== slug)]);
+  const save = (slug: string, site?: HostedSite) => client.setQueriesData<HostedSite[]>({ queryKey: SITES }, (all = []) => [...(site ? [site] : []), ...all.filter((other) => other.slug !== slug)]);
 
   /** Publishes the site, or asks the agent to when it needs a build first. */
   const publish = async () => {

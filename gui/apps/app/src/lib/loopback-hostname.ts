@@ -57,11 +57,11 @@ export function isLocalOnlyUrl(url: string): boolean {
 }
 
 /** The localhost pages a reply names, in order. Not in code, where they aren't links, and only a root address: a site goes
- *  online whole. */
-export function localPages(text = ""): string[] {
+ *  online whole. `cloud`: only a sandbox's preview links, or only the others. */
+export function localPages(text = "", cloud?: boolean): string[] {
   if (!/(?:localhost|127\.0\.0\.1):\d/iu.test(text)) return [];
   const urls = text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, " ").match(/https?:\/\/(?:[\w-]+\.)*(?:localhost|127\.0\.0\.1):\d+(?!\d|\/?[?#][\w/]|\/[\w%@~-])/giu) ?? [];
-  return [...new Set(urls)].filter((url) => URL.canParse(url)).slice(0, 5);
+  return [...new Set(urls)].filter((url) => URL.canParse(url) && (cloud === undefined || isCloudPreviewUrl(url) === cloud)).slice(0, 5);
 }
 
 /** `room-cli preview` links (`p3000-1a2b3c4d.localhost`) open only on the paired computer (#141). */

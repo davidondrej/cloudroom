@@ -241,6 +241,7 @@ import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/T
 import { usePluginSlots } from "@/lib/plugin-slots";
 import { getFileExtension, isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
+import { CloudDiskNotice } from "@/components/CloudDiskNotice";
 import { CloudUsageLimitNotice } from "@/components/CloudUsageLimitNotice";
 import { PendingClaudeSignInRow } from "@/components/thread/timeline/AuthFailureRow";
 import { BackgroundCommandBubbles } from "@/components/thread/timeline/BackgroundCommandBubble";
@@ -302,6 +303,7 @@ import {
 import {
   asksHostIfFolder,
   isThreadHostFolder,
+  readRowFilePath,
   resolveThreadLocalFileLink,
   type ThreadLocalFileLinkResolution,
 } from "@/lib/thread-local-file-links";
@@ -1441,6 +1443,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   // thread, and this empty Cloud thread is archived so the message can't also run here at the reset. Stop can't cancel
   // a first message whose start Cloud refuses, so archiving is the guard; Unarchive brings it back.
   const waitsToStart = isCloudThread && !cloudThreadState.data?.sessionId && (cloudThreadState.data?.pendingDelivery ?? 0) > 0;
+  const fullDisk = isCloudThread && thread?.archivedAt === null && !cloudThreadState.data?.usageLimit && cloudThreadState.data?.disk?.paused ? cloudThreadState.data.disk : null;
   const runFirstMessageLocally = useCallback(() => {
     if (!thread) return;
     const text = displayedTimelineRows.find((row) => row.kind === "conversation" && row.role === "user")?.text ?? "";
@@ -2579,10 +2582,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             openSecondaryPanelDiffFile(action.path);
           };
         case "open-file": {
-          const path = resolveAbsoluteFilePath({
-            path: action.path,
-            rootPath: action.cwd || timelineWorkspaceRootPath,
-          });
+          const path = readRowFilePath(action.path, action.cwd || timelineWorkspaceRootPath);
           return path
             ? () => void handleOpenTimelineLocalFileLink({ lineRange: null, path })
             : null;
@@ -3427,6 +3427,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                 waitingCommands.length > 0 ||
                 chatCardInteraction ||
                 cloudThreadState.data?.usageLimit ||
+                fullDisk ||
                 (isCloudThread &&
                   thread.archivedAt === null &&
                   !thread.teleport &&
@@ -3448,6 +3449,17 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                         launchCap={cloudThreadState.data.launchCap}
                         onRunLocal={waitsToStart ? runFirstMessageLocally : undefined}
                         className="mt-1 px-2"
+                      />
+                    )}
+                    {fullDisk && (
+                      <CloudDiskNotice
+                        key={thread.id}
+                        chat
+                        threadId={thread.id}
+                        disk={fullDisk}
+                        awake={cloudThreadState.data?.awake}
+                        vps={cloudThreadState.data?.vps}
+                        messageWaits={(cloudThreadState.data?.pendingDelivery ?? 0) > 0}
                       />
                     )}
                     {isCloudThread &&
@@ -3516,6 +3528,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                     isRunningThreadRuntimeDisplayStatus(
                       thread.runtime.displayStatus,
                     ))) &&
+                !fullDisk &&
                 !isThreadTimelinePending,
               ongoingIndicatorLabel:
                 thread.runtime.displayStatus === "host-reconnecting"

@@ -1,5 +1,5 @@
 import { readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { COMPUTER, DIRECTOR_PLUGIN_ID, DIRECTOR_TELEPORT_MESSAGE, maskStoredShellEnvValues } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, DIRECTOR_TELEPORT_MESSAGE, isStoredFile, maskStoredShellEnvValues } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { BlockList } from "node:net";
@@ -750,7 +750,8 @@ class Teleport {
         for (const part of input)
           if (
             ["localImage", "localFile"].includes(part.type) &&
-            typeof part.path === "string"
+            typeof part.path === "string" &&
+            !isStoredFile(part)
           )
             attachments.add(
               isAbsolute(part.path)

@@ -295,6 +295,15 @@ export function useStoringAccount() {
     } }).data?.can;
 }
 
+/** Whether an account that can run Uncensored has no Cloud Credits left for it. A Free account that never had extra
+ *  credits can't run it at all, so it gets the unlock screen instead. Only reads what the app's other users of the account loaded. */
+export function useUncensoredOutOfCredits(): boolean {
+  return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
+    select: ({ plan, planUsage: usage }: CloudroomStatus) =>
+      Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits
+        && (plan !== "free" || (usage.extraCreditsTotal ?? 0) > 0)) }).data ?? false;
+}
+
 export const threadPublishKey = (threadId: string) => ["cloudroom-thread-publish", threadId];
 /** What a thread has online, and its page's publish while one runs (docs/scopes/hosting-offering.md#publish-button). */
 export function useThreadPublish(threadId: string, enabled = true) {

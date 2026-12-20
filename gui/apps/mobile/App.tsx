@@ -44,6 +44,9 @@ type Web = WebView<{}>;
 type Source = { uri: string; method?: string; body?: string; headers?: Record<string, string> };
 type Screen = { kind: "web" } | { kind: "sign-in"; error?: string } | { kind: "failed"; detail: string };
 
+const AI_CONSENT_TEXT =
+  "Your messages, files and photos go to the AI provider behind the agent you pick (Anthropic, OpenAI, Google, Venice AI, Abliterator, Silk Compute, Morph, or Cloudroom GPUs) to do the work. By continuing, you agree to send them.";
+
 const haptic = (kind: Haptic) => {
   if (kind === "selection") return Haptics.selectionAsync();
   if (kind === "success" || kind === "warning" || kind === "error") {
@@ -197,13 +200,15 @@ export default function App() {
     if (screen.kind !== "web") {
       canGoBack.current = false;
       hideSplash();
+    } else if (consent === false) {
+      hideSplash();
     }
     // Signed out: iOS takes no more alerts for the old account and clears the shown ones. The next sign-in registers again.
     if (screen.kind === "sign-in") {
       void Notifications.unregisterForNotificationsAsync().catch(() => undefined);
       void Notifications.dismissAllNotificationsAsync().catch(() => undefined);
     }
-  }, [screen.kind]);
+  }, [consent, screen.kind]);
 
   useEffect(() => {
     void hasConsent().then(setConsent);
@@ -351,15 +356,26 @@ export default function App() {
           onRenderProcessGone={() => load({ uri: `${APP}/` })}
         />
       )}
+      {screen.kind === "web" && consent === false && (
+        <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: dark ? "#000000" : "#ffffff" }]}>
+          <Text style={[styles.title, { color: colors.fg }]}>AI data sharing</Text>
+          <Text style={[styles.small, { color: colors.muted }]}>{AI_CONSENT_TEXT}</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void giveConsent().catch(() => undefined).then(() => setConsent(true))}
+            style={[styles.button, { backgroundColor: colors.button }]}
+          >
+            <Text style={[styles.buttonText, { color: colors.buttonText }]}>Agree and continue</Text>
+          </Pressable>
+        </View>
+      )}
       {screen.kind === "sign-in" && (
         <View style={styles.center}>
           <Text style={[styles.title, { color: colors.fg }]}>Cloudroom</Text>
           <Text style={[styles.body, { color: colors.muted }]}>Sign in with the account you use on your Mac.</Text>
           {screen.error && <Text style={[styles.body, styles.error]}>{screen.error}</Text>}
           {consent === false && (
-            <Text style={[styles.small, { color: colors.muted }]}>
-              Your messages, files and photos go to the AI agent you pick (Anthropic&apos;s Claude or OpenAI&apos;s Codex) to do the work. By continuing, you agree to send them.
-            </Text>
+            <Text style={[styles.small, { color: colors.muted }]}>{AI_CONSENT_TEXT}</Text>
           )}
           <Pressable accessibilityRole="button" disabled={working || consent === null} onPress={() => void startSignIn()} style={[styles.button, { backgroundColor: colors.button, opacity: working ? 0.5 : 1 }]}>
             {working ? <ActivityIndicator color={colors.buttonText} /> : <Text style={[styles.buttonText, { color: colors.buttonText }]}>{consent === false ? "Agree and sign in" : "Sign in"}</Text>}

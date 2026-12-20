@@ -16,7 +16,8 @@ import { cloudGitResponse } from "./git.js";
 import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
 import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
 import { publishable, publishSchema, publishState, startPublish } from "./publish-site.js";
-import { savePathSchema, saveState, startSave } from "./save-file.js";
+import { movableFile, savePathSchema, saveState, startSave } from "./save-file.js";
+import { sendStoredFilePart, startStoredFile } from "./stored-files.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
@@ -79,6 +80,7 @@ import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
 import { projectSuggestion } from "./project-nudge.js";
+import { acceptGpuOffer, gpuOffer } from "./gpu-offer.js";
 import { promptSuggestion, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
 import { startsAgentsByHand } from "../system/agent-starts.js";
@@ -125,7 +127,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   startClaudeVersionSync(deps, () => cloudroom(deps).teleportClient());
   startAutoDeleteSync(deps);
   const localOnly: MiddlewareHandler = async (context, next) => {
-    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    // JSON keeps out another site's plain form post. A PUT can't be one, so a stored file's parts may be plain bytes.
+    const bytes = context.req.method === "PUT" && context.req.path.startsWith("/api/v1/cloudroom/stored-files/");
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: !bytes });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
     return next();
   };
@@ -197,8 +201,17 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // The file preview's Save card (docs/scopes/storage-offering.md#save-card).
   app.get("/api/v1/cloudroom/threads/:id/save-file", async context => context.json(await saveState(deps, context.req.param("id"), savePathSchema.parse(context.req.query("path")))));
   app.post("/api/v1/cloudroom/threads/:id/save-file", async context => {
-    const { path } = z.object({ path: savePathSchema }).strict().parse(await context.req.json());
-    return context.json(startSave(deps, context.req.param("id"), path));
+    const { path, move } = z.object({ path: savePathSchema, move: z.boolean().optional() }).strict().parse(await context.req.json());
+    return context.json(startSave(deps, context.req.param("id"), path, move));
+  });
+  app.get("/api/v1/cloudroom/threads/:id/movable-file", async context => context.json(await movableFile(deps, context.req.param("id"))));
+  // A file too big to attach, on its way to cloud storage (docs/scopes/storage-offering.md#too-big-to-attach).
+  app.post("/api/v1/cloudroom/stored-files", async context => context.json(await startStoredFile(deps, await context.req.json())));
+  app.put("/api/v1/cloudroom/stored-files/:id", async context => {
+    const at = z.coerce.number().int().nonnegative().parse(context.req.query("at")), part = context.req.raw.body;
+    if (!part) return context.json({ message: "This part is empty." }, 400);
+    await sendStoredFilePart(deps, context.req.param("id"), at, part);
+    return context.body(null, 204);
   });
   // The relay's signal that the account's Cloud threads changed, or the connect plugin after its tunnel came up or went
   // down (#237). The relay strips this header from visitors' requests; a forged one only makes the app list, every 5 s.
@@ -812,6 +825,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
         }
       }
     }
+    if (getGateAuthKind(context) !== null) {
+      const { token: _token, expiresAt: _expiresAt, baseUrl: _baseUrl, ...safe } = result;
+      return context.json(safe);
+    }
     return context.json(result);
   });
   // Import from this Mac: the list shows names only, and values go straight to the website.
@@ -1149,6 +1166,18 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       return null;
     });
     return context.json({ projectId });
+  });
+  app.post("/api/v1/cloudroom/account/gpu-offer", async context => {
+    const input = z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500), command: z.string().max(1_000_000) }).strict().parse(await context.req.json());
+    const offer = await gpuOffer(deps, input).catch((error: unknown) => {
+      deps.logger.debug({ error }, "GPU offer check failed");
+      return null;
+    });
+    return context.json({ offer });
+  });
+  app.post("/api/v1/cloudroom/account/gpu-offer/accept", async context => {
+    await acceptGpuOffer(deps, z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500) }).strict().parse(await context.req.json()));
+    return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/account/refusal-check", async context => {
     const input = z.object({ userMessage: z.string().max(20_000), agentReply: z.string().min(1).max(20_000) }).strict().parse(await context.req.json());

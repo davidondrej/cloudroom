@@ -172,7 +172,8 @@ export const handleThreadDefaultExecutionOptionsInvalidation = (
 export const handleThreadTabsInvalidation = (
   context: ThreadRealtimeDirtyContext,
 ): QueryKey[] =>
-  context.threadId ? [threadTabsQueryKey(context.threadId)] : [];
+  // A deploy opens its site's tab and saves the site, often after its turn ended (hosting-tab.ts in the server).
+  context.threadId ? [threadTabsQueryKey(context.threadId), ["cloudroom-thread-publish", context.threadId]] : [];
 
 export const handleThreadSearchInvalidation = (): QueryKey[] => [
   threadSearchQueryKeyPrefix(),

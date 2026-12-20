@@ -1,4 +1,4 @@
-import type { PromptInput } from "@cloudroom/domain";
+import { storedFileNote, type PromptInput } from "@cloudroom/domain";
 import {
   CLOUDROOM_COMMANDS,
   findStandaloneSlashCommands,
@@ -31,11 +31,25 @@ function extractUniquePluginMentions(
   return unique;
 }
 
+/** How the agent gets the message's files that are in cloud storage. A retry already carries this. */
+function storedFileInputs(input: readonly PromptInput[]): PromptInput[] {
+  const sent = new Set(
+    input.map((part) => (part.type === "text" ? part.text : null)),
+  );
+  return input.flatMap((part): PromptInput[] => {
+    const text = storedFileNote(part);
+    return text === null || sent.has(text)
+      ? []
+      : [{ type: "text", text, mentions: [], visibility: "agent-only" }];
+  });
+}
+
+/** What the agent alone reads after the message: its plugin mentions' context, then how to get its stored files. */
 export async function resolvePluginMentionContextInputs(
   input: readonly PromptInput[],
 ): Promise<PromptInput[]> {
   const refs = extractUniquePluginMentions(input);
-  if (refs.length === 0) return [];
+  if (refs.length === 0) return storedFileInputs(input);
 
   const resolvedParts: PromptInput[] = [];
   for (const ref of refs) {
@@ -82,7 +96,7 @@ export async function resolvePluginMentionContextInputs(
       }
     }
   }
-  return resolvedParts;
+  return [...resolvedParts, ...storedFileInputs(input)];
 }
 
 /** Leads a command's rules, so a failed message's rules are never carried to the next one. */

@@ -529,6 +529,14 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
       await service.codexAuth();
       expect(run).toMatchObject({ error: null, cloudCopied: false, cloudCopy: null });
       cancelMacCodexLogin();
+      // A Keychain sign-in started on this Mac alone (Usage) says why there, but never hides Cloud's working login (#114).
+      await writeFile(join(fakeCodex, "config.toml"), 'cli_auth_credentials_store = "auto"\n');
+      cloudCodex = true;
+      const keychain = startMacCodexLogin({} as never);
+      await waitFor(() => keychain.done, "keychain codex login exit");
+      expect(keychain.error).toContain('Set `cli_auth_credentials_store = "file"`');
+      expect(await service.codexAuth()).toMatchObject({ state: "connected" });
+      cancelMacCodexLogin();
       // A failed sign-in shows its error, even while Cloud still holds an old Codex login it refuses.
       await writeFile(join(fakeCodex, "codex"), "#!/bin/sh\necho 'Login cancelled' >&2\nexit 1\n", { mode: 0o755 });
       cloudCodex = true;
@@ -1071,6 +1079,34 @@ it("tells the user to remove forced API login when Codex refuses ChatGPT sign-in
     expect(run.error).toContain(join(dir, "config.toml"));
     macCodexLogin();
   } finally {
+    process.env.PATH = path;
+    if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.runIf(process.platform !== "win32")("says why a Codex sign-in kept in the Keychain never connects, and Cancel during that check wins (#114)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-keychain-"));
+  const path = process.env.PATH, codexHome = process.env.CODEX_HOME;
+  try {
+    // `codex login` with the login in the Keychain exits 0 and writes no auth.json.
+    await writeFile(join(dir, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(join(dir, "config.toml"), 'model = "o3"\ncli_auth_credentials_store = "auto"\n');
+    process.env.PATH = `${dir}:${path}`;
+    process.env.CODEX_HOME = dir;
+    const { cancelMacCodexLogin, macCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+    const hint = expect.stringContaining(`Set \`cli_auth_credentials_store = "file"\` in ${join(dir, "config.toml")}`);
+    const cancelled = startMacCodexLogin({} as never);
+    // Cancel lands while the check reads config.toml, and the user clicks Connect again.
+    let next: ReturnType<typeof startMacCodexLogin> | undefined;
+    cancelled.child!.once("exit", () => { cancelMacCodexLogin(); next = startMacCodexLogin({} as never); });
+    await waitFor(() => next?.done === true, "codex login exit");
+    expect(cancelled).toMatchObject({ stopReason: "cancelled", error: null });
+    expect(next).toMatchObject({ errorCode: "login_failed", error: hint });
+    expect(macCodexLogin()).toBe(next);
+  } finally {
+    const { cancelMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+    cancelMacCodexLogin();
     process.env.PATH = path;
     if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
     await rm(dir, { recursive: true, force: true });

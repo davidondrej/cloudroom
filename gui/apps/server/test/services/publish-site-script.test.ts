@@ -40,10 +40,20 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function publish(input: { build: boolean; folders?: string[]; port?: number }) {
-  const script = `const INPUT = ${JSON.stringify({ port: input.port ?? await freePort(), folders: input.folders ?? [app], build: input.build })};\n${readFileSync(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
+async function publish(input: { build: boolean; look?: boolean; folders?: string[]; port?: number }) {
+  const script = `const INPUT = ${JSON.stringify({ port: input.port ?? await freePort(), folders: input.folders ?? [app], build: input.build, look: input.look })};\n${readFileSync(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
   const run = spawnSync(process.execPath, ["--input-type=module", "-"], { input: script, cwd: home, encoding: "utf8", timeout: 60_000, env: { ...process.env, MARKER: marker } });
   return JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "null") as Record<string, unknown>;
+}
+
+/** Runs a program that prints its port. */
+async function running<T>(args: string[], cwd: string, use: (port: number) => Promise<T>): Promise<T> {
+  const server = spawn(process.execPath, args, { cwd, stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    return await use(Number(await new Promise<string>((resolve) => server.stdout.once("data", (chunk: Buffer) => resolve(chunk.toString())))));
+  } finally {
+    server.kill();
+  }
 }
 
 describe("on the user's computer", () => {
@@ -64,6 +74,16 @@ describe("on the user's computer", () => {
     expect(await code(["astro"])).toBe("needs_server");
     write("dist/index.html", "an earlier build", -200);
     expect(await code(["parcel"])).toBe("needs_build");
+  });
+
+  it.skipIf(!POSIX)("offers no page that the project's own server shows, nor an API next to the site", async () => {
+    const program = "require('http').createServer((_, reply) => reply.end('<!doctype html>')).listen(0, '127.0.0.1', function () { console.log(this.address().port); })";
+    const codes = [];
+    for (const path of ["server.js", "node_modules/tsx/dist/cli.js", "node_modules/vite/bin/vite.js"]) {
+      write(path, program, -100);
+      codes.push(await running([path], app, async (port) => (await publish({ build: false, look: true, port })).code));
+    }
+    expect(codes).toEqual(["needs_server", "needs_server", "needs_build"]);
   });
 
   it("publishes a build newer than every source, without building", async () => {
@@ -117,15 +137,11 @@ describe("on the user's computer", () => {
     write("dist/index.html", "built", -10, web);
     write("packages/ui/src/button.js", "export {}", -100, repo);
     // The page's dev server, in the app's folder: the script finds the app by its port.
-    const server = spawn(process.execPath, ["-e", "const s = require('net').createServer().listen(0, '127.0.0.1', () => console.log(s.address().port))"], { cwd: web, stdio: ["ignore", "pipe", "ignore"] });
-    try {
-      const port = Number(await new Promise<string>((resolve) => server.stdout.once("data", (chunk: Buffer) => resolve(chunk.toString()))));
+    await running(["-e", "const s = require('net').createServer().listen(0, '127.0.0.1', () => console.log(s.address().port))"], web, async (port) => {
       expect(await publish({ build: false, folders: [repo], port })).toMatchObject({ ok: true, root: repo, folder: "apps/web/dist" });
       write("packages/ui/src/button.js", "export const x = 1", 0, repo);
       expect(await publish({ build: false, folders: [repo], port })).toEqual({ ok: false, code: "needs_build", folder: web });
-    } finally {
-      server.kill();
-    }
+    });
   });
 });
 

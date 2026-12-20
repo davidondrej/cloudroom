@@ -60,11 +60,16 @@ export function findPluginAgentTool(
 export async function resolvePluginAgentConfiguration(args: {
   context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
   skillIdsByPlugin: ReadonlyMap<string, readonly string[]>;
+  pluginId?: string;
 }) {
   const bridge = activeBridge;
   if (!bridge?.resolveAgentConfiguration) {
+    const tools = bridge ? bridge.listAgentTools() : [];
     return {
-      tools: bridge ? bridge.listAgentTools() : [],
+      tools:
+        args.pluginId === undefined
+          ? tools
+          : tools.filter((entry) => entry.pluginId === args.pluginId),
       selectedSkillIdsByPlugin: new Map<string, ReadonlySet<string>>(),
       dynamicInstructions: [] as Array<{ pluginId: string; text: string }>,
     };

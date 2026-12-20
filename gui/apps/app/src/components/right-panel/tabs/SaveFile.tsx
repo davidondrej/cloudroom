@@ -13,11 +13,9 @@ import { getMutationErrorMessage } from "@/lib/mutation-errors";
 import { inNativeApp } from "@/lib/native-app";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { sdk } from "@/lib/sdk";
+import { CREDITS_PER_GB_MONTH, monthlyPrice, splitBillingLink } from "@/lib/stored-uploads";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { LINE, RING, WHITE } from "./PublishSite";
-
-/** The website's price (web/lib/credits.ts). */
-const CREDITS_PER_GB_MONTH = 60;
 
 /** A chat's file, by its full path. */
 export interface SaveTarget {
@@ -34,13 +32,12 @@ export function useSaveTarget(threadId: string | null | undefined, path: string 
 
 function price(size: number | null): string {
   if (size === null) return `${CREDITS_PER_GB_MONTH} credits per GB a month`;
-  const credits = (size / 1e9) * CREDITS_PER_GB_MONTH, about = Math.round(credits);
-  return credits < 1 ? "Under 1 credit a month" : `About ${about.toLocaleString("en-US")} ${about === 1 ? "credit" : "credits"} a month`;
+  return monthlyPrice(size).replace(/^\d/, "About $&");
 }
 
-function Ring({ percent }: { percent: number }) {
+export function Ring({ percent, className }: { percent: number; className?: string }) {
   return (
-    <svg data-icon-root="" viewBox="0 0 16 16" fill="none" strokeWidth="2.2" className="size-3! shrink-0 -rotate-90" aria-hidden>
+    <svg data-icon-root="" viewBox="0 0 16 16" fill="none" strokeWidth="2.2" className={cn("size-3! shrink-0 -rotate-90", className)} aria-hidden>
       <circle cx="8" cy="8" r="6" className="stroke-foreground/25" />
       <circle cx="8" cy="8" r="6" pathLength="100" stroke="currentColor" strokeDasharray={`${percent} 100`} />
     </svg>
@@ -92,8 +89,7 @@ export function SaveFile({ threadId, path, onDownload }: SaveTarget & { onDownlo
     checkedAt.current = repliedAt;
   }, [repliedAt, key, refetch]);
 
-  // The website can end its reason with a link to billing.
-  const billing = error?.match(/https:\/\/\S+$/)?.[0];
+  const reason = splitBillingLink(error ?? "");
   // A taken name got a number, like report-2.csv.
   const stored = key?.split("/").at(-1), renamed = stored && stored !== path.split(/[\\/]/).at(-1);
   const facts = [`Any thread can use it${renamed ? ` as ${stored}` : ""}`, "It stays if you delete this thread", `Private to you.${data ? ` ${price(size)}` : ""}`];
@@ -120,8 +116,8 @@ export function SaveFile({ threadId, path, onDownload }: SaveTarget & { onDownlo
           </Button>
           {error ? (
             <p role="alert" className="text-xs text-foreground">
-              {billing ? `${error.slice(0, -billing.length).replace(/[:\s]+$/, "")}. ` : error}
-              {billing ? <button type="button" className="cursor-pointer underline underline-offset-2" onClick={() => void openUrlInExternalBrowser(billing)}>Get credits</button> : null}
+              {reason.text}{" "}
+              {reason.url ? <button type="button" className="cursor-pointer underline underline-offset-2" onClick={() => void openUrlInExternalBrowser(reason.url!)}>Get credits</button> : null}
             </p>
           ) : null}
           <ul className="mt-1.5 grid gap-1.5">

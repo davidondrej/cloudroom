@@ -565,6 +565,10 @@ export interface CloudroomArea {
   addGithubRepo(input: { repo: string; verify?: boolean }): Promise<{ projectId: string }>;
   /** Another project a new thread's prompt looks like it belongs in, or null. */
   projectSuggestion(input: { prompt: string; projectId: string }, signal?: AbortSignal): Promise<{ projectId: string | null }>;
+  /** What to show next to a command that has run 30 seconds, when a GPU would really speed it up (docs/scopes/gpus.md). */
+  gpuOffer(input: { threadId: string; itemId: string; command: string }, signal?: AbortSignal): Promise<{ offer: { label: string; title: string; note: string } | null }>;
+  /** The click on it: shows the GPU approval card in the thread. */
+  acceptGpuOffer(input: { threadId: string; itemId: string }): Promise<{ ok: boolean }>;
   refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
   promptSuggestionEvent(input: { threadId: string; action: "shown" | "accepted" }): Promise<{ ok: boolean }>;
@@ -732,8 +736,16 @@ export interface CloudroomArea {
   publishPage(threadId: string, input: { url: string; slug: string; public?: boolean }): Promise<ThreadPublish>;
   /** How saving a thread's file to cloud storage goes, and its size for the price. Never calls the website or wakes a sandbox. */
   threadFileSave(threadId: string, path: string, signal?: AbortSignal): Promise<ThreadFileSave>;
-  /** Saves a thread's file to the account's cloud storage. `threadFileSave` tells how it goes. */
-  saveThreadFile(threadId: string, path: string): Promise<ThreadFileSave>;
+  /** Saves a thread's file to the account's cloud storage. `threadFileSave` tells how it goes. `move` then takes it out of its Cloud sandbox, to free the disk. */
+  saveThreadFile(threadId: string, path: string, move?: boolean): Promise<ThreadFileSave>;
+  /** The file to offer to move off a Cloud thread's low disk: a big one the agent named in the chat. Null when there is none. */
+  movableFile(threadId: string, signal?: AbortSignal): Promise<{ path: string; size: number } | null>;
+  /** Puts a file in the account's cloud storage, in parts, for one too big to attach. A message carries it as a `localFile` with the path `cloud-storage:/` and its key. */
+  storeFile(input: { projectId: string; name: string; file: Blob; changedAt: number; onPercent?: (percent: number) => void; signal?: AbortSignal }): Promise<{ key: string }>;
+  /** A link that opens a stored file for 1 hour. */
+  storedFileLink(key: string): Promise<{ url: string }>;
+  /** Deletes a stored file for good. */
+  deleteStoredFile(key: string): Promise<void>;
   /** Copies a shared thread into a new Local thread that starts by reading it. */
   continueShare(link: string): Promise<{ threadId: string; projectId: string }>;
   /** The signed-in Cloudroom account, for Cloudroom Connect. `blocked` says why this Mac can't use Connect. */
@@ -867,6 +879,12 @@ export interface ThreadFileSave {
   error: string | null;
 }
 
+/** Where a file goes in cloud storage. `upload` takes its parts. Null when the same file is there already. */
+export interface StoredFileStart {
+  key: string;
+  upload: string | null;
+}
+
 export interface RoomImportResult {
   imported: { bbThreadId: string; threadId: string; title: string }[];
   skipped: { bbThreadId: string; title: string; reason: string }[];
@@ -904,6 +922,9 @@ export interface CloudroomThreadWorkspace {
   head: string | null;
 }
 
+/** What one request of `storeFile` carries: small enough for a slow connection's five minutes, and for Connect. */
+const STORED_FILE_PART_BYTES = 4 * 1024 * 1024;
+
 export function createCloudroomArea({ transport }: CreateSdkAreaArgs): CloudroomArea {
   const request = (path: string, body?: object, signal?: AbortSignal) => transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/account${path}`, {
     method: body === undefined ? "GET" : "POST", signal,
@@ -933,6 +954,8 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     addGitlabRepo: (input) => transport.readJson(request("/repo-suggestions/gitlab",input)) as Promise<{projectId:string}>,
     addGithubRepo: (input) => transport.readJson(request("/repo-suggestions/github", input)) as Promise<{ projectId: string }>,
     projectSuggestion: (input, signal) => transport.readJson(request("/project-suggestion", input, signal)) as Promise<{ projectId: string | null }>,
+    gpuOffer: (input, signal) => transport.readJson(request("/gpu-offer", input, signal)) as Promise<{ offer: { label: string; title: string; note: string } | null }>,
+    acceptGpuOffer: (input) => transport.readJson(request("/gpu-offer/accept", input)) as Promise<{ ok: boolean }>,
     refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
     promptSuggestionEvent: (input) => transport.readJson(request("/prompt-suggestion/event", input)) as Promise<{ ok: boolean }>,
@@ -1059,7 +1082,26 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     publishable: (threadId, urls) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publishable?${new URLSearchParams(urls.map((url) => ["url", url]))}`)) as Promise<{ url: string; needsBuild: boolean } | false | null>,
     publishPage: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<ThreadPublish>,
     threadFileSave: (threadId, path, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file?${new URLSearchParams({ path })}`, { signal })) as Promise<ThreadFileSave>,
-    saveThreadFile: (threadId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<ThreadFileSave>,
+    saveThreadFile: (threadId, path, move) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, move }) })) as Promise<ThreadFileSave>,
+    movableFile: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/movable-file`, { signal })) as Promise<{ path: string; size: number } | null>,
+    storeFile: async ({ file, onPercent, signal, ...input }) => {
+      const call = (path: string, init: RequestInit) => transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/stored-files${path}`, { ...init, signal });
+      const { key, upload } = await transport.readJson(call("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, size: file.size }) })) as StoredFileStart;
+      for (let at = 0, drops = 0; upload !== null && at < file.size; onPercent?.(at / file.size * 100)) {
+        try {
+          await transport.readVoid(call(`/${upload}?at=${at}`, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file.slice(at, at + STORED_FILE_PART_BYTES) }));
+          at = Math.min(at + STORED_FILE_PART_BYTES, file.size);
+        } catch (error) {
+          drops += 1;
+          if (signal?.aborted || drops > 2) throw error;
+          await new Promise((resolve) => setTimeout(resolve, drops * 2_000));
+          at = 0; // Storage takes a file in one go, so a dropped upload starts over.
+        }
+      }
+      return { key };
+    },
+    storedFileLink: (key) => transport.readJson(request("/storage", { action: "storage-link", key })) as Promise<{ url: string }>,
+    deleteStoredFile: (key) => transport.readVoid(request("/storage", { action: "storage-delete", key })),
     continueShare: (link) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/shares/continue`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link }) })) as Promise<{ threadId: string; projectId: string }>,
     connectAccount: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`)) as Promise<{ accountId: string | null; blocked?: string }>,
     connectRegister: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<CloudroomConnectRegistration>,

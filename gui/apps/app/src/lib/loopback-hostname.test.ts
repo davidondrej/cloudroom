@@ -70,5 +70,6 @@ it("finds the pages a reply links to: root addresses only, once each, and none i
     "Not these: http://localhost:5174/pricing, http://localhost:5175?tab=2, http://localhost:5176/#/app, http://localhost:99999, https://localhost.example.com:80",
   ].join("\n");
   expect(localPages(reply)).toEqual(["http://localhost:5173", "http://p5173-1a2b3c4d.localhost:38886", "http://127.0.0.1:8080", "http://localhost:9000"]);
+  expect([true, false].map((cloud) => localPages(reply, cloud).length)).toEqual([1, 3]);
   expect(localPages("Nothing runs yet.")).toEqual([]);
 });

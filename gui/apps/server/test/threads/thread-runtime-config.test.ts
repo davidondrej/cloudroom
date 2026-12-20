@@ -2045,6 +2045,7 @@ describe("thread runtime config", () => {
       await withTestHarness(async (harness) => {
         const hostId = "host-runtime-plugin-instr";
         seedHostSession(harness.deps, { id: hostId });
+        seedPrimaryHost(harness.deps, hostId);
         const workspacePath = path.join(
           harness.config.dataDir,
           "plugin-instr-workspace",

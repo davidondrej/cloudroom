@@ -3,8 +3,7 @@ import { atom, useAtom } from "jotai";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
-import { useThreadTabs } from "@/hooks/queries/thread-tabs-query";
-import { useSharedSite } from "@/hooks/useThreadSite";
+import { useLiveSite } from "@/hooks/useThreadSite";
 import { getLocalStorage } from "@/lib/browser-storage";
 import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
 import { useSitesOffer } from "@/lib/sites-offer";
@@ -13,18 +12,15 @@ const DONE_KEY = "cloudroom.sites.offered";
 // null: not asked yet. "asking": the account is deciding. "open": it shows. "done": answered, or gone until the app restarts.
 const cardAtom = atom<null | "asking" | "open" | "done">(null);
 
-/** Offers the Sites & files plugin once per account, in a chat that published a site, when its agent is done. */
-export function SitesCard({ threadId, idle, attached }: { threadId: string; idle: boolean; attached: boolean }) {
+/** Offers the Sites & files plugin once per account, in a chat whose site is online, when its agent is done. */
+export function SitesCard({ threadId, turn, idle, attached }: { threadId: string; turn: number; idle: boolean; attached: boolean }) {
   const [card, setCard] = useAtom(cardAtom);
-  const { has, check, turnOn } = useSitesOffer();
-  const waits = idle && card !== "done" && getLocalStorage()?.getItem(DONE_KEY) !== "1";
-  // A deploy opens the site's tab next to its chat (apps/server/src/services/cloudroom/hosting-tab.ts). The Share menu opens none.
-  const deployed = useThreadTabs(threadId, { enabled: waits }).data?.tabs.some((tab) => tab.id.startsWith("hosted:")) === true;
-  const published = useSharedSite(threadId) || deployed;
-  // The last daily check can be older than this site.
-  useEffect(() => { if (waits && published && !has) check(); }, [waits, published, has, check]);
+  const { asks, has, check, turnOn } = useSitesOffer();
+  const live = useLiveSite(threadId, turn, asks && idle && card !== "done" && getLocalStorage()?.getItem(DONE_KEY) !== "1");
+  // The sidebar's row goes by a daily check, which can be older than this site.
+  useEffect(() => { if (live && !has) check(); }, [live, has, check]);
   const budget = useCardBudget();
-  const first = useCard("sites", !waits || !published || !has ? false : card === "open" || budget.left);
+  const first = useCard("sites", live && (card === "open" || budget.left));
   useEffect(() => {
     if (!first || card !== null) return;
     setCard("asking");

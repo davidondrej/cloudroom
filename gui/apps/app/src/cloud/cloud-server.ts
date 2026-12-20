@@ -16,6 +16,7 @@ import {
   cloudApi,
   cloudModelOptions,
   type CloudModels,
+  type CloudUncensoredCatalog,
   CloudError,
   SignedOutError,
   type CloudAttachmentRef,
@@ -95,6 +96,9 @@ const RETRY_SOON_FOR_MS = 2 * 60_000;
 const BUSY_RECHECK_MS = 10_000;
 const RETRY_HISTORY_MS = 10_000;
 const AUTO_RETRIES = 3;
+const UNCENSORED_READY_TTL_MS = 24 * 60 * 60_000;
+const UNCENSORED_DENIED_TTL_MS = 10 * 60_000;
+const DEFAULT_UNCENSORED_MODEL = "deepseek-v4-1-flash-1214-uncensored";
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const NEEDS_MAC = `This needs your ${COMPUTER} for now. Open Cloudroom on your ${COMPUTER} and try again.`;
 
@@ -109,14 +113,81 @@ const cloudProvider = (id: string, displayName: string) => ({
   composerActions: [], completedTurnDisplay: "collapse", available: true,
 });
 const FALLBACK_CLOUD_PROVIDERS = [
-  cloudProvider("claude-code", "Claude Code"), cloudProvider("codex", "Codex"), cloudProvider("acp-antigravity", "Antigravity"),
+  cloudProvider("claude-code", "Claude Code"),
+  cloudProvider("codex", "Codex"),
+  cloudProvider("acp-antigravity", "Antigravity"),
+  cloudProvider("uncensored", "Uncensored"),
 ];
 
 function cloudProviders(saved: unknown[] | null, catalog: CloudModels) {
-  const list = saved ?? FALLBACK_CLOUD_PROVIDERS;
+  let list = saved ?? FALLBACK_CLOUD_PROVIDERS;
+  if (catalog.uncensored?.models?.length && !list.some(p => object(p).id === "uncensored")) {
+    const next = [...list];
+    next.splice(Math.min(3, next.length), 0, cloudProvider("uncensored", "Uncensored"));
+    list = next;
+  }
   return catalog.pi?.length && !list.some(p => object(p).id === "pi")
     ? [...list, cloudProvider("pi", "Pi")]
     : list;
+}
+
+const UNCENSORED_LEVEL_ORDER = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+const FALLBACK_UNCENSORED_MODELS: Json[] = [
+  {
+    id: `uncensored/${DEFAULT_UNCENSORED_MODEL}`,
+    model: `uncensored/${DEFAULT_UNCENSORED_MODEL}`,
+    displayName: "DeepSeek V4.1 Flash 1214 Uncensored",
+    description: "",
+    isDefault: true,
+    defaultReasoningEffort: "high",
+    supportedReasoningEfforts: ["none", "low", "high", "max"].map((reasoningEffort) => ({
+      reasoningEffort,
+      description: `${reasoningEffort} reasoning effort`,
+    })),
+  },
+];
+
+function uncensoredModelOptions(catalog: CloudUncensoredCatalog | undefined): Json[] {
+  if (!catalog?.models?.length) return [];
+  const models = catalog.models
+    .filter((entry) => typeof entry?.id === "string" && entry.id.trim().length > 0)
+    .map((entry) => {
+      const bareId = entry.id.includes("/") ? entry.id.slice(entry.id.indexOf("/") + 1) : entry.id;
+      const fullId = entry.id.includes("/") ? entry.id : `uncensored/${entry.id}`;
+      const rawMap = entry.thinkingLevelMap && typeof entry.thinkingLevelMap === "object" ? entry.thinkingLevelMap : null;
+      const mapped = rawMap
+        ? [...new Set(
+            Object.entries(rawMap)
+              .filter(([, value]) => typeof value === "string" && value.length > 0)
+              .map(([key, value]) => (key === "off" ? "none" : value!)),
+          )].filter((level): level is (typeof UNCENSORED_LEVEL_ORDER)[number] =>
+            (UNCENSORED_LEVEL_ORDER as readonly string[]).includes(level),
+          )
+        : [];
+      const levels = mapped.length
+        ? UNCENSORED_LEVEL_ORDER.filter((level) => mapped.includes(level))
+        : (["none", "low", "high", "max"] as const);
+      const parameterCount = catalog.parameterCounts?.[bareId];
+      const modelInfo = catalog.modelInfo?.[bareId];
+      return {
+        id: fullId,
+        model: fullId,
+        displayName: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : bareId,
+        description: "",
+        ...(typeof parameterCount === "string" && parameterCount.trim() ? { parameterCount: parameterCount.trim() } : {}),
+        ...(modelInfo && typeof modelInfo === "object" ? { modelInfo } : {}),
+        supportedReasoningEfforts: levels.map((reasoningEffort) => ({
+          reasoningEffort,
+          description: `${reasoningEffort} reasoning effort`,
+        })),
+        defaultReasoningEffort: levels.includes("high") ? "high" : levels[0]!,
+        isDefault: bareId === DEFAULT_UNCENSORED_MODEL,
+      };
+    });
+  if (models.length > 0 && !models.some((model) => model.isDefault)) {
+    models[0]!.isDefault = true;
+  }
+  return models;
 }
 
 // Last resort for a phone without a saved Mac catalog or a running sandbox.
@@ -665,6 +736,8 @@ class CloudServer {
     at: number;
     value: Promise<CloudProjectSummary[]>;
   } | null = null;
+  private uncensoredGrant: { value: Json; until: number } | null = null;
+  private uncensoredSeq = 0;
 
   constructor(private readonly network: typeof fetch) {
     this.plugins = new CloudPlugins(network);
@@ -1088,6 +1161,19 @@ class CloudServer {
     }
     if (thread && (thread[2] ?? "") === "" && request.method === "PATCH") {
       const body = object(await request.json().catch(() => null));
+      const providerId =
+        typeof body.providerId === "string" && body.providerId.trim()
+          ? body.providerId.trim()
+          : undefined;
+      const currentProvider = this.summaryFor(thread[1])?.harness ?? null;
+      const sameProvider =
+        providerId === currentProvider ||
+        (providerId === "claude-code" && currentProvider === "claude");
+      if (body.resend === true || (providerId && !sameProvider)) {
+        return needsMac(
+          `Switching agents on an existing thread needs your ${COMPUTER} for now.`,
+        );
+      }
       const title =
         typeof body.title === "string" && body.title.trim()
           ? body.title.trim()
@@ -1202,6 +1288,47 @@ class CloudServer {
       try {
         return json(await cloudApi.antigravity(body, request.signal));
       } catch (error) {
+        if (error instanceof CloudError) {
+          return json({ message: error.message }, error.status);
+        }
+        throw error;
+      }
+    }
+    if (
+      path === "/api/v1/cloudroom/account/uncensored" &&
+      request.method === "POST"
+    ) {
+      const body = object(await request.json().catch(() => null));
+      const action =
+        body.action === "accept" || body.action === "refresh"
+          ? body.action
+          : "status";
+      if (
+        action === "status" &&
+        this.uncensoredGrant &&
+        Date.now() < this.uncensoredGrant.until
+      ) {
+        return json(this.uncensoredGrant.value);
+      }
+      const seq = ++this.uncensoredSeq;
+      try {
+        const value = await cloudApi.uncensored(
+          action === "accept" ? { action: "accept" } : {},
+          request.signal,
+        );
+        if (seq === this.uncensoredSeq) {
+          const ttl =
+            value.eligible === true && value.accepted === true
+              ? UNCENSORED_READY_TTL_MS
+              : UNCENSORED_DENIED_TTL_MS;
+          this.uncensoredGrant = { value, until: Date.now() + ttl };
+        }
+        return json(value);
+      } catch (error) {
+        if (error instanceof SignedOutError) {
+          this.uncensoredSeq++;
+          this.uncensoredGrant = null;
+        }
         if (error instanceof CloudError) {
           return json({ message: error.message }, error.status);
         }
@@ -1412,6 +1539,22 @@ class CloudServer {
     if (harness === "cloudroom-agent") {
       const known = Array.isArray(saved?.models) ? saved.models : [];
       return { ...options, models: known.length ? known : [{ id: "cloudroom/cloudroom-agent", model: "cloudroom/cloudroom-agent", displayName: "Cloudroom", description: "A mix of frontier models", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
+    }
+    if (harness === "uncensored") {
+      const fromGrant = Array.isArray(this.uncensoredGrant?.value.models)
+        ? {
+            models: this.uncensoredGrant.value.models as CloudUncensoredCatalog["models"],
+            parameterCounts: this.uncensoredGrant.value.parameterCounts as CloudUncensoredCatalog["parameterCounts"],
+            modelInfo: this.uncensoredGrant.value.modelInfo as CloudUncensoredCatalog["modelInfo"],
+          }
+        : undefined;
+      const live = uncensoredModelOptions(catalog.uncensored ?? fromGrant);
+      const known = Array.isArray(saved?.models) ? saved.models : [];
+      return {
+        ...options,
+        models: live.length ? live : known.length ? known : FALLBACK_UNCENSORED_MODELS,
+        modelLoadError: null,
+      };
     }
     if (harness !== "codex" && harness !== "claude-code" && harness !== "antigravity" && harness !== "pi") return { models: [], ...options };
     const live = catalog[harness] ?? [];

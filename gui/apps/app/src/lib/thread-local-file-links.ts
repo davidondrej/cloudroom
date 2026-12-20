@@ -1,5 +1,6 @@
+import { macIsOff } from "@/cloud/cloud-mode";
 import type { ThreadTimelineLocalFileLink } from "@/components/thread/timeline";
-import type { FilePreviewLineRange } from "@cloudroom/client-core";
+import { getMediaFilePreviewType, type FilePreviewLineRange } from "@cloudroom/client-core";
 import type { HostPathsExistResponse } from "@cloudroom/server-contract";
 import {
   areHostPathsEqual,
@@ -9,6 +10,7 @@ import {
 import {
   isAbsoluteFilePathWithinRoot,
   normalizeAbsoluteFilePath,
+  resolveAbsoluteFilePath,
 } from "./absolute-file-path";
 import { HttpError, request } from "./api";
 import { apiClient } from "./api-server";
@@ -133,6 +135,13 @@ function normalizeLocalFilePathWithinRoot(
     relativePath,
     rootPath: normalizedRootPath,
   };
+}
+
+/** The full path a "Read" row opens, or null when it can't open, so its name stays plain text. */
+export function readRowFilePath(path: string, rootPath: string | undefined): string | null {
+  // Only the host knows where `~` is. With the computer off, the website serves images only.
+  const opens = !path.startsWith("~") && (!macIsOff() || getMediaFilePreviewType(path)?.kind === "image");
+  return opens ? resolveAbsoluteFilePath({ path, rootPath }) : null;
 }
 
 // A folder follows the same path rules as a file, then reveals instead of opening.

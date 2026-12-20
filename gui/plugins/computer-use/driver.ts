@@ -1,28 +1,28 @@
 export const DRIVER = {
-  version: "0.76.7",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.76.7",
+  version: "0.77.1",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.77.1",
   macTeamId: "YCK386LBJ7",
   windowsPublisher: "Cua AI, Inc.",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.76.7-darwin-universal-binary.tar.gz",
-      sha256: "71958881656f428ef9eb868fc7ef5add47199fdfe432fb942b557714dff6a7da",
+      file: "cua-driver-rs-0.77.1-darwin-universal-binary.tar.gz",
+      sha256: "d940c886dde0119a4dd64b29312f20487f596a394bc5b4673aae120ecd2b6743",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.76.7-linux-x86_64-binary.tar.gz",
-      sha256: "6a6a4a4227b36a8e3e68f1ca7baa3fec38353622ec0d8b8694fbf74a9ef922f8",
+      file: "cua-driver-rs-0.77.1-linux-x86_64-binary.tar.gz",
+      sha256: "9c3b9035e66ff4030c7d2b03e46d1922ae4797eaccfd3589919eda9899e24bde",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.76.7-linux-arm64-binary.tar.gz",
-      sha256: "f50338aee93549956285210db69fb0b67dc26d95fe919cdb78deef0d2e2435ae",
+      file: "cua-driver-rs-0.77.1-linux-arm64-binary.tar.gz",
+      sha256: "0e4e655058b15b8d96b8b83eb961111c91fef151a0071bf044b2d766233d6caf",
     },
     "win32-x64": {
-      file: "cua-driver-rs-0.76.7-windows-x86_64-binary.zip",
-      sha256: "56dd30a79899235662e46a2d4f7f01339921391a97fa405c92775e8c75546824",
+      file: "cua-driver-rs-0.77.1-windows-x86_64-binary.zip",
+      sha256: "4c2aeeac1e755e955a9f361be066b3c731438ab617344736199e7e8bb6961f7b",
     },
     "win32-arm64": {
-      file: "cua-driver-rs-0.76.7-windows-arm64-binary.zip",
-      sha256: "4f4c10d8b0b7ab237542d306a3e87d86511005f3a1554ebacdfaa9e04d922fb2",
+      file: "cua-driver-rs-0.77.1-windows-arm64-binary.zip",
+      sha256: "64fc742762fdc4de218b15b85db8c4984943427b5d1ad0e4665e993a087b3ce1",
     },
   },
 } as const;
@@ -89,7 +89,7 @@ export const CLIPBOARD = { key: "clipboard", name: "the clipboard" } as const;
 export const ISOLATED_BROWSER = { key: "isolated-browser", name: "a separate browser instance" } as const;
 
 // Cua calls a filtered diff "no change" when matching rows only shift index, so agents reuse a stale [N]
-// (#910, still so in 0.76.7). Read filtered trees in full until the driver counts index-only shifts.
+// (#910, still so in 0.77.1). Read filtered trees in full until the driver counts index-only shifts.
 // run_steps always ends with a read, so agents need no separate look. In full too: Cua would diff it against a read
 // made between the steps, which the agent never saw. On the call's pid: Cua would follow a row token to its own app.
 export function withoutFilteredSince(tool: string, args: Record<string, unknown>) {

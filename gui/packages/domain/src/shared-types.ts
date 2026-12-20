@@ -203,6 +203,54 @@ export type PromptInput = z.infer<typeof promptInputSchema>;
 /** Agents get only a file's path, so files can be large; images reach the model, so they stay small. */
 export const PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES = 10 * 1024 * 1024;
 export const PROMPT_FILE_ATTACHMENT_LIMIT_BYTES = 100 * 1024 * 1024;
+/** The most cloud storage takes in one file (web/lib/user-storage.ts). */
+export const STORED_FILE_LIMIT_BYTES = 5e9;
+
+// A file too big to attach goes to the account's cloud storage instead
+// (docs/scopes/storage-offering.md#too-big-to-attach). Its message carries it as
+// a `localFile` whose path is this, then its key there: nothing is uploaded with
+// the message, and the note below tells the agent how to get it. The slash keeps
+// a key without a folder readable as a path: its name is what follows the last one.
+const STORED_FILE_SCHEME = "cloud-storage:/";
+
+export function storedFilePath(key: string): string {
+  return `${STORED_FILE_SCHEME}${key}`;
+}
+
+/** The file's key in cloud storage, or null for any other path. */
+export function storedFileKey(path: string): string | null {
+  return path.startsWith(STORED_FILE_SCHEME)
+    ? path.slice(STORED_FILE_SCHEME.length)
+    : null;
+}
+
+/** A message's file that is in cloud storage, so not uploaded with it. */
+export function isStoredFile(
+  part: { type?: unknown; path?: unknown } | null | undefined,
+): boolean {
+  return (
+    part?.type === "localFile" &&
+    typeof part.path === "string" &&
+    storedFileKey(part.path) !== null
+  );
+}
+
+/** Like the website: 1 GB is 1,000 MB. */
+export function formatStoredSize(bytes: number): string {
+  let unit = 0;
+  for (; bytes >= 1000 && unit < 4; unit += 1) bytes /= 1000;
+  return `${bytes.toLocaleString("en-US", { maximumFractionDigits: 1 })} ${["B", "KB", "MB", "GB", "TB"][unit]}`;
+}
+
+/** What the agent is told about a message's file in cloud storage. Null for any other part. */
+export function storedFileNote(part: PromptInput): string | null {
+  const key = part.type === "localFile" ? storedFileKey(part.path) : null;
+  if (part.type !== "localFile" || key === null) return null;
+  const name = part.name ?? key.split("/").at(-1);
+  const size = part.sizeBytes ? ` (${formatStoredSize(part.sizeBytes)})` : "";
+  const quoted = `'${key.replaceAll("'", "'\\''")}'`;
+  return `[Cloudroom] The user attached "${name}"${size}. It was too big to send, so it is in their cloud storage. Check free space, then download it outside the repo: \`room-cli storage get ${quoted} --out PATH\`. Or read it from the link \`room-cli storage link ${quoted}\` prints.`;
+}
 
 export function flattenPromptInputGroups(
   inputGroups: readonly PromptInput[][],

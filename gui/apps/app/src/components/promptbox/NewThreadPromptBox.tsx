@@ -52,6 +52,7 @@ import { PROMPT_PLACEHOLDER_HINT } from "@/components/promptbox/follow-up-placeh
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import { HOME_VOICE_TARGET, useUnsentVoice } from "@/hooks/useUnsentVoice";
+import { useDeepSeekOffer } from "@/components/promptbox/DeepSeekOffer";
 import {
   ProjectNudgeHint,
   useProjectNudge,
@@ -169,6 +170,8 @@ interface NewThreadPromptBoxUIProps {
 
   project?: NewThreadProjectConfig;
   execution: ExecutionControlsProps;
+  /** Offers DeepSeek while the picked harness's plan is mostly used. */
+  offerDeepSeek?: boolean;
 }
 
 function promptLocationCommands(
@@ -251,6 +254,7 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
   modeConfig,
   project,
   execution,
+  offerDeepSeek,
 }: NewThreadPromptBoxUIProps) {
   const promptBoxRef = useRef<PromptBoxHandle>(null);
   useEffect(() => {
@@ -316,6 +320,7 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
           modeConfig={modeConfig}
           project={project}
           execution={execution}
+          offerDeepSeek={offerDeepSeek}
           voice={voice}
           onComposerLayoutChange={setComposerLayout}
         />
@@ -354,6 +359,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
   modeConfig,
   project,
   execution,
+  offerDeepSeek = false,
   voice,
   onComposerLayoutChange,
 }: DefaultNewThreadComposerProps) {
@@ -456,6 +462,16 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
           return true;
         }
       : undefined;
+  const { cloud, machines } = modeConfig.environment;
+  const offer = useDeepSeekOffer({
+    text: value,
+    execution,
+    hostId:
+      cloud?.selected || hostId === machines?.primaryHostId ? undefined : hostId,
+    enabled: offerDeepSeek,
+    loadModels,
+    focusPrompt,
+  });
   const executionCommandsEnabled =
     !execution.disabled &&
     !execution.model.isLoading &&
@@ -503,6 +519,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
           {modeConfig.banner}
         </ComposerBannersSlot>
       </div>
+      {offer.aboveInput}
       <PromptBoxInternal
         id={id}
         promptBoxRef={promptBoxRef}
@@ -511,6 +528,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         onChange={onChange}
         onSubmit={onSubmit}
         onEnterKey={switchOnEnter}
+        onTabKey={offer.onTabKey}
         textEffects={textEffects}
         onComposerLayoutChange={onComposerLayoutChange}
         history={history}
@@ -536,7 +554,12 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         placeholder={placeholder}
         placeholderHint={placeholderHint}
         header={modeConfig.header}
-        footerStart={<ExecutionControls {...execution} />}
+        footerStart={
+          <>
+            <ExecutionControls {...execution} hideEffortSteps={offer.isShown} />
+            {offer.inRow}
+          </>
+        }
         telemetryExecution={modeConfig.environment.cloud?.selected ? "cloud_sandbox" : "local"}
         compact={
           slimWhenIdle

@@ -55,11 +55,11 @@ export interface ComputerUseChapter {
 }
 
 const COMPUTER_USE_CMD_RE =
-  /^(?:room-cli|cloudroom)\s+(mac\s+)?computer-use\s+(start|status|setup|tools|launch|call)\b(.*)$/s;
+  /^(?:room-cli|cloudroom)\s+((?:local|mac)\s+)?computer-use\s+(start|status|setup|tools|launch|call)\b(.*)$/s;
 const BROWSER_HARNESS_CMD_RE =
-  /^(?:((?:room-cli|cloudroom)\s+mac\s+run)\b[^'"\n]*['"]\s*)?(?:["']?\$ROOM_DATA_DIR\/bin\/)?browser-harness["']?\b(.*)$/s;
+  /^(?:((?:room-cli|cloudroom)\s+(?:local|mac)\s+run)\b[^'"\n]*['"]\s*)?(?:["']?\$ROOM_DATA_DIR\/bin\/)?browser-harness["']?\b(.*)$/s;
 const MAC_REMOTE_CMD_RE =
-  /(?:^|&&|\|\||;|\|)\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:timeout\s+(?:-\S+\s+)*\S+\s+)?(?:room-cli|cloudroom)\s+mac\s+(?:run|pull|push)\b/;
+  /(?:^|&&|\|\||;|\|)\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:timeout\s+(?:-\S+\s+)*\S+\s+)?(?:room-cli|cloudroom)\s+(?:local|mac)\s+(?:run|pull|push)\b/;
 const SLEEP_ONLY_RE = /^\s*(?:sleep\s+[\d.]+\s*;?\s*)+$/;
 
 /** Strips shell wrappers (`zsh -lc "..."`) and benign preambles (`cd ... &&`, `sleep N &&`, `timeout ...`, env assignments) so grep/echo mentions don't trigger CU parsing. */

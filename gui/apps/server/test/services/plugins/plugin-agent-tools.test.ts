@@ -24,6 +24,7 @@ import { textInput } from "../../helpers/prompt-input.js";
 import {
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedThread,
 } from "../../helpers/seed.js";
@@ -780,6 +781,7 @@ describe("plugin tools reach thread runtime config", () => {
     const { host } = seedHostSession(harness.deps, {
       id: "host-plugin-agent-tools",
     });
+    seedPrimaryHost(harness.deps, host.id);
     const { project } = seedProjectWithSource(harness.deps, {
       hostId: host.id,
     });
@@ -858,7 +860,7 @@ describe("plugin tools reach thread runtime config", () => {
             ) {
               throw new Error("side-chat context mismatch");
             }
-            const alpha = context.host.id === "host-conditional-alpha";
+            const alpha = context.project.name === "Alpha Project";
             return {
               tools: [
                 alpha
@@ -926,6 +928,7 @@ describe("plugin tools reach thread runtime config", () => {
       id: "host-conditional-alpha",
       name: "Alpha Host",
     }).host;
+    seedPrimaryHost(harness.deps, alphaHost.id);
     const betaHost = seedHostSession(harness.deps, {
       id: "host-conditional-beta",
       name: "Beta Host",
@@ -960,8 +963,14 @@ describe("plugin tools reach thread runtime config", () => {
       model: "gpt-5.6",
     });
     const beta = makeTarget({
-      hostId: betaHost.id,
+      hostId: alphaHost.id,
       projectName: "Beta Project",
+      providerId: "claude-code",
+      model: "claude-opus-4-6",
+    });
+    const remoteBeta = makeTarget({
+      hostId: betaHost.id,
+      projectName: "Remote Beta Project",
       providerId: "claude-code",
       model: "claude-opus-4-6",
     });
@@ -1026,7 +1035,7 @@ describe("plugin tools reach thread runtime config", () => {
     );
     expect(alphaCommand.instructions).toContain('"kind":null,"pluginId":null');
     expect(alphaCommand.instructions).toContain("factory=1;configure=1");
-    expect(betaCommand.instructions).toContain('"name":"Beta Host"');
+    expect(betaCommand.instructions).toContain('"name":"Beta Project"');
     expect(betaCommand.instructions).toContain(
       '"id":"claude-code","model":"claude-opus-4-6"',
     );
@@ -1112,6 +1121,12 @@ describe("plugin tools reach thread runtime config", () => {
     expect(turnSubmit.resumeContext.instructions).toContain(
       "factory=1;configure=5",
     );
+
+    const remoteCommand = await build(remoteBeta, 14);
+    expect(remoteCommand.instructions).toContain('"name":"Beta Host"');
+    expect(remoteCommand.dynamicTools.map((tool) => tool.name)).toEqual([
+      UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
+    ]);
   });
 });
 
@@ -1177,6 +1192,11 @@ describe("internal tool-call dispatch to plugin tools", () => {
             }),
           });
 
+        // A lone daemon session is not proof that this is the owner's machine.
+        const unverified = await postToolCall("echo_context", { foo: 1 });
+        expect(unverified.status).toBe(403);
+
+        seedPrimaryHost(harness.deps, session.hostId);
         const echoResponse = await postToolCall("echo_context", { foo: 1 });
         expect(echoResponse.status).toBe(200);
         await expect(readJson(echoResponse)).resolves.toEqual({

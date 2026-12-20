@@ -351,7 +351,7 @@ export function PromptAttachmentFailures({
   if (failures.length === 0) return null;
   return (
     <div className="mx-3 mb-1 mt-1 flex flex-wrap gap-1.5">
-      {failures.map(({ name, reason }, index) => (
+      {failures.map(({ name, reason, action }, index) => (
         <div
           key={`${name}-${index}`}
           title={`${name}: ${reason}`}
@@ -362,6 +362,15 @@ export function PromptAttachmentFailures({
             {name}
           </span>
           <span className="truncate text-destructive">{reason}</span>
+          {action ? (
+            <button
+              type="button"
+              onClick={action.run}
+              className="shrink-0 cursor-pointer rounded font-medium text-foreground underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {action.label}
+            </button>
+          ) : null}
           {onDismiss ? (
             <button
               type="button"

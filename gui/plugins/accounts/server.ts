@@ -206,18 +206,56 @@ export default async function plugin(room: RoomPluginApi) {
     };
     return cursorLocal;
   };
-  const dropProfile = async (profile: string) => {
-    if (stillNamed("profile", profile)) return;
+  // Windows keeps a folder a running Claude still holds (EBUSY, EPERM): try again every 10 minutes, at most 6 times,
+  // then at the next start (#5135).
+  const keptProfiles = new Map<
+    string,
+    { tries: number; timer?: NodeJS.Timeout }
+  >();
+  const keepProfile = (profile: string, error: unknown) => {
+    room.log.warn(
+      `Claude account folder kept: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    const kept = keptProfiles.get(profile);
+    clearTimeout(kept?.timer);
+    const tries = (kept?.tries ?? 0) + 1;
+    if (disposed || tries > 6) return forgetKept(profile);
+    const timer = setTimeout(() => void dropProfile(profile), 10 * 60_000);
+    keptProfiles.set(profile, { tries, timer });
+  };
+  const forgetKept = (profile: string) => {
+    clearTimeout(keptProfiles.get(profile)?.timer);
+    keptProfiles.delete(profile);
+  };
+  room.onDispose(() => {
+    for (const { timer } of keptProfiles.values()) clearTimeout(timer);
+    keptProfiles.clear();
+  });
+  // One cleanup per folder at a time: a second call joins it, so it can't leave the first one's retry timer behind.
+  const dropping = new Map<string, Promise<void>>();
+  // Never rejects: callers run it in the background.
+  const dropProfile = (profile: string): Promise<void> => {
+    const running = dropping.get(profile);
+    if (running) return running;
+    const run = removeProfile(profile).finally(() => dropping.delete(profile));
+    dropping.set(profile, run);
+    return run;
+  };
+  const removeProfile = async (profile: string) => {
+    clearTimeout(keptProfiles.get(profile)?.timer);
+    if (stillNamed("profile", profile)) return forgetKept(profile);
     try {
       await releaseProfile(profilePath(profile));
     } catch (error) {
-      room.log.warn(
-        `Claude account folder kept: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return;
+      return keepProfile(profile, error);
     }
     await signOut(profilePath(profile));
-    await fs.rm(profilePath(profile), { recursive: true, force: true });
+    try {
+      await fs.rm(profilePath(profile), { recursive: true, force: true });
+      forgetKept(profile);
+    } catch (error) {
+      keepProfile(profile, error);
+    }
   };
   // A record this build can't read (a newer build's, or damaged) stays stored, and every login stays, instead of all
   // accounts going at once.
@@ -466,6 +504,7 @@ export default async function plugin(room: RoomPluginApi) {
     (message) => room.log.warn(message),
   );
   const adding = new Map<string, Adding>();
+  const saving = new Map<string | null, Adding>();
   const clearAdding = (sessionId: string): Adding | undefined => {
     const state = adding.get(sessionId);
     if (!state) return undefined;
@@ -473,13 +512,20 @@ export default async function plugin(room: RoomPluginApi) {
     adding.delete(sessionId);
     return state;
   };
+  const endAdding = (sessionId: string) => {
+    const state = clearAdding(sessionId);
+    if (state?.login) claudeLogin.stop(state.login);
+    if (state?.profile) background(dropProfile(state.profile));
+  };
   const trackAdding = (sessionId: string, state: Adding) => {
+    // One sign-in per account (or new account, or the Mac's approval): a retry ends the older one and its folder, which
+    // otherwise waited for its expiry (#5135).
+    for (const [id, other] of adding)
+      if (other.mac === state.mac && other.replace === state.replace)
+        endAdding(id);
     // Drop abandoned sign-in sessions and temp profiles after ClaudeLogin's 10m limit (2 steps max -> 22m cap).
     state.expiry = setTimeout(() => {
-      if (adding.get(sessionId) !== state) return;
-      adding.delete(sessionId);
-      if (state.login) claudeLogin.stop(state.login);
-      if (state.profile) background(dropProfile(state.profile));
+      if (adding.get(sessionId) === state) endAdding(sessionId);
     }, 22 * 60_000);
     adding.set(sessionId, state);
   };
@@ -1643,7 +1689,7 @@ export default async function plugin(room: RoomPluginApi) {
   };
 
   // Both sign-ins must be the same account: the full login runs Local threads, the one-year token runs Cloud.
-  const save = async (state: Adding, token: string) => {
+  const save = async (state: Adding, token: string, beginSave: () => void) => {
     const account = state.account!;
     if (!account.orgId) throw unconfirmedLogin();
     const approved = await tokenOrganization(token);
@@ -1668,12 +1714,13 @@ export default async function plugin(room: RoomPluginApi) {
         );
     if (state.replace && !existing)
       throw new Error("This account is no longer connected.");
+    if (existing) await assertTargetMatch(existing, account, !state.replace);
+    beginSave();
     if (!existing)
       return add(
         { email: account.email, plan: account.plan, accountKey: null, secret },
         { profile: state.profile, org: account.orgId, tier: account.tier },
       );
-    await assertTargetMatch(existing, account, !state.replace);
     const old = existing.profile;
     await writeSecret(existing.id, secret);
     const macInUse = current("claude-code") === LOCAL;
@@ -1699,7 +1746,7 @@ export default async function plugin(room: RoomPluginApi) {
   };
 
   // One approval gives Cloud a one-year token for the Mac's own login, which then goes in use once Cloud has it.
-  const saveMac = async (token: string) => {
+  const saveMac = async (token: string, beginSave: () => void) => {
     const login = await refreshMac();
     if (!login)
       throw new Error("Sign in to Claude Code on this computer first: run `claude`, then try again.");
@@ -1717,6 +1764,7 @@ export default async function plugin(room: RoomPluginApi) {
       throw new Error(
         `Your browser approved a different Claude account than this computer uses. Sign out of claude.ai or open the link in a private window, then approve with ${login.email}.`,
       );
+    beginSave();
     await writeSecret(LOCAL, { ...claudeSecret(token), issuedAt: Date.now() });
     macCloud = { email: login.email, org: login.org, plan: status.plan };
     await kv.set("mac-cloud:v1", macCloud);
@@ -2292,7 +2340,14 @@ export default async function plugin(room: RoomPluginApi) {
           message: null,
           authorizeUrl: state.url ?? null,
         };
-        if (state.busy) return pending;
+        // A retry can cancel the approval check. Once the write starts, let it finish before polling its replacement.
+        const targetId = state.mac ? LOCAL : state.replace;
+        if (state.busy || saving.has(targetId)) return pending;
+        const beginSave = () => {
+          if (clearAdding(sessionId) !== state)
+            throw new Error("This sign-in expired. Start again.");
+          saving.set(targetId, state);
+        };
         state.busy = true;
         try {
           if (state.prepareError !== undefined) throw state.prepareError;
@@ -2301,15 +2356,12 @@ export default async function plugin(room: RoomPluginApi) {
           if (url) state.url = url;
           if (!result) return { ...pending, authorizeUrl: state.url ?? null };
           if (state.mac) {
-            clearAdding(sessionId);
-            await saveMac(result);
+            await saveMac(result, beginSave);
             telemetry.add("claude-code", state, "done", "token");
             return { status: "complete" as const, message: null, authorizeUrl: null };
           }
           if (!state.account) {
             const signedIn = await profileAccount(profilePath(state.profile!));
-            if (disposed || adding.get(sessionId) !== state)
-              throw new Error("This sign-in expired. Start again.");
             if (state.replace) {
               const target = accounts.find(
                 (entry) =>
@@ -2334,6 +2386,9 @@ export default async function plugin(room: RoomPluginApi) {
               throw new Error(
                 `${signedIn.email ?? "This Claude account"} is already added. Sign out of claude.ai or use a private window, then try again.`,
               );
+            // After every wait above: an expired or newer sign-in never starts Tab 2.
+            if (disposed || adding.get(sessionId) !== state)
+              throw new Error("This sign-in expired. Start again.");
             state.account = signedIn;
             const next = claudeLogin.start();
             state.login = next.sessionId;
@@ -2341,8 +2396,7 @@ export default async function plugin(room: RoomPluginApi) {
             telemetry.add("claude-code", state, "step_done", "login");
             return { ...pending, authorizeUrl: state.url ?? null };
           }
-          clearAdding(sessionId);
-          await save(state, result);
+          await save(state, result, beginSave);
           telemetry.add("claude-code", state, "done", "token");
           return { status: "complete" as const, message: null, authorizeUrl: null };
         } catch (error) {
@@ -2353,14 +2407,16 @@ export default async function plugin(room: RoomPluginApi) {
             state.mac || state.account ? "token" : "login",
             error,
           );
-          clearAdding(sessionId);
-          if (state.profile) background(dropProfile(state.profile));
+          const active = clearAdding(sessionId) ?? saving.get(targetId);
+          if (active === state && state.profile)
+            background(dropProfile(state.profile));
           return {
             status: "error" as const,
             message: error instanceof Error ? error.message : String(error),
             authorizeUrl: null,
           };
         } finally {
+          if (saving.get(targetId) === state) saving.delete(targetId);
           state.busy = false;
         }
       },

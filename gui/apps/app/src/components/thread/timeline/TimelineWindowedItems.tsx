@@ -112,11 +112,10 @@ export function TimelineWindowedItems({
   getScrollElement,
   itemKeys,
   measurements,
-  minItemCount = DEFAULT_WINDOWING_MIN_ITEM_COUNT,
   renderItem,
 }: TimelineWindowedItemsProps) {
-  const configured =
-    enabled && itemKeys.length >= minItemCount && getScrollElement !== null;
+  // Threshold + hysteresis live in TimelineWindowedItemsLoader.
+  const configured = enabled && getScrollElement !== null;
   const [scrollRootUsable, setScrollRootUsable] = useState(true);
   const [scrollMargin, setScrollMargin] = useState(0);
   const [interactionPins, setInteractionPins] = useState<readonly string[]>([]);

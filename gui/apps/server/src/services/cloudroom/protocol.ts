@@ -5,6 +5,7 @@ import type { DbQueryConnection } from "@cloudroom/db";
 import {
   cliSelectsModel,
   encodeClientTurnRequestIdNumber,
+  isStoredFile,
   promptInputSchema,
   reasoningLevelSchema,
   reconcileReasoningLevel,
@@ -293,7 +294,8 @@ export function copyWorkspace(input: string | undefined): string | null {
 }
 
 export function cloudTextContent(content: unknown): unknown {
-  return Array.isArray(content) ? content.filter(part => part?.type === "text") : content;
+  // A file in cloud storage has no upload to show it by on other devices, so it stays.
+  return Array.isArray(content) ? content.filter(part => part?.type === "text" || isStoredFile(part)) : content;
 }
 
 /** Start options that reopen a session's folder: a Core workspace by its ID, a legacy one by its path (#2934).
@@ -359,6 +361,11 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
       const note = `[Attached image URL: ${part.url}]`;
       chunks.push(note);
       content.push({ type: "text", text: note, mentions: [], visibility: "agent-only" });
+      continue;
+    }
+    // It is in cloud storage: nothing to upload, and an agent-only note says how to get it.
+    if (isStoredFile(part)) {
+      content.push(part);
       continue;
     }
     if (!attachmentsEnabled) throw new ApiError(400, "cloudroom_unsupported", "Cloud attachments are not enabled.");

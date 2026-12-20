@@ -1133,11 +1133,11 @@ export function PrivacySettingsSection({
                 Connectors store encrypted credentials on our servers and route
                 Local and Cloud tool calls through cloudroom.dev without logging
                 tool payloads.
-                Short replies that look like refusals, and files checked by
-                room-cli decide, go to AI models that keep nothing. On the
-                logged-in web dashboard, we record which pages, tabs, and
-                buttons you click and how far you scroll, never typed text,
-                prompts, or credentials.
+                Short replies that look like refusals, slow Cloud commands that
+                look like GPU work, and files checked by room-cli decide, go to
+                AI models that keep nothing. On the logged-in web dashboard, we
+                record which pages, tabs, and buttons you click and how far you
+                scroll, never typed text, prompts, or credentials.
               </p>
               <button
                 type="button"

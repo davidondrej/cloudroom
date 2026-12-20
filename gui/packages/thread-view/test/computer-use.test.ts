@@ -207,9 +207,10 @@ describe("computer-use parsing and chapters", () => {
     expect(analyzeComputerUseChapter(closed[0] as TimelineWorkSummaryRow)).toBeNull();
   });
 
-  it("labels Mac computer-use actions and chapters with on your Mac/computer (#4)", () => {
+  // `mac` is the old name of `local`.
+  it.each(["local", "mac"])("labels %s computer-use actions and chapters with on your Mac/computer (#4)", (name) => {
     const single = cmdRow(
-      `room-cli mac computer-use call click '{"pid": 59736}' --purpose "Send"`,
+      `room-cli ${name} computer-use call click '{"pid": 59736}' --purpose "Send"`,
     );
     const title = buildTimelineRowTitle(single, {
       summaryStyle: "bundle",
@@ -218,27 +219,27 @@ describe("computer-use parsing and chapters", () => {
     expect(title.plain).toBe(`Clicked Send on your ${COMPUTER}`);
 
     const bundled = buildTimelineViewRows([
-      cmdRow(`room-cli mac computer-use call launch_app '{"bundle_id": "com.brave.Browser"}'`),
-      cmdRow(`room-cli mac computer-use call click '{"pid": 59736}' --purpose "Send"`),
+      cmdRow(`room-cli ${name} computer-use call launch_app '{"bundle_id": "com.brave.Browser"}'`),
+      cmdRow(`room-cli ${name} computer-use call click '{"pid": 59736}' --purpose "Send"`),
     ]);
     const chapter = analyzeComputerUseChapter(bundled[0] as TimelineWorkSummaryRow);
     expect(chapter?.onMac).toBe(true);
     expect(chapter?.headline).toBe(`Used Brave on your ${COMPUTER}`);
   });
 
-  it("preserves Mac remote command detection after timeout prefixes and pipes (#6)", () => {
+  it.each(["local", "mac"])("preserves %s remote command detection after timeout prefixes and pipes (#6)", (name) => {
     expect(
-      isMacRemoteCommandRow(cmdRow("timeout 400 room-cli mac run 'pnpm test'")),
+      isMacRemoteCommandRow(cmdRow(`timeout 400 room-cli ${name} run 'pnpm test'`)),
     ).toBe(true);
     expect(
-      isMacRemoteCommandRow(cmdRow("cat script.sh | room-cli mac run --stdin 'sh'")),
+      isMacRemoteCommandRow(cmdRow(`cat script.sh | room-cli ${name} run --stdin 'sh'`)),
     ).toBe(true);
     expect(
-      isMacRemoteCommandRow(cmdRow(`git grep "room-cli mac run" gui/`)),
+      isMacRemoteCommandRow(cmdRow(`git grep "room-cli ${name} run" gui/`)),
     ).toBe(false);
   });
 
-  it("parses browser-harness Python heredocs, ignores --purpose inside JSON, and folds call --help (#9)", () => {
+  it.each(["local", "mac"])("parses browser-harness Python heredocs through %s, ignores --purpose inside JSON, and folds call --help (#9)", (name) => {
     const bhClick = cmdRow(
       `browser-harness <<'PY'\nnew_tab("https://dashboard.polar.sh/billing")\nclick("Add Cloud Credits")\nPY`,
     );
@@ -248,7 +249,7 @@ describe("computer-use parsing and chapters", () => {
     expect(parsedClick?.glyph).toBe("Cursor");
 
     const bhNav = cmdRow(
-      `room-cli mac run --write --stdin 'browser-harness' <<'PY'\nnew_tab("https://dashboard.polar.sh/billing")\nwait_for_load()\nPY`,
+      `room-cli ${name} run --write --stdin 'browser-harness' <<'PY'\nnew_tab("https://dashboard.polar.sh/billing")\nwait_for_load()\nPY`,
     );
     const parsedNav = parseComputerUseRow(bhNav);
     expect(parsedNav?.onMac).toBe(true);

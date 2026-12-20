@@ -21,6 +21,9 @@ const BUILD_FOLDERS = ["dist", "build", "out", ".output"];
 const NOT_SOURCES = /\.log$|^\.\w*cache$|^\.git|^\.DS_Store$/i;
 /** Windows' own PowerShell: a bare name runs a `powershell.exe` from the current folder first, which is the project's. */
 const POWERSHELL = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+/** The programs a site runs on: a package, like Vite, or a plain file server. Any other one is the project's own server, like
+ *  `node server.mjs` or a package that runs its code, and nothing works online without it. */
+const SITE_PROGRAM = /^(?!.*[\\/](?:tsx|ts-node|workerd)\b).*(?:node_modules|\bhttp\.server\b|\b(?:serve|http-server|live-server|hugo|jekyll)\b)/s;
 /** A call to a server on this computer, which works here but not for visitors. */
 const LOCAL_SERVER = /https?:\/\/(?:localhost|127\.0\.0\.1):\d+/;
 /** `native` gives a folder's true letter case, which paths from Windows processes often lack. */
@@ -45,21 +48,21 @@ function ask(command, args) {
   return spawnSync(command, args, { encoding: "utf8", timeout: 15_000, windowsHide: true }).stdout ?? "";
 }
 
-/** The folder of the server behind the page, so a repo with several apps publishes the one on screen. */
-function servedFolder(port) {
+/** The folder and command line of the program behind the page, so a repo with several apps publishes the one on screen. */
+function listener(port) {
   if (process.platform === "win32") {
     // Windows keeps a process's folder private, but a dev server's own script path names its project.
     const owner = `(Get-NetTCPConnection -State Listen -LocalPort ${Number(port)} -ErrorAction Stop | Select-Object -First 1).OwningProcess`;
     const line = ask(POWERSHELL, ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=$(${owner})").CommandLine`]);
-    return /([A-Za-z]:[^":*?<>|]*?)[\\/]node_modules[\\/]/.exec(line)?.[1] ?? null;
+    return [/([A-Za-z]:[^":*?<>|]*?)[\\/]node_modules[\\/]/.exec(line)?.[1], line.trim()];
   }
-  if (process.platform === "linux") return listenerFolder(port);
+  if (process.platform === "linux") return linuxListener(port);
   const pid = ask("/usr/sbin/lsof", ["-nP", "-t", "-sTCP:LISTEN", `-iTCP:${Number(port)}`]).trim().split("\n")[0];
-  return pid ? /^n(.+)$/m.exec(ask("/usr/sbin/lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"]))?.[1] ?? null : null;
+  return pid ? [/^n(.+)$/m.exec(ask("/usr/sbin/lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"]))?.[1], ask("/bin/ps", ["-ww", "-o", "command=", "-p", pid])] : [];
 }
 
 /** Linux, sandboxes included, where lsof is often missing. */
-function listenerFolder(port) {
+function linuxListener(port) {
   const local = `:${Number(port).toString(16).toUpperCase().padStart(4, "0")}`;
   const sockets = ["/proc/net/tcp", "/proc/net/tcp6"].flatMap((file) => text(file).split("\n"))
     .map((line) => line.trim().split(/\s+/)).filter((row) => row[1]?.endsWith(local) && row[3] === "0A").map((row) => `socket:[${row[9]}]`);
@@ -67,9 +70,9 @@ function listenerFolder(port) {
   for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
     let fds = [];
     try { fds = readdirSync(`/proc/${pid}/fd`); } catch { /* another user's process */ }
-    if (fds.some((fd) => sockets.includes(link(`/proc/${pid}/fd/${fd}`)))) return link(`/proc/${pid}/cwd`);
+    if (fds.some((fd) => sockets.includes(link(`/proc/${pid}/fd/${fd}`)))) return [link(`/proc/${pid}/cwd`), text(`/proc/${pid}/cmdline`).replaceAll("\0", " ")];
   }
-  return null;
+  return [];
 }
 
 const holds = (root, dir) => dir === root || dir.startsWith(root + sep);
@@ -77,8 +80,8 @@ const holds = (root, dir) => dir === root || dir.startsWith(root + sep);
 /** The app to publish: the closest one from the page's own folder up to its root, or the only one a level down. A page
  *  can run from the thread's folder or, when that is a worktree, from the project's own. */
 async function findApp(roots, port) {
-  let served = servedFolder(port);
-  if (served && existsSync(served)) served = real(served);
+  const [folder, command] = listener(port), served = folder && existsSync(folder) ? real(folder) : folder;
+  if (INPUT.look && command && !SITE_PROGRAM.test(command)) await fail("needs_server");
   const root = roots.find((dir) => served && holds(dir, served)) ?? roots[0];
   if (served && !holds(root, served) && isApp(served)) await fail("other_folder", { folder: served });
   for (let dir = served && holds(root, served) ? served : root; holds(root, dir); dir = dirname(dir)) if (isApp(dir)) return { root, app: dir };

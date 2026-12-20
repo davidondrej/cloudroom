@@ -10,6 +10,7 @@ import {
   cloudHarness,
   cloudCanRunHarness,
   cloudCatalogKnown,
+  useUncensoredOutOfCredits,
   cloudHarnessNames,
   cloudReasoningLevels,
   cloudOpenCodeCatalog,
@@ -23,9 +24,11 @@ import {
 import { CLOUD_LOCKED_REASON, showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { fetchWithAppSurface } from "@/lib/app-surface";
+import { dropFailedUploads } from "@/lib/stored-uploads";
 import { withLocalStorage } from "@/lib/browser-storage";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
+import { UNCENSORED_AGENT_ID } from "@/components/thread/timeline/plan-limit-agents";
 import {
   CloudClaudeStrip,
   CloudroomSignInStrip,
@@ -35,6 +38,7 @@ import { CloudCapacityCard, CloudLimitCard, CloudQueueCard, FreePlanTip } from "
 import { OneClickScans } from "@/components/ActivationChecklist";
 import { TryCloudHint } from "@/components/promptbox/TryCloudHint";
 import { CloudBranchPicker } from "./CloudBranchPicker";
+import { limitPassed, tooBigReason, useTooBigFiles } from "./TooBigFiles";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
@@ -1715,13 +1719,28 @@ export function NewThreadComposer({
   useEffect(() => {
     currentUploadTargetRef.current = uploadTargetKey;
   }, [uploadTargetKey]);
+  const { offer: offerStorage, config: tooBig } = useTooBigFiles({
+    draft: promptDraft.storageKey,
+    projectId,
+    agent: selectedProviderId,
+    cloud: executionTarget === "cloud" && !landsOnVps,
+    add: promptDraft.addAttachment,
+  });
   const handleAttachFiles = useCallback(
     async (files: File[]) => {
       if (!projectId || files.length === 0 || isUploadingRef.current) return;
       const capturedTarget = `${projectId}\0${promptDraft.storageKey}`;
-      setComposerError(null);
+      const refused = files.flatMap((file) => {
+        const limit = limitPassed(file);
+        return limit === null || offerStorage?.(file)
+          ? []
+          : [`${file.name}: ${tooBigReason(limit, offerStorage)}`];
+      });
+      setComposerError(refused.length > 0 ? refused.join(". ") : null);
+      const fitting = files.filter((file) => limitPassed(file) === null);
+      if (fitting.length === 0) return;
       await runWithBusyFlag(isUploadingRef, setIsUploading, async () => {
-        for (const file of files) {
+        for (const file of fitting) {
           try {
             const uploaded = await uploadPromptAttachment.mutateAsync({
               projectId,
@@ -1740,7 +1759,7 @@ export function NewThreadComposer({
         }
       });
     },
-    [projectId, promptDraft, setComposerError, setIsUploading, uploadPromptAttachment],
+    [offerStorage, projectId, promptDraft, setComposerError, setIsUploading, uploadPromptAttachment],
   );
   const handleProjectChange = useCallback(
     async (nextProjectId: string | null) => {
@@ -2068,6 +2087,7 @@ export function NewThreadComposer({
           }
           await onSubmit(request);
           promptDraft.clearIfCurrentMatches(submittedDraft);
+          dropFailedUploads(promptDraft.storageKey);
           if (executionTarget === "cloud")
             clearCloudroomRequestId(promptDraft.storageKey);
           clearReuseEnvironment();
@@ -2161,6 +2181,13 @@ export function NewThreadComposer({
   const codexOffered = providerOptions.some((option) => option.value === "codex");
   const cloudroomOffered = providerOptions.some((option) => option.value === "cloudroom-agent");
   const claudeOffered = providerOptions.some((option) => option.value === "claude-code");
+  // Not in plugins' own forms, nor where Uncensored can't run or has no Cloud Credits left to run on.
+  const uncensoredOutOfCredits = useUncensoredOutOfCredits();
+  const offerDeepSeek =
+    selectionScope === "new-thread" &&
+    providerOptions.some((option) => option.value === UNCENSORED_AGENT_ID) &&
+    (!cloudKnown || cloudHarness(cloudConnection.data, UNCENSORED_AGENT_ID) !== undefined) &&
+    !uncensoredOutOfCredits;
   const switchToCodex = useCallback(() => {
     if (executionTarget === "cloud") {
       reportCloudChoice("switched_agent", "claude_not_connected");
@@ -2251,6 +2278,7 @@ export function NewThreadComposer({
             onRemove: promptDraft.removeAttachment,
             isAttaching: isUploading || isCopyingAttachments,
             error: composerError,
+            tooBig,
           }}
           promptActions={promptActions}
           modeConfig={{
@@ -2507,6 +2535,7 @@ export function NewThreadComposer({
             },
             selectModel: locks.provider ? undefined : handleSelectModel,
           }}
+          offerDeepSeek={offerDeepSeek}
         />
         </PromptDraftContextsContext.Provider>
       );
@@ -2556,6 +2585,7 @@ export function NewThreadComposer({
       promptDraft,
       promptHistoryDrafts,
       pluginComposerHost,
+      tooBig,
       typeaheadConfig,
       providerOptions,
       reasoningLevel,
@@ -2578,6 +2608,7 @@ export function NewThreadComposer({
       codexOffered,
       cloudroomOffered,
       claudeOffered,
+      offerDeepSeek,
       switchToCodex,
       switchToCloudroom,
       switchToClaude,

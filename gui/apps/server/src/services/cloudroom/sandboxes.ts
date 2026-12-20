@@ -312,6 +312,15 @@ export function codexLoginFailure(output: string, stopReason: CodexLoginStopReas
   const last = clean.trim().split("\n").at(-1)?.trim().slice(0, 300);
   return last ? `Codex sign-in failed: ${last}` : "Codex sign-in did not finish. Click Connect to try again.";
 }
+/** Why `codex login` exited 0 but left no auth.json: config.toml keeps the login in the Keychain (#114). Only the
+ *  top-level key counts, as in Codex. Never reads the Keychain itself: that pops up a macOS password prompt. */
+async function codexKeychainHint(): Promise<string | null> {
+  if (await hasMacCodexLogin()) return null;
+  const config = join(dirname(codexAuthPath()), "config.toml");
+  const topLevel = (await readFile(config, "utf8").catch(() => "")).split(/^\s*\[/m)[0] ?? "";
+  if (!/^\s*(["']?)cli_auth_credentials_store\1\s*=\s*(["'])(keyring|auto)\2/m.test(topLevel)) return null;
+  return `Codex keeps its login in the ${process.platform === "darwin" ? "Keychain" : "system keyring"}, where Cloudroom can't read it. Set \`cli_auth_credentials_store = "file"\` in ${config}, then click Connect again.`;
+}
 
 const MAC_CODEX_LOGIN_TIMEOUT_MS = 10 * 60_000;
 const MAC_CODEX_INSTALL_STALE_MS = 20_000;
@@ -333,6 +342,10 @@ type MacCodexLogin = {
   /** The upload of this login to Cloud while it runs, so other status checks wait for it. */
   cloudCopy: Promise<void> | null;
   reported: boolean;
+  /** Cloud Connect started or joined this sign-in. */
+  cloud: boolean;
+  /** `error` is the Keychain hint (#114). */
+  keychain: boolean;
 };
 let macCodexLoginRun: MacCodexLogin | null = null;
 // Most Windows PCs have no Node, so npm would fail there (#475).
@@ -371,7 +384,7 @@ export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
   const now = Date.now();
   const run: MacCodexLogin = {
     child: null, url: null, error: null, errorCode: null, done: false, installingSince: null,
-    startedAt: now, lastSeenAt: now, finishedAt: null, stopReason: null, cloudCopied: false, cloudCopy: null, reported: false,
+    startedAt: now, lastSeenAt: now, finishedAt: null, stopReason: null, cloudCopied: false, cloudCopy: null, reported: false, cloud: false, keychain: false,
   };
   macCodexLoginRun = run;
   const codex = findCliExecutable("codex");
@@ -427,8 +440,13 @@ function runCodexLogin(run: MacCodexLogin, codex: string, deps: WorkSessionDeps)
     run.errorCode = "login_failed";
     run.error = error.code === "ENOENT" ? codexMissing() : `Codex sign-in could not start: ${error.message}`;
   });
-  child.on("exit", code => {
+  child.on("exit", async code => {
     clearTimeout(timer);
+    // Codex exits 0 with its login in the Keychain too, leaving no auth.json (#114). Checked before the run reads as done,
+    // so no status check takes it as signed in.
+    const open = () => code === 0 && run.stopReason === null && !run.done;
+    const hint = open() ? await codexKeychainHint() : null;
+    if (hint && open()) Object.assign(run, { errorCode: "login_failed" as const, error: hint, keychain: true });
     run.done = true;
     run.finishedAt = Date.now();
     if (run.stopReason === "cancelled") return;
@@ -2889,6 +2907,11 @@ export class SandboxDirectory {
   /** GPU sessions live on the website (docs/scopes/gpus.md): `room-cli gpu` steps, and the cards and answers of GpuApprovals. */
   async gpu(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "gpu");
+  }
+
+  /** Whether a slow command in a Cloud thread is a job a GPU really speeds up, and what to offer (gpu-offer.ts). */
+  async gpuOffer(check: { thread: string; command: string; said: string }): Promise<unknown> {
+    return this.call(check, "gpu-offer");
   }
 
   /** Elastic Machines V1 approval cards and decisions (ADR 20261215-164307). */

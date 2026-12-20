@@ -3,6 +3,7 @@ export {
   getLatestPendingInteraction,
   isPendingInteractionStateUnknown,
   prefetchThreadDetailBootstrap,
+  useIsCloudThread,
   useThread,
   useThreadDetailBootstrap,
   useThreadPendingInteractions,

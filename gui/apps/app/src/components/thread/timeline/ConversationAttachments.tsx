@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { storedFileKey } from "@cloudroom/domain";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import type { TimelineConversationAttachments } from "@cloudroom/server-contract";
 import { fileNameFromPath } from "@cloudroom/thread-view";
 import {
@@ -9,6 +11,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { buildProjectAttachmentContentUrl } from "@/lib/file-content-urls";
 import { getLocalAttachmentAspectRatio } from "@/lib/attachment-local-previews";
 import { AttachmentFileIcon } from "@/components/promptbox/AttachmentPreview";
+import { openStoredFile } from "@/lib/stored-uploads";
 import type {
   ThreadTimelineLocalFileLinkHandler,
   UserAttachmentImageSrcResolver,
@@ -177,12 +180,33 @@ export function ConversationAttachments({
               align === "end" ? "bg-surface-raised" : "bg-surface-recessed",
             );
             const name = fileNameFromPath(path);
+            const stored = storedFileKey(path);
             const label = (
               <>
                 <AttachmentFileIcon name={name} />
                 <span className="truncate">{name}</span>
+                {stored !== null ? (
+                  <Icon
+                    name="Cloud"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden
+                  />
+                ) : null}
               </>
             );
+            if (stored !== null) {
+              return (
+                <button
+                  key={path}
+                  type="button"
+                  title={`Open ${name} from Cloud Storage`}
+                  className={cn(className, "cursor-pointer hover:bg-state-hover")}
+                  onClick={() => openStoredFile(stored)}
+                >
+                  {label}
+                </button>
+              );
+            }
             const attachmentHref = projectAttachmentHref({ path, projectId });
 
             if (attachmentHref) {

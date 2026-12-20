@@ -12,12 +12,14 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
+  COMPUTER,
   defaultAppSettings,
   reasoningLevelSchema,
   reconcileReasoningLevel,
   type PromptInput,
   type ReasoningLevel,
 } from "@cloudroom/domain";
+import { macIsOff } from "@/cloud/cloud-mode";
 import type {
   SendMessageDelivery,
   ThreadTimelineResponse,
@@ -33,6 +35,7 @@ import type {
   HistoryConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
+import { useTooBigFiles } from "@/components/promptbox/TooBigFiles";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
 import { BottomAnchoredScrollBody } from "@/components/ui/bottom-anchored-scroll-body";
@@ -367,13 +370,18 @@ function EmbeddedThreadChatWithComposer({
     threadProviderId,
     cloudState.data?.sessionId,
   );
+  const macOff = macIsOff();
   const providerSwitchDisabledReason = isThreadBusyForSwitch
     ? "Wait until the agent finishes to switch agents."
-    : undefined;
+    : macOff
+      ? `Open Cloudroom on your ${COMPUTER} to switch agents.`
+      : undefined;
   const modelSwitchDisabledReason =
     isThreadBusyForSwitch && isCloud && !canQueueCloudModelChange
       ? "Wait until the agent finishes to switch models."
-      : undefined;
+      : macOff && threadProviderId !== "claude-code"
+        ? `Open Cloudroom on your ${COMPUTER} to switch models for this agent.`
+        : undefined;
   const isCloudSessionModelSwitchPending =
     isCloud &&
     Boolean(cloudState.data?.sessionId) &&
@@ -702,6 +710,13 @@ function EmbeddedThreadChatWithComposer({
     inlineDraft: inlineEditingQueuedMessage?.draft ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
+  const tooBigFiles = useTooBigFiles({
+    draft: promptDraft.storageKey,
+    projectId,
+    agent: activeCloudProviderId,
+    cloud: isCloud && !cloudState.data?.vps,
+    add: promptDraft.addAttachment,
+  });
   const {
     bottomAttachmentFailures,
     dismissBottomAttachmentFailures,
@@ -714,6 +729,7 @@ function EmbeddedThreadChatWithComposer({
   } = useComposerAttachmentUploads({
     projectId,
     addDraftAttachment: promptDraft.addAttachment,
+    tooBigFiles,
     inlineEditSessionId: queuedMessageDraftSession?.editSessionId ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
@@ -1237,6 +1253,7 @@ function EmbeddedThreadChatWithComposer({
       onDismissFailure: dismissBottomAttachmentFailures,
       onAttachFiles: handleAttachBottomFiles,
       onRemove: promptDraft.removeAttachment,
+      tooBig: tooBigFiles.config,
     }),
     [
       bottomAttachmentFailures,
@@ -1246,6 +1263,7 @@ function EmbeddedThreadChatWithComposer({
       isAttachingBottomFiles,
       projectId,
       promptDraft.removeAttachment,
+      tooBigFiles.config,
     ],
   );
   const inlineAttachmentsConfig = useMemo<AttachmentsConfig>(

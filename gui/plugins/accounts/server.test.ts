@@ -15,7 +15,8 @@ import { limitMark } from "./src/limit-mark.js";
 const dirs: string[] = [];
 afterEach(() =>
   Promise.all(
-    dirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })),
+    // A background profile write can finish during teardown (ENOTEMPTY).
+    dirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 })),
   ),
 );
 
@@ -1973,7 +1974,7 @@ exit 0
       expect((await signIn("org", id)).status).toBe("complete");
     };
   };
-  return { bb, harness, argsLog, status, signIn, list, addAccount };
+  return { bb, harness, dataDir, argsLog, status, signIn, list, addAccount };
 }
 
 it("Sign in again discards a late usage result from the old Claude login", async () => {
@@ -1999,6 +2000,251 @@ it("Sign in again discards a late usage result from the old Claude login", async
     );
   } finally {
     release();
+    await harness.dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+// Each retry of Sign in again made its own folder, kept until it expired: six for one account in ten minutes (#5135).
+it("a newer Claude sign-in for the same account ends the older one and its folder", async () => {
+  const { harness, dataDir, addAccount, list } = await fakeClaudeSignIn();
+  const profiles = path.join(dataDir, "plugins", "accounts", "profiles");
+  try {
+    const signInAgain = await addAccount();
+    const [{ id }] = (await list()) as { id: string }[];
+    const [replaced] = await fs.readdir(profiles);
+    const { sessionId } = (await harness.callRpc("claude.start", { id })) as {
+      sessionId: string;
+    };
+    await vi.waitFor(async () =>
+      expect(await fs.readdir(profiles)).toHaveLength(2),
+    );
+    await signInAgain();
+    expect(await harness.callRpc("claude.poll", { sessionId })).toMatchObject({
+      status: "error",
+      message: "This sign-in expired. Start again.",
+    });
+    await vi.waitFor(async () =>
+      expect(await fs.readdir(profiles)).toHaveLength(1),
+    );
+    expect(await fs.readdir(profiles)).not.toContain(replaced);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("a delayed final Claude approval cannot overwrite a newer sign-in", async () => {
+  const { bb, harness, dataDir, addAccount, list, signIn } = await fakeClaudeSignIn();
+  const claude = await import("./src/claude.js");
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  try {
+    const signInAgain = await addAccount();
+    const [{ id }] = (await list()) as { id: string }[];
+    let onChecking = () => {};
+    const checking = new Promise<void>((resolve) => (onChecking = resolve));
+    vi.spyOn(claude, "tokenOrganization").mockImplementationOnce(async () => {
+      onChecking();
+      await gate;
+      return "org";
+    });
+    const older = signIn("org", id);
+    await checking;
+    await signInAgain();
+    const [{ profile }] = (await bb.storage.kv.get("accounts:v1")) as { profile: string }[];
+    release();
+    expect(await older).toMatchObject({
+      status: "error",
+      message: "This sign-in expired. Start again.",
+    });
+    expect(await bb.storage.kv.get("accounts:v1")).toMatchObject([{ profile }]);
+    const profiles = path.join(dataDir, "plugins", "accounts", "profiles");
+    await vi.waitFor(async () =>
+      expect(await fs.readdir(profiles)).toEqual([profile]),
+    );
+  } finally {
+    release();
+    await harness.dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("a Claude sign-in replaced while it checks the account never opens Tab 2", async () => {
+  const { bb, harness, dataDir, status } = await fakeClaudeSignIn();
+  const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
+  await fs.mkdir(secrets, { recursive: true });
+  await fs.writeFile(
+    path.join(secrets, "old.json"),
+    JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
+  );
+  await fs.writeFile(
+    status,
+    '{"loggedIn":true,"email":"a@example.com","orgId":"org"}',
+  );
+  // No email or organization: the check reads the old token's organization, and waits here.
+  await bb.storage.kv.set("accounts:v1", [{ ...account("old"), email: null }]);
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let onChecking = () => {};
+  const checking = new Promise<void>((resolve) => (onChecking = resolve));
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("/v1/models")) {
+      onChecking();
+      await gate;
+    }
+    return new Response(null, {
+      headers: { "anthropic-organization-id": "org" },
+    });
+  });
+  const starts = vi.spyOn(ClaudeLogin.prototype, "start");
+  const start = async () =>
+    (
+      (await harness.callRpc("claude.start", { id: "old" })) as {
+        sessionId: string;
+      }
+    ).sessionId;
+  try {
+    await plugin(bb);
+    const older = await start();
+    const settled = (async () => {
+      for (;;) {
+        const polled = (await harness.callRpc("claude.poll", {
+          sessionId: older,
+        })) as {
+          status: string;
+        };
+        if (polled.status !== "pending") return polled;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    })();
+    await checking;
+    await start();
+    release();
+    expect(await settled).toMatchObject({
+      message: "This sign-in expired. Start again.",
+    });
+    // `start()` with no folder is Tab 2's setup-token.
+    expect(starts.mock.calls.filter((args) => args.length === 0)).toEqual([]);
+    // Only the newer sign-in's folder is left, once it started.
+    await vi.waitFor(async () => {
+      expect(starts).toHaveBeenCalledTimes(2);
+      expect(
+        await fs.readdir(path.join(dataDir, "plugins", "accounts", "profiles")),
+      ).toHaveLength(1);
+    });
+  } finally {
+    release();
+    await harness.dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+// Windows refuses to delete a folder a running Claude still holds open (EBUSY): it stayed until the next start.
+it("a replaced Claude account folder that can't be removed yet is tried again later", async () => {
+  const { harness, dataDir, addAccount } = await fakeClaudeSignIn();
+  const profiles = path.join(dataDir, "plugins", "accounts", "profiles");
+  try {
+    const signInAgain = await addAccount();
+    const [replaced] = await fs.readdir(profiles);
+    const rm = fs.rm;
+    let busy = true;
+    let onRefused = () => {};
+    const refused = new Promise<void>((resolve) => (onRefused = resolve));
+    vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+      if (busy && target === path.join(profiles, replaced)) {
+        onRefused();
+        throw Object.assign(new Error("EBUSY: resource busy or locked"), {
+          code: "EBUSY",
+        });
+      }
+      return rm(target, options);
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await signInAgain();
+    await refused;
+    expect(await fs.readdir(profiles)).toContain(replaced);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await vi.waitFor(async () => {
+      const left = await fs.readdir(profiles);
+      expect(left).toHaveLength(1);
+      expect(left).not.toContain(replaced);
+    });
+  } finally {
+    vi.useRealTimers();
+    await harness.dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+// A sign-in replaced while its folder was still being set up cleaned it up twice at once: one run's success left the
+// other's retry timer behind, and it signed out a deleted folder after dispose (#5135).
+it("two cleanups of one Claude account folder share one run, and its retry ends on dispose", async () => {
+  const { harness, addAccount, list } = await fakeClaudeSignIn();
+  const profiles = await import("./src/profile.js");
+  const claude = await import("./src/claude.js");
+  try {
+    await addAccount();
+    const [{ id }] = (await list()) as { id: string }[];
+    let folder = "";
+    let onPreparing = () => {};
+    const preparing = new Promise<void>((resolve) => (onPreparing = resolve));
+    let prepared = () => {};
+    const prepareGate = new Promise<void>((resolve) => (prepared = resolve));
+    // The older sign-in's folder setup waits; the newer one's writes nothing.
+    vi.spyOn(profiles, "prepareProfile").mockImplementation(async (profile) => {
+      if (folder) return;
+      folder = profile;
+      onPreparing();
+      await prepareGate;
+    });
+    const signOut = vi.spyOn(claude, "signOut").mockResolvedValue();
+    const rm = fs.rm;
+    let removals = 0;
+    let onRemoving = () => {};
+    const removing = new Promise<void>((resolve) => (onRemoving = resolve));
+    let refuse = () => {};
+    const rmGate = new Promise<void>((resolve) => (refuse = resolve));
+    // The first removal is refused; a second one succeeds once the first set its retry.
+    vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+      if (target !== folder) return rm(target, options);
+      const first = (removals += 1) === 1;
+      if (first) onRemoving();
+      await rmGate;
+      if (!first) return void (await new Promise(setImmediate));
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), {
+        code: "EBUSY",
+      });
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await harness.callRpc("claude.start", { id });
+    await preparing;
+    // The newer start cleans the older folder up; then the older one's own setup does too.
+    await harness.callRpc("claude.start", { id });
+    await removing;
+    prepared();
+    await new Promise((resolve) => setImmediate(resolve));
+    refuse();
+    await new Promise((resolve) => setImmediate(resolve));
+    const signedOut = () =>
+      signOut.mock.calls.filter(([profile]) => profile === folder).length;
+    expect(removals).toBe(1);
+    expect(signedOut()).toBe(1);
+    await harness.dispose();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(signedOut()).toBe(1);
+  } finally {
+    vi.useRealTimers();
     await harness.dispose();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();

@@ -133,7 +133,7 @@ export async function publishable(deps: AppDeps, threadId: string, urls: string[
 /** Finds the site where the thread's project lives, and builds it only in a Cloud thread's own sandbox. `look`: finds it, no more. */
 async function build(deps: AppDeps, threadId: string, port: number, look = false): Promise<Built> {
   const thread = requirePublicThread(deps.db, threadId);
-  const script = async (input: { folders: string[]; build: boolean; answerFile?: string }) => `const INPUT = ${JSON.stringify({ port, ...input })};\n${await readFile(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
+  const script = async (input: { folders: string[]; build: boolean; answerFile?: string }) => `const INPUT = ${JSON.stringify({ port, look, ...input })};\n${await readFile(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
   let stdout: string;
   if (look && isCloudThread(thread)) {
     stdout = (await cloudroom(deps).runInCheckout(threadId, "node --input-type=module -", Buffer.from(await script({ folders: ["."], build: false })))).toString();

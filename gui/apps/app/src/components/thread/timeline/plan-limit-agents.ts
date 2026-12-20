@@ -1,5 +1,6 @@
 import { createContext, type ComponentType, type CSSProperties } from "react";
 import { useQueries } from "@tanstack/react-query";
+import { macIsOff } from "@/cloud/cloud-mode";
 import type { ModelInfo } from "@cloudroom/domain";
 import {
   reasoningLevelSchema,
@@ -282,6 +283,7 @@ export function usePlanLimitAgents(
   const planAgents = agents.filter(
     (agent) => agent !== own && agent !== uncensored,
   );
+  const canSwitchAgent = !macIsOff();
   return {
     thread,
     environmentId,
@@ -297,13 +299,15 @@ export function usePlanLimitAgents(
     selfLimit,
     reasoningLevel: currentReasoning ?? null,
     permissionMode: isCloud ? null : (local.data?.permissionMode ?? null),
-    agents: planAgents,
+    agents: canSwitchAgent ? planAgents : [],
     /** Cloudroom Agent, once the thread's own model is known: the switch keeps its reasoning level. */
-    cloudroomAgent: currentModelLoaded ? (own ?? null) : null,
+    cloudroomAgent: canSwitchAgent && currentModelLoaded ? (own ?? null) : null,
     /** Uncensored harness, shown as its own split button on refusals and plan limits. */
-    uncensoredAgent: currentModelLoaded ? (uncensored ?? null) : null,
+    uncensoredAgent:
+      canSwitchAgent && currentModelLoaded ? (uncensored ?? null) : null,
     /** Its plugin is on, but the agent is not installed on this computer yet: the card installs it first. */
     cloudroomAgentMissing:
+      canSwitchAgent &&
       catalogs[ownIndex]?.data?.modelLoadError?.code === "missing_executable",
     // The agent list, the thread's model, every agent's models, and usage: before then, `agents` can be short.
     agentsLoaded:
@@ -311,9 +315,10 @@ export function usePlanLimitAgents(
       currentModelLoaded &&
       !usageLoading &&
       catalogs.every((query) => !query.isPending),
-    primary: currentModelLoaded
-      ? (planAgents.find((agent) => agent.resetsAt === null) ?? null)
-      : null,
+    primary:
+      canSwitchAgent && currentModelLoaded
+        ? (planAgents.find((agent) => agent.resetsAt === null) ?? null)
+        : null,
   };
 }
 

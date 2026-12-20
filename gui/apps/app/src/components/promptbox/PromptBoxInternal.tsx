@@ -50,6 +50,7 @@ import {
 } from "./prompt-box-types";
 import { handlePromptKey } from "./prompt-keys";
 import { ComposerPlusMenuSlot } from "./PromptBoxActionsMenu";
+import { StoredUploadChips, TooBigDialog } from "./TooBigFiles";
 import { canReadClipboardImages, readClipboardImages } from "./prompt-paste";
 import {
   PromptActionRow,
@@ -139,6 +140,7 @@ export function PromptBoxInternal({
   onSubmit,
   onEscape,
   onEnterKey,
+  onTabKey,
   blurOnPointerSubmit = false,
   placeholder = "Ask anything. @ to mention files, folders, or sections",
   placeholderHint,
@@ -184,7 +186,10 @@ export function PromptBoxInternal({
     isAttaching = false,
     onAttachFiles,
     projectId: attachmentProjectId,
+    tooBig,
   } = attachmentConfig;
+  // A message waits for its files. More can still be added while one goes to cloud storage, which can take minutes.
+  const isUploading = isAttaching || tooBig?.waiting === true;
   const attachments = attachmentConfig.items ?? [];
   const isPointerCoarse = usePointerCoarse();
   const focusShortcut = useAppCommandShortcut("composer.focus");
@@ -255,7 +260,7 @@ export function PromptBoxInternal({
   // Submitting.
   const hasInput = value.trim().length > 0 || attachments.length > 0;
   const isBlocked =
-    isAttaching ||
+    isUploading ||
     isSubmitting ||
     submission.disabled === true ||
     isVoiceActive;
@@ -352,6 +357,7 @@ export function PromptBoxInternal({
           acceptGhostText,
           onEscape,
           onEnterKey,
+          onTabKey,
           runAppShortcut,
           submit,
           submitAfterRender,
@@ -447,27 +453,27 @@ export function PromptBoxInternal({
     isRunning &&
     onStop !== undefined &&
     !hasInput &&
-    !isAttaching &&
+    !isUploading &&
     !isVoiceActive;
   const canStartVoice =
     voice !== undefined && voice.isSupported && !isSubmitting;
   const isVoicePrimary =
-    isPointerCoarse && !isAttaching && !hasInput && canStartVoice;
+    isPointerCoarse && !isUploading && !hasInput && canStartVoice;
   const hasSecondaryMic = !isVoicePrimary || showStop;
   const showCompactMic = isCompact && canStartVoice && hasSecondaryMic;
-  const disabledReason = isAttaching
+  const disabledReason = isUploading
     ? UPLOADING_TITLE
     : submission.disabledReason;
   const submitState: PromptSubmitState = {
     canSubmit,
     icon: submission.icon,
     label: submission.label,
-    title: isAttaching
+    title: isUploading
       ? UPLOADING_TITLE
       : (!canSubmit && submission.disabledReason) ||
         (submission.title ?? "Submit (Enter)"),
     disabledReason: canSubmit ? undefined : disabledReason,
-    isBusy: isSubmitting || isAttaching,
+    isBusy: isSubmitting || isUploading,
     // Pressing send must not take focus from the editor (or open the touch keyboard).
     onPointerDown: (event) => {
       if (event.button !== 0) return;
@@ -693,6 +699,7 @@ export function PromptBoxInternal({
                   uploadingImageCount={uploadingImageCount}
                   {...attachmentPreviewProps}
                 />
+                {tooBig ? <StoredUploadChips draft={tooBig.draft} /> : null}
                 <PromptAttachmentFailures
                   failures={attachmentConfig.failures ?? []}
                   onDismiss={attachmentConfig.onDismissFailure}
@@ -752,6 +759,7 @@ export function PromptBoxInternal({
           </div>
         </div>
       </form>
+      {tooBig ? <TooBigDialog file={tooBig.file} agent={tooBig.agent} onAnswer={tooBig.onAnswer} /> : null}
     </OverlayCloseFocusContext.Provider>
   );
 }

@@ -54,6 +54,24 @@ function resolveSinglePublicHostId(
   return host?.id ?? null;
 }
 
+export function isPrimaryHost(
+  deps: Pick<AppDeps, "config" | "db">,
+  hostId: string,
+): boolean {
+  const host = getHost(deps.db, hostId);
+  if (
+    host === null ||
+    host.destroyedAt !== null ||
+    host.phase === "removing" ||
+    host.phase === "destroyed" ||
+    host.connectMachineId !== null
+  ) {
+    return false;
+  }
+  // A single public host can be a remote daemon. Never infer tool access.
+  return readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) === hostId;
+}
+
 export function resolvePrimaryHostId(deps: PrimaryHostDeps): string | null {
   const configured = readPrimaryHostIdFromDataDir({
     dataDir: deps.config.dataDir,

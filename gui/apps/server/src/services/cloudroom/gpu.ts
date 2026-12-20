@@ -49,12 +49,16 @@ export class GpuApprovals {
       (approval: ResizeApproval, approve) => api({ decide: { id: approval.id, approve, target_vcpus: approval.payload.target_vcpus, target_memory_mib: approval.payload.target_memory_mib } }));
   }
 
-  /** A card from the website's reply to this server's own call (Local threads). */
-  show(threadId: string, approval: unknown): void {
+  /** A card from the website's reply to this server's own call: Local threads, and a click on a GPU offer
+   *  (gpu-offer.ts). No agent waits for that click's GPU, so `approved` gets the website's answer to an approval. */
+  show(threadId: string, approval: unknown, approved?: (answer: Promise<unknown>) => Promise<void>): void {
     const parsed = approvalSchema.safeParse(approval);
     if (parsed.success) this.ask(threadId, parsed.data.id, this.website, RENDERER_ID,
       async () => parsed.data,
-      (a: Approval, approve) => this.website({ decide: { id: a.id, approve, max_credits: a.payload.max_credits } }));
+      (a: Approval, approve) => {
+        const answer = this.website({ decide: { id: a.id, approve, max_credits: a.payload.max_credits } });
+        return approve && approved ? approved(answer) : answer;
+      });
   }
 
   private ask<T extends { id: string; title: string; payload: Record<string, unknown> }>(

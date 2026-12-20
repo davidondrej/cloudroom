@@ -1,3 +1,4 @@
+import { storedFileNote } from "@cloudroom/domain";
 import { cloudApi, CloudError, type CloudAttachmentRef } from "./cloud-api";
 
 type Json = Record<string, unknown>;
@@ -132,6 +133,12 @@ export class CloudAttachments {
       }
       if (part.type === "localImage" || part.type === "localFile") {
         const path = typeof part.path === "string" ? part.path : "";
+        // It is in cloud storage: the agent only needs to know how to get it.
+        const stored = storedFileNote({ type: "localFile", path, ...(typeof part.name === "string" ? { name: part.name } : {}) });
+        if (stored !== null) {
+          texts.push(stored);
+          continue;
+        }
         const item = this.staged.get(path);
         if (!item) {
           return json(

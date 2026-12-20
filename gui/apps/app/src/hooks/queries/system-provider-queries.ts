@@ -567,25 +567,33 @@ export function useSystemProviderStates(
   });
 }
 
+export function systemUsageLimitsQueryOptions(args: {
+  hostId?: string | undefined;
+  providerId: string;
+}) {
+  return queryOptions({
+    ...FOCUS_OWNED_LIVE_QUERY_POLICY,
+    queryFn: ({ signal }) =>
+      sdk.system.usageLimits({
+        providerId: args.providerId,
+        signal,
+        ...(args.hostId === undefined ? {} : { hostId: args.hostId }),
+      }),
+    queryKey: systemUsageLimitsQueryKey(args.hostId ?? null, args.providerId),
+  });
+}
+
 export function useSystemProviderUsageLimits(
   args: QueryOptions & {
     hostId?: string;
     providerIds: readonly string[];
   },
 ) {
-  const hostId = args.hostId ?? null;
   const isEnabled = args.enabled ?? true;
   const results = useQueries({
     queries: args.providerIds.map((providerId) => ({
-      ...FOCUS_OWNED_LIVE_QUERY_POLICY,
+      ...systemUsageLimitsQueryOptions({ hostId: args.hostId, providerId }),
       enabled: isEnabled,
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        sdk.system.usageLimits({
-          providerId,
-          signal,
-          ...(args.hostId === undefined ? {} : { hostId: args.hostId }),
-        }),
-      queryKey: systemUsageLimitsQueryKey(hostId, providerId),
     })),
   });
 

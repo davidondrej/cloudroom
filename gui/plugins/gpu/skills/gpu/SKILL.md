@@ -26,5 +26,5 @@ description: Rent a GPU box with `room-cli gpu` for training, large models, CUDA
 
 - One session per thread. It stops by itself at its hours or spending limit, or when it sits idle: no command running, or the GPU unused. That takes 5 minutes on the Free plan and 15 on paid plans, less while GPUs are scarce. Its files are deleted when it stops, so pull results first.
 - `--count` up to 4 GPUs, `--hours` up to 8, `--on-demand` to avoid spot preemption. The Free plan gets 1 GPU and 1 session, and its 1,000 Cloud Credits cover about 8 minutes of spot H100 or 25 minutes of spot RTX 4090: leave `--hours` out and the session takes what they cover. The box has 4 vCPU and 16 GB RAM per GPU: add `--cpu` or `--memory` when the job needs more, like loading a large model. `--disk` and `--image` change the box too.
-- The box may only reach package registries (PyPI, apt, GitHub), not the whole internet.
+- The box may only reach package registries (PyPI, apt, GitHub) and Hugging Face, not the whole internet. `pip` there needs `--break-system-packages`.
 - `room-cli gpu help` lists every command.

@@ -107,6 +107,9 @@ const NON_DESTROYED_ENVIRONMENT_STATUSES = environmentStatusValues.filter(
   (status) => status !== "destroyed",
 );
 
+export const ASK_USER_QUESTION_PLUGIN_ID = "ask-user-question";
+export const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+
 export const MACHINE_ALLOWED_PLUGIN_RPCS: Readonly<
   Record<string, ReadonlySet<string>>
 > = {
@@ -126,6 +129,22 @@ export const MACHINE_ALLOWED_PLUGIN_CLI_SUBCOMMANDS: Readonly<
     "shares",
   ]),
 };
+
+export const MACHINE_ALLOWED_PLUGIN_AGENT_TOOLS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  [ASK_USER_QUESTION_PLUGIN_ID]: new Set([ASK_USER_QUESTION_TOOL_NAME]),
+};
+
+export function isMachineAllowedPluginAgentTool(
+  pluginId: string,
+  toolName: string,
+): boolean {
+  return (
+    Object.hasOwn(MACHINE_ALLOWED_PLUGIN_AGENT_TOOLS, pluginId) &&
+    MACHINE_ALLOWED_PLUGIN_AGENT_TOOLS[pluginId]!.has(toolName)
+  );
+}
 
 export function canonicalMachinePath(rawPathname: string): string | null {
   if (!rawPathname.startsWith("/") || /\\|\0|%2f|%5c|%00/iu.test(rawPathname)) {

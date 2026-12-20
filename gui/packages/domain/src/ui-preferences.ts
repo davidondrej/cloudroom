@@ -101,6 +101,7 @@ export const UI_PREFERENCE_KEYS = [
   "skillSuggestions.enabled",
   "projectNudge.enabled",
   "projectNudge.confidence",
+  "deepSeekOffer.shownAt",
   "search.smart",
   "appearance.theme",
   "appearance.showSubagentBar",
@@ -310,6 +311,11 @@ export const uiPreferenceDefinitions = {
     z.number().int().min(1).max(99),
     70,
     "How sure Jev must be, in percent (1–99), before the hint suggests another project. Lower shows it more often.",
+  ),
+  "deepSeekOffer.shownAt": defineUiPreference(
+    z.number().int().min(0),
+    0,
+    "When the new-thread box last offered DeepSeek because a plan was mostly used, in Unix milliseconds. It waits 48 hours before the next offer. 0 is never.",
   ),
   "search.smart": defineUiPreference(
     z.boolean().nullable(),

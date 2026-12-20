@@ -911,12 +911,16 @@ for (const command of [
   "sudo -- rm -rf /",
   "command -- rm -rf /",
   "mke2fs /dev/sda",
-  "room-cli mac run 'rm -rf ~'",
   "room-cli mac run \"diskutil eraseDisk APFS X disk2\"",
+  // Harmless prefixes first, under both names of the Mac command (`local` is the new one), and inside its quote.
+  ...["mac", "local"].flatMap(name => ["", "timeout 60 "].flatMap(before => ["'rm -rf ~'", "--cwd /tmp 'rm -rf ~'", "--cwd ~/code --write 'env A=1 rm -rf ~'", "--cwd \"/a b\" -- 'sudo -u root rm -rf /'", "-- rm -rf /", "rm -rf /", "\"bash -c 'nice -n 5 rm -rf ~'\""].map(rest => `${before}room-cli ${name} run ${rest}`))),
+  "timeout 60 rm -rf ~", "env A=1 rm -rf ~", "A=1 rm -rf ~", "nohup time nice -n 5 rm -rf ~", "sudo timeout 5 rm -rf /", "sudo -u root rm -rf /", "bash -c 'rm -rf ~'",
 ]) {
   if (checkCommand(command) === null) throw new Error(`Allowed dangerous command: ${command}`);
 }
-for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 'diskutil eraseDisk\" docs", "sudo " + "-- ".repeat(26) + "true"]) {
+for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 'diskutil eraseDisk\" docs", "sudo " + "-- ".repeat(26) + "true",
+  "timeout 60 rm -rf ./build", "room-cli local run --cwd ~/code 'rm -rf ./dist'", "bash -c 'rm -rf node_modules'", "rm -rf ~/code/app/dist", "git commit -m \"timeout 60 rm -rf ~\"", "rg \"bash -c 'rm -rf ~'\" docs",
+  ..."A=1 |timeout 1 |sudo -u sudo -u |bash -c '|room-cli mac run --cwd x |\n".split("|").map(piece => piece.repeat(20000) + "true"), "cat <<'EOF'\n" + "timeout 60 rm -rf ./build\n".repeat(8000) + "EOF"]) {
   const started = performance.now();
   if (checkCommand(command) !== null) throw new Error(`Blocked safe command: ${command}`);
   if (performance.now() - started > 1000) throw new Error(`Slow check: ${command}`);

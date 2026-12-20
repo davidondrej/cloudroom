@@ -337,7 +337,7 @@ plugin from the app bundle. An app update also updates the bundled copy.
 The community catalog has the reserved name `bb-community` (labeled "BB Community").
 It lists compatible plugins from Cloudroom creators and BB Community that live outside
 the app bundle. cloudroom requests the v2 manifest from
-https://www.cloudroom.dev/marketplace/v2/marketplace.json. Set ROOM_MARKETPLACE_URL to
+https://marketplace.cloudroom.run/v2/marketplace.json. Set ROOM_MARKETPLACE_URL to
 override the URL. cloudroom reads the manifest at startup and every two hours.
 
 Publish a plugin for every Cloudroom user with `room-cli plugin publish`. Cloudroom hosts
@@ -360,7 +360,7 @@ An install uses the normal git or npm source pipeline. cloudroom records the sou
 marketplace.
 
 Cloudroom also publishes install counts beside the manifest, at
-https://www.cloudroom.dev/marketplace/v2/stats.json. cloudroom re-reads that
+https://marketplace.cloudroom.run/v2/stats.json. cloudroom re-reads that
 file on every refresh — the counts move while the manifest sits unchanged —
 and shows them in the store and in the Installs column of `room-cli plugin search`.
 No third-party marketplace has counts.

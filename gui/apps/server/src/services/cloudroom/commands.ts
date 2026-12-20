@@ -161,7 +161,7 @@ class CloudroomService {
     this.rt.hooks.syncLabel = (threadId, change, tries, resend) => this.children.syncLabel(threadId, change, tries, resend);
     this.rt.hooks.renameShared = (threadId) => this.children.renameShared(threadId);
     this.rt.hooks.queueSnapshot = (threadId) => this.queueEngine.queue(threadId);
-    this.rt.hooks.measureDisk = (threadId, client) => this.stream.measureDisk(threadId, client);
+    this.rt.hooks.measureDisk = (threadId, client) => void this.stream.measureDisk(threadId, client, true);
     this.rt.hooks.restore = (threadId, retry) => this.lifecycle.restore(threadId, retry);
   }
 
@@ -195,6 +195,8 @@ class CloudroomService {
   requireOwnThread(saved: Binding) { return this.rt.requireOwnThread(saved); }
   threadOwnerCheck() { return this.rt.threadOwnerCheck(); }
   clearDisk(threadId: string) { return this.rt.clearDisk(threadId); }
+  /** Reads the disk again after a file left it, so its notice is right at once. */
+  async measureDisk(threadId: string) { await this.stream.measureDisk(threadId, await this.rt.threadClient(threadId, false), true); }
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
   runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }

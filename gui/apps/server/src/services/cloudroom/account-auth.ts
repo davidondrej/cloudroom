@@ -521,7 +521,7 @@ export class CloudAccountAuth {
         // Cloud lacks the login or refused it: resend this Mac's working one (once per login). Otherwise sign in on this
         // Mac first, then the next status check copies the new login.
         if (await this.resendMacCodex()) copied = true;
-        else startMacCodexLogin(this.rt.host.deps as LoggedWorkSessionDeps);
+        else startMacCodexLogin(this.rt.host.deps as LoggedWorkSessionDeps).cloud = true;
       }
       const run = macCodexLogin();
       let reread = false;
@@ -548,8 +548,9 @@ export class CloudAccountAuth {
       const status = copied || reread ? (await this.sandboxLogin("codex"))! : sandbox;
       if (run?.installingSince) return { ...status, state: "waiting" as const, login_id: "mac", verification_url: null, message: null, installing_since: run.installingSince };
       if (run && !run.done) return { ...status, state: "waiting" as const, login_id: "mac", verification_url: run.url, message: "Finish signing in to ChatGPT in your browser." };
-      // A failed sign-in wins over "connected": Cloud can still hold the old login it refuses.
-      if (run?.error && !copied) {
+      // A failed sign-in wins over "connected": Cloud can still hold the old login it refuses. The Keychain hint wins only
+      // after a Cloud Connect: a sign-in started on this computer alone never hides a working Cloud login (#114).
+      if (run?.error && !copied && (run.cloud || !run.keychain)) {
         if (!run.reported) {
           run.reported = true;
           reportAgentConnect("codex", "failed", { code: run.errorCode ?? "login_failed", message: run.error, ms: Date.now() - run.startedAt, cliPlace: cliPlace(findCliExecutable("codex")) });

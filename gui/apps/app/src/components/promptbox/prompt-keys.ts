@@ -34,6 +34,8 @@ export interface PromptKeyContext {
   onEscape: (() => void) | undefined;
   /** Runs before Enter submits. Returning true keeps the prompt unsent. */
   onEnterKey: (() => boolean) | undefined;
+  /** Runs on Tab when no menu or grey suggestion takes it. */
+  onTabKey: (() => void) | undefined;
   /** App-wide shortcuts get the key before the prompt does. */
   runAppShortcut: (event: KeyboardEvent) => boolean;
   submit: () => void;
@@ -107,6 +109,13 @@ const ghostTextKey: PromptKeyHandler = ({
   return true;
 };
 
+const tabKey: PromptKeyHandler = ({ event, onTabKey }) => {
+  if (!onTabKey || event.key !== "Tab" || hasModifier(event)) return false;
+  event.preventDefault();
+  onTabKey();
+  return true;
+};
+
 const escapeKey: PromptKeyHandler = ({ event, editor, onEscape }) => {
   if (event.key !== "Escape") return false;
   if (onEscape) onEscape();
@@ -170,6 +179,7 @@ const submitKey: PromptKeyHandler = ({
 const HANDLERS: readonly PromptKeyHandler[] = [
   typeaheadKeys,
   ghostTextKey,
+  tabKey,
   escapeKey,
   historyKeys,
   modifierSubmitKey,

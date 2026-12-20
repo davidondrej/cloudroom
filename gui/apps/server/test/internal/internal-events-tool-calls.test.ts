@@ -35,6 +35,7 @@ import {
   seedEvent,
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedThread,
   seedThreadFixture,
@@ -123,7 +124,13 @@ describe("internal event and tool-call routes", () => {
       });
       setPluginAgentContributions({
         listSkillRootContributions: () => [],
-        listAgentTools: () => [],
+        listAgentTools: () => [
+          {
+            pluginId: "fixture",
+            tool: { name: record.name, description: "Wait", inputSchema: {} },
+            instructions: null,
+          },
+        ],
         listInstructionContributions: () => [],
         findAgentTool: (name) =>
           name === record.name ? { pluginId: "fixture", record } : undefined,
@@ -135,6 +142,7 @@ describe("internal event and tool-call routes", () => {
         const { host, session } = seedHostSession(harness.deps, {
           id: "host-streaming-tool-call",
         });
+        seedPrimaryHost(harness.deps, host.id);
         const { project } = seedProjectWithSource(harness.deps, {
           hostId: host.id,
         });

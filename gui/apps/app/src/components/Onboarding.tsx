@@ -159,7 +159,9 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
     void saveShownChoices();
     close(autoStart);
   };
-  useFirstAgentDefault(progress.agents);
+  const [pickedExtra, setPickedExtra] = useState(false);
+  const pickedExtraRef = useRef(false);
+  useFirstAgentDefault(progress.agents, pickedExtraRef);
   const first = done.findIndex((isDone) => !isDone);
   const [picked, setPicked] = useState<number | null>(null);
   const step = picked ?? (first === -1 ? 3 : first);
@@ -184,10 +186,15 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
     wasSignedIn.current = signedIn;
   }, [signedIn, step, done]);
   // Stay on the agent step after one agent connects; only both connecting moves on by itself, after a countdown.
-  const { claude, codex } = progress.agents;
+  const { claude, codex, other } = progress.agents;
   const hadAgents = useRef({ claude, codex });
   const [stamped, setStamped] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
+  const markPickedExtra = useCallback(() => {
+    pickedExtraRef.current = true;
+    setPickedExtra(true);
+    setCountdown(null);
+  }, []);
   const stepRef = useRef(step);
   useEffect(() => {
     stepRef.current = step;
@@ -201,16 +208,18 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
       return setCountdown(null);
     }
     if ((claude && !had.claude) || (codex && !had.codex)) setStamped(true);
+    if (pickedExtra || other !== null) return setCountdown(null);
     if (claude && codex && !(had.claude && had.codex)) setCountdown(AGENT_COUNTDOWN);
-  }, [claude, codex, step, picked]);
+  }, [claude, codex, other, pickedExtra, step, picked]);
   const advanceAfterCountdown = useRef<() => void>(() => {});
   useEffect(() => {
     advanceAfterCountdown.current = () => {
       void (async () => {
+        if (stepRef.current !== 1 || pickedExtraRef.current) return;
         await saveShownChoices().catch((error: unknown) => {
           appToast.error(error instanceof Error ? error.message : "Could not save setup preferences.");
         });
-        if (stepRef.current !== 1) return;
+        if (stepRef.current !== 1 || pickedExtraRef.current) return;
         trackAgentDone("both");
         finishAgentStep();
       })();
@@ -311,7 +320,7 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
             {step === 1 && stamped ? <TickStamp key={`${claude}-${codex}`} /> : <RoomLogo className="mb-6 size-[72px] -rotate-[5deg]" />}
             <p className="font-serif text-base text-(--ob-muted) italic">Step {step + 1} of 4</p>
             {step === 0 && (progress.ownCore ? <OwnCoreDone next={next} /> : signedOut && ownCoreForm ? <OwnCoreStep /> : <AccountStep email={account.data?.account?.email ?? null} signingIn={account.data?.signingIn === true} error={account.data?.signInError ?? null} next={next} fresh={fresh} skip={signedOut ? skip : null} />)}
-            {step === 1 && <AgentStep progress={progress} onDone={(detail) => { trackAgentDone(detail); finishAgentStep(); }} stamped={stamped} left={countdown} choices={choices} setChoices={setChoices} onChoiceShown={markChoiceShown} />}
+            {step === 1 && <AgentStep progress={progress} onDone={(detail) => { trackAgentDone(detail); finishAgentStep(); }} onPickExtra={markPickedExtra} stamped={stamped} left={countdown} choices={choices} setChoices={setChoices} onChoiceShown={markChoiceShown} />}
             {step === 2 && <GithubStep progress={progress} next={next} stay={()=>setPicked(2)} />}
             {step === 3 && <ProjectStep close={leave} added={added} setAdded={setAdded} imported={imported} setImported={setImported} />}
             <SharingNote className="mt-10 md:hidden" />
@@ -340,16 +349,16 @@ function useSetDefaultAgent() {
   };
 }
 
-function useFirstAgentDefault({ claude, codex }: { claude: boolean; codex: boolean }) {
+function useFirstAgentDefault({ claude, codex, other }: { claude: boolean; codex: boolean; other: string | null }, pickedExtra: { current: boolean }) {
   const settings = useSystemConfig().data?.generalSettings;
   const setDefault = useSetDefaultAgent();
   const assigned = useRef(false);
   const agent = claude ? "claude-code" : codex ? "codex" : null;
   useEffect(() => {
-    if (assigned.current || !agent || !settings || settings.defaultProviderId !== null) return;
+    if (assigned.current || !agent || !settings || settings.defaultProviderId !== null || pickedExtra.current || other !== null) return;
     assigned.current = true;
     setDefault(agent);
-  }, [agent, settings, setDefault]);
+  }, [agent, other, pickedExtra, settings, setDefault]);
 }
 
 function nextStep(done: boolean[], from: number) {
@@ -566,7 +575,7 @@ function OwnCoreDone({ next }: { next: () => void }) {
 }
 
 type Choices = { macAccess: boolean; copyLogins: boolean };
-function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onChoiceShown }: { progress: ReturnType<typeof useSetupProgress>; onDone: (detail: SetupDetail) => void; stamped: boolean; left: number | null; choices: Choices; setChoices: (choices: Choices) => void; onChoiceShown: (kind: "mac" | "logins") => void }) {
+function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setChoices, onChoiceShown }: { progress: ReturnType<typeof useSetupProgress>; onDone: (detail: SetupDetail) => void; onPickExtra: () => void; stamped: boolean; left: number | null; choices: Choices; setChoices: (choices: Choices) => void; onChoiceShown: (kind: "mac" | "logins") => void }) {
   const { account, agents, claude, codex, ready, offline } = progress;
   const defaultAgent = useSystemConfig().data?.generalSettings.defaultProviderId;
   const { localHostId } = useHostDaemon();
@@ -585,6 +594,7 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   }, [installedMacAgents.isPending, installedMacAgents.data]);
   const setDefault = useSetDefaultAgent();
   const pick = (agent: string) => {
+    onPickExtra();
     if (agent === defaultAgent) return;
     track("agent", "started", agentDetail(agent));
     setDefault(agent);
@@ -703,8 +713,14 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
           <CloudroomSlot
             on={cloudroomOn}
             waiting={waiting}
-            // Only Free accounts get the 1,000, and one that dropped back to Free may have none.
-            freeCredits={(account.data?.plan ?? "free") === "free" && account.data?.planUsage?.creditsLimit !== 0}
+            // Only promise free credits when a Free account has confirmed remaining balance.
+            freeCredits={
+              account.data?.plan === "free" &&
+              account.data?.planUsage != null &&
+              account.data.planUsage.credits !== null &&
+              account.data.planUsage.creditsLimit > 0 &&
+              account.data.planUsage.credits < account.data.planUsage.creditsLimit
+            }
             onClick={() => pick(CLOUDROOM_AGENT_ID)}
           />
         )}

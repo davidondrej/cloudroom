@@ -1,4 +1,6 @@
 import { ThreadMachineStatus } from "@/components/promptbox/banner/ThreadMachineStatus";
+import { COMPUTER } from "@cloudroom/domain";
+import { macIsOff } from "@/cloud/cloud-mode";
 import { canRecoverCloudSend } from "@/cloud/remote-cloud-send";
 import { OtherMacUnavailableError, onMacConnectionChange, otherMacLostAt, viewingOtherMac } from "@/cloud/mac-connection";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
@@ -38,7 +40,8 @@ import { createPortal } from "react-dom";
 import { useIsMutating, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { CloudDiskNotice, CloudRestoreNotice, ContinueFromCopyButton } from "@/components/CloudUsageLimitNotice";
+import { CloudDiskNotice } from "@/components/CloudDiskNotice";
+import { CloudRestoreNotice, ContinueFromCopyButton } from "@/components/CloudUsageLimitNotice";
 import { VpsThreadNotice } from "@/components/VpsThreadNotice";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { ThreadContextWindowActions } from "@/components/thread/timeline";
@@ -96,6 +99,7 @@ import { ThreadWorkflowCard } from "@/components/promptbox/banner/ThreadWorkflow
 import { ThreadBackgroundCommandsCard } from "@/components/promptbox/banner/ThreadBackgroundCommandsCard";
 import { ThreadModelFallbackCard } from "@/components/promptbox/banner/ThreadModelFallbackCard";
 import { InlineMessageEditorFrame } from "@/components/promptbox/InlineMessageEditorFrame";
+import { useTooBigFiles } from "@/components/promptbox/TooBigFiles";
 import type { ModelReasoningPickerSelection } from "@/components/pickers/ModelReasoningPicker";
 import type {
   WorkspaceChangedFileSelection,
@@ -571,13 +575,18 @@ export function ThreadDetailPromptArea({
     thread.providerId,
     cloudState.data?.sessionId,
   );
+  const macOff = macIsOff();
   const providerSwitchDisabledReason = isThreadBusyForSwitch
     ? "Wait until the agent finishes to switch agents."
-    : undefined;
+    : macOff
+      ? `Open Cloudroom on your ${COMPUTER} to switch agents.`
+      : undefined;
   const modelSwitchDisabledReason =
     isThreadBusyForSwitch && isCloud && !canQueueCloudModelChange
       ? "Wait until the agent finishes to switch models."
-      : undefined;
+      : macOff && thread.providerId !== "claude-code"
+        ? `Open Cloudroom on your ${COMPUTER} to switch models for this agent.`
+        : undefined;
   const isCloudSessionModelSwitchPending =
     isCloud &&
     Boolean(cloudState.data?.sessionId) &&
@@ -713,6 +722,13 @@ export function ThreadDetailPromptArea({
     },
     [updateSentMessageEditDraft],
   );
+  const tooBigFiles = useTooBigFiles({
+    draft: promptDraft.storageKey,
+    projectId,
+    agent: thread.providerId,
+    cloud: isCloud && !onVps,
+    add: promptDraft.addAttachment,
+  });
   const {
     bottomAttachmentFailures,
     dismissBottomAttachmentFailures,
@@ -725,6 +741,7 @@ export function ThreadDetailPromptArea({
   } = useComposerAttachmentUploads({
     projectId,
     addDraftAttachment: promptDraft.addAttachment,
+    tooBigFiles,
     inlineEditSessionId: inlineDraftSession?.editSessionId ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
@@ -1747,6 +1764,7 @@ export function ThreadDetailPromptArea({
       onDismissFailure: dismissBottomAttachmentFailures,
       onAttachFiles: handleAttachBottomFiles,
       onRemove: promptDraft.removeAttachment,
+      tooBig: tooBigFiles.config,
     }),
     [
       bottomAttachmentFailures,
@@ -1756,6 +1774,7 @@ export function ThreadDetailPromptArea({
       isAttachingBottomFiles,
       projectId,
       promptDraft.removeAttachment,
+      tooBigFiles.config,
     ],
   );
   const runCopyCommand = useCopyCommand(
@@ -2718,7 +2737,7 @@ export function ThreadDetailPromptArea({
   const cloudWaiting = cloudError || cloudRestore ? null : cloudState.data?.waiting ?? null;
   const cloudReconnecting = Boolean(cloudWaiting) || (!cloudRestore && cloudReconnectingNow && cloudReconnectingLong);
   const vpsNotice = cloudState.data?.vps || cloudState.data?.move ? <VpsThreadNotice threadId={thread.id} move={cloudState.data.move} outOfMemory={cloudState.data.outOfMemory} /> : null;
-  const cloudLimitNotice = isCloud && !shouldHideComposer ? cloudState.data?.usageLimit ? null : cloudState.data?.disk ? <><CloudDiskNotice key={thread.id} threadId={thread.id} disk={cloudState.data.disk} vps={cloudState.data.vps} />{vpsNotice}</> : vpsNotice : null;
+  const cloudLimitNotice = isCloud && !shouldHideComposer ? cloudState.data?.usageLimit ? null : cloudState.data?.disk ? <><CloudDiskNotice key={thread.id} threadId={thread.id} disk={cloudState.data.disk} awake={cloudState.data.awake} vps={cloudState.data.vps} />{vpsNotice}</> : vpsNotice : null;
   const cloudFixPrompt = cloudError || cloudState.data?.failedStart ? cloudThreadFixPrompt(thread.id, thread.providerId, cloudError) : null;
   const cloudStatusKey = `${thread.id}|${cloudState.data?.failedStart ? "failed" : ""}|${cloudError ?? ""}`;
   const cloudStatusDismissed = dismissedCloudStatus === cloudStatusKey;
@@ -2791,7 +2810,7 @@ export function ThreadDetailPromptArea({
   const slotCards = shouldHideComposer ? null : (
     <>
       {!isCloud && !teleporting && canTeleport && <TryCloudCard threadId={thread.id} active={thread.status === "active"} attached={cardsOnInput} onMove={startTeleport} />}
-      <SitesCard threadId={thread.id} idle={runtimeDisplayStatus === "idle" && !isStopRequested} attached={cardsOnInput} />
+      <SitesCard threadId={thread.id} turn={thread.latestAttentionAt} idle={runtimeDisplayStatus === "idle" && !isStopRequested} attached={cardsOnInput} />
       <SkillSuggestionCard threadId={thread.id} idle={runtimeDisplayStatus === "idle" && !isStopRequested && currentPromptDraft.text.trim() === ""} turnKey={thread.updatedAt} attached={cardsOnInput}
         onUse={(prompt) => { setBottomComposerText(prompt, []); void handleSend(); }} />
       <BuildNextCard working={runtimeDisplayStatus === "active" && !isStopRequested && !pendingInteractionNode} attached={cardsOnInput} />

@@ -1,4 +1,4 @@
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { PendingInteraction, ThreadListEntry } from "@cloudroom/domain";
 import type {
   PromptHistoryResponse,
@@ -109,6 +109,11 @@ export function useThread(id: string, options?: ThreadQueryCommonOptions) {
       staleTime: DETAIL_STALE_MS,
     },
   );
+}
+
+/** Whether the thread runs in Cloud, once the app has read it. Unlike `useThread`, it re-renders for nothing else. */
+export function useIsCloudThread(id = ""): boolean | undefined {
+  return useQuery({ queryKey: threadQueryKey(id), queryFn: skipToken, select: (thread: ThreadResponse) => thread.executionTarget === "cloud" }).data;
 }
 
 export async function prefetchThreadDetailBootstrap(

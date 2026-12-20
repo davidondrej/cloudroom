@@ -260,7 +260,7 @@ class Virtualizer<
   // Earliest index resized since the last rebuild of the measurements.
   private pendingMin: number | null = null;
   private viewportSize: number | null = null;
-  private iosDeferredAdjustment = 0;
+  private iosDeferredAdjustments: { index: number; delta: number }[] = [];
   private iosTouching = false;
   private iosJustTouchEnded = false;
   private iosTouchEndTimerId: number | null = null;
@@ -330,6 +330,7 @@ class Virtualizer<
       this.targetWindow.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.iosDeferredAdjustments = [];
     this.scrollState = null;
     this.scrollElement = null;
     this.targetWindow = null;
@@ -447,7 +448,7 @@ class Virtualizer<
 
   private flushIosDeferredIfReady() {
     if (
-      this.iosDeferredAdjustment === 0 ||
+      this.iosDeferredAdjustments.length === 0 ||
       this.isScrolling ||
       this.iosTouching ||
       this.iosJustTouchEnded
@@ -458,20 +459,32 @@ class Virtualizer<
     // next in-bounds scroll event retries.
     const offset = this.getScrollOffset();
     if (offset < 0 || offset > this.getMaxScrollOffset()) return;
-    const delta = this.iosDeferredAdjustment;
-    this.iosDeferredAdjustment = 0;
-    const nextOffset = Math.max(0, offset + delta);
-    this.scrollOffset = nextOffset;
-    this.writeScrollOffset(
-      nextOffset,
-      undefined,
+    const pending = this.iosDeferredAdjustments;
+    this.iosDeferredAdjustments = [];
+    if (offset <= 0) return;
+    let delta = 0;
+    for (const entry of pending) {
+      if (entry.index < 0 || entry.index >= this.options.count) continue;
+      const itemEnd =
+        this.flat !== null
+          ? this.flat[entry.index * 2] + this.flat[entry.index * 2 + 1]
+          : this.measurementsCache[entry.index]?.end;
+      if (itemEnd !== undefined && itemEnd <= offset) {
+        delta += entry.delta;
+      }
+    }
+    if (delta === 0) return;
+    this.applyScrollOffsetAfterLayout(
+      offset,
+      delta,
       `virt:iosFlush(${delta > 0 ? "+" : ""}${Math.round(delta)})`,
     );
   }
 
   private scheduleScrollReconcile() {
     if (!this.targetWindow) {
-      this.scrollState = null;
+      this.iosDeferredAdjustments = [];
+    this.scrollState = null;
       return;
     }
     if (this.rafId != null) return;
@@ -487,7 +500,8 @@ class Virtualizer<
     const state = this.scrollState;
     if (!state || !this.scrollElement) return;
     if (this.now() - state.startedAt > MAX_RECONCILE_MS) {
-      this.scrollState = null;
+      this.iosDeferredAdjustments = [];
+    this.scrollState = null;
       return;
     }
     const targetOffset =
@@ -503,7 +517,8 @@ class Virtualizer<
       if (this.getScrollOffset() !== targetOffset) {
         this.writeScrollOffset(targetOffset, "auto", "virt:reconcile");
       }
-      this.scrollState = null;
+      this.iosDeferredAdjustments = [];
+    this.scrollState = null;
       return;
     }
     if (targetChanged) {
@@ -709,24 +724,46 @@ class Virtualizer<
     return { delta, shouldAdjust };
   }
 
-  private commitResizes(
+  private applyScrollOffsetAfterLayout(
     baseOffset: number,
-    totalDelta: number,
+    delta: number,
     reason: string,
   ) {
+    let nextOffset = Math.max(0, baseOffset + delta);
+    // Update scrollOffset and DOM geometry before writing scrollTop so the
+    // browser never clamps against the old container height; then reconcile if
+    // the updated total height is still smaller than nextOffset.
+    this.scrollOffset = nextOffset;
+    this.notify(false);
+    if (this.scrollElement && this.scrollElement.scrollHeight > 0) {
+      const clampedOffset = Math.min(
+        nextOffset,
+        Math.max(0, this.getMaxScrollOffset()),
+      );
+      if (clampedOffset !== nextOffset) {
+        nextOffset = clampedOffset;
+        this.scrollOffset = nextOffset;
+        this.notify(false);
+      }
+    }
+    this.writeScrollOffset(nextOffset, undefined, reason);
+  }
+
+  private commitResizes(
+    baseOffset: number,
+    adjusted: { index: number; delta: number }[],
+    reason: string,
+  ) {
+    let totalDelta = 0;
+    for (const entry of adjusted) totalDelta += entry.delta;
     if (totalDelta !== 0) {
       if (
         isIOSWebKit() &&
         (this.isScrolling || this.iosTouching || this.iosJustTouchEnded)
       ) {
-        this.iosDeferredAdjustment += totalDelta;
+        this.iosDeferredAdjustments.push(...adjusted);
       } else {
-        const nextOffset = Math.max(0, baseOffset + totalDelta);
-        // Update scrollOffset and DOM geometry before writing scrollTop so the
-        // browser never clamps against the old container height.
-        this.scrollOffset = nextOffset;
-        this.notify(false);
-        this.writeScrollOffset(nextOffset, undefined, reason);
+        this.applyScrollOffsetAfterLayout(baseOffset, totalDelta, reason);
         return;
       }
     }
@@ -736,9 +773,7 @@ class Virtualizer<
   private resizeEntries(entries: ResizeObserverEntry[]) {
     const baseOffset = this.getLiveScrollOffset();
     let changed = false;
-    let totalDelta = 0;
-    let lastAdjustedIndex = -1;
-    let adjustedCount = 0;
+    const adjusted: { index: number; delta: number }[] = [];
     for (const entry of entries) {
       const node = entry.target as TItemElement;
       const index = this.indexFromElement(node);
@@ -761,19 +796,20 @@ class Virtualizer<
       if (!result) continue;
       changed = true;
       if (result.shouldAdjust) {
-        totalDelta += result.delta;
-        lastAdjustedIndex = index;
-        adjustedCount++;
+        adjusted.push({ index, delta: result.delta });
       }
     }
     if (!changed) return;
+    let totalDelta = 0;
+    for (const entry of adjusted) totalDelta += entry.delta;
+    const last = adjusted[adjusted.length - 1];
     const tag =
-      adjustedCount === 1
-        ? `#${lastAdjustedIndex}`
-        : `x${adjustedCount}#${lastAdjustedIndex}`;
+      adjusted.length === 1
+        ? `#${last!.index}`
+        : `x${adjusted.length}#${last?.index ?? -1}`;
     this.commitResizes(
       baseOffset,
-      totalDelta,
+      adjusted,
       `virt:resize${tag}(${totalDelta > 0 ? "+" : ""}${Math.round(totalDelta)})`,
     );
   }
@@ -784,7 +820,7 @@ class Virtualizer<
     if (!result) return;
     this.commitResizes(
       baseOffset,
-      result.shouldAdjust ? result.delta : 0,
+      result.shouldAdjust ? [{ index, delta: result.delta }] : [],
       `virt:resize#${index}(${result.delta > 0 ? "+" : ""}${Math.round(result.delta)})`,
     );
   }

@@ -1220,6 +1220,7 @@ async function resolveAgentConfiguration(
   args: {
     context: Omit<PluginApi.PluginAgentConfigurationContext, "pluginMetadata">;
     skillIdsByPlugin: ReadonlyMap<string, readonly string[]>;
+    pluginId?: string;
   },
 ): Promise<Internal.PluginResolvedAgentConfiguration> {
   const allTools = collectAgentTools(ctx);
@@ -1228,6 +1229,10 @@ async function resolveAgentConfiguration(
   const dynamicInstructions: Array<{ pluginId: string; text: string }> = [];
   const plugins = ctx.runtime.store
     .loadedEntries()
+    .filter(
+      ([pluginId]) =>
+        args.pluginId === undefined || pluginId === args.pluginId,
+    )
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([pluginId, plugin]) => ({
       pluginId,

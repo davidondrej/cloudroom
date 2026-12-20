@@ -25,6 +25,7 @@ import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
 import type { ExecutionControlsProps } from "./ExecutionControls";
 import type { LocationCommandSuggestion } from "./mentions/typeahead-types";
 import type { PromptBoxAction } from "./PromptBoxActionsMenu";
+import type { TooBigFilesConfig } from "./TooBigFiles";
 
 export type { PromptBoxAction };
 
@@ -114,6 +115,8 @@ export const INERT_TYPEAHEAD_COMMAND_CONFIG: TypeaheadCommandConfig = {
 export interface AttachmentFailure {
   name: string;
   reason: string;
+  /** What can be done about it. */
+  action?: { label: string; run: () => void };
 }
 
 export interface AttachmentsConfig {
@@ -125,6 +128,8 @@ export interface AttachmentsConfig {
   onAttachFiles?: (files: File[]) => void | Promise<void>;
   onRemove?: (path: string) => void;
   projectId?: string;
+  /** Files too big to attach, for chat boxes that offer to store them. */
+  tooBig?: TooBigFilesConfig;
 }
 
 export interface HistoryConfig {
@@ -192,6 +197,8 @@ export interface PromptBoxProps {
   onEscape?: () => void;
   /** Runs on the Enter key only, before it submits. Return true to skip the submit. */
   onEnterKey?: () => boolean;
+  /** Runs on Tab when no menu or grey suggestion takes it. */
+  onTabKey?: () => void;
   blurOnPointerSubmit?: boolean;
   placeholder?: string;
   placeholderHint?: string;

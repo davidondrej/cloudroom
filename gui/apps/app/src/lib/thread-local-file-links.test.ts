@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as cloudMode from "@/cloud/cloud-mode";
 import {
   asksHostIfFolder,
   isThreadHostFolder,
+  readRowFilePath,
   resolveThreadLocalFileLink,
 } from "./thread-local-file-links";
 
@@ -200,6 +202,22 @@ describe("resolveThreadLocalFileLink", () => {
         threadStorageRootPath: "/Users/me/.bb/thread-storage/thr_one",
       },
     });
+  });
+});
+
+describe("readRowFilePath", () => {
+  it("opens full and short paths, but not ~", () => {
+    expect(readRowFilePath("/w/src/orb.js", undefined)).toBe("/w/src/orb.js");
+    expect(readRowFilePath("src/orb.js", "/w")).toBe("/w/src/orb.js");
+    expect(readRowFilePath("~/.zshrc", "/w")).toBeNull();
+  });
+
+  it("opens only images while the computer is off", () => {
+    const off = vi.spyOn(cloudMode, "macIsOff").mockReturnValue(true);
+    expect(readRowFilePath("/w/oldsam90.jpg", "/w")).toBe("/w/oldsam90.jpg");
+    expect(readRowFilePath("/w/orb.js", "/w")).toBeNull();
+    off.mockRestore();
+    expect(readRowFilePath("/w/orb.js", "/w")).toBe("/w/orb.js");
   });
 });
 

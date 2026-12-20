@@ -237,7 +237,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   });
 
   const machineAuth = await createMachineAuthService({
-    dataDir: serverConfig.ROOM_DATA_DIR,
     db,
     logger,
   });

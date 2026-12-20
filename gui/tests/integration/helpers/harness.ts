@@ -212,7 +212,6 @@ async function startIntegrationServer(
     openTimeoutMs: 50,
   });
   const machineAuth = await createMachineAuthService({
-    dataDir: serverDataDir,
     db,
     logger: testLogger,
   });

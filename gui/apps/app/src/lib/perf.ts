@@ -866,6 +866,20 @@ export function noteScrollWrite(
   scrollWritesByElement.set(element, list);
 }
 
+export function hasRecentVirtualizerScrollWrite(
+  element: Element | null | undefined,
+  maxAgeMs = 100,
+): boolean {
+  const list = element ? scrollWritesByElement.get(element) : undefined;
+  const last = list?.[list.length - 1];
+  return (
+    last !== undefined &&
+    performance.now() - last.at <= maxAgeMs &&
+    (last.source.startsWith("virt:resize") ||
+      last.source.startsWith("virt:iosFlush"))
+  );
+}
+
 export function formatRecentScrollWrites(
   element: Element | null | undefined,
   now = performance.now(),

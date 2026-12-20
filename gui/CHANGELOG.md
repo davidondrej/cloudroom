@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 215
+
+Cloud threads suggest a GPU (2026-12-20)
+
+### Changes
+
+- On paid plans, when a slow job in a Cloud thread would run much faster on a GPU, a small chip offers one, and nothing changes until you approve it.
+- When a Cloud disk fills up, move a big finished file to Cloud Storage right from the warning. Files too big to attach can go there too.
+- On your phone with your computer off, you can now confirm the 18+ notice and start Uncensored threads.
+- Long chats scroll more smoothly when you read back, and the "New" line above new messages is easy to spot.
+- Security fixes.
+
 ## 214
 
 Plugin search that forgives typos (2026-12-20)

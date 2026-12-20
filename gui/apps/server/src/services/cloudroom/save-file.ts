@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, parse } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { openThreadFile, uploadToR2 } from "@cloudroom/config/site-files";
-import { getEnvironment, getProject, getProjectSourceByHost } from "@cloudroom/db";
+import { getEnvironment, getProject, getProjectSourceByHost, listStoredEventRows } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
 import type { ThreadFileSave } from "@cloudroom/sdk";
@@ -14,20 +14,25 @@ import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
 import { isColocatedPrimaryHost } from "../hosts/local-file-stream.js";
 import { requirePublicThread } from "../lib/entity-lookup.js";
+import { threadOutputText } from "../threads/thread-data.js";
 import { CloudroomError } from "./client.js";
 import { cloudroom } from "./commands.js";
-import { isCloudThread } from "./protocol.js";
+import { isCloudThread, publicError } from "./protocol.js";
 import { hostingRequest, quote } from "./thread-site.js";
 
 // The file preview's Save card (docs/scopes/storage-offering.md#save-card): puts a chat's file into the account's cloud
 // storage, as `room-cli storage put` does for an agent. Its bytes go straight to R2, from this computer or from the
-// thread's sandbox.
+// thread's sandbox. A full Cloud disk's "Move to Cloud Storage" (#full-disk there) is the same upload, and then the
+// sandbox's copy goes.
 
 type Thread = ReturnType<typeof requirePublicThread>;
 type Version = { size: number; changedAt: number };
-type Uploading = { version: Version | null; percent: number };
+/** `sent`: these bytes went up from here, so the copy at `key` is this file and not another one with its name and size. */
+type Stored = { version: Version | null; key: string | null; sent: boolean };
+/** `move`: the sandbox's copy goes once the file is stored. */
+type Uploading = Stored & { percent: number; move: boolean };
 /** Each file's upload, or how its last one ended. An app restart forgets them. */
-const saves = new Map<string, Uploading | { version: Version | null; key: string | null; error: string | null }>();
+const saves = new Map<string, Uploading | (Stored & { error: string | null })>();
 const idOf = (threadId: string, path: string) => `${threadId}\0${path}`;
 
 /** As long as Core lets a kept command run. */
@@ -68,19 +73,73 @@ export async function saveState(deps: AppDeps, threadId: string, path: string): 
   return { size, percent: null, key: (!changed && save?.key) || null, error: save?.error ?? null };
 }
 
-export function startSave(deps: AppDeps, threadId: string, path: string): ThreadFileSave {
+/** `move` also takes the file out of its Cloud sandbox, to free the disk. */
+export function startSave(deps: AppDeps, threadId: string, path: string, move = false): ThreadFileSave {
   const thread = requirePublicThread(deps.db, threadId), id = idOf(threadId, path), last = saves.get(id);
+  if (move && !isCloudThread(thread)) throw new ApiError(400, "not_in_cloud", "Only a Cloud thread's file can be moved.");
   // A second click, or another window, follows the upload under way.
-  if (last && "percent" in last) return { size: last.version?.size ?? null, percent: last.percent, key: null, error: null };
-  const save: Uploading = { version: last?.version ?? null, percent: 0 };
+  if (last && "percent" in last) {
+    last.move ||= move;
+    return { size: last.version?.size ?? null, percent: last.percent, key: null, error: null };
+  }
+  const save: Uploading = { version: last?.version ?? null, key: last?.key ?? null, sent: last?.sent ?? false, percent: 0, move };
   saves.set(id, save);
-  void upload(deps, thread, path, save).then((key) => { saves.set(id, { version: save.version, key, error: null }); }, (error: unknown) => {
+  const end = (error: string | null) => { saves.set(id, { version: save.version, key: save.key, sent: save.sent, error }); };
+  void upload(deps, thread, path, save).then(async (key) => {
+    save.key = key;
+    if (save.move) await takeOut(deps, threadId, path, save);
+    end(null);
+  }).catch((error: unknown) => {
     // A CloudroomError says why a sandbox can't wake, like no credits.
     const reason = error instanceof ApiError || error instanceof CloudroomError ? error.message : null;
     if (reason === null) deps.logger.warn({ err: error, threadId }, "A file could not be saved to cloud storage");
-    saves.set(id, { version: save.version, key: null, error: reason ?? "The file did not upload. Try again." });
+    end(reason ?? (save.key ? "The file is in Cloud Storage, but it could not leave the disk. Try again." : "The file did not upload. Try again."));
   });
   return { size: save.version?.size ?? null, percent: 0, key: null, error: null };
+}
+
+/** Every file a process has open. */
+const OPEN_FILES = String.raw`find /proc/[0-9]*/fd -type l -printf '%l\n' 2>/dev/null`;
+
+/** Big files on the checkout's disk, each after its size. Not one Git tracks, or one that is open. Writes nothing: the disk
+ *  can be full. */
+const BIG_FILES = String.raw`disk=$(stat -c %d .)
+open=$(${OPEN_FILES})
+find "$PWD" "$HOME" /repos /tmp -xdev \( -name .git -o -name node_modules -o -path "$HOME/.*" \) -prune -o -type f -size +500000000c -size -5000000001c -printf '%D %s %p\n' 2>/dev/null | sort -u | while read -r on size path; do
+  [ "$on" = "$disk" ] && ! printf '%s\n' "$open" | grep -qxF -- "$path" && ! git -C "$(dirname "$path")" ls-files --error-unmatch -- "$path" >/dev/null 2>&1 && echo "$size $path"
+done
+true`;
+
+/** Finished work. A database or a model can be as big, but an app may need it where it is. */
+const RESULT = /\.(?:mov|mp4|m4v|mkv|webm|avi|mxf|wav|aiff?|flac|psd|tiff?|zip|tar|tgz|gz|zst|7z|pdf|csv)$/i;
+
+/** The file to offer on a low Cloud disk: a result the agent told the user about, so never junk. Null when there is none.
+ *  As few as needed: the smallest that ends the warning (Core's ends at 6 GB free), or else the biggest. Never wakes a
+ *  sandbox. */
+export async function movableFile(deps: AppDeps, threadId: string): Promise<{ path: string; size: number } | null> {
+  const thread = requirePublicThread(deps.db, threadId), disk = cloudroom(deps).threadStatus(threadId)?.disk;
+  if (!isCloudThread(thread) || !disk) return null;
+  const found = await cloudroom(deps).runInCheckout(threadId, BIG_FILES).then(String, (error: unknown) => { throw new ApiError(503, "cloud_files_unread", publicError(error)); });
+  const said = found && listStoredEventRows(deps.db, { threadId, types: ["item/completed"], itemKinds: ["agentMessage"], order: "desc", limit: 100 }).map(threadOutputText).join("\n");
+  // The whole name: export.csv isn't named by final_export.csv.
+  const named = (name: string) => said.split(name).some((before, at, parts) => at < parts.length - 1 && !/[\w-]$/.test(before) && !/^[\w-]/.test(parts[at + 1]!));
+  const results = found.split("\n").map((line) => ({ size: Number(line.split(" ", 1)[0]), path: line.slice(line.indexOf(" ") + 1) })).filter(({ path }) => RESULT.test(path));
+  // Two files with one name are told apart by their folder.
+  const files = results.filter(({ path }) => named(results.filter((other) => basename(other.path) === basename(path)).length > 1 ? path.split("/").slice(-2).join("/") : basename(path)))
+    .sort((a, b) => a.size - b.size);
+  const free = (disk.totalBytes ?? 0) - (disk.usedBytes ?? 0);
+  return files.find(({ size }) => free + size >= 6e9) ?? files.at(-1) ?? null;
+}
+
+/** A moved file leaves the sandbox, unless it changed since its upload began or something is using it. A note takes its
+ *  place, so an agent that looks for the file finds out where it went. */
+async function takeOut(deps: AppDeps, threadId: string, path: string, { version, key, sent }: Stored): Promise<void> {
+  // As when the move joined a save that found a file like it in storage. The next try sends this one.
+  if (!version || !key || !sent) throw new Error("The stored file may be another one");
+  const file = quote(path), note = `Moved to Cloud Storage to free up disk space. Get it back: room-cli storage get ${quote(key)} --out ${file}`;
+  const { code } = await cloudroom(deps).runOnVm({ command: `[ "$(stat -Lc '%s %Y' -- ${file})" = '${version.size} ${version.changedAt / 1000}' ] && ! ${OPEN_FILES} | grep -qxF -- ${file} && rm -- ${file} && { echo ${quote(note)} >${quote(`${path}.moved.txt`)} || true; }` }, threadId, AbortSignal.timeout(30_000));
+  if (code !== 0) throw new ApiError(409, "file_in_use", "The file changed or is in use, so it stays on the disk too.");
+  await cloudroom(deps).measureDisk(threadId).catch(() => {});
 }
 
 /** Uploads the file and answers its name in storage. */
@@ -91,8 +150,12 @@ async function upload(deps: AppDeps, thread: Thread, path: string, save: Uploadi
     await cloudroom(deps).threadClient(thread.id); // Wakes a sandbox that fell asleep since.
     const version = await versionOf(deps, thread, path);
     if (!version) throw new ApiError(404, "file_missing", "This file is no longer in the sandbox.");
-    save.version = version;
-    return store(deps, thread, path, version, (url, type) => sendFromSandbox(deps, thread.id, path, url, type, onPercent));
+    // The name these bytes went up under before: in a save, or in a move that couldn't finish.
+    const sentAs = save.sent && save.version?.size === version.size && save.version.changedAt === version.changedAt ? save.key : null;
+    Object.assign(save, { version, key: null, sent: false });
+    const key = await store(deps, thread, path, version, async (url, type) => { await sendFromSandbox(deps, thread.id, path, url, type, onPercent); save.sent = true; }, save.move ? sentAs : undefined);
+    save.sent ||= key === sentAs;
+    return key;
   }
   const folders = foldersOf(deps, thread);
   if (!folders) throw new ApiError(409, "file_elsewhere", "This file is on another computer, so it can’t be saved from here.");
@@ -108,36 +171,47 @@ async function upload(deps: AppDeps, thread: Thread, path: string, save: Uploadi
   }
 }
 
-/** Takes a name in the project's folder and sends the file there. Another file is never replaced: like Save to Downloads,
- *  a taken name gets a number. A file already in storage, and not changed since, isn't sent again. */
-async function store(deps: AppDeps, thread: Thread, path: string, { size, changedAt }: Version, send: (url: string, contentType: string) => Promise<void>): Promise<string> {
-  const project = thread.projectId === PERSONAL_PROJECT_ID ? null : getProject(deps.db, thread.projectId)?.name.replace(/[\\/\p{Cc}]+/gu, "-");
-  const name = basename(path), end = extname(name), start = `${project ? `${project}/` : ""}${name.slice(0, name.length - end.length)}`;
+/** Sends the file to its place in storage, unless it is there already. */
+async function store(deps: AppDeps, thread: Thread, path: string, version: Version, send: (url: string, contentType: string) => Promise<void>, sentAs?: string | null): Promise<string> {
+  const { key, upload } = await placeInStorage(deps, thread.projectId, basename(path), version, sentAs);
+  if (!upload) return key;
+  await send(upload.url, upload.contentType);
+  const stored = await hostingRequest<{ size: number }>(deps, { action: "storage-commit", key }, "storage");
+  if (stored.size !== version.size) throw new Error("The stored file has another size");
+  return key;
+}
+
+/** Takes a name in the project's folder. Another file is never replaced: like Save to Downloads, a taken name gets a
+ *  number. A file already in storage, and not changed since, isn't sent again: its `upload` is null. A move deletes the
+ *  original, so for one that isn't enough: only the name it went up under before (`sentAs`), if it's still there. */
+export async function placeInStorage(deps: AppDeps, projectId: string, name: string, { size, changedAt }: Version, sentAs?: string | null): Promise<{ key: string; upload: { url: string; contentType: string } | null }> {
+  const clean = (text: string) => text.replace(/[\\/\p{Cc}]+/gu, "-");
+  const project = projectId === PERSONAL_PROJECT_ID ? undefined : getProject(deps.db, projectId)?.name, file = clean(name);
+  const end = extname(file), start = `${project ? `${clean(project)}/` : ""}${file.slice(0, file.length - end.length)}`;
   const ask = <T>(body: Record<string, unknown>) => hostingRequest<T>(deps, body, "storage");
-  const init = (key: string) => ask<{ key: string; uploadUrl: string; contentType: string }>({ action: "storage-init", key, size, contentType: lookupMimeType(name) || "application/octet-stream" });
-  const place = await init(`${start}${end}`).catch(async (error: unknown) => {
+  const init = async (key: string) => {
+    const { uploadUrl: url, contentType } = await ask<{ uploadUrl: string; contentType: string }>({ action: "storage-init", key, size, contentType: lookupMimeType(file) || "application/octet-stream" });
+    return { key, upload: { url, contentType } };
+  };
+  return init(`${start}${end}`).catch(async (error: unknown) => {
     if (!(error instanceof ApiError) || error.status !== 409) throw error;
     const { files } = await ask<{ files: { key: string; size: number; modified_at: string }[] }>({ action: "storage-list" });
-    const stored = new Map(files.map((file) => [file.key, file]));
+    const stored = new Map(files.map((each) => [each.key, each]));
     for (let copy = 1; ; copy++) {
       const key = `${start}${copy === 1 ? "" : `-${copy}`}${end}`, taken = stored.get(key);
       if (!taken) return init(key);
-      if (taken.size === size && Date.parse(taken.modified_at) > changedAt) return key;
+      if (taken.size === size && (sentAs === undefined ? Date.parse(taken.modified_at) > changedAt : key === sentAs)) return { key, upload: null };
     }
   });
-  if (typeof place === "string") return place;
-  await send(place.uploadUrl, place.contentType);
-  await ask({ action: "storage-commit", key: place.key });
-  return place.key;
 }
 
-/** The sandbox uploads its own file. Its progress is read from curl's log. */
+/** The sandbox uploads its own file. Its progress is read from curl's log, kept in memory: the disk can be full. */
 async function sendFromSandbox(deps: AppDeps, threadId: string, path: string, url: string, contentType: string, onPercent: (percent: number) => void): Promise<void> {
-  const log = `/tmp/cloudroom-save-${randomUUID()}`, started = Date.now();
-  const run = (command: string, keep = false) => cloudroom(deps).runOnVm({ command, keep }, threadId, AbortSignal.timeout(keep ? UPLOAD_MS : 5_000));
+  const log = `log=$([ -w /dev/shm ] && echo /dev/shm || echo /tmp)/cloudroom-save-${randomUUID()}`, started = Date.now();
+  const run = (command: string, keep = false) => cloudroom(deps).runOnVm({ command: `${log}; ${command}`, keep }, threadId, AbortSignal.timeout(keep ? UPLOAD_MS : 5_000));
   const curl = `curl -gf --progress-bar -o /dev/null --retry 2 --retry-all-errors --speed-time 30 --speed-limit 1 -T ${quote(path)} -H ${quote(`content-type: ${contentType}`)} ${quote(url)}`;
   let lost = false, silent = 0;
-  const request = run(`${curl} 2>${log}; code=$?; echo $code >${log}.end; exit $code`, true).then(({ code }) => code, (error: unknown) => {
+  const request = run(`${curl} 2>$log; code=$?; echo $code >$log.end; exit $code`, true).then(({ code }) => code, (error: unknown) => {
     // A proxy can drop a long request. The upload goes on (`keep`), and its log tells how it ends.
     if (Date.now() - started < 20_000) throw error;
     lost = true;
@@ -148,7 +222,7 @@ async function sendFromSandbox(deps: AppDeps, threadId: string, path: string, ur
       const second = sleep(1_000, undefined);
       let code = await (lost ? second : Promise.race([request, second]));
       if (code === undefined) {
-        const seen = await run(`cat ${log}.end 2>/dev/null || tail -c 12 ${log}`).then(({ stdout }) => Buffer.from(stdout, "hex").toString().trim(), () => "");
+        const seen = await run("cat $log.end 2>/dev/null || tail -c 12 $log").then(({ stdout }) => Buffer.from(stdout, "hex").toString().trim(), () => "");
         const percent = /([\d.]+)%$/.exec(seen)?.[1];
         if (percent) onPercent(Number(percent));
         if (lost) silent = seen ? 0 : silent + 1;
@@ -159,6 +233,6 @@ async function sendFromSandbox(deps: AppDeps, threadId: string, path: string, ur
     }
     throw new Error("The sandbox did not upload the file");
   } finally {
-    void run(`rm -f ${log} ${log}.end`).catch(() => {});
+    void run("rm -f $log $log.end").catch(() => {});
   }
 }

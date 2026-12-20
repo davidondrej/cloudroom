@@ -99,7 +99,6 @@ import {
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { appToast } from "@/components/ui/app-toast";
 import { sdk } from "@/lib/sdk";
-import { macIsOff } from "@/cloud/cloud-mode";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
@@ -315,6 +314,8 @@ interface ModelReasoningPickerProps {
   extraChoice?: ExtraChoice;
   /** Hide local-only models and local downloads (used on Cloud threads). */
   hideLocalOnly?: boolean;
+  /** Drops the effort's hover arrows and the room they and the longest level keep. */
+  hideEffortSteps?: boolean;
   /** The caller's own button opens the picker, with no model and effort split (the plan-limit card). */
   customTrigger?: ReactElement;
 }
@@ -364,6 +365,7 @@ export function ModelReasoningPicker({
   onSelectModel,
   extraChoice,
   hideLocalOnly = false,
+  hideEffortSteps = false,
   customTrigger,
 }: ModelReasoningPickerProps) {
   const showUltraEfforts = useAtomValue(showUltraEffortsAtom);
@@ -894,8 +896,7 @@ export function ModelReasoningPicker({
       };
       if (
         activeProviderId !== "uncensored" ||
-        uncensoredReadyRef.current ||
-        macIsOff()
+        uncensoredReadyRef.current
       ) {
         commitModelSelect(selection);
         return;
@@ -955,10 +956,6 @@ export function ModelReasoningPicker({
       pendingUncensoredModelRef.current = null;
       if (providerId !== "uncensored") {
         applyProviderSelect(providerId);
-        return;
-      }
-      if (macIsOff()) {
-        if (!alreadyActive) applyProviderSelect(providerId);
         return;
       }
       void checkUncensoredGate().then((result) => {
@@ -1228,7 +1225,10 @@ export function ModelReasoningPicker({
     />
   );
   const showReasoningStepper =
-    !effectiveDisabled && !isPreviewing && reasoningOptions.length > 1;
+    !hideEffortSteps &&
+    !effectiveDisabled &&
+    !isPreviewing &&
+    reasoningOptions.length > 1;
   // Every level shares one grid cell so the label keeps the widest level's
   // width and the step buttons stay put between clicks.
   const reasoningLabels = showReasoningStepper
@@ -1311,7 +1311,8 @@ export function ModelReasoningPicker({
             >
               {triggerModelBase}
             </span>
-            {triggerModelTag ? (
+            {/* A phone has no room for both, and the model's name matters more. */}
+            {triggerModelTag && !isCompactViewport ? (
               <span className="shrink-0 text-subtle-foreground">
                 {triggerModelTag}
               </span>

@@ -15,6 +15,7 @@ import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse"
 import { supportsScrollAnchoring } from "@/lib/scroll-anchoring-support";
 import {
   formatRecentScrollWrites,
+  hasRecentVirtualizerScrollWrite,
   noteScrollWrite,
   recordThreadScrollJump,
 } from "@/lib/perf";
@@ -775,11 +776,18 @@ export function BottomAnchoredScrollBody({
       if (scrollAnchorThreadId === undefined) return;
       const scrollArea = scrollAreaOverride ?? scrollAreaRef.current;
       if (!scrollArea) return;
+      const cachedMax = readMaxScrollOffset(scrollArea);
       let atBottomByGeometry = isScrolledNearBottom(
-        readMaxScrollOffset(scrollArea),
+        cachedMax,
         scrollArea.scrollTop,
       );
-      if (!atBottomByGeometry && shouldStickToBottomRef.current) {
+      if (
+        (!atBottomByGeometry && shouldStickToBottomRef.current) ||
+        (atBottomByGeometry &&
+          !shouldStickToBottomRef.current &&
+          (scrollArea.scrollTop > cachedMax ||
+            hasRecentVirtualizerScrollWrite(scrollArea)))
+      ) {
         atBottomByGeometry = isScrolledNearBottom(
           refreshMaxScrollOffset(scrollArea),
           scrollArea.scrollTop,
@@ -1002,12 +1010,22 @@ export function BottomAnchoredScrollBody({
 
     // While bottom-anchored, read live maxScrollOffset on user scroll so a
     // stale smaller cache during row growth can't mistake upward ticks for
-    // "still at bottom". Detached scrolling stays cache-only (no layout reads).
+    // "still at bottom". Detached scrolling stays cache-only unless scrollTop
+    // outruns the cached max or follows a virtualizer resize write.
     const maxScrollOffset =
       shouldStickToBottomRef.current && recentUserIntent
         ? refreshMaxScrollOffset(scrollArea)
         : readMaxScrollOffset(scrollArea);
-    if (isScrolledNearBottom(maxScrollOffset, scrollArea.scrollTop)) {
+    if (
+      isScrolledNearBottom(maxScrollOffset, scrollArea.scrollTop) &&
+      (shouldStickToBottomRef.current ||
+        (scrollArea.scrollTop <= maxScrollOffset &&
+          !hasRecentVirtualizerScrollWrite(scrollArea)) ||
+        isScrolledNearBottom(
+          refreshMaxScrollOffset(scrollArea),
+          scrollArea.scrollTop,
+        ))
+    ) {
       attachToBottom();
       return;
     }

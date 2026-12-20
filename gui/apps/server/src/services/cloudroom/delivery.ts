@@ -685,7 +685,7 @@ export class CloudDelivery {
     if (error instanceof SandboxAsleep) { this.stream.asleep(threadId); return; }
     // A Cloud start paused by a plan limit, credits, queue, or region block is not a silent failure.
     if (startRefused(error) || (error instanceof CloudroomError && (error.code === BUDGET_LIMIT || error.code === VPS_MISSING))) forgetSentMessage(threadId);
-    if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") this.stream.measureDisk(threadId, ctx.client);
+    if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") void this.stream.measureDisk(threadId, ctx.client);
     // Core's own 404 (a codeless "session not found") keeps its words; only a stale address gets the plain ones.
     const message = stale && !(error as Error).message.endsWith("session not found") ? unreachableSandbox : publicError(error);
     const permanent = error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && (error.status === 400 || isPermanentForkError(error));

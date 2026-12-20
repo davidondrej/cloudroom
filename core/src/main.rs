@@ -106,7 +106,8 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         cloudroom::preview::cli(&args[1..]).await?;
         return Ok(());
     }
-    if args.first().map(String::as_str) == Some("mac") {
+    // `local` is the new name of `mac`; both work forever (docs/adr/20261220-120000-room-cli-mac-becomes-local.md).
+    if matches!(args.first().map(String::as_str), Some("local" | "mac")) {
         match cloudroom::mac::cli(&args[1..]).await {
             Ok(code) => std::process::exit(code),
             Err(error) => {

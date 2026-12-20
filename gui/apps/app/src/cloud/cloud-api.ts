@@ -93,7 +93,20 @@ export interface CloudBootstrap {
 }
 
 type CloudModel = { model: string; reasoning_levels: string[] };
-export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi", CloudModel[]>> & { connected?: string[] };
+export interface CloudUncensoredModel {
+  id: string;
+  name?: string;
+  thinkingLevelMap?: Record<string, string | null>;
+}
+export interface CloudUncensoredCatalog {
+  models: CloudUncensoredModel[];
+  parameterCounts?: Record<string, string>;
+  modelInfo?: Record<string, Record<string, unknown>>;
+}
+export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi", CloudModel[]>> & {
+  connected?: string[];
+  uncensored?: CloudUncensoredCatalog;
+};
 
 /** Supplement a saved picker without losing its labels, default or newer local models. */
 export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel = "high", saved: AvailableModel[] = []): AvailableModel[] {
@@ -150,6 +163,10 @@ export interface CloudApi {
   gpu<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
   sandboxResize<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
   antigravity(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  uncensored(
     body: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>;
@@ -323,6 +340,13 @@ export const cloudApi: CloudApi = {
     }),
   antigravity: (body, signal) =>
     request<Record<string, unknown>>("antigravity", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  uncensored: (body, signal) =>
+    request<Record<string, unknown>>("uncensored", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
